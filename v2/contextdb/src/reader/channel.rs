@@ -7,7 +7,7 @@ use crate::types::{Error, Result};
 use std::fs::{File, Permissions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -76,53 +76,79 @@ impl OwnerReadCancellation {
 }
 struct Endpoint {
     address: PathBuf,
-    _directory: File,
+    directory: PathBuf,
+    opened: File,
+    /// The socket's name when it lives in `directory`, where the open directory reaches it.
+    inside: Option<String>,
 }
 impl Endpoint {
     fn new(directory: &Path, store: &Path) -> std::io::Result<Self> {
-        let data = std::fs::metadata(store.join("data"))?;
-        let name = format!("{}-{}.sock", data.dev(), data.ino());
+        let (device, file) = crate::store::data_identity(store)?;
+        let name = format!("{device}-{file}.sock");
         let directory = std::fs::canonicalize(directory)?;
-        let file = File::open(&directory)?;
+        let opened = File::open(&directory)?;
         #[cfg(target_os = "linux")]
-        let address = {
+        let (address, inside) = {
             use std::os::fd::AsRawFd;
-            PathBuf::from(format!("/proc/self/fd/{}/{name}", file.as_raw_fd()))
+            let address = format!("/proc/self/fd/{}/{name}", opened.as_raw_fd());
+            (PathBuf::from(address), Some(name))
         };
         #[cfg(not(target_os = "linux"))]
-        let address = {
-            use std::hash::{Hash, Hasher};
-            let mut bytes = [0; 32];
-            for seed in 0..4 {
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                (seed, &directory, &name).hash(&mut hash);
-                bytes[seed * 8..seed * 8 + 8].copy_from_slice(&hash.finish().to_be_bytes());
-            }
-            let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut name = String::new();
-            for chunk in bytes.chunks(3) {
-                let word = chunk
-                    .iter()
-                    .fold(0_u32, |word, byte| (word << 8) | u32::from(*byte))
-                    << (8 * (3 - chunk.len()));
-                for shift in (0..=chunk.len()).map(|i| 18 - i * 6) {
-                    name.push(alphabet[((word >> shift) & 63) as usize] as char);
-                }
-            }
-            let address = std::env::temp_dir().join(name);
-            if address.as_os_str().len() > 103 {
-                return Err(std::io::Error::other("channel address exceeds 103 bytes"));
-            }
-            address
+        let (address, inside) = {
+            let address = address_in(&directory, &name, &std::env::temp_dir())?;
+            let inside = (address == directory.join(&name)).then_some(name);
+            (address, inside)
         };
         Ok(Self {
             address,
-            _directory: file,
+            directory,
+            opened,
+            inside,
         })
+    }
+    /// Removes the socket: through the open directory when it lives there, so a renamed
+    /// directory loses its own socket and a file that took the old name is left alone.
+    fn unlink(&self) {
+        let _ = match &self.inside {
+            Some(name) => system::unlink_in(&self.opened, name),
+            None => std::fs::remove_file(&self.address),
+        };
     }
     fn connect(&self) -> std::io::Result<UnixStream> {
         UnixStream::connect(&self.address)
     }
+}
+/// Where a channel listens outside Linux: `name` in its directory when that whole path fits the
+/// 103 bytes the operating system takes, otherwise a hashed name in `temp`.
+#[cfg(any(test, not(target_os = "linux")))]
+fn address_in(directory: &Path, name: &str, temp: &Path) -> std::io::Result<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let direct = directory.join(name);
+    if direct.as_os_str().as_encoded_bytes().len() <= 103 {
+        return Ok(direct);
+    }
+    let mut bytes = [0; 32];
+    for seed in 0..4 {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (seed, directory, name).hash(&mut hash);
+        bytes[seed * 8..seed * 8 + 8].copy_from_slice(&hash.finish().to_be_bytes());
+    }
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut hashed = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk
+            .iter()
+            .fold(0_u32, |word, byte| (word << 8) | u32::from(*byte))
+            << (8 * (3 - chunk.len()));
+        for shift in (0..=chunk.len()).map(|i| 18 - i * 6) {
+            hashed.push(alphabet[((word >> shift) & 63) as usize] as char);
+        }
+    }
+    let address = temp.join(hashed);
+    if address.as_os_str().len() > 103 {
+        return Err(std::io::Error::other("channel address exceeds 103 bytes"));
+    }
+    Ok(address)
 }
 fn io(error: std::io::Error) -> Error {
     Error::StoreIo {
@@ -139,16 +165,14 @@ fn charge(budget: &Budget, bytes: usize) -> Result<Reservation> {
     budget.reserve(bytes as u64, "writer request channel")
 }
 fn wait_io(n: usize, w: Wait<'_>, f: impl FnMut(usize) -> std::io::Result<usize>) -> Result<()> {
+    let canceled = Error::QueryCanceled {
+        statement_timeout: true,
+    };
     if w.is_some_and(|(deadline, clock)| clock.now() >= deadline) {
-        return Err(Error::QueryCanceled {
-            statement_timeout: true,
-        });
+        return Err(canceled);
     }
-    system::wait_for(n, w, None, f)
-        .map_err(disconnected)?
-        .map_err(|_| Error::QueryCanceled {
-            statement_timeout: true,
-        })
+    let waited = system::wait_for(n, w, None, f).map_err(disconnected)?;
+    waited.map_err(|_| canceled)
 }
 fn write_frame(stream: &mut UnixStream, bytes: &[u8], wait: Wait<'_>) -> Result<()> {
     let length = u32::try_from(bytes.len()).map_err(|_| Error::OwnerLimitExceeded)?;
@@ -177,6 +201,8 @@ fn read_frame(
 struct Pool {
     cancel: Arc<OwnerReadCancellation>,
     streams: Mutex<[Option<UnixStream>; 4]>,
+    /// The stop pipe's read end, held by the one listener waiting for a connection.
+    accepting: Mutex<std::io::PipeReader>,
     handler: Arc<dyn OwnerRequestHandler>,
     namespace: String,
     _namespace: Reservation,
@@ -186,7 +212,8 @@ struct Pool {
 pub(crate) struct Channel {
     listener: UnixListener,
     endpoint: Endpoint,
-    location: PathBuf,
+    stop: std::io::PipeWriter,
+    folder: PathBuf,
     pool: Arc<Pool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -207,29 +234,31 @@ impl Channel {
             .create(directory)
             .map_err(io)?;
         let endpoint = Endpoint::new(directory, folder).map_err(io)?;
-        match std::fs::remove_file(&endpoint.address) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(io(error)),
-        }
+        crate::store::remove_stale_socket(&endpoint.address).map_err(io)?;
         let namespace_held = charge(budget, namespace.len())?;
         let cancel = (false, Vec::new(), charge(budget, 0)?);
+        let (stopped, stop) = std::io::pipe().map_err(io)?;
         let listener = UnixListener::bind(&endpoint.address).map_err(io)?;
-        std::fs::set_permissions(&endpoint.address, Permissions::from_mode(0o600)).map_err(io)?;
+        // From the bind on, the channel's drop removes the socket, whatever fails next.
         let mut channel = Self {
             listener,
             endpoint,
-            location: folder.join("writer.channel"),
+            stop,
+            folder: folder.into(),
             threads: Vec::new(),
             pool: Arc::new(Pool {
                 cancel: Arc::new(OwnerReadCancellation(Arc::new(Mutex::new(cancel)))),
                 streams: Mutex::new([None, None, None, None]),
+                accepting: Mutex::new(stopped),
                 handler,
                 namespace: namespace.into(),
                 _namespace: namespace_held,
                 budget: budget.clone(),
             }),
         };
+        let address = &channel.endpoint.address;
+        std::fs::set_permissions(address, Permissions::from_mode(0o600)).map_err(io)?;
+        channel.listener.set_nonblocking(true).map_err(io)?;
         for slot in 0..4 {
             let listener = channel.listener.try_clone().map_err(io)?;
             let pool = channel.pool.clone();
@@ -237,12 +266,7 @@ impl Channel {
                 .threads
                 .push(crate::system::launch(move || serve(listener, pool, slot)).map_err(io)?);
         }
-        let _ = std::fs::remove_file(&channel.location);
-        std::os::unix::fs::symlink(
-            std::fs::canonicalize(directory).map_err(io)?,
-            &channel.location,
-        )
-        .map_err(io)?;
+        crate::store::link_channel(folder, &channel.endpoint.directory).map_err(io)?;
         Ok(channel)
     }
 }
@@ -255,12 +279,11 @@ impl Drop for Channel {
         for stream in locked(&self.pool.streams).iter().flatten() {
             let _ = stream.shutdown(Shutdown::Read);
         }
-        for _ in &self.threads {
-            let _ = self.endpoint.connect();
-        }
-        // Wake accepts while the name exists, then close admission before draining.
-        let _ = std::fs::remove_file(&self.location);
-        let _ = std::fs::remove_file(&self.endpoint.address);
+        // The listeners wake on the stop pipe, not on the socket's name, which a rename of its
+        // directory may have moved; admission then closes before draining.
+        let _ = self.stop.write_all(&[0]);
+        crate::store::unlink_channel(&self.folder);
+        self.endpoint.unlink();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -272,7 +295,19 @@ impl Drop for Channel {
     }
 }
 fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
-    while let Ok((mut stream, _)) = listener.accept() {
+    loop {
+        // One listener at a time waits, as one blocked in `accept` would; the stream blocks.
+        let accepting = locked(&pool.accepting);
+        let mut stream = match system::wait_readable(&listener, &*accepting) {
+            Ok(false) => match listener.accept() {
+                Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                _ => return,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => return,
+        };
+        drop(accepting);
         {
             let mut streams = locked(&pool.streams);
             if pool.cancel.is_cancelled() {
@@ -376,8 +411,7 @@ pub fn request_owner(
     }
     let budget = Budget::new(None)?;
     let _request = charge(&budget, size)?;
-    let directory = std::fs::read_link(path.as_ref().join("writer.channel"))
-        .unwrap_or_else(|_| path.as_ref().into());
+    let directory = crate::store::channel_directory(path.as_ref());
     let endpoint = Endpoint::new(&directory, path.as_ref()).map_err(|_| Error::OwnerNotRunning)?;
     let stream = endpoint.connect().map_err(|_| Error::OwnerNotRunning)?;
     exchange(stream, namespace, bytes, limits, &budget)

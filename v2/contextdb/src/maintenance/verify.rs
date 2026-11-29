@@ -4,7 +4,7 @@ use std::ops::Bound::Included;
 
 use crate::memory::{Budget, Reservation};
 use crate::schema::{Catalog, Table};
-use crate::store::{Cell, CountId, Entry, Key, READING, Read, Record, Row, View};
+use crate::store::{Cell, CountId, Entry, Key, Read, Record, Row, View, reading};
 use crate::types::{ContentSize, Kind, Result, Value, VerifyReport};
 use crate::vector::verify_record;
 
@@ -38,7 +38,7 @@ pub(crate) fn verify(
         for column in &table.vectors {
             held.grow(64)?;
             let owners = crate::vector::owners(view, column, table.dimension(column), &mut held);
-            READING.set(None);
+            reading(None);
             vectors.insert(column.id, (at, column, owners?));
         }
     }
@@ -136,7 +136,7 @@ pub(crate) fn verify(
             Record::Vector(id, block, record, value) => {
                 let (at, column, owners) = vectors.get(&id).ok_or_else(missing)?;
                 let v = verify_record(view, tables[*at], column, owners, record, value, &mut cover);
-                READING.set(None);
+                reading(None);
                 v?;
                 if block {
                     report.tables[*at].blocks += bytes;

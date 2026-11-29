@@ -15,7 +15,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -28,6 +28,70 @@ use super::{Fixing, HeldFor, MapCover, Pins, StorageBackend, WrapStorage, disk, 
 use crate::memory::Reservation;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
+
+/// The store folder's link to the directory that holds the writer's channel.
+const CHANNEL: &str = "writer.channel";
+
+/// The bytes of the store's data file.
+pub(crate) fn data_len(folder: &Path) -> io::Result<u64> {
+    fs::metadata(folder.join("data")).map(|data| data.len())
+}
+
+/// The device and file number of the store's data file, which name its channel.
+pub(crate) fn data_identity(folder: &Path) -> io::Result<(u64, u64)> {
+    fs::metadata(folder.join("data")).map(|data| (data.dev(), data.ino()))
+}
+
+/// The full path of a store folder being opened.
+pub(crate) fn canonical(folder: &Path) -> crate::types::Result<PathBuf> {
+    fs::canonicalize(folder).map_err(|error| Error::StoreIo {
+        operation: "open",
+        path: folder.into(),
+        reason: crate::types::excerpt(error),
+    })
+}
+
+/// Makes an export's destination folder, refusing one that is already there.
+pub(super) fn create_export_dir(dest: &Path) -> crate::types::Result<()> {
+    fs::create_dir(dest).map_err(|error| Error::StoreIo {
+        operation: "export",
+        path: dest.into(),
+        reason: error.to_string(),
+    })
+}
+
+/// Removes a socket an earlier writer left at `path`, and refuses to touch anything else there.
+pub(crate) fn remove_stale_socket(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(found) if !found.file_type().is_socket() => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "channel path is not a socket",
+        )),
+        Ok(_) => match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        },
+    }
+}
+
+/// Points the store folder's channel link at the canonical `directory` the channel listens in,
+/// replacing an earlier link.
+pub(crate) fn link_channel(folder: &Path, directory: &Path) -> io::Result<()> {
+    unlink_channel(folder);
+    std::os::unix::fs::symlink(directory, folder.join(CHANNEL))
+}
+
+/// Removes the store folder's channel link.
+pub(crate) fn unlink_channel(folder: &Path) {
+    let _ = fs::remove_file(folder.join(CHANNEL));
+}
+
+/// The directory the channel link names, or the store folder itself when there is none.
+pub(crate) fn channel_directory(folder: &Path) -> PathBuf {
+    fs::read_link(folder.join(CHANNEL)).unwrap_or_else(|_| folder.into())
+}
 
 /// How a writable open treats its data file.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

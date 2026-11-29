@@ -123,3 +123,44 @@ patterns = ["libc"]
 allow = ["contextdb/src/system/**"]
 crates = ["contextdb"]
 dirs = ["."]
+
+# Operating-system calls are made only by the part that owns them: the store folder by store, the
+# reader channel by reader/channel.rs, timing and processor facts by system, CPU intrinsics by
+# vector/binary.rs. Two gaps the stock checker cannot see: a literal store file name such as
+# "writer.channel" written outside store, and a future `pub(crate) static` inside `thread_local!`.
+[[forbid]]
+name = "fs-only-in-owners"
+patterns = ["fs", "File", "OpenOptions", "DirBuilder", "canonicalize", "read_dir", "try_exists", "is_file", "is_dir"]
+allow = ["contextdb/src/store/**", "contextdb/src/system/**", "contextdb/src/reader/channel.rs", "contextdb/src/reader/channel/**", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "store-fs-only-in-store"
+patterns = ["metadata", "MetadataExt", "symlink", "read_link", "OpenOptions", "FileExt", "TryLockError", "lock_shared", "try_lock_shared", "process"]
+allow = ["contextdb/src/store/**", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "env-only-in-channel"
+patterns = ["env"]
+allow = ["contextdb/src/reader/channel.rs", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "timed-wait-only-in-system"
+patterns = ["wait_timeout", "wait_timeout_while", "Instant"]
+allow = ["contextdb/src/system/**", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "unsafe-only-in-owners"
+patterns = ["unsafe"]
+allow = ["contextdb/src/system/**", "contextdb/src/vector/binary.rs", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "cpu-intrinsics-only-in-binary"
+patterns = ["arch", "is_x86_feature_detected", "is_aarch64_feature_detected"]
+attributes = ["target_feature"]
+allow = ["contextdb/src/vector/binary.rs"]
+crates = ["contextdb"]

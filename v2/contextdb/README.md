@@ -1609,8 +1609,9 @@ released. An empty directory does not prove nobody is waiting to be admitted. Th
 are coordination records, not a reader-status interface.
 
 The optional request channel can be relocated with `DatabaseOpenOptions::channel_dir`;
-requesters still address the store path. On macOS its short socket address is in the system
-temporary directory, to fit the operating system's path limit. These channel artifacts carry
+requesters still address the store path. On macOS the socket is in the channel directory when
+its full path fits the operating system's 103-byte limit; a longer one makes the writer use a
+hashed address in the system temporary directory instead. These channel artifacts carry
 requests; committed data remains in `data`.
 <!-- enforced by: a_request_is_answered_between_two_processes, a_two_hundred_character_store_path_reaches_the_writer -->
 

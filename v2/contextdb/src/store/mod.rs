@@ -27,7 +27,7 @@ mod tests;
 use std::cell::Cell as Counter;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
@@ -61,12 +61,13 @@ pub(crate) use crate::memory::cache_under;
 use crate::memory::{Budget, Passing, Reservation, account};
 use crate::system::locked;
 use crate::types::{Error, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes};
-pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, READING, Record, SCHEDULE};
+pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
 use disk::{Moment, Stored, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub use folder::Create;
-pub(crate) use folder::WriteOpenOptions;
 use folder::{Hold, Locked};
+pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
+pub(crate) use folder::{link_channel, remove_stale_socket, unlink_channel};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span};
 pub(crate) use record::{
     Length, delivery_identity, most, put_text, put_value, read_value, split_cells, value_len,
@@ -1445,6 +1446,7 @@ impl Store {
 
     /// Copies records through bounded commits, then closes the destination before reporting.
     pub(crate) fn copy_view(view: &View, dest: &Path, budget: &Budget) -> Result<(u64, u64)> {
+        folder::create_export_dir(dest)?;
         let store = folder::writing_with_cache(dest, budget, &Default::default(), 0)?;
         let gate = File::open(view.folder().join("readers"))
             .map_err(|e| disk::failed(dest, "export", e))?;
@@ -1455,9 +1457,7 @@ impl Store {
         gate.unlock().map_err(|e| disk::failed(dest, "export", e))?;
         let records = records?;
         drop(store);
-        let bytes = fs::metadata(dest.join("data"))
-            .map_err(|error| disk::failed(dest, "export", error))?
-            .len();
+        let bytes = folder::data_len(dest).map_err(|error| disk::failed(dest, "export", error))?;
         Ok((records, bytes))
     }
 

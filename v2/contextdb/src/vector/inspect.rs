@@ -9,7 +9,7 @@ use super::directory::Partition;
 use super::ivf::{Ivf, LEVELS};
 use crate::memory::Reservation as Held;
 use crate::schema::{Table, VectorColumn};
-use crate::store::{Cell, Key, READING, Read, VectorRecord};
+use crate::store::{Cell, Key, Read, VectorRecord, reading};
 use crate::types::{Error, Result, Value};
 
 /// What a partition is doing about its IVF, in the order a column's state is taken: the
@@ -234,7 +234,7 @@ pub(crate) fn owners(
     let id = column.id;
     let mut owners = Owners(Default::default());
     for (_, p) in directory::selected(read, column, &[], held)? {
-        READING.set(p.ivf.map(|grouped| (id, grouped.number)));
+        reading(p.ivf.map(|grouped| (id, grouped.number)));
         let before = held.bytes();
         let b = Build::read(read, id, p.number, n, held)?;
         let building = b.as_ref().map(|b| b.number);
@@ -298,7 +298,7 @@ pub(crate) fn verify_record(
     let damage = || read.damaged("a vector record disagrees with its owner");
     let owner = |n| {
         let found = owners.0.get(&n).map(Arc::as_ref).ok_or_else(damage);
-        found.inspect(|(p, _)| READING.set(p.ivf.map(|g| (column.id, g.number))))
+        found.inspect(|(p, _)| reading(p.ivf.map(|g| (column.id, g.number))))
     };
     let (id, n) = (column.id, table.dimension(column));
     let sound = match record {

@@ -698,7 +698,12 @@ impl Read for View {
         self.mark(self.moment.damaged(reason))
     }
 }
-thread_local!(pub(crate) static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
+thread_local!(static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
+
+/// Marks the vector group this thread reads, so damage met there names it.
+pub(crate) fn reading(at: Option<(VectorId, u32)>) {
+    READING.set(at);
+}
 
 /// Decoded records and their original key/value byte lengths, lent to store inspection.
 pub(crate) enum Record<'a> {
@@ -805,9 +810,7 @@ impl View {
         Ok(slack as f64 / (held + slack).max(1) as f64)
     }
     pub(crate) fn file_bytes(&self) -> Result<u64> {
-        std::fs::metadata(self.folder().join("data"))
-            .map(|m| m.len())
-            .map_err(|e| failed(self.folder(), "read", e))
+        super::folder::data_len(self.folder()).map_err(|e| failed(self.folder(), "read", e))
     }
     pub(crate) fn same_row(
         &self,

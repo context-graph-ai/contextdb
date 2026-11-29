@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use crate::maintenance::{self, Maintenance, MaintenanceReport};
 use crate::memory::Budget;
@@ -74,10 +74,7 @@ struct Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.channel
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        locked(&self.channel).take();
         self.open.signal.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -123,11 +120,7 @@ impl Database {
     ) -> Result<Database> {
         let channel_dir = options.channel_dir.take();
         let open = Open::start(path.as_ref(), options, maintenance::verify)?;
-        let folder = std::fs::canonicalize(path.as_ref()).map_err(|error| Error::StoreIo {
-            operation: "open",
-            path: path.as_ref().into(),
-            reason: crate::types::excerpt(error),
-        })?;
+        let folder = crate::store::canonical(path.as_ref())?;
         let state = Arc::new(maintenance::State::default());
         let worker = if open.maintenance == Maintenance::Engine {
             let open = open.clone();
@@ -379,7 +372,7 @@ impl Database {
             if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
                 // Taken before the statement reads anything, so no other commit can overtake it.
                 let purge = matches!(plan, Plan::Purge(_));
-                if purge && crate::events::IN_SINK_CALL.get() {
+                if purge && crate::events::in_sink_call() {
                     let operation = "PURGE inside a sink".into();
                     return Err(Error::CallbackReentry { operation });
                 }
