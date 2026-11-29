@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::HashMap;
 
-use contextdb::{Database, Error, Principal, Uuid, Value, params};
+use contextdb::{Database, Error, Principal, ScopedDatabase, Uuid, Value, params};
 
 use support::{GRANTS, Run, acl, agent, context, context_set, grant, human, ids, in_contexts};
 use support::{label_set, named, with_labels};
@@ -436,7 +436,7 @@ fn a_handle_narrowed_to_contexts_lists_only_the_rows_of_its_contexts() {
     let db = items("visibility-context-lists");
     let one = in_contexts(&db, &[1]);
     let two = in_contexts(&db, &[2]);
-    let lists: [(&Database, &str, &[i64]); 12] = [
+    let lists: [(&ScopedDatabase, &str, &[i64]); 12] = [
         (&one, "ORDER BY id", &[1, 3, 5, 7, 9, 11]),
         (&two, "ORDER BY id", &[2, 4, 6, 8, 10, 12]),
         // A filter that is no key.
@@ -610,7 +610,7 @@ impl Gate {
         }
     }
 
-    fn handle(self, db: &Database) -> Database {
+    fn handle(self, db: &Database) -> ScopedDatabase {
         match self {
             Gate::Context => in_contexts(db, &[1]),
             Gate::Label => with_labels(db, &["public"]),
@@ -992,7 +992,7 @@ fn world(gate: Gate) -> Sections {
 /// Everything a handle is told by the world's reads, asked plainly and through EXPLAIN, and by
 /// its writes, each rolled back. `leaks` gets every EXPLAIN that holds one of `words.1`.
 fn told(
-    on: &Database,
+    on: &ScopedDatabase,
     world: &Sections,
     words: &[Vec<String>; 2],
     leaks: &mut Vec<String>,
@@ -1133,7 +1133,8 @@ fn a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see() 
             }
         }
         // Hidden rows fill both partitions: a third key is refused alike, naming nothing hidden.
-        let full = |on: &Database| on.execute(&world["limit"][0], &params! {}).unwrap_err();
+        let limit = &world["limit"][0];
+        let full = |on: &dyn Run| on.run(limit, &params! {}).unwrap_err();
         let (narrowed, plain) = (full(&handles[0]), full(&db));
         assert!(matches!(
             narrowed,
@@ -1152,43 +1153,11 @@ fn a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see() 
                 .all(|result| matches!(result, Err(Error::AdminRequired { .. })))
         );
         for on in &handles {
-            assert!(
-                matches!(on.event_bus_status(), Err(Error::AdminRequired { statement }) if statement == "event_bus_status")
-            );
-            assert!(
-                matches!(on.sink_metrics("hidden"), Err(Error::AdminRequired { statement }) if statement == "sink_metrics")
-            );
-            assert!(
-                matches!(on.subscribe(), Err(Error::AdminRequired { statement }) if statement == "subscribe")
-            );
-            assert!(
-                matches!(on.subscribe_with_capacity(1), Err(Error::AdminRequired { statement }) if statement == "subscribe_with_capacity")
-            );
-            let report = on.work_done().map(|_| ());
-            if !matches!(report, Err(Error::AdminRequired { .. })) {
-                leaks.push(format!("{gate:?}: {report:?}"));
-            }
-            let report = on
-                .run_maintenance_cycle()
-                .expect("narrowed maintenance runs");
-            let counts: [Option<u64>; 8] = [
-                report.delivered,
-                report.expired_rows,
-                report.compacted_pages,
-                report.deferred,
-                report.vector.maintenance_vectors_done,
-                report.vector.maintenance_vectors_remaining,
-                report.vector.remaining_partitions,
-                report.vector.stalled_partitions,
-            ];
-            if counts != [None; 8] {
-                leaks.push(format!("{gate:?}: maintenance counts: {counts:?}"));
-            }
             for sql in ["SELECT id FROM vm", "SHOW MEMORY_LIMIT"] {
                 let answer = on.execute(sql, &params! {}).expect("narrowed statement");
                 assert_eq!(answer.peak_bytes(), None, "{gate:?}: {sql}");
                 if sql == "SHOW MEMORY_LIMIT" {
-                    let limit = Value::Int64(support::limit(on).expect("finite limit") as i64);
+                    let limit = Value::Int64(support::limit(&db).expect("finite limit") as i64);
                     assert_eq!(answer.rows()[0][0], limit);
                 }
             }
@@ -1538,6 +1507,10 @@ fn a_narrowed_handle_is_refused_every_declaration_and_setting_and_changes_nothin
     // run them. The refusal names the statement as a person writes it. The order lets each
     // statement run, unnarrowed, after the ones before it.
     let statements = [
+        (
+            "CREATE TABLE others (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE",
+        ),
         ("CREATE INDEX notes_by_tag ON notes (tag)", "CREATE INDEX"),
         ("ALTER TABLE notes ADD COLUMN extra TEXT", "ALTER TABLE"),
         ("SET MEMORY_LIMIT 64M", "SET MEMORY_LIMIT"),
@@ -1568,13 +1541,17 @@ fn a_narrowed_handle_is_refused_every_declaration_and_setting_and_changes_nothin
         ("SHOW VECTOR_INDEXES", "SHOW VECTOR_INDEXES"),
         ("SHOW VECTOR_PARTITIONS", "SHOW VECTOR_PARTITIONS"),
     ];
-    type Narrow = fn(&Database) -> Database;
-    let handles: [(&str, Narrow); 3] = [
+    type Narrow = fn(&Database) -> ScopedDatabase;
+    // A narrowed handle is no administrator even when it declares no Context, label or
+    // principal: authority is the handle's kind, never read from what it narrows to.
+    let handles: [(&str, Narrow); 4] = [
         ("a Context", |db| in_contexts(db, &[1])),
         ("a scope label", |db| with_labels(db, &["public"])),
         ("a principal", |db| named(db, agent("someone"))),
+        ("nothing", |db| db.scoped_with_constraints(None, None, None)),
     ];
-    let db = support::open(&support::folder("visibility-declare"));
+    let folder = support::folder("visibility-declare");
+    let db = support::open(&folder);
     support::run(
         &db,
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID, s TEXT, tag TEXT)",
@@ -1592,38 +1569,66 @@ fn a_narrowed_handle_is_refused_every_declaration_and_setting_and_changes_nothin
     let (declared, limit_before) = (support::rows(&db, "SELECT * FROM notes"), limit(&db));
     for (sql, name) in statements.iter().chain(&readings) {
         for (narrowed_by, narrow) in &handles {
-            match support::refusal(&narrow(&db), sql) {
-                Error::AdminRequired { statement } => assert_eq!(
-                    statement, *name,
-                    "{sql}\nrefused to a handle narrowed by {narrowed_by} under another name"
-                ),
-                other => panic!(
-                    "{sql}\nto a handle narrowed by {narrowed_by}, which may not change what \
+            let handle = narrow(&db);
+            let in_transaction = handle.transaction().expect("begin");
+            let refusals = [
+                support::refusal(&handle, sql),
+                support::refusal(&in_transaction, sql),
+            ];
+            drop(in_transaction);
+            for refusal in refusals {
+                match refusal {
+                    Error::AdminRequired { statement } => assert_eq!(
+                        statement, *name,
+                        "{sql}\nrefused to a handle narrowed by {narrowed_by} under another name"
+                    ),
+                    other => panic!(
+                        "{sql}\nto a handle narrowed by {narrowed_by}, which may not change what \
                      every Context's rows are kept in, was refused as {other:?}"
-                ),
+                    ),
+                }
             }
         }
     }
-    // The Rust call that sets the same limit is refused as the statement is: a program holding
-    // only a narrowed handle must not lower the limit of the whole store through the other door.
-    let bytes_before = support::limit(&db);
+    // A read session opened through a narrowed handle has its authority: it may not copy the
+    // whole store or report every Context's events.
+    let copy = support::folder("visibility-declare-copy").join("copy");
     for (narrowed_by, narrow) in &handles {
-        match narrow(&db).set_memory_limit(Some(64 << 20)) {
-            Err(Error::AdminRequired { statement }) => assert_eq!(
-                statement, "SET MEMORY_LIMIT",
-                "set_memory_limit on a handle narrowed by {narrowed_by} named another statement"
-            ),
-            other => panic!(
-                "set_memory_limit on a handle narrowed by {narrowed_by} sets the limit of every \
-                 Context, so it must be AdminRequired, got {other:?}"
-            ),
+        let session = narrow(&db)
+            .read_session(Default::default())
+            .expect("a session");
+        let copied = session.export_snapshot(&copy).map(|_| ());
+        let reported = session.event_bus_status().map(|_| ());
+        for (call, answer) in [("export_snapshot", copied), ("event_bus_status", reported)] {
+            assert!(
+                matches!(&answer, Err(Error::AdminRequired { statement }) if statement == call),
+                "{call} through a session of a handle narrowed by {narrowed_by}: {answer:?}"
+            );
         }
     }
-    assert_eq!(
-        support::limit(&db),
-        bytes_before,
-        "a refused call changed the limit"
-    );
+    // A session opened by path that declares a Context is narrowed the same way: it reads its
+    // Context's rows and is refused both; one that declares nothing administers its reads.
+    let mut options = support::reader_options(None);
+    options.contexts = Some(context_set(&[1]));
+    let narrowed = contextdb::ReadSession::open_with_options(&folder, options).expect("open");
+    assert_eq!(seen(&narrowed, "notes", "ORDER BY id"), [1]);
+    let copied = narrowed.export_snapshot(&copy).map(|_| ());
+    let reported = narrowed.event_bus_status().map(|_| ());
+    for (call, answer) in [("export_snapshot", copied), ("event_bus_status", reported)] {
+        assert!(
+            matches!(&answer, Err(Error::AdminRequired { statement }) if statement == call),
+            "{call} through a session opened by path for one Context: {answer:?}"
+        );
+    }
+    assert!(!copy.exists(), "a refused export wrote nothing");
+    let whole = support::open_reader(&folder, None);
+    assert_eq!(seen(&whole, "notes", "ORDER BY id"), [1, 2]);
+    whole
+        .event_bus_status()
+        .expect("an unnarrowed session opened by path reports events");
+    // What a handle that declares nothing reads is every row.
+    let undeclared = handles[3].1(&db);
+    assert_eq!(seen(&undeclared, "notes", "ORDER BY id"), [1, 2]);
     // The unnarrowed handle still sees the table, its column, its index and the row of the
     // Context the narrowed handles could not see, and the limit is what it was.
     assert_eq!(

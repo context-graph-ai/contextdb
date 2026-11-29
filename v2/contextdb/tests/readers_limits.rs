@@ -3,6 +3,7 @@ mod support;
 use contextdb::{Error, ReadLimits, ReadSession, Value, params};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 use support::{Bytes, Observer};
 #[test]
 fn each_read_limit_refuses_by_name() {
@@ -27,15 +28,15 @@ fn each_read_limit_refuses_by_name() {
     }
     tx.commit().unwrap();
     let defaults = ReadLimits::default();
-    assert_eq!(defaults.result_rows, 500);
-    assert_eq!(defaults.result_bytes, 4 << 20);
-    assert_eq!(defaults.work, u64::MAX, "no default work ceiling");
-    assert_eq!(defaults.active_ms, 5000);
-    assert_eq!(defaults.memory, 16 << 20);
+    assert_eq!(defaults.result_rows, Some(500));
+    assert_eq!(defaults.result_bytes, Some(4 << 20));
+    assert_eq!(defaults.work, None, "no default work ceiling");
+    assert_eq!(defaults.active, Some(Duration::from_secs(5)));
+    assert_eq!(defaults.memory, Some(16 << 20));
     assert_eq!(defaults.cursor_page_rows, 100);
     assert_eq!(defaults.cursor_page_bytes, 1 << 20);
-    assert_eq!(defaults.cursor_idle_ms, 300_000);
-    assert_eq!(defaults.cursor_lifetime_ms, 1_800_000);
+    assert_eq!(defaults.cursor_idle, Some(Duration::from_secs(300)));
+    assert_eq!(defaults.cursor_lifetime, Some(Duration::from_secs(1_800)));
     let size = |mib: i64| Some(mib << 20);
     for (share, memory, shown) in [
         (None, 16, [None, Some(50), Some(50), size(8), size(16)]),
@@ -48,7 +49,7 @@ fn each_read_limit_refuses_by_name() {
     ] {
         let limits = ReadLimits {
             cache_share: share,
-            memory: memory << 20,
+            memory: Some(memory << 20),
             ..defaults.clone()
         };
         let session = db.read_session(limits).unwrap();
@@ -95,9 +96,9 @@ fn each_read_limit_refuses_by_name() {
             .ends_with("raise ReadLimits::cache_share")
     );
     let mut wide = defaults.clone();
-    wide.result_rows = 10_000;
-    wide.work = 1_000_000;
-    wide.memory = 64 << 20;
+    wide.result_rows = Some(10_000);
+    wide.work = Some(1_000_000);
+    wide.memory = Some(64 << 20);
     let all = "SELECT id FROM t";
     assert_eq!(support::rows(&db, all).len(), 2048);
     let bytes = Arc::new(Bytes::default());
@@ -141,7 +142,7 @@ fn each_read_limit_refuses_by_name() {
             let reference = db.execute(sql, &q).unwrap();
             for over in [false, true] {
                 let mut limits = wide.clone();
-                let cap = at - u64::from(over);
+                let cap = Some(at - u64::from(over));
                 match field {
                     "result-rows" => limits.result_rows = cap,
                     "result-bytes" => limits.result_bytes = cap,
@@ -163,22 +164,22 @@ fn each_read_limit_refuses_by_name() {
             }
         }
         let mut floor = wide.clone();
-        floor.memory = 1 << 20;
+        floor.memory = Some(1 << 20);
         floor.memory = match open(floor.clone()) {
             Err(Error::MemoryBudgetExceeded {
                 requested_bytes, ..
-            }) => requested_bytes,
+            }) => Some(requested_bytes),
             _ => panic!("M1: 1 MiB is under a reader's floor, and its refusal names it"),
         };
         assert!(open(floor.clone()).is_ok());
-        floor.memory -= 1;
+        floor.memory = floor.memory.map(|memory| memory - 1);
         assert!(matches!(
             open(floor),
             Err(Error::MemoryBudgetExceeded { .. })
         ));
         let mut small = wide.clone();
-        small.memory = 16 << 20;
-        small.result_bytes = 64 << 20;
+        small.memory = Some(16 << 20);
+        small.result_bytes = Some(64 << 20);
         let result = open(small)
             .unwrap()
             .execute("SELECT $body", &params! { "body" => "x".repeat(17 << 20) });
@@ -313,7 +314,7 @@ fn a_count_of_entries_is_work_the_limit_holds() {
     let run = |sql: &str, work: u64| {
         let observer = Observer::new(Arc::new(AtomicU64::new(0)), 0, false);
         let limits = ReadLimits {
-            work,
+            work: Some(work),
             ..ReadLimits::default()
         };
         let session = db.read_session_with_progress(limits, observer.clone());

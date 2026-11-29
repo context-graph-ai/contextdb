@@ -1,7 +1,8 @@
 //! Machine operations: the host's clock, bounded lock waits, and the maintenance worker.
 //! Scheduling reads time only through `Clock`; a timer wake alone never makes a poll due.
 
-use crate::types::Result;
+use crate::types::{Error, Result};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -112,6 +113,17 @@ impl Signal {
         locked(&self.state).0 = true;
         self.woken.notify_all();
     }
+
+    /// Admits one try after a failure: true for a pending wake, which it takes, or once
+    /// `interval` has passed with none; false once stopped. Progress wakes it to wait again.
+    fn admit(&self, interval: Duration) -> bool {
+        let waited = self
+            .woken
+            .wait_timeout_while(locked(&self.state), interval, |state| !state.0 && !state.1);
+        let mut state = waited.unwrap_or_else(PoisonError::into_inner).0;
+        state.1 = false;
+        !state.0
+    }
 }
 
 /// Starts an engine-owned thread; callers join it before releasing their owner.
@@ -122,43 +134,79 @@ pub(crate) fn launch(
     std::thread::Builder::new().spawn(run)
 }
 
-/// A timer wakes maintenance; the handle's clock decides when to poll.
+/// A timer wakes maintenance; the handle's clock decides when to poll. A turn that fails is
+/// told to `failed` when its cycle has not published it, and is tried again once a wake, which
+/// the try takes, or one poll interval admits it: the last good poll's, else `poll.0`.
 pub(crate) fn worker(
     signal: Arc<Signal>,
     clock: Arc<dyn Clock>,
-    poll: impl Fn() -> u64 + Send + 'static,
+    poll: (u64, impl Fn() -> Result<u64> + Send + 'static),
     mut cycle: impl FnMut(bool) -> Result<bool> + Send + 'static,
+    failed: impl Fn(String) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let mut last = now_millis(&*clock);
     launch(move || {
-        let (mut again, mut partial) = (false, false);
+        let (mut last, mut interval) = (None, poll.0);
+        let (mut again, mut partial, mut retry) = (false, false, false);
         loop {
-            // The host clock may block or call back into the engine.
-            let elapsed = now_millis(&*clock).saturating_sub(last).max(0) as u64;
-            let poll = poll();
-            let mut state = locked(&signal.state);
-            if state.0 {
+            let admitted = std::mem::take(&mut retry);
+            if admitted && !signal.admit(Duration::from_millis(interval)) {
                 return;
             }
-            if elapsed >= poll {
-                partial = true;
-            } else if !again && !state.1 {
-                let delay = Duration::from_millis(poll - elapsed);
-                if wait_at_most(&signal.woken, state, delay).0 {
-                    return;
+            let turn = catch_unwind(AssertUnwindSafe(|| {
+                // The host clock may block or call back into the engine.
+                let since = match last {
+                    Some(at) => at,
+                    None => *last.insert(now_millis(&*clock)),
+                };
+                let elapsed = now_millis(&*clock).saturating_sub(since).max(0) as u64;
+                interval = (poll.1)()?;
+                let mut state = locked(&signal.state);
+                if state.0 {
+                    return Ok(true);
                 }
-                continue;
+                if elapsed >= interval {
+                    partial = true;
+                } else if !admitted && !again && !state.1 {
+                    let delay = Duration::from_millis(interval - elapsed);
+                    return Ok(wait_at_most(&signal.woken, state, delay).0);
+                }
+                // A wake that came after a try's admission is left for the next turn.
+                state.1 &= admitted;
+                drop(state);
+                // The cycle has published its own failure; the sealing clock is the last
+                // sealing cycle's.
+                let cycled = cycle(partial);
+                (again, retry) = (*cycled.as_ref().unwrap_or(&false), cycled.is_err());
+                if partial {
+                    last = Some(now_millis(&*clock));
+                }
+                partial &= again;
+                Ok(false)
+            }));
+            match turn.unwrap_or_else(|panic| Err(panicked(&*panic))) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    failed(error.to_string());
+                    retry = true;
+                }
             }
-            state.1 = false;
-            drop(state);
-            // The cycle keeps its own report; the sealing clock is the last sealing cycle's.
-            again = cycle(partial).unwrap_or(false);
-            if partial {
-                last = now_millis(&*clock);
-            }
-            partial &= again;
         }
     })
+}
+
+/// What a caught panic said.
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    let text = payload.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    text.unwrap_or("non-string panic payload")
+}
+
+/// A caught panic of maintenance as its failure.
+pub(crate) fn panicked(payload: &(dyn std::any::Any + Send)) -> Error {
+    Error::MaintenanceFailed {
+        reason: format!("panic: {}", panic_text(payload)),
+    }
 }
 
 /// Waits on `woken` for at most `at_most`, and takes a lock poisoned meanwhile as it is.

@@ -16,15 +16,21 @@ impl Drop for Held<'_> {
 /// Work staged under the turn it holds, to be committed by that turn alone. It lends its parts,
 /// never the work whole.
 pub(crate) struct Stage<'a>(pub(super) Held<'a>, pub(super) Staged);
-/// An open transaction's work, numbered when it began, and the store that began it, which alone
-/// commits it; held by no turn until then. It lends its parts, never the work whole.
-pub(crate) struct Draft(pub(super) Weak<Open>, pub(super) Staged);
+/// An open transaction's work, numbered when it began, the store that began it, which alone
+/// commits it, and the count of open transactions it holds until it is dropped; held by no
+/// turn until then. It lends its parts, never the work whole. Its calls are made through a
+/// living handle, which holds the store, so the store is always there to upgrade to.
+pub(crate) struct Draft(pub(super) Weak<Open>, pub(super) Staged, pub(super) Arc<()>);
 impl Draft {
     /// Commits the work under the turn of the store that began it.
     pub(crate) fn commit(self) -> Result<()> {
-        let open = self.0.upgrade().ok_or(Error::DatabaseClosed)?;
+        // The transaction is counted open until its commit has returned.
+        let Draft(open, staged, _open) = self;
+        let open = open
+            .upgrade()
+            .expect("a transaction's handle holds its store");
         let held = open.writing_turn()?;
-        open.commit(held, self.1)
+        open.commit(held, staged)
     }
 
     /// The parts a statement changes.
@@ -40,7 +46,10 @@ impl Draft {
         params: &Params,
         generation: u64,
     ) -> Result<QueryResult> {
-        let open = self.0.upgrade().ok_or(Error::DatabaseClosed)?;
+        let open = self
+            .0
+            .upgrade()
+            .expect("a transaction's handle holds its store");
         let reader = self.1.reader.clone();
         open.run(plan, text, params, &mut self.1, &reader, generation)
     }
@@ -94,13 +103,9 @@ impl Stage<'_> {
             .run(plan, text, params, &mut self.1, &reader, generation)
     }
 
-    /// The work handed to callbacks bound to its store, `run`, and taken back under the turn.
-    pub(crate) fn bound(
-        self,
-        run: impl FnOnce(&Arc<Bound>, &BoundHost) -> Result<()>,
-    ) -> (Self, Result<()>) {
-        let open = self.0.0.this.upgrade().expect("active open store");
-        let (staged, result) = super::with_bound(&open, self.1, run);
+    /// The work handed to host code of its store, `run`, and taken back under the turn.
+    pub(crate) fn bound(self, run: impl FnOnce(&InSave<'_>) -> Result<()>) -> (Self, Result<()>) {
+        let (staged, result) = super::with_bound(self.0.0, self.1, run);
         (Stage(self.0, staged), result)
     }
 
@@ -196,8 +201,7 @@ impl Open {
             .rebase(&mut staged)
             .and_then(|overtaken| part(&mut staged).map(|()| overtaken))
             .inspect_err(|error| self.failed(&staged.changes, source, error))?;
-        let (mut staged, fired) =
-            super::fire(&self.this.upgrade().expect("active open store"), staged);
+        let (mut staged, fired) = super::fire(self, staged);
         if let Err(error) = fired.and_then(|()| part(&mut staged)) {
             self.failed(&staged.changes, source, &error);
             // The rest of the write goes first, its storage transaction and memory with it.
@@ -255,6 +259,7 @@ impl Open {
                 changes.mark_publication(true)?;
             }
             let mut event = self.summary(&mut changes, &catalog, source);
+            let limits = Limits(self, before);
             if let Some(n) = changes.changed_setting(MemoryLimit as usize) {
                 self.budget
                     .set_limit(crate::settings::applied(MemoryLimit, n, memory_floor()))?;
@@ -267,21 +272,18 @@ impl Open {
             if let Some(n) = lower.filter(|n| before.1.is_none_or(|b| *n < b)) {
                 self.store.disk_limit(Some(n));
             }
-            // Only a declaration erases a trigger.
-            let retire = (kind == Staging::Schema).then(|| self.triggers.retiring(&changes));
-            let retire = retire.transpose()?;
             crate::events::write_audit(
                 &mut changes,
                 &audit,
                 crate::system::now_millis(&*self.clock),
             )?;
             let commit = self.store.commit(&mut changes)?;
+            std::mem::forget(limits);
             if let Some(n) = changes.changed_setting(DiskLimit as usize) {
                 self.store
                     .disk_limit(crate::settings::applied(DiskLimit, n, 0));
                 *locked(&self.disk) = crate::settings::applied(DiskLimit, n, 0);
             }
-            retire.into_iter().for_each(|retire| retire());
             self.adopt(commit, catalog, vectors.totals);
             if let Some(event) = &mut event {
                 event.lsn = commit;
@@ -292,9 +294,6 @@ impl Open {
         let event = match result {
             Ok(event) => event,
             Err(error) => {
-                self.budget.restore_limit(before.0);
-                self.store.disk_limit(before.1);
-                *locked(&self.disk) = before.1;
                 self.failed(&changes, source, &error);
                 drop((changes, passes, declared));
                 return Err(self.rolled_back(&held, audit, error)?);
@@ -378,5 +377,18 @@ impl Open {
         vectors.wake |= wake;
         *state = Some(vectors);
         Ok(())
+    }
+}
+
+/// The memory and disk limits a commit began with, put back when it ends, by a panic too,
+/// before its storage commit has stored the ones it records.
+struct Limits<'a>(&'a Open, (Option<u64>, Option<u64>));
+
+impl Drop for Limits<'_> {
+    fn drop(&mut self) {
+        let (open, (memory, disk)) = (self.0, self.1);
+        open.budget.restore_limit(memory);
+        open.store.disk_limit(disk);
+        *locked(&open.disk) = disk;
     }
 }

@@ -18,7 +18,7 @@ pub fn set_aside(limit: Option<usize>) -> usize {
 pub fn opening_charge(folder: &Path, limit: Option<usize>) -> usize {
     let bytes = std::fs::metadata(folder.join("data")).unwrap().len();
     let mut options = ReadSessionOptions::default();
-    options.limits.memory = 32 << 20;
+    options.limits.memory = Some(32 << 20);
     let reader = ReadSession::open_with_options(folder, options).unwrap();
     // A text as long as the limit is refused at its parse (M5), before the catalog is loaded.
     let before = match reader.execute(&" ".repeat(32 << 20), &params! {}) {
@@ -55,7 +55,7 @@ pub fn reader_ready_limit(folder: &Path, spare: usize) -> usize {
     let mut limit = reader_charge(folder, None) + spare;
     loop {
         let mut options = ReadSessionOptions::default();
-        options.limits.memory = limit as u64;
+        options.limits.memory = Some(limit as u64);
         let ready = ReadSession::open_with_options(folder, options).and_then(|reader| {
             drop(reader.table_names()?);
             Ok(reader)

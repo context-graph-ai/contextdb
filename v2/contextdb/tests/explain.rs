@@ -17,14 +17,14 @@ fn store(name: &str) -> (PathBuf, Database) {
 }
 
 /// What `explain` says of a statement. It must answer.
-fn explained(db: &Database, sql: &str) -> String {
+fn explained<A>(db: &Database<A>, sql: &str) -> String {
     db.explain(sql)
         .unwrap_or_else(|error| panic!("{sql}\nwas not explained: {error:?}"))
         .to_string()
 }
 
 /// Fails unless the explanation holds each of these, naming the statement and the whole text.
-fn assert_says(db: &Database, sql: &str, words: &[&str]) {
+fn assert_says<A>(db: &Database<A>, sql: &str, words: &[&str]) {
     let text = explained(db, sql);
     for word in words {
         assert!(text.contains(word), "{sql}\ndoes not say `{word}`:\n{text}");

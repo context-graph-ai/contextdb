@@ -65,6 +65,41 @@ impl OwnerRequestHandler for Handler {
         }
     }
 }
+/// A handler made of a function of the request and its cancellation, which runs its second
+/// field, if any, when it is let go.
+pub struct Hook<F>(pub F, pub Option<Box<dyn FnOnce() + Send + Sync>>);
+impl<F> OwnerRequestHandler for Hook<F>
+where
+    F: Fn(&OwnerReadCancellation) -> contextdb::Result<Vec<u8>> + Send + Sync + 'static,
+{
+    fn handle(
+        &self,
+        namespace: &str,
+        _: &[u8],
+        cancel: &OwnerReadCancellation,
+    ) -> contextdb::Result<Vec<u8>> {
+        assert_eq!(namespace, NAMESPACE);
+        (self.0)(cancel)
+    }
+}
+impl<F> Drop for Hook<F> {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.1.take() {
+            dropped();
+        }
+    }
+}
+/// A handler that answers every request with what `answer` returns.
+pub fn hook<F>(answer: F) -> Arc<dyn OwnerRequestHandler>
+where
+    F: Fn(&OwnerReadCancellation) -> contextdb::Result<Vec<u8>> + Send + Sync + 'static,
+{
+    Arc::new(Hook(answer, None))
+}
+/// A handler that answers every request with `word`.
+pub fn answering(word: &'static str) -> Arc<dyn OwnerRequestHandler> {
+    hook(move |_| Ok(word.as_bytes().to_vec()))
+}
 pub fn writer(folder: &Path, custom: bool) {
     let mut options = DatabaseOpenOptions::default();
     if custom {
@@ -84,7 +119,7 @@ pub fn writer(folder: &Path, custom: bool) {
             db.serve_requests(&"x".repeat(65536), handler.clone()),
             Err(Error::OwnerLimitExceeded)
         ));
-        db.serve_requests(NAMESPACE, handler.clone()).unwrap();
+        let _connected = db.serve_requests(NAMESPACE, handler.clone()).unwrap();
         assert!(matches!(
             db.serve_requests(NAMESPACE, handler.clone()),
             Err(Error::PlanError(..))
@@ -163,8 +198,10 @@ pub fn writer(folder: &Path, custom: bool) {
             }
             "tight" | "roomy" | "snug" => {
                 // An open at the floor reaches zero spare without a limit-setting commit.
-                db.close().unwrap();
-                drop(db);
+                Arc::into_inner(db)
+                    .expect("the one handle")
+                    .close()
+                    .unwrap();
                 let mut next_options = options.clone();
                 next_options.memory_limit = (word != "roomy").then(|| {
                     let spare = if word == "snug" { 4096 } else { 0 };
@@ -189,7 +226,10 @@ pub fn writer(folder: &Path, custom: bool) {
             "close" | "drop" => {
                 let cancel = weak.upgrade().unwrap().cancel.lock().unwrap().clone();
                 if word == "close" {
-                    db.close().unwrap();
+                    Arc::into_inner(db)
+                        .expect("the one handle")
+                        .close()
+                        .unwrap();
                 } else {
                     drop(db);
                 }
@@ -233,7 +273,7 @@ pub fn assert_kind(error: Error, kind: &str) {
     assert!(error.to_string().starts_with(expected), "{error}");
 }
 
-pub fn register(db: &contextdb::Database) -> contextdb::Result<()> {
+pub fn register(db: &contextdb::Database) -> contextdb::Result<contextdb::RequestConnection> {
     db.serve_requests(NAMESPACE, Arc::new(Handler::default()))
 }
 pub fn socket_address(folder: &Path) -> (std::fs::File, std::path::PathBuf) {

@@ -15,7 +15,7 @@ pub enum Scan {
 /// first `;` that is not inside a quoted string, a quoted name, a `--` comment or a `/* */`
 /// comment, however many lines it spans.
 ///
-/// A `/*` that is not closed yet is [`Scan::Open`]: the next line continues the comment.
+/// Block comments nest, as in PostgreSQL. A `/*` that is not closed yet is [`Scan::Open`]: the next line continues the comment.
 pub fn scan(text: &str) -> Scan {
     let mut chars = text.char_indices().peekable();
     let mut blank = true;
@@ -27,16 +27,10 @@ pub fn scan(text: &str) -> Scan {
                 chars.by_ref().find(|(_, c)| *c == '\n');
             }
             '/' if next == Some('*') => {
-                chars.next();
-                let mut star = false;
-                let closed = chars.by_ref().any(|(_, c)| {
-                    let closes = star && c == '/';
-                    star = c == '*';
-                    closes
-                });
-                if !closed {
+                let Some(end) = comment_end(&text[at..]) else {
                     return Scan::Open;
-                }
+                };
+                while chars.next_if(|(i, _)| *i < at + end).is_some() {}
             }
             '\'' | '"' => {
                 blank = false;
@@ -48,4 +42,20 @@ pub fn scan(text: &str) -> Scan {
         }
     }
     if blank { Scan::Blank } else { Scan::Open }
+}
+
+/// The length of the block comment `text` starts with, nested comments included, as PostgreSQL
+/// reads it; `None` when it is not closed.
+pub fn comment_end(text: &str) -> Option<usize> {
+    let (mut at, mut depth) = (0, 0);
+    loop {
+        match text.as_bytes().get(at..at + 2)? {
+            b"/*" => (at, depth) = (at + 2, depth + 1),
+            b"*/" => (at, depth) = (at + 2, depth - 1),
+            _ => at += 1,
+        }
+        if depth == 0 {
+            return Some(at);
+        }
+    }
 }

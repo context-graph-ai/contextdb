@@ -65,25 +65,15 @@ fn what_was_committed_is_there_after_close_and_reopen() {
     support::close(db);
     support::assert_rows_are(&support::open(&folder), 1..=36);
 
-    // A handle closed here refuses by name, a second close is allowed.
+    // Closes of every clone from many threads at once let go of the store, and the folder then
+    // opens for writing.
     let db = support::open(&folder);
-    let tx = db.transaction().expect("begin");
-    db.close().expect("close");
-    db.close().expect("close a second time");
-    let select = "SELECT id FROM t";
-    assert!(matches!(
-        support::refusal(&db, select),
-        Error::DatabaseClosed
-    ));
-    assert!(matches!(
-        support::refusal(&tx, select),
-        Error::DatabaseClosed
-    ));
-    assert!(matches!(tx.commit(), Err(Error::DatabaseClosed)));
-    assert!(matches!(db.transaction(), Err(Error::DatabaseClosed)));
-    // Closes from many threads at once all succeed, and the folder then opens for writing.
     std::thread::scope(|s| {
-        (0..4).for_each(|_| _ = s.spawn(|| db.close().expect("a close from any thread")));
+        let clones = [(); 4].map(|()| db.clone());
+        drop(db);
+        clones
+            .into_iter()
+            .for_each(|db| _ = s.spawn(move || drop(db.close())));
     });
     support::assert_rows_are(&support::open(&folder), 1..=36);
 }
@@ -122,6 +112,12 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     let now = Arc::new(AtomicU64::new(100));
     let mut options = DatabaseOpenOptions::default();
     options.clock = Some(Arc::new(support::At(now.clone())));
+    let runs = Arc::new(AtomicU64::new(0));
+    let counted = runs.clone();
+    options.schedule("advance", move |_| {
+        counted.fetch_add(1, SeqCst);
+        Ok(())
+    });
     let db = support::open_with(&folder, options.clone()).unwrap();
     run(&db, "CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)");
     run(&db, "CREATE INDEX docs_tag ON docs (ctx, tag)");
@@ -186,21 +182,20 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     let sql = support::by_mode(None, "INDEXED", 10);
     let q = support::gathered(99_000, 16);
     assert_eq!(answer(&copy, &sql, &q).rows(), answer(&db, &sql, &q).rows());
-    // The copied schedule falls due at the same second as its source's, and its missing
-    // callback is that schedule's own failure, named in its last error on both.
-    let failed = |on: &contextdb::Database| {
-        let status = contextdb::serde_json::to_value(&*on.event_bus_status().unwrap()).unwrap();
-        status["schedules"][0]["last_error"].is_string()
-    };
-    for (time, due) in [(109, false), (110, true)] {
+    // The copied schedule falls due at the same second as its source's: both run then.
+    for (time, due) in [(109, 0), (110, 2)] {
         now.store(time, SeqCst);
         copy.run_maintenance_cycle().unwrap();
         db.run_maintenance_cycle().unwrap();
         assert_eq!(
-            (failed(&copy), failed(&db)),
-            (due, due),
-            "at {time} the copy's schedule and its source's have failed alike"
+            runs.load(SeqCst),
+            due,
+            "at {time} the copy's schedule and its source's have run alike"
         );
+    }
+    // Dropped, the schedule needs no code in the opens below.
+    for on in [&copy, &db] {
+        run(on, "DROP SCHEDULE timer");
     }
     support::insert_doc(&copy, 2002, "a", Some(q)).unwrap();
     assert!(db.export_snapshot(&dest).is_err(), "destination exists");
@@ -456,16 +451,21 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
         support::insert(&db, 1..=3);
         let last = db.scoped_with_constraints(None, None, None);
         armed.store(true, SeqCst);
-        assert!(
-            db.close().is_ok(),
-            "a close that is not the last closes nothing"
+        let Err(contextdb::CloseError::StillHeld(db)) = db.close() else {
+            panic!("a close while another clone is open closes nothing");
+        };
+        assert_eq!(
+            int(&db, "SELECT COUNT(*) FROM t"),
+            3,
+            "a close refused as still held gives back a handle that answers"
         );
+        drop(db);
         assert_eq!(
             int(&last, "SELECT COUNT(*) FROM t"),
             3,
             "the store answers the last holder"
         );
-        let result = last.close();
+        let result = last.close().map_err(contextdb::CloseError::into_error);
         match (fails, hook) {
             ("", false) => assert!(result.is_ok(), "a sound close succeeds: {result:?}"),
             ("", true) => assert!(
@@ -481,6 +481,24 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
             closed.load(SeqCst),
             "{case}: the file is closed in any case"
         );
+    }
+    // A transaction that is never ended keeps the store open: the close is refused for as long
+    // as it is counted, and every refusal gives back a handle that answers.
+    let db = support::open(&support::folder("last-close-forgotten"));
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    std::mem::forget(db.transaction().expect("begin"));
+    let mut db = db;
+    for attempt in 1..=2 {
+        let Err(contextdb::CloseError::StillHeld(back)) = db.close() else {
+            panic!("close {attempt} tore the store down under a transaction that is still open");
+        };
+        assert_eq!(
+            int(&back, "SELECT COUNT(*) FROM t"),
+            3,
+            "close {attempt}: the handle a refused close gives back answers"
+        );
+        db = back;
     }
 }
 

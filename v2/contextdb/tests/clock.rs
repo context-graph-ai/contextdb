@@ -16,6 +16,8 @@ fn open_ticking(folder: &Path, second: u64) -> (Database, Arc<AtomicU64>) {
     let second = Arc::new(AtomicU64::new(second));
     let mut options = DatabaseOpenOptions::default();
     options.clock = Some(Arc::new(support::At(second.clone())));
+    // The code of the trigger the history case declares.
+    options.trigger("seen", |_, _| Ok(()));
     let db = workev::open_with(folder, options).expect("open the store with a clock");
     (db, second)
 }
@@ -184,10 +186,14 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
             );
             let removed = present && due.is_some_and(|due| at >= due);
             let before = db.work_done().unwrap();
-            let held = db.snapshot().unwrap();
+            let held = db
+                .read_session(Default::default())
+                .unwrap()
+                .into_one_moment()
+                .unwrap();
             assert_eq!(expired(&db), u64::from(removed), "{name} at {at}");
             let count = "SELECT COUNT(*) FROM t";
-            let seen = db.execute_at_snapshot(count, &params! {}, &held).unwrap();
+            let seen = support::run(&held, count);
             assert_eq!(
                 seen.rows(),
                 [[Value::Int64(i64::from(present))]],
@@ -221,9 +227,6 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
     let (db, second) = open_ticking(&folder, 100);
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
     support::run(&db, "CREATE TRIGGER seen ON t WHEN INSERT");
-    db.register_transactional_trigger_callback("seen", |_, _| Ok(()))
-        .unwrap();
-    db.complete_initialization().unwrap();
     support::run(&db, "INSERT INTO t VALUES (1)");
     second.store(60, Ordering::SeqCst);
     support::run(&db, "INSERT INTO t VALUES (2)");
@@ -254,9 +257,6 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
     // An unbounded period keeps a firing 0 ms old, and maintenance never judges it expired.
     db.set_trigger_audit_retention(std::time::Duration::MAX)
         .unwrap();
-    db.register_transactional_trigger_callback("seen", |_, _| Ok(()))
-        .unwrap();
-    db.complete_initialization().unwrap();
     support::run(&db, "INSERT INTO t VALUES (3)");
     db.run_maintenance_cycle().unwrap();
     let fresh = db.trigger_audit_log().unwrap()[2].clone();
@@ -308,14 +308,14 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
             (db, second) = open_ticking(&folder, at);
         }
         second.store(at, Ordering::SeqCst);
-        let (before, mut gone) = (support::watermark(&db).0, 0);
+        let (before, mut gone) = (support::watermark(&db).get(), 0);
         let done = (0..1000).any(|_| {
             let report = db.run_maintenance_cycle().unwrap();
             gone += support::count(report.expired_rows);
             report.work_remaining == Some(false) && report.owed == Some(false)
         });
         assert!(done && gone == removed, "{gone} of {removed} left at {at}");
-        assert!(support::watermark(&db).0 - before >= removed.div_ceil(1024));
+        assert!(support::watermark(&db).get() - before >= removed.div_ceil(1024));
     }
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
 }

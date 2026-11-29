@@ -213,17 +213,18 @@ fn worker(role: support::Role) {
     }
     let delivered = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
     if CASES[case].0 == "delivery" {
-        db.register_sink("outgoing", None, {
-            let delivered = delivered.clone();
-            move |event| {
-                assert!(
-                    delivered.lock().unwrap().insert(event.action_id),
-                    "event delivered twice"
-                );
-                Ok(())
-            }
-        })
-        .unwrap();
+        let _connected = db
+            .connect_sink("outgoing", None, {
+                let delivered = delivered.clone();
+                move |event| {
+                    assert!(
+                        delivered.lock().unwrap().insert(event.action_id),
+                        "event delivered twice"
+                    );
+                    Ok(())
+                }
+            })
+            .unwrap();
     }
     let warm = if CASES[case].0 == "purge-text-in" {
         "SELECT id FROM t WHERE id>=0"
@@ -443,48 +444,53 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         ["id", "n", "body", "seen"].map(|column| values[column].clone())
     }
     let (folder, n) = (support::folder("bulk-update"), 2000);
-    let seeding = support::open(&folder);
+    // What the route and the trigger were handed. Once told to, row 1's trigger deletes a row
+    // the statement has yet to reach, edits one it has yet to reach and one it has reached,
+    // and edits the one row the statement never touches.
+    let (sent, felt, meddle): (Handed, Handed, Arc<AtomicBool>) = Default::default();
+    let open = |limit: Option<usize>| {
+        let mut options = DatabaseOpenOptions::default();
+        options.memory_limit = limit;
+        let (felt, meddle) = (felt.clone(), meddle.clone());
+        options.trigger("touched", move |save, context| {
+            felt.lock().unwrap().push(pick(&context.row_values));
+            if meddle.load(Ordering::SeqCst) && context.row_values["id"] == Value::Int64(1) {
+                save.execute("DELETE FROM u WHERE id = 1999", &params! {})?;
+                save.execute(
+                    "UPDATE u SET body = 'edited' WHERE id IN (0, 1998)",
+                    &params! {},
+                )?;
+                save.execute("UPDATE u SET body = 'never' WHERE id = 2000", &params! {})?;
+            }
+            // Row 1 moved to 5000: a new row 1, inserted and updated, fires as any other.
+            if context.row_values["id"] == Value::Int64(5000) {
+                save.execute(
+                    "INSERT INTO u VALUES (1, 1, 9001, 'back', NULL, NULL)",
+                    &params! {},
+                )?;
+                save.execute("UPDATE u SET body = 'again' WHERE id = 1", &params! {})?;
+            }
+            Ok(())
+        });
+        support::open_with(&folder, options).expect("open the store for writing")
+    };
+    // Connects the route's sink, which the seeding open declares; the code stays connected.
+    let connect = |db: &Database| {
+        let heard = sent.clone();
+        let _connected = db
+            .connect_sink("outgoing", None, move |event| {
+                heard.lock().unwrap().push(pick(&event.row_values));
+                Ok(())
+            })
+            .unwrap();
+    };
+    let seeding = open(None);
     sql(
         &seeding,
         "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE picked(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE u(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id), n INTEGER UNIQUE, body TEXT, v VECTOR(3), seen BOOLEAN); CREATE EVENT TYPE changed WHEN UPDATE ON u; CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT changed TO outgoing; INSERT INTO p VALUES($id); INSERT INTO picked VALUES($id,$body); INSERT INTO u VALUES($id,$id,$id,$body,NULL,NULL); CREATE TRIGGER touched ON u WHEN UPDATE",
         n,
     );
     support::close(seeding);
-    // What the route and the trigger were handed. Once told to, row 1's callback deletes a row
-    // the statement has yet to reach, edits one it has yet to reach and one it has reached,
-    // and edits the one row the statement never touches.
-    let (sent, felt, meddle): (Handed, Handed, Arc<AtomicBool>) = Default::default();
-    let register = |db: &Database| {
-        let heard = sent.clone();
-        db.register_sink("outgoing", None, move |event| {
-            heard.lock().unwrap().push(pick(&event.row_values));
-            Ok(())
-        })
-        .unwrap();
-        let (felt, meddle) = (felt.clone(), meddle.clone());
-        db.register_transactional_trigger_callback("touched", move |host, context| {
-            felt.lock().unwrap().push(pick(&context.row_values));
-            if meddle.load(Ordering::SeqCst) && context.row_values["id"] == Value::Int64(1) {
-                host.execute("DELETE FROM u WHERE id = 1999", &params! {})?;
-                host.execute(
-                    "UPDATE u SET body = 'edited' WHERE id IN (0, 1998)",
-                    &params! {},
-                )?;
-                host.execute("UPDATE u SET body = 'never' WHERE id = 2000", &params! {})?;
-            }
-            // Row 1 moved to 5000: a new row 1, inserted and updated, fires as any other.
-            if context.row_values["id"] == Value::Int64(5000) {
-                host.execute(
-                    "INSERT INTO u VALUES (1, 1, 9001, 'back', NULL, NULL)",
-                    &params! {},
-                )?;
-                host.execute("UPDATE u SET body = 'again' WHERE id = 1", &params! {})?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        db.complete_initialization().unwrap();
-    };
     // What the route and then the trigger were handed since, each row once, by id.
     let once = |db: &Database, (routed, fired): (usize, usize)| {
         let (count, mut seen) = (|| sent.lock().unwrap().len(), usize::MAX);
@@ -506,8 +512,8 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         assert_eq!((by_id[0].len(), by_id[1].len()), (routed, fired));
         by_id
     };
-    let db = support::open_limited(&folder, 16 << 20);
-    register(&db);
+    let db = open(Some(16 << 20));
+    connect(&db);
     // A membership of a thousand 16 KiB names, kept on disk, is read by the assignment.
     support::run(
         &db,
@@ -569,13 +575,13 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         assert!(rolled && entry.firing_tx == audit[0].firing_tx, "{entry:?}");
     }
     support::close(db);
-    let db = support::open_limited(&folder, 16 << 20);
+    let db = open(Some(16 << 20));
+    connect(&db);
     assert_eq!(
         *db.trigger_audit_log().unwrap(),
         audit,
         "kept through a close"
     );
-    register(&db);
     once(&db, (0, 2001));
     // Half the rows reversed meet a row the statement has yet to change, and are put back
     // after its walk; each swap of two values falls across parts.
@@ -592,8 +598,8 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     assert_eq!(routed[&2000], row(2000, 1600), "its delivery's values");
     assert_eq!(routed[&1600], row(1600, 2000), "its delivery's values");
     support::close(db);
-    let db = support::open_limited(&folder, 16 << 20);
-    register(&db);
+    let db = open(Some(16 << 20));
+    connect(&db);
     let swapped = "SELECT n, body FROM u WHERE id = 1600 OR id = 2000 ORDER BY id";
     let pair = [1600, 2000].map(|id| routed[&id][1..3].to_vec());
     assert_eq!(support::rows(&db, swapped), pair, "as delivered");

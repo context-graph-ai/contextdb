@@ -1,5 +1,6 @@
 //! A store folder held for reading: no commit, no part written through, no compaction and no
-//! recovery exist on it, and each view it makes is fixed by a reader's file in `readers/`.
+//! recovery exist on it, and each view it makes is fixed by a reader's file in `readers/`, or in
+//! a read-only folder by the store's lock held shared.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -9,7 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use super::disk::{self, Stored};
 use super::folder::{self, DataFile, Hold, Locked, admit, kept};
-use super::{CACHE_NEEDED, Fixed, Held, Pages, View, Viewing, WrapStorage, cache_under, maps};
+use super::{
+    CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, cache_under, maps,
+};
 use crate::memory::{Budget, account};
 use crate::types::{Error, Result};
 use redb::ReadableDatabase;
@@ -106,7 +109,11 @@ impl ReadStore {
         let cache = cache_under(budget.limit(), cache_share);
         let account = account(budget.limit(), cache, maps(None));
         let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
-        let maps = Arc::new((Mutex::new(reserved.passing()), Default::default()));
+        let maps = Arc::new((
+            Mutex::new(reserved.passing()),
+            Default::default(),
+            Default::default(),
+        ));
         let opened = Self::reading(folder, storage, cache, &maps);
         let Some((data, fixing)) = opened.map_err(|error| disk::failed(folder, "open", error))?
         else {
@@ -126,6 +133,17 @@ impl ReadStore {
     /// The newest committed moment.
     pub(crate) fn view(&self) -> Result<View> {
         self.view_on(&self.held.budget, false)
+    }
+
+    /// Whether a commit has come after `view`'s, read from the file's header alone: no file is
+    /// left and nothing is charged. It reads under the store's fixing, as a view is fixed, so
+    /// no view is fixed while it reloads the header.
+    pub(crate) fn past(&self, view: &View) -> Result<bool> {
+        let fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = self.data.begin_read();
+        drop(fixing);
+        let read = read.map_err(|e| disk::failed(&self.held.folder, "read", e))?;
+        Ok(read.commit_id() > view.moment.physical)
     }
 
     /// The file's cache.
@@ -186,5 +204,31 @@ impl ReadStore {
             .open_read_only_with_backend(DataFile::over(file, storage, maps)?)?;
         drop(pinned);
         Ok(Some((Arc::new(data), Mutex::new(fixing))))
+    }
+}
+
+impl View {
+    /// Another view of this view's moment with a file of its own, so that letting either go
+    /// never lets the other's pages be reused. It never reads a later commit: the second file
+    /// names the same physical commit, left under the readers gate once the original is seen
+    /// still sound (an emptied one is `AuthoritativeErasure`, and no file is left). A view the
+    /// store's lock held shared protects needs nothing more.
+    pub(crate) fn held_again(&self, store: &ReadStore) -> Result<View> {
+        if self.hold.is_none() {
+            return Ok(self.clone());
+        }
+        let fixing = store.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = (|| -> Stored<Hold> {
+            let gate = Locked::shared(&fixing.gate)?;
+            let left: Stored<Hold> = (self.valid().map_err(Into::into))
+                .and_then(|()| Ok(Hold::leave(&fixing.readers, self.moment.physical)?));
+            gate.release()?;
+            left
+        })();
+        let hold = left.map_err(|e| disk::failed(&store.held.folder, "read", e))?;
+        Ok(View {
+            hold: Some(Arc::new(hold)),
+            ..self.clone()
+        })
     }
 }

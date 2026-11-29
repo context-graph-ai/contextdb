@@ -13,8 +13,8 @@ fn sent<T: Send>() {}
 /// checked here by the compiler.
 #[test]
 fn a_handle_is_shared_between_threads_and_a_transaction_moves_to_one() {
-    shared::<Database>();
-    shared::<crate::Snapshot>();
+    shared::<Database<super::Full>>();
+    shared::<Database<super::Scoped>>();
     shared::<crate::ReadSession>();
     sent::<Transaction<'_>>();
 }
@@ -249,7 +249,6 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     graph_answers(&db, true);
     db.verify().unwrap();
     db.close().unwrap();
-    drop(db);
     let saved = std::fs::read(folder.join("data")).unwrap();
     let restore = || std::fs::write(folder.join("data"), &saved).unwrap();
     clock.0.store(101, SeqCst);
@@ -257,7 +256,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
         restore();
         let db = Arc::new(open(None));
         let opened = db.opened().unwrap();
-        let (_, state) = db.maintained().unwrap();
+        let state = &db.inner.writer.state;
         let expiry = super::locked(&state.expiry);
         let (_, catalog) = opened.newest().unwrap();
         let (entered, seen) = mpsc::channel();
@@ -320,7 +319,10 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
                 .any(|r| r.iter().any(|v| v == &Value::Text("building".into())))
         );
         db.verify().unwrap();
-        db.close().unwrap();
+        Arc::into_inner(db)
+            .expect("the last handle")
+            .close()
+            .unwrap();
     }
     // Isolate the dependent lookup before replaying its exact cold page in public expiry.
     restore();
@@ -353,7 +355,6 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     fault.identify(&needle);
     drop((view, catalog, opened));
     db.close().unwrap();
-    drop(db);
     restore();
     let db = open(fault.options(Default::default()).storage);
     let db = fault.refuse_cycle(db, || open(fault.options(Default::default()).storage));

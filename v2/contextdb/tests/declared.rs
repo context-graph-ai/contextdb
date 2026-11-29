@@ -9,7 +9,15 @@ use std::mem::discriminant as kind;
 #[test]
 fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
     let folder = support::folder("declared");
-    let db = support::open(&folder);
+    // The code of its triggers, which does nothing.
+    let open = || {
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        for name in ["on_note", "on_edit"] {
+            options.trigger(name, |_, _| Ok(()));
+        }
+        support::open_with(&folder, options).expect("open the store for writing")
+    };
+    let db = open();
     for sql in [
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
         "CREATE TABLE tags (id INTEGER PRIMARY KEY)",
@@ -93,7 +101,8 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
             && after_drop.contains("to_audit"),
         "a dropped route and trigger are no longer listed:\n{after_drop}"
     );
-    let db = support::reopen(db, &folder);
+    support::close(db);
+    let db = open();
     assert_eq!(
         listed(&db),
         after_drop,
@@ -103,7 +112,8 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
     // DROP TABLE takes the table's triggers and event types, and the routes from those event
     // types, out of the store, so a reopen brings none of them back; the sinks stay.
     support::run(&db, "DROP TABLE notes");
-    let db = support::reopen(db, &folder);
+    support::close(db);
+    let db = open();
     assert_eq!(listed(&db), ["[]", "[]", wanted[2], "[]"].join("\n"));
 
     // The table a CREATE TABLE text declares, named as the engine names it; the text is not run.

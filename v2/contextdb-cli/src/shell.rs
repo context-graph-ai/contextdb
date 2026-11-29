@@ -1,5 +1,5 @@
 //! Statement collection and dispatch; the library owns reads, cursors and transactions.
-use crate::input::{Scan, scan};
+use crate::input::{Scan, comment_end, scan};
 use crate::interrupt;
 use crate::output::{Json, Output, json};
 use contextdb::{
@@ -9,6 +9,7 @@ use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::{Arc, atomic::Ordering::SeqCst};
 pub struct Store {
@@ -20,7 +21,8 @@ const HELP: &[&str] = &[
     "<statement>; Run SQL; BEGIN; COMMIT; ROLLBACK; need --write.",
     ".tables \\dt   .schema <table> \\d <table>",
     ".explain <sql>      Show the path a statement would take, without running it.",
-    ".cursor open <sql> | fetch [rows] | close",
+    "DECLARE <name> [NO SCROLL] CURSOR FOR <query>; FETCH [<n> | NEXT] [FROM | IN] <name>;",
+    "CLOSE <name> | ALL; Page a read; FETCH gives 1 row unless told more.",
     ".events status   .maintenance run | status (needs --write)",
     "SHOW VECTOR_INDEXES; SHOW VECTOR_PARTITIONS; Describe vectors.",
     "SHOW STATEMENT_STATISTICS; RESET STATEMENT_STATISTICS; Count the work of statements.",
@@ -42,16 +44,21 @@ pub struct Shell<'a> {
     terminal: bool,
     pub interrupted: bool,
     output: Output,
-    transaction: Option<Transaction<'a>>,
+    state: State<'a>,
     pending: String,
     refused: bool,
     failed: bool,
     stop: bool,
     line: u64,
     start: u64,
-    cursor: Option<Cursor>,
     trace: bool,
     writer: Option<bool>,
+}
+/// A shell holds a transaction or a cursor, never both: a cursor reads committed data only.
+enum State<'a> {
+    Idle,
+    Transaction(Box<Transaction<'a>>),
+    Cursor { name: String, cursor: Box<Cursor> },
 }
 pub fn succeeded(terminal: bool, refused: bool, failed: bool) -> bool {
     !failed && (terminal || !refused)
@@ -124,14 +131,13 @@ impl<'a> Shell<'a> {
             terminal,
             interrupted: false,
             output,
-            transaction: None,
+            state: State::Idle,
             pending: String::new(),
             refused: false,
             failed: false,
             stop: stop && !terminal,
             line: 0,
             start: 1,
-            cursor: None,
             trace: false,
             writer: None,
         }
@@ -248,7 +254,6 @@ impl<'a> Shell<'a> {
                 self.trace = state == "on";
                 Ok(self.output.trace_state(state))
             }
-            (Some(".cursor"), Some(action), _) => self.cursor(action, line),
             _ => {
                 self.refused = true;
                 let first = line.split_whitespace().next().unwrap_or_default();
@@ -261,48 +266,103 @@ impl<'a> Shell<'a> {
         };
         self.answered(answer, line)
     }
-    fn cursor(&mut self, action: &str, line: &str) -> Result<io::Result<()>> {
-        let reader = &self.store.reader;
-        match action {
-            "open" => {
-                if self.transaction.is_some() {
-                    return self.refuse(
-                        "cursor_transaction_active",
-                        "close the transaction before opening a cursor",
-                    );
-                }
-                if self.cursor.is_some() {
-                    return self.refuse("cursor_already_open", "close the open cursor first");
-                }
-                let sql = line[".cursor open".len()..].trim().trim_end_matches(';');
-                let mut c =
-                    interrupt::reading(reader, || reader.open_cursor(sql, &HashMap::new()))?;
-                let page = interrupt::reading(reader, || c.fetch(None))?;
-                let answer = self.output.cursor(&page, c.has_more());
-                self.cursor = Some(c);
-                Ok(answer)
-            }
-            "fetch" if line.split_whitespace().count() <= 3 => {
-                let n = line
-                    .split_whitespace()
-                    .nth(2)
-                    .map(str::parse)
-                    .transpose()
-                    .map_err(|_| Error::ParseError("fetch rows must be positive".into()))?;
-                let Some(c) = self.cursor.as_mut() else {
-                    return self.refuse("cursor_not_found", "open a cursor first");
-                };
-                let result = interrupt::reading(reader, || c.fetch(n))?;
-                Ok(self.output.cursor(&result, c.has_more()))
-            }
-            "close" if line.split_whitespace().count() == 2 => {
-                if let Some(mut c) = self.cursor.take() {
-                    c.close()?;
-                }
-                Ok(self.output.cursor_close())
-            }
-            _ => self.refuse("usage", ".cursor open <sql> | fetch [rows] | close"),
+    /// PostgreSQL's DECLARE, FETCH and CLOSE; `None` for any other statement.
+    fn cursor(&mut self, sql: &str) -> Option<Result<io::Result<()>>> {
+        let mut words = Words(sql);
+        let first = words.next()?.ok()?;
+        if first == "declare" {
+            return Some(self.declare(words));
+        } else if first != "fetch" && first != "close" {
+            return None;
         }
+        let words = match words.collect::<Result<Vec<String>>>() {
+            Ok(words) => words,
+            Err(e) => return Some(Err(e)),
+        };
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        Some(match (first.as_str(), &words[..]) {
+            ("fetch", rest) => self.fetch(rest),
+            (_, [x]) => {
+                match &mut self.state {
+                    State::Cursor { name, .. } if *x == "all" || name == identifier(x) => {
+                        self.state = State::Idle
+                    }
+                    _ if *x == "all" => {}
+                    _ => return Some(self.missing(identifier(x))),
+                }
+                Ok(self.output.tag("CLOSE CURSOR"))
+            }
+            _ => self.refuse("usage", "CLOSE <name> | CLOSE ALL"),
+        })
+    }
+    fn declare(&mut self, mut words: Words) -> Result<io::Result<()>> {
+        let usage = "DECLARE <name> [NO SCROLL] CURSOR FOR <query>";
+        let name = words.next().transpose()?.unwrap_or_default();
+        let options = words
+            .by_ref()
+            .take_while(|w| !matches!(w, Ok(w) if w == "cursor"));
+        let options = options.collect::<Result<Vec<String>>>()?;
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        let next = words.next().transpose()?;
+        // The query is the text after FOR, as it was typed.
+        let query = words.0.trim();
+        match (&options[..], next.as_deref()) {
+            (options, _) if options.ends_with(&["scroll"]) && options != ["no", "scroll"] => {
+                return self.refuse("unsupported", "SCROLL cursors are not supported");
+            }
+            (_, Some("with")) if matches!(Words(query).next(), Some(Ok(w)) if w == "hold") => {
+                let why = "a cursor cannot be open while a transaction is, so there is no commit to hold it across";
+                return self.refuse("unsupported", &format!("WITH HOLD is not supported: {why}"));
+            }
+            ([] | ["no", "scroll"], Some("for")) if !name.is_empty() && !query.is_empty() => {}
+            _ => return self.refuse("usage", usage),
+        }
+        match &self.state {
+            State::Transaction(_) => {
+                let why = "a cursor reads committed data only; COMMIT or ROLLBACK first";
+                return self.refuse("cursor_transaction_active", why);
+            }
+            State::Cursor { name, .. } => {
+                let why = format!("cursor \"{name}\" already exists; CLOSE it first");
+                return self.refuse("cursor_already_open", &why);
+            }
+            State::Idle => {}
+        }
+        let reader = &self.store.reader;
+        let cursor = interrupt::reading(reader, || reader.open_cursor(query, &HashMap::new()))?;
+        self.state = State::Cursor {
+            name: identifier(&name).to_owned(),
+            cursor: Box::new(cursor),
+        };
+        Ok(self.output.tag("DECLARE CURSOR"))
+    }
+    fn fetch(&mut self, words: &[&str]) -> Result<io::Result<()>> {
+        let (rows, rest) = match words {
+            ["next", rest @ ..] if !rest.is_empty() => (Ok(NonZeroUsize::MIN), rest),
+            [n, rest @ ..] if !rest.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                (n.parse(), rest)
+            }
+            rest => (Ok(NonZeroUsize::MIN), rest),
+        };
+        let (["from" | "in", x] | [x]) = rest else {
+            return self.refuse("usage", "FETCH [<n> | NEXT] [FROM | IN] <name>");
+        };
+        let rows =
+            rows.map_err(|_| Error::ParseError("FETCH takes a count of 1 or more".into()))?;
+        let reader = &self.store.reader;
+        match &mut self.state {
+            State::Cursor { name, cursor } if name == identifier(x) => {
+                let page = interrupt::reading(reader, || cursor.fetch(Some(rows)))?;
+                Ok(self.output.cursor(&page, cursor.has_more()))
+            }
+            _ => self.missing(identifier(x)),
+        }
+    }
+    fn missing(&mut self, name: &str) -> Result<io::Result<()>> {
+        self.refuse(
+            "cursor_not_found",
+            &format!("cursor \"{name}\" does not exist"),
+        )
     }
     fn statement(&mut self, text: &str) -> ControlFlow<()> {
         let sql = text.trim().trim_end_matches(';').trim_end();
@@ -312,13 +372,15 @@ impl<'a> Shell<'a> {
         let result = (|| {
             let current = self.store.reader.writer_running()?;
             if self.writer.is_some_and(|old| old != current) {
-                let n = self.store.reader.committed_watermark()?.0;
+                let n = self.store.reader.committed_watermark()?.get();
                 let what = ["the writer stopped", "the writer is back"][usize::from(current)];
                 self.output
                     .notice("writer", &format!("{what}; reading commit {n}"));
             }
             self.writer = Some(current);
-            if sql.eq_ignore_ascii_case("BEGIN") {
+            if let Some(answer) = self.cursor(sql) {
+                answer
+            } else if sql.eq_ignore_ascii_case("BEGIN") {
                 self.begin()
             } else if sql.eq_ignore_ascii_case("COMMIT") {
                 self.end(Transaction::commit)
@@ -382,24 +444,25 @@ impl<'a> Shell<'a> {
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         let (params, reader) = (HashMap::new(), &self.store.reader);
         let write = |db: &Database| interrupt::writing(db, || db.execute(sql, &params));
-        match (&self.transaction, &self.store.writer) {
-            (Some(tx), Some(db)) => interrupt::writing(db, || tx.execute(sql, &params)),
+        match (&self.state, &self.store.writer) {
+            (State::Transaction(tx), Some(db)) => {
+                interrupt::writing(db, || tx.execute(sql, &params))
+            }
             (_, Some(db)) if !contextdb::read_session_answers(sql) => write(db),
-            (_, writer) => match interrupt::reading(reader, || reader.execute(sql, &params)) {
-                Err(Error::ReadOnlySession) => {
-                    write(writer.as_ref().ok_or(Error::ReadOnlySession)?)
-                }
-                answer => answer,
-            },
+            _ => interrupt::reading(reader, || reader.execute(sql, &params)),
         }
     }
     fn begin(&mut self) -> Result<io::Result<()>> {
         let db = self.store.writer.as_ref().ok_or(Error::ReadOnlySession)?;
-        if self.transaction.is_none() {
-            self.transaction = Some(db.transaction()?);
-        } else {
-            self.output
-                .warning("there is already a transaction in progress");
+        match self.state {
+            State::Idle => self.state = State::Transaction(Box::new(db.transaction()?)),
+            State::Transaction(_) => self
+                .output
+                .warning("there is already a transaction in progress"),
+            State::Cursor { .. } => {
+                let why = "a cursor is open and reads committed data only; CLOSE it first";
+                return self.refuse("cursor_transaction_active", why);
+            }
         }
         Ok(self.output.rows_affected(0))
     }
@@ -407,11 +470,72 @@ impl<'a> Shell<'a> {
         if self.store.writer.is_none() {
             return Err(Error::ReadOnlySession);
         }
-        if let Some(tx) = self.transaction.take() {
-            how(tx)?;
-        } else {
-            self.output.warning("there is no transaction in progress");
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::Transaction(tx) => how(*tx)?,
+            other => {
+                self.state = other;
+                self.output.warning("there is no transaction in progress");
+            }
         }
         Ok(self.output.rows_affected(0))
     }
+}
+/// The words at the front of a statement, read as PostgreSQL reads them: `--` and nested
+/// `/* */` comments are skipped, a bare word is folded to ASCII lower case, and a quoted
+/// identifier keeps its text, `""` read as one quote, inside its quotes so it is never a keyword.
+/// An empty quoted identifier, an unclosed quote and an unclosed comment are syntax errors.
+/// The rest of the statement is left in place and unread.
+struct Words<'a>(&'a str);
+impl Iterator for Words<'_> {
+    type Item = Result<String>;
+    fn next(&mut self) -> Option<Result<String>> {
+        let s = loop {
+            let s = self.0.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(line) = s.strip_prefix("--") {
+                self.0 = line.find(['\n', '\r']).map_or("", |at| &line[at..]);
+            } else if s.starts_with("/*") {
+                let Some(end) = comment_end(s) else {
+                    return Some(Err(Error::ParseError("unterminated /* comment".into())));
+                };
+                self.0 = &s[end..];
+            } else {
+                break s;
+            }
+        };
+        if let Some(mut rest) = s.strip_prefix('"') {
+            let mut word = String::from('"');
+            loop {
+                let Some((part, after)) = rest.split_once('"') else {
+                    let what = "unterminated quoted identifier";
+                    return Some(Err(Error::ParseError(what.into())));
+                };
+                word.push_str(part);
+                let Some(more) = after.strip_prefix('"') else {
+                    rest = after;
+                    break;
+                };
+                (word, rest) = (word + "\"", more);
+            }
+            self.0 = rest;
+            if word.len() == 1 {
+                let what = "zero-length delimited identifier";
+                return Some(Err(Error::ParseError(what.into())));
+            }
+            return Some(Ok(word + "\""));
+        }
+        let end = s.char_indices().find(|&(at, c)| {
+            c.is_ascii_whitespace()
+                || c == '"'
+                || s[at..].starts_with("--")
+                || s[at..].starts_with("/*")
+        });
+        let (word, rest) = s.split_at(end.map_or(s.len(), |(at, _)| at));
+        self.0 = rest;
+        (!word.is_empty()).then(|| Ok(word.to_ascii_lowercase()))
+    }
+}
+/// The name a word gives: a quoted identifier without its quotes.
+fn identifier(word: &str) -> &str {
+    let quoted = word.strip_prefix('"').and_then(|w| w.strip_suffix('"'));
+    quoted.unwrap_or(word)
 }

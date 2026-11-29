@@ -1,5 +1,5 @@
 //! reader: bounded sessions over the newest committed view, from a file or a live writer.
-//! Sessions own their memory budget and never write to the store.
+//! Sessions own their memory budget and their store's views, and never write to the store.
 
 use crate::settings::StatementStatisticsLimit;
 use std::collections::{BTreeSet, HashMap};
@@ -14,22 +14,55 @@ use crate::sql::plan::KeptPlans;
 use crate::system::locked;
 mod channel;
 mod cursor;
-pub(crate) use channel::Channel;
 pub use channel::{
     CancellationListener, OwnerReadCancellation, OwnerRequestHandler, request_owner,
 };
-pub use cursor::{Cursor, Snapshot};
+pub(crate) use channel::{
+    Channel, Draining, Retirements, Unstarted, defer, listening_here, retiring_here,
+};
+pub use cursor::Cursor;
 
 use crate::memory::Budget;
 use crate::query::{self, QueryResult};
 pub use crate::query::{ReadLimits, ReadPhase, ReadProgress, ReadProgressObserver};
 use crate::schema::Catalog;
 use crate::sql::{Effect, Plan};
-use crate::store::{Cell, Key, Read, ReadStore, View, Viewing, WrapStorage, maps};
+use crate::store::{Cell, Health, Key, Read, ReadStore, View, Viewing, WrapStorage, maps};
 use crate::system::{self, Clock};
 use crate::types::{
     ContextId, Error, Principal, Result, ScopeLabel, TableMeta, TxId, Value, typed,
 };
+
+/// The one way a session's answer reaches its caller. Once the call acquired `view`, an
+/// erasure since then refuses whatever it built, an error included: a newer commit still owed
+/// its purge's publication (a sweep that failed), or `view`'s own protection emptied (a sweep
+/// that finished). With no view acquired, `result` is returned as it is. A session opened
+/// through a writer whose store has failed refuses as that writer does.
+pub(crate) fn handoff<T>(
+    (store, writer): (&ReadStore, Option<&Health>),
+    view: Option<&View>,
+    result: Result<T>,
+) -> Result<T> {
+    if let Some(view) = view {
+        published((store, writer), view)?;
+    }
+    query::handed(result, view)
+}
+
+/// `StoreIo` when the writer a session was opened through has failed, and
+/// `AuthoritativeErasure` when a commit after `view`'s still owes its purge's publication.
+/// Only a later commit is read, so a store nobody wrote to since costs no second moment.
+fn published((store, writer): (&ReadStore, Option<&Health>), view: &View) -> Result<()> {
+    writer.map_or(Ok(()), Health::valid)?;
+    if !store.past(view)? {
+        return Ok(());
+    }
+    let newest = store.view()?;
+    if newest.commit() > view.commit() && newest.publication_owed()? {
+        return Err(Error::AuthoritativeErasure);
+    }
+    Ok(())
+}
 
 /// Options for a file reader. Start from the default and assign the fields to change.
 #[derive(Clone, Default)]
@@ -113,8 +146,13 @@ pub struct ReadSession {
     plans: KeptPlans,
     /// Its own record when opened by path; the writer's when opened through it.
     statements: Arc<Statements>,
-    store: ReadStore,
-    owner: Option<Weak<Open>>,
+    store: Arc<ReadStore>,
+    /// Through a writer, its delivery registry and whether it was opened without code, for
+    /// `event_bus_status` alone.
+    live: Option<(Weak<crate::events::Deliveries>, bool)>,
+    /// Through a writer, whether its store can still be read: a session opened through a
+    /// handle refuses as the handle does until it is reopened.
+    writer: Option<Health>,
     budget: Budget,
     clock: Arc<dyn Clock>,
     catalog: Mutex<Option<(TxId, Arc<Catalog>)>>,
@@ -155,8 +193,12 @@ impl ReadSession {
     /// `StoreMissing` if absent; `StoreCorrupted` on damaged records; `StoreIo` on file
     /// failures; `MemoryBudgetExceeded` when the separate opening caches cannot fit.
     pub fn open_with_options(path: impl AsRef<Path>, options: ReadSessionOptions) -> Result<Self> {
-        query::limit("cache_share", options.limits.cache_share.unwrap_or(0), 100)?;
-        let limit = crate::settings::limit(options.limits.memory);
+        query::limit(
+            "cache_share",
+            options.limits.cache_share.unwrap_or(0),
+            Some(100),
+        )?;
+        let limit = options.limits.memory;
         let cache = crate::store::cache_under(limit, options.limits.cache_share);
         crate::memory::admit(limit, crate::memory::account(limit, cache, maps(None)))?;
         let budget = Budget::new(limit)?;
@@ -169,17 +211,23 @@ impl ReadSession {
         Ok(Self {
             plans: KeptPlans::new(&budget, budget.limit())?,
             statements: Arc::new(Statements::new(&budget, None)),
-            store,
+            store: Arc::new(store),
             budget,
             limits: options.limits,
             clock: options.clock.unwrap_or_else(system::machine_clock),
+            // A path open has no handle to inherit from: unrestricted, it is the store's
+            // administrator for reads.
             reader: query::Reader {
+                admin: options.contexts.is_none()
+                    && options.scope_labels.is_none()
+                    && options.principal.is_none(),
                 contexts: options.contexts.map(Arc::new),
                 scope_labels: options.scope_labels.map(Arc::new),
                 principal: options.principal.map(Arc::new),
             },
             observer: options.observer,
-            owner: None,
+            live: None,
+            writer: None,
             catalog: Mutex::new(None),
             stop: Arc::new(AtomicU64::new(0)),
             moment: None,
@@ -193,14 +241,18 @@ impl ReadSession {
     ) -> Result<Self> {
         let mut session = Self::open_with_options(path, options)?;
         session.reader = reader;
-        session.owner = Some(Arc::downgrade(open));
+        session.live = Some((Arc::downgrade(&open.deliveries), open.triggers.without_code));
+        session.writer = Some(open.store.health());
         session.statements = open.statements.clone();
         Ok(session)
     }
     /// This session, answering every later row, declaration and version read from the newest
-    /// commit now; `export_snapshot` still takes its own.
+    /// commit now, or from the moment an earlier call took; `export_snapshot` still takes its
+    /// own.
     pub fn into_one_moment(mut self) -> Result<Self> {
-        self.moment = Some(self.newest()?);
+        if self.moment.is_none() {
+            self.moment = Some(self.newest()?);
+        }
         Ok(self)
     }
     /// Runs a read-only statement. A limit refusal or cancellation leaves this session usable.
@@ -231,7 +283,7 @@ impl ReadSession {
             parsing.grow(crate::sql::planning(sql))?;
             self.admit(&plan, None)?;
             let mut core = self.newest()?;
-            let (view, catalog) = core.newest(&self.store, &self.budget)?;
+            let (view, catalog) = core.newest(&*self.store, &self.budget)?;
             let view = &*seen.insert(view);
             self.admit(&plan, Some(&catalog))?;
             let now = system::now_millis(&*self.clock);
@@ -247,7 +299,7 @@ impl ReadSession {
         })();
         let result = work.finish(result);
         self.statements.ran(form.as_deref(), &work, 0);
-        query::handed(result, seen.as_ref())
+        handoff((&self.store, self.writer.as_ref()), seen.as_ref(), result)
     }
     /// Copies the newest committed view through the existing purge-fenced exporter.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
@@ -265,24 +317,12 @@ impl ReadSession {
     /// Stored event declarations and queue counts; the owner's live counters when it is running.
     pub fn event_bus_status(&self) -> Result<crate::Owned<crate::events::EventBusStatus>> {
         admin(&self.reader, Some("event_bus_status"))?;
-        let (view, catalog) = self.newest()?.newest(&self.store, &self.budget)?;
-        let all = match self.owner.as_ref().and_then(Weak::upgrade) {
-            Some(open) => {
-                let cron = open.triggers.cron_names();
-                open.deliveries
-                    .status(&view, &catalog, &self.budget, true, &cron)?
-            }
-            None => {
-                let cron = std::collections::BTreeSet::new();
-                crate::events::Deliveries::default().status(
-                    &view,
-                    &catalog,
-                    &self.budget,
-                    false,
-                    &cron,
-                )?
-            }
-        };
+        let (view, catalog) = self.newest()?.newest(&*self.store, &self.budget)?;
+        // The writer's registry is held for this one call, which runs no host code.
+        let live = self.live.as_ref();
+        let live = live.and_then(|(deliveries, bare)| Some((deliveries.upgrade()?, (true, *bare))));
+        let (deliveries, live) = live.unwrap_or_default();
+        let all = deliveries.status(&view, &catalog, &self.budget, live)?;
         self.fits(all.text_bytes())?;
         Ok(all)
     }
@@ -355,8 +395,9 @@ impl ReadSession {
     /// with its row rule's refusal.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
-        let (view, catalog) = self.newest()?.newest(&self.store, &self.budget)?;
-        row_versions(&view, &catalog, &self.reader, &self.budget, (table, key, n))
+        let (view, catalog) = self.newest()?.newest(&*self.store, &self.budget)?;
+        let versions = row_versions(&view, &catalog, &self.reader, &self.budget, (table, key, n));
+        handoff((&self.store, self.writer.as_ref()), Some(&view), versions)
     }
     /// The newest declaration, as executable SQL.
     ///
@@ -402,16 +443,9 @@ impl ReadSession {
         if let Some(core) = &self.moment {
             return Ok(core.clone());
         }
-        if let Some(open) = self.owner.as_ref().and_then(Weak::upgrade) {
-            let (view, catalog) = open.newest()?;
-            return Ok(Core {
-                commit: view.commit(),
-                catalog,
-                view: Some(view),
-            });
-        }
+        self.writer.as_ref().map_or(Ok(()), Health::valid)?;
         let view = self.store.view_on(self.budget.standing(), false)?;
-        if let Some(limit) = view.setting(StatementStatisticsLimit as usize)? {
+        if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
             self.statements.set_limit(limit);
         }
         Core::load(view, &mut locked(&self.catalog), &self.budget)

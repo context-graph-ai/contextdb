@@ -1,9 +1,15 @@
 //! Four listeners serve many processes, independently of the writer's commits.
 pub mod channel_support;
 mod support;
-use channel_support::{NAMESPACE, PAYLOAD, assert_kind, request};
+use channel_support::{Hook, NAMESPACE, PAYLOAD, answering, assert_kind, hook, request};
 use contextdb::Error::QueryCanceled;
+use contextdb::{CloseError, Database, Error, RequestConnection};
 use contextdb::{DatabaseOpenOptions, ReadLimits, ReadSession, request_owner};
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 use support::Child;
 #[test]
 fn a_request_is_answered_between_two_processes() {
@@ -29,6 +35,30 @@ fn a_request_is_answered_between_two_processes() {
                     request(&role.folder, PAYLOAD).unwrap();
                 }
                 support::say("hundredth");
+            }
+            "ask" | "ask-then-write" => {
+                support::say(match request(&role.folder, b"ask") {
+                    Ok(answer) => String::from_utf8(answer).unwrap(),
+                    Err(error) => format!("{error:?}"),
+                });
+                if role.name == "ask-then-write" {
+                    support::close(support::open(&role.folder));
+                    support::say("wrote");
+                }
+            }
+            "release" => {
+                // Told to go, it writes its standard error, a pipe a handler waits on, once the
+                // endpoint's link is gone.
+                support::hear();
+                while role
+                    .folder
+                    .join("writer.channel")
+                    .symlink_metadata()
+                    .is_ok()
+                {
+                    std::thread::yield_now();
+                }
+                std::io::Write::write_all(&mut std::io::stderr(), b"!").unwrap();
             }
             _ => panic!("unknown role"),
         };
@@ -75,6 +105,196 @@ fn a_request_is_answered_between_two_processes() {
     support::assert_rows_are(&reader, 1..=2);
     writer.ask("close", "closed");
     writer.end();
+    drop(reader);
+    connections_are_driven_from_the_handler_its_callbacks_and_a_second_process(&folder);
+}
+/// The connection rows of `a_request_is_answered_between_two_processes`. This process is the
+/// writer; races are driven from the handler, its cancellation callbacks and a second process,
+/// never from a thread of the test's own.
+fn connections_are_driven_from_the_handler_its_callbacks_and_a_second_process(folder: &Path) {
+    const TEST: &str = "a_request_is_answered_between_two_processes";
+    let ask = || {
+        let mut child = Child::start(TEST, "ask", folder);
+        let answer = child.line().unwrap();
+        child.end();
+        answer
+    };
+    let db = support::open(folder);
+    // Disconnect, then reconnect at once.
+    db.serve_requests(NAMESPACE, answering("first"))
+        .unwrap()
+        .disconnect();
+    assert_eq!(ask(), "OwnerNotRunning");
+    let connected = db.serve_requests(NAMESPACE, answering("second")).unwrap();
+    assert_eq!(ask(), "second");
+    connected.disconnect();
+    // A disconnect from inside the handler: its own reply is still written.
+    let token = Arc::new(Mutex::new(None::<RequestConnection>));
+    let own = token.clone();
+    let connected = db.serve_requests(
+        NAMESPACE,
+        hook(move |_| {
+            let connection = own.lock().unwrap().take().unwrap();
+            connection.disconnect();
+            Ok(b"inside".to_vec())
+        }),
+    );
+    *token.lock().unwrap() = Some(connected.unwrap());
+    assert_eq!(ask(), "inside");
+    assert_eq!(ask(), "OwnerNotRunning");
+    // (R7-1) A start that fails after its listeners are launched, with a handler whose drop
+    // connects again; and (R8-1) an early refusal with that handler as sole owner. Each drop
+    // runs with the slot let go, so the reentrant connection neither deadlocks nor is refused.
+    let reentering = |db: &Database| {
+        let (clone, noted) = (db.clone(), Arc::new(Mutex::new(None)));
+        let dropped = noted.clone();
+        let reenter = move || {
+            *dropped.lock().unwrap() = Some(clone.serve_requests(NAMESPACE, answering("reentered")))
+        };
+        (
+            Arc::new(Hook(|_: &_| Ok(Vec::new()), Some(Box::new(reenter)))),
+            noted,
+        )
+    };
+    let link = folder.join("writer.channel");
+    std::fs::create_dir(&link).unwrap();
+    let (handler, noted) = reentering(&db);
+    assert!(matches!(
+        db.serve_requests(NAMESPACE, handler),
+        Err(Error::StoreIo { .. })
+    ));
+    assert!(matches!(
+        noted.lock().unwrap().take(),
+        Some(Err(Error::StoreIo { .. }))
+    ));
+    std::fs::remove_dir(&link).unwrap();
+    let connected = db.serve_requests(NAMESPACE, answering("after")).unwrap();
+    assert_eq!(ask(), "after");
+    connected.disconnect();
+    let (handler, noted) = reentering(&db);
+    let oversized = "x".repeat(65536);
+    let refused = db.serve_requests(&oversized, handler);
+    assert!(matches!(refused, Err(Error::OwnerLimitExceeded)));
+    let connected = noted.lock().unwrap().take().unwrap().unwrap();
+    assert_eq!(ask(), "reentered");
+    connected.disconnect();
+    // (R3-4, R4-5) Cancellation callbacks run during the drain, with no lock held: one connects
+    // a new handler, one closes another clone and is told `StillHeld`, and a panicking one
+    // leaves the rest running. The drain still ends, so a later close returns `Ok`.
+    let (served, closed) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+    let listeners = Arc::new(Mutex::new(Vec::new()));
+    let (clone, other) = (db.clone(), Arc::new(Mutex::new(Some(db.clone()))));
+    let (rebound, noted, kept) = (served.clone(), closed.clone(), listeners.clone());
+    let connected = db.serve_requests(
+        NAMESPACE,
+        hook(move |cancel| {
+            let (clone, rebound) = (clone.clone(), rebound.clone());
+            let (other, noted) = (other.clone(), noted.clone());
+            let mut kept = kept.lock().unwrap();
+            kept.push(cancel.tell_on_cancel(|| panic!("the first callback panics"))?);
+            kept.push(cancel.tell_on_cancel(move || {
+                let reconnected = clone.serve_requests(NAMESPACE, answering("rebound"));
+                *rebound.lock().unwrap() = Some(reconnected);
+            })?);
+            kept.push(cancel.tell_on_cancel(move || {
+                let db = other.lock().unwrap().take().unwrap();
+                *noted.lock().unwrap() = Some(matches!(db.close(), Err(CloseError::StillHeld(_))));
+            })?);
+            Ok(b"armed".to_vec())
+        }),
+    );
+    assert_eq!(ask(), "armed");
+    connected.unwrap().disconnect();
+    assert_eq!(closed.lock().unwrap().take(), Some(true));
+    listeners.lock().unwrap().clear();
+    let rebound = served.lock().unwrap().take().unwrap().unwrap();
+    assert_eq!(ask(), "rebound");
+    rebound.disconnect();
+    support::close(db);
+    // (R4-5) A close racing a handler that disconnected itself returns only after the handler
+    // has returned and its reply is written.
+    let db = support::open(folder);
+    let (pipe, release) = std::io::pipe().unwrap();
+    let (told, disconnected) = mpsc::channel();
+    let (token, returned) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+    let (own, done, pipe) = (token.clone(), returned.clone(), Mutex::new(pipe));
+    let connected = db.serve_requests(
+        NAMESPACE,
+        hook(move |_| {
+            let connection: RequestConnection = own.lock().unwrap().take().unwrap();
+            connection.disconnect();
+            told.send(()).unwrap();
+            pipe.lock().unwrap().read_exact(&mut [0]).unwrap();
+            done.store(true, SeqCst);
+            Ok(b"late".to_vec())
+        }),
+    );
+    *token.lock().unwrap() = Some(connected.unwrap());
+    let mut releaser = Child::start_holding(TEST, "release", folder, release.into());
+    let mut asker = Child::start(TEST, "ask-then-write", folder);
+    disconnected.recv().unwrap();
+    releaser.tell("go");
+    support::close(db);
+    assert!(
+        returned.load(SeqCst),
+        "close returned before the handler did"
+    );
+    asker.expect("late");
+    asker.expect("wrote");
+    asker.end();
+    releaser.end();
+    // (R6-2) An external disconnect while the handler drops the last handle: the teardown is
+    // left to the disconnect, which runs it once the listener has gone.
+    let db = support::open(folder);
+    let (pipe, release) = std::io::pipe().unwrap();
+    let (told, entered) = mpsc::channel();
+    let (keep, pipe) = (Mutex::new(Some(db.clone())), Mutex::new(pipe));
+    let connected = db.serve_requests(
+        NAMESPACE,
+        hook(move |_| {
+            told.send(()).unwrap();
+            pipe.lock().unwrap().read_exact(&mut [0]).unwrap();
+            let last = keep.lock().unwrap().take();
+            drop(last);
+            Ok(b"kept".to_vec())
+        }),
+    );
+    let connected = connected.unwrap();
+    drop(db);
+    let mut releaser = Child::start_holding(TEST, "release", folder, release.into());
+    let mut asker = Child::start(TEST, "ask-then-write", folder);
+    entered.recv().unwrap();
+    releaser.tell("go");
+    connected.disconnect();
+    asker.expect("kept");
+    asker.expect("wrote");
+    asker.end();
+    releaser.end();
+    // (R5-2) The handler drops the last handle, once after disconnecting itself and once still
+    // connected: the teardown runs on its listener after the reply.
+    for disconnecting in [true, false] {
+        let db = support::open(folder);
+        let state = Arc::new(Mutex::new(None::<(Database, Option<RequestConnection>)>));
+        let mine = state.clone();
+        let connected = db.serve_requests(
+            NAMESPACE,
+            hook(move |_| {
+                let (last, connection) = mine.lock().unwrap().take().unwrap();
+                if let Some(connection) = connection {
+                    connection.disconnect();
+                }
+                drop(last);
+                Ok(b"alone".to_vec())
+            }),
+        );
+        let connected = connected.unwrap();
+        *state.lock().unwrap() = Some((db, disconnecting.then_some(connected)));
+        drop(state);
+        let mut asker = Child::start(TEST, "ask-then-write", folder);
+        asker.expect("alone");
+        asker.expect("wrote");
+        asker.end();
+    }
 }
 #[test]
 fn each_way_a_request_fails_has_its_kind() {
@@ -99,7 +319,7 @@ fn each_way_a_request_fails_has_its_kind() {
             }
             "deadline" => {
                 let limits = ReadLimits {
-                    active_ms: 10,
+                    active: Some(Duration::from_millis(10)),
                     ..ReadLimits::default()
                 };
                 let answer = request_owner(&role.folder, NAMESPACE, b"hold", &limits);
@@ -136,12 +356,12 @@ fn each_way_a_request_fails_has_its_kind() {
     let mut writer = Child::start(TEST, "writer", &folder);
     writer.expect("serving");
     let small_answer = ReadLimits {
-        result_bytes: 8,
-        active_ms: u64::MAX,
+        result_bytes: Some(8),
+        active: None,
         ..ReadLimits::default()
     };
     let small_request = ReadLimits {
-        memory: 1,
+        memory: Some(1),
         ..ReadLimits::default()
     };
     let reader = contextdb::ReadSession::open(&folder, ReadLimits::default()).unwrap();
@@ -163,7 +383,7 @@ fn each_way_a_request_fails_has_its_kind() {
     }
     // A deadline that has passed before the owner could serve the request is a timeout, not a hang.
     let expired = ReadLimits {
-        active_ms: 0,
+        active: Some(Duration::ZERO),
         ..ReadLimits::default()
     };
     let late = request_owner(&folder, NAMESPACE, b"answer", &expired);
@@ -179,7 +399,7 @@ fn each_way_a_request_fails_has_its_kind() {
     writer.ask("tight", "ready");
     for bytes in [[0; 512].as_slice(), b"huge"] {
         let limits = ReadLimits {
-            result_bytes: 0,
+            result_bytes: Some(0),
             ..ReadLimits::default()
         };
         let error = request_owner(&folder, NAMESPACE, bytes, &limits).unwrap_err();
@@ -393,7 +613,7 @@ fn a_reader_is_never_answered_by_the_writer_of_another_store() {
     options.channel_dir = Some(support::folder("shared"));
     let [first, second] = folders.each_ref().map(|folder| {
         let db = support::open_with(folder, options.clone()).unwrap();
-        channel_support::register(&db).unwrap();
+        let _connected = channel_support::register(&db).unwrap();
         db
     });
     assert!(

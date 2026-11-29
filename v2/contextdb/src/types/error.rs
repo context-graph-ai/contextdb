@@ -20,18 +20,15 @@ pub enum Error {
     PlanError(String),
     /// Transactional triggers support INSERT and UPDATE only.
     TriggerEventUnsupported,
-    /// No stored trigger has this name.
-    TriggerNotDeclared { trigger_name: String },
     /// No stored sink has this name.
     SinkNotDeclared { sink_name: String },
     /// A principal-scoped handle cannot register another principal.
     SinkPrincipalMismatch,
-    /// This open already has a callback registered for the trigger.
-    TriggerAlreadyRegistered { trigger_name: String },
-    /// A firing trigger has no host callback; nothing of the transaction commits.
-    TriggerCallbackMissing { trigger_name: String },
-    /// A write to a table whose declared trigger has no callback registered yet.
-    EngineNotInitialized { operation: String },
+    /// The stored trigger or schedule `declaration` has no code named `code` in this open: an
+    /// open that gave none of a saved one's code, a `CREATE TRIGGER` or `CREATE SCHEDULE` whose
+    /// code was not given at open, or, opened with `DatabaseOpenOptions::without_code`, a write
+    /// to a table one of whose triggers has no code. Nothing changes.
+    CallbackMissing { declaration: String, code: String },
     /// Callback writes exceeded the carried cascade bound; nothing commits.
     TriggerCascadeDepthExceeded { trigger_name: String, depth: u32 },
     /// A host callback panicked; nothing of its transaction commits.
@@ -39,12 +36,14 @@ pub enum Error {
         trigger_name: String,
         reason: String,
     },
-    /// A callback handle was used outside its active thread, or a write waited past
-    /// `callback_wait` behind a trigger's callback.
+    /// A write waited past `callback_wait` behind a trigger's callback.
     CallbackActive { operation: String },
     /// A callback asked for what it may not do while it runs: a control operation, `SET`,
     /// `DROP TRIGGER`, a `PURGE` in a sink, or a write behind a schedule's callback.
     CallbackReentry { operation: String },
+    /// A maintenance cycle panicked: `reason` is what the panic said. The commits it made
+    /// before stand, and the next cycle goes on from them.
+    MaintenanceFailed { reason: String },
     /// Fail-loud schedules refuse multiple due ticks after consuming them.
     MissedTicksExceeded { ticks: u32, policy: String },
     /// The statement names a table that is not declared. Carries the bare table name. Returned
@@ -114,8 +113,6 @@ pub enum Error {
     /// was committed; run the whole transaction again. Only a transaction that was open across
     /// another commit can meet this.
     ConditionalUpdateConflict { count: u64 },
-    /// A call was made on a `Database` after its `close`.
-    DatabaseClosed,
     /// No writer is listening at this store.
     OwnerNotRunning,
     /// The writer is closing.
@@ -133,12 +130,8 @@ pub enum Error {
     AuthoritativeErasure,
     /// Erasure cannot be staged in an explicit transaction.
     PurgeRequiresStandaloneExecution,
-    /// Fetch was called after explicit close or a terminal refusal.
-    CursorClosed,
     /// Only SELECT statements can be opened as cursors.
     CursorInvalidStatement,
-    /// A held moment was supplied to a different store.
-    SnapshotMismatch,
     /// A bounded read would exceed this declared ceiling; the session stays usable.
     /// `field` is `"work"`, `"result_rows"` or `"result_bytes"`; `limit` is its ceiling.
     ReadLimitExceeded { field: &'static str, limit: u64 },
@@ -149,6 +142,9 @@ pub enum Error {
     StoreMissing { path: PathBuf },
     /// A writer open's deadline passed while another writer holds the store.
     DatabaseLocked { path: PathBuf },
+    /// This process already writes the store, and the open gave neither a deadline nor a
+    /// cancel to wait with: `Database::clone` gives a second handle.
+    DatabaseOpenInThisProcess { path: PathBuf },
     /// A writer open's deadline passed while readers hold the store.
     HeldByReaders { path: PathBuf },
     /// The caller cancelled its writer open while a writer holds the store.
@@ -361,21 +357,17 @@ impl fmt::Display for Error {
                 "{ticks} missed ticks exceeded schedule policy '{policy}'"
             ),
             Error::ParseError(detail) => write!(f, "parse error: {detail}"),
-            Error::TriggerNotDeclared { trigger_name } => {
-                write!(f, "trigger not declared: {trigger_name}; declare it with CREATE TRIGGER")
-            }
+            Error::MaintenanceFailed { reason } => write!(f, "maintenance failed: {reason}"),
             Error::SinkNotDeclared { sink_name } => write!(f, "sink not declared: {sink_name}; declare it with CREATE SINK"),
             Error::SinkPrincipalMismatch => write!(
                 f,
                 "principal-scoped handles cannot register sinks for another principal"
             ),
-            Error::TriggerAlreadyRegistered { trigger_name } => {
-                write!(f, "trigger callback already registered: {trigger_name}")
-            }
-            Error::TriggerCallbackMissing { trigger_name } => {
-                write!(f, "trigger callback missing: {trigger_name}; register it with register_transactional_trigger_callback")
-            }
-            Error::EngineNotInitialized { operation } => write!(f, "engine not initialized: {operation}"),
+            Error::CallbackMissing { declaration, code } => write!(
+                f,
+                "`{declaration}` has no code `{code}` in this process; its code lives in the \
+                 program that owns the store, which names it in its open options"
+            ),
             Error::TriggerCascadeDepthExceeded {
                 trigger_name,
                 depth,
@@ -447,16 +439,16 @@ impl fmt::Display for Error {
                 f,
                 "conditional update conflict: {count} staged update(s) no longer matched at commit; read the rows again and retry"
             ),
-            Error::CursorClosed => f.write_str("the cursor is closed; open a new one"),
             Error::CursorInvalidStatement => {
                 f.write_str("only a SELECT reads through a cursor; run this statement with execute")
             }
-            Error::SnapshotMismatch => f.write_str("the snapshot belongs to another store; take one from this store"),
             Error::ReadLimitExceeded { field, limit } => {
-                write!(f, "read limit {field} exceeded ({limit}); raise ReadLimits::{field}")
+                // A time limit is told in milliseconds; its field is the `Duration` without `_ms`.
+                let named = field.trim_end_matches("_ms");
+                write!(f, "read limit {field} exceeded ({limit}); raise ReadLimits::{named}")
             }
             Error::QueryCanceled { statement_timeout } => f.write_str(if *statement_timeout {
-                "57014: canceling statement due to statement timeout (statement_timeout); raise ReadLimits::active_ms"
+                "57014: canceling statement due to statement timeout (statement_timeout); raise ReadLimits::active"
             } else {
                 "57014: canceling statement due to user request"
             }),
@@ -467,7 +459,6 @@ impl fmt::Display for Error {
                 f.write_str("owner_limit_exceeded: request or answer is too large; ask for less or raise ReadLimits::result_bytes")
             }
             Error::OwnerDisconnected => f.write_str("owner_disconnected: the connection ended; ask again"),
-            Error::DatabaseClosed => f.write_str("database handle is closed; open the store again"),
             Error::AuthoritativeErasure => {
                 f.write_str("authoritative erasure invalidated this read; run it again")
             }
@@ -486,6 +477,12 @@ impl fmt::Display for Error {
             Error::DatabaseLocked { path } => write!(
                 f,
                 "a writer holds the store at {}; open a read session to read",
+                path.display()
+            ),
+            Error::DatabaseOpenInThisProcess { path } => write!(
+                f,
+                "this process already writes the store at {}; clone its handle, or give a \
+                 deadline or a cancel to wait for it to close",
                 path.display()
             ),
             Error::HeldByReaders { path } => write!(

@@ -53,14 +53,16 @@ pub struct RouteStatus {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ScheduleStatus {
     pub name: String,
-    pub callback_registered: bool,
-    /// The last failure of a tick that ended no cycle: a callback not registered.
-    pub last_error: Option<String>,
+    /// True when the writer was opened without code: no due tick is run, advanced or marked
+    /// missed until the program that owns the store's code opens it.
+    pub paused: bool,
 }
 /// One committed snapshot of declared events, sinks and routes.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EventBusStatus {
-    /// False for readers: handler registration and live delivery counters are unavailable.
+    /// True when the counts are the running writer's: on a writer handle, or on a session opened
+    /// through a writer that is still open. False when they are read from the store, where
+    /// connected code and live delivery counters are unavailable.
     pub live: bool,
     pub event_types: Vec<EventTypeStatus>,
     pub sinks: Vec<SinkStatus>,
@@ -73,7 +75,7 @@ impl EventBusStatus {
         let types = (self.event_types.iter()).flat_map(|e| [&e.name, &e.trigger, &e.table]);
         let sinks = (self.sinks.iter()).flat_map(|s| [&s.name, &s.sink_type]);
         let routes = (self.routes.iter()).flat_map(|r| [&r.name, &r.event_type, &r.sink]);
-        let schedules = (self.schedules.iter()).flat_map(|s| s.last_error.iter().chain([&s.name]));
+        let schedules = self.schedules.iter().map(|s| &s.name);
         let all = types.chain(sinks).chain(routes).chain(schedules);
         all.map(String::len).sum()
     }
@@ -154,7 +156,7 @@ pub(crate) fn write_audit(
     if entries.is_empty() {
         return Ok(());
     }
-    let head = changes.base().moment.number(LAST_AUDIT)?;
+    let head = changes.base().number(LAST_AUDIT)?;
     for (number, &(name, depth, rows)) in (head..).zip(entries) {
         let deep = TriggerAuditStatus::DepthExceeded;
         let status = if depth > CASCADE_DEPTH_CAP {

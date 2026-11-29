@@ -12,7 +12,7 @@ fn a_cursor_page_reads_its_own_rows() {
         support::declare(&db);
         support::insert_together(&db, 1..=40);
         let mut limits = contextdb::ReadLimits::default();
-        (limits.result_rows, limits.cursor_page_rows, limits.work) = (2, 1, 3);
+        (limits.result_rows, limits.cursor_page_rows, limits.work) = (Some(2), 1, Some(3));
         let session = support::read_session(&db, &folder, file, limits.clone()).unwrap();
         // Large rows are for the byte count below, which only the session in this process
         // takes; a file session's rows are small.
@@ -70,7 +70,7 @@ fn a_cursor_page_reads_its_own_rows() {
             Value::Int64(1),
             "a fetch refused by its limit consumed nothing: the first fetch to succeed gives the first page"
         );
-        early.close().unwrap();
+        drop(early);
         let explained = session
             .open_cursor(&format!("EXPLAIN {sql}"), &q)
             .err()
@@ -112,7 +112,7 @@ fn a_cursor_page_reads_its_own_rows() {
             support::run(&db, &format!("CREATE TABLE {table} (v VECTOR(2))"));
         }
         limits.tables = Some(["a".into(), "c".into()].into());
-        (limits.result_rows, limits.cursor_page_rows) = (1, 1);
+        (limits.result_rows, limits.cursor_page_rows) = (Some(1), 1);
         let only = support::read_session(&db, &folder, file, limits).unwrap();
         for sql in [
             "SHOW VECTOR_INDEXES",
@@ -203,10 +203,10 @@ fn a_cursors_pages_carry_their_own_charge() {
                     "{who}: the five rows still held (two in pages, three not yet fetched) were \
                      uncharged when one page was drained and dropped"
                 );
-                cursor.close().unwrap();
+                drop(cursor);
                 assert!(
                     used() - base >= 2 * BODY,
-                    "{who}: the pages still held were uncharged when their cursor closed"
+                    "{who}: the pages still held were uncharged when their cursor was dropped"
                 );
                 for at in [0, 2] {
                     assert!(
@@ -223,8 +223,8 @@ fn a_cursors_pages_carry_their_own_charge() {
                          kept part of a page's charge after handing the page out"
                     );
                 }
+                drop(cursor);
             }
-            drop(cursor);
             assert_eq!(
                 used(),
                 base,
@@ -381,7 +381,11 @@ fn a_default_cursor_gives_a_hundred_rows_a_page_and_leaves_nothing() {
     let mut c = s.open_cursor(sql, &q).unwrap();
     let pages = [(); 3].map(|()| c.fetch(None).unwrap().rows().len());
     assert_eq!(pages, [100, 1, 0], "default page, then empty");
-    assert!(!c.has_more() && c.close().is_ok() && c.close().is_ok());
+    assert!(!c.has_more());
     assert!(support::listing(&folder.join("readers")).is_empty());
-    assert_eq!(support::memory_used(&s), idle, "a closed cursor gave back");
+    assert_eq!(
+        support::memory_used(&s),
+        idle,
+        "a finished cursor gave back"
+    );
 }

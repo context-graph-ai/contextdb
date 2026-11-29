@@ -106,7 +106,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
                 );
                 Ok(())
             };
-            db.close()?;
+            db.close().map_err(contextdb::CloseError::into_error)?;
             answer
         }
     };

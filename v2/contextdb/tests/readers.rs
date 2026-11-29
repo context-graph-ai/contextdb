@@ -5,15 +5,47 @@
 mod support;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use contextdb::{DatabaseOpenOptions, Error, ReadSession, Value, params};
+use contextdb::{
+    Clock, Database, DatabaseOpenOptions, Error, ReadProgress, ReadProgressObserver, ReadSession,
+    Value, params,
+};
 
 use support::Child;
 
 /// Enough rows that one scan of the table reads many pages.
 const ROWS: i64 = 2000;
+
+/// A store's clock and a read session's observer. Given a handle, the first clock read on the
+/// test's thread after a statement has completed its work commits `PURGE FROM t` through that
+/// handle and keeps its answer.
+struct PurgeOnClock {
+    test: ThreadId,
+    db: Mutex<Option<Database>>,
+    armed: AtomicBool,
+    purged: Mutex<Option<contextdb::Result<()>>>,
+}
+impl ReadProgressObserver for PurgeOnClock {
+    fn progress(&self, _: ReadProgress) {}
+    fn completed(&self, _: ReadProgress) {
+        let given = self.db.lock().unwrap().is_some();
+        self.armed.store(given, Ordering::SeqCst);
+    }
+}
+impl Clock for PurgeOnClock {
+    fn now(&self) -> SystemTime {
+        if std::thread::current().id() == self.test && self.armed.swap(false, Ordering::SeqCst) {
+            let db = self.db.lock().unwrap().take().unwrap();
+            let purged = db.execute("PURGE FROM t", &params! {}).map(drop);
+            *self.purged.lock().unwrap() = Some(purged);
+        }
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+}
 
 #[test]
 fn a_purge_cuts_off_a_reader_holding_an_older_view() {
@@ -46,49 +78,93 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
     ] {
         let folder = support::folder(&format!("purge-held-reader-{turn}"));
         let armed = Arc::new(AtomicBool::new(false));
+        let purging = Arc::new(PurgeOnClock {
+            test: std::thread::current().id(),
+            db: Mutex::default(),
+            armed: AtomicBool::default(),
+            purged: Mutex::default(),
+        });
         let mut options = DatabaseOpenOptions::default();
+        options.clock = Some(purging.clone());
+        // Armed, the purge's first sync moves the live cursor's file aside and leaves a folder
+        // of its name, so the sweep fails at that name, whatever order it lists the files in,
+        // and never empties the file the cursor holds.
+        let fault = Arc::new(Mutex::new(std::path::PathBuf::new()));
         options.storage = Some(support::storage({
-            let (armed, fault) = (armed.clone(), folder.join("readers/fault"));
+            let (armed, fault, aside) = (armed.clone(), fault.clone(), folder.join("aside"));
             move |call| {
                 if matches!(call, support::Call::Sync) && armed.swap(false, Ordering::SeqCst) {
-                    std::fs::create_dir(&fault).unwrap();
+                    let fault = fault.lock().unwrap();
+                    std::fs::rename(&*fault, &aside).unwrap();
+                    std::fs::create_dir(&*fault).unwrap();
                 }
             }
         }));
         let mut db = support::open_with(&folder, options).unwrap();
         support::declare(&db);
         support::insert_together(&db, 1..=ROWS);
-        let r = db.read_session(Default::default()).unwrap();
+        // The store's clock commits the purge inside the live cursor's first fetch, after its
+        // page is built and before it is handed over; the session sets no time limit.
+        let mut limits = contextdb::ReadLimits::default();
+        (limits.active, limits.cursor_idle, limits.cursor_lifetime) = (None, None, None);
+        let r = db
+            .read_session_with_progress(limits, purging.clone())
+            .unwrap();
+        // Frozen, so that the purge leaves its moment older than the newest commit.
+        let r2 = db.read_session(Default::default()).unwrap();
+        let r2 = r2.into_one_moment().unwrap();
         drop(r.open_cursor("SELECT id FROM t", &params! {}).unwrap()); // records the form
         let idle = support::memory_used(&r);
+        let before = support::listing(&folder.join("readers"));
         let mut cursor = r.open_cursor("SELECT id FROM t", &params! {}).unwrap();
+        let mut own = support::listing(&folder.join("readers"));
+        own.retain(|name| !before.contains(name));
+        assert_eq!(own.len(), 1, "the cursor leaves one file of its own");
+        *fault.lock().unwrap() = folder.join("readers").join(&own[0]);
+        let mut frozen = r2.open_cursor("SELECT id FROM t", &params! {}).unwrap();
         assert!(
             cursor.has_more(),
             "a cursor that has produced nothing yet has more to give"
         );
         let (_, mut reader) = support::stopped_halfway(test, "reader", &folder);
         let events = db.subscribe().unwrap();
-        let primary = db.committed_watermark().unwrap().0 + 1;
+        let primary = db.committed_watermark().unwrap().get() + 1;
         armed.store(!turn.is_empty(), Ordering::SeqCst);
-        let result = db.execute("PURGE FROM t", &params! {});
+        *purging.db.lock().unwrap() = Some(db.clone());
+        let erased = |read: contextdb::Result<()>| format!("{:?}", read.unwrap_err());
+        for cursor in [&mut cursor, &mut frozen] {
+            assert_eq!(erased(cursor.fetch(None).map(drop)), "AuthoritativeErasure");
+            let page = cursor.fetch(None).unwrap();
+            assert!(page.rows().is_empty() && !cursor.has_more(), "finished");
+        }
+        let result = purging
+            .purged
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the clock purged");
         assert_eq!(result.is_ok(), turn.is_empty());
         assert!(result.is_ok() || matches!(result, Err(Error::StoreIo { .. })));
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
-        for expected in ["AuthoritativeErasure", "CursorClosed"] {
-            let error = cursor.fetch(None).unwrap_err();
-            assert_eq!(format!("{error:?}"), expected);
-            if expected == "CursorClosed" {
-                assert_eq!(error.to_string(), "the cursor is closed; open a new one");
-            }
-        }
         let after = support::memory_used(&r);
         assert!(after <= idle, "a cut-off cursor's charge is released");
+        assert_eq!(
+            erased(r2.execute("SELECT id FROM t", &params! {}).map(drop)),
+            "AuthoritativeErasure"
+        );
+        let versions = r2.row_versions("t", &[Value::Int64(1)], 4).map(drop);
+        assert_eq!(erased(versions), "AuthoritativeErasure");
+        if turn.is_empty() {
+            // A read with no handoff after it checks the frozen view's own emptied file.
+            let status = r2.event_bus_status().map(drop);
+            assert_eq!(erased(status), "AuthoritativeErasure");
+        }
         let event = events.try_recv().unwrap();
-        assert_eq!(event.lsn.0, primary);
+        assert_eq!(event.lsn.get(), primary);
         assert_eq!(event.row_count, ROWS as usize);
         assert_eq!(event.tables_changed(), ["t"]);
         if !turn.is_empty() {
-            std::fs::rename(folder.join("readers/fault"), folder.join("restored")).unwrap();
+            std::fs::rename(&*fault.lock().unwrap(), folder.join("restored")).unwrap();
         }
         if turn == "open" {
             db = support::reopen(db, &folder);
@@ -104,7 +180,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         reader.tell("go");
         reader.expect("cut off");
         reader.end();
-        drop((cursor, r));
+        drop((cursor, frozen, r, r2));
         assert!(support::listing(&folder.join("readers")).is_empty());
     }
 }
@@ -231,7 +307,8 @@ fn a_row_its_vector_and_its_edge_changed_together_are_read_at_one_moment() {
         &db,
         "CREATE TABLE edges (source_id UUID, target_id UUID, edge_type TEXT)",
     );
-    let kept = db.snapshot().unwrap();
+    let kept = db.read_session(Default::default()).unwrap();
+    let kept = kept.into_one_moment().unwrap();
     let tx = db.transaction().unwrap();
     let moved = params! {"v" => Value::Vector(support::vector(99, 4))};
     tx.execute("UPDATE docs SET v = $v WHERE id = 1", &moved)
@@ -243,12 +320,9 @@ fn a_row_its_vector_and_its_edge_changed_together_are_read_at_one_moment() {
     tx.commit().unwrap();
     let nearest = support::by_mode(None, "EXACT", 1);
     let walk = "SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[e]->(b) COLUMNS (b.id AS b_id))";
-    let at = |sql: &str, moment: Option<&contextdb::Snapshot>| {
+    let at = |sql: &str, moment: Option<&ReadSession>| {
         let q = params! {"q" => support::vector(1, 4)};
-        let read = moment.map_or_else(
-            || db.execute(sql, &q),
-            |m| db.execute_at_snapshot(sql, &q, m),
-        );
+        let read = moment.map_or_else(|| db.execute(sql, &q), |m| m.execute(sql, &q));
         read.unwrap()
     };
     for (moment, kept_row, edges) in [(Some(&kept), true, 0), (None, false, 1)] {
@@ -854,7 +928,10 @@ fn a_new_process_searches_a_built_ivf_at_once() {
         for _ in 0..2 {
             support::say(told(&support::answer(&db, &indexed_ten(), &asked())));
         }
-        support::say(format!("moved {}", support::watermark(&db).0 - before.0));
+        support::say(format!(
+            "moved {}",
+            support::watermark(&db).get() - before.get()
+        ));
         return;
     }
     let test = "a_new_process_searches_a_built_ivf_at_once";

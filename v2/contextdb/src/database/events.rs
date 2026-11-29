@@ -1,184 +1,103 @@
-//! The carried host callback API and its private handle into the committing transaction.
+//! The sinks a handle connects, and the trigger history.
 
-use super::{Database, QueryResult, admin, locked};
-use crate::commit::{Bound, BoundHost};
-use crate::events::{CASCADE_DEPTH_CAP, retained};
-use crate::sql::Effect;
+use super::Database;
+use crate::events::{CASCADE_DEPTH_CAP, Deliveries, retained};
 use crate::store::{AUDIT, LAST_AUDIT, Read};
-use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TriggerContext, Value};
-use std::collections::HashMap;
+use crate::types::{Principal, Result, SinkError, SinkEvent};
 use std::ops::Bound::{Excluded, Included};
-use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-impl Database {
-    /// Registers one declared trigger's host callback. It prepares rows in the firing
-    /// transaction, before final validation; it must not perform external notifications.
-    /// The supplied handle keeps the submitting reader's permissions and works only during
-    /// callback dispatch, on that thread. Its SQL statements use the same transaction. A write
-    /// on another thread waits for it, and past the open's `callback_wait` gets `CallbackActive`.
-    pub fn register_transactional_trigger_callback<F>(&self, name: &str, callback: F) -> Result<()>
-    where
-        F: Fn(&Database, &TriggerContext) -> Result<()> + Send + Sync + 'static,
-    {
-        admin(&self.reader, Some("trigger callbacks"))?;
-        let open = self.opened()?;
-        let _held = open.turn()?;
-        let (_, catalog) = open.newest()?;
-        let hosted = move |host: &BoundHost, context: &TriggerContext| {
-            callback(&Database::bound(host), context)
-        };
-        open.triggers.register(&catalog, name, hosted)
-    }
-
-    /// Registers or replaces a declared sink's external handler. Every attempt uses the
-    /// registering handle's visibility; None inherits its principal. Delivery runs after commit.
-    pub fn register_sink<F>(
+impl<A> Database<A> {
+    /// Connects `deliver` as a declared sink's code, replacing any code connected to it. Every
+    /// attempt uses the connecting handle's visibility; None inherits its principal. Delivery
+    /// runs after commit. The code stays connected until [`SinkConnection::disconnect`] or a
+    /// later connection replaces it; dropping the connection leaves it connected.
+    pub fn connect_sink<F>(
         &self,
         name: &str,
         principal: Option<Principal>,
         deliver: F,
-    ) -> Result<()>
+    ) -> Result<SinkConnection>
     where
         F: Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync + 'static,
     {
         let open = self.opened()?;
         let (_, catalog) = open.newest()?;
         let given = (&*catalog, &open.budget);
-        open.deliveries
-            .register(given, name, &self.reader, principal, deliver)?;
+        let generation =
+            (open.deliveries).register(given, name, &self.inner.reader, principal, deliver)?;
         open.signal.wake();
-        Ok(())
+        Ok(SinkConnection {
+            deliveries: Arc::downgrade(&open.deliveries),
+            sink: name.into(),
+            generation,
+        })
     }
+}
 
-    /// Refuses initialization if any declared trigger lacks its host callback.
-    pub fn complete_initialization(&self) -> Result<()> {
-        admin(&self.reader, Some("trigger callbacks"))?;
-        let open = self.opened()?;
-        let _held = open.turn()?;
-        let (_, catalog) = open.newest()?;
-        open.triggers.complete_initialization(&catalog)
-    }
+/// A sink's connected code, as [`Database::connect_sink`] connected it. It holds nothing of the
+/// store, so it never keeps the store open.
+#[must_use = "dropping the connection leaves the code connected; disconnect it to stop delivery"]
+pub struct SinkConnection {
+    deliveries: Weak<Deliveries>,
+    sink: String,
+    generation: u64,
+}
 
-    /// Lists registered callback names in order; refuses a closed or callback handle.
-    pub fn registered_trigger_callbacks(&self) -> Result<crate::Owned<Vec<String>>> {
-        self.opened()?.triggers.registered(|_| true)
+impl SinkConnection {
+    /// Disconnects the code, unless a later connection has replaced it or the store has closed.
+    /// The sink's queued actions stay, for the next code connected to it.
+    pub fn disconnect(self) {
+        if let Some(deliveries) = self.deliveries.upgrade() {
+            deliveries.disconnect(&self.sink, self.generation);
+        }
     }
+}
+
+impl Database {
+    /// The deepest a trigger's writes may fire triggers again. Initial firings are at depth
+    /// one; a firing beyond the cap refuses the whole commit.
+    pub const TRIGGER_CASCADE_DEPTH_CAP: u32 = CASCADE_DEPTH_CAP;
 
     /// The newest 1,024 firings, oldest first, whatever their age. A refused write's firings
     /// are stored `RolledBack` before its refusal returns, under a `firing_tx` no commit
-    /// carries. Requires an unnarrowed handle.
+    /// carries.
     pub fn trigger_audit_log(&self) -> Result<crate::Owned<Vec<crate::TriggerAuditEntry>>> {
-        admin(&self.reader, Some("trigger_audit_log"))?;
         let open = self.opened()?;
         let (view, _) = open.newest()?;
-        let head = view.moment.number(LAST_AUDIT)?;
-        audit(&open, &view, head.saturating_sub(1024), &|_, _| true)
+        let head = view.number(LAST_AUDIT)?;
+        audit(open, &view, head.saturating_sub(1024), &|_, _| true)
     }
 
     /// The stored firings `keep` admits, oldest first, each inside the retention period by its
     /// stamp. One the retention judged expired never returns, whatever the period or the clock
-    /// later. Requires an unnarrowed handle.
+    /// later.
     pub fn trigger_audit_history(
         &self,
         keep: impl Fn(&crate::TriggerAuditEntry) -> bool,
     ) -> Result<crate::Owned<Vec<crate::TriggerAuditEntry>>> {
-        admin(&self.reader, Some("trigger_audit_history"))?;
         let open = self.opened()?;
         let (view, _) = open.newest()?;
         let now = crate::system::now_millis(&*open.clock);
         let period = open.audit_retention.load(Relaxed);
-        audit(&open, &view, 0, &|stamp, e| {
+        audit(open, &view, 0, &|stamp, e| {
             retained(stamp, now, period) && keep(e)
         })
     }
 
     /// Sets how long a firing stays in the history: seven days on every open, never stored.
-    /// Requires an unnarrowed handle.
     pub fn set_trigger_audit_retention(&self, period: Duration) -> Result<()> {
-        admin(&self.reader, Some("set_trigger_audit_retention"))?;
         let millis = u64::try_from(period.as_millis()).unwrap_or(u64::MAX);
         self.opened()?.audit_retention.store(millis, Relaxed);
         Ok(())
     }
 
-    /// How long a firing stays in the history. Requires an unnarrowed handle.
+    /// How long a firing stays in the history.
     pub fn trigger_audit_retention(&self) -> Result<Duration> {
-        admin(&self.reader, Some("trigger_audit_retention"))?;
         let millis = self.opened()?.audit_retention.load(Relaxed);
         Ok(Duration::from_millis(millis))
-    }
-
-    /// The carried maximum callback depth. Initial firings start at one.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a closed handle, a callback handle or the firing thread during dispatch.
-    pub fn trigger_cascade_depth_cap(&self) -> u32 {
-        self.opened().unwrap_or_else(|error| panic!("{error}"));
-        CASCADE_DEPTH_CAP
-    }
-
-    /// The handle a callback is handed, working only during its dispatch.
-    pub(crate) fn bound(host: &BoundHost) -> Self {
-        Self {
-            open: Mutex::new(None),
-            reader: host.reader.clone(),
-            bound: Some(host.bound.clone()),
-        }
-    }
-
-    pub(super) fn unbound(&self) -> Result<()> {
-        if self.bound.is_some()
-            || locked(&self.open).as_ref().is_some_and(|writer| {
-                writer.open.triggers.firing_here() || crate::commit::active(&writer.open)
-            })
-        {
-            return Err(Error::CallbackReentry {
-                operation: "a database control operation".into(),
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) fn execute_bound(
-        &self,
-        bound: &Bound,
-        sql: &str,
-        params: &HashMap<String, Value>,
-    ) -> Result<QueryResult> {
-        bound.with_staged(|open, staged| {
-            let (plan, parsing, form) = open.plans().planned(sql, &open.budget)?;
-            let refused = plan
-                .admin_only()
-                .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
-            if let Some(operation) = refused {
-                return Err(Error::CallbackReentry {
-                    operation: operation.into(),
-                });
-            }
-            open.observed(sql, || {
-                if matches!(plan.effect(), Effect::Declares) {
-                    open.host(|plugin| plugin.on_ddl(sql))?;
-                }
-                let mark = staged.changes.mark();
-                let generation = open.cancelled.load(std::sync::atomic::Ordering::Relaxed);
-                let result = open.run(
-                    plan,
-                    (sql, parsing, form),
-                    params,
-                    staged,
-                    &self.reader,
-                    generation,
-                );
-                if result.is_err() {
-                    staged.changes.rewind(mark);
-                    staged.partitions.forget();
-                }
-                result
-            })
-        })
     }
 }
 

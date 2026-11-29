@@ -18,9 +18,10 @@ pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
     let period = open.audit_retention.load(Relaxed);
     let mut staged = open.turn()?.begin()?;
     let (view, _) = open.newest()?;
-    let head = view.moment.number(LAST_AUDIT)?;
+    let head = view.number(LAST_AUDIT)?;
     let mut swept = locked(&state.audit_swept);
     let from = [&[AUDIT][..], &swept.to_be_bytes()].concat();
+    let mut next = *swept;
     let (mut judged, mut expired) = (0, 0);
     view.deliveries(
         (Included(&from), Excluded(&[AUDIT + 1])),
@@ -38,15 +39,17 @@ pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
                 crate::events::expire_audit(staged.work().changes, key, logged.then_some(value))?;
                 expired += 1;
             }
-            (judged, *swept) = (judged + 1, number + 1);
+            (judged, next) = (judged + 1, number + 1);
             Ok(judged < 1024)
         },
     )?;
     if judged < 1024 {
-        *swept = 0;
+        next = 0;
     }
     if expired > 0 {
         staged.commit()?;
     }
+    // The prune goes on from a batch only once it has committed.
+    *swept = next;
     Ok(expired)
 }

@@ -1,7 +1,25 @@
 //! Declared settings: one slot, reader and check for every policy.
 use crate::{Error, Result};
 
-pub(crate) type Values = [Option<u64>; 8];
+pub(crate) type Values = [Declared; 8];
+/// What a statement or the store declares for a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Declared {
+    /// Nothing declared, or `DEFAULT`: the setting's default is in force.
+    Default,
+    /// `NONE`: a byte limit with no ceiling.
+    Unlimited,
+    Value(u64),
+}
+impl Declared {
+    /// The number declared, if one was.
+    pub(crate) fn number(self) -> Option<u64> {
+        match self {
+            Declared::Value(n) => Some(n),
+            Declared::Default | Declared::Unlimited => None,
+        }
+    }
+}
 /// Each setting's slot: its row of [`SETTINGS`], and with 3 added the number it is stored at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setting {
@@ -43,9 +61,11 @@ pub(crate) enum Kind {
 use Kind::*;
 const START: u64 = 0.05f64.to_bits();
 const STOP: u64 = 0.02f64.to_bits();
+/// Each setting's statement, kind and default number. The byte limits have no default number:
+/// [`applied`] gives memory a share of the machine and the disk no ceiling.
 pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
-    ("SET MEMORY_LIMIT", Bytes, u64::MAX),
-    ("SET DISK_LIMIT", Bytes, u64::MAX),
+    ("SET MEMORY_LIMIT", Bytes, 0),
+    ("SET DISK_LIMIT", Bytes, 0),
     (
         "SET STORAGE_COMPACTION START_RATIO",
         Ratio(CompactionStop),
@@ -61,15 +81,18 @@ pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET STATEMENT_STATISTICS_LIMIT", Many, 1024),
     ("SET MAINTENANCE_POLL_INTERVAL", Seconds, 60_000),
 ];
-pub(crate) const RESET: u64 = u64::MAX - 1;
-/// The value in force for `n` at `at`; a reset memory limit takes the default above `floor`.
-pub(crate) fn applied(at: Setting, n: u64, floor: u64) -> Option<u64> {
-    let default = (at == MemoryLimit).then(|| crate::system::default_memory_limit(floor));
-    let default = default.unwrap_or(at.default());
-    limit(if n == RESET { default } else { n })
-}
-pub(crate) fn limit(value: u64) -> Option<u64> {
-    (value != u64::MAX).then_some(value)
+/// The value in force for `declared` at `at`, `None` for no ceiling; a default memory limit is
+/// the one above `floor`.
+pub(crate) fn applied(at: Setting, declared: Declared, floor: u64) -> Option<u64> {
+    match declared {
+        Declared::Value(n) => Some(n),
+        Declared::Unlimited => None,
+        Declared::Default => match at {
+            MemoryLimit => Some(crate::system::default_memory_limit(floor)),
+            DiskLimit => None,
+            _ => Some(at.default()),
+        },
+    }
 }
 pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
     Setting::ALL
@@ -106,17 +129,17 @@ pub fn parse_size(text: &str) -> Result<usize> {
         .filter(|_| factor != 0)
         .ok_or_else(|| Error::ParseError(format!("'{text}' is not a size in bytes, K, M or G")))
 }
-pub(crate) fn read(at: Setting, text: &str) -> Result<u64> {
+pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     let row = &SETTINGS[at as usize];
     let text = text.trim().trim_matches('\'');
     if text.eq_ignore_ascii_case("DEFAULT") {
-        return Ok(RESET);
+        return Ok(Declared::Default);
     }
     if matches!(row.1, Bytes) && text.eq_ignore_ascii_case("NONE") {
-        return Ok(u64::MAX);
+        return Ok(Declared::Unlimited);
     }
     let bad = || Error::PlanError(format!("{} has an invalid value", row.0));
-    match row.1 {
+    let n = match row.1 {
         Bytes => match text
             .find(|c: char| !c.is_ascii_digit())
             .map(|end| &text[end..])
@@ -140,14 +163,19 @@ pub(crate) fn read(at: Setting, text: &str) -> Result<u64> {
                 .ok_or_else(bad)
         }
         Count | Many => text.parse().map_err(|_| bad()),
-    }
+    };
+    n.map(Declared::Value)
 }
-pub(crate) fn check(at: Setting, next: u64, values: &Values) -> Result<()> {
+pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<()> {
+    let Declared::Value(next) = declared else {
+        return Ok(());
+    };
     let valid = match SETTINGS[at as usize].1 {
         Bytes => true,
         Ratio(other) => {
             let n = f64::from_bits(next);
-            let peer = f64::from_bits(values[other as usize].unwrap_or(other.default()));
+            let peer = values[other as usize].number().unwrap_or(other.default());
+            let peer = f64::from_bits(peer);
             (0.0..=1.0).contains(&n)
                 && if at == CompactionStart {
                     n > peer
@@ -160,7 +188,7 @@ pub(crate) fn check(at: Setting, next: u64, values: &Values) -> Result<()> {
         Count => next > 0 && next <= u32::MAX as u64,
         Many => next <= u32::MAX as u64,
     };
-    if valid || next == RESET {
+    if valid {
         Ok(())
     } else {
         Err(Error::PlanError(format!(
@@ -169,8 +197,8 @@ pub(crate) fn check(at: Setting, next: u64, values: &Values) -> Result<()> {
         )))
     }
 }
-pub(crate) fn load(mut get: impl FnMut(usize) -> Result<Option<u64>>) -> Result<Values> {
-    let mut values = [None; 8];
+pub(crate) fn load(mut get: impl FnMut(usize) -> Result<Declared>) -> Result<Values> {
+    let mut values = [Declared::Default; 8];
     for (at, value) in values.iter_mut().enumerate() {
         *value = get(at)?;
     }

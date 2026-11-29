@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 #[test]
 fn a_refusal_is_read_even_when_the_owner_has_stopped_reading_requests() {
     let limits = ReadLimits::default();
@@ -58,7 +59,7 @@ fn a_channel_listens_in_its_own_directory_when_it_fits_and_closes_after_that_dir
     let serve = |db: &crate::Database| db.serve_requests("echo", Arc::new(Echo));
     let ask = || request_owner(&store, "echo", b"ping", &ReadLimits::default());
     let db = open();
-    serve(&db).unwrap();
+    let _connected = serve(&db).unwrap();
     let data = store.join("data").metadata().unwrap();
     let name = format!("{}-{}.sock", data.dev(), data.ino());
     let endpoint = Endpoint::new(&alias, &store).unwrap();
@@ -93,7 +94,7 @@ fn a_channel_listens_in_its_own_directory_when_it_fits_and_closes_after_that_dir
     assert!(matches!(serve(&db), Err(Error::StoreIo { .. })));
     assert_eq!(std::fs::read(short.join(&name)).unwrap(), b"sentinel");
     std::fs::remove_file(short.join(&name)).unwrap();
-    serve(&db).unwrap();
+    let _connected = serve(&db).unwrap();
     assert_eq!(ask().unwrap(), b"ping");
     drop(db);
     std::fs::remove_dir_all(&scratch).unwrap();

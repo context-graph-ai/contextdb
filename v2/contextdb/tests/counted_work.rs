@@ -317,7 +317,7 @@ fn membership_rows(db: &contextdb::Database, into: &str, suffix: &str, count: i6
 
 #[test]
 fn removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind() {
-    use contextdb::{TxId, Uuid, Value};
+    use contextdb::{Uuid, Value};
     use std::mem::discriminant;
     let db = support::open(&support::folder("removal-membership-kinds"));
     let run = |sql: &str| support::run(&db, sql);
@@ -342,7 +342,7 @@ fn removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind() {
         ("r", Value::Float64(9_223_372_036_854_775_808.0)),
         ("u", Value::Uuid(uuid)),
         ("stamp", Value::Timestamp(0)),
-        ("tx", Value::TxId(TxId(1))),
+        ("tx", Value::TxId(support::watermark(&db))),
         ("s", Value::Text(uuid.to_string())),
         ("s", Value::Text(uuid.to_string().to_uppercase())),
         ("s", Value::Text("1970-01-01T00:00:00Z".into())),
@@ -654,7 +654,7 @@ fn table(rows: i64, c: i64) {
     }
     // A count of one Context's entries is work, charged once: a limit just above them admits it.
     let limits = ReadLimits {
-        work: c as u64 + 10,
+        work: Some(c as u64 + 10),
         ..Default::default()
     };
     let tight = db.read_session(limits).unwrap();
@@ -692,11 +692,14 @@ fn table(rows: i64, c: i64) {
             over.push(format!("UPDATE {keys} (table {rows}): examined {}", mine.1));
         }
     }
-    let held = db.snapshot().unwrap();
+    let held = db
+        .read_session(Default::default())
+        .unwrap()
+        .into_one_moment()
+        .unwrap();
     let gone = counted(&db, || support::run(&db, "DELETE FROM e WHERE id = 5"));
-    let at = |q| db.execute_at_snapshot(q, &params! {}, &held).unwrap();
-    let seen = counted(&db, || at("SELECT id FROM e WHERE id = 5"));
-    assert_eq!([gone.1, gone.2, seen.1, seen.2], [1; 4], "one row read");
+    let seen = support::run(&held, "SELECT id FROM e WHERE id = 5").rows_examined();
+    assert_eq!([gone.1, gone.2, seen], [1; 3], "one row read");
     assert!(
         over.is_empty(),
         "a statement reads the rows its answer needs and the entries naming them, never its Context or its table:\n{}",

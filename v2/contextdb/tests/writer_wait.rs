@@ -74,6 +74,51 @@ fn open_waiting(
     (outcome, clock.reads.load(Ordering::SeqCst))
 }
 
+/// A refused open as its kind and its sentence.
+fn said(outcome: contextdb::Result<Database>) -> String {
+    match outcome {
+        Ok(db) => {
+            support::close(db);
+            "opened".to_owned()
+        }
+        Err(e) => format!("{e:?}: {e}"),
+    }
+}
+
+/// What three opens of `folder` from inside an open of it answer: with nothing to wait with,
+/// with a deadline, and with only a cancel that is never set. None is asked after one answers
+/// apart from the first, as an open that waits on its own outer open with only that cancel
+/// would wait for ever.
+fn reentries(folder: &Path) -> Vec<String> {
+    let never = Some(Arc::new(AtomicBool::new(false)));
+    let mut answers: Vec<String> = Vec::new();
+    for (deadline, cancel) in [(None, None), (Some(second(5)), None), (None, never)] {
+        if answers
+            .first()
+            .is_some_and(|first| answers.last() != Some(first))
+        {
+            break;
+        }
+        answers.push(said(
+            open_waiting(folder, deadline, cancel, Box::new(|| {})).0,
+        ));
+    }
+    answers
+}
+
+/// A host whose `on_open` opens its own store again, keeping what [`reentries`] answered.
+struct Reentering {
+    folder: std::path::PathBuf,
+    said: Mutex<Vec<String>>,
+}
+
+impl contextdb::DatabasePlugin for Reentering {
+    fn on_open(&self) -> contextdb::Result<()> {
+        *lock(&self.said) = reentries(&self.folder);
+        Ok(())
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -129,6 +174,105 @@ fn a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_
     let stopped = format!("{c:?}: open cancelled while a writer holds {at}");
     let db = support::open(&folder);
     support::declare(&db);
+    let here = Error::DatabaseOpenInThisProcess { path: p() };
+    let here = format!("{here:?}: {here}");
+    // A store this process already writes is refused to a second open at once, unless that
+    // open gives a deadline or cancel to wait with; `clone()` is the second handle.
+    let held_here = [
+        ("no deadline and no cancel", None, None, &here, 0..=0),
+        (
+            "a deadline already due",
+            Some(second(0)),
+            None,
+            &writer,
+            1..=1,
+        ),
+        ("a cancel already set", None, Some(true), &stopped, 0..=0),
+        (
+            "a deadline that passes",
+            Some(second(5)),
+            None,
+            &writer,
+            5..=5,
+        ),
+    ];
+    for (case, deadline, cancel, wanted, readings) in held_here {
+        let cancel = cancel.map(|set| Arc::new(AtomicBool::new(set)));
+        let (outcome, reads) = open_waiting(&folder, deadline, cancel, Box::new(|| {}));
+        assert_eq!(
+            said(outcome),
+            *wanted,
+            "{case}: a second open of a store this process writes"
+        );
+        assert!(
+            readings.contains(&reads),
+            "{case}: the open read its clock {reads} times, not {readings:?}: a wait on a \
+             holder in this process reads its clock as a wait on another process's does"
+        );
+    }
+    support::close(db);
+    let db = support::open(&folder);
+    support::close(db);
+    // The readers gate held here as readers hold it: the writer lock is taken first, and the
+    // open is refused after it, as held by readers. That refusal leaves no entry behind, so an
+    // open with no deadline right after it opens.
+    let gate = std::fs::File::open(folder.join("readers")).unwrap();
+    gate.lock_shared().unwrap();
+    let (outcome, _) = open_waiting(&folder, Some(second(2)), None, Box::new(|| {}));
+    assert_eq!(said(outcome), readers, "the gate is held by readers here");
+    gate.unlock().unwrap();
+    support::close(support::open(&folder));
+    // An open that holds the writer lock and waits on the readers gate is the holder here from
+    // the moment it took the lock: host code its wait runs (here its clock) opening the store
+    // again is refused at once as this process's, whatever it gave to wait with, and the outer
+    // open then opens.
+    gate.lock_shared().unwrap();
+    let nested = Arc::new(Mutex::new(Vec::new()));
+    let (inside, gate) = (nested.clone(), Arc::new(gate));
+    let (released, reentered) = (gate.clone(), folder.clone());
+    let (outcome, _) = open_waiting(
+        &folder,
+        Some(second(1_000_000)),
+        None,
+        Box::new(move || {
+            *lock(&inside) = reentries(&reentered);
+            released.unlock().unwrap();
+        }),
+    );
+    support::close(outcome.expect("the outer open opens once the gate is let go"));
+    assert_eq!(
+        *lock(&nested),
+        [&*here, &here, &here],
+        "an open from inside this process's own open, during its readers-gate wait"
+    );
+    // The same from the host's `on_open`, run on the opening thread after the locks. Once the
+    // open has returned, a later open on this thread is refused as any other here is: at once
+    // with nothing to wait with, and by its deadline with one.
+    let plugin = Arc::new(Reentering {
+        folder: folder.clone(),
+        said: Mutex::new(Vec::new()),
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(plugin.clone());
+    let db = support::open_with(&folder, options).expect("the outer open opens");
+    assert_eq!(
+        *lock(&plugin.said),
+        [&*here, &here, &here],
+        "an open from the host's on_open, inside this process's own open"
+    );
+    let (outcome, _) = open_waiting(&folder, None, None, Box::new(|| {}));
+    assert_eq!(
+        said(outcome),
+        here,
+        "an open after the outer one has returned"
+    );
+    let (outcome, _) = open_waiting(&folder, Some(second(0)), None, Box::new(|| {}));
+    assert_eq!(
+        said(outcome),
+        writer,
+        "an open with a due deadline after the outer one has returned waits by that deadline, \
+         as any second open here does"
+    );
     support::close(db);
     let holder = Arc::new(Mutex::new(Child::start(TEST, "holder", &folder)));
     lock(&holder).expect("holding");
@@ -193,6 +337,25 @@ fn a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_
         );
         ask(&holder, "commit", "committed");
     }
+
+    // An open waiting behind another process's writer does not hold the store here: host code
+    // its wait runs (here its clock) opening the store again is told a writer holds it, at once
+    // whatever it gave to wait with, and is not refused as this process's own, nor kept
+    // waiting on its own outer open.
+    let nested = Arc::new(Mutex::new(Vec::new()));
+    let (inside, reentered) = (nested.clone(), folder.clone());
+    let then: Then = Box::new(move || *lock(&inside) = reentries(&reentered));
+    let (outcome, _) = open_waiting(&folder, Some(second(5)), None, then);
+    assert_eq!(
+        said(outcome),
+        writer,
+        "the outer open waited past its deadline"
+    );
+    assert_eq!(
+        *lock(&nested),
+        [&*writer, &writer, &writer],
+        "an open from inside this process's own wait behind another process's writer"
+    );
 
     // A writer that waits opens in its one call once the holder lets go. The holder is told to
     // close only from inside the wait, after the store has refused the open once.
@@ -308,18 +471,18 @@ fn a_reader_opens_at_once_while_a_second_writer_waits_for_the_store() {
 /// Holds the store for writing, commits the next row when told to, and closes the store when
 /// told to.
 fn holder(role: support::Role) {
-    let db = support::open(&role.folder);
+    let mut db = Some(support::open(&role.folder));
     support::say("holding");
     let mut next = 1;
     while let Some(word) = support::hear() {
         match word.as_str() {
             "commit" => {
-                support::insert(&db, next..=next);
+                support::insert(db.as_ref().expect("open"), next..=next);
                 next += 1;
                 support::say("committed");
             }
             "close" => {
-                db.close().expect("close");
+                support::close(db.take().expect("open"));
                 support::say("closed");
             }
             other => panic!("the holder was told {other:?}"),

@@ -169,26 +169,9 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     let still = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
     options.clock = Some(std::sync::Arc::new(support::At(still)));
     let db = contextdb::Database::open_with_options(&folder, options).unwrap();
-    support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
-    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
-    let tx = db.transaction().unwrap();
-    for id in 1..=400 {
-        let row = params! { "id" => id, "body" => support::letters(id, 3000) };
-        tx.execute("INSERT INTO t VALUES ($id, $body)", &row)
-            .unwrap();
-    }
-    tx.commit().unwrap();
-    // A reader on the older commit keeps every page the delete frees.
-    let held = db.snapshot().unwrap();
-    support::run(&db, "DELETE FROM t");
-    // One row of two pages takes every free page left, and the file's length is then the
-    // limit: the writer starts at zero free pages, so admission itself waits (review 13,
-    // sixty-third request).
-    let row = params! { "id" => 2, "body" => support::letters(2, 5000) };
-    db.execute("INSERT INTO t VALUES ($id, $body)", &row)
-        .expect("the free pages left hold one row");
-    db.set_disk_limit(Some(std::fs::metadata(folder.join("data")).unwrap().len()))
-        .unwrap();
+    // A reader on the older commit keeps every page the delete frees, and the writer starts at
+    // zero free pages, so admission itself waits (review 13, sixty-third request).
+    let held = support::pinned_at_the_limit(&db, &folder);
     // A row of one page: the writer needs only the room the reader's end lets go.
     let body = params! { "body" => support::letters(1, 3000) };
     let insert = "INSERT INTO t VALUES (1, $body)";

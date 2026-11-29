@@ -56,7 +56,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use contextdb::{Database, DatabaseOpenOptions, Result, Uuid, Value, params};
+use contextdb::{CloseError, Database, DatabaseOpenOptions, Result, Uuid, Value, params};
 use sightings::{DIMENSIONS, Random, Sightings};
 use support::{
     EXACT, Fallible, READER_LIMIT, Values, bytes_on_disk, line, mebibytes, milliseconds,
@@ -85,7 +85,7 @@ fn readme(folder: &Path) -> Result<()> {
         Ok(())
     });
     inserted?;
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     line("readme_rows", ROWS, "rows");
     line("readme_insert", seconds(insert), "s");
     let on_disk = bytes_on_disk(folder).expect("the store's folder can be listed");
@@ -107,7 +107,7 @@ fn readme(folder: &Path) -> Result<()> {
         count.rows_examined(),
         "rows",
     );
-    db.close()
+    db.close().map_err(CloseError::into_error)
 }
 
 /// A million small rows loaded and scanned under a 64 MiB limit.
@@ -152,7 +152,7 @@ fn million(folder: &Path) -> Result<()> {
     if let Some(bytes) = peak_resident_bytes() {
         line("million_rows_peak_resident", mebibytes(bytes), "MiB");
     }
-    db.close()
+    db.close().map_err(CloseError::into_error)
 }
 
 /// The numbers a vector is made of: the same for the same `seed` on every machine, each from
@@ -212,7 +212,7 @@ fn vectors(folder: &Path) -> Result<()> {
             times.push(time);
         }
     }
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     line(
         "vectors_20000_find_p95",
         milliseconds(percentile(&times, 0.95)),
@@ -283,7 +283,7 @@ fn sessions(corpus: &Path, list: &Path, count: usize, folder: &Path) -> Result<(
         tx.commit()
     });
     loaded?;
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     let on_disk = bytes_on_disk(folder).expect("the store's folder can be listed");
     let name = |what: &str| format!("sessions_{files}_{what}");
     line(&name("source_size"), mebibytes(source), "MiB");
@@ -385,7 +385,7 @@ fn index(
         (filled?, load)
     };
     line(&format!("{prefix}load"), seconds(load), "s");
-    support::sealed(prefix, &db, &store)?;
+    support::sealed(prefix, db, &store)?;
     let reader = support::session(&store, READER_LIMIT)?;
     let before = support::ask(&reader, &nearest, &[EXACT], &questions, 1)?;
     let name = format!("{prefix}find_exact_before");
@@ -397,7 +397,7 @@ fn index(
     let store = folder.join("built");
     let (db, _) = filled(&store, "", rows)?;
     let held = count as u64 * (8 + 4 * DIMENSIONS as u64);
-    support::built(prefix, &db, &store, held)?;
+    support::built(prefix, db, &store, held)?;
     let question = folder.join("question.f32");
     let bytes = questions[0].iter().flat_map(|number| number.to_le_bytes());
     std::fs::write(&question, bytes.collect::<Vec<u8>>())?;
@@ -442,7 +442,7 @@ fn rebuild_case(rows: usize, folder: &Path) -> Fallible<()> {
     tx.commit()?;
     support::maintenance(&db)?;
     grouped(&db, &format!("rebuild_{rows}_lists_after"))?;
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     for question in &mut questions[50..] {
         question.iter_mut().for_each(|x| *x = -*x);
     }
@@ -721,7 +721,7 @@ fn statement_store(folder: &Path) -> Fallible<()> {
         tx.commit()?;
     }
     db.execute("ALTER TABLE event_search_passages SET MAINTAIN COUNT (context_id, generation_id, is_current)", &params! {})?;
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     for (name, rows) in [
         ("vector_purge_small", 2_048),
         ("vector_purge_large", 4_096),
@@ -747,7 +747,7 @@ fn statement_store(folder: &Path) -> Fallible<()> {
         if !parent {
             support::maintenance(&db)?;
         }
-        db.close()?;
+        db.close().map_err(CloseError::into_error)?;
     }
     Ok(())
 }
@@ -788,13 +788,14 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
         }
         _ => usage(),
     };
-    let reader = if which == "narrowed_find" {
-        &narrowed
-    } else {
-        &db
-    };
+    let narrow = which == "narrowed_find";
     for _ in 0..count {
-        std::hint::black_box(reader.execute(sql, &values)?);
+        let answer = if narrow {
+            narrowed.execute(sql, &values)
+        } else {
+            db.execute(sql, &values)
+        };
+        std::hint::black_box(answer?);
     }
     Ok(())
 }
@@ -816,7 +817,7 @@ fn commits(count: usize, folder: &Path) -> Fallible<()> {
         done?;
         commits.push(time);
     }
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     let file = File::create(folder.join("sync"))?;
     let mut syncs = Vec::with_capacity(count);
     for at in 0..count as u64 {
@@ -895,7 +896,7 @@ fn opens(size: u64, folder: &Path) -> Fallible<()> {
         }
         tx.commit()?;
     }
-    db.close()?;
+    db.close().map_err(CloseError::into_error)?;
     let name = |what: &str| format!("opens_{size}_{what}");
     line(
         &name("store_size"),

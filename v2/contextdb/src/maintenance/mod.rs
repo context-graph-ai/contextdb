@@ -45,23 +45,33 @@ pub(crate) struct State {
 pub(crate) const SEAL_ROWS: usize = 4096;
 
 /// The single finite cycle, with no commit lock held between its bounded steps. Its report is
-/// kept as far as it went however it ends, and every end wakes the waiters.
+/// kept as far as it went however it ends, a panic included, and every end wakes the waiters.
 pub(crate) fn cycle(
     open: &std::sync::Arc<Open>,
     state: &State,
     partial: bool,
 ) -> Result<(MaintenanceReport, bool)> {
     let mut report = MaintenanceReport::default();
-    let length = || open.store.recovery_state().ok().map(|(_, bytes, _)| bytes);
-    let before = length();
-    let result = stages(open, state, partial, &mut report);
-    report.reclaimed_bytes = before.zip(length()).map(|(was, is)| was.saturating_sub(is));
-    if let Ok(again) = result {
-        report.work_remaining = Some(again || report.compaction_waiting_on.is_some());
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let length = || open.store.recovery_state().ok().map(|(_, bytes, _)| bytes);
+        let before = length();
+        let result = stages(open, state, partial, &mut report);
+        report.reclaimed_bytes = before.zip(length()).map(|(was, is)| was.saturating_sub(is));
+        result
+    }));
+    let result = result.unwrap_or_else(|panic| Err(crate::system::panicked(&*panic)));
+    match &result {
+        Ok(again) => report.work_remaining = Some(*again || report.compaction_waiting_on.is_some()),
+        Err(error) => report.failure = Some(error.to_string()),
     }
+    publish(open, report.clone());
+    result.map(|again| (report, again))
+}
+
+/// Keeps `report` as the last cycle's and wakes the writers that wait on maintenance.
+pub(crate) fn publish(open: &Open, report: MaintenanceReport) {
     *locked(&open.last_cycle) = Some(report);
     open.signal.progress();
-    result.map(|again| (report, again))
 }
 
 /// One step of the free-page recovery a crash left owed, recorded in `report`: the pages left
@@ -274,7 +284,7 @@ pub(crate) fn compact(
 ) -> Result<bool> {
     let (view, _) = open.newest()?;
     let settings = crate::settings::load(|at| view.setting(at))?;
-    let at = |at: Setting| settings[at as usize].unwrap_or(at.default());
+    let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
     (report.compacted_pages, report.compaction_pages_read) = (Some(0), Some(0));
@@ -553,9 +563,13 @@ fn pass(
     Ok((progressed, cursor < upper))
 }
 
-/// Step two of the same cycle; the commit lock serializes both timer and caller drives.
+/// Step two of the same cycle; the commit lock serializes both timer and caller drives. A store
+/// opened without code runs none: its due ticks wait for the program that owns the code.
 pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
     use crate::types::MissedTickPolicy::*;
+    if open.triggers.without_code {
+        return Ok(false);
+    }
     let Some(_running) = crate::system::try_locked(&open.triggers.running) else {
         return Ok(false);
     };
@@ -595,17 +609,11 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let advance = (if catching { first + 1 } else { ticks }).min(ticks);
             let next = due.saturating_add(every.saturating_mul(advance));
             let missed = schedule.missed_tick_policy == FailLoud && ticks > 1;
-            let callback = locked(&open.triggers.cron)
-                .get(&schedule.callback)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::PlanError(format!("no callback registered: {}", schedule.callback))
-                });
-            let callback_missing = callback.is_err() && !missed && first != ticks;
+            let callback = open.triggers.schedule(schedule)?;
             let mut catalog = staged.catalog.next(&staged.budget)?;
             catalog.advance_schedule(name, next, staged.work().changes)?;
             *staged.work().catalog = Arc::new(catalog);
-            let (staged, result) = staged.bound(|_, host| {
+            let (staged, result) = staged.bound(|save| {
                 running(open, Some(name.clone()), true);
                 if missed {
                     return Err(Error::MissedTicksExceeded {
@@ -616,20 +624,10 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 if first == ticks {
                     return Ok(());
                 }
-                let callback = callback?;
-                catch_unwind(AssertUnwindSafe(|| (callback.0)(host)))
+                catch_unwind(AssertUnwindSafe(|| callback(save)))
                     .unwrap_or_else(|_| Err(Error::PlanError("schedule callback panicked".into())))
             });
             let result = result.and_then(|()| staged.commit());
-            // A missing callback is this schedule's failure alone: the cycle goes on.
-            let mut failed = locked(&open.deliveries.failed);
-            match &result {
-                Err(error @ Error::PlanError(_)) if callback_missing => {
-                    failed.insert(name.clone(), error.to_string())
-                }
-                _ => failed.remove(name),
-            };
-            drop(failed);
             if let Err(error) = result {
                 let mut settlement = open.turn()?.begin()?;
                 if settlement.catalog.schedules.get(name) == Some(&due) {
@@ -638,9 +636,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                     *settlement.work().catalog = Arc::new(catalog);
                     settlement.commit()?;
                 }
-                if !callback_missing {
-                    failure.get_or_insert(error);
-                }
+                failure.get_or_insert(error);
             }
             changed = true;
         }

@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use contextdb::{
-    ChangeSet, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, SinkError, SinkEvent,
-    TriggerContext, TriggerEvent, Value, params,
+    ChangeSet, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, InSave, ScopedDatabase,
+    SinkError, SinkEvent, TriggerContext, TriggerEvent, Value, params,
 };
 use support::*;
 use workev::open_with;
@@ -23,14 +23,15 @@ fn reopen(db: contextdb::Database, folder: &std::path::Path) -> contextdb::Datab
 }
 
 /// Registers `sink` on `on` to take every event it is given and keep it.
-fn kept_events(on: &contextdb::Database, sink: &str) -> Arc<Mutex<Vec<SinkEvent>>> {
+fn kept_events<A>(on: &contextdb::Database<A>, sink: &str) -> Arc<Mutex<Vec<SinkEvent>>> {
     let kept = Arc::new(Mutex::new(Vec::new()));
     let into = kept.clone();
-    on.register_sink(sink, None, move |event| {
-        into.lock().unwrap().push(event.clone());
-        Ok(())
-    })
-    .expect("register a sink that keeps its events");
+    let _connected = on
+        .connect_sink(sink, None, move |event| {
+            into.lock().unwrap().push(event.clone());
+            Ok(())
+        })
+        .expect("register a sink that keeps its events");
     kept
 }
 
@@ -48,12 +49,90 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             }
             let moved = 2 * i64::from(updating && outcome == "commit");
             let folder = folder(&format!("trigger-{event:?}-{outcome}"));
+            let payload = large_text(Kind::Scattered, 1, 2048);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let observed = seen.clone();
+            let expected_event = event;
+            let body = payload.clone();
+            // Handles the code uses, made once the store is open.
+            let writer: Arc<Mutex<std::sync::Weak<ScopedDatabase>>> = Default::default();
+            let other: Arc<Mutex<Option<ScopedDatabase>>> = Default::default();
+            let (behind, reentering) = (writer.clone(), other.clone());
+            let callback = move |host: &InSave<'_>, ctx: &TriggerContext| {
+                let id = ctx.row_values["id"].clone();
+                observed.lock().unwrap().push((ctx.tx, id, ctx.event));
+                if ctx.table != "notes" || ctx.trigger_name != "derive" || probe {
+                    return Ok(());
+                }
+                assert_eq!(ctx.event, expected_event);
+                assert_eq!(ctx.depth, 1, "sibling rows start at depth one");
+                assert_eq!(ctx.row_values["payload"], text(&body));
+                let writer = behind.lock().unwrap().upgrade().unwrap();
+                let refused = std::thread::scope(|s| {
+                    s.spawn(|| writer.execute("INSERT INTO parents VALUES (97)", &params! {}))
+                        .join()
+                        .unwrap()
+                })
+                .unwrap_err();
+                assert!(
+                    matches!(&refused, Error::CallbackActive { operation } if operation.contains("derive")),
+                    "a write behind a callback is refused by the limit, naming the trigger"
+                );
+                if outcome == "self" {
+                    let e = refusal(host, "DROP TRIGGER derive");
+                    assert!(
+                        matches!(&e, Error::CallbackReentry { operation } if operation == "DROP TRIGGER"),
+                        "a callback's own DROP TRIGGER is reentry, as SET: {e}"
+                    );
+                }
+                let Value::Int64(pid) = ctx.row_values["pid"] else {
+                    panic!("pid is an integer")
+                };
+                let parent = pid + if outcome == "refused" { 100 } else { 0 };
+                host.execute(
+                    "INSERT INTO parents (id) VALUES ($p)",
+                    &params! { "p" => parent },
+                )?;
+                if let Some(other) = reentering.lock().unwrap().take() {
+                    other.execute("INSERT INTO parents VALUES (99)", &params! {})?;
+                }
+                for table in RECORDS {
+                    let sql = format!("INSERT INTO {table} (id) VALUES ($p)");
+                    host.execute(&sql, &params! { "p" => parent })?;
+                }
+                match outcome {
+                    "panic" => panic!("callback failed"),
+                    "control" => {
+                        host.execute("SET MEMORY_LIMIT 256M", &params! {})?;
+                    }
+                    "rewind" => {
+                        refusal(host, "INSERT INTO parents VALUES (99), (99)");
+                        refusal(host, "INSERT INTO parents VALUES (NULL)");
+                    }
+                    "self" => {
+                        host.execute(
+                            "UPDATE notes SET pid = 0 WHERE id = $id",
+                            &params! { "id" => ctx.row_values["id"].clone() },
+                        )?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+            let coded = |mut options: DatabaseOpenOptions| {
+                for name in ["derive", "other"] {
+                    options.trigger(name, callback.clone());
+                }
+                options
+            };
             let mut options = contextdb::DatabaseOpenOptions::default();
             options.clock = Some(Observer::new(Arc::new(Default::default()), 1000, false));
             options.callback_wait = Some(std::time::Duration::from_millis(10));
-            let db = open_with(&folder, options).unwrap();
+            let db = open_with(&folder, coded(options)).unwrap();
             let strong = Arc::new(db.scoped_with_constraints(None, None, None));
-            let writer = Arc::downgrade(&strong);
+            *writer.lock().unwrap() = Arc::downgrade(&strong);
+            *other.lock().unwrap() =
+                (outcome == "reentry").then(|| db.scoped_with_constraints(None, None, None));
             let parents = if outcome == "narrowed" {
                 "CREATE TABLE parents (id INTEGER PRIMARY KEY, label TEXT DEFAULT 'private' SCOPE_LABEL ('private'))"
             } else {
@@ -66,7 +145,6 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                     &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)"),
                 );
             }
-            let payload = large_text(Kind::Scattered, 1, 2048);
             let schema = format!(
                 "CREATE TABLE notes (id INT PRIMARY KEY, pid INT REFERENCES parents(id), payload TEXT DEFAULT '{}')",
                 payload.replace(char::from(39), "''")
@@ -99,126 +177,13 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             run(&tx, "CREATE EVENT TYPE edited WHEN UPDATE ON notes");
             tx.commit().unwrap();
             let delivered = kept_events(&db, "audit");
-            let refused = db.register_transactional_trigger_callback("missing", |_, _| Ok(()));
-            let refused = refused.unwrap_err();
-            assert!(matches!(refused, Error::TriggerNotDeclared { .. }));
-            let words = "trigger not declared: missing; declare it with CREATE TRIGGER";
-            assert_eq!(refused.to_string(), words);
             let refused = db
-                .register_sink("undeclared", None, |_| Ok(()))
-                .unwrap_err();
+                .connect_sink("undeclared", None, |_| Ok(()))
+                .err()
+                .unwrap();
             assert!(matches!(refused, Error::SinkNotDeclared { .. }));
             let words = "sink not declared: undeclared; declare it with CREATE SINK";
             assert_eq!(refused.to_string(), words);
-            if outcome == "narrowed" {
-                for handle in [
-                    in_contexts(&db, &[1]),
-                    with_labels(&db, &["public"]),
-                    named(&db, agent("a")),
-                ] {
-                    for result in [
-                        handle.register_transactional_trigger_callback("derive", |_, _| Ok(())),
-                        handle.complete_initialization(),
-                    ] {
-                        assert!(matches!(result, Err(Error::AdminRequired { .. })));
-                    }
-                }
-            }
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let observed = seen.clone();
-            let escaped = Arc::new(Mutex::new(None));
-            let carried = escaped.clone();
-            let expected_event = event;
-            let body = payload.clone();
-            let other = Arc::new(Mutex::new(
-                (outcome == "reentry").then(|| db.scoped_with_constraints(None, None, None)),
-            ));
-            let callback = move |host: &contextdb::Database, ctx: &TriggerContext| {
-                let id = ctx.row_values["id"].clone();
-                observed.lock().unwrap().push((ctx.tx, id, ctx.event));
-                if ctx.table != "notes" || ctx.trigger_name != "derive" || probe {
-                    return Ok(());
-                }
-                assert_eq!(ctx.event, expected_event);
-                assert_eq!(ctx.depth, 1, "sibling rows start at depth one");
-                assert_eq!(ctx.row_values["payload"], text(&body));
-                let handle = host.scoped_with_constraints(None, None, None);
-                let off_thread = std::thread::scope(|s| {
-                    s.spawn(|| host.execute("SELECT 1", &params! {}))
-                        .join()
-                        .unwrap()
-                });
-                assert!(matches!(off_thread, Err(Error::CallbackActive { .. })));
-                let refused = std::thread::scope(|s| {
-                    s.spawn(|| {
-                        writer
-                            .upgrade()
-                            .unwrap()
-                            .execute("INSERT INTO parents VALUES (97)", &params! {})
-                    })
-                    .join()
-                    .unwrap()
-                })
-                .unwrap_err();
-                assert!(
-                    matches!(&refused, Error::CallbackActive { operation } if operation.contains("derive")),
-                    "a write behind a callback is refused by the limit, naming the trigger"
-                );
-                *carried.lock().unwrap() = Some(handle);
-                if outcome == "self" {
-                    let e = refusal(host, "DROP TRIGGER derive");
-                    assert!(
-                        matches!(&e, Error::CallbackReentry { operation } if operation == "DROP TRIGGER"),
-                        "a callback's own DROP TRIGGER is reentry, as SET: {e}"
-                    );
-                }
-                let Value::Int64(pid) = ctx.row_values["pid"] else {
-                    panic!("pid is an integer")
-                };
-                let parent = pid + if outcome == "refused" { 100 } else { 0 };
-                host.execute(
-                    "INSERT INTO parents (id) VALUES ($p)",
-                    &params! { "p" => parent },
-                )?;
-                if let Some(other) = other.lock().unwrap().take() {
-                    other.execute("INSERT INTO parents VALUES (99)", &params! {})?;
-                }
-                for table in RECORDS {
-                    let sql = format!("INSERT INTO {table} (id) VALUES ($p)");
-                    host.execute(&sql, &params! { "p" => parent })?;
-                }
-                match outcome {
-                    "panic" => panic!("callback failed"),
-                    "control" => {
-                        host.execute("SET MEMORY_LIMIT 256M", &params! {})?;
-                    }
-                    "rewind" => {
-                        refusal(host, "INSERT INTO parents VALUES (99), (99)");
-                        refusal(host, "INSERT INTO parents VALUES (NULL)");
-                    }
-                    "self" => {
-                        host.execute(
-                            "UPDATE notes SET pid = 0 WHERE id = $id",
-                            &params! { "id" => ctx.row_values["id"].clone() },
-                        )?;
-                    }
-                    _ => {}
-                }
-                Ok(())
-            };
-            for name in ["derive", "other"] {
-                db.register_transactional_trigger_callback(name, callback.clone())
-                    .expect("register");
-            }
-            assert!(matches!(
-                db.register_transactional_trigger_callback("derive", |_, _| panic!("replaced")),
-                Err(Error::TriggerAlreadyRegistered { .. })
-            ));
-            assert_eq!(
-                *db.registered_trigger_callbacks().unwrap(),
-                ["derive", "other"]
-            );
-            db.complete_initialization().expect("activate callbacks");
             run(&db, "DELETE FROM notes WHERE id = 99");
             assert!(seen.lock().unwrap().is_empty());
             if probe {
@@ -317,11 +282,6 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             } else {
                 tx.commit().expect("callback supplies referenced parents");
             }
-            if let Some(handle) = escaped.lock().unwrap().take() {
-                let error = refusal(&handle, "SELECT 1");
-                assert!(error.to_string().starts_with("callback handle"));
-                assert!(matches!(error, Error::CallbackActive { .. }));
-            }
             let committed = matches!(outcome, "commit" | "rewind" | "self");
             assert!(delivered.lock().unwrap().is_empty());
             let expected = usize::from(committed) * 2;
@@ -371,19 +331,12 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                         run(&db, "DROP TABLE tags");
                         assert!(tx.commit().is_err());
                     }
-                    assert_eq!(
-                        *db.registered_trigger_callbacks().unwrap(),
-                        ["derive", "other"]
-                    );
                 }
                 run(&db, "CREATE TABLE tags (id INT PRIMARY KEY)");
                 run(&db, "INSERT INTO tags VALUES (1)");
                 run(&db, "DROP TRIGGER derive");
                 run(&db, "CREATE TRIGGER derive ON tags WHEN UPDATE");
                 for ddl in ["DROP TRIGGER derive", "DROP TABLE tags"] {
-                    assert_eq!(*db.registered_trigger_callbacks().unwrap(), ["other"]);
-                    db.register_transactional_trigger_callback("derive", callback.clone())
-                        .unwrap();
                     let before = seen.lock().unwrap().len();
                     run(&db, "UPDATE tags SET id = id + 1");
                     assert_eq!(seen.lock().unwrap().len(), before + 1);
@@ -394,10 +347,10 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                     }
                     tx.commit().unwrap();
                 }
-                assert_eq!(*db.registered_trigger_callbacks().unwrap(), ["other"]);
             }
             drop((handle, strong));
-            let db = reopen(db, &folder);
+            close(db);
+            let db = open_with(&folder, coded(DatabaseOpenOptions::default())).unwrap();
             let last = format!("{:?}", db.trigger_audit_log().unwrap().last());
             assert!(outcome != "panic" || last.contains("panic: callback"));
             assert_eq!(rows(&db, "SELECT * FROM notes ORDER BY id"), expected);
@@ -419,14 +372,20 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
 fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it() {
     for extra in [-1_i64, 0, 1] {
         let folder = folder(&format!("trigger-depth-{extra}"));
-        let db = open(&folder);
-        run(&db, "CREATE TABLE chain (id INTEGER PRIMARY KEY)");
-        run(&db, "CREATE TRIGGER next ON chain WHEN INSERT");
-        let cap = db.trigger_cascade_depth_cap();
+        let cap = contextdb::Database::TRIGGER_CASCADE_DEPTH_CAP;
         let end = i64::from(cap) + extra;
         let depths = Arc::new(Mutex::new(Vec::new()));
         let observed = depths.clone();
-        db.register_transactional_trigger_callback("next", move |host, ctx| {
+        let (started, entered) = std::sync::mpsc::sync_channel(0);
+        let (release, resume) = std::sync::mpsc::sync_channel(0);
+        let held = Arc::new(Mutex::new((started, resume)));
+        // The refusal's text is long: kept once, not once a firing, it fits the limit. The
+        // ring's 1,024 copies of it would be 20 MiB, past the 16 MiB above the floor.
+        let long = "x".repeat(20 << 10);
+        let reason = format!("the last firing refuses {long}");
+        let refused = reason.clone();
+        let mut options = DatabaseOpenOptions::default();
+        options.trigger("next", move |host, ctx| {
             observed.lock().unwrap().push(ctx.depth);
             let Value::Int64(id) = ctx.row_values["id"] else {
                 panic!("id is an integer")
@@ -439,9 +398,34 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
                 )?;
             }
             Ok(())
-        })
-        .expect("register cascade");
-        db.complete_initialization().expect("activate callbacks");
+        });
+        options.trigger("wide", move |host, ctx| match ctx.row_values["id"] {
+            Value::Int64(1100) => host
+                .execute("INSERT INTO chain VALUES (101),(102),(103)", &params! {})
+                .map(drop),
+            Value::Int64(1101) => host
+                .execute("DELETE FROM chain WHERE id > 100", &params! {})
+                .map(drop),
+            // Held until a second handle has read the log.
+            Value::Int64(2000) => {
+                let held = held.lock().unwrap();
+                held.0.send(()).unwrap();
+                held.1.recv().unwrap();
+                Ok(())
+            }
+            Value::Int64(3099) => Err(Error::PlanError(refused.clone())),
+            _ => Ok(()),
+        });
+        options.trigger("lone", |_, _| Ok(()));
+        options.trigger("kin", |_, _| Ok(()));
+        let open = || open_with(&folder, options.clone()).expect("open the store for writing");
+        let reopen = |db| {
+            close(db);
+            open()
+        };
+        let db = open();
+        run(&db, "CREATE TABLE chain (id INTEGER PRIMARY KEY)");
+        run(&db, "CREATE TRIGGER next ON chain WHEN INSERT");
         let result = db.execute("INSERT INTO chain VALUES (1)", &params! {});
         if extra > 0 {
             assert!(
@@ -470,10 +454,9 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
         } else {
             "F".repeat(end as usize)
         };
-        let narrowed = in_contexts(&db, &[1]).trigger_audit_log().is_err();
         let export = folder.join("export");
         db.export_snapshot(&export).unwrap();
-        let db = reopen(db, &folder);
+        let db = reopen(db);
         let log = db.trigger_audit_log().unwrap();
         let cascade = log.iter().map(|e| (e.depth, e.cascade_row_count));
         let n = log.len() as u32;
@@ -482,46 +465,17 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             cascade.eq(each),
             "each firing's depth and rows written, reopened"
         );
-        let kept = shown(&db).1 == before && shown(&open(&export)).1 == before;
+        let kept = shown(&db).1 == before && shown(&self::open(&export)).1 == before;
         let carried = refused || before.matches(&tx).count() == kinds.len();
         assert_eq!(
-            (kinds, narrowed, kept, carried),
-            (want, true, true, true),
-            "one entry per trigger taken, RolledBack with the refused one DepthExceeded; it carries the callback's transaction, survives a restart and an export, and a narrowed handle is refused"
+            (kinds, kept, carried),
+            (want, true, true),
+            "one entry per trigger taken, RolledBack with the refused one DepthExceeded; it carries the callback's transaction, and survives a restart and an export"
         );
         assert_eq!(int(&db, "SELECT COUNT(*) FROM chain"), expected);
         if extra == 0 {
             declare(&db);
             run(&db, "CREATE TRIGGER wide ON t WHEN INSERT");
-            let (started, entered) = std::sync::mpsc::sync_channel(0);
-            let (release, resume) = std::sync::mpsc::sync_channel(0);
-            let held = Mutex::new((started, resume));
-            // The refusal's text is long: kept once, not once a firing, it fits the limit. The
-            // ring's 1,024 copies of it would be 20 MiB, past the 16 MiB above the floor.
-            let long = "x".repeat(20 << 10);
-            let reason = format!("the last firing refuses {long}");
-            let refused = reason.clone();
-            db.register_transactional_trigger_callback("wide", move |host, ctx| {
-                match ctx.row_values["id"] {
-                    Value::Int64(1100) => host
-                        .execute("INSERT INTO chain VALUES (101),(102),(103)", &params! {})
-                        .map(drop),
-                    Value::Int64(1101) => host
-                        .execute("DELETE FROM chain WHERE id > 100", &params! {})
-                        .map(drop),
-                    // Held until a second handle has read the log.
-                    Value::Int64(2000) => {
-                        let held = held.lock().unwrap();
-                        held.0.send(()).unwrap();
-                        held.1.recv().unwrap();
-                        Ok(())
-                    }
-                    Value::Int64(3099) => Err(Error::PlanError(refused.clone())),
-                    _ => Ok(()),
-                }
-            })
-            .unwrap();
-            db.complete_initialization().unwrap();
             insert_together(&db, 0..1100);
             insert_together(&db, 1100..1102);
             let log = db.trigger_audit_log().unwrap().to_vec();
@@ -532,7 +486,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             );
             // 1,100 rows, held on the first firing and refused on the last: a second handle
             // reads the earlier log while held, then the refused write's newest 1,024.
-            let second = db.scoped_with_constraints(None, None, None);
+            let second = db.clone();
             db.set_memory_limit(Some(support::opening::open_floor() + (16 << 20)))
                 .unwrap();
             std::thread::scope(|scope| {
@@ -555,7 +509,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             });
             // Reopened at once, the history holds every one of the refused write's firings.
             drop(second);
-            let db = reopen(db, &folder);
+            let db = reopen(db);
             let tx = db.trigger_audit_log().unwrap()[1023].firing_tx;
             let history = db.trigger_audit_history(|e| e.firing_tx == tx).unwrap();
             assert_eq!(history.len(), 1100, "none of 1,100 refused firings is lost");
@@ -570,25 +524,61 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
                 "the firings that wrote and deleted three rows say so, and those that wrote none say 0: {:?}",
                 wrote.iter().map(rows).collect::<Vec<_>>()
             );
-            // A table whose only trigger has no callback refuses writes on both routes.
+            // Opened without code, a table whose only trigger has no code refuses writes on
+            // both routes, at the statement.
             run(&db, "CREATE TRIGGER lone ON chain WHEN INSERT");
+            run(&db, "CREATE TABLE plain (id INTEGER PRIMARY KEY)");
+            run(&db, "CREATE TABLE parent (id INTEGER PRIMARY KEY)");
+            let kid = "pid INTEGER REFERENCES parent(id) FOLLOWS PARENT PURGE";
+            run(
+                &db,
+                &format!("CREATE TABLE kid (id INTEGER PRIMARY KEY, {kid})"),
+            );
+            run(&db, "CREATE TRIGGER kin ON kid WHEN INSERT");
+            run(&db, "INSERT INTO parent VALUES (1)");
+            run(&db, "INSERT INTO kid VALUES (1, 1)");
+            close(db);
+            let mut bare = DatabaseOpenOptions::default();
+            bare.without_code();
+            let db = open_with(&folder, bare).unwrap();
             let delete = "DELETE FROM chain WHERE id = 1";
-            let unready = |e: Error| matches!(e, Error::EngineNotInitialized { .. });
+            let unready = |e: Error| matches!(e, Error::CallbackMissing { .. });
             assert!(unready(refusal(&db, delete)) && unready(refusal(&db, "PURGE FROM chain")));
             assert!(
                 unready(refusal(&db.transaction().unwrap(), delete)),
                 "at the statement"
             );
-            run(&db, "CREATE TABLE plain (id INTEGER PRIMARY KEY)");
             run(&db, "INSERT INTO plain VALUES (1)");
-            let lone = db.complete_initialization().unwrap_err().to_string();
-            assert!(
-                lone.contains("register_transactional_trigger_callback")
-                    && int(&db, "SELECT COUNT(*) FROM chain WHERE id = 1") == 1,
-                "a missing callback names its registering call, and the row survives: {lone}"
+            assert_eq!(
+                int(&db, "SELECT COUNT(*) FROM chain WHERE id = 1"),
+                1,
+                "the row survives"
             );
-            db.register_transactional_trigger_callback("lone", |_, _| Ok(()))
-                .unwrap();
+            let none = refusal(&db, "UPDATE kid SET pid = 1 WHERE false");
+            assert!(unready(none), "a write of no row");
+            // A purge whose followers reach a triggered child names the child's trigger, and
+            // removes nothing from either table.
+            let reached = refusal(&db, "PURGE FROM parent");
+            assert!(
+                matches!(&reached, Error::CallbackMissing { declaration, .. } if declaration == "kin"),
+                "{reached:?}"
+            );
+            let counts = ["parent", "kid"].map(|t| int(&db, &format!("SELECT COUNT(*) FROM {t}")));
+            assert_eq!(counts, [1, 1], "the parent and the child rows stay");
+            // A drop and a row write never share a transaction; a rolled-back drop keeps the
+            // refusal, and a committed one ends it.
+            let write = "INSERT INTO kid VALUES (2, 1)";
+            let tx = db.transaction().unwrap();
+            run(&tx, "DROP TRIGGER kin");
+            assert!(matches!(refusal(&tx, write), Error::MixedSchemaAndRowWrite));
+            tx.rollback();
+            assert!(
+                unready(refusal(&db, write)),
+                "the rolled-back drop left the trigger"
+            );
+            run(&db, "DROP TRIGGER kin");
+            run(&db, write);
+            let db = reopen(db);
             let tx = db.transaction().unwrap();
             run(&tx, "DELETE FROM chain WHERE id = 2");
             tx.commit().unwrap();
@@ -601,7 +591,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
 fn a_sink_is_delivered_to_once_for_each_event() {
     // Runnable sinks bypass pending work; deletes keep defaults; JSON stays inside the limit.
     for case in "delivered transient uncertain permanent pending denied dropped webhook replacement
-                    starved settled evolved json json12"
+                    connected starved settled evolved json json12"
         .split_whitespace()
     {
         let folder = folder(&format!("delivery-{case}"));
@@ -637,14 +627,15 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         }
         if case == "settled" {
             let (sent, received) = std::sync::mpsc::channel();
-            db.register_sink("outgoing", None, move |event| {
-                if event.row_values["id"] != Value::Int64(1) {
-                    return Err(SinkError::Permanent("bad".into()));
-                }
-                sent.send(event.action_id).unwrap();
-                Ok(())
-            })
-            .unwrap();
+            let _connected = db
+                .connect_sink("outgoing", None, move |event| {
+                    if event.row_values["id"] != Value::Int64(1) {
+                        return Err(SinkError::Permanent("bad".into()));
+                    }
+                    sent.send(event.action_id).unwrap();
+                    Ok(())
+                })
+                .unwrap();
             let refused: String = (1..=256).map(|id| format!("(-{id}),")).collect();
             run(
                 &db,
@@ -658,15 +649,20 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(&db);
             continue;
         }
-        let charged = Arc::new(Mutex::new((0, None::<contextdb::Database>)));
+        if case == "connected" {
+            a_connection_disconnects_only_its_own_code(&db);
+            continue;
+        }
+        let charged = Arc::new(Mutex::new((0, None::<ScopedDatabase>)));
         let attempts = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
         let register = |db: &contextdb::Database, case: &'static str| {
             let seen = attempts.clone();
             let charge = charged.clone();
             charged.lock().unwrap().1 = Some(db.scoped_with_constraints(None, None, None));
             let contexts = (case == "denied").then(|| context_set(&[]));
-            db.scoped_with_constraints(contexts, None, None)
-                .register_sink("outgoing", None, move |event| {
+            let _connected = db
+                .scoped_with_constraints(contexts, None, None)
+                .connect_sink("outgoing", None, move |event| {
                     let mut charge = charge.lock().unwrap();
                     charge.0 = charge.1.as_ref().unwrap().memory_used().unwrap();
                     seen.lock().unwrap().push(event.clone());
@@ -778,6 +774,41 @@ fn a_sink_is_delivered_to_once_for_each_event() {
     }
 }
 
+// The connection row: a disconnected sink's actions wait for the next code, a connection a later
+// one replaced disconnects nothing, and a dropped connection leaves its code connected.
+fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let connect = |code: &'static str| {
+        let calls = calls.clone();
+        db.connect_sink("outgoing", None, move |event| {
+            calls
+                .lock()
+                .unwrap()
+                .push((code, event.row_values["id"].clone()));
+            Ok(())
+        })
+        .unwrap()
+    };
+    let deliver = |id: i64| {
+        run(db, &format!("INSERT INTO notices (id) VALUES ({id})"));
+        db.run_maintenance_cycle().unwrap().delivered
+    };
+    let first = connect("first");
+    assert_eq!(deliver(1), Some(1));
+    first.disconnect();
+    assert_eq!(deliver(2), Some(0));
+    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 1);
+    assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
+    let stale = connect("stale");
+    let _ = connect("replacing");
+    stale.disconnect();
+    assert_eq!(deliver(3), Some(2), "the queued action and the new one");
+    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
+    let id = Value::Int64;
+    let wanted = [("first", id(1)), ("replacing", id(2)), ("replacing", id(3))];
+    assert_eq!(*calls.lock().unwrap(), wanted);
+}
+
 // The replacement row shares the outcome table's declarations and caller-driven store.
 fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::Database) {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -790,27 +821,29 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
     let (started, entered) = std::sync::mpsc::sync_channel(0);
     let (release, resume) = std::sync::mpsc::sync_channel(0);
     let resume = Mutex::new(resume);
-    db.register_sink("outgoing", None, move |event| {
-        enter(&running, &high);
-        seen.lock().unwrap().push(event.action_id);
-        started.send(()).unwrap();
-        resume.lock().unwrap().recv().unwrap();
-        running.fetch_sub(1, SeqCst);
-        Ok(())
-    })
-    .unwrap();
+    let _connected = db
+        .connect_sink("outgoing", None, move |event| {
+            enter(&running, &high);
+            seen.lock().unwrap().push(event.action_id);
+            started.send(()).unwrap();
+            resume.lock().unwrap().recv().unwrap();
+            running.fetch_sub(1, SeqCst);
+            Ok(())
+        })
+        .unwrap();
     run(db, "INSERT INTO notices (id) VALUES (1)");
     std::thread::scope(|scope| {
         let pass = scope.spawn(|| db.run_maintenance_cycle().unwrap());
         entered.recv().unwrap();
         let (seen, running, high) = (calls.clone(), active.clone(), peak.clone());
-        db.register_sink("outgoing", None, move |event| {
-            enter(&running, &high);
-            seen.lock().unwrap().push(event.action_id);
-            running.fetch_sub(1, SeqCst);
-            Ok(())
-        })
-        .unwrap();
+        let _connected = db
+            .connect_sink("outgoing", None, move |event| {
+                enter(&running, &high);
+                seen.lock().unwrap().push(event.action_id);
+                running.fetch_sub(1, SeqCst);
+                Ok(())
+            })
+            .unwrap();
         // K9/CDB-030: replacement neither holds the commit lock nor duplicates in-flight work.
         run(db, "INSERT INTO notices (id) VALUES (2)");
         let another = scope.spawn(|| db.run_maintenance_cycle().unwrap());
@@ -836,14 +869,15 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     let db = delivery_queue(&path, 2 << 20, 2);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let calls = seen.clone();
-    db.register_sink("outgoing", None, move |event| {
-        let id = event.row_values["id"].clone();
-        let body = "x".repeat(if id == Value::Int64(1) { 2 << 20 } else { 8 });
-        assert_eq!(event.row_values["body"], text(&body));
-        calls.lock().unwrap().push((id, event.action_id));
-        Ok(())
-    })
-    .unwrap();
+    let _connected = db
+        .connect_sink("outgoing", None, move |event| {
+            let id = event.row_values["id"].clone();
+            let body = "x".repeat(if id == Value::Int64(1) { 2 << 20 } else { 8 });
+            assert_eq!(event.row_values["body"], text(&body));
+            calls.lock().unwrap().push((id, event.action_id));
+            Ok(())
+        })
+        .unwrap();
     run(
         &db,
         "CREATE TABLE points(id INTEGER PRIMARY KEY,v VECTOR(2))",
@@ -883,11 +917,12 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         let db = open_with(&path, options).unwrap();
         let tried = Arc::new(AtomicU64::new(0));
         let first = tried.clone();
-        db.register_sink("outgoing", None, move |event| {
-            first.store(event.action_id, SeqCst);
-            Err(SinkError::OutcomeUncertain("retry".into()))
-        })
-        .unwrap();
+        let _connected = db
+            .connect_sink("outgoing", None, move |event| {
+                first.store(event.action_id, SeqCst);
+                Err(SinkError::OutcomeUncertain("retry".into()))
+            })
+            .unwrap();
         bytes.store(0, SeqCst);
         assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
         assert_eq!(
@@ -912,25 +947,27 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             db.set_memory_limit(Some(support::opening::open_floor() + (1 << 20)))
                 .unwrap();
             run(&db, "PURGE FROM queued WHERE id=1");
-            db.register_sink("outgoing", None, |event| {
-                assert_eq!(event.row_values["id"], Value::Int64(2));
-                Ok(())
-            })
-            .unwrap();
+            let _connected = db
+                .connect_sink("outgoing", None, |event| {
+                    assert_eq!(event.row_values["id"], Value::Int64(2));
+                    Ok(())
+                })
+                .unwrap();
             assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(128));
             run(&db, "DELETE FROM queued");
         } else {
             run(&db, "DELETE FROM queued");
-            db.register_sink("outgoing", None, move |event| {
-                assert_eq!(event.action_id, 1);
-                assert_eq!(event.row_values["body"], text(&"x".repeat(1 << 20)));
-                if terminal == "success" {
-                    Ok(())
-                } else {
-                    Err(SinkError::Permanent("stop".into()))
-                }
-            })
-            .unwrap();
+            let _connected = db
+                .connect_sink("outgoing", None, move |event| {
+                    assert_eq!(event.action_id, 1);
+                    assert_eq!(event.row_values["body"], text(&"x".repeat(1 << 20)));
+                    if terminal == "success" {
+                        Ok(())
+                    } else {
+                        Err(SinkError::Permanent("stop".into()))
+                    }
+                })
+                .unwrap();
             db.run_maintenance_cycle().unwrap();
         }
         db.set_memory_limit(Some(256 << 20)).unwrap();
@@ -953,15 +990,16 @@ fn a_purge_is_refused_inside_a_sink() {
     let db = Arc::new(delivery_queue(&folder("purge-sink"), 8, 2));
     let refusal = Arc::new(Mutex::new(None));
     let (weak, seen) = (Arc::downgrade(&db), refusal.clone());
-    db.register_sink("outgoing", None, move |_| {
-        let own = weak
-            .upgrade()
-            .unwrap()
-            .execute("PURGE FROM queued", &params! {});
-        *seen.lock().unwrap() = Some(own.err());
-        Ok(())
-    })
-    .unwrap();
+    let _connected = db
+        .connect_sink("outgoing", None, move |_| {
+            let own = weak
+                .upgrade()
+                .unwrap()
+                .execute("PURGE FROM queued", &params! {});
+            *seen.lock().unwrap() = Some(own.err());
+            Ok(())
+        })
+        .unwrap();
     db.run_maintenance_cycle().expect("the drive completes");
     assert!(
         matches!(
@@ -1051,15 +1089,23 @@ fn the_event_bus_status_is_charged_by_entry_and_given_back() {
 
 #[test]
 fn a_cancel_during_a_writers_statement_refuses_it() {
-    let db = open(&folder("cancel-a-statement"));
+    // The trigger's code cancels through a handle made once the store is open.
+    let handle: Arc<Mutex<Option<ScopedDatabase>>> = Default::default();
+    let mut options = DatabaseOpenOptions::default();
+    let cancelling = handle.clone();
+    options.trigger("stop", move |_, _| {
+        cancelling.lock().unwrap().as_ref().map_or(Ok(()), |db| {
+            db.cancel();
+            Ok(())
+        })
+    });
+    let db = open_with(&folder("cancel-a-statement"), options).unwrap();
     db.cancel(); // with nothing running, it ends nothing: every statement below runs
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
     run(&db, "CREATE TRIGGER stop ON t WHEN INSERT");
-    let stop = |host: &contextdb::Database, _: &_| Ok(()).inspect(|()| host.cancel());
-    db.register_transactional_trigger_callback("stop", stop)
-        .unwrap();
-    db.complete_initialization().unwrap();
+    *handle.lock().unwrap() = Some(db.scoped_with_constraints(None, None, None));
     let e = refusal(&db, "INSERT INTO t VALUES (1)");
+    handle.lock().unwrap().take();
     assert!(matches!(e, Error::QueryCanceled { .. }), "{e}");
     assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), 0, "left nothing");
 }
@@ -1134,13 +1180,12 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
         // After the disk refused a sync the commit's outcome is unknown: once reopened the row and
         // its event are both there, delivered once, or both absent.
         // A close after the drive refused a sync returns that failure (section 7, C2).
-        let closed = db.close();
+        let closed = db.close().map_err(contextdb::CloseError::into_error);
         assert!(
             outcome == "plug-in" && closed.is_ok()
                 || matches!(&closed, Err(Error::StoreIo { reason, .. }) if reason.contains("disk")),
             "{outcome}: {closed:?}"
         );
-        drop(db);
         let db = open(&path);
         let heard = kept_events(&db, "outgoing");
         db.run_maintenance_cycle().unwrap();

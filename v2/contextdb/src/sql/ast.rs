@@ -27,7 +27,7 @@ pub enum Statement {
     Purge(Vec<Delete>),
     Update(Update),
     Select(Select),
-    SetSetting(crate::settings::Setting, u64),
+    SetSetting(crate::settings::Setting, crate::settings::Declared),
     ShowSetting(std::ops::Range<usize>),
     /// `EXPLAIN <statement>`: the statement's path, as rows, without running it.
     Explain(Box<Statement>),

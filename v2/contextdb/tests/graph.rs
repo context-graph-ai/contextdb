@@ -6,7 +6,7 @@
 
 mod support;
 
-use contextdb::{Database, Error, Principal, Uuid, Value, params};
+use contextdb::{Database, Error, Principal, ScopedDatabase, Uuid, Value, params};
 
 use support::{Run, context, in_contexts, label_set};
 
@@ -318,7 +318,7 @@ fn a_handle_narrowed_to_a_context_is_shown_the_graph_without_what_it_may_not_see
 }
 
 /// Over [`partly_hidden`], read through a handle narrowed to Context 1.
-fn a_hidden_edge_row_is_not_followed(db: &Database, narrowed: &Database) {
+fn a_hidden_edge_row_is_not_followed(db: &Database, narrowed: &ScopedDatabase) {
     // Node 7 is the handle's to see, and the only edge to it is not.
     assert_eq!(
         support::rows(
@@ -343,7 +343,9 @@ fn a_hidden_edge_row_is_not_followed(db: &Database, narrowed: &Database) {
 }
 
 /// Over [`partly_hidden`], read through a handle narrowed to Context 1.
-fn an_edge_whose_row_is_visible_and_whose_target_is_hidden_is_not_reported(narrowed: &Database) {
+fn an_edge_whose_row_is_visible_and_whose_target_is_hidden_is_not_reported(
+    narrowed: &ScopedDatabase,
+) {
     // The handle reads the row of the edge from node 1 to node 2, and may not see node 2.
     assert_eq!(
         support::int(narrowed, "SELECT id FROM edges WHERE id = 1"),
@@ -367,7 +369,7 @@ fn an_edge_whose_row_is_visible_and_whose_target_is_hidden_is_not_reported(narro
 /// Over [`partly_hidden`], read through a handle narrowed to Context 1.
 fn a_walk_does_not_pass_through_a_hidden_node_to_a_visible_one_behind_it(
     db: &Database,
-    narrowed: &Database,
+    narrowed: &ScopedDatabase,
 ) {
     let walk = from(1, "(a)-[:E]->{1,3}(b)");
     // Node 3 is reached only through node 2; node 5 through node 2 and through node 4.
@@ -394,7 +396,10 @@ fn a_walk_does_not_pass_through_a_hidden_node_to_a_visible_one_behind_it(
 }
 
 /// Over [`partly_hidden`], read through a handle narrowed to Context 1.
-fn a_hidden_node_reached_on_the_way_is_left_out_with_no_error(db: &Database, narrowed: &Database) {
+fn a_hidden_node_reached_on_the_way_is_left_out_with_no_error(
+    db: &Database,
+    narrowed: &ScopedDatabase,
+) {
     // Back from node 5: nodes 2 and 4 are one step away, node 1 two.
     let back = from(5, "(a)<-[:E]-{1,2}(b)");
     assert_eq!(support::rows(db, &back), reached(&[(2, 1), (4, 1), (1, 2)]));

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use contextdb::serde_json::json;
-use contextdb::{Database, QueryResult, Transaction, Uuid, Value};
+use contextdb::{Database, DatabaseOpenOptions, QueryResult, Transaction, Uuid, Value};
 
 const FIRST_WORDS: [&str; 16] = [
     "ALTER", "BEGIN", "COMMIT", "CREATE", "DECLARE", "DELETE", "DISCARD", "DROP", "INSERT",
@@ -88,7 +88,24 @@ fn every_sql_example_of_the_documentation_does_what_its_page_shows() {
         if store.exists() {
             std::fs::remove_dir_all(&store).unwrap();
         }
-        let db = Database::open(&store).expect("a fresh store opens");
+        // The code of every trigger and schedule the page declares, which does nothing.
+        let mut options = DatabaseOpenOptions::default();
+        let named = |after: &str| -> Vec<String> {
+            let word = |c: &char| c.is_alphanumeric() || *c == '_';
+            let names = text
+                .match_indices(after)
+                .map(|(at, _)| &text[at + after.len()..]);
+            names
+                .map(|rest| rest.chars().take_while(word).collect())
+                .collect()
+        };
+        for name in named("CREATE TRIGGER ") {
+            options.trigger(&name, |_, _| Ok(()));
+        }
+        for name in named("TX (") {
+            options.schedule(&name, |_| Ok(()));
+        }
+        let db = Database::open_with_options(&store, options).expect("a fresh store opens");
         let mut transaction = None;
         let (mut number, mut begins, mut block) = (0, 0, None::<String>);
         for (at, line) in text.lines().enumerate() {

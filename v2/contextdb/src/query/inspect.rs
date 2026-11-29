@@ -169,10 +169,10 @@ pub(super) fn show(
                 Some((view, figures)) => (view as &dyn Read, Some(*figures)),
                 None => (read, None),
             };
-            use crate::settings::{Kind, SETTINGS, limit};
+            use crate::settings::{Declared, DiskLimit, Kind, SETTINGS, applied};
             let (at, mut rows) = (selected.start, Vec::new());
             let stored = read.setting(at)?;
-            let value = stored.unwrap_or(SETTINGS[at].2);
+            let value = stored.number().unwrap_or(SETTINGS[at].2);
             let bytes = |n: Option<u64>| n.map_or(text("none"), whole);
             let fields = match SETTINGS[at].1 {
                 Kind::Bytes => {
@@ -185,7 +185,7 @@ pub(super) fn show(
                             figures.map_or(handle.limit(), |f| f[0]),
                         )
                     } else {
-                        let disk = figures.map_or(limit(value), |f| f[2]);
+                        let disk = figures.map_or(applied(DiskLimit, stored, 0), |f| f[2]);
                         (
                             disk,
                             read.committed().file_bytes()?,
@@ -212,7 +212,7 @@ pub(super) fn show(
                 Kind::Ratio(_) => {
                     for i in selected.clone() {
                         let n = read.setting(i)?;
-                        let value = n.unwrap_or(SETTINGS[i].2);
+                        let value = n.number().unwrap_or(SETTINGS[i].2);
                         let label = SETTINGS[i].0.rsplit(' ').next().unwrap();
                         push(
                             vec![
@@ -222,7 +222,11 @@ pub(super) fn show(
                                 } else {
                                     Value::Float64(f64::from_bits(value))
                                 },
-                                text(if n.is_some() { "declared" } else { "default" }),
+                                text(if n == Declared::Default {
+                                    "default"
+                                } else {
+                                    "declared"
+                                }),
                             ],
                             &mut rows,
                         )?;
@@ -230,11 +234,12 @@ pub(super) fn show(
                     &["setting", "value", "source"][..]
                 }
                 Kind::Seconds | Kind::Count | Kind::Many => {
-                    let value = if matches!(SETTINGS[at].1, Kind::Count) && stored.is_none() {
-                        text("block")
-                    } else {
-                        whole(value)
-                    };
+                    let value =
+                        if matches!(SETTINGS[at].1, Kind::Count) && stored == Declared::Default {
+                            text("block")
+                        } else {
+                            whole(value)
+                        };
                     push(vec![value], &mut rows)?;
                     if matches!(SETTINGS[at].1, Kind::Seconds) {
                         &["milliseconds"][..]
@@ -308,15 +313,15 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let Some(l) = from.limits else {
         return push(vec![Value::Null; 5]);
     };
-    let (share, limit) = (l.cache_share, Some(l.memory));
+    let (share, limit) = (l.cache_share, l.memory);
     let cache = |share| crate::store::cache_under(limit, share);
-    let percent = |bytes: u64| bytes * 100 / l.memory.max(1);
+    let percent = |bytes: u64| limit.map_or(Value::Null, |m| whole(bytes * 100 / m.max(1)));
     push(vec![
         share.map_or(Value::Null, whole),
-        whole(percent(cache(None))),
-        whole(percent(cache(share))),
+        percent(cache(None)),
+        percent(cache(share)),
         whole(cache(share)),
-        whole(l.memory),
+        limit.map_or(Value::Null, whole),
     ])
 }
 fn runs(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {

@@ -740,11 +740,15 @@ fn grants(folder: &Path) -> Fallible<()> {
     );
     let read = "SELECT id, body FROM guarded WHERE context_id = $c";
     let asked = vec![params! { "c" => context }; 20];
-    for (name, handle) in [
-        ("grants_read_narrowed", &narrowed),
-        ("grants_read_whole", &db),
-    ] {
-        let asked = reads(&|values| handle.execute(read, values), &asked)?;
+    type Read<'a> = &'a dyn Fn(&Values) -> contextdb::Result<contextdb::QueryResult>;
+    let runs: [(&str, Read); 2] = [
+        ("grants_read_narrowed", &|values| {
+            narrowed.execute(read, values)
+        }),
+        ("grants_read_whole", &|values| db.execute(read, values)),
+    ];
+    for (name, run) in runs {
+        let asked = reads(run, &asked)?;
         read_lines(name, &asked);
         line(
             &format!("{name}_rows_returned"),

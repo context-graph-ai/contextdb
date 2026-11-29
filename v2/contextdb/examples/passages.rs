@@ -578,7 +578,7 @@ fn sealed(case: &Case<'_>, store: &Path) -> Fallible<(u64, u64, Vec<Asked>)> {
     times(name, &unsealed[0]);
     counted(name, &unsealed[0]);
 
-    let bytes = support::sealed(&case.prefix, &db, store)?;
+    let bytes = support::sealed(&case.prefix, db, store)?;
     let reader = session(store, READER_LIMIT)?;
     let mut exact = Vec::new();
     for (scope, pairs) in &case.scopes {
@@ -621,7 +621,7 @@ fn built(case: &Case<'_>, folder: &Path, held: u64) -> Fallible<()> {
     let (dump, store) = (case.dump, folder.join("built"));
     let db = create(&store, "", case.declared)?;
     load(&db, dump, &case.loaded)?;
-    support::built(&case.prefix, &db, &store, held)?;
+    support::built(&case.prefix, db, &store, held)?;
     let kind = if case.answers.is_some() {
         "store"
     } else {

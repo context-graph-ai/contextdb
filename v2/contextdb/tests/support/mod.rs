@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use contextdb::{
     Clock, ContextId, Database, DatabaseOpenOptions, Error, Maintenance, Principal, QueryResult,
     ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions, ScopeLabel,
-    StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
+    ScopedDatabase, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
 };
 
 // ---- folders and opening ----
@@ -115,11 +115,11 @@ pub fn open_reader(folder: &Path, limit: Option<usize>) -> ReadSession {
 /// Roomy limits; `None` selects 512 MiB, not the shipped default. A given cap stays exact.
 pub fn reader_options(limit: Option<usize>) -> ReadSessionOptions {
     let mut options = ReadSessionOptions::default();
-    options.limits.result_rows = u64::MAX;
-    options.limits.result_bytes = u64::MAX;
-    options.limits.work = u64::MAX;
-    options.limits.active_ms = u64::MAX;
-    options.limits.memory = limit.unwrap_or(512 << 20) as u64;
+    options.limits.result_rows = None;
+    options.limits.result_bytes = None;
+    options.limits.work = None;
+    options.limits.active = None;
+    options.limits.memory = Some(limit.unwrap_or(512 << 20) as u64);
     options
 }
 pub fn read_session(
@@ -183,13 +183,19 @@ pub trait Run {
     fn run(&self, sql: &str, params: &HashMap<String, Value>) -> contextdb::Result<QueryResult>;
 }
 
-impl Run for Database {
+impl<A> Run for Database<A> {
     fn run(&self, sql: &str, params: &HashMap<String, Value>) -> contextdb::Result<QueryResult> {
         self.execute(sql, params)
     }
 }
 
 impl Run for Transaction<'_> {
+    fn run(&self, sql: &str, params: &HashMap<String, Value>) -> contextdb::Result<QueryResult> {
+        self.execute(sql, params)
+    }
+}
+
+impl Run for contextdb::InSave<'_> {
     fn run(&self, sql: &str, params: &HashMap<String, Value>) -> contextdb::Result<QueryResult> {
         self.execute(sql, params)
     }
@@ -376,7 +382,7 @@ pub fn acl(n: u128) -> Uuid {
 }
 
 /// A handle narrowed to the Contexts with these numbers.
-pub fn in_contexts(db: &Database, numbers: &[u128]) -> Database {
+pub fn in_contexts<A>(db: &Database<A>, numbers: &[u128]) -> ScopedDatabase {
     db.scoped_with_contexts(context_set(numbers))
 }
 
@@ -385,6 +391,30 @@ pub fn data_file(folder: &Path) -> u64 {
     fs::metadata(folder.join("data"))
         .expect("the store's data file")
         .len()
+}
+
+/// Brings an empty store to its disk limit with every free page held: 400 rows deleted under
+/// a reader on the commit before, then a row that takes the free pages left, and the file's
+/// length as the limit. While the returned reader lives, a writer starts at zero free pages,
+/// so its admission itself waits for maintenance, and a cycle can give back nothing.
+pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
+    run(db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
+    run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    let tx = db.transaction().unwrap();
+    for id in 1..=400 {
+        let row = params! { "id" => id, "body" => letters(id, 3000) };
+        tx.execute("INSERT INTO t VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let held = db.read_session(Default::default()).unwrap();
+    let held = held.into_one_moment().unwrap();
+    run(db, "DELETE FROM t");
+    let row = params! { "id" => 2, "body" => letters(2, 5000) };
+    db.execute("INSERT INTO t VALUES ($id, $body)", &row)
+        .expect("the free pages left hold one row");
+    db.set_disk_limit(Some(data_file(folder))).unwrap();
+    held
 }
 
 /// The keys of a search's answer, in its order; each must be an INTEGER.
@@ -412,12 +442,12 @@ pub fn label_set(names: &[&str]) -> BTreeSet<ScopeLabel> {
 }
 
 /// A handle narrowed to these scope labels.
-pub fn with_labels(db: &Database, names: &[&str]) -> Database {
+pub fn with_labels<A>(db: &Database<A>, names: &[&str]) -> ScopedDatabase {
     db.scoped_with_constraints(None, Some(label_set(names)), None)
 }
 
 /// A handle that names this principal and nothing else.
-pub fn named(db: &Database, principal: Principal) -> Database {
+pub fn named<A>(db: &Database<A>, principal: Principal) -> ScopedDatabase {
     db.scoped_with_constraints(None, None, Some(principal))
 }
 
@@ -1405,7 +1435,7 @@ impl Observer {
 }
 impl ReadProgressObserver for Observer {
     fn progress(&self, p: ReadProgress) {
-        let sample = [p.rows, p.bytes, p.work, p.active_ms];
+        let sample = [p.rows, p.bytes, p.work, p.active.as_millis() as u64];
         self.samples.lock().unwrap().push(sample);
         self.now.fetch_max(self.advance.load(SeqCst), SeqCst);
         if self.cancel.swap(false, SeqCst) {

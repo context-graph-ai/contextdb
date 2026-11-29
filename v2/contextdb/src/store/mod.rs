@@ -60,6 +60,7 @@ use redb::{ReadTransaction, ReadableDatabase, TableDefinition, WriteTransaction}
 
 pub(crate) use crate::memory::cache_under;
 use crate::memory::{Budget, Passing, Reservation, account};
+use crate::settings::Declared;
 use crate::system::{Opening::Folder, locked};
 use crate::types::{Error, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes};
 pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
@@ -352,7 +353,7 @@ pub(crate) type StagedValues<'a> = (&'a [Value], &'a [(usize, Beside)]);
 /// Every call on one reader answers from the same moment, however long the reader lives.
 pub(crate) trait Read {
     fn committed(&self) -> &View;
-    fn setting(&self, at: usize) -> Result<Option<u64>>;
+    fn setting(&self, at: usize) -> Result<Declared>;
     fn valid(&self) -> Result<()> {
         Ok(())
     }
@@ -452,14 +453,21 @@ pub(crate) trait Read {
 /// One committed moment of a store.
 ///
 /// Cloning is cheap. While any clone lives, no page that this commit can reach is reused; for a
-/// reader in another process that promise is what its file in `readers/` stands for, and the
-/// file goes when the last clone is dropped.
+/// reader that promise is what its file in `readers/` stands for, and the file goes when the
+/// last clone of it is dropped. A view made again ([`View::held_again`]) shares the moment and
+/// has a file of its own.
 #[derive(Clone)]
 pub(crate) struct View {
     pub(crate) moment: Arc<Moment>,
     /// The rows read through this copy, when a statement counts the reads it makes beside its
     /// change set.
     read: Option<Arc<AtomicU64>>,
+    /// The reader's file in `readers/` that keeps this moment's pages from being reused, shared
+    /// with this view's clones alone. `None` for a writer's own view, and in a read-only folder,
+    /// where the store's lock held shared protects every moment for as long as the reading
+    /// store is open, which every holder of its views also holds. After the moment, so the
+    /// read is let go before its file is.
+    hold: Option<Arc<Hold>>,
 }
 
 impl View {
@@ -805,12 +813,6 @@ impl ChangeSet {
         Ok(())
     }
 
-    /// Whether this transaction erased the schema identity, even if it recreated it.
-    pub(crate) fn erased_schema(&self, name: &str) -> bool {
-        let gone = |(u, _): &(Undo, _)| matches!(u, Undo::Schema(k, Some(None)) if k == name);
-        self.schema.get(name) == Some(&None) || self.calls.iter().any(gone)
-    }
-
     /// How many rows of tables that declare no primary key this change set has made, the one
     /// just made among them: with the transaction's number, the key such a row is kept under.
     pub(crate) fn next_row_number(&mut self) -> u64 {
@@ -870,11 +872,11 @@ impl ChangeSet {
         self.number = number;
     }
 
-    pub(crate) fn changed_setting(&self, at: usize) -> Option<u64> {
-        self.numbers.get(&(at as u64 + 3)).copied()
+    pub(crate) fn changed_setting(&self, at: usize) -> Option<Declared> {
+        (self.numbers.get(&(at as u64 + 3)).copied()).map(|n| disk::declared(Some(n)))
     }
-    pub(crate) fn put_setting(&mut self, at: usize, value: u64) -> Result<()> {
-        self.put_number(at as u64 + 3, value)
+    pub(crate) fn put_setting(&mut self, at: usize, value: Declared) -> Result<()> {
+        self.put_number(at as u64 + 3, disk::stored_setting(value))
     }
 
     /// Stages a record of the vector part, new or in place of the record with that key. The
@@ -1177,8 +1179,19 @@ fn split(joined: Result<(Key, Joined)>) -> Result<(Key, Key, Option<usize>)> {
     Ok((Key(entry), Key(row), cut))
 }
 
-/// The page maps' memory, and the record that a failed growth could not be cut back.
-type MapCover = Arc<(Mutex<Passing>, std::sync::atomic::AtomicBool)>;
+/// The page maps' memory, the record that a failed growth could not be cut back, and what
+/// else the store's process met that leaves it unreadable until it is opened again.
+type MapCover = Arc<(Mutex<Passing>, AtomicBool, Failures)>;
+
+/// What a writer met that leaves its store unreadable until it is opened again: a write, sync
+/// or length of its data file that failed, and a commit that unwound once it may have written.
+/// Kept beside the page maps, so a reader opened through the writer asks without holding the
+/// storage library's handle.
+#[derive(Default)]
+struct Failures {
+    io: AtomicBool,
+    broken: AtomicBool,
+}
 
 /// What a store holds of its folder however it is held: the page maps' memory, the folder's
 /// path, the budget the page cache is reserved from, and that cache.
@@ -1202,6 +1215,8 @@ pub(crate) struct Store {
     data: Arc<redb::Database>,
     pins: Pins,
     _locks: [Locked; 2],
+    /// After the locks, so this process's entry goes only once they are let go.
+    here: folder::Here,
     created: bool,
     dir: crate::system::Folder,
     marks: Marks,
@@ -1224,15 +1239,17 @@ type Fixed = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
 impl Held {
     /// The moment a fixed read is of. The short lock has gone before a page of it is read.
     fn view(&self, standing: &Budget, fixed: Stored<Fixed>) -> Result<View> {
-        let moment = fixed.and_then(|(read, hold, pin)| {
+        let opened = fixed.and_then(|(read, hold, pin)| {
             let (fresh, named) = (&self.budget, "pinned view");
             let roots = (standing.reserve(0, named)?, fresh.reserve(0, named)?);
-            Moment::open(Tables::Read(&read, roots), self.folder.clone(), hold, pin)
+            let moment = Moment::open(Tables::Read(&read, roots), self.folder.clone(), pin)?;
+            Ok((moment, hold))
         });
-        let moment = moment.map_err(|error| disk::failed(&self.folder, "read", error))?;
+        let (moment, hold) = opened.map_err(|e| disk::failed(&self.folder, "read", e))?;
         Ok(View {
             moment: Arc::new(moment),
             read: None,
+            hold,
         })
     }
 }
@@ -1263,17 +1280,62 @@ impl Viewing for Store {
     }
 }
 
+/// Whether a writer's store can still be read, for a reader opened through that writer: no
+/// commit of it unwound, no write, sync or length of it failed and no growth was left uncut.
+/// Weak, and never of the storage library's handle, so it keeps nothing of the store and
+/// never holds up its close; once the writer has let its store go a reopen answers for itself.
+#[derive(Clone)]
+pub(crate) struct Health(Weak<(Mutex<Passing>, AtomicBool, Failures)>, Arc<Path>);
+
+impl Health {
+    pub(crate) fn valid(&self) -> Result<()> {
+        self.0
+            .upgrade()
+            .map_or(Ok(()), |maps| sound(&maps, &self.1))
+    }
+}
+
+fn sound(maps: &MapCover, at: &Path) -> Result<()> {
+    if maps.2.broken.load(AtomicOrdering::Acquire) {
+        return Err(Error::StoreCorrupted {
+            path: at.to_path_buf(),
+            reason: "a commit did not finish; reopen the store to recover".into(),
+        });
+    }
+    if maps.2.io.load(AtomicOrdering::Acquire) {
+        return Err(disk::failed(at, "read", redb::StorageError::PreviousIo));
+    }
+    folder::sound(maps).map_err(|e| disk::failed(at, "read", e))
+}
+
 impl Store {
     pub(crate) fn valid(&self) -> Result<()> {
-        let at = &self.held.folder;
-        (self.data.check_io_errors()).map_err(|e| disk::failed(at, "read", e))?;
-        folder::sound(&self.held.maps).map_err(|e| disk::failed(at, "read", e))
+        sound(&self.held.maps, &self.held.folder)?;
+        (self.data.check_io_errors()).map_err(|e| disk::failed(&self.held.folder, "read", e))
     }
 
-    /// The storage library's own close; a view still held closes it when dropped, unheard.
+    pub(crate) fn health(&self) -> Health {
+        Health(Arc::downgrade(&self.held.maps), self.held.folder.clone())
+    }
+
+    /// The storage library's own close. A view still held means the file is not closed, and
+    /// that is a failure, never a close.
     pub(crate) fn close(self) -> Result<()> {
-        let closed = Arc::into_inner(self.data).map_or(Ok(()), redb::Database::close);
-        closed.map_err(|e| disk::failed(&self.held.folder, "close", e))
+        let Some(data) = Arc::into_inner(self.data) else {
+            return Err(Error::StoreIo {
+                operation: "close",
+                path: self.held.folder.to_path_buf(),
+                reason: "the store is still referenced, so its file was not closed".into(),
+            });
+        };
+        data.close()
+            .map_err(|e| disk::failed(&self.held.folder, "close", e))
+    }
+
+    /// The writer's open has returned: a later open of this store from its thread is refused
+    /// at once, as one from any other thread with nothing to wait with is.
+    pub(crate) fn admitted(&self) {
+        self.here.admitted();
     }
 
     pub(crate) fn created(&self) -> bool {
@@ -1372,7 +1434,18 @@ impl Store {
         &self,
         mut changes: impl std::borrow::BorrowMut<ChangeSet>,
     ) -> Result<TxId> {
-        match disk::write(&self.data, changes.borrow_mut(), &self.surplus) {
+        // A failure the storage library meets once it may have written, it keeps itself, and
+        // `valid` reads it; a commit that unwinds is kept here.
+        struct Unfinished<'a>(&'a AtomicBool);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::Release);
+            }
+        }
+        let unfinished = Unfinished(&self.held.maps.2.broken);
+        let written = disk::write(&self.data, changes.borrow_mut(), &self.surplus);
+        std::mem::forget(unfinished);
+        match written {
             Ok(commit) => Ok(TxId(commit)),
             Err(error) => {
                 let mut error = disk::failed(&self.held.folder, "commit", error);

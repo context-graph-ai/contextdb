@@ -11,7 +11,7 @@
 //! changed the schema, the next free place, the declared memory limit, each table's row count,
 //! and the vector part's three numbers.
 
-use crate::settings::MemoryLimit;
+use crate::settings::{Declared, MemoryLimit};
 use std::cell::Cell;
 use std::io::{self, ErrorKind};
 use std::ops::{Bound, Range};
@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering;
 
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
 
-use super::folder::Hold;
 use super::keys::{self, Span, stored};
 use super::{
     Beside, ChangeSet, CountId, EntryIter, IndexId, Joined, KeptIter, Key, Keys, Read, Row,
@@ -301,17 +300,36 @@ fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
     Ok(numbers.get(key)?.map_or(0, |number| number.value()))
 }
 
-/// The stored setting: absent, explicit NONE, or a ceiling in bytes.
-fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Option<u64>> {
-    let value = numbers.get(at as u64 + 3)?.map(|limit| limit.value());
-    Ok(value.filter(|n| *n != crate::settings::RESET))
+/// The stored numbers for `DEFAULT` and for no ceiling, the one place they are written down.
+const RESET: u64 = u64::MAX - 1;
+const UNLIMITED: u64 = u64::MAX;
+/// The number a declared setting is stored as.
+pub(super) fn stored_setting(declared: Declared) -> u64 {
+    match declared {
+        Declared::Default => RESET,
+        Declared::Unlimited => UNLIMITED,
+        Declared::Value(n) => n,
+    }
+}
+/// The declaration a stored setting number, or none stored, stands for.
+pub(super) fn declared(stored: Option<u64>) -> Declared {
+    match stored {
+        None | Some(RESET) => Declared::Default,
+        Some(UNLIMITED) => Declared::Unlimited,
+        Some(n) => Declared::Value(n),
+    }
+}
+
+/// The stored setting: absent or `DEFAULT`, explicit `NONE`, or a number.
+fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Declared> {
+    Ok(declared(numbers.get(at as u64 + 3)?.map(|n| n.value())))
 }
 
 /// The memory limit explicitly remembered by the newest commit, without a default.
 pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<Option<u64>> {
     let read = data.begin_read()?;
     let numbers = read.open_table(NUMBERS)?;
-    Ok(setting(&numbers, MemoryLimit as usize)?.and_then(crate::settings::limit))
+    Ok(setting(&numbers, MemoryLimit as usize)?.number())
 }
 
 /// Makes the tables in a data file that does not have them yet.
@@ -350,8 +368,6 @@ pub(crate) struct Moment {
     versions: ReadOnlyTable<&'static [u8], &'static [u8]>,
     commit: TxId,
     pub(super) folder: Arc<Path>,
-    /// In a reading process, the file that keeps this moment's pages from being reused.
-    _hold: Option<Arc<Hold>>,
     pub(super) _pin: Option<super::Pin>,
     _roots: Option<(Reservation, Reservation)>,
 }
@@ -380,7 +396,6 @@ impl Moment {
     pub(super) fn open(
         mut read: Tables<'_>,
         folder: Arc<Path>,
-        hold: Option<Arc<Hold>>,
         pin: Option<super::Pin>,
     ) -> Stored<Moment> {
         let numbers = read.open_table(NUMBERS)?;
@@ -401,7 +416,6 @@ impl Moment {
             commit,
             numbers,
             folder,
-            _hold: hold,
             _pin: pin,
             _roots: match read {
                 Tables::Read(_, roots) => Some(roots),
@@ -410,6 +424,7 @@ impl Moment {
         })
     }
 
+    /// The writer's process has met no I/O failure and no purge has cut this moment off.
     fn valid(&self) -> Result<()> {
         if let Some((_, data, _)) = &self._pin {
             data.check_io_errors()
@@ -419,26 +434,11 @@ impl Moment {
             ._pin
             .as_ref()
             .is_some_and(|(p, ..)| p.load(Ordering::Acquire))
-            || !self
-                ._hold
-                .as_ref()
-                .map_or(Ok(true), |h| h.valid())
-                .map_err(|e| failed(&self.folder, "read", e))?
         {
             Err(Error::AuthoritativeErasure)
         } else {
             Ok(())
         }
-    }
-
-    pub(super) fn told<T, E: Into<Failed>>(&self, read: std::result::Result<T, E>) -> Result<T> {
-        self.valid()?;
-        read.map_err(|error| failed(&self.folder, "read", error))
-    }
-
-    /// One of the numbers the store keeps; zero when it was never put.
-    pub(crate) fn number(&self, at: u64) -> Result<u64> {
-        self.told(number(&self.numbers, at))
     }
 
     /// The records of one table, index or count inside a span, in key order or, `back`, the
@@ -554,31 +554,6 @@ impl Moment {
         let reason = redb::Error::Corrupted(reason.to_owned());
         failed(&self.folder, "read", reason)
     }
-
-    /// Reserves first, then gathers a large value or delivery body with one slice range.
-    fn gather(&self, kept: &Beside, reservation: &mut Reservation) -> Result<Vec<u8>> {
-        let places = self.told(places(kept))?;
-        if places.end > self.number(NEXT_PLACE)? || kept.bytes > isize::MAX as u64 {
-            return Err(self.damaged("a large value's address or length is outside the store"));
-        }
-        reservation.grow(kept.bytes)?;
-        let mut stored = Vec::with_capacity(kept.bytes as usize);
-        let slices = self.beside.range::<u64>(places);
-        for slice in slices.map_err(|error| failed(&self.folder, "read", error))? {
-            let (_, slice) = slice.map_err(|error| failed(&self.folder, "read", error))?;
-            stored.extend_from_slice(slice.value());
-        }
-        if stored.len() as u64 != kept.bytes {
-            return Err(self.damaged("a large value's slices are not the bytes its row records"));
-        }
-        Ok(stored)
-    }
-    fn kept_beside(&self, kept: &Beside, reservation: &mut Reservation) -> Result<Value> {
-        let stored = self.gather(kept, reservation)?;
-        // A record its own bytes do not support is damage.
-        let loaded = record::load(stored, reservation)?;
-        loaded.map_err(|reason| self.damaged(reason))
-    }
 }
 
 /// What an index record holds beside its entry: see [`Moment::joined`].
@@ -597,18 +572,27 @@ impl Read for View {
     fn committed(&self) -> &View {
         self
     }
-    fn setting(&self, at: usize) -> Result<Option<u64>> {
-        self.moment.told(setting(&self.moment.numbers, at))
+    fn setting(&self, at: usize) -> Result<Declared> {
+        self.told(setting(&self.moment.numbers, at))
     }
     fn valid(&self) -> Result<()> {
-        self.moment.valid()
+        self.moment.valid()?;
+        let Some(hold) = &self.hold else {
+            // A writer's own view, or the store's lock held shared: nothing a purge revokes.
+            return Ok(());
+        };
+        match hold.valid() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::AuthoritativeErasure),
+            Err(error) => Err(failed(self.folder(), "read", error)),
+        }
     }
     fn commit(&self) -> TxId {
         self.moment.commit
     }
 
     fn row(&self, table: TableId, key: &Key, cover: &mut Passing) -> Result<Option<Row>> {
-        let row = self.moment.told(self.moment.row(table.0, key, cover))?;
+        let row = self.told(self.moment.row(table.0, key, cover))?;
         self.tally(u64::from(row.is_some()));
         Ok(row)
     }
@@ -665,12 +649,12 @@ impl Read for View {
     }
 
     fn count(&self, table: TableId) -> Result<u64> {
-        self.moment.number(count_of(table.0))
+        self.number(count_of(table.0))
     }
 
     fn load(&self, beside: &Beside, reservation: &mut Reservation) -> Result<Value> {
         let held = reservation.bytes();
-        let loaded = self.moment.kept_beside(beside, reservation);
+        let loaded = self.kept_beside(beside, reservation);
         if loaded.is_err() {
             // A load that made no value holds nothing: what it grew is given back.
             reservation.shrink(reservation.bytes() - held);
@@ -703,7 +687,7 @@ impl Read for View {
         // The key and the value are lent by the storage library until the walk moves on.
         while let Some((stored, value)) = records.next_lent().map_err(read)? {
             let record = keys::vector_of(stored, &mut key).ok_or_else(unsound);
-            if !each(moment.told(record).map_err(|e| self.mark(e))?, value)? {
+            if !each(self.told(record).map_err(|e| self.mark(e))?, value)? {
                 break;
             }
         }
@@ -711,7 +695,7 @@ impl Read for View {
     }
 
     fn vector_number(&self, number: VectorNumber) -> Result<u64> {
-        self.moment.number(vector_number_at(number))
+        self.number(vector_number_at(number))
     }
 
     fn damaged(&self, reason: &str) -> Error {
@@ -738,11 +722,51 @@ pub(crate) enum Record<'a> {
 }
 
 impl View {
+    /// Reserves first, then gathers a large value or delivery body with one slice range.
+    fn gather(&self, kept: &Beside, reservation: &mut Reservation) -> Result<Vec<u8>> {
+        let m = &*self.moment;
+        let places = self.told(places(kept))?;
+        if places.end > self.number(NEXT_PLACE)? || kept.bytes > isize::MAX as u64 {
+            return Err(m.damaged("a large value's address or length is outside the store"));
+        }
+        reservation.grow(kept.bytes)?;
+        let mut stored = Vec::with_capacity(kept.bytes as usize);
+        let slices = m.beside.range::<u64>(places);
+        for slice in slices.map_err(|error| failed(&m.folder, "read", error))? {
+            let (_, slice) = slice.map_err(|error| failed(&m.folder, "read", error))?;
+            stored.extend_from_slice(slice.value());
+        }
+        if stored.len() as u64 != kept.bytes {
+            return Err(m.damaged("a large value's slices are not the bytes its row records"));
+        }
+        Ok(stored)
+    }
+    fn kept_beside(&self, kept: &Beside, reservation: &mut Reservation) -> Result<Value> {
+        let stored = self.gather(kept, reservation)?;
+        // A record its own bytes do not support is damage.
+        let loaded = record::load(stored, reservation)?;
+        loaded.map_err(|reason| self.moment.damaged(reason))
+    }
+
+    /// `read`, once this view's moment and its own protection still hold: every read of a
+    /// view is checked this way, so none bypasses the protection.
+    fn told<T, E: Into<Failed>>(&self, read: std::result::Result<T, E>) -> Result<T> {
+        self.valid()?;
+        read.map_err(|error| failed(self.folder(), "read", error))
+    }
+
+    /// One of the numbers the store keeps; zero when it was never put.
+    pub(crate) fn number(&self, at: u64) -> Result<u64> {
+        self.told(number(&self.moment.numbers, at))
+    }
+
     /// `Hold::stamp` on a cursor's own reader file.
     pub(crate) fn stamp(&self, stamp: super::Stamp) -> Result<bool> {
-        let hold = self.moment._hold.as_ref();
-        let stamped = hold.map_or(Ok(true), |hold| hold.stamp(stamp));
-        stamped.map_err(|e| failed(self.folder(), "read", e))
+        let Some(hold) = &self.hold else {
+            return Ok(true);
+        };
+        hold.stamp(stamp)
+            .map_err(|e| failed(self.folder(), "read", e))
     }
 
     pub(crate) fn versions<'a>(
@@ -784,7 +808,7 @@ impl View {
     /// The bound of the owed range `source` names at `named`, when one is marked.
     pub(crate) fn owed(&self, source: u8, named: &[u8]) -> Result<Option<u64>> {
         let m = &*self.moment;
-        let mark = m.told(m.vectors.get(drop::mark(source, named).as_slice()))?;
+        let mark = self.told(m.vectors.get(drop::mark(source, named).as_slice()))?;
         Ok(mark.and_then(|v| v.value().first_chunk().map(|n| u64::from_le_bytes(*n))))
     }
 
@@ -823,7 +847,7 @@ impl View {
         let c = [m.blocks.stats(), m.vectors.stats()];
         let (mut held, mut slack) = (0, 0);
         for found in a.into_iter().chain(b).chain(c) {
-            let found = m.told(found)?;
+            let found = self.told(found)?;
             held += found.stored_bytes() + found.metadata_bytes();
             slack += found.fragmented_bytes();
         }
@@ -841,10 +865,8 @@ impl View {
         eq: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool> {
         let stored = super::keys::stored(table.0, key.as_bytes());
-        let a = self.moment.told(self.moment.rows.get(stored.as_slice()))?;
-        let b = other
-            .moment
-            .told(other.moment.rows.get(stored.as_slice()))?;
+        let a = self.told(self.moment.rows.get(stored.as_slice()))?;
+        let b = other.told(other.moment.rows.get(stored.as_slice()))?;
         if a.as_ref().map(|v| v.value()) == b.as_ref().map(|v| v.value()) {
             return Ok(true);
         }
@@ -852,13 +874,9 @@ impl View {
             return Ok(false);
         };
         let mut cover = budget.passing("compare row")?;
-        let a = self
-            .moment
-            .told(record::decode_record(a.value(), &mut cover))?;
+        let a = self.told(record::decode_record(a.value(), &mut cover))?;
         let mut second = budget.passing("compare row")?;
-        let b = other
-            .moment
-            .told(record::decode_record(b.value(), &mut second))?;
+        let b = other.told(record::decode_record(b.value(), &mut second))?;
         Ok(a.written == b.written
             && a.cells.len() == b.cells.len()
             && a.cells.iter().zip(&b.cells).all(|(a, b)| match (a, b) {
@@ -919,7 +937,7 @@ impl View {
             let key = Key(key[4..].to_vec());
             let record = match kind {
                 Rows => {
-                    let row = m.told(record::decode_record(value, &mut cover))?;
+                    let row = self.told(record::decode_record(value, &mut cover))?;
                     let large = row
                         .cells
                         .iter()
@@ -933,15 +951,15 @@ impl View {
                     Record::Row(TableId(id), row, large)
                 }
                 Index => {
-                    let joined = m.told(entry_of(&key.0, value).ok_or_else(unsound))?;
+                    let joined = self.told(entry_of(&key.0, value).ok_or_else(unsound))?;
                     Record::Index(IndexId(id), key, joined)
                 }
                 Versions => Record::Version(
                     TableId(id),
-                    m.told(record::decode_record(value, &mut cover))?,
+                    self.told(record::decode_record(value, &mut cover))?,
                 ),
                 _ => {
-                    m.told(counts::read(value).ok_or_else(unsound))?;
+                    self.told(counts::read(value).ok_or_else(unsound))?;
                     Record::Count(CountId(id))
                 }
             };
@@ -962,8 +980,8 @@ impl View {
             &m.versions,
         ];
         for (kind, table) in tables.into_iter().zip(at) {
-            let mut records = m.told(table.range::<&[u8]>(..))?;
-            while let Some((key, value)) = m.told(records.next_lent())? {
+            let mut records = self.told(table.range::<&[u8]>(..))?;
+            while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&OWED)) => Owed,
                     (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT))) => Events,
@@ -995,7 +1013,7 @@ impl View {
                             .ok_or_else(|| m.damaged("an invalid index key"))?,
                     ));
                     let joined = &k[4..];
-                    let (length, cut) = m.told(entry_of(joined, v).ok_or_else(unsound))?;
+                    let (length, cut) = self.told(entry_of(joined, v).ok_or_else(unsound))?;
                     changes.put_index(
                         id,
                         super::Entry {
@@ -1006,11 +1024,11 @@ impl View {
                     )?;
                 }
                 Blocks | Vectors => {
-                    let record = m.told(keys::vector_of(k, &mut key).ok_or_else(unsound))?;
+                    let record = self.told(keys::vector_of(k, &mut key).ok_or_else(unsound))?;
                     changes.put_vector(record, v.to_vec())?;
                 }
                 Schema => changes.put_schema(
-                    m.told(std::str::from_utf8(k).map_err(|_| unsound()))?,
+                    self.told(std::str::from_utf8(k).map_err(|_| unsound()))?,
                     v.to_vec(),
                 )?,
                 Numbers => changes.put_number(
@@ -1026,16 +1044,16 @@ impl View {
             Ok(())
         };
         self.pairs(&mut stage)?;
-        let mut beside = m.told(m.beside.range::<u64>(..))?;
-        while let Some((k, v)) = m.told(beside.next_lent())? {
+        let mut beside = self.told(m.beside.range::<u64>(..))?;
+        while let Some((k, v)) = self.told(beside.next_lent())? {
             stage(Slices, &k.to_le_bytes(), v)?;
         }
-        let mut schema = m.told(m.schema.range::<&str>(..))?;
-        while let Some((k, v)) = m.told(schema.next_lent())? {
+        let mut schema = self.told(m.schema.range::<&str>(..))?;
+        while let Some((k, v)) = self.told(schema.next_lent())? {
             stage(Schema, k.as_bytes(), v)?;
         }
-        for number in m.told(m.numbers.range::<u64>(..))? {
-            let (k, v) = m.told(number)?;
+        for number in self.told(m.numbers.range::<u64>(..))? {
+            let (k, v) = self.told(number)?;
             if k.value() != COMMIT {
                 stage(Numbers, &k.value().to_le_bytes(), &v.value().to_le_bytes())?;
             }
@@ -1050,19 +1068,19 @@ impl View {
         bytes: &'a [u8],
         held: &mut Reservation,
     ) -> Result<std::borrow::Cow<'a, [u8]>> {
-        let (_, body, kept) = self.moment.told(record::delivery_parts(bytes))?;
+        let (_, body, kept) = self.told(record::delivery_parts(bytes))?;
         match kept {
-            Some(kept) => self.moment.gather(&kept, held).map(std::borrow::Cow::Owned),
+            Some(kept) => self.gather(&kept, held).map(std::borrow::Cow::Owned),
             None => Ok(std::borrow::Cow::Borrowed(body)),
         }
     }
 
     pub(crate) fn publication_owed(&self) -> Result<bool> {
-        self.moment.number(PUBLICATION_OWED).map(|n| n != 0)
+        self.number(PUBLICATION_OWED).map(|n| n != 0)
     }
 
     pub(crate) fn last_action(&self) -> Result<u64> {
-        self.moment.number(LAST_ACTION)
+        self.number(LAST_ACTION)
     }
 
     pub(crate) fn runtime_record<'a>(&self, key: &'a [u8], value: &'a [u8]) -> Result<Record<'a>> {
@@ -1103,8 +1121,8 @@ impl View {
         each: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let m = &*self.moment;
-        let mut records = m.told(m.vectors.range::<&[u8]>(range))?;
-        while let Some((key, value)) = m.told(records.next_lent())? {
+        let mut records = self.told(m.vectors.range::<&[u8]>(range))?;
+        while let Some((key, value)) = self.told(records.next_lent())? {
             if !each(key, value)? {
                 break;
             }
@@ -1114,8 +1132,8 @@ impl View {
 
     /// Lends each stored declaration until its callback returns.
     pub(crate) fn each_schema(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        for entry in self.moment.told(self.moment.schema.iter())? {
-            let entry = self.moment.told(entry)?;
+        for entry in self.told(self.moment.schema.iter())? {
+            let entry = self.told(entry)?;
             f(entry.1.value())?;
         }
         Ok(())
@@ -1124,9 +1142,7 @@ impl View {
     /// The commit that last changed a schema record. A loaded catalog stays good while this
     /// does not move.
     pub(crate) fn schema_commit(&self) -> Result<TxId> {
-        self.moment
-            .told(number(&self.moment.numbers, SCHEMA_COMMIT))
-            .map(TxId)
+        self.number(SCHEMA_COMMIT).map(TxId)
     }
 }
 
@@ -1139,7 +1155,7 @@ impl ChangeSet {
     pub(crate) fn take_table_number(&mut self) -> Result<TableId> {
         let next = match self.numbers.get(&NEXT_TABLE) {
             Some(next) => *next,
-            None => self.base.moment.number(NEXT_TABLE)?,
+            None => self.base.number(NEXT_TABLE)?,
         };
         let id = u32::try_from(next).map_err(|_| Error::SchemaInvalid {
             reason: "the store has exhausted its table numbers".into(),

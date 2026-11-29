@@ -8,6 +8,7 @@ use contextdb::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Mutex, Weak};
+use std::time::Duration;
 use support::Observer;
 #[test]
 fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
@@ -23,8 +24,8 @@ fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
         now.store(0, SeqCst);
         let observer = Observer::new(now.clone(), advance, cancel);
         let limits = ReadLimits {
-            result_rows: 10_000,
-            active_ms: 7,
+            result_rows: Some(10_000),
+            active: Some(Duration::from_millis(7)),
             ..ReadLimits::default()
         };
         let read = db.read_session_with_progress(limits, observer.clone());
@@ -109,16 +110,25 @@ fn a_purge_between_building_an_answer_and_returning_it_cuts_the_read_off() {
         .read_session_with_progress(ReadLimits::default(), purger.clone())
         .unwrap();
     let q = params! {};
+    let doors = ["database", "transaction", "session", "cursor"];
     for sql in ["SELECT id FROM t", "SELECT id / (id - id) FROM t"] {
-        for door in ["database", "transaction", "session", "cursor"] {
+        for door in doors.into_iter().chain(["frozen session", "frozen cursor"]) {
             support::insert_together(&db, 1..=3);
             let tx = (door == "transaction").then(|| db.transaction().unwrap());
-            let mut cursor = (door == "cursor").then(|| session.open_cursor(sql, &q).unwrap());
+            // A frozen session's own view, the one a successful purge's sweep empties.
+            let frozen = door.starts_with("frozen").then(|| {
+                let read = db.read_session_with_progress(ReadLimits::default(), purger.clone());
+                read.unwrap().into_one_moment().unwrap()
+            });
+            let session = frozen.as_ref().unwrap_or(&session);
+            let mut cursor = door
+                .ends_with("cursor")
+                .then(|| session.open_cursor(sql, &q).unwrap());
             purger.armed.store(true, SeqCst);
             let result = match door {
                 "database" => db.execute(sql, &q).map(drop),
                 "transaction" => tx.as_ref().unwrap().execute(sql, &q).map(drop),
-                "session" => session.execute(sql, &q).map(drop),
+                "session" | "frozen session" => session.execute(sql, &q).map(drop),
                 _ => cursor.as_mut().unwrap().fetch(None).map(drop),
             };
             assert_eq!(
