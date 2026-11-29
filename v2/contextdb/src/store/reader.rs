@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use super::disk::{self, Stored};
 use super::folder::{self, DataFile, Hold, Locked, admit, kept};
 use super::{
-    CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, cache_under, maps,
+    CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, maps,
+    reader_page_cache_bytes,
 };
 use crate::memory::{Budget, account};
 use crate::types::{Error, Result};
@@ -106,7 +107,7 @@ impl ReadStore {
         cache_share: Option<u64>,
         storage: Option<&WrapStorage>,
     ) -> Result<ReadStore> {
-        let cache = cache_under(budget.limit(), cache_share);
+        let cache = reader_page_cache_bytes(budget.limit(), cache_share);
         let account = account(budget.limit(), cache, maps(None));
         let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
         let maps = Arc::new((

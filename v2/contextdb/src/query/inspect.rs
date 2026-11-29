@@ -314,7 +314,7 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         return push(vec![Value::Null; 5]);
     };
     let (share, limit) = (l.cache_share, l.memory);
-    let cache = |share| crate::store::cache_under(limit, share);
+    let cache = |share| crate::store::reader_page_cache_bytes(limit, share);
     let percent = |bytes: u64| limit.map_or(Value::Null, |m| whole(bytes * 100 / m.max(1)));
     push(vec![
         share.map_or(Value::Null, whole),

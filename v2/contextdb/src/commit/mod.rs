@@ -379,7 +379,7 @@ impl Open {
         // The opening option is the session's ceiling, and the only one.
         let ceiling = options.memory_limit.map(|l| l as u64);
         let file = crate::store::data_len(path).unwrap_or(0);
-        let cache = crate::store::cache_under(ceiling, None);
+        let cache = crate::store::writer_page_cache_bytes(ceiling);
         crate::memory::admit(
             ceiling,
             crate::memory::account(ceiling, cache, maps(Some(file))),

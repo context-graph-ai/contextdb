@@ -812,7 +812,7 @@ fn writing_in(
 
 /// The page cache the limit a store remembers calls for, read from its data file.
 fn remembered_cache(backend: DataFile) -> Stored<u64> {
-    let cache = super::cache_under(None, None);
+    let cache = super::writer_page_cache_bytes(None);
     if redb::StorageBackend::len(&backend)? == 0 {
         return Ok(cache);
     }
@@ -821,7 +821,7 @@ fn remembered_cache(backend: DataFile) -> Stored<u64> {
         .set_cache_size(super::pages(cache))
         .open_read_only_with_backend(backend)?;
     match disk::remembered_limit(&data) {
-        Ok(limit) => Ok(super::cache_under(limit, None)),
+        Ok(limit) => Ok(super::writer_page_cache_bytes(limit)),
         Err(disk::Failed::Storage(redb::Error::TableDoesNotExist(_))) => Ok(cache),
         Err(error) => Err(error),
     }

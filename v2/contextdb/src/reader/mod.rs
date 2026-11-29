@@ -199,7 +199,7 @@ impl ReadSession {
             Some(100),
         )?;
         let limit = options.limits.memory;
-        let cache = crate::store::cache_under(limit, options.limits.cache_share);
+        let cache = crate::store::reader_page_cache_bytes(limit, options.limits.cache_share);
         crate::memory::admit(limit, crate::memory::account(limit, cache, maps(None)))?;
         let budget = Budget::new(limit)?;
         let store = ReadStore::open(

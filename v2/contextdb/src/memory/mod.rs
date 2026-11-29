@@ -11,14 +11,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::types::{Error, Result};
 
-/// The size of the page cache of a store opened under this memory limit, in bytes: a quarter
-/// of the limit and never less than 8 MiB, which is also its size when there is no limit. It is
-/// reserved from the budget when the store is opened and does not change until the store is
-/// closed, because the storage library fixes its cache when the data file is opened.
-pub(crate) fn cache_under(limit: Option<u64>, share: Option<u64>) -> u64 {
+pub(crate) fn writer_page_cache_bytes(limit: Option<u64>) -> u64 {
     let limit = limit.unwrap_or(0);
-    share.map_or((limit / 4).max(8 << 20), |p| {
-        limit / 100 * p + limit % 100 * p / 100
+    (limit / 4).max(8 << 20)
+}
+
+pub(crate) fn reader_page_cache_bytes(limit: Option<u64>, share: Option<u64>) -> u64 {
+    let limit_bytes = limit.unwrap_or(0);
+    let reader_default = (limit_bytes / 4).max(8 << 20);
+    share.map_or(reader_default, |p| {
+        limit_bytes / 100 * p + limit_bytes % 100 * p / 100
     })
 }
 
