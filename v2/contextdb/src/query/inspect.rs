@@ -1,5 +1,6 @@
 //! One dispatcher for declared settings and table-driven reports.
 
+use crate::settings::MemoryLimit;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
@@ -176,7 +177,7 @@ pub(super) fn show(
             let fields = match SETTINGS[at].1 {
                 Kind::Bytes => {
                     let handle = budget.handle();
-                    let memory = at == 0;
+                    let memory = at == MemoryLimit as usize;
                     let (limit, used, startup) = if memory {
                         (
                             handle.limit(),

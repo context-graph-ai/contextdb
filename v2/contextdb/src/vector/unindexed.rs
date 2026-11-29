@@ -1,6 +1,7 @@
 //! What a commit's row changes mean for the vector part, worked out once, inside the commit
 //! function, from the complete change set.
 
+use crate::settings::UnindexedVectorLimit;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -222,7 +223,7 @@ pub(crate) fn track_unindexed(
         pending += 1;
         if more + 4 > super::block::BLOCK_BYTES as u64
             || changes
-                .setting(5)?
+                .setting(UnindexedVectorLimit as usize)?
                 .is_some_and(|n| u64::from(entered.unindexed) >= n)
         {
             seal(changes, entered, &mut pending)?;

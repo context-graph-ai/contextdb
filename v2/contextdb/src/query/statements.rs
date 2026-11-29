@@ -45,7 +45,8 @@ fn evict(lines: &mut HashMap<u64, Line>, room: usize) {
 
 impl Statements {
     pub(crate) fn new(budget: &Budget, limit: Option<u64>) -> Self {
-        let limit = AtomicU64::new(limit.unwrap_or(crate::settings::SETTINGS[6].2));
+        let limit =
+            AtomicU64::new(limit.unwrap_or(crate::settings::StatementStatisticsLimit.default()));
         let (lines, budget) = (Mutex::default(), budget.clone());
         Self {
             lines,

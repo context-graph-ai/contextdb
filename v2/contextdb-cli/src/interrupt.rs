@@ -24,11 +24,18 @@ pub fn fire() {
         None => {}
     }
 }
+/// Puts the target it was given back when dropped, on return or unwind; the target it displaces
+/// is let go after the lock is.
+struct Restore(Option<Active>);
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let displaced = std::mem::replace(&mut *active(), self.0.take());
+        drop(displaced);
+    }
+}
 pub fn running<T>(now: Active, call: impl FnOnce() -> T) -> T {
-    let before = active().replace(now);
-    let answer = call();
-    *active() = before;
-    answer
+    let _restore = Restore(active().replace(now));
+    call()
 }
 pub fn reading<T>(reader: &Arc<ReadSession>, call: impl FnOnce() -> T) -> T {
     running(Active::Reader(reader.clone()), call)

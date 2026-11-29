@@ -34,14 +34,33 @@ const ALLOWANCE: u64 = 1 << 20;
 /// counted with its bookkeeping, the plan cache, and the `maps` bytes the store names for a
 /// reader's check or a writer's page maps. Each door's reservations read it, and its floor is
 /// their sum.
-pub(crate) fn account(limit: Option<u64>, cache: u64, maps: u64) -> [u64; 4] {
+pub(crate) fn account(limit: Option<u64>, cache: u64, maps: u64) -> Account {
     let plans = limit.map_or(1 << 20, |limit| (limit / 32).clamp(1 << 20, 8 << 20));
-    [ALLOWANCE, cache, plans, maps]
+    Account {
+        fixed: ALLOWANCE,
+        cache,
+        plans,
+        maps,
+    }
+}
+
+/// What [`account`] sets aside: the allowance, the page cache, the plan cache and the maps.
+pub(crate) struct Account {
+    pub(crate) fixed: u64,
+    pub(crate) cache: u64,
+    pub(crate) plans: u64,
+    pub(crate) maps: u64,
+}
+
+impl Account {
+    pub(crate) fn floor(&self) -> u64 {
+        self.fixed + self.cache + self.plans + self.maps
+    }
 }
 
 /// Refuses a limit below the sum of an open's account, naming that floor.
-pub(crate) fn admit(limit: Option<u64>, account: [u64; 4]) -> Result<()> {
-    let floor = account.iter().sum();
+pub(crate) fn admit(limit: Option<u64>, account: Account) -> Result<()> {
+    let floor = account.floor();
     match limit {
         Some(limit) if limit < floor => Err(refused("open", floor, limit, limit)),
         _ => Ok(()),

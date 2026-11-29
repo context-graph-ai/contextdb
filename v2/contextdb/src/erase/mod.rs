@@ -1,5 +1,5 @@
 //! One standalone removal, choosing from its first view and writing bounded parts.
-use crate::commit::{Open, Staged};
+use crate::commit::{Erasure, Open, Staged};
 use crate::memory::Reservation;
 use crate::query::{self, Visible};
 use crate::schema::{Catalog, Reference, Table};
@@ -15,12 +15,13 @@ type Cached<'a> = (Rules<'a>, Option<Result<Visible<'a>>>, bool);
 pub(crate) fn stage(
     open: &Open,
     selections: &[Delete],
-    purge: bool,
+    mode: Erasure,
     params: &HashMap<String, Value>,
     staged: &mut Staged,
     now: i64,
     examined: crate::query::Counted<'_>,
 ) -> Result<u64> {
+    let purge = mode == Erasure::Purge;
     staged.changes.erasing = purge;
     let first = staged.changes.first().clone();
     let kept = crate::query::Kept::new(staged.budget.passing("purge expression")?);
@@ -193,7 +194,7 @@ pub(crate) fn stage(
             None => changes.note(b'V', table.id, key),
         })?;
     }
-    staged.erasing = Some(purge);
+    staged.erasing = mode;
     Ok(count.get())
 }
 

@@ -136,8 +136,22 @@ crates = ["contextdb"]
 
 [[forbid]]
 name = "store-fs-only-in-store"
-patterns = ["metadata", "MetadataExt", "symlink", "read_link", "OpenOptions", "FileExt", "TryLockError", "lock_shared", "try_lock_shared", "process"]
+patterns = ["metadata", "MetadataExt", "symlink", "read_link", "OpenOptions", "FileExt", "lock_shared", "try_lock_shared", "process"]
 allow = ["contextdb/src/store/**", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+# A refused try of a lock is told apart by store, for its files, and by system, for its own.
+[[forbid]]
+name = "try-lock-error-only-in-store-and-system"
+patterns = ["TryLockError"]
+allow = ["contextdb/src/store/**", "contextdb/src/system/mod.rs", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+# A file lock is let go through the guard in store/folder.rs, which also lets it go on unwind.
+[[forbid]]
+name = "unlock-only-in-the-lock-guard"
+patterns = ["unlock"]
+allow = ["contextdb/src/store/folder.rs", "contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]

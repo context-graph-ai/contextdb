@@ -12,6 +12,7 @@ pub use crate::types::{
 };
 pub(crate) use verify::verify;
 
+use crate::settings::{CompactionInterval, CompactionStart, CompactionStop, Setting};
 use std::ops::Bound::{Excluded, Included};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -279,8 +280,8 @@ pub(crate) fn compact(
 ) -> Result<bool> {
     let (view, _) = open.newest()?;
     let settings = crate::settings::load(|at| view.setting(at))?;
-    let ratio = |at: usize| f64::from_bits(settings[at].unwrap_or(crate::settings::SETTINGS[at].2));
-    let interval = settings[4].unwrap_or(crate::settings::SETTINGS[4].2);
+    let at = |at: Setting| settings[at as usize].unwrap_or(at.default());
+    let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
     (report.compacted_pages, report.compaction_pages_read) = (Some(0), Some(0));
     report.compaction_pages_written = Some(0);
@@ -332,7 +333,7 @@ pub(crate) fn compact(
             .filter(|_| interval > 0)
             .unwrap_or(free + freed);
         *window = Some(now);
-        if rested || (surplus as f64) < total as f64 * ratio(2) {
+        if rested || (surplus as f64) < total as f64 * ratio(CompactionStart) {
             return Ok(false);
         }
     }
@@ -342,7 +343,7 @@ pub(crate) fn compact(
         .reserve(crate::store::COMPACTION_ROOM, "transaction")
         .inspect_err(|_| report.memory_refused = Some(true))?;
     let stop = if running {
-        (total as f64 * ratio(3)).ceil() as u64
+        (total as f64 * ratio(CompactionStop)).ceil() as u64
     } else {
         0
     };
@@ -460,7 +461,7 @@ fn settle(
 /// Answers whether it progressed, whether more is due, and the actions it delivered and
 /// deferred.
 pub(crate) fn deliver(open: &Open) -> Result<(bool, bool, u64, u64)> {
-    let Ok(_dispatch) = open.deliveries.active.try_lock() else {
+    let Some(_dispatch) = crate::system::try_locked(&open.deliveries.active) else {
         return Ok((false, false, 0, 0));
     };
     let (mut carried, mut tally) = (None, (0, 0));
@@ -561,7 +562,7 @@ fn pass(
 /// Step two of the same cycle; the commit lock serializes both timer and caller drives.
 pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
     use crate::types::MissedTickPolicy::*;
-    let Ok(_running) = open.triggers.running.try_lock() else {
+    let Some(_running) = crate::system::try_locked(&open.triggers.running) else {
         return Ok(false);
     };
     let now = crate::system::now_millis(&*open.clock).max(0) as u64;

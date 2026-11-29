@@ -11,6 +11,7 @@
 //! changed the schema, the next free place, the declared memory limit, each table's row count,
 //! and the vector part's three numbers.
 
+use crate::settings::MemoryLimit;
 use std::cell::Cell;
 use std::io::{self, ErrorKind};
 use std::ops::{Bound, Range};
@@ -82,6 +83,25 @@ const NUMBERS: TableDefinition<u64, u64> = TableDefinition::new("numbers");
 const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vector_blocks");
 /// The vector part's partition entries and pending entries, under their keys as `keys::vector`
 /// writes them.
+/// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
+/// told apart by a key's first byte into its records, event records and owed marks, then what
+/// an export copies after the walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Walked {
+    Rows,
+    Index,
+    Counts,
+    Blocks,
+    Vectors,
+    Events,
+    Owed,
+    Versions,
+    Schema,
+    Numbers,
+    Slices,
+}
+use Walked::*;
+
 pub(crate) const DELIVERY: u8 = keys::LEFT + 1;
 pub(crate) const SCHEDULE: u8 = DELIVERY + 1;
 pub(crate) const AUDIT: u8 = SCHEDULE + 1;
@@ -291,7 +311,7 @@ fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Option<u
 pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<Option<u64>> {
     let read = data.begin_read()?;
     let numbers = read.open_table(NUMBERS)?;
-    Ok(setting(&numbers, 0)?.and_then(crate::settings::limit))
+    Ok(setting(&numbers, MemoryLimit as usize)?.and_then(crate::settings::limit))
 }
 
 /// Makes the tables in a data file that does not have them yet.
@@ -719,9 +739,9 @@ pub(crate) enum Record<'a> {
 
 impl View {
     /// `Hold::stamp` on a cursor's own reader file.
-    pub(crate) fn stamp(&self, deadline: Option<Option<i64>>) -> Result<bool> {
+    pub(crate) fn stamp(&self, stamp: super::Stamp) -> Result<bool> {
         let hold = self.moment._hold.as_ref();
-        let stamped = hold.map_or(Ok(true), |hold| hold.stamp(deadline));
+        let stamped = hold.map_or(Ok(true), |hold| hold.stamp(stamp));
         stamped.map_err(|e| failed(self.folder(), "read", e))
     }
 
@@ -858,41 +878,38 @@ impl View {
         let mut lent = Key(Vec::new());
         self.pairs(|kind, key, value| {
             let bytes = (key.len() + value.len()) as u64;
-            if kind == 4 && key.first() == Some(&OWED) {
-                return Ok(());
-            }
-            if kind == 4 && key.first().is_some_and(|k| (DELIVERY..=AUDIT).contains(k)) {
-                return f(self.runtime_record(key, value)?, bytes);
+            match kind {
+                Owed => return Ok(()),
+                Events => return f(self.runtime_record(key, value)?, bytes),
+                _ => {}
             }
             // A record under an owed range is no table's and is passed by.
-            let at = usize::from(kind == 3 || kind == 4);
+            let vector = matches!(kind, Blocks | Vectors);
+            let at = usize::from(vector);
             let id = key
                 .get(at..at + 4)
                 .ok_or_else(|| m.damaged("a record key lacks its owner"))?;
-            let source = [
-                drop::ROWS,
-                drop::INDEX,
-                drop::KEPT,
-                drop::VECTOR,
-                drop::VECTOR,
-            ];
+            let source = match kind {
+                Index => drop::INDEX,
+                Counts => drop::KEPT,
+                Blocks | Vectors => drop::VECTOR,
+                _ => drop::ROWS,
+            };
             let (row, commit) = key.split_at(key.len().saturating_sub(8));
             let commit = commit.try_into().map_or(0, u64::from_be_bytes);
-            if self
-                .owed(*source.get(kind).unwrap_or(&drop::ROWS), id)?
-                .is_some()
-                || kind == 5 && self.retired(id, row)?.is_some_and(|gone| commit <= gone)
+            if self.owed(source, id)?.is_some()
+                || kind == Versions && self.retired(id, row)?.is_some_and(|gone| commit <= gone)
             {
                 return Ok(());
             }
-            if kind == 3 || kind == 4 {
+            if vector {
                 let record = keys::vector_of(key, &mut lent)
                     .ok_or_else(|| m.damaged("an invalid vector record key"))?;
-                if keys::vector(record) != key || keys::with_blocks(key[0]) != (kind == 3) {
+                if keys::vector(record) != key || keys::with_blocks(key[0]) != (kind == Blocks) {
                     return Err(m.damaged("a vector record is under the wrong key"));
                 }
                 let id = VectorId(u32::from_be_bytes(std::array::from_fn(|i| key[i + 1])));
-                f(Record::Vector(id, kind == 3, record, value), bytes)?;
+                f(Record::Vector(id, kind == Blocks, record, value), bytes)?;
                 return Ok(());
             }
             let id = key
@@ -901,7 +918,7 @@ impl View {
             let id = u32::from_be_bytes(*id);
             let key = Key(key[4..].to_vec());
             let record = match kind {
-                0 => {
+                Rows => {
                     let row = m.told(record::decode_record(value, &mut cover))?;
                     let large = row
                         .cells
@@ -915,11 +932,11 @@ impl View {
                         .fold(0, u64::saturating_add);
                     Record::Row(TableId(id), row, large)
                 }
-                1 => {
+                Index => {
                     let joined = m.told(entry_of(&key.0, value).ok_or_else(unsound))?;
                     Record::Index(IndexId(id), key, joined)
                 }
-                5 => Record::Version(
+                Versions => Record::Version(
                     TableId(id),
                     m.told(record::decode_record(value, &mut cover))?,
                 ),
@@ -933,21 +950,25 @@ impl View {
     }
 
     /// The lent byte-table walk shared by inspection and record copying.
-    fn pairs(&self, mut each: impl FnMut(usize, &[u8], &[u8]) -> Result<()>) -> Result<()> {
+    fn pairs(&self, mut each: impl FnMut(Walked, &[u8], &[u8]) -> Result<()>) -> Result<()> {
         let m = &*self.moment;
-        for (kind, table) in [
+        let tables = [Rows, Index, Counts, Blocks, Vectors, Versions];
+        let at = [
             &m.rows,
             &m.index,
             &m.counts,
             &m.blocks,
             &m.vectors,
             &m.versions,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        for (kind, table) in tables.into_iter().zip(at) {
             let mut records = m.told(table.range::<&[u8]>(..))?;
             while let Some((key, value)) = m.told(records.next_lent())? {
+                let kind = match (kind, key.first()) {
+                    (Vectors, Some(&OWED)) => Owed,
+                    (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT))) => Events,
+                    _ => kind,
+                };
                 each(kind, key, value)?;
             }
         }
@@ -968,7 +989,7 @@ impl View {
             }
             let held = budget.reserve((128 + 2 * k.len() + v.len()) as u64, "export")?;
             match kind {
-                1 => {
+                Index => {
                     let id = IndexId(u32::from_be_bytes(
                         *k.first_chunk()
                             .ok_or_else(|| m.damaged("an invalid index key"))?,
@@ -984,19 +1005,15 @@ impl View {
                         Key(joined[length..].to_vec()),
                     )?;
                 }
-                3 | 4
-                    if kind == 3
-                        || k.first()
-                            .is_none_or(|k| !(DELIVERY..=AUDIT).contains(k) && *k != OWED) =>
-                {
+                Blocks | Vectors => {
                     let record = m.told(keys::vector_of(k, &mut key).ok_or_else(unsound))?;
                     changes.put_vector(record, v.to_vec())?;
                 }
-                6 => changes.put_schema(
+                Schema => changes.put_schema(
                     m.told(std::str::from_utf8(k).map_err(|_| unsound()))?,
                     v.to_vec(),
                 )?,
-                7 => changes.put_number(
+                Numbers => changes.put_number(
                     u64::from_le_bytes(k.try_into().expect("a number key")),
                     u64::from_le_bytes(v.try_into().expect("a number value")),
                 )?,
@@ -1011,19 +1028,19 @@ impl View {
         self.pairs(&mut stage)?;
         let mut beside = m.told(m.beside.range::<u64>(..))?;
         while let Some((k, v)) = m.told(beside.next_lent())? {
-            stage(8, &k.to_le_bytes(), v)?;
+            stage(Slices, &k.to_le_bytes(), v)?;
         }
         let mut schema = m.told(m.schema.range::<&str>(..))?;
         while let Some((k, v)) = m.told(schema.next_lent())? {
-            stage(6, k.as_bytes(), v)?;
+            stage(Schema, k.as_bytes(), v)?;
         }
         for number in m.told(m.numbers.range::<u64>(..))? {
             let (k, v) = m.told(number)?;
             if k.value() != COMMIT {
-                stage(7, &k.value().to_le_bytes(), &v.value().to_le_bytes())?;
+                stage(Numbers, &k.value().to_le_bytes(), &v.value().to_le_bytes())?;
             }
         }
-        stage(7, &COMMIT.to_le_bytes(), &m.commit.0.to_le_bytes())?;
+        stage(Numbers, &COMMIT.to_le_bytes(), &m.commit.0.to_le_bytes())?;
         dest.commit(changes)?;
         Ok(records)
     }
@@ -1354,11 +1371,11 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
         }
         for (kind, key, value) in &changes.copied {
             match kind {
-                0 => rows.insert_discard(key.as_slice(), value.as_slice())?,
-                2 => counts.insert_discard(key.as_slice(), value.as_slice())?,
-                4 => vectors.insert_discard(key.as_slice(), value.as_slice())?,
-                5 => versions.insert_discard(key.as_slice(), value.as_slice())?,
-                8 => drop(beside.insert(
+                Rows => rows.insert_discard(key.as_slice(), value.as_slice())?,
+                Counts => counts.insert_discard(key.as_slice(), value.as_slice())?,
+                Events | Owed => vectors.insert_discard(key.as_slice(), value.as_slice())?,
+                Versions => versions.insert_discard(key.as_slice(), value.as_slice())?,
+                Slices => drop(beside.insert(
                     u64::from_le_bytes(key.as_slice().try_into().expect("a slice place")),
                     value.as_slice(),
                 )?),

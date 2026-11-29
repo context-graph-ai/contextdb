@@ -12,6 +12,7 @@
 //! lock is let go by unlocking the file before it is closed: a copy a child still has then
 //! holds nothing.
 
+use std::borrow::Borrow;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::io::{self, Read as _, Write as _};
@@ -51,13 +52,93 @@ pub(crate) fn canonical(folder: &Path) -> crate::types::Result<PathBuf> {
     })
 }
 
-/// Makes an export's destination folder, refusing one that is already there.
-pub(super) fn create_export_dir(dest: &Path) -> crate::types::Result<()> {
-    fs::create_dir(dest).map_err(|error| Error::StoreIo {
-        operation: "export",
-        path: dest.into(),
-        reason: error.to_string(),
-    })
+/// A file, or an export's folder, removed with what it holds when this is dropped, unless it
+/// was kept.
+pub(super) struct Removed(Option<PathBuf>, Option<Beside>);
+
+/// The open folder an export's folder was made in, that folder open, its name and the
+/// destination's.
+struct Beside(File, File, String, std::ffi::OsString);
+
+impl Removed {
+    pub(super) fn file(path: PathBuf) -> Removed {
+        Removed(Some(path), None)
+    }
+
+    /// An export's folder in the folder that holds `dest`, made under a short name nobody else
+    /// had and that is not `dest`'s, refusing at once a `dest` that is already there. That
+    /// folder is opened once, here, and the export is published and removed through it, so a
+    /// later change of the working directory, of a link on the way or of where it is moves
+    /// neither its publication nor its removal.
+    pub(super) fn export_beside(dest: &Path) -> io::Result<Removed> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = dest.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = fs::canonicalize(parent.unwrap_or(Path::new(".")))?;
+        let folder = File::open(&parent)?;
+        if fs::symlink_metadata(parent.join(name)).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let temp = format!(".contextdb-export-{}-{n}", std::process::id());
+            if temp.eq_ignore_ascii_case(&name.to_string_lossy()) {
+                continue;
+            }
+            match system::create_dir_in(&folder, temp.as_ref()) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                made => made?,
+            }
+            let made = system::open_in(&folder, temp.as_ref(), true)
+                .and_then(|made| Ok((system::fd_path(&made)?, made)));
+            return match made {
+                Ok((path, made)) => Ok(Removed(
+                    Some(path),
+                    Some(Beside(folder, made, temp, name.into())),
+                )),
+                Err(e) => {
+                    let _ = system::remove_dir_all_in(&folder, temp.as_ref());
+                    Err(e)
+                }
+            };
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.as_deref().expect("removed only when dropped")
+    }
+
+    pub(super) fn keep(mut self) {
+        self.0 = None;
+    }
+
+    /// Moves an export's folder to its destination, refusing one that is there, and keeps it.
+    /// The bytes of the data file in an export's own folder, wherever that has moved.
+    pub(super) fn data_len(&self) -> io::Result<u64> {
+        let Beside(_, made, ..) = self.1.as_ref().expect("an export's folder");
+        system::open_in(made, "data".as_ref(), false)?
+            .metadata()
+            .map(|data| data.len())
+    }
+
+    pub(super) fn publish(self) -> io::Result<()> {
+        let Beside(folder, _, temp, to) = self.1.as_ref().expect("an export's folder");
+        system::rename_no_replace_in(folder, temp.as_ref(), to)?;
+        self.keep();
+        Ok(())
+    }
+}
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let _ = match (self.0.take(), &self.1) {
+            (Some(_), Some(Beside(folder, _, temp, _))) => {
+                system::remove_dir_all_in(folder, temp.as_ref())
+            }
+            (Some(path), None) => fs::remove_file(path),
+            (None, _) => Ok(()),
+        };
+    }
 }
 
 /// Removes a socket an earlier writer left at `path`, and refuses to touch anything else there.
@@ -226,12 +307,46 @@ impl StorageBackend for Plain {
     }
 }
 
-/// A file this process holds locked. Dropping it unlocks the file and then closes it.
-pub(super) struct Locked(File);
+/// A lock this process took on a file it owns or borrows, made only once the lock is taken.
+/// `release` lets it go and says whether that failed; a drop on any other path lets it go
+/// unheard. An owned file is closed after it is let go.
+pub(super) struct Locked<F: Borrow<File> = File>(Option<F>);
 
-impl Drop for Locked {
+impl<F: Borrow<File>> Locked<F> {
+    /// Waits for the file alone.
+    pub(super) fn exclusive(file: F) -> io::Result<Self> {
+        file.borrow().lock()?;
+        Ok(Locked(Some(file)))
+    }
+
+    /// Waits for the file shared.
+    pub(super) fn shared(file: F) -> io::Result<Self> {
+        file.borrow().lock_shared()?;
+        Ok(Locked(Some(file)))
+    }
+
+    /// A lock the caller has just taken.
+    fn taken(file: F) -> Self {
+        Locked(Some(file))
+    }
+
+    pub(super) fn release(mut self) -> io::Result<()> {
+        self.0.take().map_or(Ok(()), |file| file.borrow().unlock())
+    }
+}
+
+impl<F: Borrow<File>> std::ops::Deref for Locked<F> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        self.0.as_ref().expect("held until released").borrow()
+    }
+}
+
+impl<F: Borrow<File>> Drop for Locked<F> {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        if let Some(file) = &self.0 {
+            let _ = file.borrow().unlock();
+        }
     }
 }
 
@@ -280,15 +395,12 @@ pub(super) fn take_lock(
                 return Ok(Err(Error::HeldByReaders { path }));
             }
         }
-        held.push(Locked(file));
+        held.push(Locked::taken(file));
         if waiting.is_none() {
-            let lock = held.last_mut().expect("ownership");
-            lock.0.set_len(0)?;
-            lock.0
-                .write_all(std::process::id().to_string().as_bytes())?;
-            let mark = Locked(kept(&folder.join("writer"))?);
-            mark.0.lock_shared()?;
-            waiting = Some(mark);
+            let mut lock: &File = held.last().expect("ownership");
+            lock.set_len(0)?;
+            lock.write_all(std::process::id().to_string().as_bytes())?;
+            waiting = Some(Locked::shared(kept(&folder.join("writer"))?)?);
         }
     }
     look_through(&readers, system::now_millis(clock))?;
@@ -302,81 +414,84 @@ pub(super) fn admit(folder: &Path, mark: &File) -> io::Result<()> {
     if fs::read_to_string(folder.join("lock"))?.trim().parse() == Ok(std::process::id()) {
         return Ok(());
     }
-    mark.lock()?;
-    mark.unlock()
+    Locked::exclusive(mark)?.release()
 }
 
 /// One reader's file in `readers/`. It names the commit the reader reads, the lock held on it
 /// says the reader is alive, and it is removed when the reader lets the commit go.
+/// The file is removed before it is let go and closed.
 pub(super) struct Hold {
     pub(super) commit: u64,
-    path: PathBuf,
-    _locked: Locked,
+    path: Removed,
+    locked: Locked,
+}
+
+/// What [`Hold::stamp`] does with a reader's file besides reading it.
+#[derive(Clone, Copy)]
+pub(crate) enum Stamp {
+    Inspect,
+    WriteNoDeadline,
+    WriteDeadline(i64),
 }
 
 impl Hold {
     pub(super) fn valid(&self) -> io::Result<bool> {
-        Ok(self._locked.0.metadata()?.len() > 0)
+        Ok(self.locked.metadata()?.len() > 0)
     }
 
-    /// Leaves a file naming `commit`. The caller holds the short lock.
+    /// Leaves a file naming `commit` under a name no other file has, an earlier process's
+    /// under the same number included. The caller holds the short lock.
     pub(super) fn leave(readers: &Path, commit: u64) -> io::Result<Hold> {
         // Two stores read in one process leave two files.
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = readers.join(name);
-        let file = kept(&path)?;
-        file.lock()?;
-        let mut file = Locked(file);
-        file.0.write_all(commit.to_string().as_bytes())?;
+        let (path, file) = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = readers.join(format!("{}-{n}", std::process::id()));
+            let mut open = OpenOptions::new();
+            match open.read(true).write(true).create_new(true).open(&path) {
+                Ok(file) => break (Removed::file(path), file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let locked = Locked::exclusive(file)?;
+        (&*locked).write_all(commit.to_string().as_bytes())?;
         Ok(Hold {
             commit,
             path,
-            _locked: file,
+            locked,
         })
     }
 
-    /// Reads the body under the readers gate by this file's own descriptor and, given `deadline`,
-    /// rewrites it. False when the writer let it go; `AuthoritativeErasure` when a purge did.
-    pub(super) fn stamp(&self, deadline: Option<Option<i64>>) -> Stored<bool> {
-        let gate = Locked(File::open(self.path.parent().expect("the readers folder"))?);
-        gate.0.lock_shared()?;
-        let (file, mut body, commit) = (&self._locked.0, [0; 48], self.commit);
+    /// Reads the body under the readers gate by this file's own descriptor and rewrites it as
+    /// `stamp` says. False when the writer let it go; `AuthoritativeErasure` when a purge did.
+    pub(super) fn stamp(&self, stamp: Stamp) -> Stored<bool> {
+        let _gate = Locked::shared(File::open(self.path.path().parent().expect("readers"))?)?;
+        let (file, mut body, commit) = (&*self.locked, [0; 48], self.commit);
         let len = file.read_at(&mut body, 0)?;
-        match (&body[..len], deadline) {
-            ([], _) => Err(Error::AuthoritativeErasure.into()),
-            (b"!", _) => Ok(false),
-            (_, None) => Ok(true),
-            (_, Some(at)) => {
-                let new = at.map_or(commit.to_string(), |at| format!("{commit} {at}"));
-                file.write_all_at(new.as_bytes(), 0)?;
-                file.set_len(new.len() as u64)?;
-                Ok(true)
-            }
-        }
-    }
-}
-
-impl Drop for Hold {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let new = match (&body[..len], stamp) {
+            ([], _) => return Err(Error::AuthoritativeErasure.into()),
+            (b"!", _) => return Ok(false),
+            (_, Stamp::Inspect) => return Ok(true),
+            (_, Stamp::WriteNoDeadline) => commit.to_string(),
+            (_, Stamp::WriteDeadline(at)) => format!("{commit} {at}"),
+        };
+        file.write_all_at(new.as_bytes(), 0)?;
+        file.set_len(new.len() as u64)?;
+        Ok(true)
     }
 }
 
 /// The oldest commit that a living reader's file names, found under the short lock. A file
 /// whose reader is gone is removed.
 pub(super) fn oldest_held(readers: &Path, gate: &File, now: i64) -> io::Result<Option<u64>> {
-    match gate.try_lock() {
-        Ok(()) => {}
+    let gate = match gate.try_lock() {
+        Ok(()) => Locked::taken(gate),
         Err(TryLockError::WouldBlock) => return Ok(Some(0)),
         Err(TryLockError::Error(error)) => return Err(error),
-    }
+    };
     let oldest = look_through(readers, now);
-    gate.unlock()?;
+    gate.release()?;
     oldest
 }
 
@@ -400,8 +515,9 @@ fn look_through(readers: &Path, now: i64) -> io::Result<Option<u64>> {
         match file.try_lock() {
             // Nobody holds it: its reader is gone, and may have removed it already.
             Ok(()) => {
+                let locked = Locked::taken(&file);
                 let _ = fs::remove_file(&path);
-                file.unlock()?;
+                locked.release()?;
             }
             Err(TryLockError::WouldBlock) => {
                 let mut named = String::new();
@@ -465,7 +581,7 @@ pub(super) fn writer_running(folder: &Path) -> io::Result<bool> {
     };
     match file.try_lock_shared() {
         Ok(()) => {
-            file.unlock()?;
+            Locked::taken(file).release()?;
             Ok(false)
         }
         Err(TryLockError::WouldBlock) => Ok(true),
@@ -493,6 +609,17 @@ pub(super) fn writing_with_cache(
         surplus: Default::default(),
         space: super::space::Space::opened(folder),
     })
+}
+
+impl super::Store {
+    /// Closes a store written in the export folder `temp` and moves that folder to its
+    /// destination, `dest` as the caller named it; answers the bytes of its data file.
+    pub(super) fn publish(self, temp: Removed, dest: &Path) -> crate::Result<u64> {
+        let failed = |e| disk::failed(dest, "export", e);
+        self.close()?;
+        let bytes = temp.data_len().map_err(failed)?;
+        temp.publish().map_err(failed).map(|()| bytes)
+    }
 }
 
 impl HeldFor {
@@ -523,8 +650,8 @@ impl HeldFor {
         let backend = DataFile::over(super::folder::kept(&folder.join("data"))?, storage, maps)?;
         // Only a writer holds the page maps of its file.
         locked(&maps.0).cover(super::maps(Some(redb::StorageBackend::len(&backend)?)))?;
-        let running = Locked(File::open(folder.join("data"))?);
-        running.0.lock()?; // Waits at most for a probe's instant.
+        // Waits at most for a probe's instant.
+        let running = Locked::exclusive(File::open(folder.join("data"))?)?;
         if limit.is_none() && cache != 0 {
             cache = Self::remembered_cache(backend.clone())?;
         }
@@ -589,15 +716,15 @@ impl HeldFor {
                 return Err(e.into());
             }
             _ => {
-                let lock = Locked(File::open(folder.join("lock"))?);
-                match lock.0.try_lock_shared() {
+                let lock = File::open(folder.join("lock"))?;
+                match lock.try_lock_shared() {
                     Err(TryLockError::WouldBlock) => {
                         let path = folder.to_path_buf();
                         return Err(Error::DatabaseLocked { path }.into());
                     }
                     locked => locked.map_err(io::Error::from)?,
                 }
-                Some(lock)
+                Some(Locked::taken(lock))
             }
         };
         let fixing = Fixing {

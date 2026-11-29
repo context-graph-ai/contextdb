@@ -1408,20 +1408,6 @@ fn a_range_read_from_the_far_end_is_the_forward_read_reversed_on_the_file_and_in
 }
 
 #[test]
-fn the_space_file_keeps_its_retry_and_the_partitions_that_fit_past_a_mebibyte() {
-    let folder = fresh_folder("space-past-a-mebibyte");
-    // 2^20 refused partitions of 16 bytes each pass 1 MiB, and the file's limit too.
-    let full: Vec<_> = (0..1 << 20)
-        .map(|n| (VectorId(n), n, u64::from(n)))
-        .collect();
-    let (store, _budget) = opened(&folder);
-    store.remember(|space| (space.retry, space.full) = (((1, 2), 3, true), full.clone()));
-    let read = super::Space::read(&folder);
-    assert_eq!(read.retry, ((1, 2), 3, true), "the retry is never dropped");
-    assert!(read.full.len() > 1 << 16 && full.starts_with(&read.full));
-}
-
-#[test]
 fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
     let folder = fresh_folder("slices-past-the-allowance");
     drop(opened(&folder));
@@ -1440,4 +1426,178 @@ fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
     tamper(&folder, BESIDE, |t| {
         assert_eq!(t.iter().unwrap().count(), 0, "no slice orphaned")
     });
+}
+
+/// A data file whose close fails, as the last write of a close on a full disk does.
+#[derive(Debug)]
+struct Unclosable(std::fs::File);
+
+impl super::StorageBackend for Unclosable {
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.0, out, offset)
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.0.sync_data()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(&self.0, data, offset)
+    }
+    fn close(&self) -> std::io::Result<()> {
+        Err(std::io::Error::other("the disk is full"))
+    }
+}
+
+#[test]
+fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_folder_made_meanwhile()
+ {
+    let folder = fresh_folder("space-past-a-mebibyte");
+    // 2^20 refused partitions of 16 bytes each pass 1 MiB, and the file's limit too.
+    let full: Vec<_> = (0..1 << 20)
+        .map(|n| (VectorId(n), n, u64::from(n)))
+        .collect();
+    let (store, _budget) = opened(&folder);
+    store.remember(|space| (space.retry, space.full) = (((1, 2), 3, true), full.clone()));
+    let read = super::Space::read(&folder);
+    assert_eq!(read.retry, ((1, 2), 3, true), "the retry is never dropped");
+    assert!(read.full.len() > 1 << 16 && full.starts_with(&read.full));
+    assert!(
+        !folder.join("space.tmp").exists(),
+        "the replacement was moved over the file"
+    );
+    let around = fresh_folder("export-publish");
+    std::fs::create_dir_all(&around).unwrap();
+    let dest = around.join("copy");
+    let budget = Budget::new(None).unwrap();
+    let staged = |storage: Option<&super::WrapStorage>, dest: &std::path::Path| {
+        let temp = super::Removed::export_beside(dest).unwrap();
+        let options = super::WriteOpenOptions {
+            storage,
+            ..Default::default()
+        };
+        let store = super::folder::writing_with_cache(temp.path(), &budget, &options, 0).unwrap();
+        (store, temp)
+    };
+    let names = |at: &std::path::Path| {
+        let names = std::fs::read_dir(at)
+            .unwrap()
+            .map(|e| e.unwrap().file_name());
+        names.collect::<Vec<_>>()
+    };
+    let left = || names(&around);
+    // A close that fails is the export's failure, and its folder goes with it.
+    let unclosable: super::WrapStorage = std::sync::Arc::new(|file| Ok(Box::new(Unclosable(file))));
+    let (store, temp) = staged(Some(&unclosable), &dest);
+    let closed = store.publish(temp, &dest);
+    assert!(matches!(closed, Err(Error::StoreIo { .. })), "{closed:?}");
+    assert!(left().is_empty(), "a failed export leaves nothing");
+    // Of two exports to one destination the first to finish has it; the other leaves nothing.
+    let (first, second) = (staged(None, &dest), staged(None, &dest));
+    assert!(first.0.publish(first.1, &dest).unwrap() > 0);
+    let refused = second.0.publish(second.1, &dest);
+    assert!(matches!(refused, Err(Error::StoreIo { .. })), "{refused:?}");
+    assert_eq!(left(), ["copy"]);
+    // A destination made while an export ran, empty as a plain rename would replace it, is
+    // refused and kept as it was.
+    std::fs::remove_dir_all(&dest).unwrap();
+    let (store, temp) = staged(None, &dest);
+    std::fs::create_dir(&dest).unwrap();
+    let refused = store.publish(temp, &dest);
+    assert!(matches!(refused, Err(Error::StoreIo { .. })), "{refused:?}");
+    assert_eq!(left(), ["copy"]);
+    assert_eq!(
+        std::fs::read_dir(&dest).unwrap().count(),
+        0,
+        "it is untouched"
+    );
+    // A destination name of 255 bytes, the longest a folder takes, is exported to.
+    let long = around.join("n".repeat(255));
+    let (store, temp) = staged(None, &long);
+    assert!(store.publish(temp, &long).unwrap() > 0 && long.is_dir());
+    // The folder that holds the destination is fixed when the export starts: a link on the
+    // way to it pointed elsewhere meanwhile neither receives the copy nor loses anything.
+    let (first, other, link) = (
+        around.join("first"),
+        around.join("other"),
+        around.join("link"),
+    );
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("sentinel"), b"kept").unwrap();
+    let point = |at: &std::path::Path| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(at, &link).unwrap();
+    };
+    point(&first);
+    let (store, temp) = staged(None, &link.join("copy"));
+    point(&other);
+    assert!(store.publish(temp, &link.join("copy")).unwrap() > 0);
+    point(&first);
+    let (store, temp) = staged(None, &link.join("later"));
+    point(&other);
+    drop((store, temp));
+    assert_eq!(
+        names(&first),
+        ["copy"],
+        "published where it began; the failed one left nothing"
+    );
+    assert_eq!(
+        names(&other),
+        ["sentinel"],
+        "the folder pointed to meanwhile is untouched"
+    );
+    // A destination named as the next export folder would be is not shown before it is whole.
+    let made = |at: &Path| {
+        names(at)
+            .into_iter()
+            .find(|n| n.to_string_lossy().starts_with(".c"))
+    };
+    let probe = super::Removed::export_beside(&around.join("probe")).unwrap();
+    let probed = made(&around).unwrap();
+    let (name, n) = probed.to_str().unwrap().rsplit_once('-').unwrap();
+    let clash = around.join(format!("{name}-{}", n.parse::<u64>().unwrap() + 1));
+    drop(probe);
+    let (store, temp) = staged(None, &clash);
+    assert!(
+        !clash.exists(),
+        "the destination is absent while the copy is written"
+    );
+    assert!(store.publish(temp, &clash).unwrap() > 0 && clash.is_dir());
+    // An export's folder is removed from the folder it was made in, wherever that has moved;
+    // the folder now at its old path, holding one of the same name, is untouched.
+    let (home, moved) = (around.join("home"), around.join("moved"));
+    std::fs::create_dir(&home).unwrap();
+    let (store, temp) = staged(None, &home.join("copy"));
+    let other = home.join(made(&home).unwrap());
+    drop(store);
+    std::fs::rename(&home, &moved).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("sentinel"), b"kept").unwrap();
+    drop(temp);
+    assert_eq!(names(&other), ["sentinel"]);
+    assert!(names(&moved).is_empty(), "the export's own folder is gone");
+    // On Linux the store open in it follows it too, and it is published and measured there.
+    if cfg!(target_os = "linux") {
+        let (home, moved) = (around.join("home-2"), around.join("moved-2"));
+        std::fs::create_dir(&home).unwrap();
+        let (store, temp) = staged(None, &home.join("copy"));
+        let other = home.join(made(&home).unwrap());
+        std::fs::rename(&home, &moved).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("data"), b"x").unwrap();
+        let bytes = store.publish(temp, &home.join("copy")).unwrap();
+        assert_eq!(
+            bytes,
+            std::fs::metadata(moved.join("copy/data")).unwrap().len()
+        );
+        assert_eq!(
+            (names(&other), std::fs::read(other.join("data")).unwrap()),
+            (vec!["data".into()], b"x".to_vec())
+        );
+    }
 }

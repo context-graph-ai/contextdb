@@ -2,7 +2,7 @@
 //! Scheduling reads time only through `Clock`; a timer wake alone never makes a poll due.
 
 use crate::types::Result;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where the engine gets the time of day.
@@ -194,11 +194,179 @@ pub(crate) fn wait_readable(
 pub(crate) fn unlink_in(directory: &std::fs::File, name: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
+    unlinked_at(directory.as_raw_fd(), &name, 0)
+}
+
+fn unlinked_at(at: std::os::fd::RawFd, name: &std::ffi::CStr, flags: i32) -> std::io::Result<()> {
     // SAFETY: `name` is a NUL-terminated string alive for the call, the descriptor is open.
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+    if unsafe { libc::unlinkat(at, name.as_ptr(), flags) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Removes the folder `name` from the open `directory` with all it holds, wherever that
+/// directory has since been moved, never following a link out of it.
+pub(crate) fn remove_dir_all_in(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
+    removed_at(directory.as_raw_fd(), &name)
+}
+
+/// Makes the folder `name` in the open `directory`, wherever that directory has since been moved.
+pub(crate) fn create_dir_in(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
+    // SAFETY: `name` is a NUL-terminated string alive for the call, the descriptor is open.
+    if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Opens `name` in the open `directory` for reading, a folder when `folder` is set, wherever
+/// that directory has since been moved, never following a link.
+pub(crate) fn open_in(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+    folder: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
+    opened_at(directory.as_raw_fd(), &name, folder).map(std::fs::File::from)
+}
+
+fn opened_at(
+    at: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    folder: bool,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let kind = if folder { libc::O_DIRECTORY } else { 0 };
+    let flags = libc::O_RDONLY | kind | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is a NUL-terminated string alive for the call, `at` is open, and a
+    // descriptor the call opens is owned by nothing else.
+    let opened = unsafe {
+        let fd = libc::openat(at, name.as_ptr(), flags);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
+    };
+    opened.ok_or_else(std::io::Error::last_os_error)
+}
+
+/// A path that reaches the open `directory`: on Linux through the process's own table of open
+/// files, so it follows the folder wherever it moves; on macOS the folder's path when asked.
+#[cfg(target_os = "linux")]
+pub(crate) fn fd_path(directory: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    Ok(format!("/proc/self/fd/{}", directory.as_raw_fd()).into())
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn fd_path(directory: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `F_GETPATH` writes at most `PATH_MAX` bytes, ending in NUL, into `path`.
+    if unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+    Ok(std::ffi::OsStr::from_bytes(&path[..end]).into())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn fd_path(_: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn removed_at(at: std::os::fd::RawFd, name: &std::ffi::CStr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let folder = match opened_at(at, name, true) {
+        Ok(folder) => folder,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+            return unlinked_at(at, name, 0);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    // SAFETY: the stream reads a copy of the open descriptor and closes it; each entry's name
+    // is copied out before the next read.
+    unsafe {
+        let copy = libc::dup(folder.as_raw_fd());
+        let stream = libc::fdopendir(copy);
+        if stream.is_null() {
+            let error = std::io::Error::last_os_error();
+            if copy >= 0 {
+                libc::close(copy);
+            }
+            return Err(error);
+        }
+        loop {
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                break;
+            }
+            names.push(std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_owned());
+        }
+        libc::closedir(stream);
+    }
+    for name in names
+        .iter()
+        .filter(|n| !matches!(n.to_bytes(), b"." | b".."))
+    {
+        removed_at(folder.as_raw_fd(), name)?;
+    }
+    drop(folder);
+    unlinked_at(at, name, libc::AT_REMOVEDIR)
+}
+
+/// Moves `old` to `new` in the open `directory`, wherever it has since been moved, in one step
+/// that refuses, with `AlreadyExists`, when `new` is there. A system or file system without
+/// such a move refuses too; nothing falls back to a plain rename.
+pub(crate) fn rename_no_replace_in(
+    directory: &std::fs::File,
+    old: &std::ffi::OsStr,
+    new: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let c = |name: &std::ffi::OsStr| std::ffi::CString::new(name.as_bytes());
+    let (old, new) = (
+        c(old).map_err(std::io::Error::other)?,
+        c(new).map_err(std::io::Error::other)?,
+    );
+    let at = directory.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    // SAFETY: both names are NUL-terminated strings alive for the call, the descriptor is open.
+    let moved = unsafe {
+        let flag = libc::RENAME_NOREPLACE;
+        libc::syscall(
+            libc::SYS_renameat2,
+            at,
+            old.as_ptr(),
+            at,
+            new.as_ptr(),
+            flag,
+        )
+    };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: both names are NUL-terminated strings alive for the call, the descriptor is open.
+    let moved =
+        unsafe { libc::renameatx_np(at, old.as_ptr(), at, new.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let moved = {
+        drop((old, new, at));
+        -2
+    };
+    match moved {
+        0 => Ok(()),
+        -2 => Err(std::io::ErrorKind::Unsupported.into()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// The memory the process may use: the smallest of the machine's, from /proc or `sysconf`, and
@@ -239,4 +407,13 @@ pub(crate) fn default_memory_limit(floor: u64) -> u64 {
 /// guards half changed, so a holder that panicked left it whole.
 pub(crate) fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes a lock nobody holds, poisoned or not, as [`locked`] does; `None` while another holds it.
+pub(crate) fn try_locked<T>(lock: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }

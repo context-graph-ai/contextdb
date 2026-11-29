@@ -1,6 +1,7 @@
 //! What an open store does for its handles.
 
 use super::*;
+use crate::settings::{MemoryLimit, Setting, StatementStatisticsLimit};
 
 impl Open {
     pub(crate) fn cancels(&self, add: u64) -> u64 {
@@ -17,7 +18,7 @@ impl Open {
         let (view, catalog) = self.newest()?;
         let budget = self.budget.statement();
         Ok(Staged {
-            erasing: None,
+            erasing: Erasure::Normal,
             passes: None,
             changes: ChangeSet::new(view, &budget)?,
             catalog,
@@ -352,7 +353,7 @@ impl Open {
     }
 
     /// Every setter validates, stages and commits its row; a refused commit leaves live values intact.
-    pub(crate) fn set(&self, at: usize, n: u64) -> Result<()> {
+    pub(crate) fn set(&self, at: Setting, n: u64) -> Result<()> {
         let held = self.turn()?;
         let mut staged = self.begin()?;
         crate::settings::check(
@@ -360,29 +361,30 @@ impl Open {
             n,
             &crate::settings::load(|at| staged.changes.setting(at))?,
         )?;
-        let over = |c: u64| crate::settings::applied(0, n, memory_floor()).is_none_or(|l| l > c);
-        if let Some(ceiling) = self.started_under.filter(|c| at == 0 && over(*c)) {
+        let over =
+            |c: u64| crate::settings::applied(MemoryLimit, n, memory_floor()).is_none_or(|l| l > c);
+        if let Some(ceiling) = self.started_under.filter(|c| at == MemoryLimit && over(*c)) {
             let refused =
                 format!("SET MEMORY_LIMIT is above this session's ceiling of {ceiling} bytes");
             return Err(Error::PlanError(refused));
         }
         let before = self.budget.limit();
-        if at == 0 {
-            let limit = crate::settings::applied(0, n, memory_floor());
+        if at == MemoryLimit {
+            let limit = crate::settings::applied(MemoryLimit, n, memory_floor());
             self.store.count_cache_under(limit)?;
             self.budget.set_limit(limit)?;
         }
         let committed = (|| {
-            staged.changes.put_setting(at, n)?;
+            staged.changes.put_setting(at as usize, n)?;
             self.commit(held, staged)
         })();
-        if at == 0 && committed.is_err() {
+        if at == MemoryLimit && committed.is_err() {
             self.budget.restore_limit(before);
         }
         committed?;
-        if at == 6 {
+        if at == StatementStatisticsLimit {
             self.statements
-                .set_limit(crate::settings::applied(6, n, 0).unwrap_or(0));
+                .set_limit(crate::settings::applied(StatementStatisticsLimit, n, 0).unwrap_or(0));
         }
         self.signal.wake();
         Ok(())

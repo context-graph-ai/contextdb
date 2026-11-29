@@ -163,7 +163,7 @@ fn take(
     let mut done = true;
     match source {
         VECTOR => {
-            for kind in (0..=keys::LEFT).chain([keys::SLOT]) {
+            for kind in keys::kinds() {
                 let range = [id, id + 1].map(|at| [&[kind][..], &at.to_be_bytes()].concat());
                 let table = if keys::with_blocks(kind) { 3 } else { 4 };
                 let (found, whole) = b.keys(t[table], range.into())?;
