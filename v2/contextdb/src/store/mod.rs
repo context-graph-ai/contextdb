@@ -18,6 +18,7 @@ pub(crate) type SetRecord = ((Vec<u8>, Vec<u8>), Reservation);
 mod drop;
 mod folder;
 mod keys;
+mod reader;
 mod record;
 mod recovery;
 mod space;
@@ -30,9 +31,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The data file as the library reads and writes it, given by a host's [`WrapStorage`].
 pub trait StorageBackend: std::fmt::Debug + Send + Sync {
@@ -59,16 +60,17 @@ use redb::{ReadTransaction, ReadableDatabase, TableDefinition, WriteTransaction}
 
 pub(crate) use crate::memory::cache_under;
 use crate::memory::{Budget, Passing, Reservation, account};
-use crate::system::locked;
+use crate::system::{Opening::Folder, locked};
 use crate::types::{Error, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes};
 pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
 use disk::{Moment, Stored, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub use folder::Create;
-use folder::{Hold, Locked, Removed};
+use folder::{Export, Hold, Locked, Removed};
 pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel};
 pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span};
+pub(crate) use reader::ReadStore;
 pub(crate) use record::{
     Length, delivery_identity, most, put_text, put_value, read_value, split_cells, value_len,
     value_prefix,
@@ -1175,37 +1177,39 @@ fn split(joined: Result<(Key, Joined)>) -> Result<(Key, Key, Option<usize>)> {
     Ok((Key(entry), Key(row), cut))
 }
 
-/// One open store folder, held either for writing or for reading.
 /// The page maps' memory, and the record that a failed growth could not be cut back.
 type MapCover = Arc<(Mutex<Passing>, std::sync::atomic::AtomicBool)>;
 
-pub(crate) struct Store {
-    held: HeldFor,
+/// What a store holds of its folder however it is held: the page maps' memory, the folder's
+/// path, the budget the page cache is reserved from, and that cache.
+struct Held {
     maps: MapCover,
     folder: Arc<Path>,
-    /// The budget the page cache is reserved from.
     budget: Budget,
     _cache: Reservation,
+}
+
+/// A store that makes views of its newest commit: one held for writing, or for reading.
+pub(crate) trait Viewing {
+    /// A view whose table roots are drawn on `standing` first and on fresh room beyond it.
+    fn view_on(&self, standing: &Budget, alone: bool) -> Result<View>;
+}
+
+/// One store folder held for writing. The storage library's handle comes first, so the data
+/// file is let go before the lock on the folder is. Every file the writer opens is opened in
+/// `dir`, the folder as it was when the writer took it, wherever that has since moved.
+pub(crate) struct Store {
+    data: Arc<redb::Database>,
+    pins: Pins,
+    _locks: [Locked; 2],
+    created: bool,
+    dir: crate::system::Folder,
     marks: Marks,
     /// The fewest free pages a commit left itself since the tidy-up last looked.
     surplus: Mutex<Option<u64>>,
     /// The writer's copy of the folder's `space` file.
     space: Mutex<Space>,
-}
-
-/// How a store is held. The storage library's handle comes first in each, so the data file is
-/// let go before the lock on the folder is.
-enum HeldFor {
-    Writing {
-        data: Arc<redb::Database>,
-        pins: Pins,
-        _locks: [Locked; 2],
-        created: bool,
-    },
-    Reading {
-        data: Arc<redb::ReadOnlyDatabase>,
-        fixing: Mutex<Fixing>,
-    },
+    held: Held,
 }
 
 /// One shared token per pinned writer commit; weak entries do not prolong a view's life.
@@ -1214,99 +1218,66 @@ type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
 type Pin = (Arc<AtomicBool>, Arc<redb::Database>, Marks);
 pub(super) type Marks = Arc<Mutex<BTreeSet<(VectorId, u32)>>>;
 
-/// What a reading store fixes a view with: the `readers/` folder, open as the short lock, the
-/// file its newest view left there, or the store's lock held shared when it may leave none.
-struct Fixing {
-    readers: PathBuf,
-    gate: File,
-    hold: Weak<Hold>,
-    shared: Option<Locked>,
-}
-
 /// A read of the storage library and, in a reading process, the file that holds its commit.
 type Fixed = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
 
-impl Fixing {
-    /// Pins every commit while verifying outside the short lock, then fixes the chosen view.
-    fn fixed(&mut self, data: &redb::ReadOnlyDatabase, alone: bool) -> Stored<Fixed> {
-        if self.shared.is_some() {
-            return Ok((data.begin_read()?, None, None));
-        }
-        let pinned = self.pin()?;
-        let read = data.begin_read()?;
-        let gate = Locked::shared(&self.gate)?;
-        let fixed = (|| {
-            if !pinned.valid()? {
-                return Err(Error::AuthoritativeErasure.into());
-            }
-            Self::fix(&mut self.hold, &self.readers, read, alone)
+impl Held {
+    /// The moment a fixed read is of. The short lock has gone before a page of it is read.
+    fn view(&self, standing: &Budget, fixed: Stored<Fixed>) -> Result<View> {
+        let moment = fixed.and_then(|(read, hold, pin)| {
+            let (fresh, named) = (&self.budget, "pinned view");
+            let roots = (standing.reserve(0, named)?, fresh.reserve(0, named)?);
+            Moment::open(Tables::Read(&read, roots), self.folder.clone(), hold, pin)
+        });
+        let moment = moment.map_err(|error| disk::failed(&self.folder, "read", error))?;
+        Ok(View {
+            moment: Arc::new(moment),
+            read: None,
+        })
+    }
+}
+
+impl Viewing for Store {
+    /// Writing views count their pins in memory until dropped.
+    fn view_on(&self, standing: &Budget, _alone: bool) -> Result<View> {
+        let fixed = (|| -> Stored<Fixed> {
+            let mut held = locked(&self.pins);
+            let read = self.data.begin_read()?;
+            let commit = read.commit_id();
+            let pin = held
+                .get(&commit)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let pin = Arc::new(AtomicBool::new(false));
+                    held.retain(|_, pin| pin.strong_count() != 0);
+                    held.insert(commit, Arc::downgrade(&pin));
+                    pin
+                });
+            Ok((
+                read,
+                None,
+                Some((pin, self.data.clone(), self.marks.clone())),
+            ))
         })();
-        gate.release()?;
-        fixed
-    }
-
-    /// Leaves a file holding every commit, under the short lock, before a commit is checked.
-    fn pin(&self) -> Stored<Hold> {
-        let gate = Locked::shared(&self.gate)?;
-        let pinned = Hold::leave(&self.readers, 0);
-        gate.release()?;
-        Ok(pinned?)
-    }
-
-    /// Makes sure a file names the verified commit. The caller holds the short lock.
-    fn fix(
-        held: &mut Weak<Hold>,
-        readers: &Path,
-        read: ReadTransaction,
-        alone: bool,
-    ) -> Stored<Fixed> {
-        let commit = read.commit_id();
-        let hold = match held.upgrade() {
-            Some(hold) if hold.commit == commit && !alone => hold,
-            _ => {
-                let hold = Arc::new(Hold::leave(readers, commit)?);
-                if !alone {
-                    *held = Arc::downgrade(&hold);
-                }
-                hold
-            }
-        };
-        Ok((read, Some(hold), None))
+        self.held.view(standing, fixed)
     }
 }
 
 impl Store {
     pub(crate) fn valid(&self) -> Result<()> {
-        if let HeldFor::Writing { data, .. } = &self.held {
-            data.check_io_errors()
-                .map_err(|e| disk::failed(&self.folder, "read", e))?;
-        }
-        folder::sound(&self.maps).map_err(|e| disk::failed(&self.folder, "read", e))
+        let at = &self.held.folder;
+        (self.data.check_io_errors()).map_err(|e| disk::failed(at, "read", e))?;
+        folder::sound(&self.held.maps).map_err(|e| disk::failed(at, "read", e))
     }
 
     /// The storage library's own close; a view still held closes it when dropped, unheard.
     pub(crate) fn close(self) -> Result<()> {
-        let HeldFor::Writing { data, .. } = self.held else {
-            return Ok(());
-        };
-        let closed = Arc::into_inner(data).map_or(Ok(()), redb::Database::close);
-        closed.map_err(|e| disk::failed(&self.folder, "close", e))
+        let closed = Arc::into_inner(self.data).map_or(Ok(()), redb::Database::close);
+        closed.map_err(|e| disk::failed(&self.held.folder, "close", e))
     }
 
     pub(crate) fn created(&self) -> bool {
-        matches!(&self.held, HeldFor::Writing { created: true, .. })
-    }
-
-    /// The file's cache, for a store held for reading.
-    pub(crate) fn pages(&self) -> Option<Pages> {
-        match &self.held {
-            HeldFor::Reading { data, .. } => Some(Pages(data.clone())),
-            HeldFor::Writing { .. } => None,
-        }
-    }
-    pub(crate) fn writer_running(&self) -> Result<bool> {
-        folder::writer_running(&self.folder)
-            .map_err(|e| disk::failed(&self.folder, "writer status", e))
+        self.created
     }
 
     /// Opens the folder for writing, creating the store if the folder is missing or empty.
@@ -1323,48 +1294,14 @@ impl Store {
         options: impl Into<WriteOpenOptions<'a>>,
     ) -> Result<Store> {
         let options = options.into();
-        folder::writing_with_cache(folder, budget, &options, cache_under(budget.limit(), None))
-    }
-
-    /// Opens the folder for reading. Never creates anything: refuses with `StoreMissing` when
-    /// there is no store. At open, waits for an owning writer to pass the readers gate; a
-    /// writer waiting for store ownership does not hold readers back. Existing sessions keep
-    /// reading, and each view holds the gate only while choosing and registering its commit.
-    /// Reserves the page cache that the budget's limit calls for, not the remembered limit.
-    pub(crate) fn open_for_reading(
-        folder: &Path,
-        budget: &Budget,
-        cache_share: Option<u64>,
-        storage: Option<&WrapStorage>,
-    ) -> Result<Store> {
-        let cache = cache_under(budget.limit(), cache_share);
-        let account = account(budget.limit(), cache, maps(None));
-        let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
-        let maps = Arc::new((Mutex::new(reserved.passing()), Default::default()));
-        let held = HeldFor::reading(folder, storage, cache, &maps)
-            .map_err(|error| disk::failed(folder, "open", error))?;
-        let Some(held) = held else {
-            return Err(Error::StoreMissing {
-                path: folder.to_path_buf(),
-            });
-        };
-        Ok(Store {
-            held,
-            maps,
-            folder: folder.into(),
-            budget: budget.clone(),
-            _cache: reserved,
-            marks: Marks::default(),
-            surplus: Mutex::default(),
-            space: Mutex::default(),
-        })
+        folder::writing(folder, budget, &options, cache_under(budget.limit(), None))
     }
 
     /// Refuses a ceiling below cache, transactions and answers, naming the smallest limit.
     /// MemoryBudgetExceeded/set_limit leaves the prior ceiling intact. Cache size changes at
     /// next open; NONE is accepted, and the caller persists declarations.
     pub(crate) fn count_cache_under(&self, limit: Option<u64>) -> Result<()> {
-        let smallest = self.budget.used();
+        let smallest = self.held.budget.used();
         match limit {
             Some(limit) if limit < smallest => Err(Error::MemoryBudgetExceeded {
                 subsystem: "store",
@@ -1382,66 +1319,23 @@ impl Store {
         }
     }
 
-    /// The newest committed moment; writing views count their pins in memory until dropped.
-    ///
-    /// On a reading store this takes the short shared lock, reads which commit is newest and
-    /// leaves the reader's file naming it; a view of the commit this store already holds costs
-    /// no file work.
+    /// The newest committed moment.
     pub(crate) fn view(&self) -> Result<View> {
-        self.view_on(&self.budget, false)
-    }
-
-    /// A view whose table roots are drawn on `standing` first and on fresh room beyond it.
-    pub(crate) fn view_on(&self, standing: &Budget, alone: bool) -> Result<View> {
-        let fixed: Stored<Fixed> = match &self.held {
-            HeldFor::Writing { data, pins, .. } => (|| -> Stored<Fixed> {
-                let mut held = locked(pins);
-                let read = data.begin_read()?;
-                let commit = read.commit_id();
-                let pin = held
-                    .get(&commit)
-                    .and_then(Weak::upgrade)
-                    .unwrap_or_else(|| {
-                        let pin = Arc::new(AtomicBool::new(false));
-                        held.retain(|_, pin| pin.strong_count() != 0);
-                        held.insert(commit, Arc::downgrade(&pin));
-                        pin
-                    });
-                Ok((read, None, Some((pin, data.clone(), self.marks.clone()))))
-            })(),
-            HeldFor::Reading { data, fixing } => {
-                let mut fixing = fixing.lock().unwrap_or_else(PoisonError::into_inner);
-                fixing.fixed(data, alone)
-            }
-        };
-        // The short lock has gone before a page of the moment is read.
-        let moment = fixed.and_then(|(read, hold, pin)| {
-            let (fresh, named) = (&self.budget, "pinned view");
-            let roots = (standing.reserve(0, named)?, fresh.reserve(0, named)?);
-            Moment::open(Tables::Read(&read, roots), self.folder.clone(), hold, pin)
-        });
-        let moment = moment.map_err(|error| disk::failed(&self.folder, "read", error))?;
-        Ok(View {
-            moment: Arc::new(moment),
-            read: None,
-        })
+        self.view_on(&self.held.budget, false)
     }
 
     pub(crate) fn cut_off(&self, before: Option<&View>) -> Result<()> {
         let before = before.map_or(0, |view| view.moment.physical);
-        if let HeldFor::Writing { pins, .. } = &self.held {
-            for (_, pin) in locked(pins).range(..before) {
-                if let Some(pin) = pin.upgrade() {
-                    pin.store(true, AtomicOrdering::Release);
-                }
+        for (_, pin) in locked(&self.pins).range(..before) {
+            if let Some(pin) = pin.upgrade() {
+                pin.store(true, AtomicOrdering::Release);
             }
         }
-        let gate = File::open(self.folder.join("readers")).and_then(Locked::exclusive);
-        let gate = gate.map_err(|e| disk::failed(&self.folder, "purge", e))?;
-        let result = folder::cut_off(&self.folder.join("readers"), before);
-        result
-            .and(gate.release())
-            .map_err(|e| disk::failed(&self.folder, "purge", e))
+        let failed = |e| disk::failed(&self.held.folder, "purge", e);
+        let readers = self.dir.open("readers".as_ref(), Folder);
+        let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
+        let result = folder::cut_off(&gate, self.dir.1, before);
+        result.and(gate.release()).map_err(failed)
     }
 
     /// Copies records through bounded commits into a folder of its own beside `dest`, closes
@@ -1449,8 +1343,8 @@ impl Store {
     /// purges wait for the move; a failure before it leaves nothing behind.
     pub(crate) fn copy_view(view: &View, dest: &Path, budget: &Budget) -> Result<(u64, u64)> {
         let failed = |e| disk::failed(dest, "export", e);
-        let temp = Removed::export_beside(dest).map_err(failed)?;
-        let store = folder::writing_with_cache(temp.path(), budget, &Default::default(), 0)?;
+        let temp = Export::beside(dest).map_err(failed)?;
+        let store = temp.writer(budget, &Default::default())?;
         let gate = File::open(view.folder().join("readers")).and_then(Locked::shared);
         let gate = gate.map_err(failed)?;
         view.valid()?;
@@ -1473,18 +1367,15 @@ impl Store {
     /// used. The commit takes the number the change set's transaction took, or the next after
     /// the newest commit when that is higher. The caller holds the commit lock and has laid the change set over the newest
     /// moment; one over an older moment is refused with `StoreIo` and writes nothing. Returns
-    /// the commit's number. Only a store opened for writing is given a change set to commit.
+    /// the commit's number.
     pub(crate) fn commit(
         &self,
         mut changes: impl std::borrow::BorrowMut<ChangeSet>,
     ) -> Result<TxId> {
-        let HeldFor::Writing { data, .. } = &self.held else {
-            unreachable!("a store opened for reading is given nothing to commit")
-        };
-        match disk::write(data, changes.borrow_mut(), &self.surplus) {
+        match disk::write(&self.data, changes.borrow_mut(), &self.surplus) {
             Ok(commit) => Ok(TxId(commit)),
             Err(error) => {
-                let mut error = disk::failed(&self.folder, "commit", error);
+                let mut error = disk::failed(&self.held.folder, "commit", error);
                 if let Error::DiskLimitExceeded { hint, .. } = &mut error
                     && self.readers_hold()
                 {

@@ -101,8 +101,7 @@ fn expire(
     now: i64,
     report: &mut MaintenanceReport,
 ) -> Result<(bool, bool)> {
-    let held = open.turn()?;
-    let mut staged = open.begin()?;
+    let mut staged = open.turn()?.begin()?;
     let catalog = staged.catalog.clone();
     let Some(table) = catalog.table(name).filter(|t| t.index_ids.contains(&id)) else {
         return Ok((false, false));
@@ -134,15 +133,10 @@ fn expire(
         return Ok((false, false));
     }
     keys.sort();
-    let (done, deferred) = stage::expire_keys(
-        name,
-        &keys,
-        &staged.catalog,
-        &staged.budget,
-        &mut staged.changes,
-        &mut staged.partitions,
-    )?;
-    open.commit(held, staged)?;
+    let s = staged.work();
+    let (done, deferred) =
+        stage::expire_keys(name, &keys, s.catalog, s.budget, s.changes, s.partitions)?;
+    staged.commit()?;
     add(&mut report.expired_rows, done);
     add(&mut report.removed_records, done * cost);
     add(&mut report.deferred, deferred);
@@ -151,15 +145,14 @@ fn expire(
 
 /// One batch of the records owed ranges hold, from the first mark.
 fn owed(open: &Open, report: &mut MaintenanceReport) -> Result<(bool, bool)> {
-    let held = open.turn()?;
-    let mut staged = open.begin()?;
+    let mut staged = open.turn()?.begin()?;
     if !open.newest()?.0.any_owed()? {
         report.owed = Some(false);
         return Ok((false, false));
     }
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Reclaim::default()));
-    staged.changes.reclaim = Some(asked.clone());
-    open.commit(held, staged)?;
+    staged.work().changes.reclaim = Some(asked.clone());
+    staged.commit()?;
     let asked = std::mem::take(&mut *locked(&asked));
     add(&mut report.removed_records, asked.removed);
     add(&mut report.versions_removed, asked.versions);

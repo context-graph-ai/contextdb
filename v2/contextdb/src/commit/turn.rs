@@ -4,20 +4,133 @@ use crate::events::AuditQueue;
 use crate::settings::{DiskLimit, MemoryLimit};
 
 pub(crate) struct Turn(pub(crate) Mutex<bool>, pub(crate) std::sync::Condvar);
-pub(crate) struct Held<'a>(&'a Turn);
+/// The turn of one open store. Work is committed only as a [`Stage`] made from the turn, which
+/// carries it: a turn of one store never commits the work of another.
+pub(crate) struct Held<'a>(&'a Open);
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        *locked(&self.0.0) = false;
-        self.0.1.notify_one();
+        *locked(&self.0.committing.0) = false;
+        self.0.committing.1.notify_one();
+    }
+}
+/// Work staged under the turn it holds, to be committed by that turn alone. It lends its parts,
+/// never the work whole.
+pub(crate) struct Stage<'a>(pub(super) Held<'a>, pub(super) Staged);
+/// An open transaction's work, numbered when it began, and the store that began it, which alone
+/// commits it; held by no turn until then. It lends its parts, never the work whole.
+pub(crate) struct Draft(pub(super) Weak<Open>, pub(super) Staged);
+impl Draft {
+    /// Commits the work under the turn of the store that began it.
+    pub(crate) fn commit(self) -> Result<()> {
+        let open = self.0.upgrade().ok_or(Error::DatabaseClosed)?;
+        let held = open.writing_turn()?;
+        open.commit(held, self.1)
+    }
+
+    /// The parts a statement changes.
+    pub(crate) fn work(&mut self) -> Work<'_> {
+        self.1.work()
+    }
+
+    /// Runs one planned statement in the transaction, through the store that began it.
+    pub(crate) fn run(
+        &mut self,
+        plan: Plan,
+        text: Text<'_>,
+        params: &Params,
+        generation: u64,
+    ) -> Result<QueryResult> {
+        let open = self.0.upgrade().ok_or(Error::DatabaseClosed)?;
+        let reader = self.1.reader.clone();
+        open.run(plan, text, params, &mut self.1, &reader, generation)
+    }
+}
+/// A statement's text, the memory its parsing holds, and its normal form.
+type Text<'t> = (&'t str, Reservation, Option<Arc<str>>);
+type Params = HashMap<String, Value>;
+impl<'a> Held<'a> {
+    /// Work begun under the turn, numbered at its commit.
+    pub(crate) fn begin(self) -> Result<Stage<'a>> {
+        let staged = self.0.begin()?;
+        Ok(Stage(self, staged))
+    }
+
+    /// A statement's transaction begun under the turn for `reader`, numbered before it runs,
+    /// and written through when `through` says so.
+    pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
+        let mut stage = self.begin()?;
+        let (open, staged) = (stage.0.0, &mut stage.1);
+        (staged.number, staged.reader) = (open.number(), reader.clone());
+        staged.changes.set_number(staged.number);
+        if through {
+            open.store.through(&mut staged.changes);
+        }
+        Ok(stage)
+    }
+}
+impl Stage<'_> {
+    /// The work let go and begun again, under the same turn.
+    pub(crate) fn again(&mut self) -> Result<()> {
+        self.1 = self.0.0.begin()?;
+        Ok(())
+    }
+
+    /// The parts a statement or a maintenance step changes.
+    pub(crate) fn work(&mut self) -> Work<'_> {
+        self.1.work()
+    }
+
+    /// Runs one planned statement through the store whose turn this is.
+    pub(crate) fn run(
+        &mut self,
+        plan: Plan,
+        text: Text<'_>,
+        params: &Params,
+        generation: u64,
+    ) -> Result<QueryResult> {
+        let reader = self.1.reader.clone();
+        self.0
+            .0
+            .run(plan, text, params, &mut self.1, &reader, generation)
+    }
+
+    /// The work handed to callbacks bound to its store, `run`, and taken back under the turn.
+    pub(crate) fn bound(
+        self,
+        run: impl FnOnce(&Arc<Bound>, &BoundHost) -> Result<()>,
+    ) -> (Self, Result<()>) {
+        let open = self.0.0.this.upgrade().expect("active open store");
+        let (staged, result) = super::with_bound(&open, self.1, run);
+        (Stage(self.0, staged), result)
+    }
+
+    /// Commits the work through the one commit function of the store whose turn it holds.
+    pub(crate) fn commit(self) -> Result<()> {
+        let Stage(held, staged) = self;
+        held.0.commit(held, staged)
+    }
+}
+impl std::ops::Deref for Stage<'_> {
+    type Target = Staged;
+    fn deref(&self) -> &Staged {
+        &self.1
+    }
+}
+impl std::ops::Deref for Draft {
+    type Target = Staged;
+    fn deref(&self) -> &Staged {
+        &self.1
     }
 }
 impl Turn {
-    pub(crate) fn take<'a>(&'a self, open: &Open) -> Result<Held<'a>> {
-        let (mut taken, mut first) = (locked(&self.0), None);
+    /// Waits for the turn of `open`'s store, without the publication `Open::turn` adds.
+    pub(crate) fn take(open: &Open) -> Result<Held<'_>> {
+        let this = &open.committing;
+        let (mut taken, mut first) = (locked(&this.0), None);
         while *taken {
             let Some((callback, schedule)) = open.triggers.running_elsewhere() else {
                 first = None;
-                taken = self.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
+                taken = this.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
             if schedule {
@@ -31,10 +144,10 @@ impl Turn {
                 let operation = format!("a write behind callback {callback} for {waited} ms");
                 return Err(Error::CallbackActive { operation });
             };
-            taken = system::wait_at_most(&self.1, taken, left);
+            taken = system::wait_at_most(&this.1, taken, left);
         }
         *taken = true;
-        Ok(Held(self))
+        Ok(Held(open))
     }
 }
 impl Open {
@@ -52,7 +165,7 @@ impl Open {
         };
     }
 
-    pub(crate) fn publish(&self, _held: &Held<'_>) -> Result<TxId> {
+    fn publish(&self, _held: &Held<'_>) -> Result<TxId> {
         let (cutoff, catalog) = self.newest()?;
         if !cutoff.publication_owed()? {
             return Ok(cutoff.commit());
@@ -66,12 +179,12 @@ impl Open {
     }
 
     pub(crate) fn turn(&self) -> Result<Held<'_>> {
-        let held = self.committing.take(self)?;
+        let held = Turn::take(self)?;
         self.publish(&held)?;
         Ok(held)
     }
 
-    pub(crate) fn commit(&self, held: Held<'_>, mut staged: Staged) -> Result<()> {
+    fn commit(&self, held: Held<'_>, mut staged: Staged) -> Result<()> {
         let source = staged.source;
         // A set written through ends its part before its triggers read its notes, and again
         // after, so that the rows the callbacks wrote leave theirs before the rules are checked.
@@ -97,6 +210,7 @@ impl Open {
             mut changes,
             mut catalog,
             declared,
+            kind,
             number,
             erasing,
             mut passes,
@@ -120,7 +234,7 @@ impl Open {
             })?;
             let now =
                 (system::now_millis(&*self.clock) / 1000).clamp(0, i64::from(u32::MAX)) as u32;
-            if !declared.is_empty() {
+            if kind == Staging::Schema {
                 if Arc::get_mut(&mut catalog).is_none() {
                     catalog = Arc::new(catalog.next(&budget)?);
                 }
@@ -154,7 +268,7 @@ impl Open {
                 self.store.disk_limit(Some(n));
             }
             // Only a declaration erases a trigger.
-            let retire = declared.first().map(|_| self.triggers.retiring(&changes));
+            let retire = (kind == Staging::Schema).then(|| self.triggers.retiring(&changes));
             let retire = retire.transpose()?;
             crate::events::write_audit(
                 &mut changes,

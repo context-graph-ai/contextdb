@@ -5,11 +5,12 @@
 //! only while that state holds, so a missing, stale or damaged file says nothing, never
 //! something wrong. It is not counted against the disk limit and a snapshot does not copy it.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use super::{HeldFor, Store, Stored, VectorId, disk, locked};
+use super::{Store, Stored, VectorId, disk, locked};
+use crate::system::{self, Folder, Opening};
 use crate::types::Result;
 
 /// A compaction step's room: its allowance of 256 pages, counted at 256 bytes each, and 8 bytes
@@ -59,18 +60,23 @@ fn int<const N: usize>(at: &mut &[u8]) -> Option<[u8; N]> {
 impl Space {
     /// The file in `folder`; a missing or damaged one, or one of another version, is empty.
     pub(crate) fn read(folder: &Path) -> Space {
+        Space::read_from(File::open(folder.join("space")))
+    }
+
+    fn read_from(file: std::io::Result<File>) -> Space {
         let mut bytes = Vec::new();
-        let read = File::open(folder.join("space"))
-            .and_then(|f| f.take(LIMIT as u64).read_to_end(&mut bytes));
+        let read = file.and_then(|f| f.take(LIMIT as u64).read_to_end(&mut bytes));
         read.ok()
             .and_then(|_| Space::decode(&bytes))
             .unwrap_or_default()
     }
 
-    /// The writer's copy at open, after removing a replacement a kill left half written.
-    pub(super) fn opened(folder: &Path) -> std::sync::Mutex<Space> {
-        drop(fs::remove_file(folder.join("space.tmp")));
-        std::sync::Mutex::new(Space::read(folder))
+    /// The writer's copy at open, from its folder open as `dir`, after removing a replacement a
+    /// kill left half written.
+    pub(super) fn opened(dir: &Folder) -> std::sync::Mutex<Space> {
+        drop(system::unlink_in(&dir.0, "space.tmp".as_ref()));
+        let file = dir.open("space".as_ref(), Opening::Read);
+        std::sync::Mutex::new(Space::read_from(file))
     }
 
     fn decode(bytes: &[u8]) -> Option<Space> {
@@ -117,15 +123,16 @@ impl Space {
     }
 
     // Replaces the file whole: a synced replacement renamed over it, then the folder synced.
-    fn write(&self, folder: &Path) -> std::io::Result<()> {
-        let temp = folder.join("space.tmp");
-        let mut file = File::create(&temp)?;
-        let temp = super::Removed::file(temp);
+    fn write(&self, dir: &Folder) -> std::io::Result<()> {
+        let temp = "space.tmp".as_ref();
+        let copy = dir.0.try_clone()?;
+        let mut file = dir.open(temp, Opening::Replaced)?;
+        let removed = super::Removed::within(copy, temp, false);
         file.write_all(&self.encode())?;
         file.sync_all()?;
-        fs::rename(temp.path(), folder.join("space"))?;
-        temp.keep();
-        File::open(folder)?.sync_all()
+        system::rename_in(&dir.0, temp, "space".as_ref())?;
+        removed.keep();
+        dir.0.sync_all()
     }
 }
 
@@ -142,7 +149,7 @@ impl Store {
         let before = space.clone();
         change(&mut space);
         if *space != before {
-            drop(space.write(&self.folder));
+            drop(space.write(&self.dir));
         }
     }
 
@@ -161,9 +168,7 @@ impl Store {
     /// has failed, and the pass keeps its last stored place. Also says whether the step had
     /// chosen a page to move, and the pages a refused step read.
     pub(crate) fn compaction_step(&self, stop: u64, k: u32) -> (Result<Compacted>, bool, u64) {
-        let HeldFor::Writing { data, .. } = &self.held else {
-            unreachable!()
-        };
+        let data = &self.data;
         let (mut selected, mut read) = (false, 0);
         let mut step = || -> Stored<_> {
             let mut write = data.begin_write()?;
@@ -182,7 +187,7 @@ impl Store {
                 ended,
             })
         };
-        let step = step().map_err(|e| disk::failed(&self.folder, "compaction", e));
+        let step = step().map_err(|e| disk::failed(&self.held.folder, "compaction", e));
         (step, selected, read)
     }
 
@@ -202,10 +207,7 @@ impl Store {
     }
 
     fn compaction<T>(&self, f: impl FnOnce(&redb::WriteTransaction) -> Stored<T>) -> Result<T> {
-        let HeldFor::Writing { data, .. } = &self.held else {
-            unreachable!()
-        };
-        let space = || -> Stored<_> { f(&data.begin_write()?) };
-        space().map_err(|e| disk::failed(&self.folder, "compaction", e))
+        let space = || -> Stored<_> { f(&self.data.begin_write()?) };
+        space().map_err(|e| disk::failed(&self.held.folder, "compaction", e))
     }
 }

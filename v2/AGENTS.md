@@ -60,7 +60,7 @@ A part reaches another only through what that part makes visible: the `pub(crate
 | `Plan` (with `Effect`, `Expr`, `Statement`) | `sql` | `schema`, `stage` and `query` each take a planned statement |
 | `Read` (implemented by `View`, the store as of one commit, and by `ChangeSet`) | `store` | `query` and `stage` read through it |
 | `ChangeSet`, everything one transaction means to change, held in memory over a `View` | `store` | `schema` and `stage` stage into it; `commit` hands it to `Store::commit` |
-| `Store`, `Key`, `Row`, `Cell`, `TableId`, `IndexId` | `store` | `commit` and `reader` open a `Store`; the rest name rows and indexes |
+| `Store`, `ReadStore`, `Viewing`, `Key`, `Row`, `Cell`, `TableId`, `IndexId` | `store` | `commit` opens a `Store`, held for writing, and `reader` a `ReadStore`, held for reading, which has no commit, no part written through, no compaction and no recovery; both make views through `Viewing`; the rest name rows and indexes |
 | `Budget`, `Reservation` | `memory` | everything whose memory grows with data holds a reservation |
 | `Catalog`, `Table`, `Rules` | `schema` | `query`, `stage`, `database` and `reader` look tables up in it; a table's references, immutable columns, propagation edges and its Context, label and access columns are fields of `Table::rules`, the other options are in `Table::meta` |
 | `Reader`, `Visible` | `query` | `database` and `reader` make a `Reader` for a handle (what it is narrowed to); `stage` and `query` ask `Visible` before any row is shown or staged |

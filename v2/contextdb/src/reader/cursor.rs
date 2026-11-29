@@ -10,7 +10,7 @@ pub struct Snapshot {
     pub(crate) view: View,
     pub(crate) catalog: Arc<Catalog>,
     // Retains the independent reader backend and its original handle's cache charge.
-    pub(crate) _store: Store,
+    pub(crate) _store: ReadStore,
 }
 impl Snapshot {
     /// The commit retained by this snapshot, even after later commits are published.
@@ -96,7 +96,7 @@ impl Cursor {
             limits: session.limits.clone(),
             clock: session.clock.clone(),
             stop: session.stop.clone(),
-            pages: session.store.pages(),
+            pages: Some(session.store.pages()),
             observer: session.observer.clone(),
             opened: now,
             touched,

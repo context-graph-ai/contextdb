@@ -110,7 +110,7 @@ impl Endpoint {
     /// directory loses its own socket and a file that took the old name is left alone.
     fn unlink(&self) {
         let _ = match &self.inside {
-            Some(name) => system::unlink_in(&self.opened, name),
+            Some(name) => system::unlink_in(&self.opened, name.as_ref()),
             None => std::fs::remove_file(&self.address),
         };
     }

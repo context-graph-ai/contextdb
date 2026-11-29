@@ -17,7 +17,7 @@ use std::ops::Bound::{Excluded, Included};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
-use crate::commit::{Open, running, with_bound};
+use crate::commit::{Open, running};
 use crate::events::{during_sink_call, identity, key, load_body};
 use crate::query::Visible;
 use crate::sql::ast::EventDeclaration;
@@ -68,7 +68,7 @@ pub(crate) fn cycle(
 /// to it, or `None` when none was owed. Until it ends no tidy-up step runs.
 pub(crate) fn recover(open: &Open, report: &mut MaintenanceReport) -> Result<Option<u64>> {
     let recovery = if open.store.recovery_state()?.0.is_some() {
-        let held = open.committing.take(open)?;
+        let held = crate::commit::Turn::take(open)?;
         let result = open.store.recovery_step(4096);
         drop(held);
         Some(result?)
@@ -129,13 +129,12 @@ fn stages(
             let vectors = locked(&open.live).live(item.vector);
             let step = vector::prepare(item, &view, &catalog, &open.budget, vectors);
             drop((view, catalog));
-            let held = open.turn()?;
-            let mut staged = open.begin()?;
+            let mut staged = open.turn()?.begin()?;
             let step = step.and_then(|step| match step {
                 Some(step) => {
                     locked(&open.work).vectors_compared += step.compared;
                     let vectors = locked(&open.live).live(item.vector);
-                    vector::stage_step(step, &mut staged.changes, vectors)
+                    vector::stage_step(step, staged.work().changes, vectors)
                 }
                 None => Ok(0),
             });
@@ -144,19 +143,20 @@ fn stages(
                 Err(Error::MemoryBudgetExceeded {
                     requested_bytes, ..
                 }) => {
-                    staged = open.begin()?;
+                    staged.again()?;
+                    let s = staged.work();
                     vector::stage_refusal(
                         item,
                         requested_bytes,
-                        &mut staged.changes,
-                        &staged.catalog,
+                        s.changes,
+                        s.catalog,
                         &mut open.budget.reserve(0, "maintenance")?,
                     )?;
                 }
                 Err(other) => return Err(other),
             }
             let (staging, base) = (!staged.changes.is_empty(), staged.changes.first().commit());
-            match open.commit(held, staged) {
+            match staged.commit() {
                 Err(Error::DiskLimitExceeded { .. }) => full.extend(stamp(base, item)?),
                 result => changed |= result.map(|_| staging)?,
             }
@@ -170,21 +170,15 @@ fn stages(
         if partial {
             let mut alone = false;
             loop {
-                let held = open.turn()?;
-                let mut staged = open.begin()?;
-                let (budget, rows) = (&open.budget, SEAL_ROWS);
+                let mut staged = open.turn()?.begin()?;
+                let (budget, rows, s) = (&open.budget, SEAL_ROWS, staged.work());
                 let (sealed, first) = match alone {
-                    true => {
-                        vector::sealing(&mut staged.changes, &staged.catalog, budget, rows, true)?
-                    }
-                    false => (
-                        vector::seal(&mut staged.changes, &staged.catalog, budget, rows)?,
-                        None,
-                    ),
+                    true => vector::sealing(s.changes, s.catalog, budget, rows, true)?,
+                    false => (vector::seal(s.changes, s.catalog, budget, rows)?, None),
                 };
                 let staging = !staged.changes.is_empty();
                 let base = staged.changes.first().commit();
-                match open.commit(held, staged) {
+                match staged.commit() {
                     Err(Error::DiskLimitExceeded { .. }) if !alone => {
                         alone = true;
                         continue;
@@ -417,10 +411,10 @@ fn settle(
     if previous.is_none() && mark.is_none() {
         return Ok(false);
     }
-    let guard = open.turn()?;
-    let mut staged = open.begin()?;
+    let mut staged = open.turn()?.begin()?;
     for (action, change) in previous.as_ref().map(|p| p.0).into_iter().chain(mark) {
         staged
+            .work()
             .changes
             .put_delivery(Some(action), None, |view, _, encoded| {
                 let at = key(action);
@@ -442,7 +436,7 @@ fn settle(
                 Ok(replacement)
             })?;
     }
-    open.commit(guard, staged)?;
+    staged.commit()?;
     let Some((_, (sink, success, terminal, retried, fresh))) = previous else {
         return Ok(false);
     };
@@ -571,14 +565,15 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
     let mut failure = None;
     for name in catalog.schedules.keys() {
         loop {
+            // Looked at under the turn, and numbered only when the schedule is due.
             let guard = open.turn()?;
-            let mut staged = open.transaction_stage()?;
-            let Some(&due) = staged.catalog.schedules.get(name) else {
+            let Some(&due) = open.newest()?.1.schedules.get(name) else {
                 break;
             };
             if due > now {
                 break;
             }
+            let mut staged = guard.stage(false, &crate::query::Reader::admin())?;
             let mut held = open
                 .budget
                 .reserve((name.len() * 2 + 160) as u64, "schedule dispatch")?;
@@ -608,9 +603,9 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 });
             let callback_missing = callback.is_err() && !missed && first != ticks;
             let mut catalog = staged.catalog.next(&staged.budget)?;
-            catalog.advance_schedule(name, next, &mut staged.changes)?;
-            staged.catalog = Arc::new(catalog);
-            let (staged, result) = with_bound(open, staged, |_, host| {
+            catalog.advance_schedule(name, next, staged.work().changes)?;
+            *staged.work().catalog = Arc::new(catalog);
+            let (staged, result) = staged.bound(|_, host| {
                 running(open, Some(name.clone()), true);
                 if missed {
                     return Err(Error::MissedTicksExceeded {
@@ -625,7 +620,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 catch_unwind(AssertUnwindSafe(|| (callback.0)(host)))
                     .unwrap_or_else(|_| Err(Error::PlanError("schedule callback panicked".into())))
             });
-            let result = result.and_then(|()| open.commit(guard, staged));
+            let result = result.and_then(|()| staged.commit());
             // A missing callback is this schedule's failure alone: the cycle goes on.
             let mut failed = locked(&open.deliveries.failed);
             match &result {
@@ -636,13 +631,12 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             };
             drop(failed);
             if let Err(error) = result {
-                let guard = open.turn()?;
-                let mut settlement = open.begin()?;
+                let mut settlement = open.turn()?.begin()?;
                 if settlement.catalog.schedules.get(name) == Some(&due) {
                     let mut catalog = settlement.catalog.next(&settlement.budget)?;
-                    catalog.advance_schedule(name, next, &mut settlement.changes)?;
-                    settlement.catalog = Arc::new(catalog);
-                    open.commit(guard, settlement)?;
+                    catalog.advance_schedule(name, next, settlement.work().changes)?;
+                    *settlement.work().catalog = Arc::new(catalog);
+                    settlement.commit()?;
                 }
                 if !callback_missing {
                     failure.get_or_insert(error);

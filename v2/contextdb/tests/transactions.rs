@@ -430,7 +430,9 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM made"), 1);
 
     // The other way round: a transaction that has written a row may not then declare a table.
+    // A refused declaration declared nothing, so the row may follow it.
     let tx = db.transaction().expect("begin");
+    support::refusal(&tx, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
     support::insert(&tx, 2..=2);
     let refusal = support::refusal(&tx, "CREATE TABLE late (id INTEGER PRIMARY KEY)");
     assert!(
@@ -439,6 +441,12 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
     );
     tx.commit().expect("commit the row");
     support::assert_rows_are(&db, 1..=2);
+    // A row write that failed or matched nothing wrote no row: a declaration may follow.
+    let tx = db.transaction().expect("begin");
+    support::refusal(&tx, "INSERT INTO t (id, name, tag) VALUES (1, 'again', 0)");
+    support::run(&tx, "UPDATE t SET name = 'x' WHERE id = 999");
+    support::run(&tx, "CREATE TABLE early (id INTEGER PRIMARY KEY)");
+    tx.commit().expect("commit the declaration");
     assert!(matches!(
         support::refusal(&db, "SELECT * FROM late"),
         Error::TableNotFound(_)

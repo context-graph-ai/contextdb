@@ -191,10 +191,14 @@ pub(crate) fn wait_readable(
 }
 
 /// Removes `name` from the open `directory`, wherever that directory has since been moved.
-pub(crate) fn unlink_in(directory: &std::fs::File, name: &str) -> std::io::Result<()> {
+pub(crate) fn unlink_in(directory: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
-    unlinked_at(directory.as_raw_fd(), &name, 0)
+    unlinked_at(directory.as_raw_fd(), &c_name(name)?, 0)
+}
+
+fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)
 }
 
 fn unlinked_at(at: std::os::fd::RawFd, name: &std::ffi::CStr, flags: i32) -> std::io::Result<()> {
@@ -211,9 +215,8 @@ pub(crate) fn remove_dir_all_in(
     directory: &std::fs::File,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    let name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
-    removed_at(directory.as_raw_fd(), &name)
+    use std::os::fd::AsRawFd;
+    removed_at(directory.as_raw_fd(), &c_name(name)?)
 }
 
 /// Makes the folder `name` in the open `directory`, wherever that directory has since been moved.
@@ -221,8 +224,8 @@ pub(crate) fn create_dir_in(
     directory: &std::fs::File,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    let name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
+    use std::os::fd::AsRawFd;
+    let name = c_name(name)?;
     // SAFETY: `name` is a NUL-terminated string alive for the call, the descriptor is open.
     if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
         return Err(std::io::Error::last_os_error());
@@ -230,99 +233,156 @@ pub(crate) fn create_dir_in(
     Ok(())
 }
 
-/// Opens `name` in the open `directory` for reading, a folder when `folder` is set, wherever
-/// that directory has since been moved, never following a link.
+/// How [`open_in`] opens a file: a folder, to read, to read and write, to read and write made
+/// when missing, or to write made empty.
+#[derive(Clone, Copy)]
+pub(crate) enum Opening {
+    Folder,
+    Read,
+    Write,
+    Kept,
+    Replaced,
+}
+
+/// Opens `name` in the open `directory` as `how` says, wherever that directory has since been
+/// moved, and only when `own`, in a folder this library made for itself, not through a link.
 pub(crate) fn open_in(
     directory: &std::fs::File,
     name: &std::ffi::OsStr,
-    folder: bool,
+    how: Opening,
+    own: bool,
 ) -> std::io::Result<std::fs::File> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    let name = std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?;
-    opened_at(directory.as_raw_fd(), &name, folder).map(std::fs::File::from)
+    use std::os::fd::AsRawFd;
+    opened_at(directory.as_raw_fd(), &c_name(name)?, how, own).map(std::fs::File::from)
+}
+
+/// An open folder, and whether it is one this library made for itself, in which nothing is
+/// opened through a link.
+pub(crate) struct Folder(pub(crate) std::fs::File, pub(crate) bool);
+impl Folder {
+    /// Opens `name` in the folder as `how` says, under the folder's rule for links.
+    pub(crate) fn open(
+        &self,
+        name: &std::ffi::OsStr,
+        how: Opening,
+    ) -> std::io::Result<std::fs::File> {
+        open_in(&self.0, name, how, self.1)
+    }
 }
 
 fn opened_at(
     at: std::os::fd::RawFd,
     name: &std::ffi::CStr,
-    folder: bool,
+    how: Opening,
+    own: bool,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    let kind = if folder { libc::O_DIRECTORY } else { 0 };
-    let flags = libc::O_RDONLY | kind | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let how = match how {
+        Opening::Folder => libc::O_RDONLY | libc::O_DIRECTORY,
+        Opening::Read => libc::O_RDONLY,
+        Opening::Write => libc::O_RDWR,
+        Opening::Kept => libc::O_RDWR | libc::O_CREAT,
+        Opening::Replaced => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+    };
+    let flags = how | libc::O_CLOEXEC | if own { libc::O_NOFOLLOW } else { 0 };
     // SAFETY: `name` is a NUL-terminated string alive for the call, `at` is open, and a
     // descriptor the call opens is owned by nothing else.
     let opened = unsafe {
-        let fd = libc::openat(at, name.as_ptr(), flags);
+        let fd = libc::openat(at, name.as_ptr(), flags, 0o666 as libc::c_uint);
         (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
     };
     opened.ok_or_else(std::io::Error::last_os_error)
 }
 
-/// A path that reaches the open `directory`: on Linux through the process's own table of open
-/// files, so it follows the folder wherever it moves; on macOS the folder's path when asked.
-#[cfg(target_os = "linux")]
-pub(crate) fn fd_path(directory: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
-    use std::os::fd::AsRawFd;
-    Ok(format!("/proc/self/fd/{}", directory.as_raw_fd()).into())
-}
-
-#[cfg(target_vendor = "apple")]
-pub(crate) fn fd_path(directory: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    let mut path = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: `F_GETPATH` writes at most `PATH_MAX` bytes, ending in NUL, into `path`.
-    if unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
-    Ok(std::ffi::OsStr::from_bytes(&path[..end]).into())
-}
-
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-pub(crate) fn fd_path(_: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
 fn removed_at(at: std::os::fd::RawFd, name: &std::ffi::CStr) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let folder = match opened_at(at, name, true) {
-        Ok(folder) => folder,
+    let folder = match opened_at(at, name, Opening::Folder, true) {
+        Ok(folder) => std::fs::File::from(folder),
         Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
             return unlinked_at(at, name, 0);
         }
         Err(error) => return Err(error),
     };
-    let mut names = Vec::new();
-    // SAFETY: the stream reads a copy of the open descriptor and closes it; each entry's name
-    // is copied out before the next read.
-    unsafe {
-        let copy = libc::dup(folder.as_raw_fd());
-        let stream = libc::fdopendir(copy);
-        if stream.is_null() {
-            let error = std::io::Error::last_os_error();
-            if copy >= 0 {
-                libc::close(copy);
-            }
-            return Err(error);
-        }
-        loop {
-            let entry = libc::readdir(stream);
-            if entry.is_null() {
-                break;
-            }
-            names.push(std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_owned());
-        }
-        libc::closedir(stream);
-    }
-    for name in names
-        .iter()
-        .filter(|n| !matches!(n.to_bytes(), b"." | b".."))
-    {
-        removed_at(folder.as_raw_fd(), name)?;
+    // Walked again until empty: a walk that removes may pass over a name.
+    let mut found = true;
+    while std::mem::take(&mut found) {
+        each_name_in(&folder, |name| {
+            found = true;
+            removed_at(folder.as_raw_fd(), &c_name(name)?)
+        })?;
     }
     drop(folder);
     unlinked_at(at, name, libc::AT_REMOVEDIR)
+}
+
+/// Hands `each` the names in the open `directory` one at a time, its own `.` and `..` left out,
+/// from the top, until `each` refuses one. A failure to read the directory is returned, never
+/// taken for its end.
+pub(crate) fn each_name_in(
+    directory: &std::fs::File,
+    mut each: impl FnMut(&std::ffi::OsStr) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    /// The stream, closed however the walk ends, an unwinding `each` included.
+    struct Stream(std::ptr::NonNull<libc::DIR>);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream is open and closed only here.
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+    // SAFETY: the stream reads a copy of the open descriptor, which it owns once open; each
+    // entry's name is used before the next read, and the thread's error number is cleared
+    // before each read so that an end and a failure are told apart.
+    unsafe {
+        let copy = libc::dup(directory.as_raw_fd());
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let Some(stream) = std::ptr::NonNull::new(libc::fdopendir(copy)) else {
+            let error = std::io::Error::last_os_error();
+            libc::close(copy);
+            return Err(error);
+        };
+        let stream = Stream(stream);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let errno = libc::__errno_location();
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let errno = libc::__error();
+        // The copy shares the folder's place with the open descriptor: start from the top.
+        libc::rewinddir(stream.0.as_ptr());
+        loop {
+            *errno = 0;
+            let entry = libc::readdir(stream.0.as_ptr());
+            if entry.is_null() {
+                let error = std::io::Error::last_os_error();
+                return if error.raw_os_error() == Some(0) {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+            let name = std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes();
+            if !matches!(name, b"." | b"..") {
+                each(std::ffi::OsStr::from_bytes(name))?;
+            }
+        }
+    }
+}
+
+/// Moves `old` over `new` in the open `directory`, wherever it has since been moved.
+pub(crate) fn rename_in(
+    directory: &std::fs::File,
+    old: &std::ffi::OsStr,
+    new: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (old, new, at) = (c_name(old)?, c_name(new)?, directory.as_raw_fd());
+    // SAFETY: both names are NUL-terminated strings alive for the call, the descriptor is open.
+    if unsafe { libc::renameat(at, old.as_ptr(), at, new.as_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Moves `old` to `new` in the open `directory`, wherever it has since been moved, in one step
@@ -333,13 +393,8 @@ pub(crate) fn rename_no_replace_in(
     old: &std::ffi::OsStr,
     new: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
-    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-    let c = |name: &std::ffi::OsStr| std::ffi::CString::new(name.as_bytes());
-    let (old, new) = (
-        c(old).map_err(std::io::Error::other)?,
-        c(new).map_err(std::io::Error::other)?,
-    );
-    let at = directory.as_raw_fd();
+    use std::os::fd::AsRawFd;
+    let (old, new, at) = (c_name(old)?, c_name(new)?, directory.as_raw_fd());
     #[cfg(target_os = "linux")]
     // SAFETY: both names are NUL-terminated strings alive for the call, the descriptor is open.
     let moved = unsafe {

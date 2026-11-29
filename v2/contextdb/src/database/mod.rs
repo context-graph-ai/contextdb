@@ -10,7 +10,7 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, PluginHealth,
     QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{Erasure, Open, Staged};
+use crate::commit::{Erasure, Open};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
@@ -40,7 +40,7 @@ use crate::reader::{RowVersions, row_versions};
 use crate::schema;
 use crate::sql::ast::{BinOp, ColumnRef};
 use crate::sql::{self, Effect, Expr, Plan};
-use crate::store::{Cell, ChangeSet, Read, Store};
+use crate::store::{Cell, ChangeSet, Read, ReadStore};
 use crate::system;
 use crate::types::{Error, Result, TableMeta, TxId, Value};
 
@@ -379,15 +379,10 @@ impl Database {
                 }
                 let _delivery = purge.then(|| locked(&open.deliveries.active));
                 let held = open.writing_turn()?;
-                let mut staged = open.transaction_stage()?;
-                staged.reader = self.reader.clone();
+                let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
+                let through = through || plan.effect() == Effect::Declares;
+                let mut staged = held.stage(through, &self.reader)?;
                 let budget = &staged.budget;
-                staged.changes.set_number(staged.number);
-                if matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_))
-                    || matches!(plan.effect(), Effect::Declares)
-                {
-                    open.store.through(&mut staged.changes);
-                }
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
                     Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
@@ -401,26 +396,21 @@ impl Database {
                         let examined =
                             (mode == Erasure::Delete).then_some((&counted.examined, Some(counted)));
                         let staged = &mut staged;
+                        let work = staged.work();
                         let result = crate::erase::stage(
-                            &open, selections, mode, params, staged, now, examined,
+                            &open, selections, mode, params, work, now, examined,
                         )
                         .map(|count| QueryResult::affected(count, counted.examined.get()))
                         .map(|done| done.evaluated(counted.evaluations.get()));
-                        staged.counted = staged.changes.rows_read.get();
-                        (result, staged.counted)
+                        let read = staged.changes.rows_read.get();
+                        *staged.work().counted = read;
+                        (result, read)
                     })?
                 } else {
-                    open.run(
-                        plan,
-                        (sql, parse, form),
-                        params,
-                        &mut staged,
-                        &self.reader,
-                        generation,
-                    )?
+                    staged.run(plan, (sql, parse, form), params, generation)?
                 };
                 let budget = staged.budget.clone();
-                open.commit(held, staged)?;
+                staged.commit()?;
                 Ok(result.measured(&budget, &self.reader))
             } else {
                 // A statement that stages nothing has nothing to commit.
@@ -443,7 +433,7 @@ impl Database {
     pub fn snapshot(&self) -> Result<crate::Snapshot> {
         let open = self.opened()?;
         let budget = open.budget.statement();
-        let store = Store::open_for_reading(open.path(), &budget, None, open.storage())?;
+        let store = ReadStore::open(open.path(), &budget, None, open.storage())?;
         let (view, catalog) =
             Core::load(store.view()?, &mut None, &budget)?.newest(&store, &budget)?;
         Ok(crate::Snapshot {
@@ -511,9 +501,7 @@ impl Database {
     /// dispatch, and `DatabaseClosed` after close.
     pub fn transaction(&self) -> Result<Transaction<'_>> {
         let open = self.opened()?;
-        let mut staged = open.transaction_stage()?;
-        staged.source = CommitSource::User;
-        staged.reader = self.reader.clone();
+        let staged = open.transaction_stage(&self.reader)?;
         Ok(Transaction {
             staged: RefCell::new(staged),
             db: self,
@@ -815,7 +803,7 @@ impl Database {
 /// A transaction can be moved to another thread and cannot be shared between two: it is `Send`
 /// and not `Sync`.
 pub struct Transaction<'db> {
-    staged: RefCell<Staged>,
+    staged: RefCell<crate::commit::Draft>,
     db: &'db Database,
 }
 
@@ -842,20 +830,14 @@ impl Transaction<'_> {
             if matches!(plan.effect(), Effect::Declares) {
                 open.host(|plugin| plugin.on_ddl(sql))?;
             }
-            let staged = &mut *self.staged.borrow_mut();
-            let mark = staged.changes.mark();
+            let draft = &mut *self.staged.borrow_mut();
+            let mark = draft.changes.mark();
             let generation = open.cancelled.load(Relaxed);
-            let result = open.run(
-                plan,
-                (sql, parsing, form),
-                params,
-                staged,
-                &self.db.reader,
-                generation,
-            );
+            let result = draft.run(plan, (sql, parsing, form), params, generation);
             if result.is_err() {
-                staged.changes.rewind(mark);
-                staged.partitions.forget();
+                let work = draft.work();
+                work.changes.rewind(mark);
+                work.partitions.forget();
             }
             result
         });
@@ -892,9 +874,8 @@ impl Transaction<'_> {
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
     /// or `CallbackReentry` or `CallbackActive`. A closed handle returns `DatabaseClosed`.
     pub fn commit(self) -> Result<()> {
-        let open = self.db.opened()?;
-        let held = open.writing_turn()?;
-        open.commit(held, self.staged.into_inner())
+        self.db.opened()?;
+        self.staged.into_inner().commit()
     }
 
     /// The transaction's number, taken when it began: above every commit there was then and
@@ -965,7 +946,7 @@ impl Transaction<'_> {
         };
         let rows = query::rows_for_write(&asked, None, &catalog, &staged.changes, &open.budget)?;
         locked(&open.work).rows_read += staged.changes.rows_read.get() - staged.counted;
-        staged.counted = staged.changes.rows_read.get();
+        *staged.work().counted = staged.changes.rows_read.get();
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
             return Ok(false);
         };
@@ -975,7 +956,7 @@ impl Transaction<'_> {
         {
             return Ok(false);
         }
-        staged.changes.guard_row(found.id, key, held)?;
+        staged.work().changes.guard_row(found.id, key, held)?;
         Ok(true)
     }
 

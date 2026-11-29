@@ -1,0 +1,190 @@
+//! A store folder held for reading: no commit, no part written through, no compaction and no
+//! recovery exist on it, and each view it makes is fixed by a reader's file in `readers/`.
+
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use super::disk::{self, Stored};
+use super::folder::{self, DataFile, Hold, Locked, admit, kept};
+use super::{CACHE_NEEDED, Fixed, Held, Pages, View, Viewing, WrapStorage, cache_under, maps};
+use crate::memory::{Budget, account};
+use crate::types::{Error, Result};
+use redb::ReadableDatabase;
+
+/// One store folder held for reading. The storage library's handle comes first, so the data
+/// file is let go before the lock its fixing may hold on the folder is.
+pub(crate) struct ReadStore {
+    data: Arc<redb::ReadOnlyDatabase>,
+    fixing: Mutex<Fixing>,
+    held: Held,
+}
+
+/// What a reading store fixes a view with: the `readers/` folder, open as the short lock, the
+/// file its newest view left there, or the store's lock held shared when it may leave none.
+struct Fixing {
+    readers: PathBuf,
+    gate: File,
+    hold: Weak<Hold>,
+    shared: Option<Locked>,
+}
+
+impl Fixing {
+    /// Pins every commit while verifying outside the short lock, then fixes the chosen view.
+    fn fixed(&mut self, data: &redb::ReadOnlyDatabase, alone: bool) -> Stored<Fixed> {
+        if self.shared.is_some() {
+            return Ok((data.begin_read()?, None, None));
+        }
+        let pinned = self.pin()?;
+        let read = data.begin_read()?;
+        let gate = Locked::shared(&self.gate)?;
+        let fixed = (|| {
+            if !pinned.valid()? {
+                return Err(Error::AuthoritativeErasure.into());
+            }
+            Self::fix(&mut self.hold, &self.readers, read, alone)
+        })();
+        gate.release()?;
+        fixed
+    }
+
+    /// Leaves a file holding every commit, under the short lock, before a commit is checked.
+    fn pin(&self) -> Stored<Hold> {
+        let gate = Locked::shared(&self.gate)?;
+        let pinned = Hold::leave(&self.readers, 0);
+        gate.release()?;
+        Ok(pinned?)
+    }
+
+    /// Makes sure a file names the verified commit. The caller holds the short lock.
+    fn fix(
+        held: &mut Weak<Hold>,
+        readers: &Path,
+        read: redb::ReadTransaction,
+        alone: bool,
+    ) -> Stored<Fixed> {
+        let commit = read.commit_id();
+        let hold = match held.upgrade() {
+            Some(hold) if hold.commit == commit && !alone => hold,
+            _ => {
+                let hold = Arc::new(Hold::leave(readers, commit)?);
+                if !alone {
+                    *held = Arc::downgrade(&hold);
+                }
+                hold
+            }
+        };
+        Ok((read, Some(hold), None))
+    }
+}
+
+impl Viewing for ReadStore {
+    /// Takes the short shared lock, reads which commit is newest and leaves the reader's file
+    /// naming it; a view of the commit this store already holds costs no file work.
+    fn view_on(&self, standing: &Budget, alone: bool) -> Result<View> {
+        let mut fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        let fixed = fixing.fixed(&self.data, alone);
+        drop(fixing);
+        self.held.view(standing, fixed)
+    }
+}
+
+impl ReadStore {
+    /// Opens the folder for reading. Never creates anything: refuses with `StoreMissing` when
+    /// there is no store. At open, waits for an owning writer to pass the readers gate; a
+    /// writer waiting for store ownership does not hold readers back. Existing sessions keep
+    /// reading, and each view holds the gate only while choosing and registering its commit.
+    /// Reserves the page cache that the budget's limit calls for, not the remembered limit.
+    pub(crate) fn open(
+        folder: &Path,
+        budget: &Budget,
+        cache_share: Option<u64>,
+        storage: Option<&WrapStorage>,
+    ) -> Result<ReadStore> {
+        let cache = cache_under(budget.limit(), cache_share);
+        let account = account(budget.limit(), cache, maps(None));
+        let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
+        let maps = Arc::new((Mutex::new(reserved.passing()), Default::default()));
+        let opened = Self::reading(folder, storage, cache, &maps);
+        let Some((data, fixing)) = opened.map_err(|error| disk::failed(folder, "open", error))?
+        else {
+            return Err(Error::StoreMissing {
+                path: folder.to_path_buf(),
+            });
+        };
+        let held = Held {
+            maps,
+            folder: folder.into(),
+            budget: budget.clone(),
+            _cache: reserved,
+        };
+        Ok(ReadStore { data, fixing, held })
+    }
+
+    /// The newest committed moment.
+    pub(crate) fn view(&self) -> Result<View> {
+        self.view_on(&self.held.budget, false)
+    }
+
+    /// The file's cache.
+    pub(crate) fn pages(&self) -> Pages {
+        Pages(self.data.clone())
+    }
+
+    pub(crate) fn writer_running(&self) -> Result<bool> {
+        let folder = &self.held.folder;
+        folder::writer_running(folder).map_err(|e| disk::failed(folder, "writer status", e))
+    }
+
+    /// Opens the data file with a page cache of `cache` bytes, or answers `None` when there is
+    /// no data file.
+    fn reading(
+        folder: &Path,
+        storage: Option<&WrapStorage>,
+        cache: u64,
+        maps: &super::MapCover,
+    ) -> Stored<Option<(Arc<redb::ReadOnlyDatabase>, Mutex<Fixing>)>> {
+        let file = match File::open(folder.join("data")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let readers = folder.join("readers");
+        let marked = fs::read_dir(&readers).and(fs::metadata(&readers))?;
+        let marked = marked.permissions().readonly();
+        let shared = match (!marked).then(|| kept(&folder.join("writer"))) {
+            Some(Ok(mark)) => admit(folder, &mark).map(|()| None)?,
+            Some(Err(e)) if !matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
+                return Err(e.into());
+            }
+            _ => {
+                let lock = File::open(folder.join("lock"))?;
+                match lock.try_lock_shared() {
+                    Err(TryLockError::WouldBlock) => {
+                        let path = folder.to_path_buf();
+                        return Err(Error::DatabaseLocked { path }.into());
+                    }
+                    locked => locked.map_err(io::Error::from)?,
+                }
+                Some(Locked::taken(lock))
+            }
+        };
+        let fixing = Fixing {
+            gate: File::open(&readers)?,
+            readers,
+            hold: Weak::new(),
+            shared,
+        };
+        // The open checks the newest commit, so it holds every commit while it does, as a view
+        // does; each view then holds the commit it reads.
+        let pinned = fixing.shared.is_none().then(|| fixing.pin()).transpose()?;
+        let data = redb::Builder::new()
+            .set_incremental_recovery(true)
+            .set_cache_size(super::pages(cache))
+            .open_read_only_with_backend(DataFile::over(file, storage, maps)?)?;
+        drop(pinned);
+        Ok(Some((Arc::new(data), Mutex::new(fixing))))
+    }
+}

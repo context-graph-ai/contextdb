@@ -10,10 +10,7 @@ pub(super) const ERASED: u8 = 2;
 
 impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
-        let HeldFor::Writing { data, .. } = &self.held else {
-            unreachable!()
-        };
-        (changes.data, changes.first) = (Some(data.clone()), Some(changes.base.clone()));
+        (changes.data, changes.first) = (Some(self.data.clone()), Some(changes.base.clone()));
     }
 }
 

@@ -650,11 +650,19 @@ pub(crate) fn prepare(
     match ground.build.phase {
         Phase::Train { round } => train(&ground, &mut step, round)?,
         Phase::Assign { next } => assign(&ground, &mut step, next)?,
-        Phase::Pack { .. } => pack::pack(&ground, &mut step)?,
-        Phase::Measure { .. } => pack::measure(&ground, &mut step)?,
-        Phase::Width { .. } => pack::width(&ground, &mut step)?,
-        Phase::Switch { .. } => pack::switch(&ground, &mut step)?,
-        Phase::Sweep { .. } => pack::sweep(&ground, &mut step)?,
+        Phase::Pack { group } => pack::pack(&ground, &mut step, group)?,
+        Phase::Measure { done, most } => pack::measure(&ground, &mut step, [done, most])?,
+        Phase::Width {
+            gap,
+            probes,
+            done,
+            asked,
+            kept,
+        } => pack::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
+        Phase::Switch { gap, probes, width } => {
+            pack::switch(&ground, &mut step, (gap, probes, width))?
+        }
+        Phase::Sweep { block } => pack::sweep(&ground, &mut step, block)?,
     }
     Ok(Some(step))
 }

@@ -385,3 +385,20 @@ fn a_kept_plan_is_returned_without_parsing_its_text_again() {
         crate::sql::Plan::Select(_)
     ));
 }
+#[test]
+fn a_declaration_whose_answer_is_refused_keeps_nothing() {
+    use crate::{commit::Staging, memory::Budget};
+    let db = Database::open(crate::vector::tests::fresh("late-declaration")).unwrap();
+    let (open, free) = (db.opened().unwrap(), Budget::new(None).unwrap());
+    let mut staged = open.begin().unwrap();
+    let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
+    let plan = crate::sql::plan(crate::sql::parse(sql, &free).unwrap().0).unwrap();
+    let (before, catalog) = (staged.catalog.clone(), staged.catalog.next(&free).unwrap());
+    // A budget whose open allowance is all of it refuses the answer's first row.
+    staged.budget = Budget::new(Some(1 << 20)).unwrap().statement();
+    let kept = (plan, sql.into(), free.reserve(0, "parse").unwrap(), 0);
+    let refused = staged.keep_declaration(catalog, vec!["t_tag".into()], kept);
+    assert!(matches!(refused, Err(Error::MemoryBudgetExceeded { .. })));
+    assert!(staged.kind == Staging::Empty && std::sync::Arc::ptr_eq(&staged.catalog, &before));
+    assert!(staged.declared.is_empty());
+}

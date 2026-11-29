@@ -91,6 +91,16 @@ fn a_txid_column_holds_its_transactions_number_and_a_commit_is_never_numbered_be
     let next_id = next.id();
     next.commit().expect("commit");
     assert_eq!(support::watermark(&db), next_id);
+    // A read, and a cycle whose one schedule is not due yet, take no number.
+    support::run(&db, "CREATE SCHEDULE later EVERY '1 hour' TX (tidy)");
+    db.register_cron_callback("tidy", |_| Ok(()))
+        .expect("register");
+    let begun = || db.transaction().expect("begin").id().0;
+    let a = begun();
+    support::rows(&db, "SELECT id FROM ledger");
+    let b = begun();
+    db.run_maintenance_cycle().expect("a cycle");
+    assert_eq!([b, begun()], [a + 1, a + 2]);
 
     // A stamp is found by its value through the index, and kept across a reopen.
     let stamped = |on: &Database, at: TxId| {
