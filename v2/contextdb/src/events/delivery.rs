@@ -288,8 +288,20 @@ pub(crate) fn validate(
     load_body(view, bytes, &mut delivery, held)?;
     Ok(delivery)
 }
-thread_local! {
-    pub(crate) static IN_SINK_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+thread_local!(static IN_SINK_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Whether this thread is inside a host sink.
+pub(crate) fn in_sink_call() -> bool {
+    IN_SINK_CALL.get()
+}
+
+/// Runs a host sink with [`in_sink_call`] true and catches its panic, so the earlier answer is
+/// put back however the sink ends, inside another sink too.
+pub(crate) fn during_sink_call<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let earlier = IN_SINK_CALL.replace(true);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    IN_SINK_CALL.set(earlier);
+    ran
 }
 
 /// What an erase does with the key and row of a delivery it takes.

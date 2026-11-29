@@ -3,7 +3,7 @@
 
 use crate::types::Result;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where the engine gets the time of day.
 ///
@@ -88,45 +88,28 @@ pub(crate) struct Signal {
 
 impl Signal {
     pub(crate) fn wake(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .1 = true;
+        locked(&self.state).1 = true;
         self.woken.notify_all();
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .2
+        locked(&self.state).2
     }
 
     pub(crate) fn progress(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .2 += 1;
+        locked(&self.state).2 += 1;
         self.woken.notify_all();
     }
 
     pub(crate) fn wait_progress(&self, generation: u64) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !self
-            .woken
-            .wait_while(state, |state| !state.0 && state.2 == generation)
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
+        let waited = self.woken.wait_while(locked(&self.state), |state| {
+            !state.0 && state.2 == generation
+        });
+        !waited.unwrap_or_else(PoisonError::into_inner).0
     }
 
     pub(crate) fn stop(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0 = true;
+        locked(&self.state).0 = true;
         self.woken.notify_all();
     }
 }
@@ -153,23 +136,15 @@ pub(crate) fn worker(
             // The host clock may block or call back into the engine.
             let elapsed = now_millis(&*clock).saturating_sub(last).max(0) as u64;
             let poll = poll();
-            let mut state = signal
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = locked(&signal.state);
             if state.0 {
                 return;
             }
             if elapsed >= poll {
                 partial = true;
             } else if !again && !state.1 {
-                let delay = std::time::Duration::from_millis(poll - elapsed);
-                let state = signal
-                    .woken
-                    .wait_timeout(state, delay)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
-                if state.0 {
+                let delay = Duration::from_millis(poll - elapsed);
+                if wait_at_most(&signal.woken, state, delay).0 {
                     return;
                 }
                 continue;
@@ -184,6 +159,46 @@ pub(crate) fn worker(
             partial &= again;
         }
     })
+}
+
+/// Waits on `woken` for at most `at_most`, and takes a lock poisoned meanwhile as it is.
+pub(crate) fn wait_at_most<'a, T>(
+    woken: &Condvar,
+    held: MutexGuard<'a, T>,
+    at_most: Duration,
+) -> MutexGuard<'a, T> {
+    let woken = woken.wait_timeout(held, at_most);
+    woken.unwrap_or_else(PoisonError::into_inner).0
+}
+
+/// Waits until `listener` has a connection waiting or `stop` can be read; true when `stop` can.
+pub(crate) fn wait_readable(
+    listener: &impl std::os::fd::AsFd,
+    stop: &impl std::os::fd::AsFd,
+) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let fd = |fd: std::os::fd::BorrowedFd<'_>| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut fds = [fd(listener.as_fd()), fd(stop.as_fd())];
+    // SAFETY: `fds` holds the two records the count names, alive for the whole call.
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fds[1].revents != 0)
+}
+
+/// Removes `name` from the open `directory`, wherever that directory has since been moved.
+pub(crate) fn unlink_in(directory: &std::fs::File, name: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
+    // SAFETY: `name` is a NUL-terminated string alive for the call, the descriptor is open.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The memory the process may use: the smallest of the machine's, from /proc or `sysconf`, and

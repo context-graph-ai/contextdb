@@ -3,7 +3,8 @@
 
 mod delivery;
 pub(crate) use delivery::{
-    Deliveries, IN_SINK_CALL, erase, erase_gone, identity, key, load_body, prepare, validate,
+    Deliveries, during_sink_call, erase, erase_gone, identity, in_sink_call, key, load_body,
+    prepare, validate,
 };
 
 use std::collections::BTreeMap;

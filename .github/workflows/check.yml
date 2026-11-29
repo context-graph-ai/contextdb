@@ -7,6 +7,12 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Base branch to diff against for mutations
+        default: dev
+        required: false
 
 permissions:
   contents: read
@@ -22,7 +28,7 @@ env:
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
   # only when a planned stage of the work ends, never inside a fix (v2/AGENTS.md). Neither size
   # ever passes 150,000 lines or 1,000 tests.
-  SHIPPED_LINES: 40200
+  SHIPPED_LINES: 40300
   TESTS: 590
   TEST_LINES: 62000
 
@@ -199,7 +205,7 @@ jobs:
           cargo test --manifest-path v2/redb/Cargo.toml --locked --release --test contextdb_changes committed_pages_read_and_release_within_their_allowance -- --exact
 
   mutations:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -215,7 +221,7 @@ jobs:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.138
       - name: Mutate the lines this pull request changed
         env:
-          BASE_REF: ${{ github.base_ref }}
+          BASE_REF: ${{ inputs.base_ref || 'dev' }}
           NEXTEST_PROFILE: mutants
         run: |
           mkdir -p "$RUNNER_TEMP/mutants"

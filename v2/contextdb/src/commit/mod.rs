@@ -82,7 +82,9 @@ pub struct DatabaseOpenOptions {
     pub maintenance: Maintenance,
     /// How long a write on another thread waits for a running callback; `None` is 60 seconds.
     pub callback_wait: Option<std::time::Duration>,
-    /// Directory for the optional writer request channel; None uses the store folder.
+    /// Directory for the optional writer request channel; None uses the store folder. On macOS,
+    /// when the full socket path in it exceeds 103 bytes, the writer uses a hashed address in the
+    /// temporary directory instead.
     pub channel_dir: Option<PathBuf>,
 }
 
@@ -274,7 +276,7 @@ impl Open {
     ) -> Result<Arc<Open>> {
         // The opening option is the session's ceiling, and the only one.
         let ceiling = options.memory_limit.map(|l| l as u64);
-        let file = std::fs::metadata(path.join("data")).map_or(0, |data| data.len());
+        let file = crate::store::data_len(path).unwrap_or(0);
         let cache = crate::store::cache_under(ceiling, None);
         crate::memory::admit(
             ceiling,

@@ -17,7 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use crate::commit::{Open, running, with_bound};
-use crate::events::{IN_SINK_CALL, identity, key, load_body};
+use crate::events::{during_sink_call, identity, key, load_body};
 use crate::query::Visible;
 use crate::sql::ast::EventDeclaration;
 use crate::store::{Read, VectorNumber};
@@ -397,11 +397,6 @@ pub(crate) fn export(
     let budget = budget.statement();
     let catalog = crate::schema::Catalog::load(view, &budget)?;
     verify(view, &catalog, &budget)?;
-    std::fs::create_dir(dest).map_err(|error| Error::StoreIo {
-        operation: "export",
-        path: dest.to_path_buf(),
-        reason: error.to_string(),
-    })?;
     let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &budget)?;
     Ok(ExportReport {
         snapshot_tx: view.commit(),
@@ -540,13 +535,11 @@ fn pass(
         let (action, attempts) = (delivery.event.action_id, delivery.attempts);
         let mark = (delivery.flag != 2).then_some((action, Some((attempts, 2))));
         progressed |= settle(open, tally, carried.take(), mark)?;
-        IN_SINK_CALL.set(true);
         let outcome = registration.map(|registration| {
-            catch_unwind(AssertUnwindSafe(|| (registration.1)(&delivery.event))).unwrap_or_else(
-                |_| Err(SinkError::OutcomeUncertain("host callback panicked".into())),
-            )
+            during_sink_call(|| (registration.1)(&delivery.event)).unwrap_or_else(|_| {
+                Err(SinkError::OutcomeUncertain("host callback panicked".into()))
+            })
         });
-        IN_SINK_CALL.set(false);
         let success = matches!(outcome, Some(Ok(())));
         let terminal = matches!(outcome, None | Some(Err(SinkError::Permanent(_))));
         let fresh = matches!(outcome, Some(Err(SinkError::OutcomeUncertain(_))));

@@ -30,10 +30,7 @@ impl Turn {
                 let operation = format!("a write behind callback {callback} for {waited} ms");
                 return Err(Error::CallbackActive { operation });
             };
-            (taken, _) = self
-                .1
-                .wait_timeout(taken, left)
-                .unwrap_or_else(PoisonError::into_inner);
+            taken = system::wait_at_most(&self.1, taken, left);
         }
         *taken = true;
         Ok(Held(self))
