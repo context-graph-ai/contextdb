@@ -10,6 +10,7 @@ pub(crate) use observers::active;
 pub use observers::{CommitEvent, SubscriptionMetrics};
 pub(crate) use triggers::{Bound, BoundHost, Triggers, fire, running, with_bound};
 
+use crate::settings::{DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -153,9 +154,18 @@ pub(crate) struct Open {
     pub(crate) store: Store,
 }
 
+/// The removal a transaction stages: none, a DELETE, or a PURGE, which takes what is owed even
+/// when it matches no row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Erasure {
+    Normal,
+    Delete,
+    Purge,
+}
+
 /// What one transaction has staged.
 pub(crate) struct Staged {
-    pub(crate) erasing: Option<bool>,
+    pub(crate) erasing: Erasure,
     pub(crate) passes: Option<vector::Committed>,
     pub(crate) budget: Budget,
     pub(crate) reader: query::Reader,
@@ -289,14 +299,14 @@ impl Open {
         let settings = crate::settings::load(|at| view.setting(at))?;
         // With none named, the limit is the one the store remembers, or the default.
         if options.memory_limit.is_none() {
-            let remembered = settings[0].map(crate::settings::limit);
+            let remembered = settings[MemoryLimit as usize].map(crate::settings::limit);
             cache_limit = remembered.flatten();
             let default = || Some(system::default_memory_limit(memory_floor()));
             budget.set_limit(remembered.unwrap_or_else(default))?;
         }
         let disk_started_under = options
             .disk_limit
-            .or(settings[1].and_then(crate::settings::limit));
+            .or(settings[DiskLimit as usize].and_then(crate::settings::limit));
         store.disk_limit(disk_started_under);
         let catalog = Arc::new(Catalog::load(&view, &budget)?);
         let live = vector::Totals::load(&view, &catalog)?;
@@ -314,7 +324,10 @@ impl Open {
             this: this.clone(),
             last_cycle: Mutex::new(None),
             plans,
-            statements: Arc::new(Statements::new(&budget, settings[6])),
+            statements: Arc::new(Statements::new(
+                &budget,
+                settings[StatementStatisticsLimit as usize],
+            )),
             verify,
             plugin: options.plugin,
             subscribers: Default::default(),

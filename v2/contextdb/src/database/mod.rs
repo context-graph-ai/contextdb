@@ -10,10 +10,11 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, PluginHealth,
     QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{Open, Staged};
+use crate::commit::{Erasure, Open, Staged};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
+use crate::settings::{DiskLimit, MaintenancePollInterval, MemoryLimit};
 mod scoped;
 pub(crate) use crate::query::admin;
 #[cfg(test)]
@@ -133,10 +134,10 @@ impl Database {
                     move || {
                         poll_open
                             .newest()
-                            .and_then(|(view, _)| view.setting(7))
+                            .and_then(|(view, _)| view.setting(MaintenancePollInterval as usize))
                             .ok()
                             .flatten()
-                            .unwrap_or(crate::settings::SETTINGS[7].2)
+                            .unwrap_or(MaintenancePollInterval.default())
                     },
                     move |partial| {
                         maintenance::cycle(&open, &maintained, partial).map(|(_, again)| again)
@@ -388,19 +389,20 @@ impl Database {
                     open.store.through(&mut staged.changes);
                 }
                 let selection = match &plan {
-                    Plan::Purge(selections) => Some((selections.as_slice(), true)),
-                    Plan::Delete(delete) => Some((std::slice::from_ref(delete), false)),
+                    Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
+                    Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
                     _ => None,
                 };
-                let result = if let Some((selections, purge)) = selection {
+                let result = if let Some((selections, mode)) = selection {
                     parse.grow(sql::planning(sql))?;
                     budget.reset_peak(open.budget.used().saturating_sub(budget.used()));
                     let now = system::now_millis(&*open.clock);
                     open.recorded(form.as_deref(), generation, |counted| {
-                        let examined = (!purge).then_some((&counted.examined, Some(counted)));
+                        let examined =
+                            (mode == Erasure::Delete).then_some((&counted.examined, Some(counted)));
                         let staged = &mut staged;
                         let result = crate::erase::stage(
-                            &open, selections, purge, params, staged, now, examined,
+                            &open, selections, mode, params, staged, now, examined,
                         )
                         .map(|count| QueryResult::affected(count, counted.examined.get()))
                         .map(|done| done.evaluated(counted.evaluations.get()));
@@ -542,7 +544,8 @@ impl Database {
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: Option<usize>) -> Result<()> {
         admin(&self.reader, Some("SET MEMORY_LIMIT"))?;
-        self.opened()?.set(0, limit.map_or(u64::MAX, |n| n as u64))
+        self.opened()?
+            .set(MemoryLimit, limit.map_or(u64::MAX, |n| n as u64))
     }
 
     /// The memory limit in force, in bytes; `None` when there is none.
@@ -558,7 +561,7 @@ impl Database {
     /// Declares a disk ceiling after committing under the prior ceiling; growth refusals leave the handle usable.
     pub fn set_disk_limit(&self, limit: Option<u64>) -> Result<()> {
         admin(&self.reader, Some("SET DISK_LIMIT"))?;
-        self.opened()?.set(1, limit.unwrap_or(u64::MAX))
+        self.opened()?.set(DiskLimit, limit.unwrap_or(u64::MAX))
     }
     /// The live disk ceiling, in bytes; None means unlimited. Refuses a closed or callback handle.
     pub fn disk_limit(&self) -> Result<Option<u64>> {

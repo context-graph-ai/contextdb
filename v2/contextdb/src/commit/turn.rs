@@ -1,6 +1,7 @@
 //! The one writer turn, commit and publication.
 use super::*;
 use crate::events::AuditQueue;
+use crate::settings::{DiskLimit, MemoryLimit};
 
 pub(crate) struct Turn(pub(crate) Mutex<bool>, pub(crate) std::sync::Condvar);
 pub(crate) struct Held<'a>(&'a Turn);
@@ -105,7 +106,7 @@ impl Open {
         let before = (self.budget.limit(), *locked(&self.disk));
         let result = (|| {
             // A PURGE that matches no row still takes what is owed.
-            let purge = erasing == Some(true);
+            let purge = erasing == Erasure::Purge;
             if changes.is_empty() && !(purge && self.newest()?.0.any_owed()?) {
                 return Ok(None);
             }
@@ -130,9 +131,9 @@ impl Open {
             changes.set_number(number);
             self.passes(&mut changes, &catalog, &budget, &mut passes)?;
             let vectors = passes.take().unwrap();
-            let deliveries =
-                erasing != Some(true) && crate::events::prepare(&mut changes, &catalog, &budget)?;
-            if erasing == Some(true) {
+            let deliveries = erasing != Erasure::Purge
+                && crate::events::prepare(&mut changes, &catalog, &budget)?;
+            if erasing == Erasure::Purge {
                 changes.purging = true;
                 self.store.cut_off(None)?;
                 vector::erase(&mut changes, &catalog, &budget)?;
@@ -140,15 +141,15 @@ impl Open {
                 changes.mark_publication(true)?;
             }
             let mut event = self.summary(&mut changes, &catalog, source);
-            if let Some(n) = changes.changed_setting(0) {
+            if let Some(n) = changes.changed_setting(MemoryLimit as usize) {
                 self.budget
-                    .set_limit(crate::settings::applied(0, n, memory_floor()))?;
+                    .set_limit(crate::settings::applied(MemoryLimit, n, memory_floor()))?;
             }
             // A lower disk limit holds for the commit that records it: setting it never grows the
             // file past it
             let lower = changes
-                .changed_setting(1)
-                .and_then(|n| crate::settings::applied(1, n, 0));
+                .changed_setting(DiskLimit as usize)
+                .and_then(|n| crate::settings::applied(DiskLimit, n, 0));
             if let Some(n) = lower.filter(|n| before.1.is_none_or(|b| *n < b)) {
                 self.store.disk_limit(Some(n));
             }
@@ -161,9 +162,10 @@ impl Open {
                 crate::system::now_millis(&*self.clock),
             )?;
             let commit = self.store.commit(&mut changes)?;
-            if let Some(n) = changes.changed_setting(1) {
-                self.store.disk_limit(crate::settings::applied(1, n, 0));
-                *locked(&self.disk) = crate::settings::applied(1, n, 0);
+            if let Some(n) = changes.changed_setting(DiskLimit as usize) {
+                self.store
+                    .disk_limit(crate::settings::applied(DiskLimit, n, 0));
+                *locked(&self.disk) = crate::settings::applied(DiskLimit, n, 0);
             }
             retire.into_iter().for_each(|retire| retire());
             self.adopt(commit, catalog, vectors.totals);
@@ -184,7 +186,7 @@ impl Open {
                 return Err(self.rolled_back(&held, audit, error)?);
             }
         };
-        let tail = if event.is_some() && erasing == Some(true) {
+        let tail = if event.is_some() && erasing == Erasure::Purge {
             self.publish(&held).map(|_| ())
         } else {
             Ok(())

@@ -65,9 +65,9 @@ pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDU
 use disk::{Moment, Stored, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub use folder::Create;
-use folder::{Hold, Locked};
+use folder::{Hold, Locked, Removed};
+pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel};
 pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
-pub(crate) use folder::{link_channel, remove_stale_socket, unlink_channel};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span};
 pub(crate) use record::{
     Length, delivery_identity, most, put_text, put_value, read_value, split_cells, value_len,
@@ -87,9 +87,7 @@ pub(crate) fn maps(file: Option<u64>) -> u64 {
 
 /// The lowest memory limit a writer opens under: what an open of an empty file sets aside.
 pub(crate) fn memory_floor() -> u64 {
-    let [allowance, cache, plans, maps] =
-        account(Some(0), cache_under(Some(0), None), maps(Some(0)));
-    allowance + cache + plans + maps
+    account(Some(0), cache_under(Some(0), None), maps(Some(0))).floor()
 }
 
 /// The bytes of pages a page cache of `cache` bytes holds: each 4 KiB page keeps 160 bytes of
@@ -528,7 +526,7 @@ pub struct ChangeSet {
     /// Staged numbers of the vector part, by their place among the store's numbers.
     numbers: BTreeMap<u64, u64>,
     /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
-    copied: Vec<(usize, Vec<u8>, Vec<u8>)>,
+    copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
     made: u64,
     /// The staging operation, or None when the row leaves its key.
@@ -1236,34 +1234,39 @@ impl Fixing {
         }
         let pinned = self.pin()?;
         let read = data.begin_read()?;
-        self.gate.lock_shared()?;
+        let gate = Locked::shared(&self.gate)?;
         let fixed = (|| {
             if !pinned.valid()? {
                 return Err(Error::AuthoritativeErasure.into());
             }
-            self.fix(read, alone)
+            Self::fix(&mut self.hold, &self.readers, read, alone)
         })();
-        self.gate.unlock()?;
+        gate.release()?;
         fixed
     }
 
     /// Leaves a file holding every commit, under the short lock, before a commit is checked.
     fn pin(&self) -> Stored<Hold> {
-        self.gate.lock_shared()?;
+        let gate = Locked::shared(&self.gate)?;
         let pinned = Hold::leave(&self.readers, 0);
-        self.gate.unlock()?;
+        gate.release()?;
         Ok(pinned?)
     }
 
     /// Makes sure a file names the verified commit. The caller holds the short lock.
-    fn fix(&mut self, read: ReadTransaction, alone: bool) -> Stored<Fixed> {
+    fn fix(
+        held: &mut Weak<Hold>,
+        readers: &Path,
+        read: ReadTransaction,
+        alone: bool,
+    ) -> Stored<Fixed> {
         let commit = read.commit_id();
-        let hold = match self.hold.upgrade() {
+        let hold = match held.upgrade() {
             Some(hold) if hold.commit == commit && !alone => hold,
             _ => {
-                let hold = Arc::new(Hold::leave(&self.readers, commit)?);
+                let hold = Arc::new(Hold::leave(readers, commit)?);
                 if !alone {
-                    self.hold = Arc::downgrade(&hold);
+                    *held = Arc::downgrade(&hold);
                 }
                 hold
             }
@@ -1335,8 +1338,8 @@ impl Store {
         storage: Option<&WrapStorage>,
     ) -> Result<Store> {
         let cache = cache_under(budget.limit(), cache_share);
-        let [_, bytes, _, check] = account(budget.limit(), cache, maps(None));
-        let reserved = budget.reserve(bytes + check, CACHE_NEEDED)?;
+        let account = account(budget.limit(), cache, maps(None));
+        let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
         let maps = Arc::new((Mutex::new(reserved.passing()), Default::default()));
         let held = HeldFor::reading(folder, storage, cache, &maps)
             .map_err(|error| disk::failed(folder, "open", error))?;
@@ -1433,32 +1436,30 @@ impl Store {
                 }
             }
         }
-        let gate = File::open(self.folder.join("readers"))
-            .map_err(|e| disk::failed(&self.folder, "purge", e))?;
-        gate.lock()
-            .map_err(|e| disk::failed(&self.folder, "purge", e))?;
+        let gate = File::open(self.folder.join("readers")).and_then(Locked::exclusive);
+        let gate = gate.map_err(|e| disk::failed(&self.folder, "purge", e))?;
         let result = folder::cut_off(&self.folder.join("readers"), before);
-        let unlock = gate.unlock();
         result
-            .and(unlock)
+            .and(gate.release())
             .map_err(|e| disk::failed(&self.folder, "purge", e))
     }
 
-    /// Copies records through bounded commits, then closes the destination before reporting.
+    /// Copies records through bounded commits into a folder of its own beside `dest`, closes
+    /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
+    /// purges wait for the move; a failure before it leaves nothing behind.
     pub(crate) fn copy_view(view: &View, dest: &Path, budget: &Budget) -> Result<(u64, u64)> {
-        folder::create_export_dir(dest)?;
-        let store = folder::writing_with_cache(dest, budget, &Default::default(), 0)?;
-        let gate = File::open(view.folder().join("readers"))
-            .map_err(|e| disk::failed(dest, "export", e))?;
-        gate.lock_shared()
-            .map_err(|e| disk::failed(dest, "export", e))?;
+        let failed = |e| disk::failed(dest, "export", e);
+        let temp = Removed::export_beside(dest).map_err(failed)?;
+        let store = folder::writing_with_cache(temp.path(), budget, &Default::default(), 0)?;
+        let gate = File::open(view.folder().join("readers")).and_then(Locked::shared);
+        let gate = gate.map_err(failed)?;
         view.valid()?;
-        let records = view.copy_to(&store, budget);
-        gate.unlock().map_err(|e| disk::failed(dest, "export", e))?;
-        let records = records?;
-        drop(store);
-        let bytes = folder::data_len(dest).map_err(|error| disk::failed(dest, "export", error))?;
-        Ok((records, bytes))
+        let published = match view.copy_to(&store, budget) {
+            Ok(records) => store.publish(temp, dest).map(|bytes| (records, bytes)),
+            Err(error) => Err(error),
+        };
+        gate.release().map_err(failed)?;
+        published
     }
 
     /// Writes a change set as one commit and waits for the disk.

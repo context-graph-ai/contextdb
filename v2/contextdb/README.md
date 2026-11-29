@@ -1621,6 +1621,11 @@ switch on or off, so a store of long text is usually smaller than the text. Whil
 folder: copy it, move it or delete it with ordinary tools. Do not copy it while a writer is
 running; `Database::export_snapshot(dest)` copies one committed moment of every record kind to a
 new folder beside a live writer, refusing an existing destination, and leaves out `identity.key`.
+It writes the copy in a hidden folder, `.contextdb-export-<process>-<n>`, in the folder that held
+`dest` when the export began, and moves it to `dest` whole, refusing a `dest` made in the
+meantime. A failure before that move leaves nothing behind; only a killed export leaves the
+hidden folder, which may be deleted. If releasing the source after the move fails, the export
+returns that error and the complete copy stays at `dest`.
 
 **When a process is killed.** Nothing committed is lost: a commit that had returned is there,
 and one that was in flight is whole or absent. A killed writer leaves its `lock` file and a

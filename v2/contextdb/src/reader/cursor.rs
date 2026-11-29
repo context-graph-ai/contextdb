@@ -1,5 +1,6 @@
 //! Cursor lifetime and admission, sharing the session's query sources and work record.
 use super::*;
+use crate::store::Stamp;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -84,7 +85,7 @@ impl Cursor {
         let (at, commit) = result?;
         let touched = system::now_millis(&*session.clock);
         let (due, _) = Self::deadline(&session.limits, now, touched);
-        at.view.stamp(Some(Some(due)))?;
+        at.view.stamp(Stamp::WriteDeadline(due))?;
         Ok(Self {
             at: Some(at),
             counted: (session.statements.clone(), form, work.counts()),
@@ -148,7 +149,13 @@ impl Cursor {
                 now.saturating_sub(self.opened).max(0) as u64,
                 self.limits.cursor_lifetime_ms,
             )?;
-            if !self.at.as_ref().expect("cursor").view.stamp(Some(None))? {
+            if !self
+                .at
+                .as_ref()
+                .expect("cursor")
+                .view
+                .stamp(Stamp::WriteNoDeadline)?
+            {
                 let (_, (field, limit)) = Self::deadline(&self.limits, self.opened, self.touched);
                 return Err(Error::ReadLimitExceeded { field, limit });
             }
@@ -164,8 +171,8 @@ impl Cursor {
         self.touched = system::now_millis(&*self.clock);
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
         let at = self.at.as_ref().expect("cursor continuation");
-        let next = (result.is_ok() && at.has_more()).then_some(Some(due));
-        let result = at.view.stamp(next).and(result);
+        let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));
+        let result = at.view.stamp(next.unwrap_or(Stamp::Inspect)).and(result);
         let (statements, form, so_far) = &mut self.counted;
         let page = work.counts();
         *so_far = std::array::from_fn(|at| so_far[at] + page[at]);

@@ -144,7 +144,7 @@ impl Estimate {
     /// (`std::arch::is_x86_feature_detected!("popcnt")`, asked once a call) the body compiled for
     /// that instruction runs; otherwise, and on every other kind of processor, the body as the
     /// compiler builds it for the target. Calling the first arm, sound because the processor was
-    /// asked first, is one of the library's four `unsafe` calls; the other three call `libc` in
+    /// asked first, is one of the library's ten `unsafe` blocks; the other nine call `libc` in
     /// `system`. Both arms give the same ranges to the bit, and nothing outside this function knows
     /// which ran. `out` never grows past the slots of one block: the search has reserved eight
     /// bytes for each slot of the largest block before its first binary code.

@@ -204,6 +204,26 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     }
     support::insert_doc(&copy, 2002, "a", Some(q)).unwrap();
     assert!(db.export_snapshot(&dest).is_err(), "destination exists");
+    // Of two exports racing to one destination one has it; the other leaves nothing behind.
+    let raced = around.join("raced");
+    let entries = || {
+        let names = std::fs::read_dir(&around)
+            .unwrap()
+            .map(|e| e.unwrap().file_name());
+        names.collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    let ends = std::thread::scope(|s| {
+        let export = || s.spawn(|| db.export_snapshot(&raced).is_ok());
+        [export(), export()].map(|end| end.join().unwrap())
+    });
+    assert_eq!(ends.iter().filter(|won| **won).count(), 1, "{ends:?}");
+    let added: Vec<_> = entries().difference(&before).cloned().collect();
+    assert_eq!(
+        added,
+        ["raced"],
+        "the winner's destination is all the race added"
+    );
     support::close(copy);
     let copy = support::open(&dest);
     assert_eq!(int(&copy, "SELECT COUNT(*) FROM docs"), 2002);

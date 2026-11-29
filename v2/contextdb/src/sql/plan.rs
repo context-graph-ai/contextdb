@@ -37,7 +37,7 @@ pub(crate) enum Effect {
     /// Adds, changes or removes rows.
     WritesRows,
     /// Changes one declared setting in its own commit.
-    Sets(usize, u64),
+    Sets(crate::settings::Setting, u64),
     /// Changes nothing that is stored.
     Reads,
 }
@@ -78,7 +78,7 @@ impl Statement {
             Statement::AlterTable(_) => "ALTER TABLE",
             Statement::DropTable(_) => "DROP TABLE",
             Statement::DropIndex(_) => "DROP INDEX",
-            Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at].0,
+            Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at as usize].0,
             Statement::ResetStatements => "RESET STATEMENT_STATISTICS",
             Statement::ShowReport(show) => {
                 let (name, admin, _) = REPORTS[show.report];
@@ -117,7 +117,7 @@ pub(crate) type Planned = (Plan, Reservation, Option<Arc<str>>);
 pub(crate) struct KeptPlans(pub(crate) Mutex<Kept>, Reservation);
 impl KeptPlans {
     pub(crate) fn new(budget: &Budget, limit: Option<u64>) -> Result<Self> {
-        let cap = crate::memory::account(limit, 0, 0)[2];
+        let cap = crate::memory::account(limit, 0, 0).plans;
         let held = budget.reserve(cap, "statement plan cache needed to open the store")?;
         Ok(Self(Mutex::new((Vec::with_capacity(1024), 0)), held))
     }

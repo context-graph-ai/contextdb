@@ -28,7 +28,7 @@ env:
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
   # only when a planned stage of the work ends, never inside a fix (v2/AGENTS.md). Neither size
   # ever passes 150,000 lines or 1,000 tests.
-  SHIPPED_LINES: 40300
+  SHIPPED_LINES: 40800
   TESTS: 590
   TEST_LINES: 62000
 

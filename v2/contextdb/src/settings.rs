@@ -2,10 +2,39 @@
 use crate::{Error, Result};
 
 pub(crate) type Values = [Option<u64>; 8];
+/// Each setting's slot: its row of [`SETTINGS`], and with 3 added the number it is stored at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setting {
+    MemoryLimit = 0,
+    DiskLimit = 1,
+    CompactionStart = 2,
+    CompactionStop = 3,
+    CompactionInterval = 4,
+    UnindexedVectorLimit = 5,
+    StatementStatisticsLimit = 6,
+    MaintenancePollInterval = 7,
+}
+pub(crate) use Setting::*;
+impl Setting {
+    const ALL: [Setting; 8] = [
+        MemoryLimit,
+        DiskLimit,
+        CompactionStart,
+        CompactionStop,
+        CompactionInterval,
+        UnindexedVectorLimit,
+        StatementStatisticsLimit,
+        MaintenancePollInterval,
+    ];
+    pub(crate) const fn default(self) -> u64 {
+        SETTINGS[self as usize].2
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Bytes,
-    Ratio(usize),
+    /// A ratio and the other of its pair.
+    Ratio(Setting),
     Seconds,
     Count,
     /// A count that may be 0.
@@ -17,8 +46,16 @@ const STOP: u64 = 0.02f64.to_bits();
 pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET MEMORY_LIMIT", Bytes, u64::MAX),
     ("SET DISK_LIMIT", Bytes, u64::MAX),
-    ("SET STORAGE_COMPACTION START_RATIO", Ratio(3), START),
-    ("SET STORAGE_COMPACTION STOP_RATIO", Ratio(2), STOP),
+    (
+        "SET STORAGE_COMPACTION START_RATIO",
+        Ratio(CompactionStop),
+        START,
+    ),
+    (
+        "SET STORAGE_COMPACTION STOP_RATIO",
+        Ratio(CompactionStart),
+        STOP,
+    ),
     ("SET STORAGE_COMPACTION MIN_INTERVAL", Seconds, 60_000),
     ("SET UNINDEXED_VECTOR_LIMIT", Count, 0),
     ("SET STATEMENT_STATISTICS_LIMIT", Many, 1024),
@@ -26,18 +63,18 @@ pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
 ];
 pub(crate) const RESET: u64 = u64::MAX - 1;
 /// The value in force for `n` at `at`; a reset memory limit takes the default above `floor`.
-pub(crate) fn applied(at: usize, n: u64, floor: u64) -> Option<u64> {
-    let default = (at == 0).then(|| crate::system::default_memory_limit(floor));
-    let default = default.unwrap_or(SETTINGS[at].2);
+pub(crate) fn applied(at: Setting, n: u64, floor: u64) -> Option<u64> {
+    let default = (at == MemoryLimit).then(|| crate::system::default_memory_limit(floor));
+    let default = default.unwrap_or(at.default());
     limit(if n == RESET { default } else { n })
 }
 pub(crate) fn limit(value: u64) -> Option<u64> {
     (value != u64::MAX).then_some(value)
 }
-pub(crate) fn named(verb: &str, name: &str) -> Result<usize> {
-    SETTINGS
-        .iter()
-        .position(|row| row.0[4..].eq_ignore_ascii_case(name))
+pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
+    Setting::ALL
+        .into_iter()
+        .find(|at| SETTINGS[*at as usize].0[4..].eq_ignore_ascii_case(name))
         .ok_or_else(|| match name.to_ascii_uppercase().as_str() {
             "READ_CACHE_SHARE" | "VECTOR_SERVING_CACHE" => crate::types::not_carried(
                 name,
@@ -69,8 +106,8 @@ pub fn parse_size(text: &str) -> Result<usize> {
         .filter(|_| factor != 0)
         .ok_or_else(|| Error::ParseError(format!("'{text}' is not a size in bytes, K, M or G")))
 }
-pub(crate) fn read(at: usize, text: &str) -> Result<u64> {
-    let row = &SETTINGS[at];
+pub(crate) fn read(at: Setting, text: &str) -> Result<u64> {
+    let row = &SETTINGS[at as usize];
     let text = text.trim().trim_matches('\'');
     if text.eq_ignore_ascii_case("DEFAULT") {
         return Ok(RESET);
@@ -105,16 +142,21 @@ pub(crate) fn read(at: usize, text: &str) -> Result<u64> {
         Count | Many => text.parse().map_err(|_| bad()),
     }
 }
-pub(crate) fn check(at: usize, next: u64, values: &Values) -> Result<()> {
-    let valid = match SETTINGS[at].1 {
+pub(crate) fn check(at: Setting, next: u64, values: &Values) -> Result<()> {
+    let valid = match SETTINGS[at as usize].1 {
         Bytes => true,
         Ratio(other) => {
             let n = f64::from_bits(next);
-            let peer = f64::from_bits(values[other].unwrap_or(SETTINGS[other].2));
-            (0.0..=1.0).contains(&n) && if at < other { n > peer } else { n < peer }
+            let peer = f64::from_bits(values[other as usize].unwrap_or(other.default()));
+            (0.0..=1.0).contains(&n)
+                && if at == CompactionStart {
+                    n > peer
+                } else {
+                    n < peer
+                }
         }
         // The compaction interval may be set to zero. A poll interval of zero is refused.
-        Seconds => next > 0 || at == 4,
+        Seconds => next > 0 || at == CompactionInterval,
         Count => next > 0 && next <= u32::MAX as u64,
         Many => next <= u32::MAX as u64,
     };
@@ -123,7 +165,7 @@ pub(crate) fn check(at: usize, next: u64, values: &Values) -> Result<()> {
     } else {
         Err(Error::PlanError(format!(
             "{} is out of range or crosses the other ratio",
-            SETTINGS[at].0
+            SETTINGS[at as usize].0
         )))
     }
 }

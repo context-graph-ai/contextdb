@@ -1,6 +1,7 @@
 //! reader: bounded sessions over the newest committed view, from a file or a live writer.
 //! Sessions own their memory budget and never write to the store.
 
+use crate::settings::StatementStatisticsLimit;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -410,7 +411,7 @@ impl ReadSession {
             });
         }
         let view = self.store.view_on(self.budget.standing(), false)?;
-        if let Some(limit) = view.setting(6)? {
+        if let Some(limit) = view.setting(StatementStatisticsLimit as usize)? {
             self.statements.set_limit(limit);
         }
         Core::load(view, &mut locked(&self.catalog), &self.budget)

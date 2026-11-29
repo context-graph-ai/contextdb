@@ -120,9 +120,11 @@ impl Space {
     fn write(&self, folder: &Path) -> std::io::Result<()> {
         let temp = folder.join("space.tmp");
         let mut file = File::create(&temp)?;
+        let temp = super::Removed::file(temp);
         file.write_all(&self.encode())?;
         file.sync_all()?;
-        fs::rename(&temp, folder.join("space"))?;
+        fs::rename(temp.path(), folder.join("space"))?;
+        temp.keep();
         File::open(folder)?.sync_all()
     }
 }

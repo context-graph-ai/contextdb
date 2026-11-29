@@ -12,11 +12,34 @@
 use std::ops::Bound;
 
 use super::{Key, VectorId, VectorRecord};
-use crate::types::{ColumnType, Error, Result, SortDirection, TxId, Uuid, Value};
+use crate::types::{ColumnType, Error, Result, SortDirection, Value};
 
 /// No value's form begins with this byte, turned or not, so a key followed by it sorts after
 /// every key that begins with that key and before every other key above it.
 const PAST: u8 = 0xFF;
+
+/// The tag byte that begins a value's form. NULL's is the greatest.
+#[derive(Clone, Copy)]
+enum Tag {
+    Bool = 1,
+    Int64 = 2,
+    Float64 = 3,
+    Text = 4,
+    Uuid = 5,
+    Timestamp = 6,
+    TxId = 7,
+    Null = 0xFE,
+}
+
+impl Tag {
+    const ALL: [Tag; 8] = [Bool, Int64, Float64, Text, Uuid, Timestamp, TxId, Null];
+
+    /// The tag a byte is, `None` for a byte that begins no value's form.
+    fn of(byte: u8) -> Option<Tag> {
+        Tag::ALL.into_iter().find(|tag| *tag as u8 == byte)
+    }
+}
+use Tag::*;
 
 /// The bytes from the first, which a span includes, to the second, which it does not.
 pub(crate) type Span = (Vec<u8>, Vec<u8>);
@@ -36,12 +59,12 @@ pub(super) fn encode(
     for (column, value) in values.iter().enumerate() {
         let at = key.len();
         match value {
-            Value::Null => key.push(0xFE),
-            Value::Bool(flag) => key.extend([1, u8::from(*flag)]),
-            Value::Int64(number) => put(&mut key, 2, &signed(*number)),
-            Value::Float64(number) => put(&mut key, 3, &real(*number)),
+            Value::Null => key.push(Null as u8),
+            Value::Bool(flag) => key.extend([Bool as u8, u8::from(*flag)]),
+            Value::Int64(number) => put(&mut key, Int64, &signed(*number)),
+            Value::Float64(number) => put(&mut key, Float64, &real(*number)),
             Value::Text(text) => {
-                key.push(4);
+                key.push(Text as u8);
                 // A zero byte inside the text is followed by 0xFF, and two zero bytes end it:
                 // a text sorts before every longer text it begins. The mark of a cut text
                 // sorts after that end and before any further byte.
@@ -66,9 +89,9 @@ pub(super) fn encode(
                 }
                 first_cut = first_cut.or(cut);
             }
-            Value::Uuid(id) => put(&mut key, 5, id.as_bytes()),
-            Value::Timestamp(millis) => put(&mut key, 6, &signed(*millis)),
-            Value::TxId(id) => put(&mut key, 7, &id.0.to_be_bytes()),
+            Value::Uuid(id) => put(&mut key, Uuid, id.as_bytes()),
+            Value::Timestamp(millis) => put(&mut key, Timestamp, &signed(*millis)),
+            Value::TxId(id) => put(&mut key, TxId, &id.0.to_be_bytes()),
             Value::Json(_) | Value::Vector(_) => {
                 return Err(Error::PlanError(
                     "a JSON or vector value cannot be part of a key".to_owned(),
@@ -111,8 +134,8 @@ fn digest(text: &str) -> [u8; 16] {
     digest.to_be_bytes()
 }
 
-fn put(key: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
-    key.push(tag);
+fn put(key: &mut Vec<u8>, tag: Tag, bytes: &[u8]) {
+    key.push(tag as u8);
     key.extend(bytes);
 }
 
@@ -147,11 +170,11 @@ pub(super) fn decode(mut key: &[u8]) -> Option<Vec<Value>> {
     while !key.is_empty() {
         let mut key = cell(&mut key)?;
         let [tag] = take(&mut key)?;
-        values.push(match tag {
-            0xFE => Value::Null,
-            1 => Value::Bool(take::<1>(&mut key)? != [0]),
-            2 => Value::Int64(whole(take(&mut key)?)),
-            3 => {
+        values.push(match Tag::of(tag)? {
+            Null => Value::Null,
+            Bool => Value::Bool(take::<1>(&mut key)? != [0]),
+            Int64 => Value::Int64(whole(take(&mut key)?)),
+            Float64 => {
                 let ordered = u64::from_be_bytes(take(&mut key)?);
                 let bits = if ordered >> 63 == 0 {
                     !ordered
@@ -160,14 +183,13 @@ pub(super) fn decode(mut key: &[u8]) -> Option<Vec<Value>> {
                 };
                 Value::Float64(f64::from_bits(bits))
             }
-            4 => {
+            Text => {
                 let bytes = key[..key.len() - 2].iter().filter(|&&byte| byte != 0xFF);
                 Value::Text(String::from_utf8(bytes.copied().collect()).ok()?)
             }
-            5 => Value::Uuid(Uuid::from_bytes(take(&mut key)?)),
-            6 => Value::Timestamp(whole(take(&mut key)?)),
-            7 => Value::TxId(TxId(u64::from_be_bytes(take(&mut key)?))),
-            _ => return None,
+            Uuid => Value::Uuid(crate::types::Uuid::from_bytes(take(&mut key)?)),
+            Timestamp => Value::Timestamp(whole(take(&mut key)?)),
+            TxId => Value::TxId(crate::types::TxId(u64::from_be_bytes(take(&mut key)?))),
         });
     }
     Some(values)
@@ -176,12 +198,12 @@ pub(super) fn decode(mut key: &[u8]) -> Option<Vec<Value>> {
 /// One complete ascending cell, validating text without allocating decoded values.
 pub(super) fn cell<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {
     let start = *key;
-    let size = match take::<1>(key)?[0] {
-        0xFE => 0,
-        1 => 1,
-        2 | 3 | 6 | 7 => 8,
-        5 => 16,
-        4 => loop {
+    let size = match Tag::of(take::<1>(key)?[0])? {
+        Null => 0,
+        Bool => 1,
+        Int64 | Float64 | Timestamp | TxId => 8,
+        Uuid => 16,
+        Text => loop {
             let end = key.iter().position(|byte| *byte == 0)?;
             std::str::from_utf8(&key[..end]).ok()?;
             *key = &key[end + 1..];
@@ -191,7 +213,6 @@ pub(super) fn cell<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {
                 _ => return None,
             }
         },
-        _ => return None,
     };
     *key = key.get(size..)?;
     Some(&start[..start.len() - key.len()])
@@ -242,25 +263,52 @@ pub(super) fn stored(id: u32, key: &[u8]) -> Vec<u8> {
     [&id.to_be_bytes(), key].concat()
 }
 
-/// The first byte of the stored key of a block of the vector part. Blocks are kept in a table
-/// of their own.
-pub(super) const BLOCK: u8 = 0;
-const PARTITION: u8 = 1;
-pub(super) const PENDING: u8 = 2;
-const IVF: u8 = 3;
-/// The first byte of the stored key of a record of centroids, which is kept with the blocks.
-pub(super) const CENTROIDS: u8 = 4;
-const BUILD: u8 = 5;
-const ASSIGNED: u8 = 6;
-/// The first byte of the stored key of a record of binary codes, which is kept with the blocks.
-pub(super) const BINARY: u8 = 7;
-const MEAN: u8 = 8;
-pub(super) const LEFT: u8 = 9;
-pub(super) const SLOT: u8 = 37;
+/// The first byte of the stored key of a record of the vector part: its kind. Blocks, centroids
+/// and binary codes are kept in a table of their own. The bytes from 10 to 36 begin the event
+/// records and the marks of owed ranges, which are no record of this part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Block = 0,
+    Partition = 1,
+    Pending = 2,
+    Ivf = 3,
+    Centroids = 4,
+    Build = 5,
+    Assigned = 6,
+    Binary = 7,
+    Mean = 8,
+    Left = 9,
+    Slot = 37,
+}
+
+impl Kind {
+    /// Every kind, in the order of its byte.
+    const ALL: [Kind; 11] = {
+        use Kind::*;
+        [
+            Block, Partition, Pending, Ivf, Centroids, Build, Assigned, Binary, Mean, Left, Slot,
+        ]
+    };
+
+    fn of(byte: u8) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|kind| *kind as u8 == byte)
+    }
+}
+
+/// The last kind before the bytes the event records begin with.
+pub(super) const LEFT: u8 = Kind::Left as u8;
+
+/// Every kind's byte, in order.
+pub(super) fn kinds() -> impl Iterator<Item = u8> {
+    Kind::ALL.into_iter().map(|kind| kind as u8)
+}
 
 /// True for the kinds of record that are kept in the table of blocks.
 pub(super) fn with_blocks(kind: u8) -> bool {
-    kind == BLOCK || kind == CENTROIDS || kind == BINARY
+    matches!(
+        Kind::of(kind),
+        Some(Kind::Block | Kind::Centroids | Kind::Binary)
+    )
 }
 
 /// A record of the vector part as the data file keys it: one byte for its kind, the column,
@@ -272,45 +320,45 @@ pub(super) fn vector(record: VectorRecord<'_>) -> Vec<u8> {
     match record {
         VectorRecord::Block(column, partition, block) => {
             let numbers = [number(column.0), number(partition), number(block)];
-            [&[BLOCK][..], numbers.as_flattened()].concat()
+            [&[Kind::Block as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Partition(column, tuple) => {
-            [&[PARTITION][..], &number(column.0), &tuple.0].concat()
+            [&[Kind::Partition as u8][..], &number(column.0), &tuple.0].concat()
         }
         VectorRecord::Pending(column, partition, row) => {
             let numbers = [number(column.0), number(partition)];
-            [&[PENDING][..], numbers.as_flattened(), &row.0].concat()
+            [&[Kind::Pending as u8][..], numbers.as_flattened(), &row.0].concat()
         }
         VectorRecord::Ivf(column, ivf) => {
             let numbers = [number(column.0), number(ivf)];
-            [&[IVF][..], numbers.as_flattened()].concat()
+            [&[Kind::Ivf as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Centroids(column, ivf, place) => {
             let numbers = [number(column.0), number(ivf), number(place)];
-            [&[CENTROIDS][..], numbers.as_flattened()].concat()
+            [&[Kind::Centroids as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Build(column, partition) => {
             let numbers = [number(column.0), number(partition)];
-            [&[BUILD][..], numbers.as_flattened()].concat()
+            [&[Kind::Build as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Assigned(column, ivf, place) => {
             let numbers = [number(column.0), number(ivf), number(place)];
-            [&[ASSIGNED][..], numbers.as_flattened()].concat()
+            [&[Kind::Assigned as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Binary(column, under, block) => {
             let numbers = [number(column.0), number(under), number(block)];
-            [&[BINARY][..], numbers.as_flattened()].concat()
+            [&[Kind::Binary as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Mean(column, partition) => {
             let numbers = [number(column.0), number(partition)];
-            [&[MEAN][..], numbers.as_flattened()].concat()
+            [&[Kind::Mean as u8][..], numbers.as_flattened()].concat()
         }
         VectorRecord::Left(column, partition, row) | VectorRecord::Slot(column, partition, row) => {
             let kind = if matches!(record, VectorRecord::Left(..)) {
-                LEFT
+                Kind::Left
             } else {
-                SLOT
-            };
+                Kind::Slot
+            } as u8;
             let numbers = [number(column.0), number(partition)];
             [&[kind][..], numbers.as_flattened(), &row.0].concat()
         }
@@ -323,32 +371,32 @@ pub(super) fn vector_of<'a>(stored: &[u8], key: &'a mut Key) -> Option<VectorRec
     let number = |at: usize| Some(u32::from_be_bytes(*stored.get(at..)?.first_chunk()?));
     let column = VectorId(number(1)?);
     key.0.clear();
-    Some(match stored[0] {
-        BLOCK => VectorRecord::Block(column, number(5)?, number(9)?),
-        PARTITION => {
+    let kind = Kind::of(stored[0])?;
+    Some(match kind {
+        Kind::Block => VectorRecord::Block(column, number(5)?, number(9)?),
+        Kind::Partition => {
             key.0.extend_from_slice(&stored[5..]);
             VectorRecord::Partition(column, key)
         }
-        PENDING => {
+        Kind::Pending => {
             let partition = number(5)?;
             key.0.extend_from_slice(&stored[9..]);
             VectorRecord::Pending(column, partition, key)
         }
-        IVF => VectorRecord::Ivf(column, number(5)?),
-        CENTROIDS => VectorRecord::Centroids(column, number(5)?, number(9)?),
-        BUILD => VectorRecord::Build(column, number(5)?),
-        ASSIGNED => VectorRecord::Assigned(column, number(5)?, number(9)?),
-        BINARY => VectorRecord::Binary(column, number(5)?, number(9)?),
-        MEAN => VectorRecord::Mean(column, number(5)?),
-        LEFT | SLOT => {
+        Kind::Ivf => VectorRecord::Ivf(column, number(5)?),
+        Kind::Centroids => VectorRecord::Centroids(column, number(5)?, number(9)?),
+        Kind::Build => VectorRecord::Build(column, number(5)?),
+        Kind::Assigned => VectorRecord::Assigned(column, number(5)?, number(9)?),
+        Kind::Binary => VectorRecord::Binary(column, number(5)?, number(9)?),
+        Kind::Mean => VectorRecord::Mean(column, number(5)?),
+        Kind::Left | Kind::Slot => {
             let partition = number(5)?;
             key.0.extend_from_slice(&stored[9..]);
-            match stored[0] {
-                LEFT => VectorRecord::Left(column, partition, key),
+            match kind {
+                Kind::Left => VectorRecord::Left(column, partition, key),
                 _ => VectorRecord::Slot(column, partition, key),
             }
         }
-        _ => return None,
     })
 }
 

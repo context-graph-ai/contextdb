@@ -11,6 +11,7 @@ mod expr;
 mod graph;
 mod select;
 
+use crate::settings::{CompactionInterval, CompactionStart};
 use std::str::FromStr;
 
 use pest::Parser;
@@ -165,9 +166,9 @@ fn statement(pair: Pair) -> Result<Statement> {
                 return Err(refuse("this setting has no report options"));
             }
             let selected = if name.as_str().eq_ignore_ascii_case("STORAGE_COMPACTION") {
-                2..5
+                CompactionStart as usize..CompactionInterval as usize + 1
             } else {
-                let at = crate::settings::named("SHOW", name.as_str())?;
+                let at = crate::settings::named("SHOW", name.as_str())? as usize;
                 at..at + 1
             };
             Ok(Statement::ShowSetting(selected))

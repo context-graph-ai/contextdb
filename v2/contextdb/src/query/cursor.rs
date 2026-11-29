@@ -1,5 +1,6 @@
 //! Paging owns a continuation through the same sources that answer an ordinary query.
 use super::*;
+use crate::settings::MemoryLimit;
 use crate::store::View;
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ impl CursorRows {
                     + crate::types::heap_bytes(value)
             })
             .sum::<u64>();
-        let whole = if matches!(&plan, Plan::ShowSetting(at) if at == &(0..1)) {
+        let whole = if matches!(&plan, Plan::ShowSetting(at) if at.start == MemoryLimit as usize) {
             inspect::show(
                 &plan,
                 &catalog,
