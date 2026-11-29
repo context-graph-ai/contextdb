@@ -3,6 +3,30 @@
 use super::*;
 use crate::settings::{MemoryLimit, Setting, StatementStatisticsLimit};
 
+impl Staged {
+    /// Keeps a declaration, with `catalog` the tables after it, once its answer, the indexes it
+    /// `dropped`, is made: a refusal of the answer leaves the kind, the tables and the
+    /// declarations to run again as they were.
+    pub(crate) fn keep_declaration(
+        &mut self,
+        catalog: Catalog,
+        dropped: Vec<String>,
+        kept: (Plan, Box<str>, Reservation, i64),
+    ) -> Result<Option<(Vec<Vec<Value>>, Reservation)>> {
+        let mut held = self.budget.reserve(0, "dropped indexes answer")?;
+        let mut rows = Vec::new();
+        for index in dropped {
+            let row = vec![Value::Text(index)];
+            query::result_row(&row, Some(&mut held), None)?;
+            held.room(&mut rows, usize::MAX)?;
+            rows.push(row);
+        }
+        (self.kind, self.catalog) = (Staging::Schema, Arc::new(catalog));
+        self.declared.push(kept);
+        Ok((!rows.is_empty()).then_some((rows, held)))
+    }
+}
+
 impl Open {
     pub(crate) fn cancels(&self, add: u64) -> u64 {
         self.cancelled.fetch_add(add, Relaxed)
@@ -18,6 +42,7 @@ impl Open {
         let (view, catalog) = self.newest()?;
         let budget = self.budget.statement();
         Ok(Staged {
+            kind: Staging::Empty,
             erasing: Erasure::Normal,
             passes: None,
             changes: ChangeSet::new(view, &budget)?,
@@ -78,10 +103,11 @@ impl Open {
         }
     }
 
-    pub(crate) fn transaction_stage(&self) -> Result<Staged> {
+    pub(crate) fn transaction_stage(&self, reader: &query::Reader) -> Result<turn::Draft> {
         let mut staged = self.begin()?;
-        staged.number = self.number();
-        Ok(staged)
+        (staged.number, staged.source) = (self.number(), CommitSource::User);
+        staged.reader = reader.clone();
+        Ok(turn::Draft(self.this.clone(), staged))
     }
 
     /// The next transaction's number: one past every number given out and every commit.
@@ -165,7 +191,7 @@ impl Open {
         }
         let result = match plan.effect() {
             Effect::Declares => {
-                if staged.declared.is_empty() && !staged.changes.is_empty() {
+                if staged.kind == Staging::Rows {
                     return Err(Error::MixedSchemaAndRowWrite);
                 }
                 schema::named(&mut plan, &staged.catalog)?;
@@ -176,26 +202,17 @@ impl Open {
                     &staged.budget,
                     now,
                 )?;
-                staged.catalog = Arc::new(catalog);
-                staged
-                    .declared
-                    .push((plan.clone(), text.into(), parsing, now));
-                if dropped.is_empty() {
-                    return Ok(QueryResult::affected(0, 0).measured(&staged.budget, reader));
+                let kept = (plan.clone(), text.into(), parsing, now);
+                match staged.keep_declaration(catalog, dropped, kept)? {
+                    None => Ok(QueryResult::affected(0, 0).measured(&staged.budget, reader)),
+                    Some((rows, held)) => {
+                        let columns = vec!["dropped_indexes".to_owned()];
+                        Ok(QueryResult::answer(columns, rows, held))
+                    }
                 }
-                let mut held = staged.budget.reserve(0, "dropped indexes answer")?;
-                let mut rows = Vec::new();
-                for index in dropped {
-                    let row = vec![Value::Text(index)];
-                    query::result_row(&row, Some(&mut held), None)?;
-                    held.room(&mut rows, usize::MAX)?;
-                    rows.push(row);
-                }
-                let columns = vec!["dropped_indexes".to_owned()];
-                Ok(QueryResult::answer(columns, rows, held))
             }
             Effect::WritesRows => {
-                if !staged.declared.is_empty() {
+                if staged.kind == Staging::Schema {
                     return Err(Error::MixedSchemaAndRowWrite);
                 }
                 let (catalog, changes) = (&staged.catalog, &mut staged.changes);
@@ -220,7 +237,11 @@ impl Open {
                     examined: Some((&counted.examined, Some(counted))),
                     ready: Some(&ready),
                 };
-                stage::apply(&plan, &given, changes, partitions)
+                let applied = stage::apply(&plan, &given, changes, partitions);
+                if applied.is_ok() && !changes.is_empty() {
+                    staged.kind = Staging::Rows;
+                }
+                applied
                     .map(|rows| QueryResult::affected(rows, counted.examined.get()))
                     .map(|done| done.evaluated(counted.evaluations.get()))
             }
@@ -309,7 +330,7 @@ impl Open {
         if changes.commit() != view.commit() {
             // What the declarations staged is taken back, to be staged again below. A rewind
             // leaves the row guards.
-            if !declared.is_empty() {
+            if staged.kind == Staging::Schema {
                 changes.rewind(0);
             }
             let before = changes.rebase(view);
@@ -354,8 +375,7 @@ impl Open {
 
     /// Every setter validates, stages and commits its row; a refused commit leaves live values intact.
     pub(crate) fn set(&self, at: Setting, n: u64) -> Result<()> {
-        let held = self.turn()?;
-        let mut staged = self.begin()?;
+        let mut staged = self.turn()?.begin()?;
         crate::settings::check(
             at,
             n,
@@ -375,8 +395,8 @@ impl Open {
             self.budget.set_limit(limit)?;
         }
         let committed = (|| {
-            staged.changes.put_setting(at as usize, n)?;
-            self.commit(held, staged)
+            staged.1.changes.put_setting(at as usize, n)?;
+            staged.commit()
         })();
         if at == MemoryLimit && committed.is_err() {
             self.budget.restore_limit(before);

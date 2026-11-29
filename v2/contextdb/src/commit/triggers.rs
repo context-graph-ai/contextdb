@@ -277,9 +277,13 @@ pub(crate) fn running(open: &Open, name: Option<String>, schedule: bool) {
 
 pub(crate) fn with_bound(
     open: &Arc<Open>,
-    staged: Staged,
+    mut staged: Staged,
     run: impl FnOnce(&Arc<Bound>, &BoundHost) -> Result<()>,
 ) -> (Staged, Result<()>) {
+    // To its callbacks, what was staged before they run is rows, as a statement's rows are.
+    if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
+        staged.kind = super::Staging::Rows;
+    }
     let reader = staged.reader.clone();
     let active = Firing(
         Arc::new(Bound {

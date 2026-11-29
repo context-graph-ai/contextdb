@@ -9,6 +9,7 @@ mod turn;
 pub(crate) use observers::active;
 pub use observers::{CommitEvent, SubscriptionMetrics};
 pub(crate) use triggers::{Bound, BoundHost, Triggers, fire, running, with_bound};
+pub(crate) use turn::{Draft, Turn};
 
 use crate::settings::{DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use std::cell::RefCell;
@@ -163,8 +164,47 @@ pub(crate) enum Erasure {
     Purge,
 }
 
+/// What a transaction's statements have staged so far: nothing yet, declarations (even ones
+/// that changed no record), or rows. A row statement that changed nothing leaves it as it was.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Staging {
+    Empty,
+    Schema,
+    Rows,
+}
+
+/// The parts of staged work that a statement, an erasure or a maintenance step changes, lent
+/// by a [`turn::Stage`] or a [`Draft`] that keeps the work itself, so no work is put in another's place.
+pub(crate) struct Work<'a> {
+    pub(crate) changes: &'a mut ChangeSet,
+    pub(crate) catalog: &'a mut Arc<Catalog>,
+    pub(crate) passes: &'a mut Option<vector::Committed>,
+    pub(crate) partitions: &'a mut Tally,
+    pub(crate) erasing: &'a mut Erasure,
+    pub(crate) counted: &'a mut u64,
+    pub(crate) budget: &'a Budget,
+    pub(crate) reader: &'a query::Reader,
+    pub(crate) number: TxId,
+}
+impl Staged {
+    fn work(&mut self) -> Work<'_> {
+        Work {
+            changes: &mut self.changes,
+            catalog: &mut self.catalog,
+            passes: &mut self.passes,
+            partitions: &mut self.partitions,
+            erasing: &mut self.erasing,
+            counted: &mut self.counted,
+            budget: &self.budget,
+            reader: &self.reader,
+            number: self.number,
+        }
+    }
+}
+
 /// What one transaction has staged.
 pub(crate) struct Staged {
+    pub(crate) kind: Staging,
     pub(crate) erasing: Erasure,
     pub(crate) passes: Option<vector::Committed>,
     pub(crate) budget: Budget,
@@ -175,7 +215,7 @@ pub(crate) struct Staged {
     pub(crate) catalog: Arc<Catalog>,
     /// The declarations it ran, in order, each with the time it read, for a commit that has
     /// to run them again.
-    declared: Vec<(Plan, Box<str>, Reservation, i64)>,
+    pub(crate) declared: Vec<(Plan, Box<str>, Reservation, i64)>,
     /// The vector partitions its statements have made and emptied, for the limit a statement
     /// is refused by. The commit function does not read it: it counts again.
     pub(crate) partitions: Tally,
@@ -216,7 +256,7 @@ impl Core {
     }
     pub(crate) fn newest(
         &mut self,
-        store: &Store,
+        store: &impl crate::store::Viewing,
         budget: &Budget,
     ) -> Result<(View, Arc<Catalog>)> {
         if self.view.is_none() {
@@ -236,21 +276,28 @@ impl Core {
     }
 }
 
-/// The close hook of a store let go by being dropped, whose result is ignored.
+/// The close hook, run once by whichever close takes it first: `Open::close`, or the drop of a
+/// store let go otherwise, whose result is ignored.
 struct Closes(Option<Arc<dyn DatabasePlugin>>);
+impl Closes {
+    fn take(&mut self) -> Option<Arc<dyn DatabasePlugin>> {
+        self.0.take()
+    }
+}
 impl Drop for Closes {
     fn drop(&mut self) {
-        let hook = || self.0.take().map(|plugin| plugin.on_close());
+        let hook = || self.take().map(|plugin| plugin.on_close());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
     }
 }
 
 impl Open {
-    /// The store's close by its last holder: the hook, then the storage library's last work,
-    /// whose failure outranks the hook's.
+    /// The store's close by its last holder: the hook, taken before it runs so an unwinding hook
+    /// is not run again by the drop, then the storage library's last work, whose failure
+    /// outranks the hook's.
     pub(crate) fn close(mut self) -> Result<()> {
-        self.closes.0 = None;
-        let hook = self.host(|plugin| plugin.on_close());
+        let taken = self.closes.take();
+        let hook = taken.map_or(Ok(()), |_| self.host(|plugin| plugin.on_close()));
         let store = { self }.store;
         store.close().and(hook)
     }
@@ -295,7 +342,7 @@ impl Open {
         let mut cache_limit = ceiling;
         let budget = Budget::new(ceiling)?;
         let store = Store::open_for_writing(path, &budget, &options)?;
-        let view = store.view_on(budget.standing(), false)?;
+        let view = crate::store::Viewing::view_on(&store, budget.standing(), false)?;
         let settings = crate::settings::load(|at| view.setting(at))?;
         // With none named, the limit is the one the store remembers, or the default.
         if options.memory_limit.is_none() {

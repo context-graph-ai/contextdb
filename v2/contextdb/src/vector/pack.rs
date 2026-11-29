@@ -148,10 +148,7 @@ pub(super) fn companions<T>(
 /// the entries of the list the slots are sorted in and of the two that list is parted into;
 /// the lists of the block being written, and every block and record of binary codes the step
 /// puts.
-pub(super) fn pack(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
-    let Phase::Pack { group } = ground.build.phase else {
-        unreachable!("a build that packs is in its packing phase")
-    };
+pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<()> {
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let number = ground.partition.number;
     let mut build = copy(ground, step)?;
@@ -362,10 +359,11 @@ fn question(
 /// keeps the largest gap any of them needed for its ten nearest: how far the centroid of the
 /// furthest group holding one of them falls short of the best centroid's product; and, in the
 /// same pass, at each likeness level the most groups any of them needed (`Build::reach`).
-pub(super) fn measure(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
-    let Phase::Measure { mut done, mut most } = ground.build.phase else {
-        unreachable!("a build that measures its gap is in that phase")
-    };
+pub(super) fn measure(
+    ground: &Ground<'_>,
+    step: &mut Step,
+    [mut done, mut most]: [u32; 2],
+) -> Result<()> {
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let mut build = copy(ground, step)?;
     let grouped = packed(&build);
@@ -408,17 +406,8 @@ pub(super) fn measure(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
 /// and the one a tail block would keep of it, from the partition's mean, so that the one
 /// width serves a search of the IVF and of its tail. When the last is asked, the width
 /// is the least that kept 99 in 100 of all the neighbours asked for, and 0 when none did.
-pub(super) fn width(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
-    let Phase::Width {
-        gap,
-        mut probes,
-        mut done,
-        mut asked,
-        kept: mut keeps,
-    } = ground.build.phase
-    else {
-        unreachable!("a build that measures its width is in that phase")
-    };
+pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 15])) -> Result<()> {
+    let ([gap, mut probes, mut done, mut asked], mut keeps) = at;
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let build = copy(ground, step)?;
     let grouped = packed(&build);
@@ -485,10 +474,11 @@ pub(super) fn width(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
 /// removes what it replaces: the IVF the build read, the tail blocks it read with their
 /// binary codes, and the records of the build: all of them, or all but its own when some slot
 /// it read was stale, and its own, which stays for [`sweep`].
-pub(super) fn switch(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
-    let Phase::Switch { gap, probes, width } = ground.build.phase else {
-        unreachable!("a build that switches is in that phase")
-    };
+pub(super) fn switch(
+    ground: &Ground<'_>,
+    step: &mut Step,
+    (gap, probes, width): (u32, u32, u8),
+) -> Result<()> {
     let (vector, dimension) = (step.work.vector, ground.dimension);
     let number = ground.partition.number;
     let mut build = copy(ground, step)?;
@@ -556,7 +546,7 @@ fn release(
 
 /// After the switch, removes up to 4,096 deletions through the source commit, inclusive.
 /// Newer deletions stay for the next build. When none is left, removes the build record.
-pub(super) fn sweep(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
+pub(super) fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
     let (vector, number) = (step.work.vector, ground.partition.number);
     let cutoff = ground.partition.building.map_or(0, |(_, source)| source);
     let first = Key::from_values(&[], &[])?;
@@ -577,9 +567,6 @@ pub(super) fn sweep(ground: &Ground<'_>, step: &mut Step) -> Result<()> {
         }
         Ok(left.len() < SWEPT)
     })?;
-    let Phase::Sweep { mut block } = ground.build.phase else {
-        unreachable!("a build that sweeps is in that phase")
-    };
     let ivf = ground
         .partition
         .ivf

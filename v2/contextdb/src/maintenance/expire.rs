@@ -16,8 +16,7 @@ use std::sync::atomic::Ordering::Relaxed;
 pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
     let now = system::now_millis(&*open.clock);
     let period = open.audit_retention.load(Relaxed);
-    let held = open.turn()?;
-    let mut staged = open.begin()?;
+    let mut staged = open.turn()?.begin()?;
     let (view, _) = open.newest()?;
     let head = view.moment.number(LAST_AUDIT)?;
     let mut swept = locked(&state.audit_swept);
@@ -36,7 +35,7 @@ pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
             let logged = number + 1024 >= head;
             let kept = retained(stamp, now, period) || logged && stamp == EXPIRED;
             if !kept {
-                crate::events::expire_audit(&mut staged.changes, key, logged.then_some(value))?;
+                crate::events::expire_audit(staged.work().changes, key, logged.then_some(value))?;
                 expired += 1;
             }
             (judged, *swept) = (judged + 1, number + 1);
@@ -47,7 +46,7 @@ pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
         *swept = 0;
     }
     if expired > 0 {
-        open.commit(held, staged)?;
+        staged.commit()?;
     }
     Ok(expired)
 }

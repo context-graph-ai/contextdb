@@ -1,5 +1,5 @@
 //! One standalone removal, choosing from its first view and writing bounded parts.
-use crate::commit::{Erasure, Open, Staged};
+use crate::commit::{Erasure, Open, Work};
 use crate::memory::Reservation;
 use crate::query::{self, Visible};
 use crate::schema::{Catalog, Reference, Table};
@@ -17,7 +17,7 @@ pub(crate) fn stage(
     selections: &[Delete],
     mode: Erasure,
     params: &HashMap<String, Value>,
-    staged: &mut Staged,
+    mut staged: Work<'_>,
     now: i64,
     examined: crate::query::Counted<'_>,
 ) -> Result<u64> {
@@ -25,19 +25,19 @@ pub(crate) fn stage(
     staged.changes.erasing = purge;
     let first = staged.changes.first().clone();
     let kept = crate::query::Kept::new(staged.budget.passing("purge expression")?);
-    let passes = RefCell::new(&mut staged.passes);
+    let passes = RefCell::new(&mut *staged.passes);
     let part = |changes: &mut ChangeSet| {
         let passes = &mut passes.borrow_mut();
-        open.part(changes, &staged.catalog, &staged.budget, passes)
+        open.part(changes, staged.catalog, staged.budget, passes)
     };
     let ready = |catalog: &Catalog, table: &str| open.triggers.ready(catalog, table);
     let given = Given {
         part: Some(&part),
         params,
-        catalog: &staged.catalog,
-        budget: &staged.budget,
+        catalog: staged.catalog,
+        budget: staged.budget,
         kept: &kept,
-        reader: &staged.reader,
+        reader: staged.reader,
         now,
         number: staged.number,
         examined,
@@ -122,7 +122,7 @@ pub(crate) fn stage(
     for (selection, &table) in selections.iter().zip(&tables) {
         let entry = rules.get_mut(&table.id).unwrap();
         let plan = Plan::Delete(selection.clone());
-        let slot = RefCell::new(&mut staged.changes);
+        let slot = RefCell::new(&mut *staged.changes);
         let sets = query::SetContext {
             changes: &slot,
             budget: given.budget,
@@ -135,7 +135,7 @@ pub(crate) fn stage(
             table,
             selection.where_clause.as_ref(),
             params,
-            &mut staged.changes,
+            staged.changes,
             entry,
         )?;
     }
@@ -159,20 +159,14 @@ pub(crate) fn stage(
             let r = &tables[at].rules.references[reference as usize];
             let (filter, bound) = query::equal(tables[at], &r.columns, &values[1..]);
             let entry = rules.get_mut(&id).unwrap();
-            walk(
-                tables[at],
-                Some(&filter),
-                &bound,
-                &mut staged.changes,
-                entry,
-            )?;
+            walk(tables[at], Some(&filter), &bound, staged.changes, entry)?;
             owed.insert(at);
         }
         let Some(at) = owed.pop_first() else {
             break;
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());
-        let slot = RefCell::new(&mut staged.changes);
+        let slot = RefCell::new(&mut *staged.changes);
         let (rules, table) = (&rules[&tables[at].id].0, tables[at]);
         count.set(count.get() + rowless(&slot, &given, &first, table, rules, filter)?);
     }
@@ -194,7 +188,7 @@ pub(crate) fn stage(
             None => changes.note(b'V', table.id, key),
         })?;
     }
-    staged.erasing = mode;
+    *staged.erasing = mode;
     Ok(count.get())
 }
 

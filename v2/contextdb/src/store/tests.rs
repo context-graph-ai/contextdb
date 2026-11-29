@@ -1279,9 +1279,7 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
         store.commit(changes).expect("commit");
     };
     put(0);
-    let super::HeldFor::Writing { data, .. } = &store.held else {
-        unreachable!("opened for writing")
-    };
+    let data = &store.data;
     let rows = data
         .begin_read()
         .unwrap()
@@ -1347,9 +1345,7 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
         charges[0],
         "the new pin was charged another amount"
     );
-    let super::HeldFor::Writing { pins, .. } = &store.held else {
-        unreachable!()
-    };
+    let pins = &store.pins;
     let alive = pins
         .lock()
         .unwrap()
@@ -1475,13 +1471,12 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     let dest = around.join("copy");
     let budget = Budget::new(None).unwrap();
     let staged = |storage: Option<&super::WrapStorage>, dest: &std::path::Path| {
-        let temp = super::Removed::export_beside(dest).unwrap();
+        let temp = super::Export::beside(dest).unwrap();
         let options = super::WriteOpenOptions {
             storage,
             ..Default::default()
         };
-        let store = super::folder::writing_with_cache(temp.path(), &budget, &options, 0).unwrap();
-        (store, temp)
+        (temp.writer(&budget, &options).unwrap(), temp)
     };
     let names = |at: &std::path::Path| {
         let names = std::fs::read_dir(at)
@@ -1557,7 +1552,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
             .into_iter()
             .find(|n| n.to_string_lossy().starts_with(".c"))
     };
-    let probe = super::Removed::export_beside(&around.join("probe")).unwrap();
+    let probe = super::Export::beside(&around.join("probe")).unwrap();
     let probed = made(&around).unwrap();
     let (name, n) = probed.to_str().unwrap().rsplit_once('-').unwrap();
     let clash = around.join(format!("{name}-{}", n.parse::<u64>().unwrap() + 1));
@@ -1581,23 +1576,58 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     drop(temp);
     assert_eq!(names(&other), ["sentinel"]);
     assert!(names(&moved).is_empty(), "the export's own folder is gone");
-    // On Linux the store open in it follows it too, and it is published and measured there.
-    if cfg!(target_os = "linux") {
-        let (home, moved) = (around.join("home-2"), around.join("moved-2"));
-        std::fs::create_dir(&home).unwrap();
-        let (store, temp) = staged(None, &home.join("copy"));
-        let other = home.join(made(&home).unwrap());
-        std::fs::rename(&home, &moved).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("data"), b"x").unwrap();
-        let bytes = store.publish(temp, &home.join("copy")).unwrap();
-        assert_eq!(
-            bytes,
-            std::fs::metadata(moved.join("copy/data")).unwrap().len()
-        );
-        assert_eq!(
-            (names(&other), std::fs::read(other.join("data")).unwrap()),
-            (vec!["data".into()], b"x".to_vec())
-        );
-    }
+    // A store opened in it after it moved, on every system, is written, published and measured
+    // where it went; the folder now at its old path, holding one of the same name, is untouched.
+    let (home, moved) = (around.join("home-2"), around.join("moved-2"));
+    std::fs::create_dir(&home).unwrap();
+    let temp = super::Export::beside(&home.join("copy")).unwrap();
+    let other = home.join(made(&home).unwrap());
+    std::fs::rename(&home, &moved).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("data"), b"x").unwrap();
+    let store = temp.writer(&budget, &Default::default()).unwrap();
+    store.remember(|space| space.retry.1 = 1);
+    let changes = ChangeSet::new(store.view().unwrap(), &budget).unwrap();
+    store.commit(changes).unwrap();
+    let bytes = store.publish(temp, &home.join("copy")).unwrap();
+    let copy = moved.join("copy");
+    assert_eq!(bytes, std::fs::metadata(copy.join("data")).unwrap().len());
+    assert_eq!(super::Space::read(&copy).retry.1, 1);
+    assert_eq!(
+        (names(&other), std::fs::read(other.join("data")).unwrap()),
+        (vec!["data".into()], b"x".to_vec())
+    );
+}
+
+#[test]
+fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
+    use std::os::unix::fs::symlink;
+    let around = fresh_folder("linked-files");
+    let (home, elsewhere) = (around.join("home"), around.join("elsewhere"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    // A store whose data file is a link to another folder is written there, as it always was.
+    std::fs::File::create(elsewhere.join("data")).unwrap();
+    symlink(elsewhere.join("data"), home.join("data")).unwrap();
+    let (store, budget) = opened(&home);
+    store
+        .commit(ChangeSet::new(store.view().unwrap(), &budget).unwrap())
+        .unwrap();
+    store.close().unwrap();
+    assert!(std::fs::metadata(elsewhere.join("data")).unwrap().len() > 0);
+    // In an export's own folder no file is opened through a link: one planted there is refused
+    // and the empty file it points at, which a store would be written into, is left empty.
+    let temp = super::Export::beside(&around.join("copy")).unwrap();
+    let mut names = std::fs::read_dir(&around)
+        .unwrap()
+        .map(|e| e.unwrap().file_name());
+    let made = names.find(|n| n.to_string_lossy().starts_with(".contextdb-export-"));
+    std::fs::File::create(around.join("target")).unwrap();
+    symlink(
+        around.join("target"),
+        around.join(made.unwrap()).join("data"),
+    )
+    .unwrap();
+    assert!(temp.writer(&budget, &Default::default()).is_err());
+    assert_eq!(std::fs::metadata(around.join("target")).unwrap().len(), 0);
 }

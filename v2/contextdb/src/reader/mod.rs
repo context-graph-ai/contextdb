@@ -25,7 +25,7 @@ use crate::query::{self, QueryResult};
 pub use crate::query::{ReadLimits, ReadPhase, ReadProgress, ReadProgressObserver};
 use crate::schema::Catalog;
 use crate::sql::{Effect, Plan};
-use crate::store::{Cell, Key, Read, Store, View, WrapStorage, maps};
+use crate::store::{Cell, Key, Read, ReadStore, View, Viewing, WrapStorage, maps};
 use crate::system::{self, Clock};
 use crate::types::{
     ContextId, Error, Principal, Result, ScopeLabel, TableMeta, TxId, Value, typed,
@@ -113,7 +113,7 @@ pub struct ReadSession {
     plans: KeptPlans,
     /// Its own record when opened by path; the writer's when opened through it.
     statements: Arc<Statements>,
-    store: Store,
+    store: ReadStore,
     owner: Option<Weak<Open>>,
     budget: Budget,
     clock: Arc<dyn Clock>,
@@ -160,7 +160,7 @@ impl ReadSession {
         let cache = crate::store::cache_under(limit, options.limits.cache_share);
         crate::memory::admit(limit, crate::memory::account(limit, cache, maps(None)))?;
         let budget = Budget::new(limit)?;
-        let store = Store::open_for_reading(
+        let store = ReadStore::open(
             path.as_ref(),
             &budget,
             options.limits.cache_share,
@@ -220,7 +220,7 @@ impl ReadSession {
             &self.stop,
             (self.observer.as_deref(), crate::maintenance::verify),
         )
-        .paged(self.store.pages());
+        .paged(Some(self.store.pages()));
         work.statements = Some(&self.statements);
         let (mut seen, mut form) = (None, None);
         let result = (|| {
