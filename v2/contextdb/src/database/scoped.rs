@@ -1,40 +1,41 @@
 //! Handles narrowed to the rows one reader may see and write.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use super::{Database, locked};
+use super::{Database, Handle, Scoped};
 use crate::query::Reader;
 use crate::types::{ContextId, Principal, ScopeLabel};
 
-impl Database {
+impl<A> Database<A> {
     /// A handle over the same open store that is shown, and may write, only the rows these
-    /// Contexts, scope labels and principal may. `None` declares nothing for that rule.
+    /// Contexts, scope labels and principal may. `None` declares nothing for that rule. The new
+    /// handle is never administrative, whatever it declares.
     ///
     /// The new handle never has more than this one: of Contexts and of scope labels it keeps
     /// those that both name, and a principal this handle has is kept whatever is asked. It
     /// holds the store open like the handle it was made from, so the store is let go when each
-    /// of them is closed or dropped. Made from a closed handle, it is closed.
+    /// of them is closed or dropped.
     pub fn scoped_with_constraints(
         &self,
         contexts: Option<BTreeSet<ContextId>>,
         scope_labels: Option<BTreeSet<ScopeLabel>>,
         principal: Option<Principal>,
-    ) -> Database {
-        let held = &self.reader;
-        Database {
-            open: Mutex::new(locked(&self.open).clone()),
-            bound: self.bound.clone(),
+    ) -> Database<Scoped> {
+        let held = &self.inner.reader;
+        Database::of(Handle {
+            writer: self.inner.writer.clone(),
             reader: Reader {
                 contexts: both(&held.contexts, contexts),
                 scope_labels: both(&held.scope_labels, scope_labels),
                 principal: held.principal.clone().or_else(|| principal.map(Arc::new)),
+                admin: false,
             },
-        }
+        })
     }
 
     /// [`Database::scoped_with_constraints`] with these Contexts and nothing else declared.
-    pub fn scoped_with_contexts(&self, contexts: BTreeSet<ContextId>) -> Database {
+    pub fn scoped_with_contexts(&self, contexts: BTreeSet<ContextId>) -> Database<Scoped> {
         self.scoped_with_constraints(Some(contexts), None, None)
     }
 }

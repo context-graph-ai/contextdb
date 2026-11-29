@@ -283,6 +283,10 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
         ("store --write --read-active-ms 0", 2),
         ("store --write --read-memory 0", 2),
         ("store --write --read-cursor-page-rows 0", 2),
+        (
+            "store --write --read-result-rows 150 --read-cursor-page-rows 200",
+            2,
+        ),
         ("store --write --read-cursor-page-bytes 0", 2),
         ("store --write --read-cursor-idle-ms 0", 2),
         ("store --write --read-cursor-lifetime-ms 0", 2),
@@ -332,22 +336,21 @@ fn write_creates_a_missing_store() {
     let read = "store --json";
     let write = "store --write --json --maintenance caller";
     let engine = "store --write --json --maintenance engine";
-    let cursor = "store --json --read-cursor-page-rows 1";
-    let fetch = ".cursor open SELECT id FROM notes ORDER BY id\n.cursor fetch 2\n.cursor close extra\n.cursor fetch 1\n.cursor close\n";
-    let close = ".cursor open SELECT id FROM notes\n.cursor close\n";
-    let text = "store --read-cursor-page-rows 1";
-    let open = ".cursor open SELECT id, body FROM notes ORDER BY id\n";
-    let pages = format!("{open}.cursor fetch\n.cursor fetch\n");
+    let fetch = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH 2 FROM c;\nCLOSE c extra;\nFETCH IN c;\nCLOSE c;\n";
+    let close = "DECLARE c CURSOR FOR SELECT id FROM notes;\nCLOSE c;\n";
+    let text = "store";
+    let open = "DECLARE c CURSOR FOR SELECT id, body FROM notes ORDER BY id;\n";
+    let pages = format!("{open}FETCH c;\nFETCH c;\nFETCH c;\n");
     let trace = ".trace on\nSELECT 1;\n.trace off\n";
     let cycle = ".maintenance run\n.maintenance status\n";
-    let transaction = "BEGIN;\n.cursor open SELECT id FROM notes\nROLLBACK;\n";
     let callback = "\"callback_registered\":null";
     let count = "SELECT COUNT(*) AS n FROM notes;\n";
-    let row_limit = "store --json --read-result-rows 1 --read-cursor-page-rows 1";
+    let row_limit = "store --json --read-result-rows 1";
     let statement = "\"statement\":\"SELECT id, body FROM notes ORDER BY id\"";
-    let remedy = "\"remedy_command\":\".cursor open SELECT id, body FROM notes ORDER BY id\"";
-    let limited = "store --json --read-result-rows 2 --read-cursor-page-rows 1";
-    let on = ".cursor open SELECT id FROM notes ORDER BY id\n.cursor fetch 3\n.cursor fetch 2\n";
+    let remedy =
+        "\"remedy_command\":\"DECLARE c CURSOR FOR SELECT id, body FROM notes ORDER BY id\"";
+    let limited = "store --json --read-result-rows 2";
+    let on = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH c;\nFETCH 3 FROM c;\nFETCH 2 FROM c;\n";
     let memory = "store --json --memory-limit 64M --read-memory 16M";
     let alter = |c: &str| format!("ALTER TABLE d ALTER COLUMN v SET {c};\n");
     let make = format!(
@@ -387,17 +390,17 @@ fn write_creates_a_missing_store() {
         (read, trace, "rows_examined", 0),
         ("store", trace, "Trace is on.", 0),
         ("store", trace, "Trace is off.", 0),
-        (cursor, fetch, "\"id\":2", 1),
-        (cursor, close, "\"closed\":true", 0),
+        (read, fetch, "\"id\":2", 1),
+        (read, close, "\"command\":\"CLOSE CURSOR\"", 0),
         (text, pages.as_str(), "has_more: true", 0),
         (text, pages.as_str(), "has_more: false", 0),
-        (text, open, "first", 0),
+        (text, open, "DECLARE CURSOR", 0),
         (row_limit, SELECT_NOTES, "--read-result-rows", 1),
         (row_limit, SELECT_NOTES, "\"class\":\"io\"", 1),
         (row_limit, SELECT_NOTES, "\"line\":1", 1),
         (
             row_limit,
-            ".cursor fetch\n",
+            "FETCH c;\n",
             "\"class\":\"io\",\"detail\":{\"kind\":\"cursor_not_found\"",
             1,
         ),
@@ -409,7 +412,7 @@ fn write_creates_a_missing_store() {
         ),
         (row_limit, SELECT_NOTES, statement, 1),
         (row_limit, SELECT_NOTES, remedy, 1),
-        (limited, on, "\"remedy_command\":\".cursor fetch 2\"", 1),
+        (limited, on, "\"remedy_command\":\"FETCH 2 FROM c\"", 1),
         (limited, on, "\"has_more\":false", 1),
         ("store --json --read-work 1", SELECT_NOTES, "--read-work", 1),
         (bytes, ".tables\n", "\"required_bytes\":", 1),
@@ -458,7 +461,6 @@ fn write_creates_a_missing_store() {
             1,
         ),
         (engine, ".maintenance status\n", "engine", 0),
-        (write, transaction, "transaction", 1),
         ("purge store --table notes --force", "", purged, 0),
         (read, count, "\"n\":0", 0),
         ("reset store --force", "", "reset", 0),
@@ -876,6 +878,24 @@ BEGIN;
         json!([{"id": 1, "body": "first"}])
     );
     assert_eq!(results[1]["tables"]["items"], json!(["notes"]));
+
+    // A writing shell has no trigger code: a write to a table with a trigger is refused by the
+    // trigger's name, and another table's write lands.
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.trigger("audit", |_, _| Ok(()));
+    let db = Database::open_with_options(&store, options).unwrap();
+    run_sql(&db, "CREATE TRIGGER audit ON notes WHEN INSERT");
+    db.close().unwrap();
+    let writes = "INSERT INTO notes (id, body) VALUES (2, 'second');\n\
+                  CREATE TABLE other (id INTEGER PRIMARY KEY);\nINSERT INTO other (id) VALUES (1);\n";
+    let run = run_write(&dir, &store, writes);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.errors().len(), 1, "{}", run.stderr);
+    assert!(
+        run.errors()[0].contains("`audit` has no code"),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]
@@ -1955,7 +1975,7 @@ fn compact_runs_to_the_end_and_stops_for_a_reader() {
     let one = cycle(".maintenance compact 1\n");
     let stepped = one["compacted_pages"].as_u64() <= Some(256) && one["work_remaining"] == true;
     assert!(stepped, "compact report {one}");
-    let held = cycle(".cursor open SELECT id FROM notes\n.maintenance compact\n");
+    let held = cycle("DECLARE c CURSOR FOR SELECT id FROM notes;\n.maintenance compact\n");
     assert_eq!(
         held["compaction_waiting_on"], "Readers",
         "an open cursor keeps its view: stop"
@@ -2129,16 +2149,26 @@ fn inspect_key_reads_one_row_whatever_the_stores_size() {
 fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
     let dir = folder("a-cursor-session");
     let store = notes_store(&dir, "store", 2);
-    let args = [arg(&store), "--json", "--read-cursor-page-rows", "1"];
-    let open = ".cursor open SELECT id FROM notes ORDER BY id\n";
-    let after = ".cursor fetch\n.cursor close\n.cursor fetch\n.cursor open INSERT INTO notes VALUES (3, 'x')\n.cursor open EXPLAIN SELECT 1\n";
-    let run = shell(&dir, &args, format!("{open}{open}{after}"));
-    let first = run.stdout.matches("\"id\":1").count();
-    assert_eq!(
-        first, 1,
-        "a second open is refused, so the cursor keeps its place"
+    let declare = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\n";
+    let after = "FETCH c;\nFETCH 5 IN c;\nFETCH NEXT FROM c;\nCLOSE c;\nFETCH c;\nDECLARE w CURSOR FOR INSERT INTO notes VALUES (3, 'x');\nDECLARE e CURSOR FOR EXPLAIN SELECT 1;\n";
+    let run = shell(
+        &dir,
+        &[arg(&store), "--json"],
+        format!("{declare}{declare}{after}"),
     );
-    let kinds = "cursor_not_found write_requires_flag cursor_invalid_statement cursor_already_open";
+    // FETCH with no count gives one row; a finished cursor keeps its name and gives empty
+    // pages until CLOSE.
+    let pages: Vec<Json> = documents(&run.stdout)
+        .iter()
+        .filter_map(|document| Some(document.get("cursor")?["rows"].clone()))
+        .collect();
+    assert_eq!(
+        pages,
+        [json!([{"id": 1}]), json!([{"id": 2}]), json!([])],
+        "a second DECLARE is refused, so the cursor keeps its place: {}",
+        run.stdout
+    );
+    let kinds = "cursor_already_open cursor_not_found write_requires_flag cursor_invalid_statement";
     for kind in kinds.split_whitespace() {
         let said = run.stderr.contains(&format!("\"kind\":\"{kind}\""));
         assert!(said, "{kind} is the kind of a refusal: {}", run.stderr);
@@ -2149,6 +2179,100 @@ fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
         "a statement no cursor reads is misuse: {}",
         run.stderr
     );
+    // Cursor statements are read as PostgreSQL reads them: comments, nested ones too, are
+    // skipped, a bare name is folded to lower case and a quoted one is kept exactly.
+    let read = "/* application */ DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\n\
+                FETCH /* next */ FROM c;\nCLOSE -- done\n/* a /* nested */ comment */ c;\n\
+                DECLARE \"my cursor\" CURSOR FOR SELECT id FROM notes ORDER BY id;\n\
+                FETCH 2 FROM \"my cursor\";\nCLOSE \"my cursor\";\n\
+                DECLARE Big CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH \"big\";\n";
+    let run = shell(&dir, &[arg(&store), "--json"], read);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let pages: Vec<Json> = documents(&run.stdout)
+        .iter()
+        .filter_map(|document| Some(document.get("cursor")?["rows"].clone()))
+        .collect();
+    let (one, two) = (json!([{"id": 1}]), json!([{"id": 1}, {"id": 2}]));
+    assert_eq!(pages, [one.clone(), two, one.clone()], "{}", run.stdout);
+    // Block comments nest when statements are split too: one page and nothing else.
+    let nested = "FETCH /* outer /* inner */ ; SELECT id FROM notes; */ FROM c;\n";
+    let run = shell(&dir, &[arg(&store), "--json"], format!("{declare}{nested}"));
+    let printed = documents(&run.stdout);
+    assert_eq!(printed.len(), 2, "{}{}", run.stdout, run.stderr);
+    assert_eq!(printed[1]["cursor"]["rows"], one, "{}", run.stdout);
+    let write = [arg(&store), "--write"];
+    let missing = r#"cursor "nope" does not exist"#;
+    for (args, input, said) in [
+        (
+            &write[..],
+            format!("BEGIN;\n{declare}"),
+            &["a cursor reads committed data only; COMMIT or ROLLBACK first"][..],
+        ),
+        (
+            &write,
+            format!("{declare}BEGIN;\n"),
+            &["a cursor is open and reads committed data only; CLOSE it first"],
+        ),
+        (
+            &write[..1],
+            "DECLARE s SCROLL CURSOR FOR SELECT id FROM notes;\n".into(),
+            &["SCROLL cursors are not supported"],
+        ),
+        (
+            &write[..1],
+            "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM notes;\n".into(),
+            &["WITH HOLD is not supported: a cursor cannot be open while a transaction is"],
+        ),
+        (&write[..1], "FETCH nope;\n".into(), &[missing]),
+        (
+            &write[..1],
+            "DECLARE \"Big\" CURSOR FOR SELECT id FROM notes;\nFETCH big;\n".into(),
+            &[r#"cursor "big" does not exist"#],
+        ),
+        (
+            &write[..1],
+            "DECLARE \"a\"\"b\" CURSOR FOR SELECT id FROM notes;\nCLOSE \"a\"\"b\";\nFETCH \"a\"\"b\";\n"
+                .into(),
+            &["CLOSE CURSOR", r#"cursor "a"b" does not exist"#],
+        ),
+        // A malformed word refuses the whole statement before it changes anything.
+        (
+            &write[..1],
+            format!("{declare}CLOSE ALL \"\" trailing;\nFETCH c;\n"),
+            &["zero-length delimited identifier", "has_more: true"],
+        ),
+        // The input's unended last statement is read too.
+        (
+            &write[..1],
+            format!("{declare}FETCH \"c"),
+            &["unterminated quoted identifier"],
+        ),
+        (
+            &write[..1],
+            format!("{declare}FETCH c /* open"),
+            &["unterminated /* comment"],
+        ),
+        // CLOSE ALL leaves a transaction as it was, and CLOSE of an unknown name changes nothing.
+        (
+            &write,
+            "BEGIN;\nINSERT INTO notes (id, body) VALUES (3, 'kept');\nCLOSE ALL;\nCLOSE nope;\nCOMMIT;\nSELECT body FROM notes WHERE id = 3;\n".into(),
+            &["CLOSE CURSOR", missing, "kept"],
+        ),
+        (
+            &write[..1],
+            "CLOSE ALL;\nCLOSE nope;\nSELECT body FROM notes WHERE id = 1;\n".into(),
+            &["CLOSE CURSOR", missing, "row 1"],
+        ),
+    ] {
+        let run = shell(&dir, args, input);
+        assert_eq!(run.code, Some(1), "one statement is refused: {}", run.stderr);
+        assert_eq!(run.errors().len(), 1, "{}", run.stderr);
+        let printed = format!("{}{}", run.stdout, run.stderr);
+        for said in said {
+            assert!(printed.contains(said), "{said}: {printed}");
+        }
+        assert!(!printed.contains("warning:"), "{printed}");
+    }
 }
 
 /// A piped writing shell idle on its input closes the store on Ctrl-C and exits 130 (section 7).

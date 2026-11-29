@@ -284,12 +284,12 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
         }
         let delivered = Arc::new(Mutex::new(0));
         let seen = delivered.clone();
-        db.register_sink("absent", None, move |_| {
-            *seen.lock().unwrap() += 1;
-            Ok(())
-        })
-        .unwrap();
-        db.complete_initialization().unwrap();
+        let _connected = db
+            .connect_sink("absent", None, move |_| {
+                *seen.lock().unwrap() += 1;
+                Ok(())
+            })
+            .unwrap();
         maintenance(&db);
         assert_eq!(*delivered.lock().unwrap(), 0, "erased event was delivered");
         assert_derived(&snapshot(&db, &folder.join("regrouped")));
@@ -378,7 +378,12 @@ fn a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects() {
         run(&db, "DELETE FROM docs WHERE id IN (1, 2, 3)");
         let narrowed = in_contexts(&db, &[1]);
         let affected = purges.iter().map(|(narrow, sql)| {
-            run(if *narrow { &narrowed } else { &db }, sql).rows_affected() as i64
+            let answer = if *narrow {
+                run(&narrowed, sql)
+            } else {
+                run(&db, sql)
+            };
+            answer.rows_affected() as i64
         });
         assert_eq!(affected.sum::<i64>(), rows, "{name}: each key taken, once");
         let live = int(&db, "SELECT COUNT(*) FROM docs") as usize;
@@ -585,14 +590,15 @@ fn delivered<T: Send + 'static>(
 ) -> Vec<(i64, T)> {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let seen = sent.clone();
-    db.register_sink("absent", None, move |event| {
-        let Value::Int64(id) = event.row_values["id"] else {
-            panic!("an id")
-        };
-        seen.lock().unwrap().push((id, also(&event.row_values)));
-        Ok(())
-    })
-    .unwrap();
+    let _connected = db
+        .connect_sink("absent", None, move |event| {
+            let Value::Int64(id) = event.row_values["id"] else {
+                panic!("an id")
+            };
+            seen.lock().unwrap().push((id, also(&event.row_values)));
+            Ok(())
+        })
+        .unwrap();
     while db.run_maintenance_cycle().unwrap().work_remaining == Some(true) {}
     std::mem::take(&mut *sent.lock().unwrap())
 }

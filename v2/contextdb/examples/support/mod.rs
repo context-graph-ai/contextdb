@@ -174,8 +174,8 @@ pub fn maintenance(db: &Database) -> Fallible<u64> {
 
 /// The first store of a case, in which no partition is ever grouped: runs its cycles, closes
 /// it and prints `seal`, `seal_cycles` and `store_size_sealed`. Answers the store's bytes.
-pub fn sealed(prefix: &str, db: &Database, store: &Path) -> Fallible<u64> {
-    let (cycles, time) = timed(|| maintenance(db));
+pub fn sealed(prefix: &str, db: Database, store: &Path) -> Fallible<u64> {
+    let (cycles, time) = timed(|| maintenance(&db));
     let cycles = cycles?;
     db.close()?;
     let bytes = bytes_on_disk(store)?;
@@ -193,8 +193,8 @@ pub fn sealed(prefix: &str, db: &Database, store: &Path) -> Fallible<u64> {
 /// count from inspection, the store's size once the index is built (`store_size_after_build`)
 /// and, after the cycles that follow until no work remains, the closed store's size
 /// (`store_size`) beside the bytes of its input values.
-pub fn built(prefix: &str, db: &Database, store: &Path, held: u64) -> Fallible<()> {
-    let (cycles, time) = timed(|| maintenance(db));
+pub fn built(prefix: &str, db: Database, store: &Path, held: u64) -> Fallible<()> {
+    let (cycles, time) = timed(|| maintenance(&db));
     let cycles = cycles?;
     line(
         &format!("{prefix}store_size_after_build"),
@@ -251,10 +251,10 @@ pub fn first(store: &Path, names: (&str, &str), (sql, values): &(String, Values)
 /// A read session on a store under a memory limit.
 pub fn session(store: &Path, limit: usize) -> Fallible<ReadSession> {
     let limits = ReadLimits {
-        memory: limit as u64,
-        result_rows: u64::MAX,
-        result_bytes: u64::MAX,
-        active_ms: u64::MAX,
+        memory: Some(limit as u64),
+        result_rows: None,
+        result_bytes: None,
+        active: None,
         ..Default::default()
     };
     Ok(ReadSession::open(store, limits)?)

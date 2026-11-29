@@ -621,6 +621,252 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     }
 }
 
+/// A host clock for the worker's failure rows. Each call off the test's thread is numbered and
+/// sent with whether it panics, which `fault` decides from the number and from whether the
+/// handle `watched` holds can read a cycle's report; `step` seconds pass at each. A handle in
+/// `closing` is closed by the next such call, and the refused handle is sent back.
+struct Faulty {
+    test: std::thread::ThreadId,
+    at: AtomicU64,
+    step: u64,
+    fault: fn(u64, bool) -> bool,
+    calls: Mutex<(u64, mpsc::Sender<(u64, bool)>)>,
+    watched: Mutex<Option<Database>>,
+    closing: Mutex<Option<(Database, mpsc::Sender<Database>)>>,
+}
+impl contextdb::Clock for Faulty {
+    fn now(&self) -> std::time::SystemTime {
+        let mut at = self.at.load(Ordering::SeqCst);
+        if std::thread::current().id() != self.test {
+            if let Some((db, back)) = self.closing.lock().unwrap().take() {
+                let Err(contextdb::CloseError::StillHeld(db)) = db.close() else {
+                    panic!("the worker's own thread closed the store it runs");
+                };
+                back.send(db).unwrap();
+            }
+            let mut watched = self.watched.lock().unwrap();
+            let reported = watched
+                .as_ref()
+                .is_some_and(|db| matches!(db.last_maintenance_cycle(), Ok(Some(_))));
+            let mut calls = self.calls.lock().unwrap();
+            calls.0 += 1;
+            let (n, fault) = (calls.0, (self.fault)(calls.0, reported));
+            let _ = calls.1.send((n, fault));
+            at = self.at.fetch_add(self.step, Ordering::SeqCst);
+            if fault {
+                let held = watched.take();
+                drop((calls, watched, held));
+                panic!("the clock fails at call {n}");
+            }
+        }
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)
+    }
+}
+
+/// A clock whose calls `fault` makes panic, the receiver of its calls, and options that open
+/// with it and the engine's worker.
+fn faulty(
+    fault: fn(u64, bool) -> bool,
+    step: u64,
+) -> (
+    Arc<Faulty>,
+    mpsc::Receiver<(u64, bool)>,
+    DatabaseOpenOptions,
+) {
+    let (told, calls) = mpsc::channel();
+    let clock = Arc::new(Faulty {
+        test: std::thread::current().id(),
+        at: AtomicU64::new(1_700_000_000),
+        step,
+        fault,
+        calls: Mutex::new((0, told)),
+        watched: Mutex::new(None),
+        closing: Mutex::new(None),
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.clock = Some(clock.clone());
+    (clock, calls, options)
+}
+
+/// A host plug-in whose `pre_commit` panics at the commit that brings `0` from 1 to 0, counting
+/// none on the thread `skip`, and tells `fired` first.
+struct Failing(AtomicU64, Option<std::thread::ThreadId>, mpsc::Sender<()>);
+impl contextdb::DatabasePlugin for Failing {
+    fn pre_commit(
+        &self,
+        _: &contextdb::ChangeSet,
+        _: contextdb::CommitSource,
+    ) -> contextdb::Result<()> {
+        if self.1 != Some(std::thread::current().id()) && self.0.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            let _ = self.2.send(());
+            panic!("a maintenance commit fails");
+        }
+        Ok(())
+    }
+}
+
+/// The last cycle's failure once a cycle has reported, `Some(None)` after one that finished.
+fn failure(db: &Database) -> Option<Option<String>> {
+    db.last_maintenance_cycle()
+        .unwrap()
+        .map(|report| report.failure)
+}
+
+/// Creates the table `kept` of rows retained one second, with `rows` rows.
+fn kept(db: &Database, rows: i64) {
+    support::run(
+        db,
+        "CREATE TABLE kept (id INT PRIMARY KEY) RETAIN 1 SECONDS",
+    );
+    let values: Vec<String> = (1..=rows).map(|n| format!("({n})")).collect();
+    support::run(
+        db,
+        &format!("INSERT INTO kept VALUES {}", values.join(", ")),
+    );
+}
+
+#[test]
+fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
+    if let Some(role) = support::role() {
+        let mut options = DatabaseOpenOptions::default();
+        options.deadline = Some(std::time::UNIX_EPOCH);
+        support::close(support::open_with(&role.folder, options).expect("the store is free"));
+        return support::say("opened");
+    }
+    let test = "a_failed_maintenance_turn_is_published_and_retried_from_committed_work";
+    let clock_fails = |failure: Option<Option<String>>| {
+        failure
+            .flatten()
+            .is_some_and(|f| f.contains("the clock fails at call"))
+    };
+
+    // Caller-driven: the second batch of an expiry panics in its commit. The cycle returns the
+    // failure and reports it beside the first batch's rows; the next cycle goes on from the
+    // committed batch, so the failed batch's rows go then. No worker runs, so close is ok.
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let mut options = at_clock(&now);
+    let (fired, _) = mpsc::channel();
+    let plugin = Arc::new(Failing(AtomicU64::new(u64::MAX), None, fired));
+    options.plugin = Some(plugin.clone());
+    let db = support::open_with(&support::folder("failed-expiry-batch"), options).unwrap();
+    kept(&db, 3000);
+    now.fetch_add(10, Ordering::SeqCst);
+    plugin.0.store(2, Ordering::SeqCst);
+    let error = db
+        .run_maintenance_cycle()
+        .expect_err("the second batch panics");
+    assert!(
+        matches!(&error, contextdb::Error::MaintenanceFailed { reason } if reason == "panic: a maintenance commit fails")
+    );
+    let report = db.last_maintenance_cycle().unwrap().unwrap();
+    assert_eq!(report.failure, Some(error.to_string()));
+    let first = count(report.expired_rows);
+    assert!(first > 0 && support::int(&db, "SELECT COUNT(*) FROM kept") == 3000 - first as i64);
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.failure, None);
+    assert_eq!(
+        support::int(&db, "SELECT COUNT(*) FROM kept"),
+        0,
+        "{report:?}"
+    );
+    support::close(db);
+
+    // A clock that fails at every call: the first read and one wake each give one attempt, and
+    // close interrupts the retry's wait.
+    let folder = support::folder("failing-worker-clock");
+    let (_clock, calls, options) = faulty(|_, _| true, 0);
+    let db = Database::open_with_options(&folder, options).unwrap();
+    assert_eq!(calls.recv().unwrap(), (1, true));
+    db.set_disk_limit(None).unwrap();
+    assert_eq!(calls.recv().unwrap(), (2, true));
+    assert!(clock_fails(failure(&db)));
+    support::close(db);
+    assert_eq!(
+        calls.try_recv().ok(),
+        None,
+        "one attempt followed the one wake"
+    );
+
+    // A writer at the disk limit with every free page pinned waits in its admission, and is
+    // woken by the failure of the attempt its own wake admits: no attempt reaches a cycle, so
+    // only a published failure wakes it, and it is refused for the pinned pages.
+    let (_clock, calls, options) = faulty(|_, _| true, 0);
+    let pinned = support::folder("failing-worker-at-the-limit");
+    let db = Database::open_with_options(&pinned, options).unwrap();
+    assert_eq!(calls.recv().unwrap(), (1, true));
+    let held = support::pinned_at_the_limit(&db, &pinned);
+    let body = params! {"body" => support::letters(1, 3000)};
+    let refused = db.execute("INSERT INTO t VALUES (1, $body)", &body);
+    let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
+                  disk limit";
+    assert!(
+        matches!(&refused, Err(contextdb::Error::DiskLimitExceeded { operation: "write", hint, .. }) if *hint == reader),
+        "{refused:?}"
+    );
+    assert!(clock_fails(failure(&db)));
+    drop(held);
+    support::close(db);
+
+    // One failure of a turn's clock read with no later wake: the interval alone admits the next
+    // attempt, whose cycle clears the failure.
+    let folder = support::folder("worker-retry-interval");
+    let db = support::open(&folder);
+    support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 1 SECONDS");
+    support::close(db);
+    let (_clock, calls, options) = faulty(|n, _| n == 3, 0);
+    let db = Database::open_with_options(&folder, options).unwrap();
+    let first: Vec<_> = (0..4).map(|_| calls.recv().unwrap()).collect();
+    assert_eq!(first, [(1, false), (2, false), (3, true), (4, false)]);
+    while failure(&db) != Some(None) {
+        calls.recv().unwrap();
+    }
+    support::close(db);
+
+    // The sole handle, moved into the clock, is refused on the worker's thread and given back;
+    // closed from the test's thread, the store is free for another process.
+    let (clock, _calls, options) = faulty(|_, _| false, 0);
+    let db = Database::open_with_options(&folder, options).unwrap();
+    let (back, given) = mpsc::channel();
+    *clock.closing.lock().unwrap() = Some((db, back));
+    support::close(given.recv().unwrap());
+    let lines = Child::start(test, "opener", &folder).end();
+    assert_eq!(lines, ["opened"]);
+
+    // A batch's commit panics on the worker: the cycle publishes it, and the retry an interval
+    // later expires the rows.
+    let (clock, calls, mut options) = faulty(|_, _| false, 0);
+    let (fired, failed) = mpsc::channel();
+    let plugin = Arc::new(Failing(
+        AtomicU64::new(u64::MAX),
+        Some(std::thread::current().id()),
+        fired,
+    ));
+    options.plugin = Some(plugin.clone());
+    let db = Database::open_with_options(&folder, options).unwrap();
+    kept(&db, 10);
+    clock.at.fetch_add(10, Ordering::SeqCst);
+    plugin.0.store(1, Ordering::SeqCst);
+    db.set_disk_limit(None).unwrap();
+    failed.recv().unwrap();
+    while failure(&db) != Some(None) || support::int(&db, "SELECT COUNT(*) FROM kept") > 0 {
+        calls.recv().unwrap();
+    }
+    support::close(db);
+
+    // The clock read after a sealing cycle fails: it is told after the cycle's own report, and
+    // a wake retries it.
+    let (clock, calls, options) = faulty(|_, reported| reported, 60);
+    let db = Database::open_with_options(support::folder("worker-sealing-clock"), options).unwrap();
+    *clock.watched.lock().unwrap() = Some(db.clone());
+    while !calls.recv().unwrap().1 {}
+    db.set_disk_limit(None).unwrap();
+    while failure(&db) != Some(None) {
+        calls.recv().unwrap();
+    }
+    support::close(db);
+}
+
 /// The dimension, the vector and the statement of the searches in the next test.
 const SEARCHED: usize = 16;
 
@@ -1138,7 +1384,7 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         )
         .unwrap();
         second.store(100 + number, Ordering::SeqCst);
-        let before = support::watermark(&db).0;
+        let before = support::watermark(&db).get();
         let cycle = db.run_maintenance_cycle().unwrap();
         assert_eq!(
             cycle.expired_rows,
@@ -1148,7 +1394,7 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM expired"), 0);
         assert_eq!(support::rows(&db, walk).len(), 1, "walk in cycle {number}");
         let report = cycle.vector;
-        let commits = support::watermark(&db).0 - before - 1;
+        let commits = support::watermark(&db).get() - before - 1;
         // The vectors the cycle reports done and left, the partitions left, and its commits:
         // a cycle advances builds before it seals, so the first seals, the second begins, ten
         // find centroids, one gives every slot its group, one packs, two measure, one switches,
@@ -1634,9 +1880,9 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
     fill(&db, 1, 400);
     support::maintenance(&db);
     fill(&db, 501, 200);
-    let before = support::watermark(&db).0;
+    let before = support::watermark(&db).get();
     let report = support::cycle(&db);
-    let commits = support::watermark(&db).0 - before - 1;
+    let commits = support::watermark(&db).get() - before - 1;
     assert!(
         commits == 10 && count(report.remaining_partitions) == 10,
         "a commit for each of ten partitions, none twice"

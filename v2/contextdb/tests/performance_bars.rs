@@ -1,6 +1,6 @@
 //! Counted write work and eight fixed-clock seasons, through the consumer's real declarations.
 mod support;
-use contextdb::{Database, DatabaseOpenOptions, ReadSession, TxId, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, ReadSession, Value, params};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::SeqCst},
@@ -25,9 +25,9 @@ fn consumer(db: &Database) {
     }
     tx.commit().unwrap();
 }
-fn passage(on: &impl support::Run, id: i64) -> contextdb::QueryResult {
-    on.run("INSERT INTO event_search_passages(id,context_id,generation_id,connector_id,session_ref,source_instance_ref,passage_ordinal,first_event_sequence,last_event_sequence,rendered_text,content_sha256,vector_text,dimension,is_current,is_searchable,created_at) VALUES($id,$c,$g,'c','s','s',$n,$n,$n,$body,'hash',$v,768,true,true,$t)",
-        &params! {"id" => support::context(id as u128 + 100), "c" => support::context(1), "g" => support::context(2), "n" => id, "body" => support::letters(id % 1000, 512), "v" => support::vector(id % 1000,768), "t" => Value::TxId(TxId(1))}).unwrap()
+fn passage(tx: &contextdb::Transaction<'_>, id: i64) -> contextdb::QueryResult {
+    tx.execute("INSERT INTO event_search_passages(id,context_id,generation_id,connector_id,session_ref,source_instance_ref,passage_ordinal,first_event_sequence,last_event_sequence,rendered_text,content_sha256,vector_text,dimension,is_current,is_searchable,created_at) VALUES($id,$c,$g,'c','s','s',$n,$n,$n,$body,'hash',$v,768,true,true,$t)",
+        &params! {"id" => support::context(id as u128 + 100), "c" => support::context(1), "g" => support::context(2), "n" => id, "body" => support::letters(id % 1000, 512), "v" => support::vector(id % 1000,768), "t" => Value::TxId(tx.id())}).unwrap()
 }
 #[test]
 fn imports_and_one_row_commits_keep_their_counted_write_bounds() {

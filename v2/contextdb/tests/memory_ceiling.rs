@@ -967,7 +967,7 @@ fn delivery_allocation_row(role: &support::Role) {
         2 << 20
     };
     let db = support::open_limited(&role.folder, support::opening::open_floor() + room);
-    db.register_sink("outgoing", None, |_| Ok(())).unwrap();
+    let _connected = db.connect_sink("outgoing", None, |_| Ok(())).unwrap();
     if !role.name.starts_with("delivery-wide") {
         fill_the_cache(&db);
     }

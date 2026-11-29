@@ -14,11 +14,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// The position the engine gave a commit. Positions rise with every commit of one store, and a
 /// position that reached the disk is never given out again.
+///
+/// Only the engine makes one. A `TxId` read back from JSON is its bare number and is not proof
+/// that the store issued it: the engine checks it where it matters, and a `TXID` value above the
+/// writing transaction's own is refused with `TxIdOutOfRange`.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(transparent)]
-pub struct TxId(pub u64);
+pub struct TxId(pub(crate) u64);
+impl TxId {
+    /// The position's number.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// One stored or bound value.
 ///
@@ -900,17 +910,16 @@ pub struct VerifyReport {
 }
 
 /// What one cycle of maintenance did, as [`crate::Database::run_maintenance_cycle`] returns it.
-/// Every field is `None` on a narrowed caller, not a zero or a completion signal.
-#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+/// A field is `None` when the cycle did not measure it, never a zero or a completion signal.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 #[non_exhaustive]
 pub struct MaintenanceReport {
     /// Whether maintenance work remains, including reader-blocked compaction. `None` is
-    /// withheld; yield when `compaction_waiting_on` names a reader. Memory-stalled work waits.
+    /// not measured; yield when `compaction_waiting_on` names a reader. Memory-stalled work waits.
     pub work_remaining: Option<bool>,
     /// What the cycle did for vector search.
     pub vector: VectorMaintenanceReport,
-    /// Events delivered in this cycle: `Some(0)` on unnarrowed handles in this version.
-    /// No external event-delivery worker is implemented.
+    /// Events delivered in this cycle.
     pub delivered: Option<u64>,
     /// Rows removed by expiry.
     pub expired_rows: Option<u64>,
@@ -941,16 +950,19 @@ pub struct MaintenanceReport {
     pub compaction_advanced: Option<bool>,
     /// Work deferred to a later cycle.
     pub deferred: Option<u64>,
-    /// `Readers` when a reader still holds moved pages; withheld on narrowed handles.
+    /// `Readers` when a reader still holds moved pages.
     pub compaction_waiting_on: Option<WaitingOn>,
     /// Free pages over all pages, measured before a compaction step ran; `None` when none ran.
     pub compaction_free_ratio: Option<f64>,
     /// Bytes of pages in use holding no content, as a share; the shell fills it once per report.
     pub page_slack_ratio: Option<f64>,
-    /// Old pages still to classify after a kill; zero when known, withheld when narrowed.
+    /// Old pages still to classify after a kill; zero when known.
     pub recovery_pages_remaining: Option<u64>,
     /// Whether the rebuild of the free-page record took a step in this cycle.
     pub recovery_advanced: Option<bool>,
+    /// Why the cycle ended early, beside the counts of what it committed before; `None` after
+    /// a cycle that finished. A failure before any cycle ran leaves every count `None`.
+    pub failure: Option<String>,
 }
 
 /// Why page reclamation waits; no reason is reported until a cycle observes it.
@@ -978,12 +990,6 @@ pub struct VectorMaintenanceReport {
     /// nothing for them until the memory limit is raised or memory is let go, and with no
     /// limit declared there are none. These counts describe vector work only; use
     /// [`MaintenanceReport::work_remaining`] to decide whether to run another cycle.
-    /// `None` means withheld, never completed.
+    /// `None` means not measured, never completed.
     pub stalled_partitions: Option<u64>,
-}
-
-impl MaintenanceReport {
-    pub(crate) fn withheld(self) -> Self {
-        Self::default()
-    }
 }

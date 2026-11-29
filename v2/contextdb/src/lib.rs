@@ -18,8 +18,9 @@ mod types;
 mod vector;
 
 pub use database::{
-    CommitEvent, CommitSource, CorePlugin, Create, Database, DatabaseOpenOptions, DatabasePlugin,
-    EventBusStatus, EventTypeStatus, PluginHealth, QueryOutcome, RouteStatus, ScheduleStatus,
+    CloseError, CommitEvent, CommitSource, CorePlugin, Create, Database, DatabaseOpenOptions,
+    DatabasePlugin, EventBusStatus, EventTypeStatus, Full, InSave, PluginHealth, QueryOutcome,
+    RequestConnection, RouteStatus, ScheduleStatus, Scoped, ScopedDatabase, SinkConnection,
     SinkMetrics, SinkStatus, SubscriptionMetrics, Transaction, WorkDone,
 };
 pub use events::{TriggerAuditEntry, TriggerAuditStatus};
@@ -32,7 +33,7 @@ pub use query::QueryResult;
 pub use reader::{
     CancellationListener, Cursor, OwnerReadCancellation, OwnerRequestHandler, ReadLimits,
     ReadPhase, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions, RowVersions,
-    Snapshot, request_owner,
+    request_owner,
 };
 pub use settings::parse_size;
 pub use sql::ast::{EdgeDiscard, EdgePropagation, Propagation, Reference, ScopeLabels};

@@ -125,11 +125,8 @@ fn expire(
         room.room(&mut keys, 1024)?;
         keys.push(key);
     }
-    match place.filter(|_| more) {
-        Some(place) => locked(&state.expiry).insert(id, place),
-        None => locked(&state.expiry).remove(&id),
-    };
     if keys.is_empty() {
+        locked(&state.expiry).remove(&id);
         return Ok((false, false));
     }
     keys.sort();
@@ -137,6 +134,11 @@ fn expire(
     let (done, deferred) =
         stage::expire_keys(name, &keys, s.catalog, s.budget, s.changes, s.partitions)?;
     staged.commit()?;
+    // The walk goes on from a batch only once it has committed; a failed one is walked again.
+    match place.filter(|_| more) {
+        Some(place) => locked(&state.expiry).insert(id, place),
+        None => locked(&state.expiry).remove(&id),
+    };
     add(&mut report.expired_rows, done);
     add(&mut report.removed_records, done * cost);
     add(&mut report.deferred, deferred);

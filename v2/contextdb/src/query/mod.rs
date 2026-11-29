@@ -35,6 +35,7 @@ mod window;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::time::Duration;
 
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
 pub(crate) use for_write::{Asked, named_keys, rows_for_write, walk_for_write};
@@ -55,47 +56,63 @@ use plan::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The ceilings of one reading session; equality is accepted. Result, work, active-time,
-/// memory, cursor and table ceilings are enforced.
+/// memory, cursor and table ceilings are enforced. `None` is no ceiling.
 #[derive(Clone, Debug)]
 pub struct ReadLimits {
     /// Most rows returned per statement; default 500.
-    pub result_rows: u64,
+    pub result_rows: Option<u64>,
     /// Most result bytes per statement; default 4 MiB.
-    pub result_bytes: u64,
+    pub result_bytes: Option<u64>,
     /// The caller measures what it prints of `declaration`, `table_names` and `event_bus_status`.
     pub caller_checks_metadata: bool,
     /// Most row reads plus distance evaluations per statement; none unless declared.
-    pub work: u64,
-    /// Most active milliseconds per statement; default 5,000.
-    pub active_ms: u64,
-    /// Session memory in bytes; default 16 MiB. Exactly `u64::MAX` lifts the ceiling.
-    /// Other finite limits size caches from the limit. The floor is the sum of four terms: the
+    pub work: Option<u64>,
+    /// Most active time per statement; default 5 seconds.
+    pub active: Option<Duration>,
+    /// Session memory in bytes; default 16 MiB.
+    /// A finite limit sizes caches from the limit. The floor is the sum of four terms: the
     /// allowance, the page cache counted with its bookkeeping, the plan cache and the room of one
     /// check, 11,018,240 bytes with no cache share.
-    pub memory: u64,
+    pub memory: Option<u64>,
     /// Percent of `memory` given to the page cache, 0 to 100; absent keeps a quarter, 8 MiB at least.
     pub cache_share: Option<u64>,
+    /// Rows a cursor fetch given no count returns at most; default 100.
     pub cursor_page_rows: u64,
+    /// Most bytes one cursor page holds; default 1 MiB.
     pub cursor_page_bytes: u64,
-    pub cursor_idle_ms: u64,
-    pub cursor_lifetime_ms: u64,
+    /// How long a cursor may go unfetched; default 300 seconds.
+    pub cursor_idle: Option<Duration>,
+    /// How long a cursor may stay open; default 1,800 seconds.
+    pub cursor_lifetime: Option<Duration>,
     pub tables: Option<BTreeSet<String>>,
 }
 impl Default for ReadLimits {
     fn default() -> Self {
         Self {
-            result_rows: 500,
-            result_bytes: 4 << 20,
+            result_rows: Some(500),
+            result_bytes: Some(4 << 20),
             caller_checks_metadata: false,
-            work: u64::MAX,
-            active_ms: 5_000,
-            memory: 16 << 20,
+            work: None,
+            active: Some(Duration::from_secs(5)),
+            memory: Some(16 << 20),
             cache_share: None,
             cursor_page_rows: 100,
             cursor_page_bytes: 1 << 20,
-            cursor_idle_ms: 300_000,
-            cursor_lifetime_ms: 1_800_000,
+            cursor_idle: Some(Duration::from_secs(300)),
+            cursor_lifetime: Some(Duration::from_secs(1_800)),
             tables: None,
+        }
+    }
+}
+impl ReadLimits {
+    /// No result, work or active-time ceiling: the writer's own statements.
+    pub(crate) fn unlimited() -> Self {
+        Self {
+            result_rows: None,
+            result_bytes: None,
+            work: None,
+            active: None,
+            ..Self::default()
         }
     }
 }
@@ -112,8 +129,8 @@ pub struct ReadProgress {
     pub bytes: u64,
     /// Most row reads plus distance evaluations per statement; none unless declared.
     pub work: u64,
-    /// Most active milliseconds per statement; default 5,000.
-    pub active_ms: u64,
+    /// Active time of the statement so far.
+    pub active: Duration,
 }
 /// Receives progress before the read returns. Observer work is part of the read's cost.
 pub trait ReadProgressObserver: Send + Sync {
@@ -190,9 +207,11 @@ impl<'a> Work<'a> {
             rows: self.rows.get(),
             bytes: self.bytes.get(),
             work: self.examined.get().saturating_add(self.evaluations.get()),
-            active_ms: system::now_millis(self.clock)
-                .saturating_sub(self.started)
-                .max(0) as u64,
+            active: Duration::from_millis(
+                system::now_millis(self.clock)
+                    .saturating_sub(self.started)
+                    .max(0) as u64,
+            ),
         }
     }
     pub(crate) fn checkpoint(&self, report: bool) -> Result<()> {
@@ -204,7 +223,11 @@ impl<'a> Work<'a> {
                 statement_timeout: false,
             });
         }
-        if self.progress().active_ms > self.limits.active_ms {
+        if self
+            .limits
+            .active
+            .is_some_and(|limit| self.progress().active > limit)
+        {
             return Err(Error::QueryCanceled {
                 statement_timeout: true,
             });
@@ -222,7 +245,9 @@ impl<'a> Work<'a> {
     /// it is refused past the limit without reading further.
     pub(crate) fn left(&self) -> u64 {
         let total = self.examined.get().saturating_add(self.evaluations.get());
-        self.limits.work.saturating_sub(total).saturating_add(1)
+        self.limits.work.map_or(u64::MAX, |work| {
+            work.saturating_sub(total).saturating_add(1)
+        })
     }
     fn result_row(&self, bytes: u64) -> Result<()> {
         let rows = self.rows.get().saturating_add(1);
@@ -252,8 +277,8 @@ impl<'a> Work<'a> {
         })
     }
 }
-pub(crate) fn limit(field: &'static str, actual: u64, limit: u64) -> Result<()> {
-    if actual > limit {
+pub(crate) fn limit(field: &'static str, actual: u64, limit: Option<u64>) -> Result<()> {
+    if let Some(limit) = limit.filter(|limit| actual > *limit) {
         return Err(Error::ReadLimitExceeded { field, limit });
     }
     Ok(())

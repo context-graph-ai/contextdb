@@ -33,7 +33,7 @@ first). The workflow also states three sizes: the library and the program in lin
 up to 500 (`TEST_LINES`). It fails when one is passed or is no longer within that distance, and
 `AGENTS.md` says when a number may be moved. It also refuses a shipped file longer
 than 1,500 lines, a test-only name in shipped code, an ignored test and an `allow` attribute
-beyond the six `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
+beyond the seven `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
 
 ## Hosted checks
 

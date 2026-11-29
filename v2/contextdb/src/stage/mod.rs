@@ -57,14 +57,15 @@ pub(crate) struct Given<'a> {
     /// The transaction's number: the highest a `TXID` column takes from the statement.
     pub number: TxId,
     pub examined: crate::query::Counted<'a>,
-    /// Refuses a write to a table whose triggers are not all registered; with none, no check.
-    pub ready: Option<Ready<'a>>,
+    /// Refuses a write to a table one of whose triggers has no code, in a store opened without
+    /// code; with none, no check.
+    pub absent: Option<Absent<'a>>,
     /// How a change set written through ends a part; with none, the statement stays in memory.
     pub part: Option<Part<'a>>,
 }
 
-/// Refuses a write to the table named while one of its triggers has no callback.
-pub(crate) type Ready<'a> = &'a dyn Fn(&Catalog, &str) -> Result<()>;
+/// Refuses a write to the table named while one of its triggers has no code.
+pub(crate) type Absent<'a> = &'a dyn Fn(&Catalog, &str) -> Result<()>;
 
 /// Ends a part of a change set written through.
 pub(crate) type Part<'a> = &'a dyn Fn(&mut ChangeSet) -> Result<()>;
@@ -104,7 +105,7 @@ impl<'a> Given<'a> {
             now: 0,
             number: TxId(0),
             examined: None,
-            ready: None,
+            absent: None,
             part: Some(&put),
         }
     }
@@ -138,8 +139,8 @@ pub(crate) fn apply(
     let (name, ..) = plan.written().expect("an INSERT, UPDATE or DELETE");
     let table = given.catalog.table(name);
     let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
-    if let Some(ready) = given.ready {
-        ready(given.catalog, name)?;
+    if let Some(absent) = given.absent {
+        absent(given.catalog, name)?;
     }
     let mut rules = Rules::of(table, given)?;
     rules.changeable(plan)?;

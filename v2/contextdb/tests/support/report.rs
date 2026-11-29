@@ -169,7 +169,6 @@ impl Fault {
             "the store stays open"
         );
         db.close().unwrap();
-        drop(db);
         let db = reopen();
         assert_eq!(db.committed_watermark().unwrap(), before);
         db

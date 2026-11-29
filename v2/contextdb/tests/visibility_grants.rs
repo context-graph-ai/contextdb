@@ -7,14 +7,14 @@ mod support;
 
 use std::collections::HashMap;
 
-use contextdb::{Database, Error, Principal, Value, params};
+use contextdb::{Database, Error, Principal, ScopedDatabase, Value, params};
 
 use support::{Run, acl, context, context_set, label_set};
 
 // ---- who is asking ----
 
 /// A handle that names this agent and nothing else.
-fn agent(db: &Database, name: &str) -> Database {
+fn agent(db: &Database, name: &str) -> ScopedDatabase {
     db.scoped_with_constraints(None, None, Some(Principal::Agent(name.to_owned())))
 }
 

@@ -864,7 +864,6 @@ fn ten(db: &Database, mode: &str) -> crate::types::Result<Vec<Value>> {
 /// column of `docs.v` and the entry of its one partition.
 fn beneath(folder: &Path, db: Database) -> (Store, Budget, VectorId, Partition) {
     db.close().expect("close");
-    drop(db);
     let budget = Budget::new(None).expect("a budget");
     let store = Store::open_for_writing(folder, &budget, &DatabaseOpenOptions::default())
         .expect("open the store");
@@ -983,7 +982,6 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             kinds.map(|from| records_from(&view, from)).to_vec()
         };
         db.close().expect("close");
-        drop(db);
         let before = counts(&folder);
         for (kind, count) in before[..6].iter().enumerate() {
             assert_eq!(
@@ -1001,7 +999,6 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         db.execute("DELETE FROM docs WHERE id > 0", &HashMap::new())
             .expect("delete every row");
         db.close().expect("close");
-        drop(db);
         let after = counts(&folder);
         assert_eq!(after, [0; 10], "records left by the emptied partition");
         std::fs::remove_dir_all(&folder).expect("remove the test's folder");
@@ -1236,7 +1233,6 @@ fn damage_stores() -> HashMap<&'static str, Vec<u8>> {
                 assert_eq!(ten(&db, "INDEXED").expect("the built store").len(), 3);
             }
             db.close().expect("close");
-            drop(db);
             let bytes = std::fs::read(folder.join("data")).expect("save the state");
             saved.insert(name, bytes);
             db = opened(&folder);
@@ -1479,7 +1475,8 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                 assert!(matches!(read, Err(Error::StoreCorrupted { .. })));
                 let check = db.verify().map(drop);
                 let last = (0..100).map(|_| db.run_maintenance_cycle().expect("a cycle"));
-                let last = last.last().unwrap().vector.maintenance_vectors_remaining;
+                let last = last.reduce(|_, later| later).unwrap();
+                let last = last.vector.maintenance_vectors_remaining;
                 assert_eq!(count(last), 0, "the cycles finish the build");
                 assert_eq!(ten(&db, "INDEXED").unwrap(), ten(&db, "EXACT").unwrap());
                 ("the whole-store check", check)

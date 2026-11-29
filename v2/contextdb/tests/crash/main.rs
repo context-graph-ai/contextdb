@@ -336,6 +336,9 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
                 ) {
                     return Err(io::Error::other("a write or sync this test makes fail"));
                 }
+                if matches!(call, Call::Sync) && fail_kind.load(Ordering::SeqCst) == 3 {
+                    panic!("a sync this test makes panic");
+                }
                 match call {
                     Call::Sync => {
                         syncs.fetch_add(1, Ordering::SeqCst);
@@ -474,7 +477,8 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
         other => panic!("an open for reading while reads fail got {:?}", other.err()),
     }
     support::assert_rows_are(&support::open(&folder), 1..=rows);
-    for kind in [0, 1, 2] {
+    // A read, a write or a sync fails, or a sync panics and leaves its commit unfinished.
+    for kind in [0, 1, 2, 3] {
         let db = support::open_with(&folder, options()).unwrap();
         let read = db.read_session(Default::default()).unwrap();
         let tx = db.transaction().unwrap();
@@ -509,8 +513,11 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
             } else {
                 "PURGE FROM t"
             };
-            let error = db.execute(purge, &params! {}).unwrap_err();
-            assert!(matches!(error, Error::StoreIo { .. }));
+            let purged = std::panic::AssertUnwindSafe(|| db.execute(purge, &params! {}));
+            match std::panic::catch_unwind(purged) {
+                Ok(result) => assert!(matches!(result, Err(Error::StoreIo { .. }))),
+                Err(_) => assert_eq!(kind, 3, "only a panicking sync unwinds the purge"),
+            }
             fail_kind.store(0, Ordering::SeqCst);
             fail_now.store(false, Ordering::SeqCst);
             assert!(kind != 0 || failed.load(Ordering::SeqCst) > failed_before);
@@ -531,16 +538,22 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
             read.table_names().map(drop),
             read.declaration("t").map(drop),
             live.fetch(None).map(drop),
-            ended.fetch(None).map(drop),
         ] {
-            let closed = matches!(refused, Err(Error::StoreIo { .. }));
+            let closed = match kind {
+                3 => matches!(refused, Err(Error::StoreCorrupted { .. })),
+                _ => matches!(refused, Err(Error::StoreIo { .. })),
+            };
             assert_eq!(refused.is_ok(), kind == 0, "kind {kind}: {refused:?}");
-            assert!(kind == 0 || closed, "kind {kind} is refused as StoreIo");
+            assert!(
+                kind == 0 || closed,
+                "kind {kind} is refused as the failure it met"
+            );
         }
+        // A finished cursor answers an empty page whatever its writer met since.
+        assert!(ended.fetch(None).unwrap().rows().is_empty(), "kind {kind}");
         assert!(db.execute("SELECT FROM", &params! {}).is_err());
         drop((tx, live, ended, read));
         let _ = db.close();
-        drop(db);
         let db = support::open(&folder);
         let count = support::int(&db, "SELECT COUNT(*) FROM t");
         assert!([0, rows].contains(&count));
@@ -1085,11 +1098,12 @@ fn a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together() {
             let rows = support::int(&db, "SELECT COUNT(*) FROM t");
             let heard = Arc::new(AtomicU64::new(0));
             let sink = heard.clone();
-            db.register_sink("out", None, move |_| {
-                sink.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
-            .unwrap();
+            let _connected = db
+                .connect_sink("out", None, move |_| {
+                    sink.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap();
             let queued = db.sink_metrics("out").unwrap().queued as i64;
             let delivered = count(db.run_maintenance_cycle().unwrap().delivered) as i64;
             let all = (queued, delivered, heard.load(Ordering::SeqCst) as i64);
@@ -1306,7 +1320,7 @@ fn a_killed_open_reads_the_log_and_last_commit_pages() {
         reads.push(bytes.load(Ordering::SeqCst).div_ceil(4096));
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), rows + 1);
         armed.store(true, Ordering::SeqCst);
-        let closed = db.close();
+        let closed = db.close().map_err(contextdb::CloseError::into_error);
         assert!(
             matches!(&closed, Err(Error::StoreIo { reason, .. }) if reason.contains("rebuild read")),
             "the close finishes the rebuild, and its failed read is what the last close returns: {closed:?}"
@@ -1356,11 +1370,12 @@ fn a_call_that_fails_anywhere_in_an_insert_leaves_the_row_whole_or_absent() {
 fn a_cut_sink_call_is_uncertain_and_retried() {
     if let Some(role) = support::role() {
         let db = support::open(&role.folder);
-        db.register_sink("outgoing", None, |e| match e.action_id {
-            2 => support::wait_to_be_killed("calling 2"),
-            _ => Ok(()),
-        })
-        .unwrap();
+        let _connected = db
+            .connect_sink("outgoing", None, |e| match e.action_id {
+                2 => support::wait_to_be_killed("calling 2"),
+                _ => Ok(()),
+            })
+            .unwrap();
         return assert!(db.run_maintenance_cycle().is_ok());
     }
     let folder = support::folder("kill-in-sink-call");
@@ -1380,11 +1395,12 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     );
     drop((status, reader));
     let db = support::open(&folder);
-    db.register_sink("outgoing", None, |e| {
-        assert_eq!(e.action_id, 2, "only the cut one comes again");
-        Ok(())
-    })
-    .unwrap();
+    let _connected = db
+        .connect_sink("outgoing", None, |e| {
+            assert_eq!(e.action_id, 2, "only the cut one comes again");
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     let uncertain = db.sink_metrics("outgoing").unwrap().uncertain;
     assert_eq!(uncertain, 1, "a call begun and never finished is uncertain");

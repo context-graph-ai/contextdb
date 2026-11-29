@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef, params};
+use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef};
 
 use support::{Run, Shown};
 
@@ -141,13 +141,17 @@ fn show_vector_indexes_describes_every_vector_column() {
 #[test]
 fn show_vector_partitions_at_a_held_snapshot_lists_the_partition_a_later_delete_emptied() {
     let (_, db) = two_columns("show-vector-partitions-snapshot");
-    let held = db.snapshot().unwrap();
+    let held = db
+        .read_session(Default::default())
+        .unwrap()
+        .into_one_moment()
+        .unwrap();
     support::run(&db, "DELETE FROM docs WHERE ctx = 'a'");
     support::maintenance(&db);
     let show = "SHOW VECTOR_PARTITIONS FOR docs.v";
     let keys = |rows: contextdb::QueryResult| rows.rows().len();
     assert_eq!(
-        keys(db.execute_at_snapshot(show, &params! {}, &held).unwrap()),
+        keys(support::run(&held, show)),
         2,
         "the snapshot was taken while both partitions held vectors"
     );

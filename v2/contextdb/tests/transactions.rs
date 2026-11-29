@@ -482,7 +482,11 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
     // tables, two that declare different tables commit and one that declares a name taken
     // meanwhile is refused; a row staged before an index was declared is refused, not
     // committed without its entry; an index declared while a row commits has that row.
-    let db = support::open(&support::folder("declarations-overtaken"));
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    for name in ["a", "b"] {
+        options.trigger(name, |_, _| Ok(()));
+    }
+    let db = support::open_with(&support::folder("declarations-overtaken"), options).unwrap();
     support::declare(&db);
     support::insert(&db, 1..=1);
     let declaring = [
@@ -541,7 +545,15 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
     // declaration sequence, committed in either order the author writes them and kept after a
     // reopen. All share one quoted name: a table and a declaration of each kind do not collide.
     let folder = support::folder("declarations-with-events");
-    let db = support::open(&folder);
+    let open = || {
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        for n in [1, 2] {
+            options.trigger(&format!("{n} Kind;/'"), |_, _| Ok(()));
+        }
+        options.schedule("tidy", |_| Ok(()));
+        support::open_with(&folder, options).expect("open the store for writing")
+    };
+    let db = open();
     let q = |n: usize| format!("\"{n} Kind;/'\"");
     let sequence = |n: usize| {
         let q = q(n);
@@ -562,7 +574,8 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
         tx.commit()
             .expect("the declarations commit together, in the author's order");
     }
-    let db = support::reopen(db, &folder);
+    support::close(db);
+    let db = open();
     // Each is still declared: another definition under its name is refused.
     for n in [1, 2] {
         let (q, other) = (q(n), q(3 - n));

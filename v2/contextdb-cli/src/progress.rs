@@ -8,16 +8,15 @@ pub struct Progress {
 }
 impl ReadProgressObserver for Progress {
     fn progress(&self, p: ReadProgress) {
-        if p.active_ms >= self.next.load(Ordering::Relaxed) {
-            self.next.store(
-                p.active_ms.saturating_add(self.threshold),
-                Ordering::Relaxed,
-            );
+        let active_ms = p.active.as_millis() as u64;
+        if active_ms >= self.next.load(Ordering::Relaxed) {
+            self.next
+                .store(active_ms.saturating_add(self.threshold), Ordering::Relaxed);
             self.output.notice(
                 "statement_progress",
                 &format!(
                     "statement_progress: {} ms, {} rows, {} bytes, {} work",
-                    p.active_ms, p.rows, p.bytes, p.work
+                    active_ms, p.rows, p.bytes, p.work
                 ),
             );
         }

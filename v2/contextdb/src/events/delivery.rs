@@ -6,11 +6,11 @@ use crate::store::{
 };
 use crate::types::{EventTypeTrigger, Kind, Principal, SinkError, SinkEvent, TxId, Value};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Included};
 
 type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
-type SinkEntry = Arc<(Reader, Box<Handler>, Reservation)>;
+/// A connected sink's reader, code and charge, and the generation its connection names.
+type SinkEntry = Arc<(Reader, Box<Handler>, Reservation, u64)>;
 /// Each sink's counters, with the count of its uncertain pending deliveries beside them.
 type Metrics = BTreeMap<String, (SinkMetrics, u64)>;
 #[derive(Default)]
@@ -18,10 +18,11 @@ pub(crate) struct Deliveries {
     pub(crate) callbacks: Mutex<BTreeMap<String, SinkEntry>>,
     pub(crate) active: Mutex<()>,
     pub(crate) counters: Mutex<BTreeMap<String, (SinkMetrics, Reservation, u64)>>,
-    /// Each schedule's last failure that ended no cycle, until it next runs.
-    pub(crate) failed: Mutex<BTreeMap<String, String>>,
+    /// The generation the next connection is given.
+    next: std::sync::atomic::AtomicU64,
 }
 impl Deliveries {
+    /// Connects `deliver` as the sink's code, replacing any, and returns its generation.
     pub(crate) fn register<F>(
         &self,
         (catalog, budget): (&Catalog, &Budget),
@@ -29,7 +30,7 @@ impl Deliveries {
         reader: &Reader,
         principal: Option<Principal>,
         deliver: F,
-    ) -> Result<()>
+    ) -> Result<u64>
     where
         F: Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync + 'static,
     {
@@ -46,8 +47,22 @@ impl Deliveries {
         let held = budget.reserve(bytes as u64, "sink registration")?;
         let mut reader = reader.clone();
         reader.principal = principal;
-        locked(&self.callbacks).insert(name.into(), Arc::new((reader, Box::new(deliver), held)));
-        Ok(())
+        let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry: SinkEntry = Arc::new((reader, Box::new(deliver), held, generation));
+        locked(&self.callbacks).insert(name.into(), entry);
+        Ok(generation)
+    }
+
+    /// Disconnects the sink's code if it is still the connection of `generation`; its queued
+    /// actions stay.
+    pub(crate) fn disconnect(&self, name: &str, generation: u64) {
+        let mut callbacks = locked(&self.callbacks);
+        if callbacks
+            .get(name)
+            .is_some_and(|entry| entry.3 == generation)
+        {
+            callbacks.remove(name);
+        }
     }
 }
 pub(crate) struct Delivery {
@@ -443,8 +458,7 @@ impl Deliveries {
         view: &View,
         catalog: &Catalog,
         budget: &Budget,
-        live: bool,
-        cron: &BTreeSet<String>,
+        (live, paused): (bool, bool),
     ) -> Result<crate::Owned<EventBusStatus>> {
         let (mut metrics, _metrics) = self.collected(budget, view, live)?;
         let held = catalog.answering(budget, 1)?;
@@ -480,8 +494,7 @@ impl Deliveries {
                 }),
                 EventDeclaration::Schedule(d) => status.schedules.push(ScheduleStatus {
                     name: d.name.clone(),
-                    callback_registered: live && cron.contains(&d.callback),
-                    last_error: locked(&self.failed).get(&d.name).cloned(),
+                    paused,
                 }),
                 _ => {}
             }

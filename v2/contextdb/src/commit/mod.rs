@@ -8,7 +8,8 @@ mod triggers;
 mod turn;
 pub(crate) use observers::active;
 pub use observers::{CommitEvent, SubscriptionMetrics};
-pub(crate) use triggers::{Bound, BoundHost, Triggers, fire, running, with_bound};
+pub use triggers::InSave;
+pub(crate) use triggers::{Triggers, fire, running, running_here, with_bound};
 pub(crate) use turn::{Draft, Turn};
 
 use crate::settings::{DiskLimit, MemoryLimit, StatementStatisticsLimit};
@@ -27,7 +28,7 @@ use crate::sql::{self, Effect, Plan};
 use crate::stage;
 use crate::store::{ChangeSet, Create, Read, Store, View, WrapStorage, maps, memory_floor};
 use crate::system::{self, Clock, locked};
-use crate::types::{Error, Maintenance, MaintenanceReport, Result, TxId, Value};
+use crate::types::{Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value};
 use crate::vector::{self, Tally};
 pub use plugin::{CommitSource, CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
@@ -88,6 +89,43 @@ pub struct DatabaseOpenOptions {
     /// when the full socket path in it exceeds 103 bytes, the writer uses a hashed address in the
     /// temporary directory instead.
     pub channel_dir: Option<PathBuf>,
+    /// The code of the store's triggers and schedules, given with [`Self::trigger`] and
+    /// [`Self::schedule`].
+    pub(crate) code: triggers::Code,
+}
+
+impl DatabaseOpenOptions {
+    /// Names the code the trigger `name` runs. The open is refused with
+    /// [`crate::Error::CallbackMissing`] while a stored trigger has no code, and so is a
+    /// `CREATE TRIGGER` whose code was not given here. Code given again replaces the earlier.
+    pub fn trigger<F>(&mut self, name: &str, code: F) -> &mut Self
+    where
+        F: Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync + 'static,
+    {
+        self.code.triggers.insert(name.into(), Arc::new(code));
+        self
+    }
+
+    /// Names the code that schedules declared with `TX (name)` run, as [`Self::trigger`] does
+    /// for a trigger.
+    pub fn schedule<F>(&mut self, name: &str, code: F) -> &mut Self
+    where
+        F: Fn(&InSave<'_>) -> Result<()> + Send + Sync + 'static,
+    {
+        self.code.schedules.insert(name.into(), Arc::new(code));
+        self
+    }
+
+    /// Opens without the store's code, for an administrative tool that does not own it, such
+    /// as `contextdb --write`. A stored trigger or schedule with no code does not refuse the
+    /// open. Schedules are paused: no due tick is run, advanced or marked missed. A write to a
+    /// table one of whose triggers has no code is refused when its statement is admitted, with
+    /// [`crate::Error::CallbackMissing`]. Other tables, `DROP TRIGGER` and `DROP SCHEDULE` work
+    /// as ever.
+    pub fn without_code(&mut self) -> &mut Self {
+        self.code.without = true;
+        self
+    }
 }
 
 /// The options a writable open of the store folder reads.
@@ -103,7 +141,7 @@ impl<'a> From<&'a DatabaseOpenOptions> for crate::store::WriteOpenOptions<'a> {
     }
 }
 
-/// Work performed since this store was opened; available only to an unnarrowed handle.
+/// Work performed since this store was opened; available only to the full handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkDone {
     /// Rows read, including maintenance's sealed or packed vectors.
@@ -125,7 +163,7 @@ pub(crate) struct Open {
     verify: query::Verify,
     plugin: Option<Arc<dyn DatabasePlugin>>,
     subscribers: observers::Subscribers,
-    pub(crate) deliveries: crate::events::Deliveries,
+    pub(crate) deliveries: Arc<crate::events::Deliveries>,
     pub(crate) triggers: Triggers,
     path: PathBuf,
     storage: Option<WrapStorage>,
@@ -151,6 +189,8 @@ pub(crate) struct Open {
     /// The highest number a transaction was given or a commit carries.
     numbered: Mutex<u64>,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
+    /// One count for each open transaction, beside this one.
+    transactions: Arc<()>,
     /// The last field, so that the view above is dropped before the folder is let go.
     pub(crate) store: Store,
 }
@@ -324,11 +364,16 @@ impl Open {
         &self.disk
     }
 
+    /// The transactions open on this store, `mem::forget`-ed ones included.
+    pub(crate) fn transactions_open(&self) -> usize {
+        Arc::strong_count(&self.transactions) - 1
+    }
+
     /// Opens the store in `path` for writing under `options`, with `verify` as its content
     /// check; its close hook runs first on every later let-go.
     pub(crate) fn start(
         path: &Path,
-        options: DatabaseOpenOptions,
+        mut options: DatabaseOpenOptions,
         verify: query::Verify,
     ) -> Result<Arc<Open>> {
         // The opening option is the session's ceiling, and the only one.
@@ -346,16 +391,22 @@ impl Open {
         let settings = crate::settings::load(|at| view.setting(at))?;
         // With none named, the limit is the one the store remembers, or the default.
         if options.memory_limit.is_none() {
-            let remembered = settings[MemoryLimit as usize].map(crate::settings::limit);
-            cache_limit = remembered.flatten();
-            let default = || Some(system::default_memory_limit(memory_floor()));
-            budget.set_limit(remembered.unwrap_or_else(default))?;
+            let remembered = settings[MemoryLimit as usize];
+            cache_limit = remembered.number();
+            budget.set_limit(crate::settings::applied(
+                MemoryLimit,
+                remembered,
+                memory_floor(),
+            ))?;
         }
-        let disk_started_under = options
-            .disk_limit
-            .or(settings[DiskLimit as usize].and_then(crate::settings::limit));
+        let disk_started_under = options.disk_limit.or(crate::settings::applied(
+            DiskLimit,
+            settings[DiskLimit as usize],
+            0,
+        ));
         store.disk_limit(disk_started_under);
         let catalog = Arc::new(Catalog::load(&view, &budget)?);
+        let triggers = Triggers::new(&budget, std::mem::take(&mut options.code), &catalog)?;
         let live = vector::Totals::load(&view, &catalog)?;
         let newest = Core {
             commit: view.commit(),
@@ -373,13 +424,13 @@ impl Open {
             plans,
             statements: Arc::new(Statements::new(
                 &budget,
-                settings[StatementStatisticsLimit as usize],
+                settings[StatementStatisticsLimit as usize].number(),
             )),
             verify,
             plugin: options.plugin,
             subscribers: Default::default(),
-            triggers: Triggers::new(&budget),
-            deliveries: crate::events::Deliveries::default(),
+            triggers,
+            deliveries: Default::default(),
             path: path.into(),
             storage: options.storage.clone(),
             live: Mutex::new(live),
@@ -388,6 +439,7 @@ impl Open {
             maintenance: options.maintenance,
             numbered: Mutex::new(newest.commit.0),
             cancelled: Default::default(),
+            transactions: Arc::default(),
             started_under: ceiling,
             disk_started_under,
             disk: Mutex::new(disk_started_under),

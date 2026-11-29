@@ -60,7 +60,11 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
     );
     // The versions the ALTER retires are gone to the history read when it returns (design 4,
     // S1 rule 3); the cycles after it give their room back.
-    let held = db.snapshot().unwrap();
+    let held = db
+        .read_session(Default::default())
+        .unwrap()
+        .into_one_moment()
+        .unwrap();
     let stored = |db: &Database| {
         let report = db.verify().unwrap();
         report
@@ -93,9 +97,7 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
     // A held snapshot still reads the row as it stood, the large value with it, after an UPDATE and the cycles.
     support::run(&db, "UPDATE plain SET n = 7 WHERE id = 1");
     support::maintenance(&db);
-    let read = db
-        .execute_at_snapshot("SELECT n, body FROM plain WHERE id = 1", &params! {}, &held)
-        .unwrap();
+    let read = support::run(&held, "SELECT n, body FROM plain WHERE id = 1");
     let body = support::large_text(support::Kind::Scattered, 1, 20_000);
     assert_eq!(
         read.rows(),

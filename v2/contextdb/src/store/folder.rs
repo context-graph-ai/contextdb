@@ -26,8 +26,10 @@ use crate::types::{Error, Result};
 
 use super::disk::Stored;
 use super::{Held, MapCover, Pins, StorageBackend, Store, WrapStorage, disk, locked};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 
 /// The store folder's link to the directory that holds the writer's channel.
 const CHANNEL: &str = "writer.channel";
@@ -242,6 +244,12 @@ impl DataFile {
     fn sound(&self) -> io::Result<&dyn StorageBackend> {
         sound(&self.1).map(|()| &*self.0)
     }
+
+    /// A write, sync or length that failed leaves the store failed until it is opened again,
+    /// as it leaves the storage library's handle.
+    fn failing<T>(&self, done: io::Result<T>) -> io::Result<T> {
+        done.inspect_err(|_| self.1.2.io.store(true, Ordering::Release))
+    }
 }
 
 pub(super) fn sound(maps: &MapCover) -> io::Result<()> {
@@ -253,7 +261,7 @@ pub(super) fn sound(maps: &MapCover) -> io::Result<()> {
 
 impl redb::StorageBackend for DataFile {
     fn len(&self) -> io::Result<u64> {
-        self.sound()?.len()
+        self.failing(self.sound()?.len())
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
@@ -284,11 +292,11 @@ impl redb::StorageBackend for DataFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        self.sound()?.sync_data()
+        self.failing(self.sound()?.sync_data())
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.sound()?.write(offset, data)
+        self.failing(self.sound()?.write(offset, data))
     }
 
     fn close(&self) -> io::Result<()> {
@@ -379,14 +387,98 @@ pub(super) fn kept(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// The stores this process holds or is taking for writing, by the device and file number of
+/// their `lock`, with the one condition variable every change of it wakes. Only the thread an
+/// entry names touches that store's operating-system lock.
+static HERE: Mutex<BTreeMap<(u64, u64), Local>> = Mutex::new(BTreeMap::new());
+static CHANGED: Condvar = Condvar::new();
+
+/// What a thread of this process is doing with one store's writer lock.
+enum Local {
+    /// Waiting for it, behind a writer in another process.
+    Trying(ThreadId),
+    /// Holding it; `admitting` is the opening thread until its open has returned.
+    Holding { admitting: Option<ThreadId> },
+}
+
+/// This process's entry for one store, removed when dropped; held by the store after its lock
+/// files, so the store never reads as free while the lock is still held.
+pub(super) struct Here((u64, u64));
+
+impl Here {
+    fn set(&self, local: Local) {
+        locked(&HERE).insert(self.0, local);
+        CHANGED.notify_all();
+    }
+
+    /// The open has returned: a later open from its thread is refused as any other here is.
+    pub(super) fn admitted(&self) {
+        self.set(Local::Holding { admitting: None });
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        locked(&HERE).remove(&self.0);
+        CHANGED.notify_all();
+    }
+}
+
+/// This process's entry for the store whose `lock` is open as `lock`, once no other thread of
+/// it holds the store or waits for it. The map is never held across a wait for the
+/// operating-system lock or a read of the clock.
+fn here(
+    lock: &File,
+    folder: &Path,
+    options: &WriteOpenOptions,
+    clock: &dyn Clock,
+) -> io::Result<Result<Here>> {
+    let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
+    let me = std::thread::current().id();
+    let path = || folder.to_path_buf();
+    let waits = options.deadline.is_some() || options.cancel.is_some();
+    loop {
+        let mut map = locked(&HERE);
+        match map.get(&id) {
+            None => {
+                map.insert(id, Local::Trying(me));
+                return Ok(Ok(Here(id)));
+            }
+            // Host code run by this thread's own open, or an open with nothing to wait with.
+            Some(Local::Holding { admitting }) if *admitting == Some(me) || !waits => {
+                return Ok(Err(Error::DatabaseOpenInThisProcess { path: path() }));
+            }
+            // Host code run by this thread's own wait behind another process's writer.
+            Some(Local::Trying(on)) if *on == me => {
+                return Ok(Err(Error::DatabaseLocked { path: path() }));
+            }
+            Some(_) => drop(system::wait_at_most(&CHANGED, map, SLICE)),
+        }
+        if options.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(Err(Error::OpenCancelled { path: path() }));
+        }
+        if options.deadline.is_some_and(|at| clock.now() >= at) {
+            return Ok(Err(Error::DatabaseLocked { path: path() }));
+        }
+    }
+}
+
+/// How long a wait behind another thread of this process sleeps before it looks at its cancel
+/// and its deadline again.
+const SLICE: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// Waits once for ownership, then marks the writer until it passes the readers gate.
 fn take_lock(
     dir: &Folder,
     folder: &Path,
     options: &WriteOpenOptions,
     clock: &dyn Clock,
-) -> io::Result<Result<(Locked, Locked)>> {
+) -> io::Result<Result<(Locked, Locked, Here)>> {
     let lock = dir.open("lock".as_ref(), Opening::Kept)?;
+    let here = match here(&lock, folder, options, clock)? {
+        Ok(here) => here,
+        Err(refused) => return Ok(Err(refused)),
+    };
     let mut held = Vec::new();
     let mut waiting = None;
     match system::create_dir_in(&dir.0, "readers".as_ref()) {
@@ -419,6 +511,10 @@ fn take_lock(
         }
         held.push(Locked::taken(file));
         if waiting.is_none() {
+            let me = std::thread::current().id();
+            here.set(Local::Holding {
+                admitting: Some(me),
+            });
             let mut lock: &File = held.last().expect("ownership");
             lock.set_len(0)?;
             lock.write_all(std::process::id().to_string().as_bytes())?;
@@ -430,7 +526,7 @@ fn take_lock(
     look_through(gate, dir.1, system::now_millis(clock))?;
     held.pop(); // Release the reader gate after cleanup.
     let lock = held.pop().expect("ownership");
-    Ok(Ok((lock, waiting.expect("writer admission mark"))))
+    Ok(Ok((lock, waiting.expect("writer admission mark"), here)))
 }
 
 /// Admission at reader open waits only for an owning writer to pass the readers gate.
@@ -652,9 +748,13 @@ fn writing_in(
 ) -> Result<Store> {
     let failed = |e| disk::failed(folder, "open", e);
     let mut cache = budget.reserve(bytes, super::CACHE_NEEDED)?;
-    let maps: MapCover = Arc::new((Mutex::new(cache.passing()), Default::default()));
+    let maps: MapCover = Arc::new((
+        Mutex::new(cache.passing()),
+        Default::default(),
+        Default::default(),
+    ));
     let clock = options.clock.cloned().unwrap_or_else(system::machine_clock);
-    let (lock, waiting) = take_lock(&dir, folder, options, &*clock).map_err(failed)??;
+    let (lock, waiting, here) = take_lock(&dir, folder, options, &*clock).map_err(failed)??;
     drop(waiting);
     let (open, own) = (|name: &str, how| dir.open(name.as_ref(), how), dir.1);
     let opened = (|| -> Stored<_> {
@@ -695,6 +795,7 @@ fn writing_in(
         data,
         pins,
         _locks,
+        here,
         created,
         marks: Default::default(),
         surplus: Default::default(),

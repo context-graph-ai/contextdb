@@ -4,7 +4,7 @@
 
 mod support;
 
-use contextdb::{Database, Error, TxId, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, Error, TxId, Value, params};
 use support::Run;
 
 const LEDGER: &str = "CREATE TABLE ledger (id INTEGER PRIMARY KEY, at TXID, note TEXT)";
@@ -15,6 +15,11 @@ fn stamp(on: &impl Run, id: i64, at: TxId) -> contextdb::Result<contextdb::Query
         "INSERT INTO ledger (id, at) VALUES ($id, $at)",
         &params! { "id" => id, "at" => Value::TxId(at) },
     )
+}
+
+/// A position as a host reads one back from JSON: its bare number, which the engine checks.
+fn from_json(n: u64) -> TxId {
+    contextdb::serde_json::from_str(&n.to_string()).expect("a position is its bare number")
 }
 
 /// The stamp of ledger row `id`.
@@ -29,7 +34,12 @@ fn stamp_of(on: &impl Run, id: i64) -> Value {
 #[test]
 fn a_txid_column_holds_its_transactions_number_and_a_commit_is_never_numbered_below_it() {
     let folder = support::folder("transaction-numbers");
-    let db = support::open(&folder);
+    let open = || {
+        let mut options = DatabaseOpenOptions::default();
+        options.schedule("tidy", |_| Ok(()));
+        support::open_with(&folder, options).expect("open the store for writing")
+    };
+    let db = open();
     support::run(&db, LEDGER);
     support::run(&db, "CREATE INDEX ledger_at ON ledger (at)");
     let newest = support::watermark(&db);
@@ -67,8 +77,8 @@ fn a_txid_column_holds_its_transactions_number_and_a_commit_is_never_numbered_be
     slow.commit().expect("commit the slow transaction");
     let overtaken = support::watermark(&db);
     assert_eq!(
-        overtaken,
-        TxId(quick_id.0 + 1),
+        overtaken.get(),
+        quick_id.get() + 1,
         "an overtaken commit takes the next number after the newest"
     );
     // The row keeps the number its transaction had, which is below the commit's number.
@@ -93,9 +103,7 @@ fn a_txid_column_holds_its_transactions_number_and_a_commit_is_never_numbered_be
     assert_eq!(support::watermark(&db), next_id);
     // A read, and a cycle whose one schedule is not due yet, take no number.
     support::run(&db, "CREATE SCHEDULE later EVERY '1 hour' TX (tidy)");
-    db.register_cron_callback("tidy", |_| Ok(()))
-        .expect("register");
-    let begun = || db.transaction().expect("begin").id().0;
+    let begun = || db.transaction().expect("begin").id().get();
     let a = begun();
     support::rows(&db, "SELECT id FROM ledger");
     let b = begun();
@@ -115,7 +123,7 @@ fn a_txid_column_holds_its_transactions_number_and_a_commit_is_never_numbered_be
     assert_eq!(found.rows(), [[Value::Int64(4)]]);
     assert_eq!(found.rows_examined(), 1);
     support::close(db);
-    let db = support::open(&folder);
+    let db = open();
     assert_eq!(stamped(&db, next_id).rows(), [[Value::Int64(6)]]);
     assert_eq!(stamp_of(&db, 5), Value::TxId(quick_id));
     // Numbers go on rising from the newest commit.
@@ -133,18 +141,21 @@ fn a_stamp_above_the_transactions_own_number_and_a_stamp_written_as_a_number_are
     let out_of_range =
         |outcome: contextdb::Result<contextdb::QueryResult>, wrote: u64| match outcome {
             Err(Error::TxIdOutOfRange { value, max }) => {
-                assert_eq!((value, max), (wrote, own.0));
+                assert_eq!((value, max), (wrote, own.get()));
             }
-            other => panic!("a stamp of {wrote} in transaction {} gave {other:?}", own.0),
+            other => panic!(
+                "a stamp of {wrote} in transaction {} gave {other:?}",
+                own.get()
+            ),
         };
-    out_of_range(stamp(&tx, 2, TxId(own.0 + 1)), own.0 + 1);
-    out_of_range(stamp(&tx, 2, TxId(u64::MAX)), u64::MAX);
+    out_of_range(stamp(&tx, 2, from_json(own.get() + 1)), own.get() + 1);
+    out_of_range(stamp(&tx, 2, from_json(u64::MAX)), u64::MAX);
     out_of_range(
         tx.execute(
             "UPDATE ledger SET at = $at WHERE id = 1",
-            &params! { "at" => Value::TxId(TxId(own.0 + 7)) },
+            &params! { "at" => Value::TxId(from_json(own.get() + 7)) },
         ),
-        own.0 + 7,
+        own.get() + 7,
     );
 
     // SQL has no way to write a transaction's number: a number and a text are of another type.
@@ -168,7 +179,7 @@ fn a_stamp_above_the_transactions_own_number_and_a_stamp_written_as_a_number_are
     tx.commit().expect("commit");
 
     // A statement on the writer has a number of its own, and is held to it the same way.
-    match stamp(&db, 4, TxId(u64::MAX)) {
+    match stamp(&db, 4, from_json(u64::MAX)) {
         Err(Error::TxIdOutOfRange { value, .. }) => assert_eq!(value, u64::MAX),
         other => panic!("a stamp of the largest number on the writer gave {other:?}"),
     }
@@ -231,7 +242,7 @@ fn a_position_and_a_row_of_every_kind_of_value_survive_json() {
         serde_json::{self, json},
     };
     assert_eq!(
-        serde_json::to_string(&TxId(7)).unwrap(),
+        serde_json::to_string(&from_json(7)).unwrap(),
         "7",
         "a position is its bare number"
     );
@@ -245,7 +256,7 @@ fn a_position_and_a_row_of_every_kind_of_value_survive_json() {
         Value::Timestamp(5),
         Value::Json(json!({"k": [1, null]})),
         Value::Vector(vec![0.5, 1.0]),
-        Value::TxId(TxId(7)),
+        Value::TxId(from_json(7)),
     ];
     let text = serde_json::to_string(&row).unwrap();
     assert_eq!(

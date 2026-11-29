@@ -506,7 +506,7 @@ fn auto_over_a_partition_behind_its_writes_is_held_to_the_exact_work_and_refused
         let auto = support::by_mode(filter, "AUTO", 10);
         let within = |work| {
             db.read_session(contextdb::ReadLimits {
-                work,
+                work: Some(work),
                 ..Default::default()
             })
         };
@@ -665,7 +665,7 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
             "the rows read before the damage plus EXACT's: AUTO {auto:?}, EXACT {exact:?}"
         );
         let limits = contextdb::ReadLimits {
-            work: work_before_damage + exact.rows_examined() + exact.distance_evaluations(),
+            work: Some(work_before_damage + exact.rows_examined() + exact.distance_evaluations()),
             ..Default::default()
         };
         let bounded = db.read_session(limits).unwrap();
@@ -937,9 +937,9 @@ fn growing_one_context_leaves_anothers_filtered_find_unchanged() {
         let same = asked() == before;
         assert!(same, "{index}: A's rows, work and route whatever B holds");
         // Keys named are read directly: B's row one more, no row or a row hidden from us nothing.
-        let keys = |on: &contextdb::Database, more: &str| {
+        let keys = |on: &dyn support::Run, more: &str| {
             let sql = support::by_mode(Some(&format!("{filter} AND id IN (7{more})")), "", 50);
-            let found = support::answer(on, &sql, &query);
+            let found = support::answer(&on, &sql, &query);
             (found.rows().to_vec(), work(&found))
         };
         let alone = keys(&db, "");

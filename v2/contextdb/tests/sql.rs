@@ -81,7 +81,21 @@ fn failures_of(folder: &Path, name: &str, source: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(&path).unwrap();
     let store = support::folder(&format!("sql-{name}"));
     std::fs::copy(source.join("data"), store.join("data")).expect("copy the empty store");
-    let db = support::open(&store);
+    // The code of every trigger and schedule the scripts declare, which does nothing.
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    for name in [
+        "on_note",
+        "on_note_edit",
+        "on_nothing",
+        "on_delete",
+        "on_delete_sync",
+    ] {
+        options.trigger(name, |_, _| Ok(()));
+    }
+    for name in ["tidy", "sweep", "check"] {
+        options.schedule(name, |_| Ok(()));
+    }
+    let db = support::open_with(&store, options).expect("open the store for writing");
     let mut lines = text.lines().peekable();
     let (mut line_number, mut begins) = (0, 0);
     let mut rewritten = String::new();
@@ -190,6 +204,6 @@ fn cell(value: &Value) -> String {
         Value::Timestamp(value) => format!("Timestamp({value})"),
         Value::Json(value) => value.to_string(),
         Value::Vector(value) => format!("{value:?}"),
-        Value::TxId(value) => format!("TxId({})", value.0),
+        Value::TxId(value) => format!("TxId({})", value.get()),
     }
 }

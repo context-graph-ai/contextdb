@@ -131,8 +131,8 @@ impl CursorRows {
                 self.pending = Some((row, charge));
                 return Ok(false);
             }
-            limit("cursor_page_bytes", charge, bytes)?;
-            limit("cursor_page_rows", page.len() as u64 + 1, rows)?;
+            limit("cursor_page_bytes", charge, Some(bytes))?;
+            limit("cursor_page_rows", page.len() as u64 + 1, Some(rows))?;
             work.result_row(charge)?;
             published += charge;
             held.room(&mut page, usize::MAX)?;
@@ -168,13 +168,13 @@ impl QueryResult {
             if count > 0 && published + charge > bytes {
                 break;
             }
-            limit("cursor_page_bytes", charge, bytes)?;
+            limit("cursor_page_bytes", charge, Some(bytes))?;
             work.result_row(charge)?;
             published += charge;
             count += 1;
         }
         if rows == 0 && !self.rows.is_empty() {
-            limit("cursor_page_rows", 1, rows)?;
+            limit("cursor_page_rows", 1, Some(rows))?;
         }
         let copied = columns_bytes(self.columns.len(), self.columns.iter().map(String::len))
             + (count * size_of::<Vec<Value>>()) as u64;

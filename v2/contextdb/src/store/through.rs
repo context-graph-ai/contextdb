@@ -110,7 +110,6 @@ impl ChangeSet {
         let moment = Moment::open(
             Tables::Write(&write, first),
             first.folder.clone(),
-            None,
             first._pin.clone(),
         );
         let moment = moment.map_err(|e| disk::failed(self.first().folder(), "put", e))?;
@@ -118,6 +117,7 @@ impl ChangeSet {
             View {
                 moment: Arc::new(moment),
                 read: None,
+                hold: None,
             },
             Some(write),
         );
@@ -304,7 +304,7 @@ impl Read for ChangeSet {
     fn committed(&self) -> &View {
         &self.base
     }
-    fn setting(&self, at: usize) -> Result<Option<u64>> {
+    fn setting(&self, at: usize) -> Result<crate::settings::Declared> {
         self.base.setting(at)
     }
     fn valid(&self) -> Result<()> {

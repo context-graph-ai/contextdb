@@ -1,7 +1,7 @@
 //! What an open store does for its handles.
 
 use super::*;
-use crate::settings::{MemoryLimit, Setting, StatementStatisticsLimit};
+use crate::settings::{Declared, MemoryLimit, Setting, StatementStatisticsLimit};
 
 impl Staged {
     /// Keeps a declaration, with `catalog` the tables after it, once its answer, the indexes it
@@ -77,27 +77,30 @@ impl Open {
             if self.maintenance == Maintenance::Caller {
                 return Err(refused("free space is being found; run maintenance"));
             }
-            let r = locked(&self.last_cycle).unwrap_or_default();
+            let r = locked(&self.last_cycle).clone().unwrap_or_default();
             let n = |field: Option<u64>| field.unwrap_or(0);
+            let stuck = || {
+                refused(match r {
+                    _ if self.store.readers_hold() => crate::store::READERS,
+                    _ if r.memory_refused == Some(true) => {
+                        "maintenance was refused memory and could free no space; raise the memory limit"
+                    }
+                    _ => "nothing is left to give back; raise the disk limit or remove data",
+                })
+            };
             if waited
                 && r.recovery_advanced != Some(true)
                 && r.removal_advanced != Some(true)
                 && r.compaction_advanced != Some(true)
                 && n(r.removed_records) + n(r.expired_rows) == 0
             {
-                return Err(refused(match r {
-                    _ if self.store.readers_hold() => crate::store::READERS,
-                    _ if r.memory_refused == Some(true) => {
-                        "maintenance was refused memory and could free no space; raise the memory limit"
-                    }
-                    _ => "nothing is left to give back; raise the disk limit or remove data",
-                }));
+                return Err(stuck());
             }
             let generation = self.signal.generation();
             drop(held);
             self.signal.wake();
             if !self.signal.wait_progress(generation) {
-                return Err(Error::DatabaseClosed);
+                return Err(stuck());
             }
             waited = true;
         }
@@ -107,7 +110,11 @@ impl Open {
         let mut staged = self.begin()?;
         (staged.number, staged.source) = (self.number(), CommitSource::User);
         staged.reader = reader.clone();
-        Ok(turn::Draft(self.this.clone(), staged))
+        Ok(turn::Draft(
+            self.this.clone(),
+            staged,
+            self.transactions.clone(),
+        ))
     }
 
     /// The next transaction's number: one past every number given out and every commit.
@@ -145,13 +152,7 @@ impl Open {
         generation: u64,
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
     ) -> Result<QueryResult> {
-        let limits = crate::query::ReadLimits {
-            result_rows: u64::MAX,
-            result_bytes: u64::MAX,
-            work: u64::MAX,
-            active_ms: u64::MAX,
-            ..Default::default()
-        };
+        let limits = crate::query::ReadLimits::unlimited();
         let mut counted =
             query::Work::new(&limits, &*self.clock, &self.cancelled, (None, self.verify))
                 .since(generation);
@@ -194,6 +195,9 @@ impl Open {
                 if staged.kind == Staging::Rows {
                     return Err(Error::MixedSchemaAndRowWrite);
                 }
+                if let Plan::DeclareEvent(event) = &plan {
+                    self.triggers.declares(event)?;
+                }
                 schema::named(&mut plan, &staged.catalog)?;
                 let (catalog, dropped) = Self::declare(
                     &plan,
@@ -224,7 +228,7 @@ impl Open {
                 };
                 // A callback's statement is staged in memory, over the rows its commit wrote.
                 let part: stage::Part = &part;
-                let ready = |catalog: &Catalog, table: &str| self.triggers.ready(catalog, table);
+                let admit = |catalog: &Catalog, table: &str| self.triggers.admit(catalog, table);
                 let given = stage::Given {
                     part: (!self.triggers.firing_here()).then_some(part),
                     params,
@@ -235,7 +239,7 @@ impl Open {
                     now,
                     number: staged.number,
                     examined: Some((&counted.examined, Some(counted))),
-                    ready: Some(&ready),
+                    absent: self.triggers.without_code.then_some(&admit),
                 };
                 let applied = stage::apply(&plan, &given, changes, partitions);
                 if applied.is_ok() && !changes.is_empty() {
@@ -374,7 +378,7 @@ impl Open {
     }
 
     /// Every setter validates, stages and commits its row; a refused commit leaves live values intact.
-    pub(crate) fn set(&self, at: Setting, n: u64) -> Result<()> {
+    pub(crate) fn set(&self, at: Setting, n: Declared) -> Result<()> {
         let mut staged = self.turn()?.begin()?;
         crate::settings::check(
             at,

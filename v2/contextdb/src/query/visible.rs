@@ -14,27 +14,30 @@ use crate::store::Read;
 use crate::types::{ContextId, Error, Principal, Result, ScopeLabel, Uuid, Value};
 
 /// Who is asking. Each rule a reader declares narrows what it is shown; `None` declares
-/// nothing for that rule.
+/// nothing for that rule. Administrative authority is its own bit, never read from the rules:
+/// a narrowed handle that declares none of them still sees every row and is no administrator.
 #[derive(Clone)]
 pub(crate) struct Reader {
     pub contexts: Option<Arc<BTreeSet<ContextId>>>,
     pub scope_labels: Option<Arc<BTreeSet<ScopeLabel>>>,
     pub principal: Option<Arc<Principal>>,
+    pub admin: bool,
 }
 
 impl Reader {
-    /// The reader that declares nothing and sees everything.
+    /// The reader that declares nothing, sees everything and administers the store.
     pub(crate) fn admin() -> Reader {
         Reader {
             contexts: None,
             scope_labels: None,
             principal: None,
+            admin: true,
         }
     }
 
-    /// True for a reader that declares nothing.
+    /// True for the store's administrator.
     pub(crate) fn is_admin(&self) -> bool {
-        self.contexts.is_none() && self.scope_labels.is_none() && self.principal.is_none()
+        self.admin
     }
 }
 
@@ -81,8 +84,10 @@ impl<'a> Visible<'a> {
     ) -> Result<Visible<'a>> {
         let cover = reservation.passing();
         let mut acl = None;
+        // A reader that declares no rule sees every row, administrator or not.
+        let declares = reader.contexts.is_some() || reader.scope_labels.is_some();
         if let Some((column, from, access)) = &table.rules.acl
-            && !reader.is_admin()
+            && (declares || reader.principal.is_some())
         {
             let (kind, name) = match reader.principal.as_deref() {
                 Some(Principal::Agent(name)) => ("Agent", name.as_str()),

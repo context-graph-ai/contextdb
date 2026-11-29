@@ -562,7 +562,7 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         DatabaseOpenOptions::default(),
         support::reader_options(None),
     );
-    (write.memory_limit, read.limits.memory) = (Some(MIB), MIB as u64);
+    (write.memory_limit, read.limits.memory) = (Some(MIB), Some(MIB as u64));
     let refusals = [
         ("writing", support::open_with(&folder, write).err()),
         (

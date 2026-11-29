@@ -84,11 +84,13 @@ fn main() -> contextdb::Result<()> {
 }
 ```
 
-It prints `buy oat milk: 0.006` and then `call the plumber: 1.000`. Call `db.close()?` when you
-are done, as the later programs do: it lets the store go at once, and every later call on the
-handle that can fail returns `DatabaseClosed` (see Refusals for the infallible
-trigger-inspection calls that panic instead).
-<!-- enforced by: every_writer_read_call_refuses_a_closed_handle -->
+It prints `buy oat milk: 0.006` and then `call the plumber: 1.000`. Call `db.close()` when you
+are done, as the later programs do: it takes the handle and lets the store go at once. Closing is
+optional; dropping the last handle does the same and ignores the result. While another clone or
+an open transaction still holds the store, or when called from code the store runs, `close`
+closes nothing and gives the handle back in `CloseError::StillHeld`; a failure of the drive or
+the close hook is `CloseError::Failed`.
+<!-- enforced by: the_last_close_returns_the_first_failure_and_closes_the_file -->
 
 Maintenance runs automatically by default; a host choosing `Maintenance::Caller` calls
 `db.run_maintenance_cycle()?` as its report directs (see Maintenance under Vector search);
@@ -98,9 +100,15 @@ poll interval is 60,000 milliseconds, persisted with `SET MAINTENANCE_POLL_INTER
 inspected with `SHOW MAINTENANCE_POLL_INTERVAL`. A due vector build also wakes the worker.
 Timer and caller cycles seal partial vector tails; a vector wake advances builds and expiry
 without sealing those tails. Expiry is asynchronous: a due row stays readable until removed.
-Closing stops and joins the worker; it does not request a final cycle. The CLI has no
-maintenance command, so a short piped write is not a way to drive expiry. Keep a writing
-host open for automatic maintenance, or call `run_maintenance_cycle` in an embedded host.
+A cycle that fails or panics keeps the commits it made: `last_maintenance_cycle()` gives its
+counts with `failure` saying why (a panic is `MaintenanceFailed`), a writer waiting on
+maintenance is woken, and the worker tries again after one poll interval, or at once when
+woken; a caller-driven cycle returns the error.
+<!-- enforced by: a_failed_maintenance_turn_is_published_and_retried_from_committed_work -->
+Closing stops and joins the worker; it does not request a final cycle. In the shell,
+`.maintenance run` runs one cycle, and a piped `--write` run, whose maintenance is the caller's
+unless `--maintenance engine` is given, runs one before it closes. Keep a writing host open for
+automatic maintenance, or call `run_maintenance_cycle` in an embedded host.
 
 This page is also the crate's documentation, and the documentation tests compile this program as it is written here.
 Rust 1.89 or newer; Linux and macOS. Licence: Apache-2.0. It is developed in the open at
@@ -442,9 +450,10 @@ refused at once for a type, `NOT NULL`, a key too long, a taken key or `UNIQUE` 
 reference, a guarded row and a clash with another commit are refused by `commit`, which
 writes nothing and ends the transaction.
 
-A refused growth writes nothing and leaves the store usable; a failed write or sync makes the
-handle refuse every call, and after closing and reopening, the store shows the state before
-or after that commit.
+A refused growth writes nothing and leaves the store usable; a failed write or sync, or a write to
+the file that panicked part way, makes the handle refuse every call that reads or writes the store (the
+panic with `StoreCorrupted`, "a commit did not finish; reopen the store to recover"), and after
+closing and reopening, the store shows the state before or after that commit.
 
 Two open transactions that take the same key, the same `UNIQUE` value, or change the same row do
 not wait for each other: the first to commit wins, and the other's `commit` is refused. The
@@ -514,7 +523,7 @@ fn main() -> contextdb::Result<()> {
 
     let found = db.execute("SELECT id, owner FROM accounts ORDER BY id", &params! {})?;
     println!("{} rows", found.rows().len());
-    db.close()
+    db.close().map_err(contextdb::CloseError::into_error)
 }
 ```
 
@@ -533,8 +542,10 @@ fourth: conditional update conflict: 1 staged update(s) no longer matched at com
   statement that would mix them is refused (`MixedSchemaAndRowWrite`), in either order, and the
   transaction goes on. Its declarations commit together and take hold when it commits.
 - `Transaction::id()` is the transaction's number, taken when it begins and above every commit
-  there is. A `TXID` column holds such a number, bound as `Value::TxId`; SQL has no `TXID`
-  literal, and a number above the transaction's own is refused (`TxIdOutOfRange`). The commit
+  there is, and `TxId::get()` gives the number. Only the engine makes a `TxId`; one read back
+  from JSON is not proof the store issued it. A `TXID` column holds such a number, bound as
+  `Value::TxId`; SQL has no `TXID` literal, and a number above the transaction's own is refused
+  (`TxIdOutOfRange`). The commit
   carries the transaction's number, or the next after the newest commit when another commit
   overtook it.
 - `Transaction::guard_row_conditions(table, key_column, &key, &[(column, value)])` answers
@@ -553,42 +564,47 @@ cannot also write rows.
 Event types, sinks, routes and schedules are persisted declarations.
 `Database::declared_events()` lists triggers, event types, sinks and routes after reopen;
 it does not return schedules in this version. Routes queue durable actions with the row
-transaction; maintenance delivers them after commit through the handler registered with
-`register_sink(name, principal, deliver)`. An action without a handler stays pending. Callback
-and webhook sinks both use the registered host handler; the host handles HTTP for a webhook URL.
+transaction; maintenance delivers them after commit through the code connected with
+`connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
+returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the
+connection leaves it connected. An action without connected code stays pending. Callback and
+webhook sinks both use the connected host code; the host handles HTTP for a webhook URL.
 The maintenance report counts confirmed deliveries. The shell registers no host callbacks.
 `DROP TRIGGER`, `DROP ROUTE` and `DROP SCHEDULE` accept `IF EXISTS`;
 `DROP TRIGGER ... ON table` checks that the trigger belongs to that table. A schedule declared
 again under the same name replaces its declaration and resets its first due time.
 <!-- enforced by: declared_events_and_a_create_tables_table_are_read_from_the_store, every_script_gives_its_expected_output -->
 
-Declare `CREATE TRIGGER name ON table WHEN INSERT` (or `UPDATE`) and register its host
-handler with `register_transactional_trigger_callback(name, callback)`. The callback receives
-`(&Database, &TriggerContext)` and writes through that handle inside the firing transaction,
-with its reader's permissions. Callbacks run before final constraint validation, may supply
-referenced parents, and cascade through `trigger_cascade_depth_cap()` (16); an error, panic,
-missing handler or deeper cascade refuses the complete commit. Persisted triggers need their
-callbacks registered again after reopen; `TriggerCallbackMissing` otherwise aborts a firing
-commit. Callback failure kinds are `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`
-for a panic, or the error the callback returned. The handle permits SQL only,
-on the callback thread during dispatch; `SET MEMORY_LIMIT` and control calls are refused.
-`complete_initialization()` checks every declared trigger has a callback; `declared_events()?.triggers`
-and `registered_trigger_callbacks()` inspect declarations and registrations. These callbacks
-prepare database rows; external notifications must wait for durable commit.
+Declare `CREATE TRIGGER name ON table WHEN INSERT` (or `UPDATE`) and name its code when the
+store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The code receives
+`(&InSave, &TriggerContext)` and writes through `InSave::execute` inside the firing transaction,
+with the writing handle's permissions. It runs before final constraint validation, may supply
+referenced parents, and cascades through `Database::TRIGGER_CASCADE_DEPTH_CAP` (16); an error,
+panic or deeper cascade refuses the complete commit. An open of a store with a trigger whose code
+it was not given is refused with `CallbackMissing`, and so is a `CREATE TRIGGER` whose code was
+not given. Failure kinds are `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed` for a panic,
+or the error the code returned. `InSave` permits SQL only, is neither `Send` nor `Sync`, and
+lives only for the call; `SET MEMORY_LIMIT` and control calls are refused.
+`declared_events()?.triggers` lists the declarations. Trigger code prepares database rows;
+external notifications must wait for durable commit.
 <!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it -->
 
-For `CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)`, register
-`register_cron_callback("advance", callback)`, where the callback is
-`Fn(&Database) -> Result<()> + Send + Sync + 'static`. It writes through the supplied
-transaction-bound handle. Declaring schedules and registering callbacks require an unnarrowed
-handle; any handle may drive their maintenance cycle. Each successful callback's rows, pending
-route actions and next due time commit together. Failed or missing callbacks discard their
-writes, consume the tick and return an error through the maintenance cycle. Due-time progress
-survives reopen and does not invalidate an unrelated open row transaction.
+For `CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)`, name its code at open with
+`DatabaseOpenOptions::schedule("advance", code)`, where the code is
+`Fn(&InSave) -> Result<()> + Send + Sync + 'static`. It writes through the `InSave` it is
+handed. Declaring schedules requires a full handle. Each successful run's rows, pending route
+actions and next due time commit together. A failed run discards its writes, consumes the tick
+and returns an error through the maintenance cycle. Due-time progress survives reopen and does
+not invalidate an unrelated open row transaction.
 
 The default `skip-and-audit` policy runs once for the ticks due. `catch-up` runs each tick in its
 `WITHIN n SECONDS` window; an omitted window is zero seconds. `fail-loud` consumes multiple due
-ticks and returns `MissedTicksExceeded`. Register callbacks again after reopening the store.
+ticks and returns `MissedTicksExceeded`.
+
+`DatabaseOpenOptions::without_code()` opens for an administrative tool that does not own the
+store's code, as `contextdb --write` does: no saved trigger or schedule refuses the open, its
+schedules are paused, with no due tick run, advanced or marked missed, and a write to a table
+with a trigger is refused at its statement with `CallbackMissing`.
 <!-- enforced by: a_schedule_runs_its_callback_on_any_handle -->
 
 A host installs `Arc<dyn DatabasePlugin>` in `DatabaseOpenOptions::plugin` (`Some(plugin)`);
@@ -597,11 +613,11 @@ same change set the trigger callbacks prepared and may refuse it before final va
 `ChangeSet::is_empty()` inspects that set; its storage mutators stay private. `commit_failed`
 receives the original refusal. `post_commit` runs after the disk confirms and the commit lock
 is released; a notification panic cannot turn durable success into a refusal. Hooks cannot
-reenter the same database: control calls return `CallbackActive`. `on_open` and `on_close`
-follow the shared open's lifetime, so closing one scoped handle does not close its host plug-in;
-implicit final close ignores the close hook's result. `on_query`, `post_query` and `on_ddl`
+reenter the same database: its calls return `CallbackReentry`. `on_open` and `on_close`
+follow the shared open's lifetime: `on_close` runs once, when the last handle lets the store
+go, and a drop ignores its result. `on_query`, `post_query` and `on_ddl`
 observe submitted statements; the declaration hook takes their SQL text. `plugin_health()`
-and `plugin_describe()` return the host's health and description and panic on a closed handle.
+and `plugin_describe()` return the host's health and description.
 
 `db.subscribe()?` returns `std::sync::mpsc::Receiver<CommitEvent>` with capacity 1,024;
 `db.subscribe_with_capacity(n)?` chooses its capacity (zero means one). Each event has `source`
@@ -611,11 +627,13 @@ channel or exhausted notification budget drops the notification and never blocks
 Receivers should use it to wake and re-query, rather than as a durable event log. A queued
 event retains its memory charge until dropped; disconnected channels are removed on publication.
 
-`event_bus_status()?` lists declared event types, routes and sinks, whether each sink has a
-registered handler, and its counters. `sink_metrics(name)?` returns that sink's confirmed
+`event_bus_status()?` lists declared event types, routes and sinks, whether each sink has
+connected code (`callback_registered`), and its counters. Its `live` is true when the counts are the running
+writer's: on a writer handle, or on a session opened through a writer that is still open; it is
+false when they are read from the store. `sink_metrics(name)?` returns that sink's confirmed
 outcome counters for this open and its committed pending depth; pending actions remain visible
-after reopen. The two reports and the two subscription calls require an unnarrowed handle:
-otherwise they return `AdminRequired` naming the call, before reading store-wide activity.
+after reopen. The two reports and the two subscription calls are the full handle's; a
+`ScopedDatabase` has none of them. Each schedule's status says whether it is `paused`.
 <!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
 
 ## Who may see and write a row
@@ -623,11 +641,13 @@ otherwise they return `AdminRequired` naming the call, before reading store-wide
 A handle made with `Database::scoped_with_constraints(contexts, scope_labels, principal)` (or
 `scoped_with_contexts(contexts)`) shares the open store and sees, and may write, only the rows
 those three allow; `None` declares nothing for that rule; labels are built with
-`ScopeLabel::new("a")`. A handle with no narrowing (`Database::open`, or
-`scoped_with_constraints(None, None, None)`) sees every row and is the only one that may run
-`CREATE`, `ALTER`, `DROP`, `SET MEMORY_LIMIT` and the two `SHOW VECTOR_*` statements;
-`set_memory_limit` is refused as `SET MEMORY_LIMIT` is. A narrowed handle may drive
-`run_maintenance_cycle`: it maintains the whole store and withholds every report count as `None`. A handle made from a
+`ScopeLabel::new("a")`. Such a handle is a `ScopedDatabase`, which is never
+administrative: only the full handle `Database::open` gives may run `CREATE`, `ALTER`, `DROP`,
+`SET MEMORY_LIMIT` and the two `SHOW VECTOR_*` statements, and only it has the store's control
+calls, such as `set_memory_limit` and `run_maintenance_cycle`. `scoped_with_constraints(None,
+None, None)` sees every row and administers nothing. On this page every `ScopedDatabase`, that
+one included, is a narrowed handle; the full handle, and a `ReadSession` opened by path that
+declares no Contexts, labels or principal, are unnarrowed. A handle made from a
 narrowed handle keeps the Contexts and labels both name and the principal the first had, and a
 transaction begun on a narrowed handle is narrowed the same way.
 
@@ -668,7 +688,7 @@ What a narrowed handle gets:
   `INSERT` or `UPDATE` that would put a row outside the handle's Contexts, labels or grants is
   refused by the same kinds, and so is a statement whose `PROPAGATE` would move a row the handle
   may not write.
-- The statements named above as the unnarrowed handle's reach every Context at once and are
+- The statements named above as the full handle's reach every Context at once and are
   refused with `AdminRequired`, naming the statement.
   The answer, the refusals and `explain` of a narrowed handle do not depend on the counts,
   vectors or index state of data it may not see, so the state of the index is neither printed
@@ -741,7 +761,8 @@ fn main() -> contextdb::Result<()> {
     if let Err(error) = nobody.execute("SELECT id FROM reports", &params! {}) {
         println!("{error}");
     }
-    db.close()
+    drop((agent, nobody));
+    db.close().map_err(contextdb::CloseError::into_error)
 }
 ```
 
@@ -847,7 +868,7 @@ fn main() -> contextdb::Result<()> {
     println!("sync: {:?}", meta.sync);
     println!("state machine: {:?}", meta.state_machine);
     println!("{}", db.declaration("docs")?.as_str());
-    db.close()
+    db.close().map_err(contextdb::CloseError::into_error)
 }
 ```
 
@@ -963,27 +984,27 @@ not yet in blocks, inspected with `SHOW UNINDEXED_VECTOR_LIMIT` and changed with
 `SET UNINDEXED_VECTOR_LIMIT`. Its default is one block of the column. A commit reaching the
 ceiling seals whole blocks of the partitions it touched in that commit; index building stays
 with maintenance.
-<!-- enforced by: a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share, every_build_renews_the_mean_and_each_centre_from_its_members -->
+<!-- enforced by: a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share, every_build_renews_the_mean_and_each_centroid_from_its_members -->
 
-The call returns a `MaintenanceReport`. On an unnarrowed handle, call again while
+The call returns a `MaintenanceReport`. Call again while
 `work_remaining` is `Some(true)`; `Some(false)` means there is no further runnable work,
 including compaction. Yield while `compaction_waiting_on` names a reader; the worker waits
-for its next poll. `None` means withheld, never completed. Memory-stalled builds wait for room.
+for its next poll. A field is `None` when the cycle did not measure it, never as a zero or a
+completion. Memory-stalled builds wait for room.
 Its `vector` field describes
 vector work:
 `maintenance_vectors_done` and `maintenance_vectors_remaining` (vectors), `remaining_partitions`
 (partitions with an IVF due or being built) and `stalled_partitions` (those whose last step
 the memory limit refused; a further cycle does nothing for them until the limit is raised, and
 with no limit declared none stall). All four fields are `Option<u64>`: `Some(0)` means zero
-and `None` means withheld, never completed. Use an unnarrowed handle for a completion loop,
-as the program below does; a narrowed caller must not loop on withheld fields.
+and `None` means not measured, never completed. The program below loops until
+`work_remaining` is no longer `Some(true)`.
 The cycle also expires due retained rows; `expired_rows` counts removals and `deferred` counts
 protected rows. `delivered` counts delivered events and `compacted_pages` counts pages moved.
-A narrowed handle may drive the cycle but receives `None` in every report field.
 Expiry handles newly due ranges and at most 8,192 older backlog rows per cycle, in
 commits of up to 1,024 keys. Inspect retained tables for protected rows counted by `deferred`;
 a deferred row can remain until its references allow deletion.
-<!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
+<!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives -->
 
 A step is worked out with no lock held, so a write waits only for a step's commit and a reader
 not at all, and a search made between two cycles finds every vector: it sees the IVF in
@@ -1148,12 +1169,7 @@ fn main() -> contextdb::Result<()> {
     loop {
         let report = db.run_maintenance_cycle()?;
         cycles += 1;
-        let Some(more) = report.work_remaining else {
-            return Err(contextdb::Error::AdminRequired {
-                statement: "maintenance completion".into(),
-            });
-        };
-        if !more {
+        if report.work_remaining != Some(true) {
             break;
         }
     }
@@ -1170,7 +1186,7 @@ fn main() -> contextdb::Result<()> {
     }
     println!("the same ten rows: {}", ids[0] == ids[1]);
     println!("{}", db.explain("SELECT id FROM notes ORDER BY embedding <=> $q LIMIT 10")?);
-    db.close()
+    db.close().map_err(contextdb::CloseError::into_error)
 }
 ```
 
@@ -1331,7 +1347,7 @@ never names a row, and leaves it out.
 A value of another type for an `INTEGER` key (`id = 1.5`) gives no key, and a filter of more than
 4,096 cases is left unread; the statement then reads rows and asks each of them, and a row the
 handle may not see gives a no-row answer, never the row.
-<!-- enforced by: pages_in_an_order_with_ties_cost_their_rows_and_one_run, a_composite_key_a_unique_column_and_an_upsert_read_only_the_rows_they_name, partitioning_never_changes_the_contexts_a_caller_may_read, pages_of_one_indexed_value_read_backward_cost_their_rows, a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limit, a_filter_no_row_can_pass_reads_nothing_by_a_parameter_as_by_its_text, a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out -->
+<!-- enforced by: pages_in_an_order_with_ties_cost_their_rows_and_one_run, a_composite_key_a_unique_column_and_an_upsert_read_only_the_rows_they_name, partitioning_never_changes_the_contexts_a_caller_may_read, pages_of_one_indexed_value_read_backward_cost_their_rows, a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limit, a_filter_no_row_can_pass_reads_nothing_by_a_parameter_as_by_its_text, a_row_of_another_context_named_by_key_is_a_context_refusal_and_a_list_read_leaves_it_out, a_row_under_another_label_named_by_key_is_a_label_refusal_and_a_list_read_leaves_it_out -->
 
 ## Binding values
 
@@ -1345,20 +1361,17 @@ any other value is written as a `Value`, for example `Value::Timestamp(1_767_225
 ## Refusals
 
 Every call that can fail returns `contextdb::Result` with one `contextdb::Error`.
-`Database::memory_limit`, `memory_used`, `table_names` and `committed_watermark` return
-`DatabaseClosed` on a handle that was closed. Their signatures are
+The signatures of `Database::memory_limit`, `memory_used`, `table_names` and
+`committed_watermark` are
 `memory_limit() -> Result<Option<usize>>`, `memory_used() -> Result<usize>`,
-`table_names() -> Result<Vec<String>>` and `committed_watermark() -> Result<TxId>`;
-use `?` before inspecting the answer. `memory_limit()?` gives `Some(resolved_ceiling)`
+`table_names() -> Result<Owned<Vec<String>>>` and `committed_watermark() -> Result<TxId>`;
+use `?` before inspecting the answer. An `Owned` answer keeps its memory charged until it is
+dropped and reads as the value it holds. `memory_limit()?` gives `Some(resolved_ceiling)`
 on an undeclared store; `None` means an unlimited ceiling, including explicit `NONE`.
 Maintenance commits can advance the watermark without
 a host write. `memory_used` includes plan-cache, trigger and request-buffer reservations.
-Database control and inspection calls also return `CallbackActive` on the callback handle
-or the firing thread during dispatch. The callback handle permits SQL through its active
-transaction; it is not an ordinary database control handle.
-`registered_trigger_callbacks`, `trigger_cascade_depth_cap`, `plugin_health` and
-`plugin_describe` are infallible signatures
-that panic on a closed handle or during callback dispatch.
+Database control and inspection calls also return `CallbackReentry` on the firing thread
+during dispatch. `plugin_health` and `plugin_describe` are infallible.
 
 `Error` is `#[non_exhaustive]`: include a wildcard arm when matching it. A program
 matches on the kind (`Error::UniqueViolation { table, column, key }`, `Error::ColumnNotNullable`,
@@ -1374,13 +1387,14 @@ parse error: syntax error at line 1, column 1: unexpected 'SELEC'
 
 ## One writer, many readers
 
-One process at a time holds a store for writing. A second `Database::open` on the same folder
-waits until the first lets go. Supply `DatabaseOpenOptions::deadline` on its clock or `cancel`
+One process at a time holds a store for writing. A `Database::open` of the same folder in another
+process waits until the first lets go. Supply `DatabaseOpenOptions::deadline` on its clock or `cancel`
 (an `Arc<AtomicBool>`) to stop waiting. A passed deadline still opens a free store; otherwise
 it returns `DatabaseLocked` while a writer holds the store, or `HeldByReaders` while readers do:
 each names the store's path, never a process number. Cancellation returns `OpenCancelled`.
-Opening again from any thread in the same process waits too; if the caller cannot let the
-first handle close, opening without either option waits forever. To try once without waiting
+An open of a store this process already writes is refused at once with
+`DatabaseOpenInThisProcess` unless you give a deadline or cancel; use `clone()` for a second
+handle. To try once without waiting
 on contention, use `open_with_options` with `deadline` set to the current time of its clock.
 Set `maintenance = Maintenance::Caller` as well if the host must drive all maintenance;
 default options start a worker thread.
@@ -1417,15 +1431,21 @@ can declare contexts, scope labels and a principal.
 `ReadSessionOptions` has `limits: ReadLimits`, `contexts`, `scope_labels`, `principal`,
 `clock` and `storage`; start from its default
 and assign fields before `ReadSession::open_with_options(path, options)`. The enforced
-`ReadLimits` fields include `result_rows`, `result_bytes`, `work`, `active_ms`, `memory`,
-the cursor page and lifetime ceilings, and `tables`. `ReadLimitExceeded.field` names
-the exceeded ceiling, including table admission and cursor page limits. Set a ceiling to
-`u64::MAX` to lift it; for memory that exact value means no ceiling, whereas another huge
-value still sizes a page cache from a quarter of the limit and can fail to open.
+`ReadLimits` fields include `result_rows`, `result_bytes`, `work`, `active`, `memory`,
+the cursor page sizes, `cursor_idle`, `cursor_lifetime` and `tables`; the times are a
+`Duration`, and `None` lifts a ceiling. `ReadLimitExceeded.field` names the exceeded ceiling,
+including table admission and cursor page limits; a cursor time is named `cursor_idle_ms` or
+`cursor_lifetime_ms` and its limit given in milliseconds. A finite memory limit sizes a page
+cache from a quarter of the limit, so a huge value can fail to open.
 <!-- enforced by: progress_reports_the_read_and_time_or_cancel_ends_only_its_statement -->
 
 `QueryResult::rows()` materializes the answer. `open_cursor` pages `SELECT` and supported
 `SHOW` answers under the same read limits and declared tables, keeping one committed moment.
+`Cursor::fetch(None)` gives up to `cursor_page_rows` rows (100 by default) and
+`fetch(Some(n))` up to `n`, within `cursor_page_bytes`. A fetch that reaches the end, a time
+limit, a failure or an erasure finishes the cursor, and every later fetch gives an empty page. A cursor has no close: dropping it lets its
+moment go, and a finished cursor already holds nothing.
+<!-- enforced by: a_default_cursor_gives_a_hundred_rows_a_page_and_leaves_nothing -->
 To page by a
 unique scalar key, use a first query ordered by that key with `LIMIT`, then
 `WHERE id > $last ORDER BY id LIMIT $page_size`, binding the last key of the preceding page.
@@ -1437,11 +1457,17 @@ changes can skip or repeat rows across pages. If stable pages are needed in an e
 writer host, use one `Database::transaction()` for the reads and drop it when finished;
 it keeps its starting view and staged changes until then.
 
-A host may register `db.serve_requests(namespace, handler)` to receive opaque requests on four
+A host may connect `db.serve_requests(namespace, handler)` to receive opaque requests on four
 listeners. Another process calls `request_owner(path, namespace, bytes, &limits)` with its own
 `ReadLimits`; request and answer buffers obey its memory ceiling, and `result_bytes` caps the
 answer. Handlers implement `OwnerRequestHandler` and return when `OwnerReadCancellation` fires.
-Closing or dropping the last writing handle cancels handlers and joins listeners before releasing the store.
+One handler is connected at a time. `serve_requests` returns a `RequestConnection`, whose
+`disconnect()`, from any thread, the handler's own included, removes the endpoint at once, so
+another handler may connect, then cancels the handler's requests and joins its listeners;
+dropping the connection leaves the handler connected. Closing or dropping the last writing handle
+cancels handlers and joins listeners before releasing the store. A handler or sink code that keeps
+a clone of the handle keeps the store open until it is disconnected, and `close` answers
+`CloseError::StillHeld` until then.
 `DatabaseOpenOptions::channel_dir` relocates the channel; requesters still use the store path.
 Channel startup errors leave ordinary database operations available.
 
@@ -1485,7 +1511,7 @@ fn main() -> contextdb::Result<()> {
     let mut options = DatabaseOpenOptions::default();
     options.memory_limit = Some(64 << 20); // 64 MiB, for this session only
     let db = Database::open_with_options("./notes", options)?;
-    db.close()
+    db.close().map_err(contextdb::CloseError::into_error)
 }
 ```
 
@@ -1535,7 +1561,7 @@ read, each key or entry counted, so that such a count is charged against the sta
 limit as the rows it names would be; a count the table keeps (`MAINTAIN COUNT`) and the count of
 a whole table examine none. `distance_evaluations()` counts the search comparisons. `Database::work_done()` gives running
 `rows_read` and `vectors_compared` for the writing open, including hidden reads and maintenance's
-row reads and comparisons; a narrowed handle is refused with `AdminRequired`.
+row reads and comparisons; it is the full handle's, and a `ScopedDatabase` has no such call.
 <!-- enforced by: a_statements_peak_bytes_do_not_grow_with_the_store, a_writes_peak_bytes_cover_its_commit, statement_work_totals_include_hidden_reads_and_vector_distances -->
 
 ## Statement statistics
@@ -1652,7 +1678,7 @@ in this version. It does not protect unsynced rows from expiry here.
 with tables in name order. Each `ContentSize` counts key/value bytes for `rows`, `large_values`,
 `indexes`, `vectors` and `blocks`; `rows` is bytes, not a row count. These are content bytes,
 not physical disk allocation or free space. A damaged record or inconsistent index/count gives
-`StoreCorrupted`. A narrowed handle is refused with `AdminRequired`. The shell's `.verify` runs
+`StoreCorrupted`. It is the full handle's; a `ScopedDatabase` has no such call. The shell's `.verify` runs
 `SHOW CONTENT_SIZE`, which reports the same content sizes; it has no physical-size command. `verify` is also a Rust API; `SHOW VECTOR_*` byte fields count
 vector payload/index structures, not the whole file or free space.
 
@@ -1691,11 +1717,22 @@ contextdb ./notes            read the store, also while another process writes i
 contextdb ./notes --write    read and write it, creating it if it is missing
 ```
 
+`--write` opens without the store's code, which the program that owns the store gives: its
+schedules wait for that program, and a write to a table with a trigger is refused with
+`CallbackMissing` naming the trigger.
+
 A statement ends at `;`. `BEGIN;`, `COMMIT;` and `ROLLBACK;` run a transaction, which needs
 `--write`; a `BEGIN` inside a transaction, and a `COMMIT` or `ROLLBACK` outside one, change nothing,
 answer `ok` and print a `warning:` line on the error stream; `.tables` lists
 the tables, `.schema <table>` prints a table's declaration, `.explain <sql>` prints how a
-statement would be answered without running it, and `.help` lists the commands. With
+statement would be answered without running it, and `.help` lists the commands.
+`DECLARE <name> [NO SCROLL] CURSOR FOR <query>;`, `FETCH [<n> | NEXT] [FROM | IN] <name>;` and
+`CLOSE <name>;` or `CLOSE ALL;` page a read as PostgreSQL's do. `FETCH` gives one row unless
+given a count, and a finished cursor gives empty pages until it is closed. One cursor is open at
+a time and never beside a transaction, since it reads committed data only: `DECLARE` in a
+transaction and `BEGIN` with a cursor open are refused, and so are `SCROLL` and `WITH HOLD`. A
+name with no cursor is refused with `cursor "<name>" does not exist`; `CLOSE ALL` always
+succeeds and leaves a transaction as it was. With
 statements piped in there is no prompt, and a refusal does not stop what comes after it. A
 refused statement or command is one line on the error stream, `Error: ` and then the refusal's
 sentence, or the program's own sentence where one of its options is the way on; a line that

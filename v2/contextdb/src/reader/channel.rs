@@ -4,14 +4,15 @@ use crate::memory::{Budget, Reservation};
 use crate::system::locked;
 use crate::system::{self, Clock};
 use crate::types::{Error, Result};
+use std::cell::RefCell;
 use std::fs::{File, Permissions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::SystemTime;
 
 /// Host code invoked outside database and channel locks.
 pub trait OwnerRequestHandler: Send + Sync + 'static {
@@ -69,8 +70,9 @@ impl OwnerReadCancellation {
             state.0 = true;
             std::mem::take(&mut state.1)
         };
+        // Each wake runs on its own: one that panics is dropped, and the rest still run.
         for wake in wakes {
-            wake();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
         }
     }
 }
@@ -208,7 +210,99 @@ struct Pool {
     _namespace: Reservation,
     budget: Budget,
 }
-/// Owns the endpoint and joins its listeners before releasing writer ownership.
+/// The final teardown of a store whose last handle dropped where it could not wait for its
+/// request channel's retirements, run by whichever thread ends the last of them.
+pub(crate) type Teardown = Box<dyn FnOnce() + Send>;
+
+/// A store's channel retirements in progress, and the teardown deferred until none is left.
+#[derive(Default)]
+pub(crate) struct Retirements {
+    state: Mutex<(usize, Option<Teardown>)>,
+    drained: Condvar,
+}
+impl Retirements {
+    /// Waits until no retirement of this store's channels is in progress.
+    pub(crate) fn wait(&self) {
+        let mut state = locked(&self.state);
+        while state.0 > 0 {
+            state = self
+                .drained
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// One retirement in progress: counted from its creation until it drops, an unwind included.
+/// The drop that ends the last one runs the deferred teardown, with no lock held.
+pub(crate) struct Retiring(Arc<Retirements>);
+impl Retiring {
+    fn new(retirements: &Arc<Retirements>) -> Self {
+        locked(&retirements.state).0 += 1;
+        Self(retirements.clone())
+    }
+}
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        let teardown = {
+            let mut state = locked(&self.0.state);
+            state.0 -= 1;
+            self.0.drained.notify_all();
+            if state.0 == 0 { state.1.take() } else { None }
+        };
+        if let Some(teardown) = teardown {
+            teardown();
+        }
+    }
+}
+
+thread_local! {
+    /// The stores whose listener this thread is, for the thread's whole life.
+    static LISTENING: RefCell<Vec<Arc<Retirements>>> = const { RefCell::new(Vec::new()) };
+    /// The retirements this thread drains, and those it keeps past the drain as the listener
+    /// that drained itself, until it exits.
+    static RETIRING: RefCell<Vec<Retiring>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether this thread is a request listener of the store `retirements` belongs to.
+pub(crate) fn listening_here(retirements: &Arc<Retirements>) -> bool {
+    LISTENING.with_borrow(|stores| stores.iter().any(|r| Arc::ptr_eq(r, retirements)))
+}
+
+/// Whether this thread holds a retirement of one of the store's channels.
+pub(crate) fn retiring_here(retirements: &Arc<Retirements>) -> bool {
+    RETIRING.with_borrow(|held| held.iter().any(|r| Arc::ptr_eq(&r.0, retirements)))
+}
+
+/// Runs `teardown` once no retirement of the store is left: now if none is in progress,
+/// otherwise in the drop of the guard that ends the last one.
+pub(crate) fn defer(retirements: &Arc<Retirements>, teardown: Teardown) {
+    let mut state = locked(&retirements.state);
+    if state.0 == 0 {
+        drop(state);
+        teardown();
+    } else {
+        state.1 = Some(teardown);
+    }
+}
+
+/// Takes this thread's retirement of a store out of `RETIRING` when dropped, an unwind
+/// included, unless this thread is a listener that drained its own channel and keeps it.
+struct Held(Arc<Retirements>, bool);
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !self.1 {
+            let taken = RETIRING.with_borrow_mut(|held| {
+                let at = held.iter().rposition(|r| Arc::ptr_eq(&r.0, &self.0));
+                at.map(|at| held.remove(at))
+            });
+            drop(taken);
+        }
+    }
+}
+
+/// Owns the endpoint and its listeners. It is let go only by [`Channel::unlink`], under the
+/// writer's slot lock, then [`Draining::finish`], with no lock held.
 pub(crate) struct Channel {
     listener: UnixListener,
     endpoint: Endpoint,
@@ -216,6 +310,20 @@ pub(crate) struct Channel {
     folder: PathBuf,
     pool: Arc<Pool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    retirements: Arc<Retirements>,
+}
+/// A channel whose endpoint is gone, still to be drained: its listeners, its backlog and its
+/// handler, with the retirement that counts it.
+pub(crate) struct Draining {
+    listener: UnixListener,
+    pool: Arc<Pool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    retiring: Retiring,
+}
+/// A channel that failed to start, and what of it is left to drain once the slot is let go.
+pub(crate) struct Unstarted {
+    pub(crate) draining: Option<Box<Draining>>,
+    pub(crate) error: Error,
 }
 impl Channel {
     pub(crate) fn start(
@@ -224,6 +332,29 @@ impl Channel {
         namespace: &str,
         handler: Arc<dyn OwnerRequestHandler>,
         budget: &Budget,
+        retirements: &Arc<Retirements>,
+    ) -> std::result::Result<Self, Unstarted> {
+        let unstarted = |error| Unstarted {
+            draining: None,
+            error,
+        };
+        let mut channel = Self::bound(folder, directory, namespace, handler, budget, retirements)
+            .map_err(unstarted)?;
+        match channel.listen() {
+            Ok(()) => Ok(channel),
+            Err(error) => Err(Unstarted {
+                draining: Some(Box::new(channel.unlink())),
+                error,
+            }),
+        }
+    }
+    fn bound(
+        folder: &Path,
+        directory: &Path,
+        namespace: &str,
+        handler: Arc<dyn OwnerRequestHandler>,
+        budget: &Budget,
+        retirements: &Arc<Retirements>,
     ) -> Result<Self> {
         if namespace.len() > u16::MAX as usize {
             return Err(Error::OwnerLimitExceeded);
@@ -239,13 +370,14 @@ impl Channel {
         let cancel = (false, Vec::new(), charge(budget, 0)?);
         let (stopped, stop) = std::io::pipe().map_err(io)?;
         let listener = UnixListener::bind(&endpoint.address).map_err(io)?;
-        // From the bind on, the channel's drop removes the socket, whatever fails next.
-        let mut channel = Self {
+        // From the bind on, a failure unlinks the socket, whatever fails next.
+        Ok(Self {
             listener,
             endpoint,
             stop,
             folder: folder.into(),
             threads: Vec::new(),
+            retirements: retirements.clone(),
             pool: Arc::new(Pool {
                 cancel: Arc::new(OwnerReadCancellation(Arc::new(Mutex::new(cancel)))),
                 streams: Mutex::new([None, None, None, None]),
@@ -255,43 +387,77 @@ impl Channel {
                 _namespace: namespace_held,
                 budget: budget.clone(),
             }),
-        };
-        let address = &channel.endpoint.address;
-        std::fs::set_permissions(address, Permissions::from_mode(0o600)).map_err(io)?;
-        channel.listener.set_nonblocking(true).map_err(io)?;
-        for slot in 0..4 {
-            let listener = channel.listener.try_clone().map_err(io)?;
-            let pool = channel.pool.clone();
-            channel
-                .threads
-                .push(crate::system::launch(move || serve(listener, pool, slot)).map_err(io)?);
-        }
-        crate::store::link_channel(folder, &channel.endpoint.directory).map_err(io)?;
-        Ok(channel)
+        })
     }
-}
-impl Drop for Channel {
-    fn drop(&mut self) {
-        self.pool.cancel.stop();
-        // Unblock a read that has not reached the handler. The write half stays open so a
-        // request already in a handler, and one cut off while its bytes were still arriving,
-        // can still be answered with owner_not_serving instead of a severed connection.
-        for stream in locked(&self.pool.streams).iter().flatten() {
-            let _ = stream.shutdown(Shutdown::Read);
+    fn listen(&mut self) -> Result<()> {
+        let address = &self.endpoint.address;
+        std::fs::set_permissions(address, Permissions::from_mode(0o600)).map_err(io)?;
+        self.listener.set_nonblocking(true).map_err(io)?;
+        for slot in 0..4 {
+            let listener = self.listener.try_clone().map_err(io)?;
+            let (pool, store) = (self.pool.clone(), self.retirements.clone());
+            let run = move || {
+                LISTENING.with_borrow_mut(|stores| stores.push(store.clone()));
+                serve(listener, pool, slot);
+                LISTENING.with_borrow_mut(|stores| stores.retain(|r| !Arc::ptr_eq(r, &store)));
+                // A listener that drained its own channel ends its retirement only now.
+                drop(RETIRING.take());
+            };
+            self.threads.push(system::launch(run).map_err(io)?);
         }
+        crate::store::link_channel(&self.folder, &self.endpoint.directory).map_err(io)
+    }
+    /// Stops new connections, removes the endpoint and the folder's link to it, and counts the
+    /// channel's retirement. It runs no host code and joins nothing, so a new channel may bind
+    /// once it returns.
+    pub(crate) fn unlink(mut self) -> Draining {
         // The listeners wake on the stop pipe, not on the socket's name, which a rename of its
         // directory may have moved; admission then closes before draining.
         let _ = self.stop.write_all(&[0]);
         crate::store::unlink_channel(&self.folder);
         self.endpoint.unlink();
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        Draining {
+            listener: self.listener,
+            pool: self.pool,
+            threads: self.threads,
+            retiring: Retiring::new(&self.retirements),
         }
-        if self.listener.set_nonblocking(true).is_ok() {
-            while let Ok((mut stream, _)) = self.listener.accept() {
+    }
+}
+impl Draining {
+    /// Cancels the dispatched requests, joins every listener but this thread, which it leaves
+    /// to finish its request, and answers the backlog. Its retirement ends when this returns,
+    /// or, on a listener that drains its own channel, when that listener exits.
+    pub(crate) fn finish(self) {
+        let Draining {
+            listener,
+            pool,
+            threads,
+            retiring,
+        } = self;
+        let mut here = Held(retiring.0.clone(), false);
+        RETIRING.with_borrow_mut(|held| held.push(retiring));
+        pool.cancel.stop();
+        // Unblock a read that has not reached the handler. The write half stays open so a
+        // request already in a handler, and one cut off while its bytes were still arriving,
+        // can still be answered with owner_not_serving instead of a severed connection.
+        for stream in locked(&pool.streams).iter().flatten() {
+            let _ = stream.shutdown(Shutdown::Read);
+        }
+        for thread in threads {
+            if thread.thread().id() == std::thread::current().id() {
+                here.1 = true;
+            } else {
+                let _ = thread.join();
+            }
+        }
+        if listener.set_nonblocking(true).is_ok() {
+            while let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.write_all(&[1, 0, 0, 0, 0]);
             }
         }
+        // The handler may hold the store's last handle; it drops while the retirement counts.
+        drop(pool);
     }
 }
 fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
@@ -405,7 +571,7 @@ pub fn request_owner(
         .ok_or(Error::OwnerLimitExceeded)?;
     if namespace.len() > u16::MAX as usize
         || bytes.len() > u32::MAX as usize
-        || size as u64 > limits.memory
+        || limits.memory.is_some_and(|memory| size as u64 > memory)
     {
         return Err(Error::OwnerLimitExceeded);
     }
@@ -425,8 +591,10 @@ fn exchange(
 ) -> Result<Vec<u8>> {
     stream.set_nonblocking(true).map_err(disconnected)?;
     let clock = system::machine_clock();
-    let allowance = Duration::from_millis(limits.active_ms);
-    let wait = clock.now().checked_add(allowance).map(|at| (at, &*clock));
+    let wait = limits
+        .active
+        .and_then(|allowance| clock.now().checked_add(allowance))
+        .map(|at| (at, &*clock));
     // A writer can refuse before reading our frames. A failed write must still read
     // its status: orderly closure is distinct from a connection with no reply.
     let sent = write_frame(&mut stream, namespace.as_bytes(), wait)
@@ -452,11 +620,13 @@ fn exchange(
             hint: "raise the writer memory limit or reduce the request",
         });
     }
-    let cap = limits.memory - (namespace.len() + bytes.len()) as u64;
+    let cap = limits
+        .memory
+        .map_or(u64::MAX, |m| m - (namespace.len() + bytes.len()) as u64);
     let (answer, _answer) = read_frame(
         &mut stream,
         cap.min(if status[0] == 0 {
-            limits.result_bytes
+            limits.result_bytes.unwrap_or(u64::MAX)
         } else {
             u16::MAX.into()
         }),

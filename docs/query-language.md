@@ -109,17 +109,19 @@ CREATE TRIGGER synced_item_seen ON items WHEN INSERT INCLUDING SYNC;
 DROP TRIGGER document_seen;
 ```
 
-`CREATE TRIGGER` declares a host-callback Trigger. The callback is
-registered through the Rust API with
-`Database::register_transactional_trigger_callback` (the older
-`register_trigger_callback` name registers the same kind of handler) and
-activated by `Database::complete_initialization`. Triggers are for
+`CREATE TRIGGER` declares a Trigger whose code the program that owns the store
+names when it opens the store, with `DatabaseOpenOptions::trigger`; a
+schedule's `TX (name)` names code given with `DatabaseOpenOptions::schedule`.
+An open of a store with a trigger or schedule whose code it was not given is
+refused with `CallbackMissing`, and so is a `CREATE TRIGGER` or
+`CREATE SCHEDULE` whose code was not given. Triggers are for
 transactional observation and cascade writes; they are not validation triggers.
 Use `STATE MACHINE`, `IMMUTABLE`, `DAG`, and `PROPAGATE` for engine-enforced
 invariants.
 
-The CLI registers no callbacks, so writes that fire a declared trigger return
-`EngineNotInitialized` naming that trigger; a host program must register the callback before those writes.
+`contextdb --write` opens without the store's code: its schedules wait, and a
+write to a table with a trigger is refused with `CallbackMissing` naming that
+trigger; the program that owns the store makes those writes.
 
 A trigger handler only prepares database work inside the firing transaction.
 It runs before the engine's final validation of the complete write set, so it
@@ -127,8 +129,8 @@ may insert a row that the triggering write depends on, such as a referenced
 parent. If final validation, a plugin, or the durable commit then refuses the
 transaction, nothing the handler wrote becomes visible and no delivery is
 queued. A handler must not send notifications or perform other irreversible
-external work. For that, route an event to a sink registered with
-`Database::register_sink`: a routed row written in the transaction queues a
+external work. For that, route an event to a sink whose code is connected with
+`Database::connect_sink`: a routed row written in the transaction queues a
 pending delivery in the same commit, and the sink runs only after that commit is
 durable, retrying with the same `SinkEvent::action_id` after a failure or
 restart.
@@ -144,8 +146,8 @@ in `SinkMetrics::window_refusals` and flagged by `SinkMetrics::window_refused`; 
 queued and are delivered once the limit admits them.
 <!-- enforced by: opening_a_store_holds_a_bounded_window_of_queued_events::opening_a_store_holds_the_same_window_however_many_events_are_queued, opening_a_store_holds_a_bounded_window_of_queued_events::events_a_registration_cannot_see_never_hide_the_ones_it_can, opening_a_store_holds_a_bounded_window_of_queued_events::a_window_the_writer_budget_cannot_hold_is_refused_observably_and_resumes_when_it_can -->
 
-`DROP TRIGGER` requires an administrative handle and is refused inside a trigger callback,
-including its transaction-bound handle, with `Error::TriggerRequiresAdmin`. The refusal
+`DROP TRIGGER` requires an administrative handle and is refused inside trigger code,
+including through the `InSave` it is handed, with `Error::TriggerRequiresAdmin`. The refusal
 preserves the active trigger.
 <!-- enforced by: tests/acceptance/trigger.rs::t3_reg_introspection_and_delete_event_rejection -->
 
@@ -202,12 +204,10 @@ VALUES ($id, $data, $embedding)
 
 -- Multiple rows
 INSERT INTO items (id, name) VALUES ($id1, $name1), ($id2, $name2)
--- Err(EngineNotInitialized { operation: "trigger callback missing: item_changed; register it with register_transactional_trigger_callback" })
 
 -- Upsert
 INSERT INTO items (id, name) VALUES ($id, $name)
 ON CONFLICT (id) DO UPDATE SET name = $name
--- Err(EngineNotInitialized { operation: "trigger callback missing: item_changed; register it with register_transactional_trigger_callback" })
 ```
 
 ### UPDATE / DELETE

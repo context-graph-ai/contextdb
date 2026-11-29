@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 
 #[derive(Parser)]
@@ -139,21 +140,20 @@ fn maintenance(text: &str) -> Result<Maintenance, String> {
 impl Args {
     fn limits(&self) -> ReadLimits {
         let mut l = ReadLimits::default();
-        l.result_rows = self.read_result_rows.unwrap_or(u64::MAX);
-        l.result_bytes = self.read_result_bytes.unwrap_or(u64::MAX);
+        l.result_rows = self.read_result_rows;
+        l.result_bytes = self.read_result_bytes;
         l.caller_checks_metadata = true;
-        l.work = self.read_work.unwrap_or(l.work);
-        l.active_ms = self.read_active_ms.unwrap_or(l.active_ms);
-        l.memory = self
-            .read_memory
-            .or(self.memory_limit)
-            .unwrap_or(l.memory as usize)
-            .min(self.memory_limit.unwrap_or(usize::MAX)) as u64;
+        l.work = self.read_work.or(l.work);
+        l.active = self.read_active_ms.map(Duration::from_millis).or(l.active);
+        l.memory = (self.read_memory.or(self.memory_limit))
+            .map_or(l.memory, |memory| Some(memory as u64))
+            .map(|memory| memory.min(self.memory_limit.map_or(u64::MAX, |n| n as u64)));
         l.cache_share = self.read_cache_share;
         l.cursor_page_rows = self.read_cursor_page_rows.unwrap_or(l.cursor_page_rows);
         l.cursor_page_bytes = self.read_cursor_page_bytes.unwrap_or(l.cursor_page_bytes);
-        l.cursor_idle_ms = self.read_cursor_idle_ms.unwrap_or(l.cursor_idle_ms);
-        l.cursor_lifetime_ms = self.read_cursor_lifetime_ms.unwrap_or(l.cursor_lifetime_ms);
+        l.cursor_idle = (self.read_cursor_idle_ms.map(Duration::from_millis)).or(l.cursor_idle);
+        l.cursor_lifetime =
+            (self.read_cursor_lifetime_ms.map(Duration::from_millis)).or(l.cursor_lifetime);
         l
     }
 }
@@ -161,18 +161,20 @@ fn main() -> ExitCode {
     let args = Args::parse();
     let l = args.limits();
     let snap = matches!(args.command, Some(Command::Snapshot { .. }));
-    let both = Some(l.memory as usize) == args.memory_limit;
+    let both = l.memory.map(|memory| memory as usize) == args.memory_limit;
     let read = args.read_memory.is_some() || snap;
     let flag = ["--read-memory", "--memory-limit and --read-memory"][usize::from(both)];
     let output = Output {
         json: args.json,
-        read: read.then_some((l.memory, flag)),
-        result: l.result_bytes,
+        read: l.memory.filter(|_| read).map(|memory| (memory, flag)),
+        result: l.result_bytes.unwrap_or(u64::MAX),
     };
-    let invalid = l.memory == 0
-        || l.cursor_page_rows > l.result_rows
-        || l.cursor_page_bytes > l.result_bytes
-        || l.cursor_idle_ms > l.cursor_lifetime_ms;
+    let invalid = l.memory == Some(0)
+        || (args.read_cursor_page_rows.and(l.result_rows))
+            .is_some_and(|rows| l.cursor_page_rows > rows)
+        || l.result_bytes
+            .is_some_and(|bytes| l.cursor_page_bytes > bytes)
+        || l.cursor_idle.unwrap_or(Duration::MAX) > l.cursor_lifetime.unwrap_or(Duration::MAX);
     if invalid {
         Args::command()
             .error(
@@ -269,9 +271,14 @@ fn finish(store: shell::Store, terminal: bool, output: Output) -> contextdb::Res
             .map_err(|e| output.error(&e, None))
     };
     let cycled = terminal || store.mode != Maintenance::Caller || cycle().is_ok();
-    db.close().map(|()| cycled)
+    db.close()
+        .map(|()| cycled)
+        .map_err(contextdb::CloseError::into_error)
 }
+/// Opens for writing without the store's code, which the program owns: its schedules wait, and
+/// a write to a table with a trigger is refused.
 fn open(path: &Path, mut options: DatabaseOpenOptions, out: Output) -> contextdb::Result<Database> {
+    options.without_code();
     options.deadline = Some(std::time::UNIX_EPOCH);
     match Database::open_with_options(path, options.clone()) {
         Err(contextdb::Error::DatabaseLocked { path }) => {

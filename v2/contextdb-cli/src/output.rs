@@ -117,8 +117,9 @@ impl Output {
     pub fn cursor(self, r: &QueryResult, more: bool) -> Result<()> {
         self.report("cursor", r, Some(more))
     }
-    pub fn cursor_close(self) -> Result<()> {
-        self.render("cursor", json!({"closed":true}))
+    /// A statement's tag, as PostgreSQL prints it: `DECLARE CURSOR`, `CLOSE CURSOR`.
+    pub fn tag(self, tag: &str) -> Result<()> {
+        self.render("command", json!(tag))
     }
     pub fn trace_state(self, state: &str) -> Result<()> {
         self.render("trace", json!(state))
@@ -154,13 +155,15 @@ impl Output {
             detail.insert("budget_limit_bytes".to_owned(), json!(budget_limit_bytes));
         }
         if let (Error::ReadLimitExceeded { field, limit }, Some((_, sql))) = (error, at) {
-            let page = *field == "result_rows" && sql.starts_with(".cursor fetch");
-            let rows = field.starts_with("result_") && !sql.starts_with(['.', '\\']);
+            let fetch = sql
+                .get(..5)
+                .is_some_and(|w| w.eq_ignore_ascii_case("FETCH"));
+            let page = *field == "result_rows" && fetch;
+            let rows = field.starts_with("result_") && !fetch && !sql.starts_with(['.', '\\']);
             detail.extend(rows.then(|| ("statement".into(), json!(sql))));
-            let remedy = if page {
-                format!(".cursor fetch {limit}")
-            } else {
-                format!(".cursor open {sql}")
+            let remedy = match sql.split_whitespace().last() {
+                Some(name) if page => format!("FETCH {limit} FROM {name}"),
+                _ => format!("DECLARE c CURSOR FOR {sql}"),
             };
             detail.extend((page || rows).then(|| ("remedy_command".into(), json!(remedy))));
         }
@@ -192,7 +195,7 @@ impl Output {
             other => other
                 .to_string()
                 .replace("open a read session", "open it without --write")
-                .replace("ReadLimits::active_ms", "--read-active-ms")
+                .replace("ReadLimits::active", "--read-active-ms")
                 .replace("ReadLimits::result_bytes", "--read-result-bytes")
                 .replace("ReadLimits::cache_share", "--read-cache-share"),
         };
@@ -257,9 +260,6 @@ impl Output {
     /// Writes one answer, as JSON or text, to `out`.
     pub fn draw(self, kind: &str, mut value: Json, mut out: impl Write) -> Result<()> {
         if value["live"] == false {
-            for at in value["schedules"].as_array_mut().into_iter().flatten() {
-                at["callback_registered"] = Json::Null;
-            }
             for sink in value["sinks"].as_array_mut().into_iter().flatten() {
                 sink["callback_registered"] = Json::Null;
                 for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
@@ -280,7 +280,7 @@ impl Output {
             "trace" if value.is_string() => {
                 return writeln!(out, "Trace is {}.", value.as_str().unwrap_or(""));
             }
-            "cursor" if value["closed"] == true => return writeln!(out, "cursor closed"),
+            "command" => return writeln!(out, "{}", value.as_str().unwrap_or("")),
             _ => {}
         }
         let lines = match kind {
@@ -381,7 +381,7 @@ fn cell(value: &Value) -> Json {
         Value::Uuid(value) => json!(value.to_string()),
         Value::Json(value) => value.clone(),
         Value::Vector(value) => json!(value),
-        Value::TxId(value) => json!(value.0),
+        Value::TxId(value) => json!(value.get()),
     }
 }
 
@@ -396,7 +396,7 @@ fn text(value: &Value) -> String {
         Value::Uuid(value) => value.to_string(),
         Value::Json(value) => value.to_string(),
         Value::Vector(value) => format!("{value:?}"),
-        Value::TxId(value) => value.0.to_string(),
+        Value::TxId(value) => value.get().to_string(),
     }
 }
 

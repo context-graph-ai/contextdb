@@ -2,40 +2,33 @@
 use super::*;
 use crate::store::Stamp;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::time::Duration;
 
-/// A committed view and its catalog, retained until this snapshot is dropped.
-pub struct Snapshot {
-    pub(crate) path: PathBuf,
-    pub(crate) view: View,
-    pub(crate) catalog: Arc<Catalog>,
-    // Retains the independent reader backend and its original handle's cache charge.
-    pub(crate) _store: ReadStore,
-}
-impl Snapshot {
-    /// The commit retained by this snapshot, even after later commits are published.
-    pub fn id(&self) -> TxId {
-        self.view.commit()
-    }
-}
 /// One pinned read. Fetches move complete pages out of its charged query state.
 pub struct Cursor {
-    at: Option<query::CursorRows>,
+    state: State,
     /// The session's record, the cursor's form, and its rows, rows examined and distance
     /// evaluations so far: a cursor is one call.
     counted: (Arc<Statements>, Option<Arc<str>>, [u64; 3]),
-    owner: Option<Weak<Open>>,
-    commit: TxId,
     budget: Budget,
     reader: query::Reader,
     limits: ReadLimits,
     clock: Arc<dyn Clock>,
     stop: Arc<AtomicU64>,
-    pages: Option<crate::store::Pages>,
     observer: Option<Arc<dyn ReadProgressObserver>>,
     opened: i64,
     touched: i64,
-    end: Option<Option<(&'static str, u64)>>,
+    /// Through a writer, whether its store can still be read.
+    writer: Option<Health>,
+}
+/// A reading cursor holds its rows, their view with its own protection, and the store that
+/// view is of; a finished one holds nothing, and every later fetch is an empty page.
+enum State {
+    Reading {
+        rows: Box<query::CursorRows>,
+        store: Arc<ReadStore>,
+    },
+    Finished,
 }
 impl Cursor {
     pub(super) fn open(
@@ -51,84 +44,83 @@ impl Cursor {
         );
         let now = system::now_millis(&*session.clock);
         let mut form = None;
+        let (store, budget) = (&session.store, &session.budget);
+        let writer = session.writer.as_ref();
         let result = (|| {
             work.checkpoint(false)?;
-            let (plan, mut parsing, formed) = session.plans.planned(sql, &session.budget)?;
+            let (plan, mut parsing, formed) = session.plans.planned(sql, budget)?;
             form = formed;
             parsing.grow(crate::sql::planning(sql))?;
             session.admit(&plan, None)?;
-            let (view, catalog) = Core::load(
-                session.store.view_on(&session.budget, true)?,
-                &mut locked(&session.catalog),
-                &session.budget,
-            )?
-            .newest(&session.store, &session.budget)?;
-            let commit = view.commit();
-            Self::publication(&session.owner, commit)?;
+            // A frozen session's moment, protected again for this cursor alone; otherwise the
+            // newest commit, with a file of the cursor's own.
+            let (view, catalog) = match &session.moment {
+                Some(moment) => {
+                    let (view, catalog) = moment.clone().newest(&**store, budget)?;
+                    (view.held_again(store)?, catalog)
+                }
+                None => Core::load(
+                    store.view_on(budget, true)?,
+                    &mut locked(&session.catalog),
+                    budget,
+                )?
+                .newest(&**store, budget)?,
+            };
+            published((store, writer), &view)?;
             session.admit(&plan, Some(&catalog))?;
-            let at = query::CursorRows::open(
+            query::CursorRows::open(
                 (plan, parsing),
                 params,
                 sql.len(),
-                (
-                    view,
-                    catalog,
-                    session.reader.clone(),
-                    session.budget.clone(),
-                    now,
-                ),
-            )?;
-            Ok((at, commit))
+                (view, catalog, session.reader.clone(), budget.clone(), now),
+            )
         })();
         let result = work.finish(result);
         session.statements.ran(form.as_deref(), &work, 0);
-        let (at, commit) = result?;
+        let rows = result?;
         let touched = system::now_millis(&*session.clock);
         let (due, _) = Self::deadline(&session.limits, now, touched);
-        at.view.stamp(Stamp::WriteDeadline(due))?;
+        rows.view.stamp(Stamp::WriteDeadline(due))?;
         Ok(Self {
-            at: Some(at),
+            state: State::Reading {
+                rows: Box::new(rows),
+                store: store.clone(),
+            },
+            writer: writer.cloned(),
             counted: (session.statements.clone(), form, work.counts()),
-            owner: session.owner.clone(),
-            commit,
-            budget: session.budget.statement(),
+            budget: budget.statement(),
             reader: session.reader.clone(),
             limits: session.limits.clone(),
             clock: session.clock.clone(),
             stop: session.stop.clone(),
-            pages: Some(session.store.pages()),
             observer: session.observer.clone(),
             opened: now,
             touched,
-            end: None,
         })
     }
     fn deadline(limits: &ReadLimits, opened: i64, touched: i64) -> (i64, (&'static str, u64)) {
-        let at = |from: i64, field, limit: u64| {
+        let at = |from: i64, field, limit: Option<Duration>| {
+            let limit = limit.map_or(u64::MAX, millis);
             let due = i64::try_from(limit).ok().and_then(|l| from.checked_add(l));
             (due.unwrap_or(i64::MAX), (field, limit))
         };
-        let idle = at(touched, "cursor_idle_ms", limits.cursor_idle_ms);
-        idle.min(at(opened, "cursor_lifetime_ms", limits.cursor_lifetime_ms))
+        let idle = at(touched, "cursor_idle_ms", limits.cursor_idle);
+        idle.min(at(opened, "cursor_lifetime_ms", limits.cursor_lifetime))
     }
     /// Whether scanning may continue; a full page can be followed by an empty page.
     pub fn has_more(&self) -> bool {
-        self.at.is_some()
+        matches!(self.state, State::Reading { .. })
     }
-    /// Fetches a page. An excessive row request preserves position; other refusals end it.
+    /// Fetches a page. An excessive row request preserves position. A timeout, a failure, an
+    /// erasure or the last page finishes the cursor: the fetch that met it returns it, and
+    /// every later fetch returns an empty page.
     pub fn fetch(&mut self, rows: Option<NonZeroUsize>) -> Result<QueryResult> {
-        if let Some(Some((field, limit))) = self.end {
-            return Err(Error::ReadLimitExceeded { field, limit });
-        }
+        let writer = self.writer.as_ref();
+        let State::Reading { rows: at, store } = &mut self.state else {
+            return Ok(QueryResult::affected(0, 0).measured(&self.budget, &self.reader));
+        };
         let rows = rows.map_or(self.limits.cursor_page_rows, |rows| rows.get() as u64);
         query::limit("result_rows", rows, self.limits.result_rows)?;
-        if self.end.is_some() {
-            return Err(Error::CursorClosed);
-        }
-        if self.at.is_none() {
-            Self::publication(&self.owner, self.commit)?;
-            return Ok(QueryResult::affected(0, 0).measured(&self.budget, &self.reader));
-        }
         let now = system::now_millis(&*self.clock);
         let work = query::Work::new(
             &self.limits,
@@ -136,70 +128,46 @@ impl Cursor {
             &self.stop,
             (self.observer.as_deref(), crate::maintenance::verify),
         )
-        .paged(self.pages.clone());
+        .paged(Some(store.pages()));
         let result = (|| {
-            Self::publication(&self.owner, self.commit)?;
+            published((store, writer), &at.view)?;
             query::limit(
                 "cursor_idle_ms",
                 now.saturating_sub(self.touched).max(0) as u64,
-                self.limits.cursor_idle_ms,
+                self.limits.cursor_idle.map(millis),
             )?;
             query::limit(
                 "cursor_lifetime_ms",
                 now.saturating_sub(self.opened).max(0) as u64,
-                self.limits.cursor_lifetime_ms,
+                self.limits.cursor_lifetime.map(millis),
             )?;
-            if !self
-                .at
-                .as_ref()
-                .expect("cursor")
-                .view
-                .stamp(Stamp::WriteNoDeadline)?
-            {
+            if !at.view.stamp(Stamp::WriteNoDeadline)? {
                 let (_, (field, limit)) = Self::deadline(&self.limits, self.opened, self.touched);
                 return Err(Error::ReadLimitExceeded { field, limit });
             }
             work.checkpoint(false)?;
-            self.at.as_mut().expect("cursor continuation").page(
-                rows,
-                self.limits.cursor_page_bytes,
-                &work,
-            )
+            at.page(rows, self.limits.cursor_page_bytes, &work)
         })();
-        // An erasure is refused first; then the file holds the next deadline, or none at the end.
+        // The host clock is read before the handoff, so an erasure committed meanwhile is
+        // refused; then the file holds the next deadline, or none at the end.
         let result = work.finish(result);
         self.touched = system::now_millis(&*self.clock);
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
-        let at = self.at.as_ref().expect("cursor continuation");
+        let result = handoff((store, writer), Some(&at.view), result);
         let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));
         let result = at.view.stamp(next.unwrap_or(Stamp::Inspect)).and(result);
         let (statements, form, so_far) = &mut self.counted;
         let page = work.counts();
         *so_far = std::array::from_fn(|at| so_far[at] + page[at]);
         statements.add(form.as_deref(), false, page, *so_far, None);
-        if result.is_err() || self.at.as_ref().is_some_and(|at| !at.has_more()) {
-            self.at = None;
+        if result.is_err() || !at.has_more() {
+            self.state = State::Finished;
         }
-        let lapsed = |field| matches!(field, "cursor_idle_ms" | "cursor_lifetime_ms");
-        self.end = result.as_ref().err().map(|error| match *error {
-            Error::ReadLimitExceeded { field, limit } if lapsed(field) => Some((field, limit)),
-            _ => None,
-        });
         result
     }
-    fn publication(owner: &Option<Weak<Open>>, commit: TxId) -> Result<()> {
-        if let Some(open) = owner.as_ref().and_then(Weak::upgrade) {
-            let (view, _) = open.newest()?;
-            if view.commit() > commit && view.publication_owed()? {
-                return Err(Error::AuthoritativeErasure);
-            }
-        }
-        Ok(())
-    }
-    /// Releases the held view and remaining answer. Repeated close is accepted.
-    pub fn close(&mut self) -> Result<()> {
-        self.at = None;
-        self.end.get_or_insert(None);
-        Ok(())
-    }
+}
+
+/// Milliseconds of `at`, as error numbers and stored deadlines count them.
+fn millis(at: Duration) -> u64 {
+    u64::try_from(at.as_millis()).unwrap_or(u64::MAX)
 }

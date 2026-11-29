@@ -1,190 +1,204 @@
-//! Host callbacks: the registered triggers and schedules, and the firing of a write's
+//! Host code: the triggers' and schedules' code named at open, and the firing of a write's
 //! triggers inside its own transaction.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use super::{Open, Staged};
 use crate::events::{CASCADE_DEPTH_CAP, audit_fired};
 use crate::memory::{Budget, Reservation};
-use crate::query::Reader;
+use crate::query::{QueryResult, Reader};
 use crate::schema::Catalog;
+use crate::sql::Effect;
 use crate::sql::ast::EventDeclaration;
-use crate::store::{ChangeSet, Key, Read, StagedValues, TableId};
+use crate::store::{Key, Read, StagedValues, TableId};
 use crate::system::locked;
-use crate::types::{Error, Kind, Result, TriggerContext, TriggerEvent, heap_bytes};
+use crate::types::{
+    Error, Kind, Result, ScheduleDecl, TriggerContext, TriggerEvent, Value, heap_bytes,
+};
 
-type Callback = dyn Fn(&BoundHost, &TriggerContext) -> Result<()> + Send + Sync;
-type CronCallback = dyn Fn(&BoundHost) -> Result<()> + Send + Sync;
-type CronEntry = Arc<(Box<CronCallback>, Reservation)>;
-type Registered = BTreeMap<String, (Arc<Callback>, Reservation)>;
+pub(crate) type TriggerCode = dyn Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync;
+pub(crate) type ScheduleCode = dyn Fn(&InSave<'_>) -> Result<()> + Send + Sync;
 /// A callback on the stack: the thread it runs on, its name, and whether it is a schedule.
 type ActiveCallback = (ThreadId, String, bool);
-type CallbackTable = (Registered, Option<ActiveCallback>);
+
+/// The code a store's triggers and schedules run, named at open: a trigger's by the trigger, a
+/// schedule's by its `TX` name. `without` opens with none of it.
+#[derive(Clone, Default)]
+pub(crate) struct Code {
+    pub(crate) triggers: BTreeMap<String, Arc<TriggerCode>>,
+    pub(crate) schedules: BTreeMap<String, Arc<ScheduleCode>>,
+    pub(crate) without: bool,
+}
 
 pub(crate) struct Triggers {
-    callbacks: Mutex<CallbackTable>,
-    pub(crate) cron: Mutex<BTreeMap<String, CronEntry>>,
+    code: Code,
+    _held: Reservation,
+    /// Opened without code: schedules are paused and a write to a table whose triggers have no
+    /// code is refused when its statement is admitted.
+    pub(crate) without_code: bool,
+    firing: Mutex<Option<ActiveCallback>>,
     pub(crate) running: Mutex<()>,
-    budget: Budget,
 }
 
 impl Triggers {
-    pub(crate) fn new(budget: &Budget) -> Self {
-        Self {
-            callbacks: Mutex::new((BTreeMap::new(), None)),
-            cron: Mutex::new(BTreeMap::new()),
+    /// The code given at open, charged; unless opened without code, the first stored trigger
+    /// or schedule of `catalog` with no code refuses the open.
+    pub(crate) fn new(budget: &Budget, code: Code, catalog: &Catalog) -> Result<Self> {
+        let triggers = code
+            .triggers
+            .iter()
+            .map(|(n, c)| n.len() + size_of_val(&**c));
+        let schedules = code
+            .schedules
+            .iter()
+            .map(|(n, c)| n.len() + size_of_val(&**c));
+        let bytes = triggers.chain(schedules).map(|b| b + 160).sum::<usize>();
+        let triggers = Self {
+            _held: budget.reserve(bytes as u64, "trigger and schedule code")?,
+            without_code: code.without,
+            code,
+            firing: Mutex::new(None),
             running: Mutex::new(()),
-            budget: budget.clone(),
+        };
+        if !triggers.without_code {
+            for (event, _) in catalog.event_values() {
+                triggers.declares(event)?;
+            }
+        }
+        Ok(triggers)
+    }
+
+    /// Refuses a trigger or schedule declaration whose code this open was not given.
+    pub(crate) fn declares(&self, event: &EventDeclaration) -> Result<()> {
+        match event {
+            EventDeclaration::Trigger(trigger) => self.callback(&trigger.name).map(drop),
+            EventDeclaration::Schedule(schedule) => self.schedule(schedule).map(drop),
+            _ => Ok(()),
         }
     }
 
-    pub(crate) fn register_cron<F>(&self, name: &str, callback: F) -> Result<()>
-    where
-        F: Fn(&BoundHost) -> Result<()> + Send + Sync + 'static,
-    {
-        let held = self.budget.reserve(
-            (name.len() + size_of::<F>() + 160) as u64,
-            "schedule registration",
-        )?;
-        locked(&self.cron).insert(name.into(), Arc::new((Box::new(callback), held)));
-        Ok(())
-    }
-
-    pub(crate) fn cron_names(&self) -> BTreeSet<String> {
-        locked(&self.cron).keys().cloned().collect()
-    }
-
-    pub(crate) fn register<F>(&self, catalog: &Catalog, name: &str, callback: F) -> Result<()>
-    where
-        F: Fn(&BoundHost, &TriggerContext) -> Result<()> + Send + Sync + 'static,
-    {
-        if !catalog.event_values().any(|(event, _)| {
-            matches!(event,
-            EventDeclaration::Trigger(trigger) if trigger.name == name)
-        }) {
-            return Err(Error::TriggerNotDeclared {
-                trigger_name: name.into(),
-            });
-        }
-        let mut registered = locked(&self.callbacks);
-        let callbacks = &mut registered.0;
-        if callbacks.contains_key(name) {
-            return Err(Error::TriggerAlreadyRegistered {
-                trigger_name: name.into(),
-            });
-        }
-        let held = self.budget.reserve(
-            (name.len() + size_of::<F>() + 160) as u64,
-            "trigger callback registry",
-        )?;
-        callbacks.insert(name.into(), (Arc::new(callback), held));
-        Ok(())
-    }
-
-    pub(crate) fn retiring<'a>(&'a self, changes: &ChangeSet) -> Result<impl FnOnce() + use<'a>> {
-        let gone = self.registered(|n| changes.erased_schema(&Kind::Trigger.key(n)))?;
-        Ok(move || locked(&self.callbacks).0.retain(|n, _| !gone.contains(n)))
-    }
-
-    pub(crate) fn registered(
-        &self,
-        filter: impl Fn(&String) -> bool,
-    ) -> Result<crate::Owned<Vec<String>>> {
-        let registered = locked(&self.callbacks);
-        let names = registered.0.keys().filter(|n| filter(n));
-        let bytes = names
-            .clone()
-            .map(|n| (size_of::<String>() + n.len()) as u64)
-            .sum();
-        let held = self.budget.reserve(bytes, "callback names answer")?;
-        let mut answer = Vec::with_capacity(names.clone().count());
-        answer.extend(names.cloned());
-        Ok(crate::Owned::charged(answer, held))
-    }
-
-    pub(crate) fn firing_here(&self) -> bool {
-        matches!(&locked(&self.callbacks).1, Some((on, ..)) if *on == std::thread::current().id())
-    }
-
-    pub(crate) fn running_elsewhere(&self) -> Option<(String, bool)> {
-        let here = std::thread::current().id();
-        let (_, on) = &*locked(&self.callbacks);
-        on.clone().filter(|on| on.0 != here).map(|on| (on.1, on.2))
-    }
-    pub(crate) fn complete_initialization(&self, catalog: &Catalog) -> Result<()> {
+    /// Refuses a write to `table`, as the statement is admitted, while one of the triggers
+    /// `catalog` declares on it has no code in this open.
+    pub(crate) fn admit(&self, catalog: &Catalog, table: &str) -> Result<()> {
         for (event, _) in catalog.event_values() {
-            if let EventDeclaration::Trigger(trigger) = event {
+            if let EventDeclaration::Trigger(trigger) = event
+                && trigger.table == table
+            {
                 self.callback(&trigger.name)?;
             }
         }
         Ok(())
     }
-    /// Refuses a write to `table` while one of its triggers has no callback.
-    pub(crate) fn ready(&self, catalog: &Catalog, table: &str) -> Result<()> {
-        for (event, _) in catalog.event_values() {
-            if let EventDeclaration::Trigger(t) = event
-                && t.table == table
-                && let Err(e) = self.callback(&t.name)
-            {
-                let operation = e.to_string();
-                return Err(Error::EngineNotInitialized { operation });
-            }
-        }
-        Ok(())
+
+    pub(crate) fn firing_here(&self) -> bool {
+        matches!(&*locked(&self.firing), Some((on, ..)) if *on == std::thread::current().id())
     }
 
-    pub(crate) fn callback(&self, name: &str) -> Result<Arc<Callback>> {
-        locked(&self.callbacks)
-            .0
+    pub(crate) fn running_elsewhere(&self) -> Option<(String, bool)> {
+        let here = std::thread::current().id();
+        let on = locked(&self.firing).clone();
+        on.filter(|on| on.0 != here).map(|on| (on.1, on.2))
+    }
+
+    pub(crate) fn callback(&self, name: &str) -> Result<Arc<TriggerCode>> {
+        self.code
+            .triggers
             .get(name)
-            .map(|(callback, _)| callback.clone())
-            .ok_or_else(|| Error::TriggerCallbackMissing {
-                trigger_name: name.into(),
+            .cloned()
+            .ok_or_else(|| Error::CallbackMissing {
+                declaration: name.into(),
+                code: name.into(),
             })
     }
-}
 
-/// What a callback is handed: the firing stage and the reader that submitted the write. The
-/// handle the host sees is made from it.
-pub(crate) struct BoundHost {
-    pub(crate) bound: Arc<Bound>,
-    pub(crate) reader: Reader,
-}
-
-/// Owned access to the same stage, available only on its dispatch thread while firing.
-/// There is no writer/maintenance-worker ownership in a bound handle.
-pub(crate) struct Bound {
-    owner: ThreadId,
-    state: Mutex<Option<(Arc<Open>, Staged)>>,
-}
-
-impl Bound {
-    pub(crate) fn with_staged<T>(
-        &self,
-        run: impl FnOnce(&Arc<Open>, &mut Staged) -> Result<T>,
-    ) -> Result<T> {
-        if std::thread::current().id() != self.owner {
-            return Err(Error::CallbackActive {
-                operation: "a statement on another thread".into(),
-            });
-        }
-        let mut state = locked(&self.state);
-        let (open, staged) = state.as_mut().ok_or_else(|| Error::CallbackActive {
-            operation: "a statement after callback dispatch".into(),
-        })?;
-        run(open, staged)
+    pub(crate) fn schedule(&self, schedule: &ScheduleDecl) -> Result<Arc<ScheduleCode>> {
+        let code = self.code.schedules.get(&schedule.callback).cloned();
+        code.ok_or_else(|| Error::CallbackMissing {
+            declaration: schedule.name.clone(),
+            code: schedule.callback.clone(),
+        })
     }
 }
 
-/// Invalidates escaped handles on success, refusal and unwinding, releasing the open store.
-struct Firing<'a>(Arc<Bound>, &'a Open);
+/// Whether this thread runs code of `open`'s store: a trigger, a schedule, a plug-in hook or
+/// delivery code.
+pub(crate) fn running_here(open: &Open) -> bool {
+    open.triggers.firing_here() || super::active(open) || crate::events::in_sink_call()
+}
+
+/// What trigger and schedule code is handed while it runs: the transaction of the save that
+/// fired it, with the permissions of the handle that submitted the save. It lives only for
+/// the call, on the thread the call runs on.
+///
+/// It cannot be sent to another thread:
+///
+/// ```compile_fail
+/// fn sent<T: Send>() {}
+/// sent::<contextdb::InSave<'static>>();
+/// ```
+///
+/// nor shared between two:
+///
+/// ```compile_fail
+/// fn shared<T: Sync>() {}
+/// shared::<contextdb::InSave<'static>>();
+/// ```
+pub struct InSave<'s> {
+    open: &'s Open,
+    staged: &'s RefCell<Staged>,
+    reader: &'s Reader,
+    _here: PhantomData<*const ()>,
+}
+
+impl InSave<'_> {
+    /// Runs one SQL statement inside the firing transaction, as [`crate::Transaction::execute`]
+    /// runs one. To refuse the save, return an error from the code.
+    ///
+    /// # Errors
+    ///
+    /// The statement's own refusals, and [`crate::Error::CallbackReentry`] for a `SET` or a
+    /// `DROP TRIGGER`.
+    pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
+        let open = self.open;
+        let (plan, parsing, form) = open.plans().planned(sql, &open.budget)?;
+        let refused = plan
+            .admin_only()
+            .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
+        if let Some(operation) = refused {
+            return Err(Error::CallbackReentry {
+                operation: operation.into(),
+            });
+        }
+        open.observed(sql, || {
+            if matches!(plan.effect(), Effect::Declares) {
+                open.host(|plugin| plugin.on_ddl(sql))?;
+            }
+            let staged = &mut *self.staged.borrow_mut();
+            let mark = staged.changes.mark();
+            let generation = open.cancelled.load(Relaxed);
+            let text = (sql, parsing, form);
+            let result = open.run(plan, text, params, staged, self.reader, generation);
+            if result.is_err() {
+                staged.changes.rewind(mark);
+                staged.partitions.forget();
+            }
+            result
+        })
+    }
+}
+
+/// Clears the firing thread's marker and wakes the writes waiting behind it, on return and on
+/// unwinding.
+struct Firing<'a>(&'a Open);
 impl Drop for Firing<'_> {
     fn drop(&mut self) {
-        locked(&self.0.state).take();
-        running(self.1, None, false);
+        running(self.0, None, false);
     }
 }
 
@@ -201,7 +215,7 @@ struct Dispatch {
 /// Dispatches each trigger/table/key once; only new staging calls are examined after a callback.
 /// The caller still owns the commit lock and performs the sole durable commit afterwards.
 /// Written through, the statement's rows are read one at a time from their notes, as it left them.
-pub(crate) fn fire(open: &Arc<Open>, staged: Staged) -> (Staged, Result<()>) {
+pub(crate) fn fire(open: &Open, staged: Staged) -> (Staged, Result<()>) {
     if staged.changes.is_empty() || staged.catalog.events.is_empty() {
         return (staged, Ok(()));
     }
@@ -212,7 +226,7 @@ pub(crate) fn fire(open: &Arc<Open>, staged: Staged) -> (Staged, Result<()>) {
     let through = changes
         .operation
         .filter(|_| changes.streaming() && changes.changed_tables().any(fires));
-    with_bound(open, staged, |bound, host| {
+    with_bound(open, staged, |save| {
         let mut dispatch = Dispatch {
             initial: VecDeque::new(),
             pending: VecDeque::new(),
@@ -220,16 +234,18 @@ pub(crate) fn fire(open: &Arc<Open>, staged: Staged) -> (Staged, Result<()>) {
             held: budget.reserve(0, "trigger dispatch identities")?,
             through,
         };
-        bound.with_staged(|_, s| dispatch.enqueue(s, s.changes.rows_changed_since(0), 1))?;
+        let first = save.staged.borrow();
+        dispatch.enqueue(&first, first.changes.rows_changed_since(0), 1)?;
+        drop(first);
         let mut after = vec![b'N'];
         loop {
-            bound.with_staged(|_, staged| dispatch.noted(staged, &mut after))?;
+            dispatch.noted(&save.staged.borrow(), &mut after)?;
             let next = dispatch.initial.pop_front();
             let Some((context, _held)) = next.or_else(|| dispatch.pending.pop_front()) else {
                 break;
             };
             let (name, tx, depth) = (&context.trigger_name, context.tx, context.depth);
-            bound.with_staged(|_, staged| audit_fired(&mut staged.audit, name, tx, depth))?;
+            audit_fired(&mut save.staged.borrow_mut().audit, name, tx, depth)?;
             if context.depth > CASCADE_DEPTH_CAP {
                 return Err(Error::TriggerCascadeDepthExceeded {
                     trigger_name: context.trigger_name,
@@ -238,14 +254,12 @@ pub(crate) fn fire(open: &Arc<Open>, staged: Staged) -> (Staged, Result<()>) {
             }
             let callback = open.triggers.callback(&context.trigger_name)?;
             running(open, Some(context.trigger_name.clone()), false);
-            let mark = bound.with_staged(|_, staged| Ok(staged.changes.mark()))?;
-            catch_unwind(AssertUnwindSafe(|| callback(host, &context))).or_else(|payload| {
-                let text = payload.downcast_ref::<&str>().copied();
-                let text = text.or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-                let text = text.unwrap_or("non-string panic payload");
+            let mark = save.staged.borrow().changes.mark();
+            catch_unwind(AssertUnwindSafe(|| callback(save, &context))).or_else(|payload| {
+                let text = crate::system::panic_text(&*payload);
                 // The engine's copy is charged to the write's firings, before it is made.
                 let bytes = "panic: ".len() + text.len();
-                bound.with_staged(|_, staged| staged.audit.1.grow(bytes as u64))?;
+                save.staged.borrow_mut().audit.1.grow(bytes as u64)?;
                 Err(Error::TriggerCallbackFailed {
                     trigger_name: context.trigger_name,
                     reason: format!("panic: {text}"),
@@ -256,13 +270,12 @@ pub(crate) fn fire(open: &Arc<Open>, staged: Staged) -> (Staged, Result<()>) {
                 .ok_or(Error::QueryCanceled {
                     statement_timeout: false,
                 })?;
-            bound.with_staged(|_, staged| {
-                let written = staged.changes.rows_written_since(mark);
-                let last = staged.audit.0.0.last_mut().expect("this firing's entry");
-                last.2 = u32::try_from(written).unwrap_or(u32::MAX);
-                let rows = staged.changes.rows_changed_since(mark);
-                dispatch.enqueue(staged, rows, context.depth + 1)
-            })?;
+            let staged = &mut *save.staged.borrow_mut();
+            let written = staged.changes.rows_written_since(mark);
+            let last = staged.audit.0.0.last_mut().expect("this firing's entry");
+            last.2 = u32::try_from(written).unwrap_or(u32::MAX);
+            let rows = staged.changes.rows_changed_since(mark);
+            dispatch.enqueue(staged, rows, context.depth + 1)?;
         }
         Ok(())
     })
@@ -271,37 +284,31 @@ pub(crate) fn fire(open: &Arc<Open>, staged: Staged) -> (Staged, Result<()>) {
 pub(crate) fn running(open: &Open, name: Option<String>, schedule: bool) {
     let _turn = locked(&open.committing.0);
     let on = std::thread::current().id();
-    locked(&open.triggers.callbacks).1 = name.map(|name| (on, name, schedule));
+    *locked(&open.triggers.firing) = name.map(|name| (on, name, schedule));
     open.committing.1.notify_all();
 }
 
+/// Lends `staged` to host code, `run`, through the one [`InSave`] it is handed, and takes it
+/// back when the code returns.
 pub(crate) fn with_bound(
-    open: &Arc<Open>,
+    open: &Open,
     mut staged: Staged,
-    run: impl FnOnce(&Arc<Bound>, &BoundHost) -> Result<()>,
+    run: impl FnOnce(&InSave<'_>) -> Result<()>,
 ) -> (Staged, Result<()>) {
     // To its callbacks, what was staged before they run is rows, as a statement's rows are.
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
     }
     let reader = staged.reader.clone();
-    let active = Firing(
-        Arc::new(Bound {
-            owner: std::thread::current().id(),
-            state: Mutex::new(Some((open.clone(), staged))),
-        }),
+    let staged = RefCell::new(staged);
+    let _firing = Firing(open);
+    let result = run(&InSave {
         open,
-    );
-    let bound = &active.0;
-    let host = BoundHost {
-        bound: bound.clone(),
-        reader,
-    };
-    let result = run(bound, &host);
-    let (_, staged) = locked(&bound.state)
-        .take()
-        .expect("dispatch owns an active stage");
-    (staged, result)
+        staged: &staged,
+        reader: &reader,
+        _here: PhantomData,
+    });
+    (staged.into_inner(), result)
 }
 
 impl Dispatch {

@@ -40,10 +40,7 @@ pub fn running<T>(now: Active, call: impl FnOnce() -> T) -> T {
 pub fn reading<T>(reader: &Arc<ReadSession>, call: impl FnOnce() -> T) -> T {
     running(Active::Reader(reader.clone()), call)
 }
-/// Through a handle on the same store that lives only while the statement runs.
+/// Through a clone of the handle that lives only while the statement runs.
 pub fn writing<T>(db: &Database, call: impl FnOnce() -> T) -> T {
-    running(
-        Active::Writer(db.scoped_with_constraints(None, None, None)),
-        call,
-    )
+    running(Active::Writer(db.clone()), call)
 }

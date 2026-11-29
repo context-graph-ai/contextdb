@@ -110,7 +110,7 @@ fn the_read_options_default_to_the_documented_values() {
     use clap::Parser;
     let args = crate::Args::parse_from(["contextdb", "store"]);
     let mut lifted = ReadLimits::default();
-    (lifted.result_rows, lifted.result_bytes) = (u64::MAX, u64::MAX);
+    (lifted.result_rows, lifted.result_bytes) = (None, None);
     lifted.caller_checks_metadata = true;
     let (shell, lifted) = (format!("{:?}", args.limits()), format!("{lifted:?}"));
     assert_eq!(shell, lifted, "M6 lifts only the row and byte ceilings");
@@ -164,7 +164,6 @@ fn store(name: &str, door: WrapStorage) -> Store {
         db.execute(sql, &params! {}).unwrap();
     }
     db.close().unwrap();
-    drop(db);
     let mut options = DatabaseOpenOptions::default();
     (options.maintenance, options.storage) = (Maintenance::Caller, Some(door));
     let writer = Database::open_with_options(&path, options).unwrap();
@@ -292,12 +291,12 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
         read: None,
         result: 0,
     };
-    let at = |active_ms| ReadProgress {
+    let at = |ms| ReadProgress {
         phase: ReadPhase::Executing,
         rows: 0,
         bytes: 0,
         work: 0,
-        active_ms,
+        active: std::time::Duration::from_millis(ms),
     };
     let progress = Progress {
         output,

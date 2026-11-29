@@ -367,7 +367,11 @@ fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     };
     make(0);
     // A reader holds a view while a row is updated and the table dropped (entry 2).
-    let held = db.snapshot().unwrap();
+    let held = db
+        .read_session(Default::default())
+        .unwrap()
+        .into_one_moment()
+        .unwrap();
     support::run(db, "UPDATE big SET note = 'changed' WHERE id = 1");
     support::run(db, "DROP TABLE big");
     make(1000);

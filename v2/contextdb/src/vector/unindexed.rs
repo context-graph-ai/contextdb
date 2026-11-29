@@ -224,6 +224,7 @@ pub(crate) fn track_unindexed(
         if more + 4 > super::block::BLOCK_BYTES as u64
             || changes
                 .setting(UnindexedVectorLimit as usize)?
+                .number()
                 .is_some_and(|n| u64::from(entered.unindexed) >= n)
         {
             seal(changes, entered, &mut pending)?;

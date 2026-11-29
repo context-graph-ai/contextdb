@@ -37,7 +37,7 @@ pub(crate) enum Effect {
     /// Adds, changes or removes rows.
     WritesRows,
     /// Changes one declared setting in its own commit.
-    Sets(crate::settings::Setting, u64),
+    Sets(crate::settings::Setting, crate::settings::Declared),
     /// Changes nothing that is stored.
     Reads,
 }
