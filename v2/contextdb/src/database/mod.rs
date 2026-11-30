@@ -434,10 +434,11 @@ impl Database {
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: Option<usize>) -> Result<()> {
-        self.opened()?.set(
-            MemoryLimit,
-            limit.map_or(Declared::Unlimited, |n| Declared::Value(n as u64)),
-        )
+        let limit = limit.map_or(crate::types::MemoryLimit::Unlimited, |b| {
+            crate::types::MemoryLimit::from_bytes(b as u64)
+        });
+        self.opened()?
+            .set(MemoryLimit, crate::settings::encode_memory_limit(limit))
     }
 
     /// Declares a disk ceiling after committing under the prior ceiling; growth refusals leave the handle usable.
@@ -812,7 +813,6 @@ impl<A> Database<A> {
             db: &self.inner,
         })
     }
-
     /// The memory limit in force, in bytes; `None` when there is none.
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.

@@ -42,10 +42,10 @@ pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, Error,
-    EventTypeDecl, EventTypeTrigger, History, IndexDecl, KeptCounts, Principal, Quantization,
-    Result, Retain, RetainUnit, RouteDecl, RouteWhereIn, ScopeLabel, SinkDecl, SinkError,
-    SinkEvent, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta, TriggerContext,
-    TriggerDecl, TriggerEvent, TxId, Uuid, Value, VectorIndexRef, VectorOptions,
+    EventTypeDecl, EventTypeTrigger, History, IndexDecl, KeptCounts, MemoryLimit, Principal,
+    Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn, ScopeLabel, SinkDecl,
+    SinkError, SinkEvent, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta,
+    TriggerContext, TriggerDecl, TriggerEvent, TxId, Uuid, Value, VectorIndexRef, VectorOptions,
     VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue, VectorSearchMode,
 };
 

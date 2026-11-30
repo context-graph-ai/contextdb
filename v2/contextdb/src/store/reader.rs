@@ -107,7 +107,7 @@ impl ReadStore {
         cache_share: Option<u64>,
         storage: Option<&WrapStorage>,
     ) -> Result<ReadStore> {
-        let cache = reader_page_cache_bytes(budget.limit(), cache_share);
+        let cache = reader_page_cache_bytes(budget.limit().into(), cache_share);
         let account = account(budget.limit(), cache, maps(None));
         let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
         let maps = Arc::new((

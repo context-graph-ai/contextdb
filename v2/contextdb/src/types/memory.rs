@@ -55,6 +55,15 @@ impl From<u64> for MemoryLimit {
     }
 }
 
+impl From<Option<u64>> for MemoryLimit {
+    fn from(opt: Option<u64>) -> Self {
+        match opt {
+            None => Self::Unlimited,
+            Some(bytes) => Self::from_bytes(bytes),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

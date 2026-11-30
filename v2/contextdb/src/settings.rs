@@ -1,4 +1,5 @@
 //! Declared settings: one slot, reader and check for every policy.
+use crate::types::MemoryLimit;
 use crate::{Error, Result};
 
 pub(crate) type Values = [Declared; 8];
@@ -94,6 +95,36 @@ pub(crate) fn applied(at: Setting, declared: Declared, floor: u64) -> Option<u64
         },
     }
 }
+
+impl From<Declared> for MemoryLimit {
+    fn from(declared: Declared) -> Self {
+        match declared {
+            Declared::Default => MemoryLimit::Default,
+            Declared::Unlimited => MemoryLimit::Unlimited,
+            Declared::Value(bytes) => MemoryLimit::Bytes(bytes),
+        }
+    }
+}
+
+impl From<MemoryLimit> for Declared {
+    fn from(limit: MemoryLimit) -> Self {
+        match limit {
+            MemoryLimit::Default => Declared::Default,
+            MemoryLimit::Unlimited => Declared::Unlimited,
+            MemoryLimit::Bytes(bytes) => Declared::Value(bytes),
+        }
+    }
+}
+
+/// Decodes the stored persistent representation of a memory limit into a domain [`MemoryLimit`].
+pub(crate) fn decode_memory_limit(declared: Declared) -> MemoryLimit {
+    declared.into()
+}
+
+/// Encodes a domain [`MemoryLimit`] into its stored persistent representation.
+pub(crate) fn encode_memory_limit(limit: MemoryLimit) -> Declared {
+    limit.into()
+}
 pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
     Setting::ALL
         .into_iter()
@@ -135,7 +166,10 @@ pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     if text.eq_ignore_ascii_case("DEFAULT") {
         return Ok(Declared::Default);
     }
-    if matches!(row.1, Bytes) && text.eq_ignore_ascii_case("NONE") {
+    if at == MemoryLimit && text.eq_ignore_ascii_case("UNLIMITED") {
+        return Ok(Declared::Unlimited);
+    }
+    if at != MemoryLimit && matches!(row.1, Bytes) && text.eq_ignore_ascii_case("NONE") {
         return Ok(Declared::Unlimited);
     }
     let bad = || Error::PlanError(format!("{} has an invalid value", row.0));

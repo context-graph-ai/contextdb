@@ -102,6 +102,11 @@ fn page_cache_bounds_under_unlimited_and_shares() {
     );
 
     assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Default, Some(50)),
+        8 << 20
+    );
+
+    assert_eq!(
         super::reader_page_cache_bytes(MemoryLimit::from_mib(64), Some(50)),
         32 << 20
     );

@@ -90,7 +90,12 @@ pub(crate) fn maps(file: Option<u64>) -> u64 {
 
 /// The lowest memory limit a writer opens under: what an open of an empty file sets aside.
 pub(crate) fn memory_floor() -> u64 {
-    account(Some(0), writer_page_cache_bytes(Some(0)), maps(Some(0))).floor()
+    account(
+        Some(0),
+        writer_page_cache_bytes(crate::types::MemoryLimit::Bytes(0)),
+        maps(Some(0)),
+    )
+    .floor()
 }
 
 /// The bytes of pages a page cache of `cache` bytes holds: each 4 KiB page keeps 160 bytes of
@@ -1360,13 +1365,13 @@ impl Store {
             folder,
             budget,
             &options,
-            writer_page_cache_bytes(budget.limit()),
+            writer_page_cache_bytes(budget.memory_limit()),
         )
     }
 
     /// Refuses a ceiling below cache, transactions and answers, naming the smallest limit.
     /// MemoryBudgetExceeded/set_limit leaves the prior ceiling intact. Cache size changes at
-    /// next open; NONE is accepted, and the caller persists declarations.
+    /// next open; UNLIMITED is accepted, and the caller persists declarations.
     pub(crate) fn count_cache_under(&self, limit: Option<u64>) -> Result<()> {
         let smallest = self.held.budget.used();
         match limit {

@@ -812,7 +812,7 @@ fn writing_in(
 
 /// The page cache the limit a store remembers calls for, read from its data file.
 fn remembered_cache(backend: DataFile) -> Stored<u64> {
-    let cache = super::writer_page_cache_bytes(None);
+    let cache = super::writer_page_cache_bytes(crate::types::MemoryLimit::Default);
     if redb::StorageBackend::len(&backend)? == 0 {
         return Ok(cache);
     }
