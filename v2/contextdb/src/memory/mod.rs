@@ -1,7 +1,38 @@
-//! memory: the budget and the reservations taken from it.
+//! Memory budgets, page cache sizing, and reservation accounting.
 //!
-//! It never allocates on another part's behalf: it counts what the other parts say they are
-//! about to take, and says no before they take it.
+//! # The Single-Pot Model
+//! contextdb does not allocate on another part's behalf. It tracks what
+//! parts declare they are about to take, and refuses with `MemoryBudgetExceeded`
+//! before the allocation happens.
+//!
+//! Every open session (one writer or one reading session) operates under one
+//! [`Budget`]. That budget is a single pot split between:
+//! - **Page cache:** 4 KiB file pages held in memory for rows, index entries, and vector blocks.
+//! - **Plan cache:** Prepared statement plans (1 to 8 MiB).
+//! - **Allowance:** Fixed charge (1 MiB) for small allocations that hold no reservation of their own.
+//! - **Maps and checks:** Page maps for a writer (768 KiB per started 4 GiB of file) or check room for a reader.
+//! - **Working memory:** Dynamic query execution (sorts, joins, vector candidate lists).
+//!
+//! # Lifecycle
+//!
+//! 1. **Open and Gating (`admit`):**
+//!    When a session opens, [`writer_page_cache_bytes`] or [`reader_page_cache_bytes`]
+//!    calculates the page cache size based on the session's [`MemoryLimit`] and optional
+//!    cache share. [`account`] sums the fixed reservations, and [`admit`] ensures the
+//!    declared limit covers this floor. If not, the open is refused before the data file
+//!    is opened. Once opened, the storage library locks the page cache size for the lifetime
+//!    of the open store.
+//!
+//! 2. **Runtime Accounting (`Reservation`):**
+//!    During queries, parts request memory from the session [`Budget`]. If the
+//!    request would cross the ceiling, the statement fails cleanly and committed
+//!    data stays intact. When intermediate data drops, [`Reservation::drop`] automatically
+//!    refunds the bytes to the budget. Answers returned to users are wrapped in
+//!    [`Owned`], holding their memory reservation until dropped by the host.
+//!
+//! 3. **Dynamic Ceilings (`SET MEMORY_LIMIT`):**
+//!    Altering the memory limit adjusts the working memory ceiling immediately. The
+//!    page cache retains its open-time reservation, resizing only on the next reopen.
 
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, VecDeque};
@@ -9,17 +40,40 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use crate::types::{Error, Result};
+use crate::types::{Error, MemoryLimit, Result};
 
-/// The size of the page cache of a store opened under this memory limit, in bytes: a quarter
-/// of the limit and never less than 8 MiB, which is also its size when there is no limit. It is
-/// reserved from the budget when the store is opened and does not change until the store is
-/// closed, because the storage library fixes its cache when the data file is opened.
-pub(crate) fn cache_under(limit: Option<u64>, share: Option<u64>) -> u64 {
-    let limit = limit.unwrap_or(0);
-    share.map_or((limit / 4).max(8 << 20), |p| {
-        limit / 100 * p + limit % 100 * p / 100
-    })
+/// How many bytes of page cache a writer session reserves from its memory limit.
+///
+/// A session's memory limit is one shared budget, split between the store's page cache
+/// and working memory (sorts, vector candidates, and change sets). The page cache size
+/// is fixed for the lifetime of the open store because the storage library fixes its
+/// cache when the data file is opened.
+///
+/// Writers cannot customize their cache proportion: they receive a fixed quarter (25%)
+/// of a declared byte ceiling, with an 8 MiB floor. Uncapped and default sessions
+/// take the 8 MiB minimum.
+pub(crate) fn writer_page_cache_bytes(limit: MemoryLimit) -> u64 {
+    match limit {
+        MemoryLimit::Bytes(b) => (b / 4).max(8 << 20),
+        MemoryLimit::Default | MemoryLimit::Unlimited => 8 << 20,
+    }
+}
+
+/// How many bytes of page cache a read session reserves from its memory limit.
+///
+/// Unlike writers, readers may tune their page cache proportion via `ReadLimits::cache_share`
+/// (0 to 100 percent) to trade file cache capacity against query working memory:
+/// - `Some(0)`: Disables the page cache entirely (0 bytes), maximizing working memory.
+/// - `Some(p)` under a byte ceiling: Allocates exactly `p%` of the declared limit.
+/// - `None` under a byte ceiling: Uses the default quarter (25%), never less than 8 MiB.
+/// - Uncapped or default sessions: Receive the 8 MiB floor (unless share is `Some(0)`).
+pub(crate) fn reader_page_cache_bytes(limit: MemoryLimit, share: Option<u64>) -> u64 {
+    match (limit, share) {
+        (_, Some(0)) => 0,
+        (MemoryLimit::Bytes(b), Some(p)) => b / 100 * p + b % 100 * p / 100,
+        (MemoryLimit::Bytes(b), None) => (b / 4).max(8 << 20),
+        (MemoryLimit::Default | MemoryLimit::Unlimited, _) => 8 << 20,
+    }
 }
 
 #[cfg(test)]
@@ -54,7 +108,10 @@ pub(crate) struct Account {
 
 impl Account {
     pub(crate) fn floor(&self) -> u64 {
-        self.fixed + self.cache + self.plans + self.maps
+        self.fixed
+            .saturating_add(self.cache)
+            .saturating_add(self.plans)
+            .saturating_add(self.maps)
     }
 }
 
@@ -214,6 +271,16 @@ impl Budget {
     pub(crate) fn limit(&self) -> Option<u64> {
         let limit = self.counts.limit.load(SeqCst);
         (limit != NO_CEILING).then_some(limit)
+    }
+
+    /// The declared limit as a domain [`MemoryLimit`].
+    pub(crate) fn memory_limit(&self) -> MemoryLimit {
+        let limit = self.counts.limit.load(SeqCst);
+        if limit == NO_CEILING {
+            MemoryLimit::Unlimited
+        } else {
+            MemoryLimit::Bytes(limit)
+        }
     }
 
     /// Bytes spoken for now: the cache, the allowance and every live reservation.

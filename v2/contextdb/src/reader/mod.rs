@@ -198,10 +198,14 @@ impl ReadSession {
             options.limits.cache_share.unwrap_or(0),
             Some(100),
         )?;
-        let limit = options.limits.memory;
-        let cache = crate::store::cache_under(limit, options.limits.cache_share);
-        crate::memory::admit(limit, crate::memory::account(limit, cache, maps(None)))?;
-        let budget = Budget::new(limit)?;
+        let limit = crate::types::MemoryLimit::from(options.limits.memory);
+        let cache = crate::memory::reader_page_cache_bytes(limit, options.limits.cache_share);
+        let ceiling = match limit {
+            crate::types::MemoryLimit::Bytes(b) => Some(b),
+            crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => None,
+        };
+        crate::memory::admit(ceiling, crate::memory::account(ceiling, cache, maps(None)))?;
+        let budget = Budget::new(ceiling)?;
         let store = ReadStore::open(
             path.as_ref(),
             &budget,

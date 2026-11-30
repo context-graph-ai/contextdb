@@ -60,6 +60,99 @@ fn each_read_limit_refuses_by_name() {
             "share {share:?} under {memory} MiB: declared, default, effective percent, cache bytes, session memory"
         );
     }
+    for (share, shown) in [
+        (
+            None,
+            [
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Int64(8 << 20),
+                support::text("unlimited"),
+            ],
+        ),
+        (
+            Some(50),
+            [
+                Value::Int64(50),
+                Value::Null,
+                Value::Null,
+                Value::Int64(8 << 20),
+                support::text("unlimited"),
+            ],
+        ),
+        (
+            Some(0),
+            [
+                Value::Int64(0),
+                Value::Null,
+                Value::Null,
+                Value::Int64(0),
+                support::text("unlimited"),
+            ],
+        ),
+    ] {
+        let limits = ReadLimits {
+            cache_share: share,
+            memory: None,
+            ..defaults.clone()
+        };
+        let session = db.read_session(limits).unwrap();
+        let row = support::rows(&session, "SHOW READ_CACHE_SHARE").remove(0);
+        assert_eq!(
+            row, shown,
+            "unlimited memory with share {share:?}: declared, default, effective percent, cache bytes, session memory"
+        );
+    }
+    let overflow_open = db
+        .read_session(ReadLimits {
+            cache_share: Some(100),
+            memory: Some(u64::MAX - 1),
+            ..defaults.clone()
+        })
+        .err();
+    assert!(
+        matches!(overflow_open, Some(Error::MemoryBudgetExceeded { .. })),
+        "u64::MAX - 1 at 100% cache share must refuse instead of overflowing: {overflow_open:?}"
+    );
+    let huge = 1u64 << 60;
+    let huge_session = db
+        .read_session(ReadLimits {
+            cache_share: Some(0),
+            memory: Some(huge),
+            ..defaults.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        support::rows(&huge_session, "SHOW READ_CACHE_SHARE").remove(0),
+        [
+            Value::Int64(0),
+            Value::Int64(25),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Int64(huge as i64),
+        ],
+        "SHOW READ_CACHE_SHARE must not overflow on large finite memory limits"
+    );
+    let max_finite = u64::MAX - 1;
+    let max_session = db
+        .read_session(ReadLimits {
+            cache_share: Some(0),
+            memory: Some(max_finite),
+            ..defaults.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        support::rows(&max_session, "SHOW READ_CACHE_SHARE").remove(0),
+        [
+            Value::Int64(0),
+            Value::Int64(24),
+            Value::Int64(0),
+            Value::Int64(0),
+            support::text(&max_finite.to_string()),
+        ],
+        "SHOW READ_CACHE_SHARE must not silently clamp u64 budgets above i64::MAX"
+    );
     for share in [95, 100] {
         let limits = ReadLimits {
             cache_share: Some(share),

@@ -208,6 +208,7 @@ pub enum Create {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteOpenOptions<'a> {
     pub(crate) create: Create,
+    pub(crate) memory_limit: crate::types::MemoryLimit,
     pub(crate) clock: Option<&'a Arc<dyn Clock>>,
     pub(crate) deadline: Option<SystemTime>,
     pub(crate) cancel: Option<&'a AtomicBool>,
@@ -764,7 +765,7 @@ fn writing_in(
         locked(&maps.0).cover(super::maps(Some(redb::StorageBackend::len(&backend)?)))?;
         // Waits at most for a probe's instant.
         let running = Locked::exclusive(open("data", Opening::Read)?)?;
-        if budget.limit().is_none() && bytes != 0 {
+        if options.memory_limit.is_default() && bytes != 0 {
             bytes = remembered_cache(backend.clone())?;
         }
         cache.grow(bytes.saturating_sub(cache.bytes()))?;
@@ -812,7 +813,7 @@ fn writing_in(
 
 /// The page cache the limit a store remembers calls for, read from its data file.
 fn remembered_cache(backend: DataFile) -> Stored<u64> {
-    let cache = super::cache_under(None, None);
+    let cache = super::writer_page_cache_bytes(crate::types::MemoryLimit::Default);
     if redb::StorageBackend::len(&backend)? == 0 {
         return Ok(cache);
     }
@@ -821,7 +822,7 @@ fn remembered_cache(backend: DataFile) -> Stored<u64> {
         .set_cache_size(super::pages(cache))
         .open_read_only_with_backend(backend)?;
     match disk::remembered_limit(&data) {
-        Ok(limit) => Ok(super::cache_under(limit, None)),
+        Ok(limit) => Ok(super::writer_page_cache_bytes(limit)),
         Err(disk::Failed::Storage(redb::Error::TableDoesNotExist(_))) => Ok(cache),
         Err(error) => Err(error),
     }

@@ -424,7 +424,7 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
 
     // Under the default limit a list of 40,000 values is read whole.
     db.set_memory_limit(None)
-        .expect("NONE is accepted where the store was opened with no limit (README:182)");
+        .expect("UNLIMITED is accepted where the store was opened with no limit (README:182)");
     support::insert_together(&db, 20_001..=40_000);
     db.set_memory_limit(Some(16 * MIB)).unwrap();
     let wide = db.execute(&list(40_000), &params! {});
@@ -566,8 +566,8 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     let db = support::reopen(db, &folder);
     assert_eq!(support::limit(&db), Some(1_073_741_824));
 
-    // M4: with no opening option the session has no starting ceiling, takes NONE and any size
-    // at or above its floor, and NONE survives reopen.
+    // M4: with no opening option the session has no starting ceiling, takes UNLIMITED and any size
+    // at or above its floor, and UNLIMITED survives reopen.
     assert_eq!(support::memory_shown(&db, "startup_ceiling"), Value::Null);
     support::run(&db, "SET MEMORY_LIMIT 4096G");
     assert_eq!(
@@ -575,9 +575,37 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
         Some(1 << 42),
         "a limit above the machine's memory"
     );
-    support::run(&db, "SET MEMORY_LIMIT NONE");
+    support::run(&db, "SET MEMORY_LIMIT UNLIMITED");
+    assert_eq!(
+        support::memory_shown(&db, "limit"),
+        Value::Text("unlimited".into())
+    );
     let db = support::reopen(db, &folder);
-    assert_eq!(support::limit(&db), None, "NONE survives reopen");
+    assert_eq!(support::limit(&db), None, "UNLIMITED survives reopen");
+    assert_eq!(
+        support::memory_shown(&db, "limit"),
+        Value::Text("unlimited".into())
+    );
+    // Explicit Unlimited at open uses the 8 MiB cache rather than a remembered 512 MiB limit's
+    // 128 MiB cache, and u64::MAX - 1 is rejected rather than stored as the RESET sentinel.
+    db.set_memory_limit(Some(512 * MIB)).unwrap();
+    assert!(matches!(
+        db.set_memory_limit(Some(usize::MAX - 1)),
+        Err(Error::PlanError(_))
+    ));
+    assert_eq!(support::limit(&db), Some(512 * MIB));
+    support::close(db);
+    let mut unlimited_open = contextdb::DatabaseOpenOptions::default();
+    unlimited_open.memory_limit = Some(usize::MAX);
+    let db = contextdb::Database::open_with_options(&folder, unlimited_open).unwrap();
+    assert_eq!(support::limit(&db), None);
+    assert!(
+        support::used(&db) < 32 * MIB,
+        "explicit Unlimited must not inherit remembered 128 MiB cache: used={}",
+        support::used(&db)
+    );
+    db.set_memory_limit(None).unwrap();
+    let db = support::reopen(db, &folder);
     // An opening option is the ceiling: a value above it is refused naming it.
     let opened = support::open_limited(&support::folder("limit-above-option"), 64 * MIB);
     let ceiling = support::memory_shown(&opened, "startup_ceiling");
@@ -586,7 +614,7 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
         Value::Int64(64 << 20),
         "the option is the starting ceiling"
     );
-    for past in ["SET MEMORY_LIMIT 65M", "SET MEMORY_LIMIT NONE"] {
+    for past in ["SET MEMORY_LIMIT 65M", "SET MEMORY_LIMIT UNLIMITED"] {
         let refused = support::refusal(&opened, past).to_string();
         assert!(
             refused.contains("67108864"),

@@ -75,6 +75,7 @@ pub struct ReadLimits {
     /// check, 11,018,240 bytes with no cache share.
     pub memory: Option<u64>,
     /// Percent of `memory` given to the page cache, 0 to 100; absent keeps a quarter, 8 MiB at least.
+    /// With no memory ceiling, any non-zero share gives 8 MiB.
     pub cache_share: Option<u64>,
     /// Rows a cursor fetch given no count returns at most; default 100.
     pub cursor_page_rows: u64,

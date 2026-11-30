@@ -51,7 +51,7 @@ pub struct DatabaseOpenOptions {
     /// `None`, the default, takes the limit the store remembers from the last
     /// `SET MEMORY_LIMIT` or [`crate::Database::set_memory_limit`]. If never declared, it takes a
     /// quarter of known Linux machine/cgroup-v2 memory, or 2 GiB when unknown.
-    /// Detection uses Linux procfs; macOS uses the 2 GiB fallback. Explicit NONE stays unlimited.
+    /// Detection uses Linux procfs; macOS uses the 2 GiB fallback. Explicit UNLIMITED stays unlimited.
     /// A limit given here holds until the store is closed and leaves what the
     /// store remembers as it is.
     ///
@@ -133,6 +133,11 @@ impl<'a> From<&'a DatabaseOpenOptions> for crate::store::WriteOpenOptions<'a> {
     fn from(options: &'a DatabaseOpenOptions) -> Self {
         Self {
             create: options.create,
+            memory_limit: options
+                .memory_limit
+                .map_or(crate::types::MemoryLimit::Default, |b| {
+                    crate::types::MemoryLimit::from_bytes(b as u64)
+                }),
             clock: options.clock.as_ref(),
             deadline: options.deadline,
             cancel: options.cancel.as_deref(),
@@ -377,9 +382,17 @@ impl Open {
         verify: query::Verify,
     ) -> Result<Arc<Open>> {
         // The opening option is the session's ceiling, and the only one.
-        let ceiling = options.memory_limit.map(|l| l as u64);
+        let ceiling_limit = options
+            .memory_limit
+            .map_or(crate::types::MemoryLimit::Default, |b| {
+                crate::types::MemoryLimit::from_bytes(b as u64)
+            });
+        let ceiling = match ceiling_limit {
+            crate::types::MemoryLimit::Bytes(b) => Some(b),
+            crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => None,
+        };
         let file = crate::store::data_len(path).unwrap_or(0);
-        let cache = crate::store::cache_under(ceiling, None);
+        let cache = crate::memory::writer_page_cache_bytes(ceiling_limit);
         crate::memory::admit(
             ceiling,
             crate::memory::account(ceiling, cache, maps(Some(file))),

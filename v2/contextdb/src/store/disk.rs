@@ -11,7 +11,7 @@
 //! changed the schema, the next free place, the declared memory limit, each table's row count,
 //! and the vector part's three numbers.
 
-use crate::settings::{Declared, MemoryLimit};
+use crate::settings::{Declared, Setting};
 use std::cell::Cell;
 use std::io::{self, ErrorKind};
 use std::ops::{Bound, Range};
@@ -29,7 +29,7 @@ use super::{
 use super::{NOTE, SET, counts, drop, locked, record, split};
 use super::{VectorId, VectorNumber, VectorRecord};
 use crate::memory::{Budget, Passing, Reservation};
-use crate::types::{Error, Result, TxId, Value};
+use crate::types::{Error, MemoryLimit, Result, TxId, Value};
 
 /// What a call into the storage library gives, before it is told as the engine tells it.
 pub(super) type Stored<T> = std::result::Result<T, Failed>;
@@ -325,11 +325,14 @@ fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Declared
     Ok(declared(numbers.get(at as u64 + 3)?.map(|n| n.value())))
 }
 
-/// The memory limit explicitly remembered by the newest commit, without a default.
-pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<Option<u64>> {
+/// The memory limit explicitly remembered by the newest commit.
+pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<MemoryLimit> {
     let read = data.begin_read()?;
     let numbers = read.open_table(NUMBERS)?;
-    Ok(setting(&numbers, MemoryLimit as usize)?.number())
+    Ok(crate::settings::decode_memory_limit(setting(
+        &numbers,
+        Setting::MemoryLimit as usize,
+    )?))
 }
 
 /// Makes the tables in a data file that does not have them yet.

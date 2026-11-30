@@ -187,7 +187,7 @@ SELECT column, ... | * FROM table [WHERE condition]
   ORDER BY column <=> vector [USE VECTOR AUTO | EXACT | INDEXED] [USE RANK name] [LIMIT k] [OFFSET m];
                                                            -- USE RANK needs a LIMIT
 EXPLAIN select | insert | update | delete;
-SET MEMORY_LIMIT 512M;   SET MEMORY_LIMIT NONE;   SHOW MEMORY_LIMIT;
+SET MEMORY_LIMIT 512M;   SET MEMORY_LIMIT UNLIMITED;   SHOW MEMORY_LIMIT;
 SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
@@ -1367,7 +1367,7 @@ The signatures of `Database::memory_limit`, `memory_used`, `table_names` and
 `table_names() -> Result<Owned<Vec<String>>>` and `committed_watermark() -> Result<TxId>`;
 use `?` before inspecting the answer. An `Owned` answer keeps its memory charged until it is
 dropped and reads as the value it holds. `memory_limit()?` gives `Some(resolved_ceiling)`
-on an undeclared store; `None` means an unlimited ceiling, including explicit `NONE`.
+on an undeclared store; `None` means an unlimited ceiling, including explicit `UNLIMITED`.
 Maintenance commits can advance the watermark without
 a host write. `memory_used` includes plan-cache, trigger and request-buffer reservations.
 Database control and inspection calls also return `CallbackReentry` on the firing thread
@@ -1475,7 +1475,7 @@ Channel startup errors leave ordinary database operations available.
 
 `db.set_memory_limit(Some(bytes))` or `SET MEMORY_LIMIT 512M` declares how much memory the
 engine may use for data in the writing process, and the store remembers it: every later open
-for writing that names no limit of its own is under it, until it is changed or set to `NONE`.
+for writing that names no limit of its own is under it, until it is changed or set to `UNLIMITED`.
 A statement that would pass the limit is refused and committed rows stay as they were:
 
 ```text
@@ -1483,7 +1483,7 @@ memory limit reached during transaction: 30000210 bytes were needed and 7340032 
 ```
 
 SQL memory literals are digits followed by uppercase `K`, `M` or `G` (powers of 1024),
-or `NONE`; `=` and single quotes are optional. Raw bytes and lowercase suffixes
+or `UNLIMITED`; `=` and single quotes are optional. Raw bytes and lowercase suffixes
 produce the unsupported-setting `PlanError`; `64MiB` instead gives `ParseError` after
 matching its `64M` prefix. Neither form is accepted.
 The CLI `--memory-limit` separately accepts raw bytes.
@@ -1495,7 +1495,7 @@ memory the process may use is the smallest of the machine's physical memory (`Me
 size) and every cgroup v2 `memory.max` from the process's own group up to the root. Where none of
 these can be read (Windows, a sandbox), the default is 2 GiB, and nothing caps a larger
 declared limit.
-`SET MEMORY_LIMIT NONE` explicitly declares no ceiling and survives reopen; it is distinct
+`SET MEMORY_LIMIT UNLIMITED` explicitly declares no ceiling and survives reopen; it is distinct
 from never declaring a limit.
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set -->
 
@@ -1545,10 +1545,10 @@ echo "SET MEMORY_LIMIT 64M;" | contextdb ./notes --write --memory-limit 64M
 ```
 
 `SHOW MEMORY_LIMIT` returns one row about the session that asks, a writer's or a reader's:
-`limit` (its limit in bytes, or `none`), `used` (bytes in use now, the 1 MiB and the page cache
+`limit` (its limit in bytes, or `unlimited`), `used` (bytes in use now, the 1 MiB and the page cache
 included), `available` (what is left under the limit), `startup_ceiling` (the limit the session
 was opened under) and `ceiling_refresh_failures` (always 0 in this version). In a session with
-no limit it reports `none` as the limit and includes both caches in `used`: at least
+no limit it reports `unlimited` as the limit and includes both caches in `used`: at least
 10 MiB, plus live allocations. A narrowed handle receives the same columns for its own limit,
 with `QueryResult::peak_bytes()` withheld as `None`.
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
