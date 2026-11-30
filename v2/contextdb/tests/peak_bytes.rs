@@ -68,7 +68,7 @@ fn a_writes_peak_bytes_cover_its_commit() {
     let whole = figure(support::run(&first, "DELETE FROM docs"));
     // The twin's record is empty too, and takes its line for the statement on top of the peak.
     let limit = whole as usize + support::form_charge("DELETE FROM docs");
-    twin.set_memory_limit(Some(limit))
+    twin.set_memory_limit(limit as u64)
         .expect("the figure and the record's line as the limit");
     support::run(&twin, "DELETE FROM docs");
 }

@@ -5,7 +5,7 @@
 mod support;
 
 use contextdb::serde_json::{self, json};
-use contextdb::{Error, ReadLimits, ReadSession, Value, params};
+use contextdb::{Error, MemoryLimit, ReadLimits, ReadSession, Value, params};
 
 use support::Run;
 
@@ -16,7 +16,7 @@ fn a_statement_that_would_cross_the_limit_is_refused_by_name_and_committed_rows_
     let folder = support::folder("memory-limit-refuses");
     let limit = 16 * MIB;
     let db = support::open_limited(&folder, limit);
-    assert_eq!(support::limit(&db), Some(limit));
+    assert_eq!(support::limit_bytes(&db), limit);
     support::declare(&db);
     support::insert(&db, 1..=10);
     support::run(&db, "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)");
@@ -170,7 +170,7 @@ fn a_value_too_large_for_the_limit_is_refused_while_its_row_is_still_counted() {
     // The JSON row plus one 18-times field figure fits; two figures cannot fit.
     let room = 22 * field.len() + support::statement_text_bytes(sql);
     let limit = support::used(&db) + room;
-    db.set_memory_limit(Some(limit)).unwrap();
+    db.set_memory_limit(limit as u64).unwrap();
     let answer = db.execute(sql, &params! {}).expect("one field figure fits");
     eprintln!(
         "field bytes={}, spare={room}, peak={:?}",
@@ -360,7 +360,7 @@ fn an_in_list_over_a_join_needs_the_room_of_the_same_list_over_a_table() {
     );
     let used = support::used(&db);
     let answered = |sql: &str, room: usize| {
-        db.set_memory_limit(Some(used + support::limit_work_bytes() + room))
+        db.set_memory_limit((used + support::limit_work_bytes() + room) as u64)
             .expect("a limit above what is in use");
         match db.execute(sql, &params! {}) {
             Ok(_) => true,
@@ -403,7 +403,7 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
     support::declare(&db);
     support::insert_together(&db, 1..=20_000);
     let limit = support::used(&db) + MIB;
-    db.set_memory_limit(Some(limit))
+    db.set_memory_limit(limit as u64)
         .expect("1 MiB above what is in use");
     let list = |most: i64| format!("SELECT 3 IN (SELECT id FROM t WHERE id <= {most}) AS found");
     let kept = "WITH w AS (SELECT id FROM t WHERE id <= 15000) SELECT COUNT(*) FROM w";
@@ -423,14 +423,14 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
     }
 
     // Under the default limit a list of 40,000 values is read whole.
-    db.set_memory_limit(None)
+    db.set_memory_limit(MemoryLimit::Unlimited)
         .expect("UNLIMITED is accepted where the store was opened with no limit (README:182)");
     support::insert_together(&db, 20_001..=40_000);
-    db.set_memory_limit(Some(16 * MIB)).unwrap();
+    db.set_memory_limit((16 * MIB) as u64).unwrap();
     let wide = db.execute(&list(40_000), &params! {});
     assert!(wide.is_ok(), "a 40,000-value list fits 16 MiB: {wide:?}");
     // The script's list/CTE/join cases use the same dynamically measured opening charge.
-    db.set_memory_limit(Some(256 * MIB)).unwrap();
+    db.set_memory_limit((256 * MIB) as u64).unwrap();
     support::run(&db, "CREATE TABLE digits(n INTEGER PRIMARY KEY)");
     support::run(
         &db,
@@ -447,7 +447,7 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
         let _ = db.execute(sql, &params! {});
     }
     let baseline = support::used(&db);
-    db.set_memory_limit(Some(baseline + MIB)).unwrap();
+    db.set_memory_limit((baseline + MIB) as u64).unwrap();
     for (sql, count) in [
         (
             "SELECT COUNT(*) FROM digits WHERE n IN (SELECT a.n FROM digits a CROSS JOIN digits b)",
@@ -485,7 +485,7 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
     );
 
     // Fund parsing and planning, but leave the subquery no room for its own list.
-    db.set_memory_limit(Some(256 * MIB))
+    db.set_memory_limit((256 * MIB) as u64)
         .expect("room to declare the empty table");
     support::run(&db, "CREATE TABLE nothing (n INTEGER PRIMARY KEY)");
     let plain = "SELECT n FROM nothing";
@@ -539,40 +539,52 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     support::assert_default_limit(support::limit(&db), "a store never given a limit, reopened");
 
     // Declared through the library.
-    db.set_memory_limit(Some(512 * MIB))
+    db.set_memory_limit((512 * MIB) as u64)
         .expect("declare a limit");
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
     assert_eq!(
         support::memory_shown(&db, "limit"),
         Value::Int64(536_870_912)
     );
     let db = support::reopen(db, &folder);
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
 
     // Declared in SQL, in the sizes SQL takes.
     support::run(&db, "SET MEMORY_LIMIT 1G");
-    assert_eq!(support::limit(&db), Some(1_073_741_824));
+    assert_eq!(support::limit_bytes(&db), 1_073_741_824);
     let db = support::reopen(db, &folder);
-    assert_eq!(support::limit(&db), Some(1_073_741_824));
+    assert_eq!(support::limit_bytes(&db), 1_073_741_824);
     support::run(&db, "SET MEMORY_LIMIT DEFAULT");
     support::assert_default_limit(support::limit(&db), "after SET MEMORY_LIMIT DEFAULT");
+    // Declared through the library as the default: the same as SET MEMORY_LIMIT DEFAULT.
+    support::run(&db, "SET MEMORY_LIMIT 1G");
+    db.set_memory_limit(MemoryLimit::Default).unwrap();
+    support::assert_default_limit(support::limit(&db), "after set_memory_limit(Default)");
+    let db = support::reopen(db, &folder);
+    support::assert_default_limit(support::limit(&db), "set_memory_limit(Default), reopened");
+    // A limit above i64::MAX is shown as its exact number.
+    support::run(&db, "SET MEMORY_LIMIT 10000000000G");
+    assert_eq!(
+        support::memory_shown(&db, "limit"),
+        Value::Text("10737418240000000000".into())
+    );
     support::run(&db, "SET MEMORY_LIMIT 1G");
 
     // An open that names a limit has that limit for as long as it is open. The store goes on
     // remembering the one that was declared.
     support::close(db);
     let db = support::open_limited(&folder, 64 * MIB);
-    assert_eq!(support::limit(&db), Some(64 * MIB));
+    assert_eq!(support::limit_bytes(&db), 64 * MIB);
     let db = support::reopen(db, &folder);
-    assert_eq!(support::limit(&db), Some(1_073_741_824));
+    assert_eq!(support::limit_bytes(&db), 1_073_741_824);
 
     // M4: with no opening option the session has no starting ceiling, takes UNLIMITED and any size
     // at or above its floor, and UNLIMITED survives reopen.
     assert_eq!(support::memory_shown(&db, "startup_ceiling"), Value::Null);
     support::run(&db, "SET MEMORY_LIMIT 4096G");
     assert_eq!(
-        support::limit(&db),
-        Some(1 << 42),
+        support::limit_bytes(&db),
+        1 << 42,
         "a limit above the machine's memory"
     );
     support::run(&db, "SET MEMORY_LIMIT UNLIMITED");
@@ -581,30 +593,41 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
         Value::Text("unlimited".into())
     );
     let db = support::reopen(db, &folder);
-    assert_eq!(support::limit(&db), None, "UNLIMITED survives reopen");
+    assert_eq!(
+        support::limit(&db),
+        MemoryLimit::Unlimited,
+        "UNLIMITED survives reopen"
+    );
     assert_eq!(
         support::memory_shown(&db, "limit"),
         Value::Text("unlimited".into())
     );
     // Explicit Unlimited at open uses the 8 MiB cache rather than a remembered 512 MiB limit's
     // 128 MiB cache, and u64::MAX - 1 is rejected rather than stored as the RESET sentinel.
-    db.set_memory_limit(Some(512 * MIB)).unwrap();
+    db.set_memory_limit((512 * MIB) as u64).unwrap();
     assert!(matches!(
-        db.set_memory_limit(Some(usize::MAX - 1)),
+        db.set_memory_limit(u64::MAX - 1),
         Err(Error::PlanError(_))
     ));
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
     support::close(db);
+    // u64::MAX is no size: an open that names it is refused before anything is sized.
+    let mut max_open = contextdb::DatabaseOpenOptions::default();
+    max_open.memory_limit = MemoryLimit::Bytes(u64::MAX);
+    assert!(matches!(
+        contextdb::Database::open_with_options(&folder, max_open),
+        Err(Error::PlanError(_))
+    ));
     let mut unlimited_open = contextdb::DatabaseOpenOptions::default();
-    unlimited_open.memory_limit = Some(usize::MAX);
+    unlimited_open.memory_limit = MemoryLimit::Unlimited;
     let db = contextdb::Database::open_with_options(&folder, unlimited_open).unwrap();
-    assert_eq!(support::limit(&db), None);
+    assert_eq!(support::limit(&db), MemoryLimit::Unlimited);
     assert!(
         support::used(&db) < 32 * MIB,
         "explicit Unlimited must not inherit remembered 128 MiB cache: used={}",
         support::used(&db)
     );
-    db.set_memory_limit(None).unwrap();
+    db.set_memory_limit(MemoryLimit::Unlimited).unwrap();
     let db = support::reopen(db, &folder);
     // An opening option is the ceiling: a value above it is refused naming it.
     let opened = support::open_limited(&support::folder("limit-above-option"), 64 * MIB);
@@ -621,6 +644,14 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
             "{past} names the option: {refused}"
         );
     }
+    // The default declared through the library has the outcome SET MEMORY_LIMIT DEFAULT has.
+    let by_sql = opened.execute("SET MEMORY_LIMIT DEFAULT", &params! {});
+    let by_call = opened.set_memory_limit(MemoryLimit::Default);
+    assert_eq!(
+        by_call.map_err(|error| error.to_string()),
+        by_sql.map(drop).map_err(|error| error.to_string()),
+        "set_memory_limit(Default) is SET MEMORY_LIMIT DEFAULT"
+    );
 
     // A reader reports a limit too, and it is the reader's own, not the one the store keeps.
     support::run(&db, "SET MEMORY_LIMIT 1G");
@@ -684,16 +715,16 @@ fn a_limit_set_inside_a_transaction_holds_at_once_and_a_rollback_does_not_undo_i
     let limit = Value::Int64(536_870_912);
     assert_eq!(support::memory_shown(&tx, "limit"), limit);
     assert_eq!(support::memory_shown(&db, "limit"), limit);
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
 
     // The rollback takes the row back and leaves the limit, in this open and in the store.
     tx.rollback();
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
     assert_eq!(support::memory_shown(&db, "limit"), limit);
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
     let db = support::reopen(db, &folder);
     assert_eq!(support::memory_shown(&db, "limit"), limit);
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
 
     // The same when the transaction is dropped instead.
     {
@@ -701,13 +732,13 @@ fn a_limit_set_inside_a_transaction_holds_at_once_and_a_rollback_does_not_undo_i
         support::run(&tx, "SET MEMORY_LIMIT 1G");
         // The transaction is dropped here, uncommitted.
     }
-    assert_eq!(support::limit(&db), Some(1_073_741_824));
+    assert_eq!(support::limit_bytes(&db), 1_073_741_824);
     let db = support::reopen(db, &folder);
     assert_eq!(
         support::memory_shown(&db, "limit"),
         Value::Int64(1_073_741_824)
     );
-    assert_eq!(support::limit(&db), Some(1_073_741_824));
+    assert_eq!(support::limit_bytes(&db), 1_073_741_824);
 }
 
 #[test]
@@ -721,7 +752,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         // the file, so a compaction step is due.
         let folder = support::folder(&format!("compaction-under-a-small-limit-{notes}"));
         let reads = std::sync::Arc::new(AtomicU64::new(0));
-        let opened = |limit: Option<usize>| {
+        let opened = |limit: contextdb::MemoryLimit| {
             let mut options = contextdb::DatabaseOpenOptions::default();
             options.memory_limit = limit;
             options.storage = Some(support::storage({
@@ -734,7 +765,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
             }));
             support::open_with(&folder, options).expect("open through the counting door")
         };
-        let db = opened(None);
+        let db = opened(MemoryLimit::Default);
         support::run(
             &db,
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) \
@@ -754,10 +785,10 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         support::close(db);
         // What a fresh open uses, and 32 KiB of room over it: less than the step's allowance of
         // 256 pages, the pages it may read and write (S3), which it reserves before reading one.
-        let db = opened(None);
+        let db = opened(MemoryLimit::Default);
         let limit = support::used(&db) + 32 * 1024;
         support::close(db);
-        let db = opened(Some(limit));
+        let db = opened(MemoryLimit::Bytes(limit as u64));
         let before = (
             reads.load(Ordering::SeqCst),
             support::data_file(&folder),
@@ -778,7 +809,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         );
         support::close(db);
         // With the memory the pass goes on a step a cycle, and a step moves a page (S3, S4).
-        let db = opened(None);
+        let db = opened(MemoryLimit::Default);
         let moved = (0..16).any(|_| {
             let report = db.run_maintenance_cycle().expect("a cycle with memory");
             support::count(report.compacted_pages) > 0
@@ -789,7 +820,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         let window = "WITH r AS (SELECT ROW_NUMBER() OVER (ORDER BY body) AS n FROM notes) SELECT COUNT(*) FROM r WHERE n = 1";
         assert_eq!(support::int(&db, window), 1);
         let used = support::used(&db);
-        db.set_memory_limit(Some(used + support::limit_work_bytes() + 64 * 1024))
+        db.set_memory_limit((used + support::limit_work_bytes() + 64 * 1024) as u64)
             .unwrap();
         assert!(matches!(
             support::refusal(&db, window),

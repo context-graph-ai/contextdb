@@ -98,7 +98,7 @@ pub fn limit_work_bytes() -> usize {
 /// Opens a store for writing under a memory limit of this many bytes. It must open.
 pub fn open_limited(folder: &Path, limit: usize) -> Database {
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(limit);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
     open_with(folder, options).unwrap_or_else(|error| {
         panic!("an open under a limit of {limit} bytes was refused: {error:?}")
     })
@@ -119,7 +119,7 @@ pub fn reader_options(limit: Option<usize>) -> ReadSessionOptions {
     options.limits.result_bytes = None;
     options.limits.work = None;
     options.limits.active = None;
-    options.limits.memory = Some(limit.unwrap_or(512 << 20) as u64);
+    options.limits.memory = contextdb::MemoryLimit::Bytes(limit.unwrap_or(512 << 20) as u64);
     options
 }
 pub fn read_session(
@@ -163,11 +163,19 @@ pub fn form_of(sql: &str) -> String {
     }
     form
 }
+/// `memory_used`, in the `usize` the tests count room in.
 pub fn used(db: &Database) -> usize {
-    db.memory_used().unwrap()
+    usize::try_from(db.memory_used().unwrap()).unwrap()
 }
-pub fn limit(db: &Database) -> Option<usize> {
+pub fn limit(db: &Database) -> contextdb::MemoryLimit {
     db.memory_limit().unwrap()
+}
+/// The limit in force, which must be a size.
+pub fn limit_bytes(db: &Database) -> usize {
+    match limit(db) {
+        contextdb::MemoryLimit::Bytes(bytes) => usize::try_from(bytes).unwrap(),
+        other => panic!("the limit in force is {other:?}, not a size"),
+    }
 }
 pub fn names(db: &Database) -> Vec<String> {
     db.table_names().unwrap().to_vec()
@@ -286,13 +294,16 @@ pub fn memory_shown(on: &impl Run, column: &str) -> Value {
 /// from its own group up to the root, 2 GiB where that is unknown, never below a writer's floor
 /// on a store under 4 GiB, 10 MiB and 768 KiB.
 #[track_caller]
-pub fn assert_default_limit(limit: Option<usize>, when: &str) {
+pub fn assert_default_limit(limit: contextdb::MemoryLimit, when: &str) {
+    let contextdb::MemoryLimit::Bytes(limit) = limit else {
+        panic!("{when}: the default holds a size, never {limit:?}");
+    };
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let number = |text: &str| {
         text.trim()
             .trim_end_matches("kB")
             .trim()
-            .parse::<usize>()
+            .parse::<u64>()
             .ok()
     };
     let meminfo = read("/proc/meminfo");
@@ -313,11 +324,9 @@ pub fn assert_default_limit(limit: Option<usize>, when: &str) {
         let quarter = allowed.map_or(2 << 30, |bytes| bytes / 4);
         assert_eq!(
             limit,
-            Some(quarter.max((10 << 20) + (768 << 10))),
+            quarter.max((10 << 20) + (768 << 10)),
             "{when}: the default"
         );
-    } else {
-        assert!(limit.is_some(), "{when}: the default holds, never none");
     }
 }
 

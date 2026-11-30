@@ -174,7 +174,7 @@ fn an_update_and_a_delete_hold_one_batch_beside_what_they_stage() {
     const ROOMY: usize = 512 * MIB;
     let folder = support::folder("many-rows-one-batch");
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(ROOMY);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(ROOMY as u64);
     let db = support::open_with(&folder, options).expect("open the store under a limit");
     support::run(
         &db,
@@ -218,19 +218,17 @@ fn an_update_and_a_delete_hold_one_batch_beside_what_they_stage() {
             "a statement over {ROWS} rows staged {staged} bytes"
         );
         let limit = support::used(&db) + support::limit_commit_bytes() + staged + staged / 8;
-        db.set_memory_limit(Some(limit)).expect("set the limit");
+        db.set_memory_limit(limit as u64).expect("set the limit");
     };
 
     let saved = support::rows(&db, "SELECT * FROM small ORDER BY id");
-    db.set_memory_limit(Some(
-        support::used(&db) + support::limit_work_bytes() + (32 << 10),
-    ))
-    .unwrap();
+    db.set_memory_limit((support::used(&db) + support::limit_work_bytes() + (32 << 10)) as u64)
+        .unwrap();
     assert!(matches!(
         db.execute("UPDATE small SET n = n + 1", &params! {}),
         Err(contextdb::Error::MemoryBudgetExceeded { .. })
     ));
-    db.set_memory_limit(Some(ROOMY)).unwrap();
+    db.set_memory_limit(ROOMY as u64).unwrap();
     assert_eq!(support::rows(&db, "SELECT * FROM small ORDER BY id"), saved);
     let update = "UPDATE small SET n = n + 1 WHERE tag <> 'none'";
     limit_for(staged_by(update));
@@ -242,7 +240,7 @@ fn an_update_and_a_delete_hold_one_batch_beside_what_they_stage() {
     assert_eq!(support::int(&db, "SELECT MAX(n) FROM small"), 1000);
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM small"), ROWS);
 
-    db.set_memory_limit(Some(ROOMY)).expect("lift the limit");
+    db.set_memory_limit(ROOMY as u64).expect("lift the limit");
     let delete = "DELETE FROM small WHERE n > 0";
     limit_for(staged_by(delete));
     let removed = fits(db.execute(delete, &params! {}), delete);

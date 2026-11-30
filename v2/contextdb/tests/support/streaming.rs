@@ -186,15 +186,16 @@ fn worker(role: support::Role) {
     let (storage, calls) = support::faulting_before_call(stop, mode == 2, true);
     let mut options = DatabaseOpenOptions::default();
     options.storage = Some(storage);
-    options.memory_limit = Some(
-        if matches!(CASES[case].0, "queue" | "delivery") && mode == 0 || CASES[case].0 == "delivery"
+    options.memory_limit = contextdb::MemoryLimit::Bytes(
+        (if matches!(CASES[case].0, "queue" | "delivery") && mode == 0
+            || CASES[case].0 == "delivery"
         {
             16 << 20
         } else if mode == 0 {
             64 << 20
         } else {
             512 << 20
-        },
+        }) as u64,
     );
     let warm_cache = mode == 0
         && matches!(
@@ -202,8 +203,10 @@ fn worker(role: support::Role) {
             "followers" | "vectors" | "queue" | "delete-route" | "purge-text-in"
         );
     let limit = options.memory_limit;
-    let raise = warm_cache && limit.is_some_and(|bytes| bytes > 32 << 20);
-    options.memory_limit = limit.filter(|_| !raise); // no option: an 8 MiB cache, no ceiling (M4)
+    let raise = warm_cache && matches!(limit, contextdb::MemoryLimit::Bytes(b) if b > 32 << 20);
+    if raise {
+        options.memory_limit = contextdb::MemoryLimit::Default; // no option: an 8 MiB cache (M4)
+    }
     let db = support::open_with(&role.folder, options).unwrap();
     if warm_cache {
         if raise {
@@ -448,7 +451,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     // the statement has yet to reach, edits one it has yet to reach and one it has reached,
     // and edits the one row the statement never touches.
     let (sent, felt, meddle): (Handed, Handed, Arc<AtomicBool>) = Default::default();
-    let open = |limit: Option<usize>| {
+    let open = |limit: contextdb::MemoryLimit| {
         let mut options = DatabaseOpenOptions::default();
         options.memory_limit = limit;
         let (felt, meddle) = (felt.clone(), meddle.clone());
@@ -484,7 +487,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
             })
             .unwrap();
     };
-    let seeding = open(None);
+    let seeding = open(contextdb::MemoryLimit::Default);
     sql(
         &seeding,
         "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE picked(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE u(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id), n INTEGER UNIQUE, body TEXT, v VECTOR(3), seen BOOLEAN); CREATE EVENT TYPE changed WHEN UPDATE ON u; CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT changed TO outgoing; INSERT INTO p VALUES($id); INSERT INTO picked VALUES($id,$body); INSERT INTO u VALUES($id,$id,$id,$body,NULL,NULL); CREATE TRIGGER touched ON u WHEN UPDATE",
@@ -512,7 +515,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         assert_eq!((by_id[0].len(), by_id[1].len()), (routed, fired));
         by_id
     };
-    let db = open(Some(16 << 20));
+    let db = open(contextdb::MemoryLimit::from_mib(16));
     connect(&db);
     // A membership of a thousand 16 KiB names, kept on disk, is read by the assignment.
     support::run(
@@ -575,7 +578,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         assert!(rolled && entry.firing_tx == audit[0].firing_tx, "{entry:?}");
     }
     support::close(db);
-    let db = open(Some(16 << 20));
+    let db = open(contextdb::MemoryLimit::from_mib(16));
     connect(&db);
     assert_eq!(
         *db.trigger_audit_log().unwrap(),
@@ -598,7 +601,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     assert_eq!(routed[&2000], row(2000, 1600), "its delivery's values");
     assert_eq!(routed[&1600], row(1600, 2000), "its delivery's values");
     support::close(db);
-    let db = open(Some(16 << 20));
+    let db = open(contextdb::MemoryLimit::from_mib(16));
     connect(&db);
     let swapped = "SELECT n, body FROM u WHERE id = 1600 OR id = 2000 ORDER BY id";
     let pair = [1600, 2000].map(|id| routed[&id][1..3].to_vec());

@@ -487,7 +487,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             // 1,100 rows, held on the first firing and refused on the last: a second handle
             // reads the earlier log while held, then the refused write's newest 1,024.
             let second = db.clone();
-            db.set_memory_limit(Some(support::opening::open_floor() + (16 << 20)))
+            db.set_memory_limit((support::opening::open_floor() + (16 << 20)) as u64)
                 .unwrap();
             std::thread::scope(|scope| {
                 let release = release;
@@ -500,7 +500,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
                 assert_eq!(*second.trigger_audit_log().unwrap(), log, "held");
                 release.send(()).unwrap();
                 let refused = running.join().unwrap();
-                db.set_memory_limit(Some(256 << 20)).unwrap();
+                db.set_memory_limit(256 << 20).unwrap();
                 let after = second.trigger_audit_log().unwrap();
                 assert!(matches!(refused, Err(Error::PlanError(_))) && after.len() == 1024);
                 let reason = format!("plan error: {reason}");
@@ -717,7 +717,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         let success = ["delivered", "webhook", "starved", "evolved"].contains(&case);
         let pass = db.run_maintenance_cycle().unwrap();
         let ceiling = baseline + bytes as u64 + (1 << 20);
-        assert!(!json || charged.lock().unwrap().0 as u64 <= ceiling);
+        assert!(!json || charged.lock().unwrap().0 <= ceiling);
         assert!(case != "dropped" || pass.deferred == Some(0));
         assert!(case != "starved" || pass.deferred == Some(300));
         let first = count.min(256) as u64;
@@ -883,7 +883,7 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
         "CREATE TABLE points(id INTEGER PRIMARY KEY,v VECTOR(2))",
     );
     run(&db, "INSERT INTO points VALUES(1,[1,0])");
-    db.set_memory_limit(Some(support::opening::open_floor() + (1 << 20)))
+    db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
         .unwrap();
     let first = db.run_maintenance_cycle().unwrap();
     assert_eq!((first.delivered, first.deferred), (Some(1), Some(1)));
@@ -894,7 +894,7 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     assert_eq!((m().window_refusals, m().window_refused), (2, true));
     assert_eq!(m().examined, 2, "each event is counted once");
     assert_eq!(&*seen.lock().unwrap(), &[(Value::Int64(2), 2)]);
-    db.set_memory_limit(Some(128 << 20)).unwrap();
+    db.set_memory_limit(128 << 20).unwrap();
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(seen.lock().unwrap()[1], (Value::Int64(1), 1));
     assert_eq!((m().window_refusals, m().window_refused), (2, false));
@@ -944,7 +944,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         run(&db, "DROP ROUTE notify");
         if terminal == "purge" {
             run(&db, "UPDATE queued SET body='small'");
-            db.set_memory_limit(Some(support::opening::open_floor() + (1 << 20)))
+            db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
                 .unwrap();
             run(&db, "PURGE FROM queued WHERE id=1");
             let _connected = db
@@ -970,7 +970,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
                 .unwrap();
             db.run_maintenance_cycle().unwrap();
         }
-        db.set_memory_limit(Some(256 << 20)).unwrap();
+        db.set_memory_limit(256 << 20).unwrap();
         assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
         let empty = delivery_queue(&path.join("empty"), 0, 0);
         let before = empty.export_snapshot(path.join("empty-export")).unwrap();
@@ -1069,7 +1069,7 @@ fn the_event_bus_status_is_charged_by_entry_and_given_back() {
     // statuses until one byte less (or exactly) one status's charge is left.
     let whole = (1 << 20) / held + 1;
     for (spare, fits) in [(held - 1, false), (held, true)] {
-        db.set_memory_limit(Some(base + whole * held + spare))
+        db.set_memory_limit((base + whole * held + spare) as u64)
             .unwrap();
         assert_eq!(used(&db), base, "setting the limit changed memory in use");
         let kept: Vec<_> = (0..whole)
@@ -1125,7 +1125,7 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 600);
     assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
     let limit = support::opening::open_floor() + (2 << 20);
-    db.set_memory_limit(Some(limit)).unwrap();
+    db.set_memory_limit(limit as u64).unwrap();
     let kept = kept_events(&db, "outgoing");
     let batches = [0; 3].map(|_| db.run_maintenance_cycle().unwrap().delivered);
     assert_eq!(batches[..2], [Some(256); 2], "a cycle delivers one batch");

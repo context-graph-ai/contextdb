@@ -192,13 +192,18 @@ impl ReadSession {
     ///
     /// `StoreMissing` if absent; `StoreCorrupted` on damaged records; `StoreIo` on file
     /// failures; `MemoryBudgetExceeded` when the separate opening caches cannot fit.
-    pub fn open_with_options(path: impl AsRef<Path>, options: ReadSessionOptions) -> Result<Self> {
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        mut options: ReadSessionOptions,
+    ) -> Result<Self> {
         query::limit(
             "cache_share",
             options.limits.cache_share.unwrap_or(0),
             Some(100),
         )?;
-        let limit = crate::types::MemoryLimit::from(options.limits.memory);
+        let limit = options.limits.memory_limit();
+        crate::settings::sized(limit)?;
+        options.limits.memory = limit;
         let cache = crate::memory::reader_page_cache_bytes(limit, options.limits.cache_share);
         let ceiling = match limit {
             crate::types::MemoryLimit::Bytes(b) => Some(b),

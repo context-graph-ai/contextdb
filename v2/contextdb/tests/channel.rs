@@ -361,7 +361,7 @@ fn each_way_a_request_fails_has_its_kind() {
         ..ReadLimits::default()
     };
     let small_request = ReadLimits {
-        memory: Some(1),
+        memory: contextdb::MemoryLimit::Bytes(1),
         ..ReadLimits::default()
     };
     let reader = contextdb::ReadSession::open(&folder, ReadLimits::default()).unwrap();
@@ -381,6 +381,22 @@ fn each_way_a_request_fails_has_its_kind() {
         writer.ask("commit", "committed");
         support::assert_rows_are(&reader, 1..=n as i64 + 1);
     }
+    // A request's memory given as the default is a reader's 16 MiB; u64::MAX is no size.
+    let over = vec![0_u8; (16 << 20) + 1];
+    let default = ReadLimits {
+        memory: contextdb::MemoryLimit::Default,
+        ..ReadLimits::default()
+    };
+    assert_kind(
+        request_owner(&folder, NAMESPACE, &over, &default).unwrap_err(),
+        "large",
+    );
+    let max = ReadLimits {
+        memory: contextdb::MemoryLimit::Bytes(u64::MAX),
+        ..ReadLimits::default()
+    };
+    let refused = request_owner(&folder, NAMESPACE, b"x", &max);
+    assert!(matches!(refused, Err(Error::PlanError(_))), "{refused:?}");
     // A deadline that has passed before the owner could serve the request is a timeout, not a hang.
     let expired = ReadLimits {
         active: Some(Duration::ZERO),

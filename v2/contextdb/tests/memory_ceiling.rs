@@ -211,7 +211,7 @@ fn load_and_scan(role: support::Role) {
     let before = ALLOCATED.now.load(Ordering::Relaxed);
     ALLOCATED.peak.store(before, Ordering::Relaxed);
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(LIMIT);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(LIMIT as u64);
     // The bytes written to the data file, counted by the storage door.
     let written = std::sync::Arc::new(AtomicU64::new(0));
     options.storage = Some(support::storage({
@@ -519,7 +519,7 @@ fn refused_json(role: &support::Role) {
     drop(reader);
 
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(json_limit(&role.folder));
+    options.memory_limit = contextdb::MemoryLimit::Bytes(json_limit(&role.folder) as u64);
     let db = support::open_with(&role.folder, options).expect("open the store under the limit");
     let text = contextdb::serde_json::to_string(&support::large_json(true, 2, VALUE))
         .expect("JSON writes as text");
@@ -729,7 +729,7 @@ fn one_cycle_under_the_limit(role: &support::Role) {
     let before = ALLOCATED.now.load(Ordering::Relaxed);
     ALLOCATED.peak.store(before, Ordering::Relaxed);
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(limit);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
     let db = support::open_with(&role.folder, options).expect("open the store under the limit");
     support::say(format!("set_aside {}", support::used(&db)));
     fill_the_cache(&db);
@@ -828,7 +828,7 @@ fn a_build_under_the_limit(role: &support::Role) {
     let before = ALLOCATED.now.load(Ordering::Relaxed);
     ALLOCATED.peak.store(before, Ordering::Relaxed);
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(BUILD_LIMIT);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(BUILD_LIMIT as u64);
     let db = support::open_with(&role.folder, options).expect("open the store under the limit");
     // One commit of vectors under the limit: 200 rows take a nearby vector of the same
     // direction, so the column keeps its 1,100 vectors and the build below is the same.
@@ -937,7 +937,7 @@ fn one_more_edge_from_a_node_with_many_edges_reads_none_of_them() {
 /// `taken <bytes>`, the most the process held above what it held before the edge.
 fn one_more_edge(role: &support::Role) {
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(BUILD_LIMIT);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(BUILD_LIMIT as u64);
     let db = support::open_with(&role.folder, options).expect("open the store under the limit");
     let before = ALLOCATED.now.load(Ordering::Relaxed);
     ALLOCATED.peak.store(before, Ordering::Relaxed);

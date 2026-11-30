@@ -178,7 +178,7 @@ pub(super) fn show(
                     let handle = budget.handle();
                     let memory = at == MemoryLimit as usize;
                     let bytes = |n: Option<u64>| {
-                        n.map_or(text(if memory { "unlimited" } else { "none" }), whole)
+                        n.map_or(text(if memory { "unlimited" } else { "none" }), exact)
                     };
                     let (limit, used, startup) = if memory {
                         (
@@ -204,7 +204,7 @@ pub(super) fn show(
                         None if memory => Value::Null,
                         startup => bytes(startup),
                     };
-                    let mut row = vec![bytes(limit), whole(used), available, startup];
+                    let mut row = vec![bytes(limit), exact(used), available, startup];
                     if memory {
                         row.push(whole(0));
                     }
@@ -315,22 +315,17 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let Some(l) = from.limits else {
         return push(vec![Value::Null; 5]);
     };
-    let limit = crate::types::MemoryLimit::from(l.memory);
+    use crate::types::MemoryLimit;
+    let limit = l.memory_limit();
     let share = l.cache_share;
     let cache = |share| crate::memory::reader_page_cache_bytes(limit, share);
-    let percent = |bytes: u64| {
-        if limit.is_unlimited() {
-            Value::Null
-        } else {
-            let denom = u128::from(l.memory.unwrap_or(1).max(1));
-            whole((u128::from(bytes) * 100 / denom) as u64)
-        }
+    let percent = |bytes: u64| match limit {
+        MemoryLimit::Bytes(b) => whole((u128::from(bytes) * 100 / u128::from(b.max(1))) as u64),
+        MemoryLimit::Default | MemoryLimit::Unlimited => Value::Null,
     };
-    let exact = |n: u64| i64::try_from(n).map_or_else(|_| text(&n.to_string()), Value::Int64);
-    let session_memory = if limit.is_unlimited() {
-        text("unlimited")
-    } else {
-        l.memory.map_or(Value::Null, exact)
+    let session_memory = match limit {
+        MemoryLimit::Bytes(b) => exact(b),
+        MemoryLimit::Default | MemoryLimit::Unlimited => text("unlimited"),
     };
     push(vec![
         share.map_or(Value::Null, whole),
@@ -405,6 +400,11 @@ fn columns<'a>(
 
 fn whole(number: u64) -> Value {
     Value::Int64(i64::try_from(number).unwrap_or(i64::MAX))
+}
+
+/// A byte count as a number, or as its digits in text above `i64::MAX`.
+fn exact(n: u64) -> Value {
+    i64::try_from(n).map_or_else(|_| text(&n.to_string()), Value::Int64)
 }
 
 fn text(word: &str) -> Value {

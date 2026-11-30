@@ -135,7 +135,7 @@ fn a_read_session_refuses_a_statement_that_writes() {
     support::insert(&db, 1..=3);
     // The store keeps a declared memory limit, so declaring one is a write as well.
     let limit = 512 << 20;
-    db.set_memory_limit(Some(limit)).expect("declare a limit");
+    db.set_memory_limit(limit as u64).expect("declare a limit");
     let reader = support::open_reader(&folder, None);
 
     for sql in [
@@ -160,7 +160,7 @@ fn a_read_session_refuses_a_statement_that_writes() {
     assert_eq!(support::names(&db), ["t"]);
     support::assert_rows_are(&db, 1..=3);
     // The limit the store keeps is the one the writer declared, now and after reopening.
-    assert_eq!(support::limit(&db), Some(limit));
+    assert_eq!(support::limit_bytes(&db), limit);
     support::close(db);
-    assert_eq!(support::limit(&support::open(&folder)), Some(limit));
+    assert_eq!(support::limit_bytes(&support::open(&folder)), limit);
 }

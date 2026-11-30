@@ -689,7 +689,7 @@ fn a_commit_with_no_room_to_compress_is_written_plain() {
     insert_note(&tx, 1, &body);
     let kib = (support::used(&db) + room).div_ceil(KIB);
     support::run(&tx, &format!("SET MEMORY_LIMIT '{kib}K'"));
-    assert_eq!(support::limit(&db), Some(kib * KIB), "the limit was taken");
+    assert_eq!(support::limit_bytes(&db), kib * KIB, "the limit was taken");
     let free = kib * KIB - support::used(&db);
     assert!(
         (room..room + KIB).contains(&free),

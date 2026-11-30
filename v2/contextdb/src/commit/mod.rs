@@ -40,7 +40,7 @@ pub use plugin::{CommitSource, CorePlugin, DatabasePlugin, PluginHealth, QueryOu
 ///
 /// ```
 /// let mut options = contextdb::DatabaseOpenOptions::default();
-/// options.memory_limit = Some(64 << 20); // 64 MiB
+/// options.memory_limit = contextdb::MemoryLimit::from_mib(64);
 /// ```
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -48,12 +48,15 @@ pub struct DatabaseOpenOptions {
     /// The most memory, in bytes, that this open may hold for its page cache, its transactions
     /// and its results.
     ///
-    /// `None`, the default, takes the limit the store remembers from the last
-    /// `SET MEMORY_LIMIT` or [`crate::Database::set_memory_limit`]. If never declared, it takes a
-    /// quarter of known Linux machine/cgroup-v2 memory, or 2 GiB when unknown.
-    /// Detection uses Linux procfs; macOS uses the 2 GiB fallback. Explicit UNLIMITED stays unlimited.
-    /// A limit given here holds until the store is closed and leaves what the
-    /// store remembers as it is.
+    /// [`crate::MemoryLimit::Default`], the default, takes the limit the store remembers from the
+    /// last `SET MEMORY_LIMIT` or [`crate::Database::set_memory_limit`]; its page cache is a
+    /// quarter of that limit, at least 8 MiB. If never declared, the limit is a quarter of known
+    /// Linux machine/cgroup-v2 memory, or 2 GiB when unknown, and the page cache is 8 MiB.
+    /// Detection uses Linux procfs; macOS uses the 2 GiB fallback.
+    /// [`crate::MemoryLimit::Bytes`] is this session's ceiling, with a quarter of it as page cache,
+    /// at least 8 MiB; [`crate::MemoryLimit::Unlimited`] gives this session no ceiling and an
+    /// 8 MiB page cache. A limit given here holds until the store is closed, and the store keeps
+    /// what it remembers in all three cases. `Bytes(u64::MAX)` is refused.
     ///
     /// Every open sets aside 1 MiB, its page cache and its statement plan cache. The page cache
     /// is a quarter of a declared limit, at least 8 MiB; the plan cache is a thirty-second,
@@ -63,7 +66,7 @@ pub struct DatabaseOpenOptions {
     /// [`crate::Error::MemoryBudgetExceeded`] and opens no store.
     ///
     /// A [`crate::ReadSession`] uses its own declared `ReadLimits::memory` ceiling.
-    pub memory_limit: Option<usize>,
+    pub memory_limit: crate::types::MemoryLimit,
     /// This open's disk ceiling in bytes; absent uses the stored declaration without changing it.
     pub disk_limit: Option<u64>,
     pub create: Create,
@@ -133,11 +136,7 @@ impl<'a> From<&'a DatabaseOpenOptions> for crate::store::WriteOpenOptions<'a> {
     fn from(options: &'a DatabaseOpenOptions) -> Self {
         Self {
             create: options.create,
-            memory_limit: options
-                .memory_limit
-                .map_or(crate::types::MemoryLimit::Default, |b| {
-                    crate::types::MemoryLimit::from_bytes(b as u64)
-                }),
+            memory_limit: options.memory_limit,
             clock: options.clock.as_ref(),
             deadline: options.deadline,
             cancel: options.cancel.as_deref(),
@@ -382,17 +381,13 @@ impl Open {
         verify: query::Verify,
     ) -> Result<Arc<Open>> {
         // The opening option is the session's ceiling, and the only one.
-        let ceiling_limit = options
-            .memory_limit
-            .map_or(crate::types::MemoryLimit::Default, |b| {
-                crate::types::MemoryLimit::from_bytes(b as u64)
-            });
-        let ceiling = match ceiling_limit {
+        crate::settings::sized(options.memory_limit)?;
+        let ceiling = match options.memory_limit {
             crate::types::MemoryLimit::Bytes(b) => Some(b),
             crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => None,
         };
         let file = crate::store::data_len(path).unwrap_or(0);
-        let cache = crate::memory::writer_page_cache_bytes(ceiling_limit);
+        let cache = crate::memory::writer_page_cache_bytes(options.memory_limit);
         crate::memory::admit(
             ceiling,
             crate::memory::account(ceiling, cache, maps(Some(file))),
@@ -403,7 +398,7 @@ impl Open {
         let view = crate::store::Viewing::view_on(&store, budget.standing(), false)?;
         let settings = crate::settings::load(|at| view.setting(at))?;
         // With none named, the limit is the one the store remembers, or the default.
-        if options.memory_limit.is_none() {
+        if options.memory_limit.is_default() {
             let remembered = settings[MemoryLimit as usize];
             cache_limit = remembered.number();
             budget.set_limit(crate::settings::applied(

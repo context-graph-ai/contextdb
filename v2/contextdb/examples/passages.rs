@@ -363,7 +363,7 @@ fn imported(
     (what, salt, before): (&str, u128, u64),
     find: bool,
 ) -> Fallible<u64> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{RecvTimeoutError, channel};
     db.execute("SET MEMORY_LIMIT 1536M", &params! {})?;
     let name = |what2: &str| format!("{what}_{}_{what2}", places.len());
@@ -371,7 +371,7 @@ fn imported(
     let questions = dump.questions.iter().filter(|_| find);
     let searches: Vec<_> = questions.map(|q| statement(&pairs, &[], AUTO, q)).collect();
     let (stop, stopped) = channel::<()>();
-    let peak = AtomicUsize::new(0);
+    let peak = AtomicU64::new(0);
     let (database, peaked) = (&db, &peak);
     let (finished, wall) = std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -411,7 +411,7 @@ fn imported(
     line(&name("wall"), seconds(wall), "s");
     line(
         &name("memory_used_peak"),
-        mebibytes(peak.load(Ordering::Relaxed) as u64),
+        mebibytes(peak.load(Ordering::Relaxed)),
         "MiB",
     );
     if let Some(bytes) = peak_resident_bytes() {
@@ -425,7 +425,7 @@ fn imported(
     );
     line(
         &name("charged_memory_used"),
-        mebibytes(db.memory_used()? as u64),
+        mebibytes(db.memory_used()?),
         "MiB",
     );
     let shown = db.execute("SHOW VECTOR_INDEXES", &params! {})?;

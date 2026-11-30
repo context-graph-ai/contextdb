@@ -3,12 +3,14 @@
 /// The memory ceiling declared for a database or session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MemoryLimit {
-    /// Use the engine or session default ceiling.
+    /// The default ceiling. A writer takes the limit the store remembers, else a quarter of the
+    /// memory the process may use, 2 GiB where that is unknown. A reader takes 16 MiB.
     #[default]
     Default,
-    /// Explicit memory ceiling in bytes.
+    /// A ceiling of this many bytes. `u64::MAX` is not a size: [`MemoryLimit::from_bytes`]
+    /// reads it as [`MemoryLimit::Unlimited`], and `Bytes(u64::MAX)` is refused.
     Bytes(u64),
-    /// No ceiling.
+    /// No ceiling. The page cache takes 8 MiB (0 bytes for a reader with `cache_share: Some(0)`).
     Unlimited,
 }
 
@@ -55,15 +57,6 @@ impl From<u64> for MemoryLimit {
     }
 }
 
-impl From<Option<u64>> for MemoryLimit {
-    fn from(opt: Option<u64>) -> Self {
-        match opt {
-            None => Self::Unlimited,
-            Some(bytes) => Self::from_bytes(bytes),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +76,10 @@ mod tests {
     fn memory_limit_conversions_and_normalization() {
         assert_eq!(MemoryLimit::from(1000_u64), MemoryLimit::Bytes(1000));
         assert_eq!(MemoryLimit::from(u64::MAX), MemoryLimit::Unlimited);
+        assert_eq!(
+            MemoryLimit::from(u64::MAX - 1),
+            MemoryLimit::Bytes(u64::MAX - 1)
+        );
         assert_eq!(MemoryLimit::from_bytes(u64::MAX), MemoryLimit::Unlimited);
         assert_eq!(MemoryLimit::from_mib(1), MemoryLimit::Bytes(1 << 20));
         assert_eq!(MemoryLimit::from_gib(1), MemoryLimit::Bytes(1 << 30));

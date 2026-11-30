@@ -399,7 +399,7 @@ fn a_purge_of_kept_versions_reads_only_what_it_tests_within_the_memory_limit() {
     db.execute("UPDATE wide SET body = $body", &params! { "body" => body })
         .unwrap();
     support::run(&db, "DELETE FROM wide");
-    db.set_memory_limit(Some(16 << 20)).unwrap();
+    db.set_memory_limit(16 << 20).unwrap();
     for (purge, table, taken) in [
         ("PURGE FROM many WHERE n >= 0", "many", 10_000),
         ("PURGE FROM wide WHERE id = 1", "wide", 1),

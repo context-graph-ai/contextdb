@@ -160,6 +160,35 @@ pub fn parse_size(text: &str) -> Result<usize> {
         .filter(|_| factor != 0)
         .ok_or_else(|| Error::ParseError(format!("'{text}' is not a size in bytes, K, M or G")))
 }
+impl std::str::FromStr for MemoryLimit {
+    type Err = Error;
+    /// A size as [`parse_size`] reads it, `unlimited` or `default`, in any letter case.
+    fn from_str(text: &str) -> Result<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "default" => Ok(MemoryLimit::Default),
+            "unlimited" => Ok(MemoryLimit::Unlimited),
+            _ => parse_size(text)
+                .ok()
+                .map(|n| MemoryLimit::Bytes(n as u64))
+                .filter(|limit| sized(*limit).is_ok())
+                .ok_or_else(|| {
+                    Error::ParseError(format!(
+                        "'{text}' is not a size in bytes, K, M or G, unlimited or default"
+                    ))
+                }),
+        }
+    }
+}
+/// Refuses `Bytes(u64::MAX)`, which a budget would read as no ceiling while sizing caches from it.
+/// `u64::MAX - 1` is a valid ceiling for a session; only a stored declaration refuses it (`check`).
+pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
+    if limit == MemoryLimit::Bytes(u64::MAX) {
+        return Err(Error::PlanError(
+            "a memory limit of u64::MAX bytes is not a size; use MemoryLimit::Unlimited".into(),
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     let row = &SETTINGS[at as usize];
     let text = text.trim().trim_matches('\'');

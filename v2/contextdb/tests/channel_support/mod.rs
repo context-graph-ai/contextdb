@@ -107,7 +107,7 @@ pub fn writer(folder: &Path, custom: bool) {
     }
     let start = |options: DatabaseOpenOptions| {
         let db = Arc::new(support::open_with(folder, options.clone()).unwrap());
-        if options.memory_limit.is_none() && db.table_names().unwrap().is_empty() {
+        if options.memory_limit.is_default() && db.table_names().unwrap().is_empty() {
             support::declare(&db);
         }
         let handler = Arc::new(Handler {
@@ -203,10 +203,13 @@ pub fn writer(folder: &Path, custom: bool) {
                     .close()
                     .unwrap();
                 let mut next_options = options.clone();
-                next_options.memory_limit = (word != "roomy").then(|| {
-                    let spare = if word == "snug" { 4096 } else { 0 };
-                    support::opening::opening_charge(folder, None) + NAMESPACE.len() + spare
-                });
+                let spare = if word == "snug" { 4096 } else { 0 };
+                let floor = support::opening::opening_charge(folder, None) + NAMESPACE.len();
+                next_options.memory_limit = if word == "roomy" {
+                    contextdb::MemoryLimit::Default
+                } else {
+                    contextdb::MemoryLimit::Bytes((floor + spare) as u64)
+                };
                 (db, weak) = start(next_options);
                 support::say("ready");
             }

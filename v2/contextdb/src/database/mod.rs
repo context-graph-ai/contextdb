@@ -414,7 +414,9 @@ impl Database {
         }
     }
 
-    /// Declares the memory limit in bytes, or no limit for `None`.
+    /// Declares the memory limit: a size, [`crate::MemoryLimit::Unlimited`], or
+    /// [`crate::MemoryLimit::Default`], which forgets the declaration exactly as
+    /// `SET MEMORY_LIMIT DEFAULT` does. A `u64` is a size in bytes.
     ///
     /// The limit takes hold at once and is committed, so the store remembers it for every
     /// later open whose options name no limit, exactly as `SET MEMORY_LIMIT` does. The page
@@ -433,12 +435,11 @@ impl Database {
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
-    pub fn set_memory_limit(&self, limit: Option<usize>) -> Result<()> {
-        let limit = limit.map_or(crate::types::MemoryLimit::Unlimited, |b| {
-            crate::types::MemoryLimit::from_bytes(b as u64)
-        });
-        self.opened()?
-            .set(MemoryLimit, crate::settings::encode_memory_limit(limit))
+    pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
+        self.opened()?.set(
+            MemoryLimit,
+            crate::settings::encode_memory_limit(limit.into()),
+        )
     }
 
     /// Declares a disk ceiling after committing under the prior ceiling; growth refusals leave the handle usable.
@@ -813,11 +814,14 @@ impl<A> Database<A> {
             db: &self.inner,
         })
     }
-    /// The memory limit in force, in bytes; `None` when there is none.
+    /// The memory limit in force: [`crate::MemoryLimit::Bytes`] or
+    /// [`crate::MemoryLimit::Unlimited`], never [`crate::MemoryLimit::Default`], which is turned
+    /// into a number when the store is opened or the limit is set. After
+    /// `set_memory_limit(MemoryLimit::Default)` this is the machine default.
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
-    pub fn memory_limit(&self) -> Result<Option<usize>> {
-        Ok(self.opened()?.budget.limit().map(|limit| limit as usize))
+    pub fn memory_limit(&self) -> Result<crate::types::MemoryLimit> {
+        Ok(self.opened()?.budget.memory_limit())
     }
 
     /// The live disk ceiling, in bytes; None means unlimited. Refuses the firing thread during trigger dispatch.
@@ -830,8 +834,8 @@ impl<A> Database<A> {
     /// the same number as `used`.
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
-    pub fn memory_used(&self) -> Result<usize> {
-        Ok(self.opened()?.budget.used() as usize)
+    pub fn memory_used(&self) -> Result<u64> {
+        Ok(self.opened()?.budget.used())
     }
 
     /// The names of the store's tables as of the newest commit, in name order. A new store has

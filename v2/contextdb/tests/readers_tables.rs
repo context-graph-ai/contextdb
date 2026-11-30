@@ -40,7 +40,7 @@ fn charged<T>(
 ) {
     let reader = |memory: usize| {
         let mut options = ReadSessionOptions::default();
-        options.limits.memory = Some(memory as u64);
+        options.limits.memory = contextdb::MemoryLimit::Bytes(memory as u64);
         let reader = ReadSession::open_with_options(folder, options).unwrap();
         drop(reader.table_names().unwrap());
         reader
