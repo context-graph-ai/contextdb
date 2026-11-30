@@ -10,7 +10,8 @@ mod tests;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use contextdb::{
-    Database, DatabaseOpenOptions, Maintenance, ReadLimits, ReadSession, ReadSessionOptions,
+    Database, DatabaseOpenOptions, Maintenance, MemoryLimit, ReadLimits, ReadSession,
+    ReadSessionOptions,
 };
 use output::Output;
 use std::{
@@ -43,8 +44,8 @@ struct Args {
     /// One JSON document per answer; diagnostics go to stderr.
     #[arg(long, global = true)]
     json: bool,
-    #[arg(long, value_parser=contextdb::parse_size)]
-    memory_limit: Option<usize>,
+    #[arg(long, default_value = "default")]
+    memory_limit: MemoryLimit,
     #[arg(long, value_parser=contextdb::parse_size, requires="write")]
     disk_limit: Option<usize>,
     /// engine or caller; requires --write.
@@ -62,8 +63,8 @@ struct Args {
     read_work: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     read_active_ms: Option<u64>,
-    #[arg(long, value_parser=contextdb::parse_size)]
-    read_memory: Option<usize>,
+    #[arg(long, default_value = "default")]
+    read_memory: MemoryLimit,
     #[arg(long, value_parser=clap::value_parser!(u64).range(0..=100))]
     read_cache_share: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
@@ -145,9 +146,15 @@ impl Args {
         l.caller_checks_metadata = true;
         l.work = self.read_work.or(l.work);
         l.active = self.read_active_ms.map(Duration::from_millis).or(l.active);
-        l.memory = (self.read_memory.or(self.memory_limit))
-            .map_or(l.memory, |memory| Some(memory as u64))
-            .map(|memory| memory.min(self.memory_limit.map_or(u64::MAX, |n| n as u64)));
+        let read = [self.read_memory, self.memory_limit]
+            .into_iter()
+            .find(|m| !m.is_default())
+            .unwrap_or(l.memory);
+        l.memory = match (read, self.memory_limit) {
+            (MemoryLimit::Bytes(r), MemoryLimit::Bytes(w)) => MemoryLimit::Bytes(r.min(w)),
+            (MemoryLimit::Unlimited, MemoryLimit::Bytes(w)) => MemoryLimit::Bytes(w),
+            (read, _) => read,
+        };
         l.cache_share = self.read_cache_share;
         l.cursor_page_rows = self.read_cursor_page_rows.unwrap_or(l.cursor_page_rows);
         l.cursor_page_bytes = self.read_cursor_page_bytes.unwrap_or(l.cursor_page_bytes);
@@ -161,15 +168,18 @@ fn main() -> ExitCode {
     let args = Args::parse();
     let l = args.limits();
     let snap = matches!(args.command, Some(Command::Snapshot { .. }));
-    let both = l.memory.map(|memory| memory as usize) == args.memory_limit;
-    let read = args.read_memory.is_some() || snap;
+    let both = l.memory == args.memory_limit;
+    let read = !args.read_memory.is_default() || snap;
     let flag = ["--read-memory", "--memory-limit and --read-memory"][usize::from(both)];
     let output = Output {
         json: args.json,
-        read: l.memory.filter(|_| read).map(|memory| (memory, flag)),
+        read: match l.memory {
+            MemoryLimit::Bytes(memory) if read => Some((memory, flag)),
+            _ => None,
+        },
         result: l.result_bytes.unwrap_or(u64::MAX),
     };
-    let invalid = l.memory == Some(0)
+    let invalid = l.memory == MemoryLimit::Bytes(0)
         || (args.read_cursor_page_rows.and(l.result_rows))
             .is_some_and(|rows| l.cursor_page_rows > rows)
         || l.result_bytes

@@ -1,6 +1,6 @@
 //! Read-session limits have no SQL-script door. Extends readers.rs and memory.rs.
 mod support;
-use contextdb::{Error, ReadLimits, ReadSession, Value, params};
+use contextdb::{Error, MemoryLimit, ReadLimits, ReadSession, Value, params};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -32,7 +32,7 @@ fn each_read_limit_refuses_by_name() {
     assert_eq!(defaults.result_bytes, Some(4 << 20));
     assert_eq!(defaults.work, None, "no default work ceiling");
     assert_eq!(defaults.active, Some(Duration::from_secs(5)));
-    assert_eq!(defaults.memory, Some(16 << 20));
+    assert_eq!(defaults.memory, MemoryLimit::from_mib(16));
     assert_eq!(defaults.cursor_page_rows, 100);
     assert_eq!(defaults.cursor_page_bytes, 1 << 20);
     assert_eq!(defaults.cursor_idle, Some(Duration::from_secs(300)));
@@ -49,7 +49,7 @@ fn each_read_limit_refuses_by_name() {
     ] {
         let limits = ReadLimits {
             cache_share: share,
-            memory: Some(memory << 20),
+            memory: MemoryLimit::Bytes(memory << 20),
             ..defaults.clone()
         };
         let session = db.read_session(limits).unwrap();
@@ -94,7 +94,7 @@ fn each_read_limit_refuses_by_name() {
     ] {
         let limits = ReadLimits {
             cache_share: share,
-            memory: None,
+            memory: MemoryLimit::Unlimited,
             ..defaults.clone()
         };
         let session = db.read_session(limits).unwrap();
@@ -107,7 +107,7 @@ fn each_read_limit_refuses_by_name() {
     let overflow_open = db
         .read_session(ReadLimits {
             cache_share: Some(100),
-            memory: Some(u64::MAX - 1),
+            memory: MemoryLimit::Bytes(u64::MAX - 1),
             ..defaults.clone()
         })
         .err();
@@ -119,7 +119,7 @@ fn each_read_limit_refuses_by_name() {
     let huge_session = db
         .read_session(ReadLimits {
             cache_share: Some(0),
-            memory: Some(huge),
+            memory: MemoryLimit::Bytes(huge),
             ..defaults.clone()
         })
         .unwrap();
@@ -138,7 +138,7 @@ fn each_read_limit_refuses_by_name() {
     let max_session = db
         .read_session(ReadLimits {
             cache_share: Some(0),
-            memory: Some(max_finite),
+            memory: MemoryLimit::Bytes(max_finite),
             ..defaults.clone()
         })
         .unwrap();
@@ -191,7 +191,7 @@ fn each_read_limit_refuses_by_name() {
     let mut wide = defaults.clone();
     wide.result_rows = Some(10_000);
     wide.work = Some(1_000_000);
-    wide.memory = Some(64 << 20);
+    wide.memory = MemoryLimit::Bytes(64 << 20);
     let all = "SELECT id FROM t";
     assert_eq!(support::rows(&db, all).len(), 2048);
     let bytes = Arc::new(Bytes::default());
@@ -257,21 +257,22 @@ fn each_read_limit_refuses_by_name() {
             }
         }
         let mut floor = wide.clone();
-        floor.memory = Some(1 << 20);
-        floor.memory = match open(floor.clone()) {
+        floor.memory = MemoryLimit::Bytes(1 << 20);
+        let bytes = match open(floor.clone()) {
             Err(Error::MemoryBudgetExceeded {
                 requested_bytes, ..
-            }) => Some(requested_bytes),
+            }) => requested_bytes,
             _ => panic!("M1: 1 MiB is under a reader's floor, and its refusal names it"),
         };
+        floor.memory = MemoryLimit::Bytes(bytes);
         assert!(open(floor.clone()).is_ok());
-        floor.memory = floor.memory.map(|memory| memory - 1);
+        floor.memory = MemoryLimit::Bytes(bytes - 1);
         assert!(matches!(
             open(floor),
             Err(Error::MemoryBudgetExceeded { .. })
         ));
         let mut small = wide.clone();
-        small.memory = Some(16 << 20);
+        small.memory = MemoryLimit::Bytes(16 << 20);
         small.result_bytes = Some(64 << 20);
         let result = open(small)
             .unwrap()
@@ -321,6 +322,32 @@ fn each_read_limit_refuses_by_name() {
     ddl(&format!("INSERT INTO secret VALUES ('{node}', '{node}')"));
     assert_eq!(before, probe());
     assert!(!probe().contains("secret"));
+}
+
+#[test]
+fn a_reader_given_the_default_memory_has_sixteen_mebibytes() {
+    let db = support::open(&support::folder("reader-default-memory"));
+    let limits = ReadLimits {
+        memory: MemoryLimit::Default,
+        cache_share: Some(10),
+        ..ReadLimits::default()
+    };
+    let reader = db.read_session(limits.clone()).unwrap();
+    assert_eq!(
+        support::memory_shown(&reader, "limit"),
+        Value::Int64(16 << 20)
+    );
+    let share = support::rows(&reader, "SHOW READ_CACHE_SHARE").remove(0);
+    assert_eq!(
+        share[3..],
+        [Value::Int64(1_677_721), Value::Int64(16 << 20)],
+        "a tenth of 16 MiB, under a session of 16 MiB"
+    );
+    let max = ReadLimits {
+        memory: MemoryLimit::Bytes(u64::MAX),
+        ..limits
+    };
+    assert!(matches!(db.read_session(max), Err(Error::PlanError(_))));
 }
 
 #[test]
@@ -453,20 +480,19 @@ fn a_default_reader_holds_no_page_maps_and_a_writer_holds_what_it_did() {
         .unwrap();
     support::close(db);
     let find = format!("SELECT id FROM t ORDER BY v <=> {v:?} LIMIT 1");
-    let floor = |limit: Option<usize>, writer: bool| {
+    let floor = |limit: usize, writer: bool| {
         let mut options = contextdb::DatabaseOpenOptions::default();
-        options.memory_limit = limit;
+        options.memory_limit = MemoryLimit::Bytes(limit as u64);
         let opened = match writer {
             true => support::open_with(&folder, options).map(drop),
-            false => {
-                ReadSession::open_with_options(&folder, support::reader_options(limit)).map(drop)
-            }
+            false => ReadSession::open_with_options(&folder, support::reader_options(Some(limit)))
+                .map(drop),
         };
         match opened {
             Err(Error::MemoryBudgetExceeded {
                 requested_bytes, ..
             }) => requested_bytes as usize,
-            other => panic!("a limit of {limit:?} below the floor gave {other:?}"),
+            other => panic!("a limit of {limit} below the floor gave {other:?}"),
         }
     };
     let mut used = Vec::new();
@@ -480,13 +506,13 @@ fn a_default_reader_holds_no_page_maps_and_a_writer_holds_what_it_did() {
         let reader = ReadSession::open(&folder, ReadLimits::default()).unwrap();
         assert_eq!(support::ids(&reader, &find), [1], "a default reader's find");
         used.push(support::memory_used(&reader));
-        let reader = floor(Some(1 << 20), false);
+        let reader = floor(1 << 20, false);
         assert!(reader < 11 << 20, "the reader's floor {reader}");
-        assert_eq!(floor(Some(reader - 1), false), reader, "a reader's floor");
+        assert_eq!(floor(reader - 1, false), reader, "a reader's floor");
         support::open_reader(&folder, Some(reader));
         used.push(reader);
         let writer = (10 << 20) + maps * (768 << 10);
-        assert_eq!(floor(Some(writer - 1), true), writer, "a writer's floor");
+        assert_eq!(floor(writer - 1, true), writer, "a writer's floor");
     }
     assert_eq!(used[0..2], used[2..], "a reader's use grew with the file");
     let held = support::opening::reader_charge(&folder, None)

@@ -251,7 +251,7 @@ pub fn first(store: &Path, names: (&str, &str), (sql, values): &(String, Values)
 /// A read session on a store under a memory limit.
 pub fn session(store: &Path, limit: usize) -> Fallible<ReadSession> {
     let limits = ReadLimits {
-        memory: Some(limit as u64),
+        memory: contextdb::MemoryLimit::Bytes(limit as u64),
         result_rows: None,
         result_bytes: None,
         active: None,

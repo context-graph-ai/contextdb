@@ -364,7 +364,7 @@ fn the_page_cache_follows_the_limit_in_force() {
     let charge = support::opening::reader_charge(&folder, None);
     for limit in [64 * MIB, 16 * MIB, floor, 32 * MIB, 40 * MIB, 1024 * MIB] {
         let db = support::open_limited(&folder, limit);
-        assert_eq!(support::limit(&db), Some(limit));
+        assert_eq!(support::limit_bytes(&db), limit);
         assert_eq!(
             support::used(&db),
             under(Some(limit), floor),
@@ -395,7 +395,7 @@ fn the_page_cache_follows_the_limit_in_force() {
     // A limit the store remembers sizes the cache of the next open that names none.
     let db = support::open(&folder);
     support::run(&db, "SET MEMORY_LIMIT 512M");
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
     assert_eq!(
         support::used(&db),
         floor,
@@ -403,7 +403,7 @@ fn the_page_cache_follows_the_limit_in_force() {
     );
     let db = support::reopen(db, &folder);
     let under_512 = under(Some(512 * MIB), floor);
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
     assert_eq!(
         support::used(&db),
         under_512,
@@ -438,7 +438,7 @@ fn the_page_cache_follows_the_limit_in_force() {
     let db = support::open_limited(&folder, 64 * MIB);
     assert_eq!(support::used(&db), under(Some(64 * MIB), floor));
     let db = support::reopen(db, &folder);
-    assert_eq!(support::limit(&db), Some(512 * MIB));
+    assert_eq!(support::limit_bytes(&db), 512 * MIB);
     assert_eq!(support::used(&db), under_512);
 }
 
@@ -479,7 +479,7 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         db.execute(&format!("SET MEMORY_LIMIT '{mib}M'"), &params! {})
             .map(|_| ())
     };
-    let by_call: Set = |db, mib| db.set_memory_limit(Some(mib * MIB));
+    let by_call: Set = |db, mib| db.set_memory_limit((mib * MIB) as u64);
 
     for (name, set) in [("sql", in_sql), ("call", by_call)] {
         // Opened with no limit: the smallest limit is set aside.
@@ -491,8 +491,8 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         // The limit in force, the memory set aside and the limit the store remembers stay as
         // they were.
         support::assert_default_limit(support::limit(&db), "after a refused limit");
-        let shown = support::limit(&db).map(|limit| Value::Int64(limit as i64));
-        assert_eq!(Some(support::memory_shown(&db, "limit")), shown);
+        let shown = Value::Int64(support::limit_bytes(&db) as i64);
+        assert_eq!(support::memory_shown(&db, "limit"), shown);
         assert_eq!(support::used(&db), support::opening::open_floor());
         let db = support::reopen(db, &folder);
         support::assert_default_limit(support::limit(&db), "a refused limit was remembered");
@@ -501,7 +501,7 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         // A limit above it is taken and shown, with the same still set aside; the next open
         // sizes its cache from it.
         set(&db, 512).expect("a limit above what is set aside");
-        assert_eq!(support::limit(&db), Some(512 * MIB));
+        assert_eq!(support::limit_bytes(&db), 512 * MIB);
         assert_eq!(
             support::memory_shown(&db, "limit"),
             Value::Int64(512 * MIB as i64)
@@ -510,15 +510,15 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         assert_eq!(support::memory_used(&db), support::opening::open_floor());
         let db = support::reopen(db, &folder);
         let under_512 = support::opening::set_aside(Some(512 * MIB));
-        assert_eq!(support::limit(&db), Some(512 * MIB));
+        assert_eq!(support::limit_bytes(&db), 512 * MIB);
         assert_eq!(support::used(&db), under_512);
         // Now what that open set aside is the smallest.
         refused_below_the_cache(set(&db, 128), 128 * MIB, under_512);
-        assert_eq!(support::limit(&db), Some(512 * MIB));
+        assert_eq!(support::limit_bytes(&db), 512 * MIB);
         assert_eq!(support::used(&db), under_512);
         let just_above = (under_512 + support::limit_commit_bytes()).div_ceil(MIB);
         set(&db, just_above).expect("a limit just above what is set aside");
-        assert_eq!(support::limit(&db), Some(just_above * MIB));
+        assert_eq!(support::limit_bytes(&db), just_above * MIB);
         assert_eq!(support::used(&db), under_512);
         support::close(db);
 
@@ -528,7 +528,7 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         let db = support::open_limited(&folder, 16 * MIB);
         assert_eq!(support::used(&db), support::opening::open_floor());
         refused_below_the_cache(set(&db, 8), 8 * MIB, support::opening::open_floor());
-        assert_eq!(support::limit(&db), Some(16 * MIB));
+        assert_eq!(support::limit_bytes(&db), 16 * MIB);
         assert_eq!(support::used(&db), support::opening::open_floor());
         support::close(db);
         support::assert_default_limit(
@@ -538,19 +538,19 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         let db = support::open_limited(&folder, 16 * MIB);
         // An opening limit is that session's limit "and no more" (README:1453-1455).
         assert!(set(&db, 1024).is_err(), "a limit above the opening option");
-        assert_eq!(support::limit(&db), Some(16 * MIB));
+        assert_eq!(support::limit_bytes(&db), 16 * MIB);
         support::close(db);
         let db = support::open(&folder);
         set(&db, 1024).expect("a limit above what is set aside");
-        assert_eq!(support::limit(&db), Some(1024 * MIB));
+        assert_eq!(support::limit_bytes(&db), 1024 * MIB);
         assert_eq!(support::used(&db), support::opening::open_floor());
         let db = support::reopen(db, &folder);
-        assert_eq!(support::limit(&db), Some(1024 * MIB));
+        assert_eq!(support::limit_bytes(&db), 1024 * MIB);
         let under_1_gib = support::opening::set_aside(Some(1024 * MIB));
         assert_eq!(support::used(&db), under_1_gib);
         // Under the 1 GiB the store remembers the cache is 256 MiB, and 64 MiB is refused.
         refused_below_the_cache(set(&db, 64), 64 * MIB, under_1_gib);
-        assert_eq!(support::limit(&db), Some(1024 * MIB));
+        assert_eq!(support::limit_bytes(&db), 1024 * MIB);
         support::close(db);
     }
 
@@ -562,7 +562,10 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         DatabaseOpenOptions::default(),
         support::reader_options(None),
     );
-    (write.memory_limit, read.limits.memory) = (Some(MIB), Some(MIB as u64));
+    (write.memory_limit, read.limits.memory) = (
+        contextdb::MemoryLimit::Bytes(MIB as u64),
+        contextdb::MemoryLimit::Bytes(MIB as u64),
+    );
     let refusals = [
         ("writing", support::open_with(&folder, write).err()),
         (
@@ -595,7 +598,7 @@ fn a_limit_of_64_mib_is_taken_in_a_store_opened_with_no_limit() {
         db.execute(&format!("SET MEMORY_LIMIT {mib}M"), &params! {})
             .map(|_| ())
     };
-    let by_call: Set = |db, mib| db.set_memory_limit(Some(mib * MIB));
+    let by_call: Set = |db, mib| db.set_memory_limit((mib * MIB) as u64);
     let insert = "INSERT INTO big (id, body) VALUES ($id, $body)";
     // Refused by the memory limit, which the refusal names as 64 MiB.
     let over_64_mib =
@@ -627,7 +630,7 @@ fn a_limit_of_64_mib_is_taken_in_a_store_opened_with_no_limit() {
         // The first limit declared is taken and is in force at once, with the cache this
         // session already has.
         set(&db, 64).expect("64 MiB in a session opened with no limit");
-        assert_eq!(support::limit(&db), Some(64 * MIB));
+        assert_eq!(support::limit_bytes(&db), 64 * MIB);
         assert_eq!(
             support::memory_shown(&db, "limit"),
             Value::Int64(64 * MIB as i64)
@@ -665,7 +668,7 @@ fn a_limit_of_64_mib_is_taken_in_a_store_opened_with_no_limit() {
             Some(64 * MIB),
             support::opening::opening_charge(&folder, None),
         );
-        assert_eq!(support::limit(&db), Some(64 * MIB));
+        assert_eq!(support::limit_bytes(&db), 64 * MIB);
         assert_eq!(support::used(&db), under_64);
         assert_eq!(support::memory_used(&db), under_64);
         assert_eq!(
@@ -690,7 +693,7 @@ fn a_limit_of_64_mib_is_taken_in_a_store_opened_with_no_limit() {
         let under_1_gib = under(Some(1024 * MIB), empty);
         assert_eq!(support::used(&db), under_1_gib);
         refused_below_the_cache(set(&db, 64), 64 * MIB, under_1_gib);
-        assert_eq!(support::limit(&db), Some(1024 * MIB));
+        assert_eq!(support::limit_bytes(&db), 1024 * MIB);
         assert_eq!(support::used(&db), under_1_gib);
         support::close(db);
         support::assert_default_limit(

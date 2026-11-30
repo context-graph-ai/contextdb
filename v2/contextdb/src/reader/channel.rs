@@ -3,7 +3,7 @@ use super::ReadLimits;
 use crate::memory::{Budget, Reservation};
 use crate::system::locked;
 use crate::system::{self, Clock};
-use crate::types::{Error, Result};
+use crate::types::{Error, MemoryLimit, Result};
 use std::cell::RefCell;
 use std::fs::{File, Permissions};
 use std::io::{Read, Write};
@@ -565,13 +565,15 @@ pub fn request_owner(
     bytes: &[u8],
     limits: &ReadLimits,
 ) -> Result<Vec<u8>> {
+    let memory = limits.memory_limit();
+    crate::settings::sized(memory)?;
     let size = namespace
         .len()
         .checked_add(bytes.len())
         .ok_or(Error::OwnerLimitExceeded)?;
     if namespace.len() > u16::MAX as usize
         || bytes.len() > u32::MAX as usize
-        || limits.memory.is_some_and(|memory| size as u64 > memory)
+        || matches!(memory, MemoryLimit::Bytes(m) if size as u64 > m)
     {
         return Err(Error::OwnerLimitExceeded);
     }
@@ -580,13 +582,14 @@ pub fn request_owner(
     let directory = crate::store::channel_directory(path.as_ref());
     let endpoint = Endpoint::new(&directory, path.as_ref()).map_err(|_| Error::OwnerNotRunning)?;
     let stream = endpoint.connect().map_err(|_| Error::OwnerNotRunning)?;
-    exchange(stream, namespace, bytes, limits, &budget)
+    exchange(stream, namespace, bytes, limits, memory, &budget)
 }
 fn exchange(
     mut stream: UnixStream,
     namespace: &str,
     bytes: &[u8],
     limits: &ReadLimits,
+    memory: MemoryLimit,
     budget: &Budget,
 ) -> Result<Vec<u8>> {
     stream.set_nonblocking(true).map_err(disconnected)?;
@@ -620,9 +623,10 @@ fn exchange(
             hint: "raise the writer memory limit or reduce the request",
         });
     }
-    let cap = limits
-        .memory
-        .map_or(u64::MAX, |m| m - (namespace.len() + bytes.len()) as u64);
+    let cap = match memory {
+        MemoryLimit::Bytes(m) => m - (namespace.len() + bytes.len()) as u64,
+        MemoryLimit::Default | MemoryLimit::Unlimited => u64::MAX,
+    };
     let (answer, _answer) = read_frame(
         &mut stream,
         cap.min(if status[0] == 0 {

@@ -44,7 +44,7 @@ The same command works whether the store is idle or already owned by a live proc
 | `--sync-endpoint <TICKET>` | *(none)* | Writer-only: server's enrollment ticket to sync with (dial-by-key). |
 | `--tenant-id <ID>` | *(none)* | Writer-only: sync namespace. Omit for local-only mode. |
 | `--sync-debounce-ms <MS>` | 500 | Writer-only: auto-sync batching window. |
-| `--memory-limit <SIZE>` | *(unlimited)* | Whole-session memory ceiling, read or write mode. Suffixes: `K`, `M`, `G`. A read-only open first reserves about 200 KB (197,048 bytes) of fixed source memory plus its cache share, so a limit below that is refused; the floor is necessary, not sufficient, because the schema, controls and cache need more. |
+| `--memory-limit <SIZE>` | `default`: for a writer the limit the store remembers, else a quarter of machine memory; for a reader 16 MiB | Whole-session memory ceiling, read or write mode: a size in bytes or with `K`, `M`, `G`, or `unlimited` or `default`, in any letter case. A reader never goes above a sized `--memory-limit`. A read-only open first reserves about 200 KB (197,048 bytes) of fixed source memory plus its cache share, so a limit below that is refused; the floor is necessary, not sufficient, because the schema, controls and cache need more. |
 | `--disk-limit <SIZE>` | *(unlimited)* | Session disk ceiling. Never authorizes writes. |
 | `--maintenance <MODE>` | `engine-owned` | Maintenance schedule for this process: `engine-owned` starts the database worker when work is declared; `caller-driven` starts no worker and leaves scheduling to `.maintenance run` or the embedding host. Writer-only for file-backed stores. |
 | `--maintenance-poll-ms <MS>` | persisted value, else `60000` | Positive engine-owned poll interval in milliseconds. A supplied value is persisted for a file-backed database; omitting the flag uses that persisted value on later opens rather than overwriting it. Writer-only for file-backed stores. |
@@ -57,7 +57,7 @@ Per-invocation read ceilings and deadlines (see [Declared Limits](#declared-limi
 | `--read-result-bytes` | 4 MiB | Canonical bytes of one complete result, metadata page, or metadata object |
 | `--read-work` | 50,000 | Items examined by one read or one fetch |
 | `--read-active-ms` | 5,000 | Active execution per read or fetch |
-| `--read-memory` | 16 MiB | Temporary memory held by one read |
+| `--read-memory` | 16 MiB | Whole read-session memory ceiling, in the forms `--memory-limit` takes; `default` takes `--memory-limit`, else 16 MiB |
 | `--read-cursor-page-rows` | 100 | Fetch size when the row count is omitted |
 | `--read-cursor-page-bytes` | 1 MiB | Canonical bytes in one cursor page |
 | `--read-cursor-idle-ms` | 300,000 | Time allowed between cursor fetches |

@@ -48,7 +48,7 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     let db = support::reopen(db, &folder);
     assert_eq!(db.disk_limit().unwrap(), Some(48 << 20));
     db.set_disk_limit(None).unwrap();
-    db.set_memory_limit(Some(64 << 20)).unwrap();
+    db.set_memory_limit(64 << 20).unwrap();
     for mode in [
         contextdb::Maintenance::Caller,
         contextdb::Maintenance::Engine,

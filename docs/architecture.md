@@ -1323,9 +1323,9 @@ The planner is rule-based (no cost optimizer). Key planning decisions:
 
 The database tracks all row, graph, and vector allocations against one memory
 budget. Embedding callers use the durable
-`Database::set_memory_limit(Some(bytes))`; its setting survives reopen and
+`Database::set_memory_limit(MemoryLimit::from_bytes(bytes))`; its setting survives reopen and
 remains runtime-configurable. A process that needs a non-raisable startup
-ceiling uses `contextdb_engine::database::open_with_startup_limits`. The CLI's `--memory-limit` uses that same
+ceiling names it in `DatabaseOpenOptions::memory_limit`. The CLI's `--memory-limit` uses that same
 startup path. Budget exceeded →
 operations return `MemoryBudgetExceeded`. The raw mutable accountant is an
 engine implementation detail and is not attachable or reachable through the

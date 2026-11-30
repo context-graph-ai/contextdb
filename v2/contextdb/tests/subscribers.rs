@@ -157,12 +157,9 @@ fn a_plug_in_hears_statements_and_commit_sources_while_a_full_subscriber_only_lo
     run(&db, "INSERT INTO notes VALUES (1)");
     let tx = db.transaction().unwrap();
     run(&tx, "INSERT INTO notes VALUES (2)");
-    let (free, slot) = (
-        limit(&db).unwrap() - used(&db),
-        size_of::<CommitEvent>() + 64,
-    );
+    let (free, slot) = (limit_bytes(&db) - used(&db), size_of::<CommitEvent>() + 64);
     let first = db.subscribe_with_capacity((free - 128) / slot).unwrap();
-    let left = limit(&db).unwrap() - used(&db);
+    let left = limit_bytes(&db) - used(&db);
     assert!(left < 128 + 143, "under one table's summary: {left}");
     tx.commit().expect("a notice never refuses its commit");
     let notice = first.try_recv().expect("the last commit is heard");

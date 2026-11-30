@@ -324,7 +324,7 @@ fn pages_of_one_indexed_value_read_backward_cost_their_rows() {
 fn a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limit() {
     const VALUES: i64 = 2000;
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.memory_limit = Some(256 << 20);
+    options.memory_limit = contextdb::MemoryLimit::from_mib(256);
     let db = support::open_with(&support::folder("cursor-creep"), options).unwrap();
     support::run(
         &db,
@@ -350,7 +350,7 @@ fn a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limi
     // would hold if each kept even a kilobyte: the sum over the pages does not fit.
     let room = 1 << 20;
     let first = support::memory_used(&session);
-    db.set_memory_limit(Some(support::used(&db) + room))
+    db.set_memory_limit((support::used(&db) + room) as u64)
         .unwrap();
     let mut pages = 1_usize;
     while cursor.has_more() {

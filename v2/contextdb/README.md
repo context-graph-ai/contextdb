@@ -1363,11 +1363,12 @@ any other value is written as a `Value`, for example `Value::Timestamp(1_767_225
 Every call that can fail returns `contextdb::Result` with one `contextdb::Error`.
 The signatures of `Database::memory_limit`, `memory_used`, `table_names` and
 `committed_watermark` are
-`memory_limit() -> Result<Option<usize>>`, `memory_used() -> Result<usize>`,
+`memory_limit() -> Result<MemoryLimit>`, `memory_used() -> Result<u64>`,
 `table_names() -> Result<Owned<Vec<String>>>` and `committed_watermark() -> Result<TxId>`;
 use `?` before inspecting the answer. An `Owned` answer keeps its memory charged until it is
-dropped and reads as the value it holds. `memory_limit()?` gives `Some(resolved_ceiling)`
-on an undeclared store; `None` means an unlimited ceiling, including explicit `UNLIMITED`.
+dropped and reads as the value it holds. `memory_limit()?` gives `MemoryLimit::Bytes(resolved_ceiling)`
+on an undeclared store and `MemoryLimit::Unlimited` for no ceiling, including explicit
+`UNLIMITED`; it never gives `MemoryLimit::Default`.
 Maintenance commits can advance the watermark without
 a host write. `memory_used` includes plan-cache, trigger and request-buffer reservations.
 Database control and inspection calls also return `CallbackReentry` on the firing thread
@@ -1473,7 +1474,7 @@ Channel startup errors leave ordinary database operations available.
 
 ## The memory limit
 
-`db.set_memory_limit(Some(bytes))` or `SET MEMORY_LIMIT 512M` declares how much memory the
+`db.set_memory_limit(MemoryLimit::from_mib(512))` or `SET MEMORY_LIMIT 512M` declares how much memory the
 engine may use for data in the writing process, and the store remembers it: every later open
 for writing that names no limit of its own is under it, until it is changed or set to `UNLIMITED`.
 A statement that would pass the limit is refused and committed rows stay as they were:
@@ -1486,7 +1487,9 @@ SQL memory literals are digits followed by uppercase `K`, `M` or `G` (powers of 
 or `UNLIMITED`; `=` and single quotes are optional. Raw bytes and lowercase suffixes
 produce the unsupported-setting `PlanError`; `64MiB` instead gives `ParseError` after
 matching its `64M` prefix. Neither form is accepted.
-The CLI `--memory-limit` separately accepts raw bytes.
+The CLI `--memory-limit` and `--read-memory` also accept raw bytes and lowercase suffixes, and
+`unlimited` and `default` in any letter case. `db.set_memory_limit(MemoryLimit::Default)` is
+`SET MEMORY_LIMIT DEFAULT`.
 
 With nothing declared, a writer takes a quarter of the memory the process may use, never
 below the 10 MiB and 768 KiB an open sets aside, or 2 GiB when that cannot be read. The
@@ -1505,11 +1508,11 @@ no more: it holds until the session closes, and the store does not remember it. 
 type is `#[non_exhaustive]`, so start from its default and assign:
 
 ```rust,no_run
-use contextdb::{Database, DatabaseOpenOptions};
+use contextdb::{Database, DatabaseOpenOptions, MemoryLimit};
 
 fn main() -> contextdb::Result<()> {
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(64 << 20); // 64 MiB, for this session only
+    options.memory_limit = MemoryLimit::from_mib(64); // for this session only
     let db = Database::open_with_options("./notes", options)?;
     db.close().map_err(contextdb::CloseError::into_error)
 }

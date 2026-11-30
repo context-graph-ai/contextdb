@@ -226,7 +226,7 @@ fn a_new_set_of_counts_on_a_table_with_rows_is_installed_whole_or_not_at_all() {
     // The page cache is sized when the store is opened, so the limit of the second half is
     // set on a store that was opened under a larger one.
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.memory_limit = Some(256 * MIB);
+    options.memory_limit = contextdb::MemoryLimit::Bytes((256 * MIB) as u64);
     let db = support::open_with(&folder, options).expect("open the store under a limit");
     declare_groups(&db);
     // Every row is a group of its own, so the new counts are as many as the rows.
@@ -276,7 +276,7 @@ fn a_new_set_of_counts_on_a_table_with_rows_is_installed_whole_or_not_at_all() {
     // With 64 KiB to spare, the 10,000 new counts do not fit: the statement is the memory
     // limit's refusal, the declaration is the one the table had, and its counts still answer.
     let limit = support::used(&db) + support::limit_work_bytes() + (64 << 10);
-    db.set_memory_limit(Some(limit)).expect("set the limit");
+    db.set_memory_limit(limit as u64).expect("set the limit");
     match support::refusal(&db, "ALTER TABLE groups SET MAINTAIN COUNT (tag)") {
         Error::MemoryBudgetExceeded {
             budget_limit_bytes, ..
@@ -288,7 +288,7 @@ fn a_new_set_of_counts_on_a_table_with_rows_is_installed_whole_or_not_at_all() {
     assert_eq!(count_of(ROWS, false), Value::Int64(0));
 
     // With room, the same statement installs the counts, and they are right at once.
-    db.set_memory_limit(Some(256 * MIB))
+    db.set_memory_limit((256 * MIB) as u64)
         .expect("lift the limit");
     support::run(&db, "ALTER TABLE groups SET MAINTAIN COUNT (tag)");
     let installed = declaration();

@@ -51,12 +51,13 @@ use crate::schema::Catalog;
 use crate::sql::{Plan, not_supported};
 use crate::store::{Read, View};
 use crate::system::{self, Clock};
-use crate::types::{Error, Maintenance, Result, Value, VerifyReport};
+use crate::types::{Error, Maintenance, MemoryLimit, Result, Value, VerifyReport};
 use plan::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The ceilings of one reading session; equality is accepted. Result, work, active-time,
-/// memory, cursor and table ceilings are enforced. `None` is no ceiling.
+/// memory, cursor and table ceilings are enforced. `None` is no ceiling; `memory` says it with
+/// `MemoryLimit::Unlimited`.
 #[derive(Clone, Debug)]
 pub struct ReadLimits {
     /// Most rows returned per statement; default 500.
@@ -69,11 +70,11 @@ pub struct ReadLimits {
     pub work: Option<u64>,
     /// Most active time per statement; default 5 seconds.
     pub active: Option<Duration>,
-    /// Session memory in bytes; default 16 MiB.
+    /// Session memory; default 16 MiB, which `MemoryLimit::Default` also means.
     /// A finite limit sizes caches from the limit. The floor is the sum of four terms: the
     /// allowance, the page cache counted with its bookkeeping, the plan cache and the room of one
     /// check, 11,018,240 bytes with no cache share.
-    pub memory: Option<u64>,
+    pub memory: MemoryLimit,
     /// Percent of `memory` given to the page cache, 0 to 100; absent keeps a quarter, 8 MiB at least.
     /// With no memory ceiling, any non-zero share gives 8 MiB.
     pub cache_share: Option<u64>,
@@ -95,7 +96,7 @@ impl Default for ReadLimits {
             caller_checks_metadata: false,
             work: None,
             active: Some(Duration::from_secs(5)),
-            memory: Some(16 << 20),
+            memory: READ_MEMORY,
             cache_share: None,
             cursor_page_rows: 100,
             cursor_page_bytes: 1 << 20,
@@ -105,7 +106,16 @@ impl Default for ReadLimits {
         }
     }
 }
+/// What a reader whose `memory` is `MemoryLimit::Default` is given.
+const READ_MEMORY: MemoryLimit = MemoryLimit::from_mib(16);
 impl ReadLimits {
+    /// `memory` as it holds: `Bytes` or `Unlimited`, `Default` read as 16 MiB.
+    pub(crate) fn memory_limit(&self) -> MemoryLimit {
+        match self.memory {
+            MemoryLimit::Default => READ_MEMORY,
+            limit => limit,
+        }
+    }
     /// No result, work or active-time ceiling: the writer's own statements.
     pub(crate) fn unlimited() -> Self {
         Self {

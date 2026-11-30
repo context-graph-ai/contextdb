@@ -754,7 +754,7 @@ fn an_altered_table_is_printed_as_what_it_now_declares() {
             support::close(db);
             db = support::open_limited(&folder, cap);
         } else {
-            db.set_memory_limit(Some(cap))
+            db.set_memory_limit(cap as u64)
                 .expect("the live catalog fits the reopen allowance");
         }
         support::run(
@@ -797,7 +797,7 @@ fn an_altered_table_is_printed_as_what_it_now_declares() {
     );
     support::run(&db, &child);
     let cap = support::opening::opening_charge(&folder, None) + 2 * 1024 * 1024;
-    db.set_memory_limit(Some(cap))
+    db.set_memory_limit(cap as u64)
         .expect("room for the dependent declaration once");
     for (from, to) in [
         ("code", "renamed"),
@@ -815,7 +815,7 @@ fn an_altered_table_is_printed_as_what_it_now_declares() {
             "{declaration}"
         );
     }
-    db.set_memory_limit(Some(256 << 20))
+    db.set_memory_limit(256 << 20)
         .expect("restore room for round trips");
     support::run(&db, "DROP TABLE dependent");
     // Each ALTER, what the table's declaration says after it, and what it no longer says.

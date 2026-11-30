@@ -510,7 +510,7 @@ fn declared(dump_folder: &Path, answers: &Path, folder: &Path) -> Fallible<()> {
 
     // The pair's passages deleted under 64 MiB.
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(64 << 20);
+    options.memory_limit = contextdb::MemoryLimit::from_mib(64);
     let db = Database::open_with_options(&store, options)?;
     support::take_peak_allocated();
     let deleted = db

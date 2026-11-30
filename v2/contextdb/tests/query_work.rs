@@ -13,7 +13,8 @@ const MIB: usize = 1 << 20;
 /// 24 MiB a table, which the limit cannot hold, and every body different from every other.
 fn large(name: &str, tables: &[&str]) -> Database {
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(support::opening::open_floor() + 7 * MIB);
+    options.memory_limit =
+        contextdb::MemoryLimit::Bytes((support::opening::open_floor() + 7 * MIB) as u64);
     let db = support::open_with(&support::folder(name), options).expect("open under a limit");
     for table in tables {
         support::run(
@@ -165,7 +166,7 @@ fn loaded(
     }
     support::close(db);
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(limit);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
     support::open_with(&folder, options).expect("open under a limit")
 }
 

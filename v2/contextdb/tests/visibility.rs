@@ -1157,7 +1157,7 @@ fn a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see() 
                 let answer = on.execute(sql, &params! {}).expect("narrowed statement");
                 assert_eq!(answer.peak_bytes(), None, "{gate:?}: {sql}");
                 if sql == "SHOW MEMORY_LIMIT" {
-                    let limit = Value::Int64(support::limit(&db).expect("finite limit") as i64);
+                    let limit = Value::Int64(support::limit_bytes(&db) as i64);
                     assert_eq!(answer.rows()[0][0], limit);
                 }
             }

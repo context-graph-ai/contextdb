@@ -247,7 +247,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     });
     let mut options = DatabaseOpenOptions::default();
     options.storage = Some(storage);
-    options.memory_limit = Some(64 << 20);
+    options.memory_limit = contextdb::MemoryLimit::from_mib(64);
     let db = support::open_with(&folder, options).unwrap();
     armed.store(true, SeqCst);
     match db.export_snapshot(around.join("damaged")).map(drop) {
@@ -285,6 +285,16 @@ fn the_storage_fork_keeps_its_own_manifest_and_a_path_named_memory_is_a_folder()
 
 #[test]
 fn the_thread_count_follows_open_handles_only() {
+    // The census counts this process's threads, so it runs alone in a child: other tests of a
+    // plain `cargo test` run start and end threads of their own.
+    if support::role().is_none() {
+        let folder = support::folder("threads-engine-child");
+        let test = "the_thread_count_follows_open_handles_only";
+        let mut child = support::Child::start(test, "threads", &folder);
+        child.expect("threads ok");
+        child.end();
+        return;
+    }
     // The clock given at open is held by every thread the handle starts; once the handle closes
     // none holds it, so the engine's worker is gone with it.
     let clock = Arc::new(support::At(Arc::default()));
@@ -308,6 +318,7 @@ fn the_thread_count_follows_open_handles_only() {
         1,
         "no thread outlives the handle"
     );
+    support::say("threads ok");
 }
 
 #[test]

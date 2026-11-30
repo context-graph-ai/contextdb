@@ -562,14 +562,15 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     assert_eq!(taken, 4, "parents 1 and 3, and children 30 and 31");
     assert_eq!(int(&db, "SELECT COUNT(*) FROM children WHERE id = 20"), 1);
     drop(narrowed);
-    db.set_memory_limit(Some(16 << 20)).unwrap();
+    db.set_memory_limit(16 << 20).unwrap();
     for purge in [
         "PURGE FROM bodies WHERE id = 1",
         "PURGE FROM bodies WHERE id = 999",
     ] {
         assert_eq!(run(&db, purge).rows_affected(), 0, "{purge}");
     }
-    db.set_memory_limit(None).unwrap();
+    db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
+        .unwrap();
     let mut sent: Vec<i64> = delivered(&db, |_| ())
         .into_iter()
         .map(|(id, ())| id)

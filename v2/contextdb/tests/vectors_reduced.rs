@@ -109,7 +109,7 @@ fn a_reduced_value_that_would_expand_past_the_limit_is_refused_by_name() {
             db.execute(query, &q).unwrap().rows(),
             &[vec![Value::Int64(1)]]
         );
-        db.set_memory_limit(Some(support::opening::open_floor() + (1 << 20)))
+        db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
             .expect("1 MiB beyond what an open sets aside");
         match support::refusal(&db, "SELECT v FROM docs WHERE id = 1") {
             Error::MemoryBudgetExceeded { .. } => {}

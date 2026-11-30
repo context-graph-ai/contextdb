@@ -363,7 +363,7 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
             }
         }));
         // Under a memory limit of 16 MiB the store's page cache is 4 MiB: a quarter of the limit.
-        options.memory_limit = Some(16 << 20);
+        options.memory_limit = contextdb::MemoryLimit::from_mib(16);
         options
     };
     let db = support::open_with(&folder, options()).expect("open");

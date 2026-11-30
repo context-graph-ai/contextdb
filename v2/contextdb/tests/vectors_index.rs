@@ -1282,7 +1282,7 @@ fn a_search_with_no_room_for_its_codes_is_refused_by_the_memory_limit() {
         + support::statement_text_bytes(&sql)
         + codes / 2;
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(limit);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
     let db = support::open_with(&folder, options).expect("open under the smallest limit");
     let before = (support::used(&db), support::watermark(&db));
     match support::search(&db, &sql, &query) {

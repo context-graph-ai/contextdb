@@ -210,7 +210,7 @@ fn read_fixture(
     let folder = support::folder(&format!("work-{name}-{rows}"));
     let clock = Arc::new(AtomicU64::new(100));
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(32 << 20);
+    options.memory_limit = contextdb::MemoryLimit::from_mib(32);
     options.clock = Some(Arc::new(support::At(clock.clone())));
     let db = support::open_with(&folder, options.clone()).unwrap();
     for sql in setup.split(';').filter(|sql| !sql.is_empty()) {
@@ -227,7 +227,7 @@ fn read_fixture(
     let (storage, bytes) = support::counting_bytes_read();
     options.storage = Some(storage);
     // A session's limit is set at open and is that session's limit "and no more" (README).
-    options.memory_limit = Some(1 << 30);
+    options.memory_limit = contextdb::MemoryLimit::from_gib(1);
     let db = support::open_with(&folder, options.clone()).unwrap();
     (db, bytes, folder, options)
 }

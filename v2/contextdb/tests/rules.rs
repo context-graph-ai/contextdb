@@ -628,13 +628,13 @@ fn a_cycle_check_too_large_for_the_memory_limit_is_refused_by_the_limit_and_writ
     let count = || support::int(&db, "SELECT COUNT(*) FROM edges");
     assert_eq!(count(), FAN as i64);
 
-    db.set_memory_limit(Some(
-        support::used(&db)
+    db.set_memory_limit(
+        (support::used(&db)
             + support::limit_work_bytes()
             + ROOM
             + support::statement_text_bytes(INSERT_EDGE)
-            + 4 * (32 + 2 * "DEPENDS_ON".len()),
-    ))
+            + 4 * (32 + 2 * "DEPENDS_ON".len())) as u64,
+    )
     .expect("set the limit");
     // The limit has room for an edge whose check goes nowhere.
     insert_edge(&db, 1, 500, 501, "DEPENDS_ON").expect("an edge between two new nodes");
@@ -648,8 +648,7 @@ fn a_cycle_check_too_large_for_the_memory_limit_is_refused_by_the_limit_and_writ
     assert!(support::rows(&db, "SELECT id FROM edges WHERE id = 2").is_empty());
 
     // It was the limit that refused it: the edge closes no cycle, and is written without one.
-    db.set_memory_limit(Some(256 << 20))
-        .expect("lift the limit");
+    db.set_memory_limit(256 << 20).expect("lift the limit");
     insert_edge(&db, 2, 1, 2, "DEPENDS_ON").expect("the same edge with no limit");
     assert_eq!(count(), FAN as i64 + 2);
 }

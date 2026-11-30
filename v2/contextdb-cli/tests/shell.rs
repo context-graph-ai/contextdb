@@ -1213,6 +1213,32 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
         let args = [arg(&store), "--write", "--json", "--memory-limit", size];
         assert_eq!(limit(&args), json!(bytes), "--memory-limit {size}");
     }
+    // The flags take what SET MEMORY_LIMIT takes: a size, unlimited or default, in any case.
+    shell(&dir, &[arg(&store), "--write"], "SET MEMORY_LIMIT 1G;\n").ok();
+    let none = limit(&[arg(&store), "--write", "--json"]);
+    for (flags, shown) in [
+        (
+            &["--write", "--memory-limit", "UNLIMITED"][..],
+            json!("unlimited"),
+        ),
+        (&["--write", "--memory-limit", "default"], none),
+        (
+            &["--read-memory", "default", "--memory-limit", "64M"],
+            json!(67_108_864_u64),
+        ),
+    ] {
+        let args = [&[arg(&store), "--json"][..], flags].concat();
+        assert_eq!(limit(&args), shown, "{flags:?} over a remembered 1G");
+    }
+    let max = u64::MAX.to_string();
+    let max = [arg(&store), "--write", "--memory-limit", &max];
+    assert_eq!(shell(&dir, &max, "").code, Some(2), "u64::MAX is no size");
+    shell(
+        &dir,
+        &[arg(&store), "--write"],
+        "SET MEMORY_LIMIT DEFAULT;\n",
+    )
+    .ok();
 
     // A read shell answers the same statement without --write, with all five columns and with
     // the ceiling of its own session.

@@ -1893,7 +1893,7 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
     support::cycle(&db);
     support::close(db);
     let mut options = at_clock(&at);
-    options.memory_limit = Some(limit);
+    options.memory_limit = contextdb::MemoryLimit::Bytes(limit as u64);
     let db = support::open_with(&folder, options).unwrap();
     support::cycle(&db);
     db.execute(

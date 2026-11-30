@@ -115,7 +115,7 @@ fn million(folder: &Path) -> Result<()> {
     const ROWS: i64 = 1_000_000;
     const PER_COMMIT: i64 = 10_000;
     let mut options = DatabaseOpenOptions::default();
-    options.memory_limit = Some(64 << 20);
+    options.memory_limit = contextdb::MemoryLimit::from_mib(64);
     let db = Database::open_with_options(folder, options)?;
     db.execute(
         "CREATE TABLE small (id INTEGER PRIMARY KEY, n INTEGER, word TEXT)",
@@ -1008,7 +1008,7 @@ fn camera(rate: usize, seconds: u64, period: Option<u64>, folder: &Path) -> Fall
         let size = bytes_on_disk(&store)?;
         let (found, time) = timed(|| db.execute(find, &params! { "q" => question.clone() }));
         let found = found?;
-        let used = db.memory_used()? as u64;
+        let used = db.memory_used()?;
         line(&label("live_rows"), rows, "rows");
         line(&label("store_size"), mebibytes(size), "MiB");
         let held = rows * (8 * 4 + 4 * DIMENSIONS as u64);
