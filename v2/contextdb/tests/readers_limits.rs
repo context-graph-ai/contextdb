@@ -60,6 +60,50 @@ fn each_read_limit_refuses_by_name() {
             "share {share:?} under {memory} MiB: declared, default, effective percent, cache bytes, session memory"
         );
     }
+    for (share, shown) in [
+        (
+            None,
+            [
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Int64(8 << 20),
+                support::text("unlimited"),
+            ],
+        ),
+        (
+            Some(50),
+            [
+                Value::Int64(50),
+                Value::Null,
+                Value::Null,
+                Value::Int64(8 << 20),
+                support::text("unlimited"),
+            ],
+        ),
+        (
+            Some(0),
+            [
+                Value::Int64(0),
+                Value::Null,
+                Value::Null,
+                Value::Int64(0),
+                support::text("unlimited"),
+            ],
+        ),
+    ] {
+        let limits = ReadLimits {
+            cache_share: share,
+            memory: None,
+            ..defaults.clone()
+        };
+        let session = db.read_session(limits).unwrap();
+        let row = support::rows(&session, "SHOW READ_CACHE_SHARE").remove(0);
+        assert_eq!(
+            row, shown,
+            "unlimited memory with share {share:?}: declared, default, effective percent, cache bytes, session memory"
+        );
+    }
     for share in [95, 100] {
         let limits = ReadLimits {
             cache_share: Some(share),

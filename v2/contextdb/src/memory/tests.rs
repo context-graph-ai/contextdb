@@ -66,3 +66,43 @@ fn a_process_allowed_32_mib_gets_the_floor_as_its_default() {
     assert_eq!(super::default_limit(None, floor), 2 << 30);
     assert_eq!(super::default_limit(Some(64 << 30), floor), 16 << 30);
 }
+
+#[test]
+fn page_cache_bounds_under_unlimited_and_shares() {
+    use crate::types::MemoryLimit;
+
+    assert_eq!(
+        super::writer_page_cache_bytes(MemoryLimit::Unlimited),
+        8 << 20
+    );
+    assert_eq!(
+        super::writer_page_cache_bytes(MemoryLimit::Default),
+        8 << 20
+    );
+    assert_eq!(
+        super::writer_page_cache_bytes(MemoryLimit::from_gib(1)),
+        256 << 20
+    );
+
+    assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Unlimited, None),
+        8 << 20
+    );
+    assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Unlimited, Some(50)),
+        8 << 20
+    );
+    assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Unlimited, Some(100)),
+        8 << 20
+    );
+    assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Unlimited, Some(0)),
+        0
+    );
+
+    assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::from_mib(64), Some(50)),
+        32 << 20
+    );
+}
