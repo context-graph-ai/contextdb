@@ -394,7 +394,7 @@ none. A transaction containing schema declarations may not also write rows.
 SHOW SYNC_CONFLICT_POLICY;
 SET MEMORY_LIMIT 512M;
 SHOW MEMORY_LIMIT;
-SET MEMORY_LIMIT NONE;
+SET MEMORY_LIMIT UNLIMITED;
 SET DISK_LIMIT 1G;
 SET DISK_LIMIT NONE;
 SHOW DISK_LIMIT;
@@ -409,14 +409,14 @@ SHOW MAINTENANCE_POLL_INTERVAL;
 `ceiling_refresh_failures`: how many times this process could not read its inherited memory
 ceiling (its cgroup limit). Each such failure keeps the last ceiling it did read; a process
 that has never read one refuses writer admissions, typed, until it can.
-Size suffixes are binary. Both settings accept optional `=`, an unquoted or quoted size, and `NONE`: `SET MEMORY_LIMIT 2G`,
-`SET MEMORY_LIMIT '2G'`, `SET DISK_LIMIT 2G`, and `SET DISK_LIMIT NONE` use the same forms. `2G` resolves to
-**2147483648 bytes**. CLI `--memory-limit 2G` uses the same value. The limit governs charged bytes,
-which are separate from whole-process RSS.
+Size suffixes are binary. Both settings accept optional `=` and an unquoted or quoted size. `SET MEMORY_LIMIT 2G` and `SET MEMORY_LIMIT '2G'` are the same; `SET MEMORY_LIMIT UNLIMITED` removes the ceiling. `SET DISK_LIMIT 2G` and `SET DISK_LIMIT NONE` use the same size forms. `2G` resolves to
+**2147483648 bytes**. CLI `--memory-limit 2G` uses the same value. The limit controls the
+memory the database allocates for caching and query execution. Total process memory reported
+by system tools like `top` includes operating-system baseline overhead (such as program binary
+code and thread stacks), which is a different number and is not bounded by this limit.
 
 `SET READ_CACHE_SHARE` is refused. The share is chosen when a reader opens, through `ReadLimits::cache_share`. `SHOW READ_CACHE_SHARE` reads the current session.
-An integer from 0 through 100 is that percentage of the session memory budget after fixed
-source reservations. `DEFAULT` is `(budget - fixed reservations) / 7`, displayed as default (14%). Zero disables the file cache.
+An integer from 0 through 100 is that percentage of the session memory limit. Absent or default uses a quarter of the limit, at least 8 MiB (with no ceiling, any non-zero share gives 8 MiB). Zero disables the file cache.
 The share belongs to the session that was opened with it. An open cursor keeps its
 rows, snapshot, and funded pinned pages. Another session and a reopened session keep
 their own policy. The share is not a persisted store setting.
@@ -434,28 +434,16 @@ SET READ_CACHE_SHARE = DEFAULT;
 Range refusals use `Error::InvalidSetting { name, value, allowed }`; for this setting `name` is
 `READ_CACHE_SHARE` and `allowed` is `0..=100, an integer percent`. Non-integers such as `40%` or `4.5`
 use this typed refusal and keep the previous declaration. `SET MEMORY_LIMIT` above its startup ceiling (or
-`NONE` under a finite startup ceiling) uses the same typed variant. A valid cache percentage still
+`UNLIMITED` under a finite startup ceiling) uses the same typed variant. A valid cache percentage still
 has to pass total memory admission: on an opened file reader, 100 consumes the entire remainder
 and leaves no room for the prepaid index and decoded state, so it returns the typed
 `MemoryBudgetExceeded` refusal. Either refusal keeps the previous declaration and capacity.
 
-`SHOW READ_CACHE_SHARE` returns one row: `declared` (an integer, or text `default`),
-`effective_bytes` (Int64), `effective_percent` (Float64, relative to the remainder after fixed
-reservations), `last_refusal` (the last refused value as text, possibly shortened; initially
-Null), `last_query_resident_percent` (Float64 percent; initially Null), `budget_bytes`,
-`fixed_reservation_bytes`, `prepaid_index_bytes`, `held_page_bytes`, and `default_percent`.
-Settings and their inspection do not replace the last data statement's residency observation. A running cursor can keep a smaller cache when
-following a growth would leave too little room to build its pages. Its rows and snapshot continue;
-the session's declared share stays what the user set. `last_refusal` identifies the cursor and the
-capacity it kept. A later shrink still applies on its next fetch.
-On the owner route the policy describes a future file reader; physical cache fields and query
-residency are Null because this session does not own the writer's shared cache.
-
-Query residency is an advisory check of up to one cache-full of distinct pages from the last
-successful data statement. It can change with concurrent eviction and does not predict query cost.
-Null means no pages were measured: this includes no prior data statement, a statement that read no
-file pages, a disabled file cache, or a window superseded while another statement ran. Inspecting
-other settings and statements that fail before execution keep the last data statement's observation.
+`SHOW READ_CACHE_SHARE` returns one row with five columns: `declared` (an integer percent, or Null when
+using the default), `default_percent` (Int64 percent, or Null when uncapped), `effective_percent` (Int64
+percent, or Null when uncapped), `effective_bytes` (Int64 bytes allocated to the page cache), and `budget_bytes`
+(Int64 bytes of session memory, or text `unlimited`). On a writer session, physical cache fields are Null because
+the session does not own a reader's tuned share.
 
 `SHOW DISK_LIMIT` returns the same columns for file-backed storage.
 

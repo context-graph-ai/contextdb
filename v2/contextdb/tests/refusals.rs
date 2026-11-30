@@ -142,7 +142,7 @@ fn a_read_session_refuses_a_statement_that_writes() {
         "INSERT INTO t (id, name, tag) VALUES (4, 'row-0000004', 4)",
         "CREATE TABLE made (id INTEGER PRIMARY KEY)",
         "SET MEMORY_LIMIT 2G",
-        "SET MEMORY_LIMIT NONE",
+        "SET MEMORY_LIMIT UNLIMITED",
         "SET MAINTENANCE_POLL_INTERVAL 2 SECONDS",
         "SET DISK_LIMIT 16M",
         "SET STORAGE_COMPACTION START_RATIO 0.2",

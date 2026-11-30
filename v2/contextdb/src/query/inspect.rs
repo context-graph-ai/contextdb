@@ -173,11 +173,13 @@ pub(super) fn show(
             let (at, mut rows) = (selected.start, Vec::new());
             let stored = read.setting(at)?;
             let value = stored.number().unwrap_or(SETTINGS[at].2);
-            let bytes = |n: Option<u64>| n.map_or(text("none"), whole);
             let fields = match SETTINGS[at].1 {
                 Kind::Bytes => {
                     let handle = budget.handle();
                     let memory = at == MemoryLimit as usize;
+                    let bytes = |n: Option<u64>| {
+                        n.map_or(text(if memory { "unlimited" } else { "none" }), whole)
+                    };
                     let (limit, used, startup) = if memory {
                         (
                             handle.limit(),
@@ -313,15 +315,29 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let Some(l) = from.limits else {
         return push(vec![Value::Null; 5]);
     };
-    let (share, limit) = (l.cache_share, l.memory);
-    let cache = |share| crate::store::cache_under(limit, share);
-    let percent = |bytes: u64| limit.map_or(Value::Null, |m| whole(bytes * 100 / m.max(1)));
+    let limit = crate::types::MemoryLimit::from(l.memory);
+    let share = l.cache_share;
+    let cache = |share| crate::memory::reader_page_cache_bytes(limit, share);
+    let percent = |bytes: u64| {
+        if limit.is_unlimited() {
+            Value::Null
+        } else {
+            let denom = u128::from(l.memory.unwrap_or(1).max(1));
+            whole((u128::from(bytes) * 100 / denom) as u64)
+        }
+    };
+    let exact = |n: u64| i64::try_from(n).map_or_else(|_| text(&n.to_string()), Value::Int64);
+    let session_memory = if limit.is_unlimited() {
+        text("unlimited")
+    } else {
+        l.memory.map_or(Value::Null, exact)
+    };
     push(vec![
         share.map_or(Value::Null, whole),
         percent(cache(None)),
         percent(cache(share)),
-        whole(cache(share)),
-        limit.map_or(Value::Null, whole),
+        exact(cache(share)),
+        session_memory,
     ])
 }
 fn runs(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {

@@ -1,4 +1,4 @@
-# SET MEMORY_LIMIT declares the ceiling in bytes, or none, and SHOW MEMORY_LIMIT reports it with
+# SET MEMORY_LIMIT declares the ceiling in bytes, or UNLIMITED, and SHOW MEMORY_LIMIT reports it with
 # what is in use. The cells written * depend on the build and on the machine.
 
 # A store opened with no limit declared is under the default, a quarter of the machine's memory
@@ -42,3 +42,9 @@ error: PlanError | plan error: SET MEMORY_LIMIT has an invalid value
 SET MEMORY_LIMIT 64MiB;
 ----
 error: PlanError | plan error: SET MEMORY_LIMIT has an invalid value
+
+SET MEMORY_LIMIT UNLIMITED;
+SHOW MEMORY_LIMIT;
+----
+limit | used | available | startup_ceiling | ceiling_refresh_failures  (read 0, compared 0)
+unlimited | * | unlimited | * | *
