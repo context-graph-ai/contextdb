@@ -96,7 +96,7 @@ impl Default for ReadLimits {
             caller_checks_metadata: false,
             work: None,
             active: Some(Duration::from_secs(5)),
-            memory: READ_MEMORY,
+            memory: crate::memory::READER_DEFAULT_MEMORY,
             cache_share: None,
             cursor_page_rows: 100,
             cursor_page_bytes: 1 << 20,
@@ -106,13 +106,11 @@ impl Default for ReadLimits {
         }
     }
 }
-/// What a reader whose `memory` is `MemoryLimit::Default` is given.
-const READ_MEMORY: MemoryLimit = MemoryLimit::from_mib(16);
 impl ReadLimits {
     /// `memory` as it holds: `Bytes` or `Unlimited`, `Default` read as 16 MiB.
     pub(crate) fn memory_limit(&self) -> MemoryLimit {
         match self.memory {
-            MemoryLimit::Default => READ_MEMORY,
+            MemoryLimit::Default => crate::memory::READER_DEFAULT_MEMORY,
             limit => limit,
         }
     }

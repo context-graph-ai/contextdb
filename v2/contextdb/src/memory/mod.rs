@@ -59,6 +59,9 @@ pub(crate) fn writer_page_cache_bytes(limit: MemoryLimit) -> u64 {
     }
 }
 
+/// The default memory ceiling for a read session when [`MemoryLimit::Default`] is given.
+pub(crate) const READER_DEFAULT_MEMORY: MemoryLimit = MemoryLimit::from_mib(16);
+
 /// How many bytes of page cache a read session reserves from its memory limit.
 ///
 /// Unlike writers, readers may tune their page cache proportion via `ReadLimits::cache_share`
@@ -66,13 +69,19 @@ pub(crate) fn writer_page_cache_bytes(limit: MemoryLimit) -> u64 {
 /// - `Some(0)`: Disables the page cache entirely (0 bytes), maximizing working memory.
 /// - `Some(p)` under a byte ceiling: Allocates exactly `p%` of the declared limit.
 /// - `None` under a byte ceiling: Uses the default quarter (25%), never less than 8 MiB.
-/// - Uncapped or default sessions: Receive the 8 MiB floor (unless share is `Some(0)`).
+/// - `Default` sessions: Resolved to [`READER_DEFAULT_MEMORY`] (16 MiB) before applying share.
+/// - `Unlimited` sessions: Receive the 8 MiB floor (unless share is `Some(0)`).
 pub(crate) fn reader_page_cache_bytes(limit: MemoryLimit, share: Option<u64>) -> u64 {
+    let limit = match limit {
+        MemoryLimit::Default => READER_DEFAULT_MEMORY,
+        other => other,
+    };
     match (limit, share) {
         (_, Some(0)) => 0,
         (MemoryLimit::Bytes(b), Some(p)) => b / 100 * p + b % 100 * p / 100,
         (MemoryLimit::Bytes(b), None) => (b / 4).max(8 << 20),
-        (MemoryLimit::Default | MemoryLimit::Unlimited, _) => 8 << 20,
+        (MemoryLimit::Unlimited, _) => 8 << 20,
+        (MemoryLimit::Default, _) => unreachable!("resolved above"),
     }
 }
 
