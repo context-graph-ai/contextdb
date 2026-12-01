@@ -102,6 +102,14 @@ fn page_cache_bounds_under_unlimited_and_shares() {
     );
 
     assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Default, None),
+        8 << 20
+    );
+    assert_eq!(
+        super::reader_page_cache_bytes(MemoryLimit::Default, Some(10)),
+        (16 << 20) / 100 * 10 + (16 << 20) % 100 * 10 / 100
+    );
+    assert_eq!(
         super::reader_page_cache_bytes(MemoryLimit::Default, Some(50)),
         8 << 20
     );

@@ -321,11 +321,13 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let cache = |share| crate::memory::reader_page_cache_bytes(limit, share);
     let percent = |bytes: u64| match limit {
         MemoryLimit::Bytes(b) => whole((u128::from(bytes) * 100 / u128::from(b.max(1))) as u64),
-        MemoryLimit::Default | MemoryLimit::Unlimited => Value::Null,
+        MemoryLimit::Unlimited => Value::Null,
+        MemoryLimit::Default => unreachable!("reader memory limit is resolved before inspection"),
     };
     let session_memory = match limit {
         MemoryLimit::Bytes(b) => exact(b),
-        MemoryLimit::Default | MemoryLimit::Unlimited => text("unlimited"),
+        MemoryLimit::Unlimited => text("unlimited"),
+        MemoryLimit::Default => unreachable!("reader memory limit is resolved before inspection"),
     };
     push(vec![
         share.map_or(Value::Null, whole),

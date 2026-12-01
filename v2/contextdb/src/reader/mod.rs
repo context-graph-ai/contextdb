@@ -207,7 +207,10 @@ impl ReadSession {
         let cache = crate::memory::reader_page_cache_bytes(limit, options.limits.cache_share);
         let ceiling = match limit {
             crate::types::MemoryLimit::Bytes(b) => Some(b),
-            crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => None,
+            crate::types::MemoryLimit::Unlimited => None,
+            crate::types::MemoryLimit::Default => {
+                unreachable!("reader memory limit is resolved before admission")
+            }
         };
         crate::memory::admit(ceiling, crate::memory::account(ceiling, cache, maps(None)))?;
         let budget = Budget::new(ceiling)?;

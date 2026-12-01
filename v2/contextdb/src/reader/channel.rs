@@ -625,7 +625,8 @@ fn exchange(
     }
     let cap = match memory {
         MemoryLimit::Bytes(m) => m - (namespace.len() + bytes.len()) as u64,
-        MemoryLimit::Default | MemoryLimit::Unlimited => u64::MAX,
+        MemoryLimit::Unlimited => u64::MAX,
+        MemoryLimit::Default => unreachable!("reader memory limit is resolved before exchange"),
     };
     let (answer, _answer) = read_frame(
         &mut stream,
