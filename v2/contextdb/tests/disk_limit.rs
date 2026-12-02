@@ -74,6 +74,12 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
                 assert_eq!(report.recovery_advanced, Some(true), "{report:?}");
                 report.recovery_pages_remaining != Some(0)
             } {}
+            // A cycle at the limit can leave the pages it freed waiting for release; each write
+            // after one takes them.
+            for _ in 0..4 {
+                recovered.run_maintenance_cycle().unwrap();
+                support::run(&recovered, sql);
+            }
         }
         support::run(&recovered, sql);
         assert_eq!(
@@ -83,6 +89,18 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         assert_eq!(support::int(&recovered, "SELECT COUNT(*) FROM t"), 4);
         assert!(std::fs::metadata(stopped.join("data")).unwrap().len() <= bytes);
         support::close(recovered);
+        // Closed cleanly and opened again at its own length, each update in a row takes the
+        // pages the one before it freed. The engine's worker may have packed its store past
+        // the room of one update, so only the store the test's own cycles left is taken.
+        if mode == contextdb::Maintenance::Caller {
+            let mut options = DatabaseOpenOptions::default();
+            options.disk_limit = Some(std::fs::metadata(stopped.join("data")).unwrap().len());
+            let reopened = support::open_with(&stopped, options).unwrap();
+            for _ in 0..6 {
+                support::run(&reopened, sql);
+            }
+            support::close(reopened);
+        }
     }
     for id in 5..=8 {
         db.execute(
@@ -183,6 +201,15 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     assert!(
         matches!(&error, Error::DiskLimitExceeded { operation: "write", hint, .. } if *hint == reader),
         "the writer is refused with the cause, not kept waiting: {error:?}"
+    );
+    // A host that runs maintenance itself is told the same cause.
+    let caller = support::folder("caller-wait");
+    let at_once = support::open(&caller);
+    let _pinned = support::pinned_at_the_limit(&at_once, &caller);
+    let refused = at_once.execute(insert, &body).map(|_| ());
+    assert!(
+        matches!(&refused, Err(Error::DiskLimitExceeded { hint, .. }) if *hint == reader),
+        "{refused:?}"
     );
     drop(held);
     db.execute(insert, &body)
@@ -357,7 +384,7 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
     // A large value low in the file and another above rows of one page each: once packed and
     // the low one deleted, its block is the only room below, and a whole step moving into it
     // needs more pages than the file has free.
-    put(-1, 60_000);
+    put(-1, 140_000);
     (1..=40).for_each(|id| put(id, 2000));
     put(0, 60_000);
     (41..=60).for_each(|id| put(id, 2000));
@@ -429,6 +456,45 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
     assert!(
         bodies.into_iter().eq(wanted),
         "every row reads back as written after the moves"
+    );
+    support::close(db);
+}
+
+#[test]
+fn under_a_disk_limit_above_the_file_the_store_fills_to_within_a_page_of_it() {
+    // A write inside the limit is not refused, and the file grows up to the limit, not short of
+    // it: with room left, rows go in until the file ends within one 4096-byte page (the smallest
+    // growth the store makes) of the limit, and only the write that does not fit is refused.
+    let folder = support::folder("fills-to-the-limit");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    let limit = support::data_file(&folder) + (1 << 20) + 1234;
+    db.set_disk_limit(Some(limit)).unwrap();
+    let put = |id: i64| {
+        let row = params! { "id" => id, "body" => support::letters(id, 3000) };
+        db.execute("INSERT INTO t VALUES ($id, $body)", &row)
+    };
+    let (mut kept, mut length) = (0, support::data_file(&folder));
+    let refused = loop {
+        assert!(kept < 4096, "a 1 MiB room holds far fewer rows of a page");
+        match put(kept) {
+            Ok(_) => (kept, length) = (kept + 1, support::data_file(&folder)),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(refused, Error::DiskLimitExceeded { .. }),
+        "the write that does not fit is refused for the disk limit: {refused:?}"
+    );
+    assert!(
+        length <= limit && limit - length < 4096,
+        "the accepted writes grew the file to within a page of the limit: {length} of {limit}"
+    );
+    let rows = support::int(&db, "SELECT COUNT(*) FROM t");
+    assert_eq!(
+        (support::data_file(&folder), rows),
+        (length, kept),
+        "the refused write kept no row and no byte of the file"
     );
     support::close(db);
 }

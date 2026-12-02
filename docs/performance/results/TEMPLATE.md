@@ -1,7 +1,7 @@
 # Performance result: <promise> on <machine>, <date>
 
 Copy this file to `docs/performance/results/<unique-id>.md` and fill every `<...>` from a
-measurement. A row of [the bars](../README.md#the-bars-of-the-engine-in-v2) takes its last figure from
+measurement. A row of [the bars](../README.md#the-bars) takes its last figure from
 here.
 
 Rules:

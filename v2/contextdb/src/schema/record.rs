@@ -1,7 +1,7 @@
 //! Storing a declaration: the bytes of a table's schema record, and the table read back from
 //! them.
 //!
-//! A record begins with one byte that says which version of the record follows, and then holds
+//! A record begins with one byte that says which kind of record follows, and then holds
 //! the table field by field. A number is its bytes, low byte first; the number of a column and
 //! a length are four bytes. A text is its length in bytes and then its bytes. A list is its
 //! length and then its items. A value that may be absent is one byte, 0 or 1, and then the
@@ -22,8 +22,8 @@ use crate::types::{
     TableMeta, TriggerDecl, TriggerEvent, Value, VectorSearchMode,
 };
 
-/// The version of the record this code writes, and the only one it reads.
-const VERSION: u8 = 1; // Also the table kind; event records prepend their kind to this same version.
+/// The kind of a table's record, and the only one this code reads.
+const VERSION: u8 = 1; // Event records prepend their own kind to this one.
 
 type Encoded = (Vec<u8>, u64);
 

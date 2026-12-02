@@ -4,7 +4,7 @@
 
 use redb::{ReadableTable, Table};
 
-use super::disk::{Stored, unsound};
+use super::failure::{Stored, unsound};
 use super::keys::{Span, stored};
 use super::{ChangeSet, CountId, KeptIter, Key, Staged, Undo, overlay, staged_in};
 use crate::types::Result;

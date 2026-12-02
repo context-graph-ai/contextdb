@@ -249,7 +249,7 @@ impl<'a> Shell<'a> {
                 report.page_slack_ratio = db.page_slack_ratio();
                 Ok(report)
             }).map(|r| self.output.status("maintenance_cycle", r)),
-            (Some(".maintenance"),Some("status"),None)=>self.measured("maintenance",self.store.writer.as_ref().ok_or(Error::ReadOnlySession).and_then(Database::last_maintenance_cycle).map(|r|json!({"mode":if self.store.mode==Maintenance::Engine {"engine"}else{"caller"},"last_cycle":r}))),
+            (Some(".maintenance"),Some("status"),None)=>self.measured("maintenance",self.store.writer.as_ref().ok_or(Error::ReadOnlySession).and_then(|db|Ok(json!({"mode":if self.store.mode==Maintenance::Engine {"engine"}else{"caller"},"last_cycle":db.last_maintenance_cycle()?,"opened_past_damage":db.opened_past_damage()?})))),
             (Some(".trace"), Some(state @ ("on" | "off")), None) => {
                 self.trace = state == "on";
                 Ok(self.output.trace_state(state))

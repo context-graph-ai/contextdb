@@ -336,6 +336,7 @@ pub(crate) fn class(error: &Error) -> &'static str {
         | Error::DatabaseLocked { .. }
         | Error::HeldByReaders { .. }
         | Error::StoreCorrupted { .. }
+        | Error::StoreFormat { .. }
         | Error::StoreIo { .. }
         | Error::MemoryBudgetExceeded { .. }
         | Error::DiskLimitExceeded { .. }

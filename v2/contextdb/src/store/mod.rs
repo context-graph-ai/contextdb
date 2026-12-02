@@ -16,7 +16,9 @@ pub(crate) const NOTE: u8 = 253;
 pub(crate) const SET: u8 = 254;
 pub(crate) type SetRecord = ((Vec<u8>, Vec<u8>), Reservation);
 mod drop;
+mod failure;
 mod folder;
+mod format;
 mod keys;
 mod reader;
 mod record;
@@ -64,11 +66,12 @@ use crate::settings::Declared;
 use crate::system::{Opening::Folder, locked};
 use crate::types::{Error, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes};
 pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
-use disk::{Moment, Stored, Tables};
+use disk::{Moment, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
+use failure::Stored;
 pub use folder::Create;
 use folder::{Export, Hold, Locked, Removed};
-pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel};
+pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel, writer_id};
 pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span};
 pub(crate) use reader::ReadStore;
@@ -409,6 +412,10 @@ pub(crate) trait Read {
 
     /// The records of a kept count between two keys, in key order.
     fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>>;
+
+    /// The rows of the one group of a kept count whose key, a value for each of the count's
+    /// columns, is `key`: one lookup; 0 for a group with no record.
+    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64>;
 
     /// How many rows the table holds at this moment. One small record, never a scan.
     fn count(&self, table: TableId) -> Result<u64>;
@@ -1194,7 +1201,7 @@ type MapCover = Arc<(Mutex<Passing>, AtomicBool, Failures)>;
 /// storage library's handle.
 #[derive(Default)]
 struct Failures {
-    io: AtomicBool,
+    io: std::sync::OnceLock<io::Error>,
     broken: AtomicBool,
 }
 
@@ -1234,8 +1241,8 @@ pub(crate) struct Store {
 
 /// One shared token per pinned writer commit; weak entries do not prolong a view's life.
 type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
-/// A writer's moment holds its pin, the data file, and the IVFs its process met damaged.
-type Pin = (Arc<AtomicBool>, Arc<redb::Database>, Marks);
+/// A writer's moment holds its pin, its failures, the data file, and the damaged IVFs it met.
+type Pin = (Arc<AtomicBool>, MapCover, Arc<redb::Database>, Marks);
 pub(super) type Marks = Arc<Mutex<BTreeSet<(VectorId, u32)>>>;
 
 /// A read of the storage library and, in a reading process, the file that holds its commit.
@@ -1250,7 +1257,7 @@ impl Held {
             let moment = Moment::open(Tables::Read(&read, roots), self.folder.clone(), pin)?;
             Ok((moment, hold))
         });
-        let (moment, hold) = opened.map_err(|e| disk::failed(&self.folder, "read", e))?;
+        let (moment, hold) = opened.map_err(|e| failure::failed(&self.folder, "read", e))?;
         Ok(View {
             moment: Arc::new(moment),
             read: None,
@@ -1278,7 +1285,12 @@ impl Viewing for Store {
             Ok((
                 read,
                 None,
-                Some((pin, self.data.clone(), self.marks.clone())),
+                Some((
+                    pin,
+                    self.held.maps.clone(),
+                    self.data.clone(),
+                    self.marks.clone(),
+                )),
             ))
         })();
         self.held.view(standing, fixed)
@@ -1307,16 +1319,15 @@ fn sound(maps: &MapCover, at: &Path) -> Result<()> {
             reason: "a commit did not finish; reopen the store to recover".into(),
         });
     }
-    if maps.2.io.load(AtomicOrdering::Acquire) {
-        return Err(disk::failed(at, "read", redb::StorageError::PreviousIo));
+    if maps.2.io.get().is_some() {
+        return Err(failure::failed(at, "read", redb::StorageError::PreviousIo));
     }
-    folder::sound(maps).map_err(|e| disk::failed(at, "read", e))
+    folder::sound(maps).map_err(|e| failure::failed(at, "read", e))
 }
 
 impl Store {
     pub(crate) fn valid(&self) -> Result<()> {
-        sound(&self.held.maps, &self.held.folder)?;
-        (self.data.check_io_errors()).map_err(|e| disk::failed(&self.held.folder, "read", e))
+        sound(&self.held.maps, &self.held.folder)
     }
 
     pub(crate) fn health(&self) -> Health {
@@ -1324,7 +1335,8 @@ impl Store {
     }
 
     /// The storage library's own close. A view still held means the file is not closed, and
-    /// that is a failure, never a close.
+    /// that is a failure, never a close. After a write, sync or length of the data file failed,
+    /// a failed close returns that first failure.
     pub(crate) fn close(self) -> Result<()> {
         let Some(data) = Arc::into_inner(self.data) else {
             return Err(Error::StoreIo {
@@ -1333,8 +1345,16 @@ impl Store {
                 reason: "the store is still referenced, so its file was not closed".into(),
             });
         };
+        let first = self
+            .held
+            .maps
+            .2
+            .io
+            .get()
+            .map(|e| io::Error::new(e.kind(), e.to_string()));
         data.close()
-            .map_err(|e| disk::failed(&self.held.folder, "close", e))
+            .map_err(|e| first.map_or_else(|| failure::Failed::from(e), failure::Failed::from))
+            .map_err(|e| failure::failed(&self.held.folder, "close", e))
     }
 
     /// The writer's open has returned: a later open of this store from its thread is refused
@@ -1345,6 +1365,10 @@ impl Store {
 
     pub(crate) fn created(&self) -> bool {
         self.created
+    }
+
+    pub(crate) fn past_damage(&self) -> bool {
+        self.data.opened_past_damaged_commit()
     }
 
     /// Opens the folder for writing, creating the store if the folder is missing or empty.
@@ -1403,7 +1427,7 @@ impl Store {
                 pin.store(true, AtomicOrdering::Release);
             }
         }
-        let failed = |e| disk::failed(&self.held.folder, "purge", e);
+        let failed = |e| failure::failed(&self.held.folder, "purge", e);
         let readers = self.dir.open("readers".as_ref(), Folder);
         let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
         let result = folder::cut_off(&gate, self.dir.1, before);
@@ -1414,7 +1438,7 @@ impl Store {
     /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
     /// purges wait for the move; a failure before it leaves nothing behind.
     pub(crate) fn copy_view(view: &View, dest: &Path, budget: &Budget) -> Result<(u64, u64)> {
-        let failed = |e| disk::failed(dest, "export", e);
+        let failed = |e| failure::failed(dest, "export", e);
         let temp = Export::beside(dest).map_err(failed)?;
         let store = temp.writer(budget, &Default::default())?;
         let gate = File::open(view.folder().join("readers")).and_then(Locked::shared);
@@ -1458,7 +1482,7 @@ impl Store {
         match written {
             Ok(commit) => Ok(TxId(commit)),
             Err(error) => {
-                let mut error = disk::failed(&self.held.folder, "commit", error);
+                let mut error = failure::failed(&self.held.folder, "commit", error);
                 if let Error::DiskLimitExceeded { hint, .. } = &mut error
                     && self.readers_hold()
                 {

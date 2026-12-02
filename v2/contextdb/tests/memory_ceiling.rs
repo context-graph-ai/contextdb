@@ -1011,6 +1011,56 @@ fn a_large_value_updated_twice_in_one_transaction_keeps_the_last() {
     assert_eq!(support::rows(&db, "SELECT id,body FROM t"), expected);
 }
 
+/// An erase the memory limit refuses never damages the store: under a limit with room beyond what
+/// the open sets aside for one transaction and nothing more, a PURGE of 1,500 rows and their kept
+/// versions is refused as `MemoryBudgetExceeded`, and the store is the store before it: the same
+/// rows with their index, it verifies, the same handle takes the next write, and it opens again
+/// and verifies.
+#[test]
+fn a_purge_refused_for_memory_leaves_the_store_as_it_was() {
+    let folder = support::folder("purge-refused-for-memory");
+    let db = support::open(&folder);
+    support::declare(&db);
+    for part in 0..3 {
+        support::insert_together(&db, part * 1000 + 1..=part * 1000 + 1000);
+    }
+    support::run(&db, "DELETE FROM t WHERE id > 2500");
+    support::close(db);
+    // Opened under 32 MiB, whose caches are the smallest, so the limit can be lowered and raised
+    // again on the same handle. The lower limit is the room [`value_limit`] leaves, raised by the
+    // shortfall the refusal names when that is too little for the transaction that sets it.
+    let mut limit = value_limit(&folder) as u64;
+    let db = support::open_limited(&folder, 32 << 20);
+    if let Err(Error::MemoryBudgetExceeded {
+        requested_bytes,
+        available_bytes,
+        ..
+    }) = db.set_memory_limit(limit)
+    {
+        limit += requested_bytes - available_bytes;
+        db.set_memory_limit(limit)
+            .expect("the limit has room for the transaction that sets it");
+    }
+    let refused = db.execute("PURGE FROM t WHERE id > 1000", &params! {});
+    assert!(
+        matches!(refused, Err(Error::MemoryBudgetExceeded { .. })),
+        "a PURGE of 1,500 rows needs more than one transaction's room, so the limit of {limit} bytes refuses it: {refused:?}"
+    );
+    db.set_memory_limit(32_u64 << 20)
+        .expect("the limit is raised after the refusal");
+    support::assert_rows_are(&db, 1..=2500);
+    db.verify()
+        .expect("the store verifies after the refused PURGE");
+    support::insert_together(&db, 3001..=3001);
+    let db = support::reopen(db, &folder);
+    db.verify().expect("the store verifies when opened again");
+    assert_eq!(
+        support::int(&db, "SELECT COUNT(*) FROM t"),
+        2501,
+        "the rows before the refused PURGE and the next write are there after a reopen"
+    );
+}
+
 fn purge_with_one_centre_record(role: &support::Role) {
     let db = support::open_limited(&role.folder, support::opening::open_floor() + (15 << 18));
     fill_the_cache(&db);

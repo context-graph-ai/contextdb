@@ -1,7 +1,5 @@
 //! A `COUNT(*)` answered with no row read.
 
-use std::ops::Bound;
-
 use super::expression::{EvalContext, Scope};
 use super::filter::{Columns, pins, read as reading};
 use super::visible::Reader;
@@ -72,11 +70,8 @@ pub(crate) fn count_without_rows(
         if let Some(values) = values.filter(|values| values.len() == pins.len()) {
             let directions: Vec<_> = columns.iter().map(|column| column.1).collect();
             let key = Key::from_values(&values, &directions)?;
-            return counted(&|| used(table, columns), &|| {
-                let mut kept = read.kept(count.id, Bound::Included(&key), Bound::Included(&key))?;
-                // A group with no row has no record.
-                Ok(kept.next().transpose()?.map_or(0, |(_, rows)| rows))
-            });
+            // Every column of the count is given, so the key is one group's whole key.
+            return counted(&|| used(table, columns), &|| read.kept_one(count.id, &key));
         }
     }
     said(&|| undeclared(table, &names(table, pins.iter().map(|pin| pin.0))));

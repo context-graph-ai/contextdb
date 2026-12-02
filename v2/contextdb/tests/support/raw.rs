@@ -39,6 +39,16 @@ pub fn no_large_values(folder: &Path) -> bool {
     beside.is_empty().unwrap()
 }
 
+/// Makes at `path` a file the storage library wrote alone, with one row in a table `numbers`:
+/// a file no contextdb release made.
+pub fn stock(path: &Path) {
+    let file = redb::Database::create(path).unwrap();
+    let write = file.begin_write().unwrap();
+    let numbers = TableDefinition::<u64, u64>::new("numbers");
+    write.open_table(numbers).unwrap().insert(1, 1).unwrap();
+    write.commit().unwrap();
+}
+
 /// Cuts the last byte off the binary-code block `block` of a closed store's vectors.
 pub fn damage_binary_block(folder: &Path, block: u32) {
     let file = redb::Database::open(folder.join("data")).unwrap();

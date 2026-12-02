@@ -51,15 +51,17 @@ else
   echo "tests_listed unavailable -"
 fi
 
-# The storage library against the redb 4.1.0 that was published: cargo fetches that package
-# and checks it, and every line that differs under src/ is counted, on either side.
+# The storage library against the redb 5.0.0 that was published: cargo fetches that package and
+# the fork this workspace names, and every line that differs under src/ is counted, on either side.
 mkdir -p "$scratch/upstream/src"
 : > "$scratch/upstream/src/lib.rs"
-printf '[package]\nname = "upstream"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nredb = "=4.1.0"\n' > "$scratch/upstream/Cargo.toml"
+printf '[package]\nname = "upstream"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nredb = "=5.0.0"\n' > "$scratch/upstream/Cargo.toml"
 published=$(cargo metadata --format-version 1 --manifest-path "$scratch/upstream/Cargo.toml" 2>/dev/null |
-  grep -o '"manifest_path":"[^"]*/redb-4\.1\.0/Cargo\.toml"' | head -n 1 | cut -d '"' -f 4)
-if [ -n "$published" ]; then
-  echo "storage_library_changed_lines $(diff -rN "$(dirname "$published")/src" v2/redb/src | grep -c '^[<>]') lines"
+  grep -o '"manifest_path":"[^"]*/redb-5\.0\.0/Cargo\.toml"' | head -n 1 | cut -d '"' -f 4)
+fork=$(cargo metadata --format-version 1 --locked --manifest-path v2/Cargo.toml 2>/dev/null |
+  grep -o '"manifest_path":"[^"]*/checkouts/redb-[^"]*/Cargo\.toml"' | head -n 1 | cut -d '"' -f 4)
+if [ -n "$published" ] && [ -n "$fork" ]; then
+  echo "storage_library_changed_lines $(diff -rN "$(dirname "$published")/src" "$(dirname "$fork")/src" | grep -c '^[<>]') lines"
 else
   echo "storage_library_changed_lines unavailable -"
 fi

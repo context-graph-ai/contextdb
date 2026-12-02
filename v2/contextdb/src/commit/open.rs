@@ -74,9 +74,6 @@ impl Open {
                 budget_limit_bytes,
                 hint,
             };
-            if self.maintenance == Maintenance::Caller {
-                return Err(refused("free space is being found; run maintenance"));
-            }
             let r = locked(&self.last_cycle).clone().unwrap_or_default();
             let n = |field: Option<u64>| field.unwrap_or(0);
             let stuck = || {
@@ -88,6 +85,10 @@ impl Open {
                     _ => "nothing is left to give back; raise the disk limit or remove data",
                 })
             };
+            if self.maintenance == Maintenance::Caller {
+                let finding = |_| refused("free space is being found; run maintenance");
+                return Err(self.store.recovery_state()?.0.map_or_else(stuck, finding));
+            }
             if waited
                 && r.recovery_advanced != Some(true)
                 && r.removal_advanced != Some(true)

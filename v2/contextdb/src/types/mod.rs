@@ -222,6 +222,9 @@ pub(crate) fn json_bytes(text: &[u8]) -> u64 {
 mod error;
 pub use error::Error;
 
+mod format;
+pub(crate) use format::RELEASE;
+pub use format::{FormatRefusal, StoreFormat};
 mod memory;
 pub use memory::MemoryLimit;
 

@@ -457,10 +457,14 @@ fn each_way_a_request_fails_has_its_kind() {
         let idle: usize = writer.line().unwrap().parse().unwrap();
         let (_directory, address) = channel_support::socket_address(&folder);
         let mut active = std::os::unix::net::UnixStream::connect(address).unwrap();
+        let line = support::format_line(1, env!("CARGO_PKG_VERSION"));
+        let line = line.split(|b| *b == 0).next().unwrap();
         active
             .write_all(
                 &[
-                    (NAMESPACE.len() as u32).to_be_bytes().as_slice(),
+                    (line.len() as u32).to_be_bytes().as_slice(),
+                    line,
+                    &(NAMESPACE.len() as u32).to_be_bytes(),
                     NAMESPACE.as_bytes(),
                     &4096_u32.to_be_bytes(),
                     &[0; 4095],
@@ -641,4 +645,42 @@ fn a_reader_is_never_answered_by_the_writer_of_another_store() {
     assert_kind(request(&folders[0], PAYLOAD).unwrap_err(), "absent");
     assert_eq!(request(&folders[1], PAYLOAD).unwrap(), PAYLOAD);
     support::close(second);
+}
+
+/// A writer refuses at once a request whose first frame, the asker's format line, names another
+/// store format, naming its own release and the step. The asker
+/// of a later release is made with raw frames.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_refuses_a_request_that_names_another_store_format() {
+    use std::io::Write;
+    let folder = support::folder("request-of-another-format");
+    let db = support::open(&folder);
+    let serving = channel_support::register(&db).unwrap();
+    let line = support::format_line(2, "9.9.9");
+    let frame = |bytes: &[u8]| [(bytes.len() as u32).to_be_bytes().as_slice(), bytes].concat();
+    let first = frame(line.split(|b| *b == 0).next().unwrap());
+    let frames = [first, frame(NAMESPACE.as_bytes()), frame(b"ask")].concat();
+    let (_directory, address) = channel_support::socket_address(&folder);
+    let mut asker = std::os::unix::net::UnixStream::connect(address).unwrap();
+    asker.write_all(&frames).unwrap();
+    let mut head = [0; 5];
+    asker.read_exact(&mut head).unwrap();
+    assert_eq!(head[0], 2, "the writer refuses the request");
+    let mut reason = vec![0; u32::from_be_bytes(head[1..].try_into().unwrap()) as usize];
+    asker.read_exact(&mut reason).unwrap();
+    let reason = String::from_utf8(reason).unwrap();
+    let (release, process) = (env!("CARGO_PKG_VERSION"), std::process::id());
+    for says in [
+        format!("contextdb {release} (store format 1, process {process})"),
+        "this contextdb 9.9.9 uses format 2".to_owned(),
+        "Nothing was changed".to_owned(),
+        format!("Send the request from contextdb {release}"),
+    ] {
+        assert!(reason.contains(&says), "{says:?}: {reason}");
+    }
+    let damage = reason.to_lowercase().contains("corrupt") || reason.contains("reset");
+    assert!(!damage, "a format refusal never reads as damage: {reason}");
+    drop(serving);
+    support::close(db);
 }

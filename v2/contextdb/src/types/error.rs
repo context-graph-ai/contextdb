@@ -152,6 +152,15 @@ pub enum Error {
     /// Stored data failed its check when it was read. Never returned for anything else. Any
     /// call that reads the store can return it: an open, an `execute`, a commit.
     StoreCorrupted { path: PathBuf, reason: String },
+    /// The store's format line refuses it, or a writer refused a request in another format. The
+    /// store is not damaged and nothing was changed; the text names the release to use.
+    StoreFormat {
+        path: PathBuf,
+        refusal: FormatRefusal,
+    },
+    /// The open found the newest saved commit damaged on disk, dropped it and stood on the commit
+    /// before, as [`crate::Database::opened_past_damage`] tells, and then failed with `error`.
+    OpenedPastDamage { path: PathBuf, error: Box<Error> },
     /// The store's folder or file could not be created, read or written, and nothing says the
     /// stored data is damaged: for one, a full disk or a refused permission. Any call that
     /// touches the store can return it. `operation` is `"open"`, `"read"`, `"commit"` or `"channel"` (with an empty
@@ -349,6 +358,29 @@ fn column_name(table: &str, column: &str) -> String {
     let dot = if table.is_empty() { "" } else { "." };
     format!("{table}{dot}{column}")
 }
+/// A store format refusal as its reader is told it: what made the store, and the step to take.
+fn refused(
+    f: &mut fmt::Formatter<'_>,
+    path: &std::path::Path,
+    refusal: &FormatRefusal,
+) -> fmt::Result {
+    let (path, this) = (path.display(), StoreFormat::this());
+    match refusal {
+        FormatRefusal::Newer(StoreFormat { number, release }) => write!(
+            f,
+            "cannot use {path}: contextdb {release} marked it with store format {number}; this \
+             contextdb {} reads formats 1 to {}. The store is not damaged and nothing was \
+             changed. Install contextdb {release} or newer.",
+            this.release, this.number
+        ),
+        FormatRefusal::NoLine => write!(
+            f,
+            "cannot open {path}: its data file carries no contextdb store format number, so no \
+             contextdb release made it. Nothing was read or changed. Give the path of a store \
+             contextdb made."
+        ),
+    }
+}
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -496,6 +528,13 @@ impl fmt::Display for Error {
             Error::StoreCorrupted { path, reason } => {
 write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.display())
             }
+            Error::StoreFormat { path, refusal } => refused(f, path, refusal),
+            Error::OpenedPastDamage { path, error } => write!(
+                f,
+                "the newest saved commit at {} was damaged on disk and dropped; the store opened \
+                 on the commit before it, then the open failed: {error}",
+                path.display()
+            ),
             Error::StoreIo {
                 operation,
                 path,
@@ -717,6 +756,18 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
                 "TXID {value} is above this transaction's own number, {max}"
             ),
         }
+    }
+}
+
+impl Error {
+    /// This error, carried in [`Error::OpenedPastDamage`] when the failed open had `dropped` a
+    /// damaged newest commit.
+    pub(crate) fn past_damage(self, dropped: bool, path: &std::path::Path) -> Error {
+        if dropped {
+            let (path, error) = (path.into(), Box::new(self));
+            return Error::OpenedPastDamage { path, error };
+        }
+        self
     }
 }
 

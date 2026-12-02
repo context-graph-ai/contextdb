@@ -252,7 +252,7 @@ fn run(path: &Path, args: &Args, output: Output) -> contextdb::Result<u8> {
             let mut options = ReadSessionOptions::default();
             options.limits = args.limits();
             options.observer = Some(observer);
-            ReadSession::open_with_options(path, options)?
+            read(path, options, output)?
         }
     });
     interrupt::install().expect("installing the Ctrl-C handler");
@@ -290,7 +290,7 @@ fn finish(store: shell::Store, terminal: bool, output: Output) -> contextdb::Res
 fn open(path: &Path, mut options: DatabaseOpenOptions, out: Output) -> contextdb::Result<Database> {
     options.without_code();
     options.deadline = Some(std::time::UNIX_EPOCH);
-    match Database::open_with_options(path, options.clone()) {
+    let db = match Database::open_with_options(path, options.clone()) {
         Err(contextdb::Error::DatabaseLocked { path }) => {
             let waiting = format!("waiting for the writer that holds {}", path.display());
             out.notice("waiting", &waiting);
@@ -298,5 +298,20 @@ fn open(path: &Path, mut options: DatabaseOpenOptions, out: Output) -> contextdb
             Database::open_with_options(path, options)
         }
         opened => opened,
+    }?;
+    opened_past_damage(db.opened_past_damage()?, out);
+    Ok(db)
+}
+/// Every read session the shell opens on a store, which tells as a writer's open does.
+fn read(path: &Path, options: ReadSessionOptions, out: Output) -> contextdb::Result<ReadSession> {
+    let session = ReadSession::open_with_options(path, options)?;
+    opened_past_damage(session.opened_past_damage()?, out);
+    Ok(session)
+}
+/// The notice of an open that dropped a damaged newest commit for the commit `n` before it.
+fn opened_past_damage(n: Option<contextdb::TxId>, out: Output) {
+    if let Some(n) = n {
+        let said = "the newest saved commit was damaged on disk and dropped; the store opened on";
+        out.notice("opened_past_damage", &format!("{said} commit {}", n.get()));
     }
 }

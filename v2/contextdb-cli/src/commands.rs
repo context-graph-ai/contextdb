@@ -15,7 +15,11 @@ fn ident(name: &str) -> String {
 }
 
 pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<bool> {
-    let reader = |p: &Path| ReadSession::open(p, args.limits());
+    let reader = |p: &Path| {
+        let mut options = ReadSessionOptions::default();
+        options.limits = args.limits();
+        read(p, options, output)
+    };
     let printed = match command {
         Command::Snapshot {
             command: Snapshot::Export { path, artifact },
@@ -77,11 +81,12 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
             return Ok(false);
         }
         Command::Diagnose { path } => {
-            let answer =
-                output.result(&reader(path)?.execute("SHOW CONTENT_SIZE", &HashMap::new())?);
+            let read = reader(path)?;
+            let answer = output.result(&read.execute("SHOW CONTENT_SIZE", &HashMap::new())?);
+            let (path, format) = (path.display(), read.store_format()?);
             output.notice(
                 "diagnose",
-                &format!("{} reads cleanly; nothing to correct", path.display()),
+                &format!("{path} reads cleanly ({format}); nothing to correct"),
             );
             answer
         }

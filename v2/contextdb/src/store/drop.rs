@@ -10,7 +10,8 @@ use std::ops::Range;
 
 use redb::{ReadableTable, Table};
 
-use super::disk::{self, ByteTable, OWED, Stored};
+use super::disk::{self, ByteTable, OWED};
+use super::failure::{self, Stored};
 use super::keys::{self, stored};
 use super::record;
 use super::{Beside, Passing};
@@ -109,7 +110,7 @@ impl Batch<'_> {
         (from, end): (Vec<u8>, Vec<u8>),
     ) -> Stored<(Vec<Vec<u8>>, bool)> {
         let mut found = Vec::new();
-        for pair in table.range::<&[u8]>(from.as_slice()..end.as_slice())? {
+        for pair in table.range(from.as_slice()..end.as_slice())? {
             if self.left == 0 {
                 return Ok((found, false));
             }
@@ -146,17 +147,17 @@ fn take(
 ) -> Stored<Option<Vec<u8>>> {
     let (source, named) = (key[1], &key[2..]);
     let bound = value.first_chunk().map(|v| u64::from_le_bytes(*v));
-    let bound = bound.ok_or_else(disk::unsound)?;
+    let bound = bound.ok_or_else(failure::unsound)?;
     if source == SLICES {
         // With no allowance left the mark stays as it is, for the next batch.
         if b.left == 0 {
             return Ok(Some(value.to_vec()));
         }
-        let from = named.try_into().map_err(|_| disk::unsound())?;
+        let from = named.try_into().map_err(|_| failure::unsound())?;
         b.free(t, slices, u64::from_be_bytes(from)..bound, write)?;
         return Ok(None);
     }
-    let id = u32::from_be_bytes(*named.first_chunk().ok_or_else(disk::unsound)?);
+    let id = u32::from_be_bytes(*named.first_chunk().ok_or_else(failure::unsound)?);
     let besides = |bytes: &[u8], cover: &mut Passing| -> Stored<Vec<Beside>> {
         Ok(record::decode_record(bytes, cover)?.besides().collect())
     };
@@ -184,7 +185,7 @@ fn take(
             };
             let from = from.max([&value[8..], &[0]].concat());
             let (mut taken, mut last) = (Vec::<(Vec<u8>, Vec<Beside>)>::new(), None);
-            for pair in t[5].range::<&[u8]>(from.as_slice()..end.as_slice())? {
+            for pair in t[5].range(from.as_slice()..end.as_slice())? {
                 if b.left == 0 {
                     done = false;
                     break;
@@ -192,7 +193,7 @@ fn take(
                 let (key, version) = pair?;
                 let key = key.value().to_vec();
                 let commit = key.last_chunk().map(|c| u64::from_be_bytes(*c));
-                if commit.ok_or_else(disk::unsound)? <= bound {
+                if commit.ok_or_else(failure::unsound)? <= bound {
                     b.held.grow(64 + key.len() as u64)?;
                     taken.push((key.clone(), besides(version.value(), cover)?));
                 }
@@ -208,7 +209,7 @@ fn take(
                     _ => {
                         let end = [row, &[0xFF; 8]].concat();
                         let after = (Excluded(key.as_slice()), Included(end.as_slice()));
-                        match t[5].range::<&[u8]>(after)?.next().transpose()? {
+                        match t[5].range(after)?.next().transpose()? {
                             Some((_, next)) => besides(next.value(), cover)?,
                             None => match t[0].get(row)? {
                                 Some(next) => besides(next.value(), cover)?,
@@ -223,7 +224,7 @@ fn take(
             b.delete(t[5], taken.into_iter().map(|(key, _)| key).collect(), write)?;
             if source == ROWS && done {
                 let mut rows = Vec::new();
-                for pair in t[0].range::<&[u8]>(all(id).0.as_slice()..all(id).1.as_slice())? {
+                for pair in t[0].range(all(id).0.as_slice()..all(id).1.as_slice())? {
                     if b.left == 0 {
                         done = false;
                         break;
@@ -267,7 +268,7 @@ pub(super) fn reclaim(
         let next = match &mut given {
             Some(given) => given.next(),
             None => t[4]
-                .range::<&[u8]>(at.as_slice()..&[OWED + 1][..])?
+                .range(at.as_slice()..&[OWED + 1][..])?
                 .next()
                 .transpose()?
                 .map(|(key, value)| (key.value().to_vec(), value.value().to_vec())),
@@ -398,7 +399,7 @@ pub(super) fn write(
     // A PURGE leaves no copy of a value in what is still owed: every owed range goes in its
     // commit, batch after batch.
     let owed = [&[OWED][..], &[OWED + 1]];
-    while changes.purging && t[4].range::<&[u8]>(owed[0]..owed[1])?.next().is_some() {
+    while changes.purging && t[4].range(owed[0]..owed[1])?.next().is_some() {
         let reserved = (&mut changes.reserved, &mut cover);
         reclaim(None, (t, slices), reserved, write)?;
     }
@@ -417,7 +418,7 @@ fn rewrite(
 ) -> Stored<()> {
     let (mut from, end) = all(table.0);
     loop {
-        let mut after = records.range::<&[u8]>(from.as_slice()..end.as_slice())?;
+        let mut after = records.range(from.as_slice()..end.as_slice())?;
         let Some(next) = after.next() else { break };
         // The record is copied out, so that no page is lent while the table changes.
         let (key, without) = {

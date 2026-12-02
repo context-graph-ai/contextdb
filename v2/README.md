@@ -1,16 +1,17 @@
 # contextdb 2
 
-This folder is contextdb 2: the library (`contextdb/`), the `contextdb` program
-(`contextdb-cli/`) and the storage library both are built on (`redb/`, which is redb 4.1.0 with
-a few changes listed in its own README). It is a Cargo workspace of its own, with its own lock
-file. The packages under `crates/` are contextdb 1; nothing there depends on anything here, and
+This folder is contextdb 2: the library (`contextdb/`) and the `contextdb` program
+(`contextdb-cli/`). The storage library both are built on is `contextdb-redb`, redb 5.0.0 with a
+few changes listed in its own README; it is tested in its own repository,
+<https://github.com/context-graph-ai/redb>, and `contextdb/Cargo.toml` names it by commit. This
+folder is a Cargo workspace of its own, with its own lock file. The packages under `crates/` are contextdb 1; nothing there depends on anything here, and
 nothing here depends on anything there. What the library does is in
 [`contextdb/README.md`](contextdb/README.md).
 
 Every command below is run from the repository root. Pull requests go to the `dev` branch, where
 `.github/workflows/check.yml` owns the complete hosted check. The commands below are
-the local core; hosted jobs also check the storage library's formatting/lints, rustdoc,
-code/test counts and instruction cost. Tests run on Linux x86-64, Linux ARM64 and macOS;
+the local core; hosted jobs also check that every public item the storage library adds has a
+caller in the store module, rustdoc, code/test counts and instruction cost. Tests run on Linux x86-64, Linux ARM64 and macOS;
 format, lint and the oldest-Rust check run on Linux.
 
 ## The whole check
@@ -23,11 +24,10 @@ cargo fmt --manifest-path v2/Cargo.toml --all --check
 cargo clippy --manifest-path v2/Cargo.toml --workspace --all-targets --locked -- -D warnings
 cargo nextest run --manifest-path v2/Cargo.toml --workspace --locked
 cargo test --manifest-path v2/Cargo.toml --workspace --locked --doc
-cargo test --manifest-path v2/redb/Cargo.toml --locked --lib --tests
-cargo +1.89 check --manifest-path v2/Cargo.toml --workspace --locked
+cargo +1.90 check --manifest-path v2/Cargo.toml --workspace --locked
 ```
 
-The last line checks the oldest Rust the packages declare (`rustup toolchain install 1.89`
+The last line checks the oldest Rust the packages declare (`rustup toolchain install 1.90`
 first). The workflow also states three sizes: the library and the program in lines rounded up to 500
 (`SHIPPED_LINES`), the tests in number rounded up to 10 (`TESTS`) and the lines of tests rounded
 up to 500 (`TEST_LINES`). It fails when one is passed or is no longer within that distance, and
@@ -40,8 +40,7 @@ beyond the seven `AGENTS.md` names. `AGENTS.md` says how a change is made so tha
 The lint job also runs:
 
 ```sh
-cargo fmt --manifest-path v2/redb/Cargo.toml --all --check
-cargo clippy --manifest-path v2/redb/Cargo.toml --all-targets --locked -- -D warnings
+v2/fork-entry-points.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path v2/Cargo.toml --workspace --locked --no-deps
 ```
 
@@ -49,9 +48,9 @@ The workflow checks shipped lines, test cases, test lines, file lengths, test-on
 ignored tests, allow attributes and named documentation guards. Exact ceilings are its
 `SHIPPED_LINES`, `TESTS` and `TEST_LINES` environment entries. Shipped lines and the
 1,500-line file limit cover the two workspace members' source trees, excluding `tests.rs`;
-redb and examples are excluded. The test-case count adds all nextest cases (including
-those outside the default filter) and one per SQL script, excluding doc and redb tests.
-Test lines include all `v2/*/tests` files and every `tests.rs`, including redb tests.
+examples are excluded. The test-case count adds all nextest cases (including
+those outside the default filter) and one per SQL script, excluding doc tests.
+Test lines include all `v2/*/tests` files and every `tests.rs`.
 
 The default nextest run skips four scale cases and the three consumer performance bars.
 On each pull request a release-profile job runs the 100,000-sighting recall/work/length test,

@@ -22,7 +22,7 @@ use std::io::Write;
 
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 
-use super::disk::{Stored, unsound};
+use super::failure::{Stored, unsound};
 use super::{Beside, Cell, Compact, Row};
 use crate::memory::{Passing, Reservation};
 use crate::types::{self, TxId, Uuid, Value};

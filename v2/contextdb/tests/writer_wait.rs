@@ -6,11 +6,17 @@ mod support;
 
 use std::ops::RangeInclusive;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(target_os = "linux")]
+use std::thread::ScopedJoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use contextdb::{Clock, Database, DatabaseOpenOptions, Error};
+#[cfg(target_os = "linux")]
+use contextdb::Create;
+use contextdb::{Clock, Database, DatabaseOpenOptions, Error, ReadSession, WrapStorage};
 
 use support::Child;
 
@@ -605,4 +611,360 @@ fn a_second_open_in_the_same_process_past_its_deadline_names_a_writer_and_the_st
     assert_eq!(format!("{refusal:?}: {refusal}"), said, "no process");
     support::close(db);
     support::close(support::open(&folder));
+}
+
+// ---- read sessions and a writer's open ----
+
+/// A storage door that stops the open it is given to at its first read of the store, inside the
+/// storage library's open, until the test lets it go: `stopped` is met once the open stands
+/// there, and `go` lets it on.
+#[cfg(target_os = "linux")]
+fn stopping_at_first_read() -> (WrapStorage, Arc<Barrier>, Arc<Barrier>) {
+    let (stopped, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let first = AtomicBool::new(true);
+    let door = support::storage({
+        let (stopped, go) = (stopped.clone(), go.clone());
+        move |call| {
+            if matches!(call, support::Call::Read(..)) && first.swap(false, Ordering::SeqCst) {
+                stopped.wait();
+                go.wait();
+            }
+        }
+    });
+    (door, stopped, go)
+}
+
+/// Whether a thread of this process came to wait for a lock on one of the store's `files`
+/// before `other` ended: false when `other` went on without being held back. Nothing bounds the
+/// look but the runner's own limit.
+#[cfg(target_os = "linux")]
+fn held_back<T>(folder: &Path, files: &[&str], other: &ScopedJoinHandle<'_, T>) -> bool {
+    let me = std::process::id();
+    loop {
+        if files
+            .iter()
+            .any(|file| support::blocked_on(me, &folder.join(file)))
+        {
+            return true;
+        }
+        if other.is_finished() {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Makes a store whose writer, in another process, committed rows 1 to `rows` one commit each
+/// and was killed: a store stopped uncleanly, which the next writer's open recovers.
+#[cfg(target_os = "linux")]
+fn killed_after(test: &str, folder: &Path, rows: usize) {
+    let db = support::open(folder);
+    support::declare(&db);
+    support::close(db);
+    let mut holder = Child::start(test, "holder", folder);
+    holder.expect("holding");
+    for _ in 0..rows {
+        holder.ask("commit", "committed");
+    }
+    holder.kill();
+}
+
+/// The ids of table `t` a read session opened on `folder` with these options is served, or why
+/// the session was refused.
+fn served(folder: &Path, options: contextdb::ReadSessionOptions) -> Result<Vec<i64>, String> {
+    let session = ReadSession::open_with_options(folder, options).map_err(|e| format!("{e:?}"))?;
+    Ok(support::ids(&session, "SELECT id FROM t ORDER BY id"))
+}
+
+/// A read session opened on one thread while another thread of this process opens the store for
+/// writing, recovering it after its last writer was killed, waits until that open has returned
+/// and is then served the rows the writer opened on: it never reads the store while the writer
+/// recovers it. That holds for a thread of the writer's own process as for another process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_session_waits_for_another_threads_writer_to_finish_its_open_and_is_served_its_rows() {
+    const TEST: &str =
+        "a_read_session_waits_for_another_threads_writer_to_finish_its_open_and_is_served_its_rows";
+    if let Some(role) = support::role() {
+        return holder(role);
+    }
+    let folder = support::folder("session-beside-an-opening-writer");
+    killed_after(TEST, &folder, 3);
+    let (door, stopped, go) = stopping_at_first_read();
+    let (waited, opened, read) = std::thread::scope(|scope| {
+        let opening = scope.spawn(|| {
+            let mut options = DatabaseOpenOptions::default();
+            options.storage = Some(door);
+            support::open_with(&folder, options)
+        });
+        stopped.wait();
+        let reading = scope.spawn(|| served(&folder, support::reader_options(None)));
+        let waited = held_back(&folder, &["writer", "lock", "data", "readers"], &reading);
+        go.wait();
+        (waited, opening.join().unwrap(), reading.join().unwrap())
+    });
+    let db = opened.expect("the writer opens");
+    support::assert_rows_are(&db, 1..=3);
+    assert!(
+        waited,
+        "a read session opened while another thread's writer recovered the store went on without \
+         waiting for that open, and was given {read:?}"
+    );
+    assert_eq!(
+        read,
+        Ok(vec![1, 2, 3]),
+        "the session is served the rows of every commit the killed writer returned, as the \
+         writer is"
+    );
+    support::close(db);
+}
+
+/// A read session opened from inside this process's own writer open, on its opening thread (here
+/// from the host's storage wrapper), is refused at once as this process's, as a second writer
+/// open there is: it is neither served beside a store whose open has not returned nor kept
+/// waiting on the open it runs inside.
+#[test]
+fn a_read_session_opened_inside_this_threads_writer_open_is_refused_as_this_process() {
+    let folder = support::folder("session-inside-a-writer-open");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::close(db);
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let plain = support::storage(|_| {});
+    let door: WrapStorage = Arc::new({
+        let (said, folder) = (said.clone(), folder.clone());
+        move |file| {
+            let answer = served(&folder, support::reader_options(None));
+            lock(&said).push(answer);
+            plain(file)
+        }
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(door);
+    support::close(support::open_with(&folder, options).expect("the writer opens"));
+    let here = Error::DatabaseOpenInThisProcess { path: folder };
+    assert_eq!(
+        *lock(&said),
+        [Err(format!("{here:?}"))],
+        "a read session from inside this thread's own writer open"
+    );
+}
+
+/// A writer started while a read session is inside its open of a store stopped uncleanly, with
+/// no writer since, waits for that open to return and then opens: the session never has it
+/// refused. Each is given the rows of every commit the killed writer returned.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_started_while_a_read_session_opens_alone_waits_for_it_and_opens() {
+    const TEST: &str = "a_writer_started_while_a_read_session_opens_alone_waits_for_it_and_opens";
+    if let Some(role) = support::role() {
+        return holder(role);
+    }
+    let folder = support::folder("writer-behind-an-opening-session");
+    killed_after(TEST, &folder, 3);
+    let (door, stopped, go) = stopping_at_first_read();
+    let (waited, read, opened) = std::thread::scope(|scope| {
+        let reading = scope.spawn(|| {
+            let mut options = support::reader_options(None);
+            options.storage = Some(door);
+            served(&folder, options)
+        });
+        stopped.wait();
+        let opening = scope.spawn(|| support::open_with(&folder, DatabaseOpenOptions::default()));
+        let waited = held_back(&folder, &["lock", "writer", "readers", "data"], &opening);
+        go.wait();
+        (waited, reading.join().unwrap(), opening.join().unwrap())
+    });
+    let db = match opened {
+        Ok(db) => db,
+        Err(error) => panic!("the writer behind a read session's open was refused: {error:?}"),
+    };
+    assert!(
+        waited,
+        "a writer started while a read session opened alone went on without waiting for it"
+    );
+    assert_eq!(
+        read,
+        Ok(vec![1, 2, 3]),
+        "the session alone is served every commit the killed writer returned"
+    );
+    support::assert_rows_are(&db, 1..=3);
+    support::insert(&db, 4..=4);
+    support::close(db);
+}
+
+/// A writer's clock that, the first time it is read while the writer holds its admission mark,
+/// starts a read session in another process and returns once that session, its data file
+/// already open, waits for the mark.
+#[cfg(target_os = "linux")]
+struct Starting {
+    test: &'static str,
+    folder: std::path::PathBuf,
+    session: Mutex<Option<Child>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Clock for Starting {
+    fn now(&self) -> SystemTime {
+        let mut session = lock(&self.session);
+        let mark = std::fs::File::open(self.folder.join("writer")).unwrap();
+        let held = match mark.try_lock() {
+            Ok(()) => {
+                mark.unlock().unwrap();
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(e)) => panic!("the writer's mark: {e}"),
+        };
+        if session.is_none() && held {
+            let mut child = Child::start(self.test, "session", &self.folder);
+            child.blocked_on(&self.folder.join("writer"));
+            *session = Some(child);
+        }
+        second(0)
+    }
+}
+
+/// A read session that opens while a writer makes a fresh store over an old one ends: it is
+/// served the new store, or told there is no store, and never goes round for ever. It never
+/// reads the old store's file, which the fresh store has taken the place of: its rows are gone
+/// for every later open. It is let into its open while the writer holds the store and before
+/// the old file is replaced; how long the test waits for its answer bounds only a failure.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_session_opening_while_a_writer_makes_a_fresh_store_reads_it_or_is_told_it_is_missing() {
+    const TEST: &str = "a_read_session_opening_while_a_writer_makes_a_fresh_store_reads_it_or_is_told_it_is_missing";
+    if let Some(role) = support::role() {
+        let said = match ReadSession::open_with_options(&role.folder, support::reader_options(None))
+        {
+            // The fresh store has no table; the old one has `t` with rows 1 to 3.
+            Ok(session) => match session.execute("SELECT id FROM t", &contextdb::params! {}) {
+                Err(Error::TableNotFound(_)) => "served the fresh store".to_owned(),
+                Ok(rows) => format!("served rows {:?} of t", rows.rows()),
+                Err(e) => format!("served, and its read refused: {e:?}"),
+            },
+            Err(Error::StoreMissing { .. }) => "missing".to_owned(),
+            Err(e) => format!("{e:?}"),
+        };
+        support::say(said);
+        return;
+    }
+    let folder = support::folder("session-beside-a-fresh-store");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    support::close(db);
+    let clock = Arc::new(Starting {
+        test: TEST,
+        folder: folder.clone(),
+        session: Mutex::new(None),
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.create = Create::Fresh;
+    options.clock = Some(clock.clone());
+    let db = support::open_with(&folder, options).expect("the fresh store opens");
+    let mut session = lock(&clock.session)
+        .take()
+        .expect("the writer read its clock while it held its admission mark");
+    let said = session.line();
+    assert!(
+        matches!(said.as_deref(), Some("served the fresh store" | "missing")),
+        "a read session opening while a writer makes a fresh store answered {said:?}: it is \
+         served the new store or told it is missing, never the old file the new one replaced"
+    );
+    session.end();
+    support::close(db);
+}
+
+/// A writer whose deadline or cancel ends its wait while a read session is opening returns by
+/// it, and is not kept waiting until the session's open is done. No writer holds the store, so a
+/// deadline's refusal says readers hold it, and a cancel's says cancelled. The session is held
+/// by its storage door inside its open, after its look at the writer's lock; or at that look,
+/// for which the test holds what the session holds then: the writer's mark alone and the lock
+/// shared. The refused writer leaves nothing held: the session is served, and once it has
+/// opened, a writer whose deadline is already due opens and so does another session.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_waiting_on_an_opening_read_session_ends_by_its_deadline_or_cancel() {
+    let folder = support::folder("writer-ends-beside-an-opening-session");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    support::close(db);
+    let (p, files) = (|| folder.clone(), ["writer", "lock", "data", "readers"]);
+    let readers = format!("{:?}", Error::HeldByReaders { path: p() });
+    let stopped = format!("{:?}", Error::OpenCancelled { path: p() });
+    for (case, at_look, cancelled, wanted) in [
+        (
+            "a deadline passes while a session opens",
+            false,
+            false,
+            &readers,
+        ),
+        ("a cancel while a session opens", false, true, &stopped),
+        (
+            "a deadline passes at a session's look",
+            true,
+            false,
+            &readers,
+        ),
+        ("a cancel at a session's look", true, true, &stopped),
+    ] {
+        let (door, at_read, go) = stopping_at_first_read();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let set = cancel.clone();
+        let then: Then = Box::new(move || set.store(cancelled, Ordering::SeqCst));
+        let deadline = second(if cancelled { 1_000_000 } else { 5 });
+        let (waited, outcome, read) = std::thread::scope(|scope| {
+            let session = (!at_look).then(|| {
+                let mut options = support::reader_options(None);
+                options.storage = Some(door);
+                let session = scope.spawn(|| served(&folder, options));
+                at_read.wait();
+                session
+            });
+            let look = at_look.then(|| {
+                let (mark, lock) = (folder.join("writer"), folder.join("lock"));
+                let (mark, lock) = (std::fs::File::open(mark), std::fs::File::open(lock));
+                let (mark, lock) = (mark.unwrap(), lock.unwrap());
+                mark.lock().unwrap();
+                lock.lock_shared().unwrap();
+                (mark, lock)
+            });
+            let opening = scope.spawn(|| {
+                let (outcome, _) = open_waiting(&folder, Some(deadline), Some(cancel), then);
+                outcome.map(support::close).map_err(|e| format!("{e:?}"))
+            });
+            let waited = held_back(&folder, &files, &opening);
+            drop(look);
+            if session.is_some() {
+                go.wait();
+            }
+            let outcome = opening.join().unwrap();
+            (waited, outcome, session.map(|s| s.join().unwrap()))
+        });
+        assert!(
+            !waited,
+            "{case}: the writer waited for a lock until the session went on, past its deadline \
+             or cancel, and then answered {outcome:?}"
+        );
+        assert_eq!(
+            outcome,
+            Err(wanted.clone()),
+            "{case}: no writer holds the store"
+        );
+        if !at_look {
+            assert_eq!(
+                read,
+                Some(Ok(vec![1, 2, 3])),
+                "{case}: the session is served"
+            );
+        }
+        let (next, _) = open_waiting(&folder, Some(second(0)), None, Box::new(|| {}));
+        let next = next.unwrap_or_else(|e| panic!("{case}: the refused writer left {e:?}"));
+        support::assert_rows_are(&next, 1..=3);
+        support::close(next);
+        let read = served(&folder, support::reader_options(None));
+        assert_eq!(read, Ok(vec![1, 2, 3]), "{case}: a session after it");
+    }
 }

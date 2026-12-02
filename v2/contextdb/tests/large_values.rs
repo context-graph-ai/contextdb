@@ -772,3 +772,41 @@ fn a_large_text_selected_by_name_is_held_once() {
         assert_note_is(&reader, 2, "small", "under the same limit");
     }
 }
+
+/// A table that keeps no versions, in a store where no table keeps one: an UPDATE that replaces
+/// a large value and a DELETE of a row holding one free the value at once, so the store keeps no
+/// large value, as a store that never held one keeps none.
+#[test]
+fn an_update_or_delete_on_a_table_that_keeps_no_versions_frees_the_large_value_it_replaced() {
+    let folder = support::folder("current-only-frees-large-values");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL) \
+         HISTORY CURRENT ONLY SYNC OFF",
+    );
+    let large = |id| support::large_text(Kind::Scattered, id, 20_000);
+    insert_note(&db, 1, &large(1));
+    support::close(db);
+    assert!(
+        !support::raw::no_large_values(&folder),
+        "a note of 20,000 bytes that do not shrink is held beside its row"
+    );
+    for (id, sql) in [
+        (1, "UPDATE notes SET body = 'short' WHERE id = 1"),
+        (2, "DELETE FROM notes WHERE id = 2"),
+    ] {
+        let db = support::open(&folder);
+        if id == 2 {
+            insert_note(&db, 2, &large(2));
+        }
+        support::run(&db, sql);
+        let versions: u64 = db.verify().unwrap().tables.iter().map(|t| t.versions).sum();
+        assert_eq!(versions, 0, "{sql}: no table keeps a version of its rows");
+        support::close(db);
+        assert!(
+            support::raw::no_large_values(&folder),
+            "{sql}: the large value the row held is freed with it"
+        );
+    }
+}

@@ -47,6 +47,104 @@ fn a_fresh_store_is_one_folder_and_works_with_no_configuration() {
     support::close(db);
 }
 
+/// A store's creation is all or nothing: a power cut anywhere in it leaves the folder as it was
+/// before, with no store or with the old one whole. Each folder here is built as such a cut
+/// leaves it: the new store's file `data.creating`, empty, written in part, or written whole
+/// but not yet named `data`, in a folder a writer had taken; or written whole beside an
+/// established store whose replacement was cut. Where there was no store, a read session and a
+/// writer that may not create (or that is told to replace a store) are told the store is
+/// missing, never that it is damaged and never an I/O error, and a writer that may create makes
+/// a new, empty store that works. Where there was one, every open finds the old store's rows
+/// whole, and a writer told to make a fresh store makes it. A writer's open leaves no
+/// `data.creating` behind.
+#[test]
+fn a_creation_cut_anywhere_leaves_no_store_or_the_old_one_whole() {
+    use contextdb::{Create, ReadSession};
+    let around = support::folder("creation-cut");
+    // The file of a store with rows 7 to 9: what a creation that got that far wrote.
+    let db = support::open(&around.join("other"));
+    support::declare(&db);
+    support::insert(&db, 7..=9);
+    support::close(db);
+    let whole = std::fs::read(around.join("other/data")).unwrap();
+    let leftovers: [(&str, &[u8], bool); 4] = [
+        ("an empty data.creating", &[], false),
+        (
+            "a data.creating written in part",
+            &whole[..whole.len() / 2],
+            false,
+        ),
+        ("a data.creating written whole", &whole, false),
+        ("a replacement cut beside the old store", &whole, true),
+    ];
+    let creates = [
+        ("a writer that may not create", Some(Create::Never)),
+        ("a writer that may create", Some(Create::IfMissing)),
+        ("a writer told to make a fresh store", Some(Create::Fresh)),
+        ("a read session", None),
+    ];
+    for (n, (case, leftover, replace)) in leftovers.into_iter().enumerate() {
+        for (m, (who, create)) in creates.into_iter().enumerate() {
+            // The folder a writer had taken, holding rows 1 to 3 when the store was there before.
+            let folder = around.join(format!("cut-{n}-{m}"));
+            let db = support::open(&folder);
+            if replace {
+                support::declare(&db);
+                support::insert(&db, 1..=3);
+            }
+            support::close(db);
+            if !replace {
+                std::fs::remove_file(folder.join("data")).unwrap();
+            }
+            std::fs::write(folder.join("data.creating"), leftover).unwrap();
+            let what = format!("{case}, {who}");
+            let fresh = create == Some(Create::Fresh) || !replace;
+            let Some(create) = create else {
+                let session =
+                    ReadSession::open_with_options(&folder, support::reader_options(None));
+                match (replace, session) {
+                    (true, Ok(session)) => support::assert_rows_are(&session, 1..=3),
+                    (false, Err(Error::StoreMissing { path })) => assert_eq!(path, folder),
+                    (_, other) => panic!(
+                        "{what}: a session is served the old store, or told there is none; it got \
+                         {:?}",
+                        other.err()
+                    ),
+                }
+                continue;
+            };
+            let mut options = DatabaseOpenOptions::default();
+            options.create = create;
+            let db = match (support::open_with(&folder, options), create, replace) {
+                (Err(Error::StoreMissing { path }), Create::Never | Create::Fresh, false) => {
+                    assert_eq!(path, folder, "{what}: the refusal names the store");
+                    continue;
+                }
+                (Ok(_), Create::Never | Create::Fresh, false) => {
+                    panic!("{what}: a store opened where its creation never finished");
+                }
+                (Ok(db), _, _) => db,
+                (Err(error), _, _) => panic!("{what}: the open was refused: {error:?}"),
+            };
+            assert!(
+                !support::listing(&folder).contains(&"data.creating".to_owned()),
+                "{what}: the writer's open removed what the cut creation left"
+            );
+            if fresh {
+                assert!(
+                    support::names(&db).is_empty(),
+                    "{what}: the new store is empty, nothing of the cut creation in it"
+                );
+                support::declare(&db);
+                support::insert(&db, 1..=3);
+            }
+            support::assert_rows_are(&db, 1..=3);
+            support::close(db);
+            support::assert_rows_are(&support::open(&folder), 1..=3);
+        }
+    }
+}
+
 #[test]
 fn what_was_committed_is_there_after_close_and_reopen() {
     let folder = support::folder("close-and-reopen");
@@ -258,18 +356,50 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     support::close(db);
 }
 
+/// The storage fork is one dependency named by its address, a fixed commit and its exact
+/// release, with the upstream release it carries written above it, and no copy of it sits in
+/// the tree. A path named `:memory:` is a durable folder.
 #[test]
-fn the_storage_fork_keeps_its_own_manifest_and_a_path_named_memory_is_a_folder() {
+fn the_storage_fork_is_named_by_address_commit_and_release_and_a_path_named_memory_is_a_folder() {
     let v2 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let read = |path: &str| std::fs::read_to_string(v2.join(path)).unwrap();
-    assert!(read("Cargo.toml").contains("exclude = [\"redb\"]"));
-    let fork = read("redb/Cargo.toml");
-    assert!(fork.contains("name = \"contextdb-redb\"") && fork.contains("version = \"4.1.0\""));
-    assert!(fork.contains("MIT OR Apache-2.0") && v2.join("redb/Cargo.lock").exists());
     let engine = read("contextdb/Cargo.toml");
-    assert_eq!(engine.matches("package = ").count(), 1);
-    assert!(engine.contains("\"contextdb-redb\", version = \"4.1.0\", path"));
-    assert!(!read("contextdb-cli/Cargo.toml").contains("package = "));
+    let lines: Vec<&str> = engine.lines().collect();
+    let fork: Vec<usize> = (0..lines.len())
+        .filter(|at| lines[*at].contains("\"contextdb-redb\""))
+        .collect();
+    let [at] = fork[..] else {
+        panic!("the engine names the storage fork once: lines {fork:?}")
+    };
+    let line = lines[at];
+    let said = format!("the fork is fetched by address at a fixed commit, exact release: {line}");
+    assert!(
+        line.contains("git = \"https://github.com/context-graph-ai/redb\""),
+        "{said}"
+    );
+    assert!(line.contains("version = \"=1.0.0\""), "{said}");
+    let rev = line
+        .split("rev = \"")
+        .nth(1)
+        .and_then(|r| r.split('"').next());
+    let hex = |r: &str| r.len() == 40 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    assert!(rev.is_some_and(hex), "{said}");
+    let above = at.checked_sub(1).map(|a| lines[a]);
+    let carried = "the upstream release the fork carries is written above it";
+    assert_eq!(
+        above,
+        Some("# contextdb-redb 1.0.0+redb.5.0.0"),
+        "{carried}"
+    );
+    assert!(
+        !v2.join("redb").exists(),
+        "no copy of the fork sits in the tree"
+    );
+    let cli = "the shell renames no dependency: the storage fork reaches it through the engine";
+    assert!(
+        !read("contextdb-cli/Cargo.toml").contains("package = "),
+        "{cli}"
+    );
     // A store works with no internet: no network crate is a dependency that is always built.
     for net in ["iroh", "quinn", "tokio", "hyper", "reqwest"] {
         let always = engine
@@ -543,6 +673,39 @@ fn a_failed_open_hook_runs_no_close_hook_and_on_query_sees_every_statement() {
     support::close(db);
 }
 
+/// An open that dropped a damaged newest commit and then fails (here, the host's `on_open`) still
+/// tells the user: its error is `OpenedPastDamage`, naming the store and the cause. Without that
+/// the failed open would end the handle and the next open would stay silent.
+#[test]
+fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause() {
+    let folder = support::folder("failed-open-past-damage");
+    let live = support::open(&folder.join("live"));
+    support::declare(&live);
+    support::insert(&live, 1..=5);
+    let store = folder.join("store");
+    support::damage::left_damaged(&folder.join("live"), &store);
+    support::close(live);
+
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(Arc::new(Hooks {
+        open: true,
+        ..Default::default()
+    }));
+    match support::open_with(&store, options) {
+        Err(Error::OpenedPastDamage { path, error }) => {
+            assert!(
+                path.ends_with("store"),
+                "the error names the store: {path:?}"
+            );
+            assert!(
+                matches!(*error, Error::PlanError(ref cause) if cause == "open hook"),
+                "the error carries the cause of the failed open: {error:?}"
+            );
+        }
+        other => panic!("a failed open past a damaged commit got {:?}", other.err()),
+    }
+}
+
 /// A growth happens whole or leaves nothing (section 7, C4). A lengthening that fails part way
 /// through writing zeros is cut back to the file's old length, and the store stays usable; when
 /// the cut-back fails too, the length is not known and the handle refuses every later call.
@@ -594,5 +757,145 @@ fn a_growth_that_fails_part_way_is_cut_back_or_fails_the_handle() {
             assert_eq!(rows, 2, "the store stays usable");
         }
         drop(db);
+    }
+}
+
+/// Every store this release makes carries its format line, synced before the storage library
+/// writes its magic, so no file with that magic lacks one: a
+/// new folder, an export, an empty `data`, and a `data` linked to an empty file elsewhere.
+#[test]
+fn every_new_store_carries_its_line_synced_before_redbs_magic() {
+    const MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
+    let around = support::folder("format-line");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(support::storage({
+        let calls = calls.clone();
+        move |call| match call {
+            support::Call::Write(at, bytes) => {
+                calls.lock().unwrap().push((at, bytes.starts_with(MAGIC)))
+            }
+            support::Call::Sync => calls.lock().unwrap().push((u64::MAX, false)),
+            _ => {}
+        }
+    }));
+    let db = support::open_with(&around.join("new"), options).unwrap();
+    let calls = calls.lock().unwrap().clone();
+    let said = format!("the line is written and synced before the magic: {calls:?}");
+    assert_eq!(calls[..2], [(3840, false), (u64::MAX, false)], "{said}");
+    let magic = calls.iter().position(|c| *c == (0, true));
+    assert!(magic > Some(1), "{said}");
+    db.export_snapshot(around.join("export")).unwrap();
+    support::close(db);
+    std::fs::create_dir_all(around.join("linked")).unwrap();
+    std::fs::create_dir_all(around.join("empty")).unwrap();
+    std::fs::write(around.join("empty/data"), b"").unwrap();
+    std::fs::write(around.join("elsewhere"), b"").unwrap();
+    std::os::unix::fs::symlink(around.join("elsewhere"), around.join("linked/data")).unwrap();
+    let release = env!("CARGO_PKG_VERSION");
+    for name in ["new", "export", "empty", "linked"] {
+        let folder = around.join(name);
+        support::close(support::open(&folder));
+        let lines = support::format_lines(&folder);
+        let said = format!("{name}: line 0 names format 1 and this release; line 1 is unwritten");
+        let wanted = [support::format_line(1, release), vec![0; 128]].concat();
+        assert_eq!(lines, wanted, "{said}");
+        let read = contextdb::ReadSession::open(&folder, Default::default()).unwrap();
+        let format = read.store_format().unwrap();
+        assert_eq!((format.number, &*format.release), (1, release), "{said}");
+    }
+}
+
+/// A store this release did not mark is refused by its format line and left as it was: a file
+/// the storage library made alone and a file too short to
+/// hold a line are no store contextdb made; a store a later release marked names that release and
+/// the step to take. A line whose number changed after its check is no line: the other decides.
+#[test]
+fn a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged() {
+    let around = support::folder("format-refusals");
+    let [stock, short, newer] = ["stock", "short", "newer"].map(|name| around.join(name));
+    std::fs::create_dir_all(&stock).unwrap();
+    support::raw::stock(&stock.join("data"));
+    std::fs::create_dir_all(&short).unwrap();
+    std::fs::write(short.join("data"), b"eleven byte").unwrap();
+    let db = support::open(&newer);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    support::close(db);
+    let mut line = support::format_line(2, "9.9.9");
+    support::write_format_line(&newer, 1, &line);
+    let no_line: &[&str] = &[
+        "no contextdb release made it",
+        "Nothing was read or changed",
+        "Give the path",
+    ];
+    let marked: &[&str] = &[
+        "contextdb 9.9.9 marked it with store format 2",
+        "not damaged",
+        "nothing was changed",
+        "Install contextdb 9.9.9 or newer",
+    ];
+    for (folder, says) in [(&stock, no_line), (&short, no_line), (&newer, marked)] {
+        let data = std::fs::read(folder.join("data")).unwrap();
+        let writer = support::open_with(folder, DatabaseOpenOptions::default()).err();
+        let reader = contextdb::ReadSession::open(folder, Default::default()).err();
+        for error in [writer, reader] {
+            support::assert_format_refusal(&error.expect("the open is refused"), says);
+        }
+        let after = std::fs::read(folder.join("data")).unwrap();
+        assert!(after == data, "{folder:?}: data is left as it was");
+    }
+    line[23] = b'3'; // the number, changed after its check was written
+    support::write_format_line(&newer, 1, &line);
+    support::close(support::open(&newer));
+    let reader = contextdb::ReadSession::open(&newer, Default::default()).unwrap();
+    assert_eq!(int(&reader, "SELECT COUNT(*) FROM t"), 3, "line 0 decides");
+}
+
+/// A format line damaged on disk is damage: a writer and a reader each refuse the store as
+/// corrupt, naming the bytes the lines hold, never as a store no release made or one a later
+/// release marked, and change nothing. While the other line is sound, that line decides.
+#[test]
+fn a_damaged_format_line_is_refused_as_damage_unless_the_other_line_is_sound() {
+    let around = support::folder("format-damage");
+    let sound = support::format_line(1, env!("CARGO_PKG_VERSION"));
+    let mut flipped = sound.clone();
+    flipped[0] ^= 0xff;
+    let rows: [(&str, [&[u8]; 2], bool); 3] = [
+        ("flipped", [&flipped[..], &[0; 128]], false),
+        ("overwritten", [&[0xa5; 128], &[0x5a; 128]], false),
+        ("flipped-beside-sound", [&flipped[..], &sound[..]], true),
+    ];
+    for (name, [line_0, line_1], opens) in rows {
+        let folder = around.join(name);
+        let db = support::open(&folder);
+        support::declare(&db);
+        support::insert(&db, 1..=3);
+        support::close(db);
+        support::write_format_line(&folder, 0, line_0);
+        support::write_format_line(&folder, 1, line_1);
+        let data = std::fs::read(folder.join("data")).unwrap();
+        if opens {
+            let said = format!("{name}: the sound line names this format, so the store opens");
+            let db = support::open_with(&folder, DatabaseOpenOptions::default()).expect(&said);
+            assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), 3, "{said}");
+            support::close(db);
+            let reader = contextdb::ReadSession::open(&folder, Default::default()).expect(&said);
+            assert_eq!(int(&reader, "SELECT COUNT(*) FROM t"), 3, "{said}");
+            continue;
+        }
+        let writer = support::open_with(&folder, DatabaseOpenOptions::default()).err();
+        let reader = contextdb::ReadSession::open(&folder, Default::default()).err();
+        for error in [writer, reader] {
+            let error = error.unwrap_or_else(|| panic!("{name}: a damaged store is refused"));
+            let text = error.to_string();
+            assert!(
+                matches!(error, Error::StoreCorrupted { .. })
+                    && text.contains("bytes 3840 to 4095"),
+                "{name}: damage naming the lines' bytes, not a format refusal: {error:?}"
+            );
+        }
+        let after = std::fs::read(folder.join("data")).unwrap();
+        assert!(after == data, "{name}: data is left as it was");
     }
 }

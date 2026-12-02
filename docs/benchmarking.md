@@ -3,15 +3,14 @@
 A catalogue of contextdb's benchmark targets: what each measures, which
 measurement profile runs it, and the rules for writing new ones. Benchmarks are
 descriptive. The product's acceptance bars are listed in the
-[performance guide](performance/README.md#acceptance-bars); this page does not
+[performance guide](performance/README.md#the-bars); this page does not
 define, relax or replace them.
 
 ## How to run benchmarks
 
-All performance run commands — profiles, preparing clean checkouts, baseline
-and candidate runs, comparison and publication — are in
-[`docs/performance/README.md`](performance/README.md). They are not repeated
-here.
+The profiles and their run commands are in
+[`scripts/ci-performance.py`](../scripts/ci-performance.py), whose modes are
+`manifest`, `report` and `run`. They are not repeated here.
 
 ## Targets
 

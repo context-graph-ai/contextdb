@@ -1,14 +1,14 @@
-use super::{Store, disk};
+use super::{Store, failure};
 use crate::types::Result;
 
 impl Store {
     pub(crate) fn recovery_step(&self, allowance: usize) -> Result<u64> {
         (self.data.recovery_step(allowance))
-            .map_err(|e| disk::failed(&self.held.folder, "recovery", e))
+            .map_err(|e| failure::failed(&self.held.folder, "recovery", e))
     }
 
     pub(crate) fn recovery_state(&self) -> Result<(Option<u64>, u64, u64)> {
-        (self.data.recovery_state()).map_err(|e| disk::failed(&self.held.folder, "recovery", e))
+        (self.data.recovery_state()).map_err(|e| failure::failed(&self.held.folder, "recovery", e))
     }
 
     pub(crate) fn recovery_wait(&self) -> Result<Option<(u64, u64)>> {
@@ -22,8 +22,9 @@ impl Store {
         if limit.saturating_sub(reserve).saturating_sub(bytes) >= 4096 {
             return Ok(None);
         }
-        let free = self.compaction_state()?.0;
-        Ok((finding.is_some() || free == 0).then_some((bytes, limit)))
+        // A write first releases freed pages no reader holds; 16 page reads find the first ones.
+        let (free, _, waiting, ..) = self.compaction(|t| Ok(t.compaction_space(&mut 16)?))?;
+        Ok((finding.is_some() || free + waiting == 0).then_some((bytes, limit)))
     }
 
     pub(crate) fn disk_limit(&self, limit: Option<u64>) {

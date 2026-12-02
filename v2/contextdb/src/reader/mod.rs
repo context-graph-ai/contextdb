@@ -318,6 +318,10 @@ impl ReadSession {
         admin(&self.reader, Some("export_snapshot"))?;
         crate::maintenance::export(&self.store.view()?, dest.as_ref(), &self.budget)
     }
+    /// The store format its data file's lines name, read now.
+    pub fn store_format(&self) -> Result<crate::StoreFormat> {
+        self.store.format()
+    }
     /// Whether a writer currently holds this store, independent of reader admission.
     pub fn writer_running(&self) -> Result<bool> {
         self.store.writer_running()
@@ -325,6 +329,12 @@ impl ReadSession {
     /// The newest readable commit.
     pub fn committed_watermark(&self) -> Result<TxId> {
         Ok(self.newest()?.commit)
+    }
+    /// As [`crate::Database::opened_past_damage`], for a session that opened the store with no
+    /// writer under its shared lock; `None` beside a writer.
+    pub fn opened_past_damage(&self) -> Result<Option<TxId>> {
+        let past = self.store.past_damage();
+        past.then(|| self.committed_watermark()).transpose()
     }
     /// Stored event declarations and queue counts; the owner's live counters when it is running.
     pub fn event_bus_status(&self) -> Result<crate::Owned<crate::events::EventBusStatus>> {

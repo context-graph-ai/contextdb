@@ -3,6 +3,8 @@
 //!
 //! Each test has its own folder under the build's temporary folder, left behind for inspection.
 
+#[path = "../../contextdb/tests/support/damage.rs"]
+pub mod damage;
 #[path = "../../contextdb/tests/support/opening.rs"]
 pub mod opening;
 
@@ -298,6 +300,125 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
         assert_eq!(shell(&dir, &args, "").code, Some(code));
         assert_eq!(listing(&dir), ["broken"]);
     }
+}
+
+/// A store whose newest saved commit is damaged on disk, as a kill leaves it: its folder, the
+/// store's path, the commit it opens on and the notice the shell prints for it. Row 1 is in the
+/// commit before, row 2 only in the dropped one.
+fn damaged_store(test: &str) -> (PathBuf, PathBuf, u64, String) {
+    let (dir, store) = folder_with_store(test);
+    let live = dir.join("live");
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.maintenance = contextdb::Maintenance::Caller;
+    let db = Database::open_with_options(&live, options).unwrap();
+    run_sql(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    run_sql(&db, "INSERT INTO notes (id, body) VALUES (1, 'first')");
+    let before = db.committed_watermark().unwrap().get();
+    run_sql(&db, "INSERT INTO notes (id, body) VALUES (2, 'second')");
+    damage::left_damaged(&live, &store);
+    db.close().unwrap();
+    let said = format!(
+        "the newest saved commit was damaged on disk and dropped; the store opened on commit {before}"
+    );
+    (dir, store, before, said)
+}
+
+/// A store whose newest saved commit is damaged on disk opens on the commit before it: the shell
+/// says so once on its error stream when it opens, `.maintenance status` carries the commit it
+/// stands on, and the rows before the dropped commit are there.
+#[test]
+fn a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status() {
+    let (dir, store, before, said) = damaged_store("opened-past-a-damaged-commit");
+
+    let input = format!(".maintenance status\n{SELECT_NOTES}");
+    let run = shell(&dir, &[arg(&store), "--write", "--json"], input).ok();
+    assert_eq!(
+        run.stderr.matches(&said).count(),
+        1,
+        "the notice is printed once, at open: {}",
+        run.stderr
+    );
+    let status = documents(&run.stdout)
+        .into_iter()
+        .find_map(|document| document.get("maintenance").cloned())
+        .expect("the status document");
+    assert_eq!(
+        status["opened_past_damage"],
+        json!(before),
+        "the status names the commit the store opened on: {status}"
+    );
+    assert!(
+        run.stdout.contains("first") && !run.stdout.contains("second"),
+        "the dropped commit's row is gone and the earlier one is there: {}",
+        run.stdout
+    );
+}
+
+/// Every place the shell opens a store tells the user when it opened past a damaged commit, once
+/// per open: a `purge` does, and writes the step back so no later open repeats it; a read-only
+/// `inspect` on an ordinary folder does not ask (it fails nothing), and on a folder marked
+/// read-only, where it holds the store's shared lock alone, it does.
+#[test]
+fn every_open_of_the_shell_says_so_once_when_it_opened_past_a_damaged_commit() {
+    let (dir, store, _, said) = damaged_store("every-open-says-so");
+    let notices = |run: &Run| run.stderr.matches(&said).count();
+    let inspect = [
+        "inspect",
+        "key",
+        arg(&store),
+        "--table",
+        "notes",
+        "--key-json",
+        r#"{"column":"id","value":{"Int64":1}}"#,
+    ];
+    // The copy of a live store's data file has no readers folder or lock: a killed store does.
+    std::fs::create_dir(store.join("readers")).unwrap();
+    std::fs::write(store.join("lock"), "").unwrap();
+    let run = shell(&dir, &inspect, "").ok();
+    assert_eq!(
+        notices(&run),
+        0,
+        "a read session on an ordinary folder: {}",
+        run.stderr
+    );
+    let readers = store.join("readers");
+    let mark = |mode| std::fs::set_permissions(&readers, Mode::from_mode(mode)).unwrap();
+    mark(0o555);
+    let run = shell(&dir, &inspect, "").ok();
+    mark(0o755);
+    assert_eq!(
+        notices(&run),
+        1,
+        "a read session alone on a read-only folder: {}",
+        run.stderr
+    );
+
+    let purge = ["purge", arg(&store), "--table", "notes", "--force"];
+    let run = shell(&dir, &purge, "").ok();
+    assert_eq!(notices(&run), 1, "the purge's open says so: {}", run.stderr);
+    assert!(run.stdout.contains("rows_affected=1"), "{}", run.stdout);
+    let run = shell(&dir, &purge, "").ok();
+    assert_eq!(
+        notices(&run),
+        0,
+        "the step back was written: {}",
+        run.stderr
+    );
+    let run = shell(
+        &dir,
+        &[arg(&store), "--write", "--json"],
+        ".maintenance status\n",
+    )
+    .ok();
+    assert_eq!(notices(&run), 0, "a later --write open: {}", run.stderr);
+    let status = documents(&run.stdout)
+        .into_iter()
+        .find_map(|document| document.get("maintenance").cloned())
+        .expect("the status document");
+    assert_eq!(status["opened_past_damage"], Json::Null, "{status}");
 }
 
 #[test]
@@ -1932,6 +2053,38 @@ fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
     );
 }
 
+/// Diagnose of a sound store says it reads cleanly and names the store's format: the number
+/// and the release that marked it, as a reader of the store is told them.
+#[test]
+fn diagnose_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
+    let dir = folder("diagnose-format");
+    let store = notes_store(&dir, "store", 3);
+    let read = contextdb::ReadSession::open(&store, Default::default()).unwrap();
+    let format = read.store_format().unwrap();
+    drop(read);
+    let made = "a store this build makes carries format 1 and the release that made it";
+    assert!(
+        format.number == 1 && !format.release.is_empty(),
+        "{made}: {format:?}"
+    );
+    let run = shell(&dir, &["diagnose", arg(&store)], "");
+    let said = run.stderr;
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a sound store is diagnosed clean: {said}"
+    );
+    let named = [
+        arg(&store),
+        "reads cleanly",
+        &format!("format {}", format.number),
+        &format!("contextdb {}", format.release),
+    ];
+    for part in named {
+        assert!(said.contains(part), "diagnose names {part:?}: {said}");
+    }
+}
+
 #[test]
 fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_prints() {
     let dir = folder("help-matches-usage");
@@ -2010,13 +2163,12 @@ fn compact_runs_to_the_end_and_stops_for_a_reader() {
         held["work_remaining"], true,
         "a stop for a reader leaves work owed"
     );
-    // With the reader gone the next compact moves the one page that reader's view held and
-    // reaches the end; no disk limit is set, so nothing was refused for room.
+    // With the reader gone the next compact moves the pages that were left and reaches the end;
+    // how many depends on where pages were placed. No disk limit is set, so nothing was refused.
     let rest = cycle(".maintenance compact\n");
-    assert_eq!(
-        (&rest["compacted_pages"], &rest["work_remaining"]),
-        (&1.into(), &false.into()),
-        "the page the reader held moves, then the pass ends: {rest}"
+    assert!(
+        rest["compacted_pages"].as_u64() >= Some(1) && rest["work_remaining"] == false,
+        "the pages left move, then the pass ends: {rest}"
     );
     assert_ne!(
         rest["compaction_disk_refused"], true,
