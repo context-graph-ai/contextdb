@@ -36,7 +36,7 @@ during maintenance; see [Retention and checking a store](#retention-and-checking
 `Database::declared_table(sql)` returns the normalized table name and the same
 `TableMeta` projection as a tuple, without opening a store.
 
-It is not on crates.io yet. With Rust 1.89 or newer on Linux or macOS, clone
+It is not on crates.io yet. With Rust 1.90 or newer on Linux or macOS, clone
 <https://github.com/context-graph-ai/contextdb>. Create a Rust binary project with
 `cargo new notes-demo`, add this dependency to its `Cargo.toml`, replace `src/main.rs` with the
 program below, and run `cargo run` from that project. Substitute your checkout path below.
@@ -111,7 +111,7 @@ unless `--maintenance engine` is given, runs one before it closes. Keep a writin
 automatic maintenance, or call `run_maintenance_cycle` in an embedded host.
 
 This page is also the crate's documentation, and the documentation tests compile this program as it is written here.
-Rust 1.89 or newer; Linux and macOS. Licence: Apache-2.0. It is developed in the open at
+Rust 1.90 or newer; Linux and macOS. Licence: Apache-2.0. It is developed in the open at
 <https://github.com/context-graph-ai/contextdb> by the context-graph-ai organisation.
 
 ## Statements
@@ -1607,10 +1607,12 @@ The two forms did the same work, three rows examined each, so they come in the o
 ## Data from earlier development builds
 
 Use a fresh store for this development engine. Data from an earlier build is recreated
-from source; there is no in-place format upgrade or migration command. A schema record
-from an incompatible build can be refused as `StoreCorrupted`; that refusal alone does
-not establish that the old file suffered physical damage. Preserve any old folder before
+from source; there is no in-place format upgrade or migration command. A store from a
+build that wrote no store format number is refused as `StoreFormat`, and a schema record
+from an incompatible build can be refused as `StoreCorrupted`; neither refusal alone
+establishes that the old file suffered physical damage. Preserve any old folder before
 creating the new one.
+<!-- enforced by: a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged -->
 
 ## The store on disk
 
@@ -1657,13 +1659,18 @@ hidden folder, which may be deleted. If releasing the source after the move fail
 returns that error and the complete copy stays at `dest`.
 
 **When a process is killed.** Nothing committed is lost: a commit that had returned is there,
-and one that was in flight is whole or absent. A killed writer leaves its `lock` file and a
+and one that was in flight is whole or absent. The one exception is a returned commit whose
+pages were then damaged on disk: the open drops it and says so (see below). A killed writer leaves its `lock` file and a
 reader killed inside a statement leaves its file in `readers/`; the next open for writing clears
 both, and nobody cleans anything by hand. Readers open and answer at once. The next open for writing after a kill
-first reads every page the store uses, so recovery work grows with the store. The free-page
-recovery a crash leaves owed is done in steps by maintenance with the store already open; under a
-disk limit a write waits for it only when the declared disk has no room left. The historical figures and their source revisions
+reads the pages of the newest commit to prove it whole, not every page of the store. The free-page
+recovery a crash leaves owed is done in steps by maintenance with the store already open. Under a
+disk limit, while that recovery is owed, a write that finds the file within the room kept for
+recovery below the limit waits for it, or under `Maintenance::Caller` is refused with
+`DiskLimitExceeded` telling the host to run maintenance. Once it has ended, a store stopped at
+its disk limit serves a write that fits in the pages earlier commits freed. The historical figures and their source revisions
 belong in the [performance results](../../docs/performance/README.md).
+<!-- enforced by: a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing, a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_whole_writing_open_reads_only_the_last_commit_pages, at_the_disk_limit_a_write_that_fits_is_not_refused, at_the_size_limit_a_write_takes_the_pages_earlier_commits_freed_once_it_releases_them -->
 
 ## Retention and checking a store
 
@@ -1692,10 +1699,42 @@ are reused by later writes, and the maintenance cycle compacts them: space that 
 for the whole interval is given back when it is at least the start share of the file. The
 interval is `MIN_INTERVAL` (60 seconds when the store declares none; `MIN_INTERVAL 0` makes it
 one commit) and the start share `START_RATIO` (0.05). The cycle then moves pages toward the
-start of the file, at most 256 in one cycle, until free pages fall to `STOP_RATIO` (0.02), and
+start of the file, at most 256 in one cycle, or one whole value when a single value spans
+more, until free pages fall to `STOP_RATIO` (0.02), and
 the free pages left at the end of the file are cut off `data`. `compacted_pages` counts the
 pages a cycle moved, `reclaimed_bytes` the bytes `data` lost over the cycle, and a cycle reports `compaction_waiting_on` while a reader still holds pages
-it moved.
+it moved. A store that keeps taking new rows while as many old ones expire stays at about one
+size, and after erasing, pages freed in small pieces close below a value that spans several
+pages are cleared so that the value moves down and the file shortens.
+<!-- enforced by: a_season_stays_level, a_compaction_pass_ends_with_a_large_block_at_the_end_of_the_file -->
+
+After a kill, if the newest saved commit is damaged on disk, the store opens on the commit
+before it and says so: `Database::opened_past_damage()` returns that commit's number for the
+life of the handle, the shell prints a notice at open, and `.maintenance status` shows
+`opened_past_damage`. A read session answers the same only on a store opened from a folder
+marked read-only; on an ordinary folder it reads the commit before and answers `None`, and the
+report is the writer's. If that open then fails, its error is `OpenedPastDamage`, naming the
+cause. The dropped commit's rows are gone and earlier rows are intact; restore them from a
+backup or the source data if they matter. A cleanly closed store is not checked at open; damage
+there is `StoreCorrupted` when read, and a damaged header slot there refuses the open.
+<!-- enforced by: a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status, an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause, a_two_phase_commit_is_not_read_at_open, a_damaged_two_phase_slot_refuses_the_open -->
+
+A store's `data` carries its store format number, written and synced when the store is
+created; `ReadSession::store_format()` returns it as a `StoreFormat`, the number and the
+contextdb release that wrote it. An open for writing or for reading refuses with `StoreFormat`,
+and changes no byte, a store a later release marked with a format this release cannot read, and
+a file contextdb did not make: one the storage library made on its own, or one too short to hold
+the number. Neither refusal is damage. The number is kept in two copies, each with its own
+check: a store with one copy damaged opens on the other, and a store with no copy that passes
+its check is refused with `StoreCorrupted`, naming bytes 3840 to 4095 of `data`, and is left
+unchanged. For a later format the message names the release that
+marked the store, says `The store is not damaged and nothing was changed.` and ends
+`Install contextdb <release> or newer.`; for a file contextdb did not make it says that no
+contextdb release made it. A read session already open when a later release raises the number
+meets the same refusal at its next read. A request on the channel from a process of another
+store format is refused with `OwnerRefused`, naming the release and the format the writer runs;
+nothing is changed.
+<!-- enforced by: every_new_store_carries_its_line_synced_before_redbs_magic, a_damaged_format_line_is_refused_as_damage_unless_the_other_line_is_sound, a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged, a_store_raised_under_a_running_reader_is_refused_at_its_next_read_never_as_damage, a_writer_refuses_a_request_that_names_another_store_format, each_way_a_request_fails_has_its_kind -->
 
 If the store reports `StoreCorrupted`, stop its writers and preserve the folder before
 attempting recovery. Reopening after a kill checks pages and clears abandoned coordination

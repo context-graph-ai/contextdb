@@ -156,7 +156,7 @@ development-delivery path. They share one local entry point,
 |---|---|---|---|
 | PR checks | [`ci.yml`](workflows/ci.yml) (`CI`) | push to `dev` or `main`; pull request into `dev` or `main`; manual | Correctness of this exact commit. The aggregate job **`PR checks`** passes only if every PR job succeeded. |
 | Extended integration | [`integration.yml`](workflows/integration.yml) (`Extended integration`), called by `ci.yml` and by [`nightly.yml`](workflows/nightly.yml) (`Nightly`, daily 03:00 UTC and manual) | Inside every PR run (gated by the impact classifier), nightly, manual | Nightly-only correctness fixtures (`nightly-tests` feature); the nightly/manual run also repeats the full default workspace and redb suites. |
-| Performance measurement | [`performance.yml`](workflows/performance.yml) (`Performance measurement (manual guide)`) | Never — dormant placeholder | **MANUAL TODAY.** The workflow cannot run: its only trigger is a push filter excluding every branch and tag, and manual dispatch is commented out as an owner-only TODO. It never starts or reports a status, checks out nothing and runs no benchmark. Measurement, comparison and publication are the manual journey in [`docs/performance/README.md`](../docs/performance/README.md). |
+| Performance measurement | [`performance.yml`](workflows/performance.yml) (`Performance measurement (manual guide)`) | Never — dormant placeholder | **MANUAL TODAY.** The workflow cannot run: its only trigger is a push filter excluding every branch and tag, and manual dispatch is commented out as an owner-only TODO. It never starts or reports a status, checks out nothing and runs no benchmark. Commands are in [`scripts/ci-performance.py`](../scripts/ci-performance.py); bars and publication in [`docs/performance/README.md`](../docs/performance/README.md). |
 | Stable publication | [`release.yml`](workflows/release.yml) (`Release`) on a pushed `v*` tag; [`main-image.yml`](workflows/main-image.yml) (`Main Image`) after successful `CI` on a trusted `main` push | Owner-controlled release tag or `main` push | Publishes stable release assets and the `main` container image. Required checks, integration and performance do not publish; CI can start the separate development-delivery path after checks. [`release-dry-run.yml`](workflows/release-dry-run.yml) (manual) rehearses packaging without publishing. The stable release workflow is tag-triggered; no claim that CI currently builds stable binaries. |
 | Development delivery | [`build.yml`](workflows/build.yml) (`Build development binaries`), called by `ci.yml` after `PR checks` on a trusted `dev` push; manual dispatch on `dev` with the exact qualified commit | Automatic after the required aggregate succeeds, or manual with a required exact SHA that is current `dev` and has successful same-repository push CI and `PR checks` | Builds Linux x86_64 binaries with read-only build permissions; the publisher alone writes the explicitly unstable `dev-latest` prerelease. This does not satisfy or replace any required check. |
 
@@ -391,10 +391,10 @@ step timer or run-relative delay for those missing measurements.
 
 ## Performance measurement (`performance.yml`)
 
-**Manual today.** Every performance command, the profiles, the acceptance bars
+**Manual today.** The commands and profiles are in
+[`scripts/ci-performance.py`](../scripts/ci-performance.py); the acceptance bars
 and the publishing rules are in
-[`docs/performance/README.md`](../docs/performance/README.md), the single home
-for them. `performance.yml` is a dormant placeholder that cannot run today: its
+[`docs/performance/README.md`](../docs/performance/README.md). `performance.yml` is a dormant placeholder that cannot run today: its
 only active trigger is `push` with `branches-ignore: ['**']` and
 `tags-ignore: ['**']`, and `workflow_dispatch` is commented out pending
 owner-controlled enablement. It never starts, never reports a status and is not
@@ -627,8 +627,9 @@ one registered path, test name and reason; conditional ignores are included.
 `check.yml` runs on every pull request and every push to `dev` and `main`, and on
 its nightly schedule or manual dispatch. Its Linux test leg checks the invariant
 table in `v2/AGENTS.md` and the performance table against the workspace runner,
-the storage library's own test list and the SQL scripts. Each performance row
-names a runnable guard or says “none yet”; every backticked SQL path must exist.
+the test functions in the storage library's source that cargo fetched, and the SQL
+scripts. Each performance row names a runnable guard or says “none yet”; every
+backticked SQL path must exist.
 
 The default debug run excludes `performance_bars.rs`; the existing pull-request release job
 runs its import-write, season and reader-page-reuse checks alongside the scale and memory tests.
@@ -638,9 +639,12 @@ The same routing applies to the standalone `DELETE` membership comparison from `
 and `purge::a_purge_leaves_no_copy_in_either_commit_slot` from `crash`.
 These routes use `v2/.config/nextest.toml`; their timeout limits are unchanged.
 
-The lint job checks formatting and clippy for both the workspace and the separate
-`v2/redb` manifest, and builds workspace documentation with warnings denied. It
-permits exactly the six allow attributes listed in `v2/AGENTS.md`, including the
+The lint job checks formatting and clippy for the workspace, builds workspace
+documentation with warnings denied, and runs `v2/fork-entry-points.sh`: every public
+item the storage library `contextdb-redb` adds over redb 5.0.0 has a caller in the
+store module. That library is tested in its own repository and named in
+`v2/contextdb/Cargo.toml` by commit. It
+permits exactly the seven allow attributes listed in `v2/AGENTS.md`, including the
 one sleep in `system::pause` between tries of a wait the caller bounded.
 Tests run on Linux x86-64, macOS and Linux ARM (`ubuntu-24.04-arm`). The old
 engine's `ci.yml` ignores changes confined to `v2/`, `check.yml`,

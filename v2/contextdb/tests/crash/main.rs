@@ -47,6 +47,11 @@ fn a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing() {
         let committed = support::last_number(before, "committed").unwrap_or(0) as i64;
 
         let db = support::open(folder); // it must open: there is nothing to mend by hand
+        assert_eq!(
+            db.opened_past_damage().unwrap(),
+            None,
+            "killed at storage call {k}: a commit cut short is no damage, so the open says nothing"
+        );
         let rows = support::int(&db, "SELECT COUNT(*) FROM t");
         assert!(
             rows == committed || rows == committed + 1,
@@ -232,6 +237,131 @@ fn killed_writer(role: support::Role) {
     support::insert(&db, 301..=310);
     support::say("committed");
     support::hear();
+}
+
+/// A store whose newest saved commit is damaged on disk after a kill opens on the commit before
+/// it and says so, for a writer and for a read session alone; what the dropped commit wrote is
+/// gone, everything earlier is there, and the store goes on. A clean close and reopen says
+/// nothing more. Before that, with no damage: a writer killed inside its next commit, once that
+/// commit's header naming it the newest is written, leaves a store on which a read session alone
+/// is served the commit the next writer opens on, at least every commit that had returned and
+/// never one before it, whether the `lock` file the dead writer left names it or this process.
+#[test]
+fn a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so() {
+    let test = "a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so";
+    if let Some(role) = support::role() {
+        // With `stop=1`, once row 6 has returned the commit of row 7 is killed at the first write
+        // or sync after its header write that names it the newest commit, not yet synced.
+        let (next, named) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let mut options = DatabaseOpenOptions::default();
+        options.storage = Some(support::storage({
+            let next = next.clone();
+            move |call| match call {
+                Call::Write(..) | Call::Sync if named.load(Ordering::SeqCst) => {
+                    support::wait_to_be_killed("stopped")
+                }
+                Call::Write(0, header) if next.load(Ordering::SeqCst) && header[9] & 8 != 0 => {
+                    named.store(true, Ordering::SeqCst)
+                }
+                _ => {}
+            }
+        }));
+        let db = support::open_with(&role.folder, options).expect("open");
+        support::say(format!(
+            "before {}",
+            db.committed_watermark().unwrap().get()
+        ));
+        support::insert(&db, 6..=6);
+        support::say("committed");
+        if role.number("stop") == 0 {
+            support::hear();
+            return;
+        }
+        next.store(true, Ordering::SeqCst);
+        support::insert(&db, 7..=7);
+        unreachable!("the commit of row 7 wrote no header naming it the newest, not yet synced");
+    }
+    let folder = store_with_rows("killed-inside-a-commit", 5);
+    let lines = support::format_lines(&folder);
+    let mut writer = Child::start(test, "writer stop=1", &folder);
+    writer.until("committed");
+    writer.expect("stopped");
+    writer.kill();
+    assert_eq!(support::format_lines(&folder), lines, "kept through a kill");
+    let sql = "SELECT id FROM t ORDER BY id";
+    let alone = support::ids(&support::open_reader(&folder, None), sql);
+    fs::write(folder.join("lock"), std::process::id().to_string()).unwrap();
+    let named_here = support::ids(&support::open_reader(&folder, None), sql);
+    let db = support::open(&folder);
+    let next = support::ids(&db, sql);
+    support::close(db);
+    assert!(
+        next.starts_with(&[1, 2, 3, 4, 5, 6]),
+        "the next writer opens on every commit that returned: {next:?}"
+    );
+    assert_eq!(
+        (alone, named_here),
+        (next.clone(), next),
+        "a read session alone after the kill, its lock naming the dead writer and then this \
+         process, is served the commit the next writer opens on, never the one before it"
+    );
+
+    let folder = store_with_rows("past-damage", 5);
+    let mut writer = Child::start(test, "writer stop=0", &folder);
+    let announced = writer.until("committed");
+    writer.kill();
+    let before = support::last_number(&announced, "before").expect("the child named its commit");
+    support::damage::damage_newest_commit(&folder);
+
+    // A read session alone on an ordinary folder serves the commit before and does not report:
+    // it holds no shared lock, so only the writer's open reports.
+    let session = support::open_reader(&folder, None);
+    assert_eq!(
+        session.opened_past_damage().unwrap(),
+        None,
+        "a read session on an ordinary folder never asks, so it says nothing"
+    );
+    support::assert_rows_are(&session, 1..=5);
+    drop(session);
+
+    // On a folder marked read-only (its `readers` folder cannot be written) the session holds the
+    // store's shared lock with no writer, and says the newest commit was dropped.
+    let readers = folder.join("readers");
+    let mark =
+        |mode| fs::set_permissions(&readers, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    mark(0o555).unwrap();
+    let session = support::open_reader(&folder, None);
+    assert_eq!(
+        session.opened_past_damage().unwrap().map(|n| n.get()),
+        Some(before),
+        "a read session with no writer says the newest commit was dropped, and which one it is on"
+    );
+    drop(session);
+    mark(0o755).unwrap();
+
+    let db = support::open(&folder);
+    assert_eq!(
+        db.opened_past_damage().unwrap().map(|n| n.get()),
+        Some(before),
+        "the open says it dropped a returned, damaged commit and stands on the one before"
+    );
+    support::assert_rows_are(&db, 1..=5); // row 6 was in the dropped commit; the rest is intact
+    support::insert(&db, 6..=6); // the store is in service: row 6 is free to write again
+    support::assert_rows_are(&db, 1..=6);
+    assert_eq!(
+        db.opened_past_damage().unwrap().map(|n| n.get()),
+        Some(before),
+        "the answer lasts for the life of the handle"
+    );
+    support::close(db);
+
+    let db = support::open(&folder);
+    assert_eq!(
+        db.opened_past_damage().unwrap(),
+        None,
+        "the dropped commit is gone; a clean reopen has nothing to report"
+    );
+    support::assert_rows_are(&db, 1..=6);
 }
 
 /// Scans the table once to learn which pages the scan reads, then once more for each of those
@@ -509,7 +639,7 @@ fn a_commit_on_disk_is_reported_and_served_though_the_read_after_it_fails() {
             fail_now.store(kind == 0, Ordering::SeqCst);
             fail_kind.store(kind, Ordering::SeqCst);
             let purge = if kind == 0 {
-                "PURGE FROM padding WHERE id = 1"
+                "PURGE FROM padding"
             } else {
                 "PURGE FROM t"
             };
@@ -1411,7 +1541,12 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
 /// The body of row `id` of the tidy-up's store: a large value for rows 0 and -1, one page for
 /// the rest.
 fn tidied(id: i64) -> String {
-    support::letters(id + 1000, if id <= 0 { 60_000 } else { 2000 })
+    let len = match id {
+        -1 => 140_000,
+        0 => 60_000,
+        _ => 2000,
+    };
+    support::letters(id + 1000, len)
 }
 
 /// A closed store at its disk limit whose tidy-up moves pages, releases them, and has a whole

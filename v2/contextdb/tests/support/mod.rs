@@ -82,6 +82,7 @@ pub fn reopen(db: Database, folder: &Path) -> Database {
     open(folder)
 }
 
+pub mod damage;
 pub mod opening;
 pub mod raw;
 
@@ -400,6 +401,51 @@ pub fn data_file(folder: &Path) -> u64 {
     fs::metadata(folder.join("data"))
         .expect("the store's data file")
         .len()
+}
+
+/// A store format line as contextdb keeps it at the end of page 0 of `data`: its text, zeros to
+/// byte 120, then the FNV-1a 64 of those 120 bytes, low byte first.
+pub fn format_line(number: u32, release: &str) -> Vec<u8> {
+    let text = format!("contextdb store format {number} marked by contextdb {release}");
+    let mut line = text.into_bytes();
+    line.resize(120, 0);
+    let step = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+    let check = line.iter().fold(0xcbf2_9ce4_8422_2325, step);
+    line.extend(check.to_le_bytes());
+    line
+}
+
+/// Bytes 3840 to 4095 of a store's `data`: its two format lines.
+pub fn format_lines(folder: &Path) -> Vec<u8> {
+    let file = fs::File::open(folder.join("data")).expect("the store's data file");
+    let mut lines = vec![0; 256];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut lines, 3840).unwrap();
+    lines
+}
+
+/// Writes `line` as format line `at` (0 or 1) of a store's `data` and syncs it, as a release
+/// that marks or raises the store does.
+pub fn write_format_line(folder: &Path, at: u64, line: &[u8]) {
+    let file = fs::OpenOptions::new().write(true).open(folder.join("data"));
+    let file = file.expect("the store's data file");
+    std::os::unix::fs::FileExt::write_all_at(&file, line, 3840 + 128 * at).unwrap();
+    file.sync_data().unwrap();
+}
+
+/// A store format refusal, read by its meaning: it says each
+/// of `says`, never calls the store corrupt and never suggests a reset.
+pub fn assert_format_refusal(error: &Error, says: &[&str]) {
+    let text = error.to_string();
+    assert!(
+        matches!(error, Error::StoreFormat { .. }),
+        "a format refusal, not {error:?}"
+    );
+    for part in says {
+        assert!(text.contains(part), "the refusal says {part:?}: {text}");
+    }
+    let lower = text.to_lowercase();
+    let damage = lower.contains("corrupt") || lower.contains("reset");
+    assert!(!damage, "a format refusal never reads as damage: {text}");
 }
 
 /// Brings an empty store to its disk limit with every free page held: 400 rows deleted under

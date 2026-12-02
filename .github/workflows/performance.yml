@@ -3,7 +3,7 @@ name: Performance measurement (manual guide)
 # Performance measurement is MANUAL today. This workflow runs no benchmark,
 # checks out no source, executes no repository code and uploads no artifact.
 # It exists so the performance path keeps a permanent, findable name and points
-# to the single home for the manual journey: docs/performance/README.md.
+# to scripts/ci-performance.py and docs/performance/README.md.
 #
 # TODO (owner-only, not implemented): a dedicated self-hosted runner on an
 # exclusive machine, registered by the owner, with dispatch restricted to the
@@ -41,4 +41,4 @@ jobs:
     steps:
       - name: Link the manual performance journey (no measurement)
         run: |
-          echo 'No measurement ran and this is not a performance pass; the manual journey is in docs/performance/README.md.' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'No measurement ran and this is not a performance pass; the commands are in scripts/ci-performance.py.' | tee -a "$GITHUB_STEP_SUMMARY"

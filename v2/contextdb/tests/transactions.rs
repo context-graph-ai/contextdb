@@ -721,3 +721,79 @@ fn a_statement_commits_while_a_cycle_works_out_a_step() {
     cycled.expect("the cycle whose read was held");
     assert_eq!(support::int(db, "SELECT COUNT(*) FROM docs"), 2001);
 }
+
+/// Asserts that each scan of `s`, by its key and by its index on `tag`, whole and over a range,
+/// returns the rows of `model` that pass, in order, and that the same scan backward returns
+/// them in reverse.
+fn scans_agree(on: &impl support::Run, model: &std::collections::BTreeMap<i64, i64>, when: &str) {
+    type Passes = fn(i64, i64) -> bool;
+    let scans: [(&str, Passes, bool); 4] = [
+        ("", |_, _| true, false),
+        (
+            "WHERE id >= 15 AND id < 30",
+            |id, _| (15..30).contains(&id),
+            false,
+        ),
+        ("", |_, _| true, true),
+        (
+            "WHERE tag BETWEEN 1 AND 2",
+            |_, tag| (1..=2).contains(&tag),
+            true,
+        ),
+    ];
+    for (filter, passes, by_tag) in scans {
+        let mut wanted: Vec<_> = model.iter().map(|(&id, &tag)| (id, tag)).collect();
+        wanted.retain(|&(id, tag)| passes(id, tag));
+        if by_tag {
+            wanted.sort_by_key(|&(id, tag)| (tag, id));
+        }
+        let wanted: Vec<_> = (wanted.iter())
+            .map(|&(id, tag)| vec![Value::Int64(id), Value::Int64(tag)])
+            .collect();
+        let (up, down) = match by_tag {
+            true => ("tag, id", "tag DESC, id DESC"),
+            false => ("id", "id DESC"),
+        };
+        let sql = |order: &str| format!("SELECT id, tag FROM s {filter} ORDER BY {order}");
+        assert_eq!(support::rows(on, &sql(up)), wanted, "{when}: {}", sql(up));
+        let mut back = support::rows(on, &sql(down));
+        back.reverse();
+        assert_eq!(back, wanted, "{when}: {}, reversed", sql(down));
+    }
+}
+
+#[test]
+fn a_scan_forward_is_the_same_scan_backward_reversed_with_staged_rows_on_every_side() {
+    let db = support::open(&support::folder("scans-both-ways"));
+    support::run(
+        &db,
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, tag INTEGER NOT NULL)",
+    );
+    support::run(&db, "CREATE INDEX s_tag ON s (tag)");
+    let mut model: std::collections::BTreeMap<i64, i64> =
+        (10..=40).step_by(2).map(|id| (id, id % 5)).collect();
+    let values: Vec<_> = model
+        .iter()
+        .map(|(id, tag)| format!("({id}, {tag})"))
+        .collect();
+    support::run(&db, &format!("INSERT INTO s VALUES {}", values.join(", ")));
+    scans_agree(&db, &model, "committed");
+
+    // Staged rows before, inside and after the key range, deletes on each side of it, and
+    // updates that move a row into and out of the tag range.
+    let tx = db.transaction().expect("begin");
+    support::run(
+        &tx,
+        "INSERT INTO s VALUES (5, 1), (21, 2), (23, 0), (45, 1)",
+    );
+    support::run(&tx, "DELETE FROM s WHERE id IN (12, 20, 36)");
+    support::run(&tx, "UPDATE s SET tag = 2 WHERE id = 24");
+    support::run(&tx, "UPDATE s SET tag = 4 WHERE id = 16");
+    model.extend([(5, 1), (21, 2), (23, 0), (45, 1), (24, 2), (16, 4)]);
+    for id in [12, 20, 36] {
+        model.remove(&id);
+    }
+    scans_agree(&tx, &model, "inside a transaction with staged rows");
+    tx.commit().expect("commit");
+    scans_agree(&db, &model, "after the commit");
+}

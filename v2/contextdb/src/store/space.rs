@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use super::{Store, Stored, VectorId, disk, locked};
+use super::{Store, Stored, VectorId, failure, locked};
 use crate::system::{self, Folder, Opening};
 use crate::types::Result;
 
@@ -187,7 +187,7 @@ impl Store {
                 ended,
             })
         };
-        let step = step().map_err(|e| disk::failed(&self.held.folder, "compaction", e));
+        let step = step().map_err(|e| failure::failed(&self.held.folder, "compaction", e));
         (step, selected, read)
     }
 
@@ -206,8 +206,11 @@ impl Store {
         self.compaction(|t| Ok(t.compaction_state()?))
     }
 
-    fn compaction<T>(&self, f: impl FnOnce(&redb::WriteTransaction) -> Stored<T>) -> Result<T> {
+    pub(super) fn compaction<T>(
+        &self,
+        f: impl FnOnce(&redb::WriteTransaction) -> Stored<T>,
+    ) -> Result<T> {
         let space = || -> Stored<_> { f(&self.data.begin_write()?) };
-        space().map_err(|e| disk::failed(&self.held.folder, "compaction", e))
+        space().map_err(|e| failure::failed(&self.held.folder, "compaction", e))
     }
 }

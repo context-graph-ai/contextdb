@@ -133,7 +133,7 @@ fn a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_leng
     support::close(db);
     assert_eq!(
         support::data_file(&folder),
-        439_291_904,
+        439_062_528,
         "the data file's length"
     );
 }

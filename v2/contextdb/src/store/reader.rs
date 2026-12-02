@@ -8,19 +8,22 @@ use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use super::disk::{self, Stored};
+use super::failure::{self, Stored};
 use super::folder::{self, DataFile, Hold, Locked, admit, kept};
+use super::format::{self, Lines};
 use super::{
     CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, maps,
     reader_page_cache_bytes,
 };
 use crate::memory::{Budget, account};
-use crate::types::{Error, Result};
+use crate::types::{Error, Result, StoreFormat};
 use redb::ReadableDatabase;
 
-/// One store folder held for reading. The storage library's handle comes first, so the data
-/// file is let go before the lock its fixing may hold on the folder is.
+/// One store folder held for reading. The format lines' handle to the data file goes first, so
+/// the storage library's makes the file's last call; that handle goes before the lock its fixing
+/// may hold on the folder.
 pub(crate) struct ReadStore {
+    lines: Lines,
     data: Arc<redb::ReadOnlyDatabase>,
     fixing: Mutex<Fixing>,
     held: Held,
@@ -84,6 +87,9 @@ impl Fixing {
     }
 }
 
+/// A reading store's parts as its open leaves them.
+type Opened = (Lines, Arc<redb::ReadOnlyDatabase>, Mutex<Fixing>);
+
 impl Viewing for ReadStore {
     /// Takes the short shared lock, reads which commit is newest and leaves the reader's file
     /// naming it; a view of the commit this store already holds costs no file work.
@@ -91,6 +97,9 @@ impl Viewing for ReadStore {
         let mut fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
         let fixed = fixing.fixed(&self.data, alone);
         drop(fixing);
+        let fixed = self
+            .lines
+            .begun(fixed, |(read, ..)| read, &self.held.folder);
         self.held.view(standing, fixed)
     }
 }
@@ -116,7 +125,8 @@ impl ReadStore {
             Default::default(),
         ));
         let opened = Self::reading(folder, storage, cache, &maps);
-        let Some((data, fixing)) = opened.map_err(|error| disk::failed(folder, "open", error))?
+        let Some((lines, data, fixing)) =
+            opened.map_err(|error| failure::failed(folder, "open", error))?
         else {
             return Err(Error::StoreMissing {
                 path: folder.to_path_buf(),
@@ -128,7 +138,12 @@ impl ReadStore {
             budget: budget.clone(),
             _cache: reserved,
         };
-        Ok(ReadStore { data, fixing, held })
+        Ok(ReadStore {
+            lines,
+            data,
+            fixing,
+            held,
+        })
     }
 
     /// The newest committed moment.
@@ -141,10 +156,20 @@ impl ReadStore {
     /// no view is fixed while it reloads the header.
     pub(crate) fn past(&self, view: &View) -> Result<bool> {
         let fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
-        let read = self.data.begin_read();
+        let read = self.data.begin_read().map_err(Into::into);
+        let read = self.lines.begun(read, |read| read, &self.held.folder);
         drop(fixing);
-        let read = read.map_err(|e| disk::failed(&self.held.folder, "read", e))?;
+        let read = read.map_err(|e| failure::failed(&self.held.folder, "read", e))?;
         Ok(read.commit_id() > view.moment.physical)
+    }
+
+    /// The store format its lines name now.
+    pub(crate) fn format(&self) -> Result<StoreFormat> {
+        let (folder, path) = (&self.held.folder, self.held.folder.to_path_buf());
+        let format = format::opened(&self.lines.0, folder);
+        format
+            .map_err(|e| failure::failed(folder, "read", e))?
+            .ok_or(Error::StoreMissing { path })
     }
 
     /// The file's cache.
@@ -152,9 +177,16 @@ impl ReadStore {
         Pages(self.data.clone())
     }
 
+    /// Whether this open, alone on the store under its shared lock, dropped a damaged newest
+    /// commit. Beside a writer it is never asked: a commit the writer replaced fails the same way.
+    pub(crate) fn past_damage(&self) -> bool {
+        let fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
+        fixing.shared.is_some() && self.data.opened_past_damaged_commit()
+    }
+
     pub(crate) fn writer_running(&self) -> Result<bool> {
         let folder = &self.held.folder;
-        folder::writer_running(folder).map_err(|e| disk::failed(folder, "writer status", e))
+        folder::writer_running(folder).map_err(|e| failure::failed(folder, "writer status", e))
     }
 
     /// Opens the data file with a page cache of `cache` bytes, or answers `None` when there is
@@ -164,17 +196,15 @@ impl ReadStore {
         storage: Option<&WrapStorage>,
         cache: u64,
         maps: &super::MapCover,
-    ) -> Stored<Option<(Arc<redb::ReadOnlyDatabase>, Mutex<Fixing>)>> {
-        let file = match File::open(folder.join("data")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+    ) -> Stored<Option<Opened>> {
+        if !folder.join("data").try_exists()? {
+            return Ok(None);
+        }
         let readers = folder.join("readers");
         let marked = fs::read_dir(&readers).and(fs::metadata(&readers))?;
         let marked = marked.permissions().readonly();
-        let shared = match (!marked).then(|| kept(&folder.join("writer"))) {
-            Some(Ok(mark)) => admit(folder, &mark).map(|()| None)?,
+        let (shared, alone) = match (!marked).then(|| kept(&folder.join("writer"))) {
+            Some(Ok(mark)) => (None, admit(folder, mark)?),
             Some(Err(e)) if !matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
                 return Err(e.into());
             }
@@ -187,9 +217,11 @@ impl ReadStore {
                     }
                     locked => locked.map_err(io::Error::from)?,
                 }
-                Some(Locked::taken(lock))
+                (Some(Locked::taken(lock)), None)
             }
         };
+        // Opened once admitted: a creation's or a replace's `data` appears whole, under the mark
+        let file = File::open(folder.join("data"))?;
         let fixing = Fixing {
             gate: File::open(&readers)?,
             readers,
@@ -199,12 +231,25 @@ impl ReadStore {
         // The open checks the newest commit, so it holds every commit while it does, as a view
         // does; each view then holds the commit it reads.
         let pinned = fixing.shared.is_none().then(|| fixing.pin()).transpose()?;
-        let data = redb::Builder::new()
-            .set_incremental_recovery(true)
-            .set_cache_size(super::pages(cache))
-            .open_read_only_with_backend(DataFile::over(file, storage, maps)?)?;
-        drop(pinned);
-        Ok(Some((Arc::new(data), Mutex::new(fixing))))
+        let mut data = redb::Builder::new();
+        data.set_incremental_recovery(true)
+            .set_verify_on_read(true)
+            .set_cache_size(super::pages(cache));
+        let backend = DataFile::over(file, storage, maps)?;
+        if format::opened(&backend, folder)?.is_none() {
+            return Ok(None);
+        }
+        let lines = Lines(backend.clone(), Mutex::new(None));
+        // With the mark or `lock` held no writer runs: the open takes the store as one would
+        let data = if alone.is_some() || fixing.shared.is_some() {
+            data.open_alone_with_backend(backend)
+        } else {
+            data.open_beside_writer_with_backend(backend)
+        };
+        // Read again after the open's read of the newest commit, for a raise landed between
+        let data = format::opened(&lines.0, folder).and(data.map_err(Into::into))?;
+        drop((pinned, alone));
+        Ok(Some((lines, Arc::new(data), Mutex::new(fixing))))
     }
 }
 
@@ -226,7 +271,7 @@ impl View {
             gate.release()?;
             left
         })();
-        let hold = left.map_err(|e| disk::failed(&store.held.folder, "read", e))?;
+        let hold = left.map_err(|e| failure::failed(&store.held.folder, "read", e))?;
         Ok(View {
             hold: Some(Arc::new(hold)),
             ..self.clone()

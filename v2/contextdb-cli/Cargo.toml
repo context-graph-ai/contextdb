@@ -2,7 +2,7 @@
 name = "contextdb-cli"
 version = "2.0.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.90"
 license = "Apache-2.0"
 description = "The contextdb program: a SQL shell for a contextdb store"
 repository = "https://github.com/context-graph-ai/contextdb"

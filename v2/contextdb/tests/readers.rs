@@ -86,14 +86,22 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         });
         let mut options = DatabaseOpenOptions::default();
         options.clock = Some(purging.clone());
-        // Armed, the purge's first sync moves the live cursor's file aside and leaves a folder
+        // Armed, the first sync after the purge's header write (its commit's own sync, not one a file
+        // growth makes before the commit) moves the live cursor's file aside and leaves a folder
         // of its name, so the sweep fails at that name, whatever order it lists the files in,
         // and never empties the file the cursor holds.
         let fault = Arc::new(Mutex::new(std::path::PathBuf::new()));
         options.storage = Some(support::storage({
             let (armed, fault, aside) = (armed.clone(), fault.clone(), folder.join("aside"));
+            let header_written = AtomicBool::new(false);
             move |call| {
-                if matches!(call, support::Call::Sync) && armed.swap(false, Ordering::SeqCst) {
+                if matches!(call, support::Call::Write(0, _)) && armed.load(Ordering::SeqCst) {
+                    header_written.store(true, Ordering::SeqCst);
+                }
+                if matches!(call, support::Call::Sync)
+                    && header_written.load(Ordering::SeqCst)
+                    && armed.swap(false, Ordering::SeqCst)
+                {
                     let fault = fault.lock().unwrap();
                     std::fs::rename(&*fault, &aside).unwrap();
                     std::fs::create_dir(&*fault).unwrap();
@@ -970,4 +978,93 @@ fn a_continuous_writer_has_its_own_live_queries_answered_and_loses_no_commit() {
         COMMITS,
         "no committed row is dropped across reopen"
     );
+}
+
+/// A store a later release raises under a running reader is refused at that reader's next read,
+/// naming the release to install and never as damage, whether the storage library's read of the
+/// raised commit fails or succeeds. The raise is made as a
+/// later release makes it: line 1 written and synced, then a commit.
+#[test]
+fn a_store_raised_under_a_running_reader_is_refused_at_its_next_read_never_as_damage() {
+    let folder = support::folder("raised-under-a-reader");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let count = "SELECT COUNT(*) FROM t";
+    // Armed, a reader's storage door overwrites both commit slots in each read of the header.
+    let open = |armed: &Arc<AtomicBool>| {
+        let (armed, mut options) = (armed.clone(), support::reader_options(None));
+        options.storage = Some(support::storage(move |call| match call {
+            support::Call::Read(0, header)
+                if armed.load(Ordering::SeqCst) && header.len() >= 320 =>
+            {
+                header[64..320].fill(0xff)
+            }
+            _ => {}
+        }));
+        let reader = ReadSession::open_with_options(&folder, options).unwrap();
+        assert_eq!(support::int(&reader, count), 3);
+        reader
+    };
+    let doors = [(); 3].map(|()| Arc::new(AtomicBool::new(false)));
+    let readers = doors.each_ref().map(open);
+    let refused = |reader: &ReadSession| reader.execute(count, &params! {}).map(drop).unwrap_err();
+    doors[0].store(true, Ordering::SeqCst);
+    let damaged = refused(&readers[0]);
+    let said = format!("the armed door alone makes the read fail as damage: {damaged:?}");
+    assert!(matches!(damaged, Error::StoreCorrupted { .. }), "{said}");
+    support::write_format_line(&folder, 1, &support::format_line(2, "9.9.9"));
+    support::insert(&db, 4..=4);
+    doors[1].store(true, Ordering::SeqCst);
+    for reader in &readers[1..] {
+        let says = [
+            "with store format 2",
+            "not damaged",
+            "Install contextdb 9.9.9",
+        ];
+        support::assert_format_refusal(&refused(reader), &says);
+    }
+    support::close(db);
+}
+
+/// A reader reads the format lines again only for a commit it has not checked them for: a raise
+/// is synced before the first commit holding anything new, so views of a checked commit read no
+/// format line, and each new commit costs one read.
+#[test]
+fn a_reader_reads_the_format_lines_once_for_each_commit_it_comes_to_see() {
+    let folder = support::folder("format-lines-per-commit");
+    let db = support::open(&folder);
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let lines = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut options = support::reader_options(None);
+    options.storage = Some(support::storage({
+        let lines = lines.clone();
+        move |call| match call {
+            support::Call::Read(at, bytes) if at < 4096 && at + bytes.len() as u64 > 3840 => {
+                lines.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }));
+    let reader = ReadSession::open_with_options(&folder, options).unwrap();
+    let opened = lines.load(Ordering::SeqCst);
+    assert!(opened > 0, "the open reads the lines");
+    for (rows, said, read) in [
+        (3, "five views of the first commit a reader sees", 1),
+        (4, "five views after one new commit", 2),
+    ] {
+        if rows == 4 {
+            support::insert(&db, 4..=4);
+        }
+        for _ in 0..5 {
+            assert_eq!(support::int(&reader, "SELECT COUNT(*) FROM t"), rows);
+        }
+        let reads = lines.load(Ordering::SeqCst) - opened;
+        assert_eq!(
+            reads, read,
+            "{said} read the lines {read} times since the open"
+        );
+    }
+    support::close(db);
 }

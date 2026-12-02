@@ -490,3 +490,73 @@ fn create_index_on_a_table_that_keeps_all_prefixes_fills_the_new_count_from_its_
         assert_eq!(count.rows_examined(), 0, "rows read to count b = {b}");
     }
 }
+
+/// Asserts that every count of `marks` with its day and kind given is one kept number equal to
+/// the rows its filter returns, and that a count with only the day given, for which no count is
+/// kept, equals the rows of that day: the sum of its groups.
+fn group_counts_agree(on: &impl Run, when: &str) {
+    for day in 5..=7 {
+        for kind in ["a", "ab", "abc", "abcd"] {
+            let filter = format!("day = {day} AND kind = '{kind}'");
+            let (count, _) = count_of_rows(on, ("marks", &filter), &params! {}, when);
+            assert_eq!(
+                count.rows_examined(),
+                0,
+                "{when}: {filter} is one kept number"
+            );
+        }
+        count_of_rows(on, ("marks", &format!("day = {day}")), &params! {}, when);
+    }
+}
+
+#[test]
+fn a_count_with_every_column_given_is_its_own_group_and_never_one_its_text_begins() {
+    let db = support::open(&support::folder("kept-count-one-group"));
+    support::run(
+        &db,
+        "CREATE TABLE marks (id INTEGER PRIMARY KEY, day INTEGER NOT NULL, kind TEXT NOT NULL)",
+    );
+    support::run(&db, "CREATE INDEX marks_day_kind ON marks (day DESC, kind)");
+    support::run(&db, "ALTER TABLE marks SET MAINTAIN COUNT (day DESC, kind)");
+    support::run(
+        &db,
+        "INSERT INTO marks (id, day, kind) \
+         VALUES (1, 5, 'ab'), (2, 5, 'ab'), (3, 5, 'abc'), (4, 6, 'ab'), (5, 6, 'abcd')",
+    );
+    for (filter, rows) in [
+        // No row has kind `a`, the beginning of every other kind: it counts none of theirs.
+        ("day = 5 AND kind = 'a'", 0),
+        // Rows 1 and 2, and not row 3, whose kind begins with theirs.
+        ("day = 5 AND kind = 'ab'", 2),
+        ("day = 5 AND kind = 'abc'", 1),
+        ("day = 6 AND kind = 'abc'", 0),
+        ("day = 5", 3),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM marks WHERE {filter}");
+        assert_eq!(support::int(&db, &sql), rows, "{sql}");
+    }
+    group_counts_agree(&db, "committed");
+
+    // Staged inserts and deletes in the groups counted, one group emptied and one row moved.
+    let tx = db.transaction().expect("begin");
+    for sql in [
+        "INSERT INTO marks (id, day, kind) VALUES (6, 5, 'a'), (7, 5, 'abc'), (8, 7, 'ab')",
+        "DELETE FROM marks WHERE id IN (1, 5)",
+        "UPDATE marks SET kind = 'abc' WHERE id = 4",
+    ] {
+        support::run(&tx, sql);
+    }
+    for (filter, rows) in [
+        ("day = 5 AND kind = 'a'", 1),
+        ("day = 5 AND kind = 'ab'", 1),
+        ("day = 5 AND kind = 'abc'", 2),
+        ("day = 6 AND kind = 'abcd'", 0),
+        ("day = 6 AND kind = 'abc'", 1),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM marks WHERE {filter}");
+        assert_eq!(support::int(&tx, &sql), rows, "{sql}, staged");
+    }
+    group_counts_agree(&tx, "inside a transaction with staged writes");
+    tx.commit().expect("commit");
+    group_counts_agree(&db, "after the commit");
+}

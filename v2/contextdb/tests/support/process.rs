@@ -92,27 +92,12 @@ impl Child {
     }
     #[cfg(target_os = "linux")]
     pub fn blocked_on(&mut self, path: &Path) {
-        use std::os::unix::fs::MetadataExt;
-        let (pid, inode) = (
-            self.id().to_string(),
-            format!(":{}", path.metadata().unwrap().ino()),
-        );
         loop {
             assert!(
                 self.process.try_wait().unwrap().is_none(),
                 "child exited before blocking"
             );
-            // A blocked process cannot announce it: the kernel's own lock list says so, no time bound.
-            if std::fs::read_to_string("/proc/locks")
-                .unwrap()
-                .lines()
-                .any(|line| {
-                    let f: Vec<_> = line.split_whitespace().collect();
-                    f.get(1) == Some(&"->")
-                        && f.get(5) == Some(&pid.as_str())
-                        && f.get(6).is_some_and(|v| v.ends_with(&inode))
-                })
-            {
+            if blocked_on(self.id(), path) {
                 return;
             }
             std::thread::yield_now();
@@ -301,6 +286,26 @@ pub fn hear() -> Option<String> {
         Ok(read) if read > 0 => Some(line.trim_end().to_owned()),
         _ => None,
     }
+}
+
+/// Whether a thread of process `pid` now waits for a lock on `path`. A blocked thread cannot
+/// announce it: the kernel's own lock list says so, no time bound.
+#[cfg(target_os = "linux")]
+pub fn blocked_on(pid: u32, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (pid, inode) = (
+        pid.to_string(),
+        format!(":{}", path.metadata().unwrap().ino()),
+    );
+    std::fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .any(|line| {
+            let f: Vec<_> = line.split_whitespace().collect();
+            f.get(1) == Some(&"->")
+                && f.get(5) == Some(&pid.as_str())
+                && f.get(6).is_some_and(|v| v.ends_with(&inode))
+        })
 }
 
 /// Announces a point and stays there until the parent kills this process. A kill therefore

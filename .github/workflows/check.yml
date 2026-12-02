@@ -28,9 +28,9 @@ env:
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
   # only when a planned stage of the work ends, never inside a fix (v2/AGENTS.md). Neither size
   # ever passes 150,000 lines or 1,000 tests.
-  SHIPPED_LINES: 42124
-  TESTS: 597
-  TEST_LINES: 63499
+  SHIPPED_LINES: 42687
+  TESTS: 619
+  TEST_LINES: 57708
 
 jobs:
   lint:
@@ -41,9 +41,6 @@ jobs:
       - run: cargo fmt --manifest-path v2/Cargo.toml --all --check
       - run: cargo clippy --manifest-path v2/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --manifest-path v2/Cargo.toml --workspace --locked --release -- -D warnings
-      - run: cargo fmt --manifest-path v2/redb/Cargo.toml --all --check
-      - run: cargo clippy --manifest-path v2/redb/Cargo.toml --all-targets --locked -- -D warnings
-      - run: cargo clippy --manifest-path v2/redb/Cargo.toml --locked --release -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path v2/Cargo.toml --workspace --locked --no-deps
       # The checker is built fresh from the tip of its main branch on every run, so the log names
       # the exact commit that judged the module order.
@@ -59,6 +56,8 @@ jobs:
           test "$SHIPPED_LINES" -le 150000
           test "$lines" -le "$SHIPPED_LINES"
           test "$lines" -gt "$((SHIPPED_LINES - 500))"
+      - name: Every public item the storage library adds has a caller in the store module
+        run: v2/fork-entry-points.sh
       - name: No shipped file is longer than 1,500 lines
         run: test -z "$(find v2/contextdb/src v2/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
       - name: No test-only name in shipped code
@@ -91,8 +90,6 @@ jobs:
           tool: cargo-nextest@0.9.138
       - run: cargo nextest run --manifest-path v2/Cargo.toml --workspace --locked --no-tests=pass
       - run: cargo test --manifest-path v2/Cargo.toml --workspace --locked --doc
-      - name: The storage library's own tests
-        run: cargo test --manifest-path v2/redb/Cargo.toml --locked --lib --tests
       # A host that turns on serde_json's preserve_order turns it on for the engine too, and JSON
       # objects become IndexMaps: the engine's own tests hold under that map as well.
       - name: The engine's unit tests with serde_json's preserve_order
@@ -111,7 +108,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           export LC_ALL=C
-          { cargo nextest list --color never --manifest-path v2/Cargo.toml --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; cargo test --color never --manifest-path v2/redb/Cargo.toml --locked --lib --tests -- --list | sed -n 's/: test$//p'; find v2/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
+          fork=$(cargo metadata --format-version 1 --locked --manifest-path v2/Cargo.toml | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path | rtrimstr("/Cargo.toml")')
+          { cargo nextest list --color never --manifest-path v2/Cargo.toml --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; find "$fork/src" "$fork/tests" -name '*.rs' -exec awk '/#\[test\]/ {t=1; next} t && /fn [a-z]/ {sub(/.*fn /, ""); sub(/[(<].*/, ""); print; t=0}' {} +; find v2/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
           tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" v2/AGENTS.md docs/performance/README.md | tr -d '\140' | sort -u > "$RUNNER_TEMP/named-guards"
           comm -23 "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/listed-guards" > "$RUNNER_TEMP/missing-guards"
           cat "$RUNNER_TEMP/missing-guards"
@@ -133,8 +131,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup toolchain install 1.89 --profile minimal
-      - run: cargo +1.89 check --manifest-path v2/Cargo.toml --workspace --locked
+      - run: rustup toolchain install 1.90 --profile minimal
+      - run: cargo +1.90 check --manifest-path v2/Cargo.toml --workspace --locked
 
   release:
     if: github.event_name == 'pull_request'
@@ -202,7 +200,6 @@ jobs:
       - name: Recorded scale work, the million-row memory ceiling and consumer performance bars in release
         run: |
           CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target" RUSTFLAGS="--remap-path-prefix=$PWD=/contextdb" cargo nextest run --manifest-path v2/Cargo.toml --locked --cargo-profile release --profile release --lib --test find_at_scale --test memory_ceiling --test performance_bars --test crash --test counted_work --test vectors_maintenance --test bound_find --test vectors_index -E 'test(=a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_length) | test(=a_million_rows_load_and_scan_under_64_mib) | binary(=performance_bars) | test(=a_killed_open_reads_the_log_and_last_commit_pages) | test(streaming::) | test(=removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind) | test(=purge::a_purge_leaves_no_copy_in_either_commit_slot) | test(=a_kill_in_any_step_of_a_build_leaves_every_vector_found) | test(=a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together) | test(=the_same_rows_in_more_commits_end_at_the_same_size) | test(=store::tests::every_damaged_record_is_told_as_damage_by_each_path_that_meets_it) | test(=schema::tests::every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print) | test(=a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored) | test(=a_bound_over_sightings_answers_rows_inside_it_however_asked_or_written) | test(=auto_over_ten_thousand_vectors_in_one_partition_does_fewer_evaluations_than_exact)'
-          cargo test --manifest-path v2/redb/Cargo.toml --locked --release --test contextdb_changes committed_pages_read_and_release_within_their_allowance -- --exact
 
   mutations:
     if: github.event_name == 'workflow_dispatch'

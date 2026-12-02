@@ -24,7 +24,7 @@ use crate::memory::Budget;
 use crate::system::{self, Clock, Folder, Opening};
 use crate::types::{Error, Result};
 
-use super::disk::Stored;
+use super::failure::{self, Stored};
 use super::{Held, MapCover, Pins, StorageBackend, Store, WrapStorage, disk, locked};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -33,6 +33,11 @@ use std::thread::ThreadId;
 
 /// The store folder's link to the directory that holds the writer's channel.
 const CHANNEL: &str = "writer.channel";
+
+/// The number this process writes in a store's `lock` when it is the writer.
+pub(crate) fn writer_id() -> u32 {
+    std::process::id()
+}
 
 /// The bytes of the store's data file.
 pub(crate) fn data_len(folder: &Path) -> io::Result<u64> {
@@ -142,7 +147,7 @@ impl Export {
     /// The store written in the export's folder, every file of it opened in that folder.
     pub(super) fn writer(&self, budget: &Budget, options: &WriteOpenOptions) -> Result<Store> {
         let dir = self.made.0.try_clone().map(|made| Folder(made, true));
-        let dir = dir.map_err(|e| disk::failed(&self.path, "export", e))?;
+        let dir = dir.map_err(|e| failure::failed(&self.path, "export", e))?;
         writing_in(&self.path, dir, budget, options, 0)
     }
 
@@ -249,7 +254,7 @@ impl DataFile {
     /// A write, sync or length that failed leaves the store failed until it is opened again,
     /// as it leaves the storage library's handle.
     fn failing<T>(&self, done: io::Result<T>) -> io::Result<T> {
-        done.inspect_err(|_| self.1.2.io.store(true, Ordering::Release))
+        done.inspect_err(|e| drop(self.1.2.io.set(io::Error::new(e.kind(), e.to_string()))))
     }
 }
 
@@ -261,53 +266,66 @@ pub(super) fn sound(maps: &MapCover) -> io::Result<()> {
 }
 
 impl redb::StorageBackend for DataFile {
-    fn len(&self) -> io::Result<u64> {
-        self.failing(self.sound()?.len())
+    fn len(&self) -> Backed<u64> {
+        Ok(self.failing(self.sound()?.len())?)
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        self.sound()?.read(offset, out)
+    fn read(&self, offset: u64, out: &mut [u8]) -> Backed<()> {
+        Ok(self.sound()?.read(offset, out)?)
     }
 
-    fn admit_growth(&self, len: u64) -> io::Result<()> {
+    fn admit_growth(&self, len: u64) -> Backed<()> {
         self.1
             .0
             .lock()
             .unwrap()
             .cover(super::maps(Some(len)))
             .map_err(io::Error::other)?;
-        sound(&self.1)
+        Ok(sound(&self.1)?)
+    }
+
+    fn failed_read_ends_handle(&self) -> bool {
+        false
     }
 
     /// A lengthening that fails, part way through writing zeros or otherwise, is cut back to the
     /// old length before the refusal is returned. A refused growth still leaves the page maps'
     /// memory set aside for the larger file (at most 768 KiB, used by the next growth) and the
     /// page cache emptied.
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Backed<()> {
         let file = self.sound()?;
         let old = file.len()?;
-        file.set_len(len).inspect_err(|_| {
+        // A new store's file carries its format line, synced, before any page of the storage library
+        let done = file.set_len(len).and_then(|()| match old {
+            0 => super::format::mark(file),
+            _ => Ok(()),
+        });
+        let done = done.inspect_err(|_| {
             let cut = old < len && file.set_len(old).is_err();
             self.1.1.fetch_or(cut, Ordering::Release);
-        })
+        });
+        Ok(if len < old { self.failing(done) } else { done }?)
     }
 
-    fn sync_data(&self) -> io::Result<()> {
-        self.failing(self.sound()?.sync_data())
+    fn sync_data(&self) -> Backed<()> {
+        Ok(self.failing(self.sound()?.sync_data())?)
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.failing(self.sound()?.write(offset, data))
+    fn write(&self, offset: u64, data: &[u8]) -> Backed<()> {
+        Ok(self.failing(self.sound()?.write(offset, data))?)
     }
 
-    fn close(&self) -> io::Result<()> {
-        if Arc::strong_count(&self.0) == 1 {
-            self.0.close()
-        } else {
-            Ok(())
+    fn close(&self) -> Backed<()> {
+        // Called from a drop while a panic unwinds, the host's close could panic again and abort.
+        if Arc::strong_count(&self.0) == 1 && !std::thread::panicking() {
+            self.0.close()?;
         }
+        Ok(())
     }
 }
+
+/// What the storage library is told of a call to the data file.
+type Backed<T> = std::result::Result<T, redb::BackendError>;
 
 /// The file as it is.
 #[derive(Debug)]
@@ -322,8 +340,30 @@ impl StorageBackend for Plain {
         self.0.read_exact_at(out, offset)
     }
 
+    /// A lengthening reserves its disk blocks first, natively where the system can and
+    /// otherwise by writing zeros, so a later write into it does not find the disk full; a
+    /// failed reservation leaves the contents as they were.
     fn set_len(&self, len: u64) -> io::Result<()> {
-        redb::backends::set_file_len(&self.0, len)
+        let mut from = self.0.metadata()?.len();
+        if len > from {
+            #[cfg(target_os = "linux")]
+            {
+                let start = from.try_into().map_err(|_| io::ErrorKind::InvalidInput)?;
+                let amount = (len - from)
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidInput)?;
+                if system::reserve(&self.0, start, amount)? {
+                    return self.0.set_len(len);
+                }
+            }
+            let zeros = [0; 8192];
+            while from < len {
+                let size = (len - from).min(zeros.len() as u64) as usize;
+                self.0.write_all_at(&zeros[..size], from)?;
+                from += size as u64;
+            }
+        }
+        self.0.set_len(len)
     }
 
     fn sync_data(&self) -> io::Result<()> {
@@ -468,7 +508,53 @@ fn here(
 /// and its deadline again.
 const SLICE: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Waits once for ownership, then marks the writer until it passes the readers gate.
+/// Waits for a lock `take` tries, or that `block` takes when the open gives neither a deadline
+/// nor a cancel: `Err(true)` when cancelled, `Err(false)` when the deadline passed.
+fn within(
+    options: &WriteOpenOptions,
+    clock: &dyn Clock,
+    take: impl Fn() -> std::result::Result<(), TryLockError>,
+    block: impl FnOnce() -> io::Result<()>,
+) -> io::Result<std::result::Result<(), bool>> {
+    let try_lock = |_: usize| match take() {
+        Ok(()) => Ok(1),
+        Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(TryLockError::Error(error)) => Err(error),
+    };
+    match (options.deadline.map(|at| (at, clock)), options.cancel) {
+        (None, None) => block().map(Ok),
+        (wait, cancel) => system::wait_for(1, wait, cancel, try_lock),
+    }
+}
+
+/// The writer's mark held shared, within the open's deadline and cancel.
+fn mark(
+    dir: &Folder,
+    options: &WriteOpenOptions,
+    clock: &dyn Clock,
+) -> io::Result<std::result::Result<Locked, bool>> {
+    let mark = dir.open("writer".as_ref(), Opening::Kept)?;
+    let waited = within(
+        options,
+        clock,
+        || mark.try_lock_shared(),
+        || mark.lock_shared(),
+    )?;
+    Ok(waited.map(|()| Locked::taken(mark)))
+}
+
+/// Who holds `file` past the deadline: a writer holds it alone, readers shared.
+fn holder(file: &File, path: PathBuf) -> Error {
+    match file.try_lock_shared() {
+        Ok(()) => drop(Locked::taken(file)),
+        Err(_) => return Error::DatabaseLocked { path },
+    }
+    Error::HeldByReaders { path }
+}
+
+/// Waits for ownership, then marks the writer until it passes the readers gate. Every wait ends
+/// at the open's deadline or cancel, and every lock taken is held by a guard, so no refusal
+/// leaves one held.
 fn take_lock(
     dir: &Folder,
     folder: &Path,
@@ -486,28 +572,26 @@ fn take_lock(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         made => made?,
     }
+    let path = || folder.to_path_buf();
     for file in [lock, dir.open("readers".as_ref(), Opening::Folder)?] {
-        let try_lock = |_: usize| match file.try_lock() {
-            Ok(()) => Ok(1),
-            Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
-            Err(TryLockError::Error(error)) => Err(error),
-        };
-        let wait = options.deadline.map(|at| (at, clock));
-        let waited = match (wait, options.cancel) {
-            (None, None) => file.lock().map(|()| Ok(())),
-            (wait, cancel) => system::wait_for(1, wait, cancel, try_lock),
-        };
-        if let Err(cancelled) = waited? {
-            let path = folder.to_path_buf();
-            if file.try_lock_shared().is_err() {
-                return Ok(Err(if cancelled {
-                    Error::OpenCancelled { path }
-                } else {
-                    Error::DatabaseLocked { path }
-                }));
+        if let Err(cancelled) = within(options, clock, || file.try_lock(), || file.lock())? {
+            let refused = match cancelled {
+                true => Error::OpenCancelled { path: path() },
+                false => holder(&file, path()),
+            };
+            if !matches!(refused, Error::HeldByReaders { .. }) {
+                return Ok(Err(refused));
             }
+            // A read session admitted under the mark probes `lock` shared: past the mark, once
+            let _session = match waiting {
+                Some(_) => None,
+                None => match mark(dir, options, clock)? {
+                    Ok(mark) => Some(mark),
+                    Err(_) => return Ok(Err(refused)),
+                },
+            };
             if file.try_lock().is_err() {
-                return Ok(Err(Error::HeldByReaders { path }));
+                return Ok(Err(holder(&file, path())));
             }
         }
         held.push(Locked::taken(file));
@@ -519,8 +603,12 @@ fn take_lock(
             let mut lock: &File = held.last().expect("ownership");
             lock.set_len(0)?;
             lock.write_all(std::process::id().to_string().as_bytes())?;
-            let mark = dir.open("writer".as_ref(), Opening::Kept)?;
-            waiting = Some(Locked::shared(mark)?);
+            // A read session admitted before this open holds the mark across its own
+            waiting = match mark(dir, options, clock)? {
+                Ok(mark) => Some(mark),
+                Err(true) => return Ok(Err(Error::OpenCancelled { path: path() })),
+                Err(false) => return Ok(Err(Error::HeldByReaders { path: path() })),
+            };
         }
     }
     let gate = held.last().expect("the readers gate");
@@ -530,12 +618,37 @@ fn take_lock(
     Ok(Ok((lock, waiting.expect("writer admission mark"), here)))
 }
 
-/// Admission at reader open waits only for an owning writer to pass the readers gate.
-pub(super) fn admit(folder: &Path, mark: &File) -> io::Result<()> {
-    if fs::read_to_string(folder.join("lock"))?.trim().parse() == Ok(std::process::id()) {
-        return Ok(());
+/// Admission at a reader's open, under the writer's mark held alone, which waits for a writer's
+/// open. `lock` probed shared says whether a writer exists: none, and the mark is answered, kept
+/// across the open so that no writer starts; one past its open holds `data` alone and is read
+/// beside; one between `lock` and its mark is let take the mark first. The thread inside this
+/// process's own writer open is refused, as its second writer open is.
+pub(super) fn admit(folder: &Path, mark: File) -> Stored<Option<Locked>> {
+    let lock = File::open(folder.join("lock"))?;
+    let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
+    let me = Some(std::thread::current().id());
+    if matches!(locked(&HERE).get(&id), Some(Local::Holding { admitting }) if *admitting == me) {
+        let path = folder.to_path_buf();
+        return Err(Error::DatabaseOpenInThisProcess { path }.into());
     }
-    Locked::exclusive(mark)?.release()
+    loop {
+        // The copy's lock is the mark's: let go on every return but the one that hands it on
+        let held = Locked::exclusive(mark.try_clone()?)?;
+        match lock.try_lock_shared() {
+            Ok(()) => {
+                lock.unlock()?;
+                return Ok(Some(held));
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let running = writer_running(folder)?;
+        held.release()?;
+        if running {
+            return Ok(None);
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// One reader's file in `readers/`. It names the commit the reader reads, the lock held on it
@@ -690,16 +803,24 @@ pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> 
     Ok(())
 }
 
-fn prepare_open(dir: &Folder, create: Create) -> io::Result<bool> {
-    let created = match dir.open("data".as_ref(), Opening::Read) {
-        Ok(data) => data.metadata()?.len() == 0,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+/// The file a store is created in, moved to `data` once it is whole and synced.
+const CREATING: &str = "data.creating";
+
+/// Whether the open creates the store, and when there is no `data` to keep, the `CREATING` it
+/// creates it in, removed when the creation fails. A creation a cut left is removed first.
+fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Option<Removed>)> {
+    drop(system::unlink_in(&dir.0, CREATING.as_ref()));
+    let found = match dir.open("data".as_ref(), Opening::Read) {
+        Ok(data) => Some(data.metadata()?.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    if create == Create::Fresh {
-        system::unlink_in(&dir.0, "data".as_ref())?;
+    // An empty `data`, a link's included, is made a store where it is
+    if found.is_some() && create != Create::Fresh {
+        return Ok((found == Some(0), None));
     }
-    Ok(created || create == Create::Fresh)
+    let creating = Removed::within(dir.0.try_clone()?, CREATING.as_ref(), false);
+    Ok((true, Some(creating)))
 }
 /// Asks for `data` shared without waiting: a writer holds it alone from owning `lock` to its
 /// close. Writers never race for it, so the probe's instant never refuses one.
@@ -726,7 +847,7 @@ pub(super) fn writing(
     options: &WriteOpenOptions,
     bytes: u64,
 ) -> Result<Store> {
-    let failed = |e| disk::failed(folder, "open", e);
+    let failed = |e| failure::failed(folder, "open", e);
     if options.create != Create::IfMissing && !folder.join("data").try_exists().map_err(failed)? {
         return Err(Error::StoreMissing {
             path: folder.into(),
@@ -747,7 +868,7 @@ fn writing_in(
     options: &WriteOpenOptions,
     mut bytes: u64,
 ) -> Result<Store> {
-    let failed = |e| disk::failed(folder, "open", e);
+    let failed = |e| failure::failed(folder, "open", e);
     let mut cache = budget.reserve(bytes, super::CACHE_NEEDED)?;
     let maps: MapCover = Arc::new((
         Mutex::new(cache.passing()),
@@ -756,15 +877,16 @@ fn writing_in(
     ));
     let clock = options.clock.cloned().unwrap_or_else(system::machine_clock);
     let (lock, waiting, here) = take_lock(&dir, folder, options, &*clock).map_err(failed)??;
-    drop(waiting);
     let (open, own) = (|name: &str, how| dir.open(name.as_ref(), how), dir.1);
     let opened = (|| -> Stored<_> {
-        let created = prepare_open(&dir, options.create)?;
-        let backend = DataFile::over(open("data", Opening::Kept)?, options.storage, &maps)?;
+        let (created, creating) = prepare_open(&dir, options.create)?;
+        let name = if creating.is_some() { CREATING } else { "data" };
+        let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &maps)?;
+        super::format::opened(&backend, folder)?;
         // Only a writer holds the page maps of its file.
         locked(&maps.0).cover(super::maps(Some(redb::StorageBackend::len(&backend)?)))?;
         // Waits at most for a probe's instant.
-        let running = Locked::exclusive(open("data", Opening::Read)?)?;
+        let running = Locked::exclusive(open(name, Opening::Read)?)?;
         if options.memory_limit.is_default() && bytes != 0 {
             bytes = remembered_cache(backend.clone())?;
         }
@@ -773,6 +895,7 @@ fn writing_in(
         let gate = open("readers", Opening::Folder)?;
         let data = redb::Builder::new()
             .set_incremental_recovery(true)
+            .set_verify_on_read(true)
             .set_cache_size(super::pages(bytes))
             .set_manual_compaction(true)
             // When the files cannot be looked through, every commit counts as held.
@@ -788,11 +911,11 @@ fn writing_in(
                 }
             })
             .create_with_backend(backend)?;
-        disk::prepare(&data)?;
-        Ok((Arc::new(data), pins, [running, lock], created))
+        Ok((Arc::new(data), pins, [running, lock], (created, creating)))
     })();
-    let (data, pins, _locks, created) = opened.map_err(|e| disk::failed(folder, "open", e))?;
-    Ok(Store {
+    let (data, pins, _locks, (created, creating)) =
+        opened.map_err(|e| failure::failed(folder, "open", e))?;
+    let store = Store {
         data,
         pins,
         _locks,
@@ -808,7 +931,18 @@ fn writing_in(
             budget: budget.clone(),
             _cache: cache,
         },
-    })
+    };
+    let failed = |e| failure::failed(folder, "open", e).past_damage(store.past_damage(), folder);
+    disk::prepare(&store.data).map_err(failed)?;
+    // The commits synced the whole store; the folder is synced once it is named `data`
+    if let Some(creating) = creating {
+        system::rename_in(&store.dir.0, CREATING.as_ref(), "data".as_ref())
+            .map(|()| creating.keep())
+            .and_then(|()| store.dir.0.sync_all())
+            .map_err(|e| failed(e.into()))?;
+    }
+    drop(waiting);
+    Ok(store)
 }
 
 /// The page cache the limit a store remembers calls for, read from its data file.
@@ -819,11 +953,12 @@ fn remembered_cache(backend: DataFile) -> Stored<u64> {
     }
     let data = redb::Builder::new()
         .set_incremental_recovery(true)
+        .set_verify_on_read(true)
         .set_cache_size(super::pages(cache))
-        .open_read_only_with_backend(backend)?;
+        .open_alone_with_backend(backend)?;
     match disk::remembered_limit(&data) {
         Ok(limit) => Ok(super::writer_page_cache_bytes(limit)),
-        Err(disk::Failed::Storage(redb::Error::TableDoesNotExist(_))) => Ok(cache),
+        Err(failure::Failed::Storage(redb::Error::TableDoesNotExist(_))) => Ok(cache),
         Err(error) => Err(error),
     }
 }
@@ -832,7 +967,7 @@ impl Store {
     /// Closes a store written in the export folder `temp` and moves that folder to its
     /// destination, `dest` as the caller named it; answers the bytes of its data file.
     pub(super) fn publish(self, temp: Export, dest: &Path) -> Result<u64> {
-        let failed = |e| disk::failed(dest, "export", e);
+        let failed = |e| failure::failed(dest, "export", e);
         self.close()?;
         let bytes = temp.data_len().map_err(failed)?;
         temp.publish().map_err(failed).map(|()| bytes)

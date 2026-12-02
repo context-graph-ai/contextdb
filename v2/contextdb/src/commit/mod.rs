@@ -182,6 +182,8 @@ pub(crate) struct Open {
     /// The limit this open started under, as `SHOW MEMORY_LIMIT` reports it.
     started_under: Option<u64>,
     disk_started_under: Option<u64>,
+    /// The commit this open stood on after dropping a damaged newest commit.
+    pub(crate) past_damage: Option<TxId>,
     disk: Mutex<Option<u64>>,
     /// The commit lock: held from before a commit looks at the newest moment until it has
     /// replaced it.
@@ -377,7 +379,7 @@ impl Open {
     /// check; its close hook runs first on every later let-go.
     pub(crate) fn start(
         path: &Path,
-        mut options: DatabaseOpenOptions,
+        options: DatabaseOpenOptions,
         verify: query::Verify,
     ) -> Result<Arc<Open>> {
         // The opening option is the session's ceiling, and the only one.
@@ -392,9 +394,23 @@ impl Open {
             ceiling,
             crate::memory::account(ceiling, cache, maps(Some(file))),
         )?;
-        let mut cache_limit = ceiling;
         let budget = Budget::new(ceiling)?;
         let store = Store::open_for_writing(path, &budget, &options)?;
+        let dropped = store.past_damage();
+        Self::start_on(store, budget, ceiling, path, options, verify)
+            .map_err(|e| e.past_damage(dropped, path))
+    }
+
+    /// The rest of [`Open::start`], on the store it opened.
+    fn start_on(
+        store: Store,
+        budget: Budget,
+        ceiling: Option<u64>,
+        path: &Path,
+        mut options: DatabaseOpenOptions,
+        verify: query::Verify,
+    ) -> Result<Arc<Open>> {
+        let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, budget.standing(), false)?;
         let settings = crate::settings::load(|at| view.setting(at))?;
         // With none named, the limit is the one the store remembers, or the default.
@@ -416,6 +432,7 @@ impl Open {
         let catalog = Arc::new(Catalog::load(&view, &budget)?);
         let triggers = Triggers::new(&budget, std::mem::take(&mut options.code), &catalog)?;
         let live = vector::Totals::load(&view, &catalog)?;
+        let past_damage = store.past_damage().then_some(view.commit());
         let newest = Core {
             commit: view.commit(),
             catalog,
@@ -450,6 +467,7 @@ impl Open {
             transactions: Arc::default(),
             started_under: ceiling,
             disk_started_under,
+            past_damage,
             disk: Mutex::new(disk_started_under),
             budget,
             clock: options.clock.unwrap_or_else(system::machine_clock),

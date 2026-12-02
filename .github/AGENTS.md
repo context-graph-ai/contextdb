@@ -88,8 +88,8 @@ next section, kept separate.
   checkouts.
 - Performance measurement is manual, and
   [`docs/performance/README.md`](../docs/performance/README.md) is the only
-  home for performance run commands, the acceptance bars and the publishing
-  rules; elsewhere, link to it rather than copying commands.
+  home for the acceptance bars and the publishing rules; elsewhere, link to
+  it rather than copying them.
   `performance.yml` is a dormant placeholder with no active dispatch and no
   possible push trigger because its push filter ignores all refs. The future
   TODO is for the owner to register a dedicated self-hosted runner on an

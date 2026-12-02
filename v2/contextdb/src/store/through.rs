@@ -1,5 +1,6 @@
 //! Parts of one storage transaction and reads of its complete private view.
 use super::*;
+use redb::ReadableTable as _;
 
 pub(super) const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 pub(super) const SETS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("sets");
@@ -88,7 +89,7 @@ impl ChangeSet {
             }
             Ok(write)
         })();
-        let write = put.map_err(|e| disk::failed(self.first().folder(), "put", e))?;
+        let write = put.map_err(|e| failure::failed(self.first().folder(), "put", e))?;
         self.reserved.shrink(self.derived);
         self.derived = 0;
         self.vectors.clear();
@@ -112,7 +113,7 @@ impl ChangeSet {
             first.folder.clone(),
             first._pin.clone(),
         );
-        let moment = moment.map_err(|e| disk::failed(self.first().folder(), "put", e))?;
+        let moment = moment.map_err(|e| failure::failed(self.first().folder(), "put", e))?;
         (self.base, self.write) = (
             View {
                 moment: Arc::new(moment),
@@ -174,10 +175,7 @@ impl ChangeSet {
                 from.as_ref().map(Key::as_bytes),
                 to.as_ref().map(Key::as_bytes),
             );
-            let mut rows = table
-                .as_ref()
-                .map(|t| t.range::<&[u8]>(bounds))
-                .transpose()?;
+            let mut rows = table.as_ref().map(|t| t.range(bounds)).transpose()?;
             let stored = rows.as_mut().and_then(|r| r.next()).transpose()?;
             let stored = stored.as_ref().map(|(k, v)| (k.value(), v.value()));
             let picked = match (staged, stored) {
@@ -192,7 +190,7 @@ impl ChangeSet {
                 })
                 .transpose())
         };
-        read().map_err(|e| disk::failed(self.base.folder(), "read", e))?
+        read().map_err(|e| failure::failed(self.base.folder(), "read", e))?
     }
     /// The first key from `from` of `table` noted under `kind`: `N` a taken key, `V` a key
     /// whose vectors alone an erase takes.
@@ -389,6 +387,12 @@ impl Read for ChangeSet {
 
     fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
         counts::kept(self, count, &keys::span(from, to))
+    }
+
+    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
+        let staged = self.kept.get(&count.0).and_then(|kept| kept.get(key));
+        let stored = self.base.kept_one(count, key)?;
+        Ok(stored.saturating_add_signed(staged.copied().unwrap_or(0)))
     }
 
     fn count(&self, table: TableId) -> Result<u64> {

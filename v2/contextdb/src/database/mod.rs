@@ -299,7 +299,8 @@ impl Database {
     ) -> Result<Database> {
         let channel_dir = options.channel_dir.take();
         let open = Open::start(path.as_ref(), options, maintenance::verify)?;
-        let folder = crate::store::canonical(path.as_ref())?;
+        let failed = |e: Error| e.past_damage(open.store.past_damage(), path.as_ref());
+        let folder = crate::store::canonical(path.as_ref()).map_err(failed)?;
         let state = Arc::new(maintenance::State::default());
         let worker = if open.maintenance == Maintenance::Engine {
             let open = open.clone();
@@ -333,7 +334,8 @@ impl Database {
                     operation: "open",
                     path: path.as_ref().into(),
                     reason: crate::types::excerpt(error),
-                })?,
+                })
+                .map_err(failed)?,
             )
         } else {
             None
@@ -588,6 +590,13 @@ impl<A> Database<A> {
     /// Whether this open created or recreated its data file.
     pub fn created(&self) -> Result<bool> {
         Ok(self.opened()?.store.created())
+    }
+
+    /// When this open found the newest saved commit damaged on disk, it dropped it and opened
+    /// on the commit before: `Some` of that commit's number, for the life of the handle. `None`
+    /// otherwise, including after a kill that cut a commit short.
+    pub fn opened_past_damage(&self) -> Result<Option<TxId>> {
+        Ok(self.opened()?.past_damage)
     }
 
     /// Host-supplied health.

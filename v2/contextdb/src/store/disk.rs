@@ -13,14 +13,18 @@
 
 use crate::settings::{Declared, Setting};
 use std::cell::Cell;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::ops::{Bound, Range};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    LentRange, OwnedRange, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition,
+};
 
+use super::failure::{Failed, Stored, failed, unsound};
 use super::keys::{self, Span, stored};
 use super::{
     Beside, ChangeSet, CountId, EntryIter, IndexId, Joined, KeptIter, Key, Keys, Read, Row,
@@ -30,34 +34,6 @@ use super::{NOTE, SET, counts, drop, locked, record, split};
 use super::{VectorId, VectorNumber, VectorRecord};
 use crate::memory::{Budget, Passing, Reservation};
 use crate::types::{Error, MemoryLimit, Result, TxId, Value};
-
-/// What a call into the storage library gives, before it is told as the engine tells it.
-pub(super) type Stored<T> = std::result::Result<T, Failed>;
-
-#[derive(Debug)]
-pub(super) enum Failed {
-    Storage(redb::Error),
-    Budget(Error),
-}
-macro_rules! storage_errors {
-    ($($error:ty),*) => {$(impl From<$error> for Failed {
-        fn from(error: $error) -> Self { Self::Storage(error.into()) }
-    })*};
-}
-storage_errors!(
-    redb::Error,
-    redb::StorageError,
-    redb::TableError,
-    redb::DatabaseError,
-    redb::TransactionError,
-    redb::CommitError,
-    io::Error
-);
-impl From<Error> for Failed {
-    fn from(error: Error) -> Self {
-        Self::Budget(error)
-    }
-}
 
 /// Rows: table number and key, to the row as `record` writes it.
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
@@ -196,22 +172,25 @@ pub(super) fn release(
     cover: &mut Passing,
     write: &redb::WriteTransaction,
 ) -> Stored<()> {
-    let (from, to) = ([key, &[0; 8]].concat(), [key, &[0xFF; 8]].concat());
-    let range = from.as_slice()..=to.as_slice();
+    use redb::ReadableTableMetadata as _;
     let (mut held, mut gone) = (after.to_vec(), before.besides().collect::<Vec<_>>());
-    if erasing {
-        let first = |versions: &ByteTable<'_>| -> Stored<_> {
-            let first = versions.range(range.clone())?.next().transpose()?;
-            Ok(first.map(|(at, record)| (at.value().to_vec(), record.value().to_vec())))
-        };
-        while let Some((at, record)) = first(versions)? {
-            gone.extend(record::decode_record(&record, cover)?.besides());
-            versions.remove(at.as_slice())?;
+    if !versions.is_empty()? {
+        let (from, to) = ([key, &[0; 8]].concat(), [key, &[0xFF; 8]].concat());
+        let range = from.as_slice()..=to.as_slice();
+        if erasing {
+            let first = |versions: &ByteTable<'_>| -> Stored<_> {
+                let first = versions.range(range.clone())?.next().transpose()?;
+                Ok(first.map(|(at, record)| (at.value().to_vec(), record.value().to_vec())))
+            };
+            while let Some((at, record)) = first(versions)? {
+                gone.extend(record::decode_record(&record, cover)?.besides());
+                versions.remove(at.as_slice())?;
+            }
+        } else if let Some((_, newest)) = versions.range(range)?.next_back().transpose()? {
+            held.extend(record::decode_record(newest.value(), cover)?.besides());
+            let mark = drop::mark(drop::VERSIONS, key);
+            marks.insert_discard(mark.as_slice(), &commit.to_le_bytes()[..])?;
         }
-    } else if let Some((_, newest)) = versions.range(range)?.next_back().transpose()? {
-        held.extend(record::decode_record(newest.value(), cover)?.besides());
-        let mark = drop::mark(drop::VERSIONS, key);
-        marks.insert_discard(mark.as_slice(), &commit.to_le_bytes()[..])?;
     }
     for kept in unheld(&gone, &held) {
         remove_slices(beside, kept, write)?;
@@ -232,69 +211,6 @@ pub(super) type ByteTable<'a> = redb::Table<'a, &'static [u8], &'static [u8]>;
 /// The hint of a disk refusal when a live reader holds back freed pages.
 pub(crate) const READERS: &str =
     "a reader on an older commit holds the freed space; end that reader or raise the disk limit";
-
-/// Tells a failure of the storage library or of a file as the engine tells it: as damage when
-/// stored data failed its check, and otherwise as a failure of `operation`, which is what the
-/// store was doing.
-pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Failed>) -> Error {
-    let path = folder.to_path_buf();
-    match error.into() {
-        Failed::Budget(error) => error,
-        Failed::Storage(redb::Error::Io(error))
-            if error
-                .get_ref()
-                .is_some_and(|e| e.is::<redb::FileSizeLimit>()) =>
-        {
-            let redb::FileSizeLimit(current_bytes, budget_limit_bytes) = *error
-                .get_ref()
-                .unwrap()
-                .downcast_ref::<redb::FileSizeLimit>()
-                .unwrap();
-            Error::DiskLimitExceeded {
-                operation,
-                current_bytes,
-                budget_limit_bytes,
-                hint: "raise or clear DISK_LIMIT, or let maintenance free pages",
-            }
-        }
-
-        Failed::Storage(redb::Error::Io(error))
-            if matches!(
-                error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::MemoryBudgetExceeded { .. })
-            ) =>
-        {
-            *error.into_inner().unwrap().downcast::<Error>().unwrap()
-        }
-        Failed::Storage(redb::Error::Corrupted(reason)) => Error::StoreCorrupted {
-            path,
-            reason: crate::types::excerpt(reason),
-        },
-        // A read that came back short, or bytes the storage library does not know as its own,
-        // are damage too.
-        Failed::Storage(redb::Error::Io(error))
-            if matches!(
-                error.kind(),
-                ErrorKind::UnexpectedEof | ErrorKind::InvalidData
-            ) =>
-        {
-            Error::StoreCorrupted {
-                path,
-                reason: crate::types::excerpt(error),
-            }
-        }
-        Failed::Storage(other) => Error::StoreIo {
-            operation,
-            path,
-            reason: crate::types::excerpt(other),
-        },
-    }
-}
-
-/// What a record that is not one the store wrote is told as: a failed check.
-pub(super) fn unsound() -> Failed {
-    redb::Error::Corrupted("a stored record is not one the store wrote".to_owned()).into()
-}
 
 fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
     Ok(numbers.get(key)?.map_or(0, |number| number.value()))
@@ -375,6 +291,13 @@ pub(crate) struct Moment {
     _roots: Option<(Reservation, Reservation)>,
 }
 
+// A walk over a span: forward it lends each pair, backward it is the library's range
+enum Walk {
+    Forward(LentRange<'static, &'static [u8], &'static [u8]>),
+    // Boxed: it is nearly three times a forward walk, and a walk is moved with each scan
+    Back(Box<OwnedRange<&'static [u8], &'static [u8]>>),
+}
+
 pub(super) enum Tables<'a> {
     Read(&'a ReadTransaction, (Reservation, Reservation)),
     Write(&'a redb::WriteTransaction, &'a Moment),
@@ -429,9 +352,8 @@ impl Moment {
 
     /// The writer's process has met no I/O failure and no purge has cut this moment off.
     fn valid(&self) -> Result<()> {
-        if let Some((_, data, _)) = &self._pin {
-            data.check_io_errors()
-                .map_err(|e| failed(&self.folder, "read", e))?;
+        if (self._pin.as_ref()).is_some_and(|(_, maps, ..)| maps.2.io.get().is_some()) {
+            return Err(failed(&self.folder, "read", redb::StorageError::PreviousIo));
         }
         if self
             ._pin
@@ -459,9 +381,15 @@ impl Moment {
         F: FnMut(&[u8], &[u8]) -> Stored<T>,
     {
         let folder = self.folder.clone();
-        let mut range = table
-            .range::<&[u8]>(stored(id, start).as_slice()..stored(id, end).as_slice())
-            .map_err(|error| failed(&folder, "read", error))?;
+        let (start, end) = (stored(id, start), stored(id, end));
+        let span = start.as_slice()..end.as_slice();
+        let mut walk = match back {
+            false => table.lent_range(span).map(Walk::Forward),
+            true => table
+                .range_owned(span)
+                .map(|range| Walk::Back(Box::new(range))),
+        }
+        .map_err(|error| failed(&folder, "read", error))?;
         Ok(std::iter::from_fn(move || {
             let mut take = |key: &[u8], record: &[u8]| {
                 let key = key
@@ -470,17 +398,20 @@ impl Moment {
                 read(key, record).map_err(|e| failed(&folder, "read", e))
             };
             let failed = |error| failed(&folder, "read", error);
-            Some(if back {
-                let (key, record) = match range.next_back()? {
-                    Ok(pair) => pair,
-                    Err(error) => return Some(Err(failed(error))),
-                };
-                take(key.value(), record.value())
-            } else {
-                let entry = range.next_lent().map_err(failed);
-                entry
-                    .transpose()?
-                    .and_then(|(key, record)| take(key, record))
+            Some(match &mut walk {
+                Walk::Back(range) => {
+                    let (key, record) = match range.next_back()? {
+                        Ok(pair) => pair,
+                        Err(error) => return Some(Err(failed(error))),
+                    };
+                    take(key.value(), record.value())
+                }
+                Walk::Forward(range) => {
+                    let entry = range.next_lent().map_err(failed);
+                    entry
+                        .transpose()?
+                        .and_then(|(key, record)| take(key, record))
+                }
             })
         }))
     }
@@ -651,6 +582,16 @@ impl Read for View {
         Ok(Box::new(kept))
     }
 
+    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
+        let found = || -> Stored<u64> {
+            let record = self.moment.counts.get(stored(count.0, &key.0).as_slice())?;
+            record.map_or(Ok(0), |record| {
+                counts::read(record.value()).ok_or_else(unsound)
+            })
+        };
+        found().map_err(|error| failed(self.folder(), "read", error))
+    }
+
     fn count(&self, table: TableId) -> Result<u64> {
         self.number(count_of(table.0))
     }
@@ -684,7 +625,7 @@ impl Read for View {
             &moment.vectors
         };
         let read = |error| self.mark(failed(&moment.folder, "read", error));
-        let records = table.range::<&[u8]>(start.as_slice()..end.as_slice());
+        let records = table.range(start.as_slice()..end.as_slice());
         let mut records = records.map_err(read)?;
         let mut key = Key(Vec::new());
         // The key and the value are lent by the storage library until the walk moves on.
@@ -734,7 +675,7 @@ impl View {
         }
         reservation.grow(kept.bytes)?;
         let mut stored = Vec::with_capacity(kept.bytes as usize);
-        let slices = m.beside.range::<u64>(places);
+        let slices = m.beside.range(places);
         for slice in slices.map_err(|error| failed(&m.folder, "read", error))? {
             let (_, slice) = slice.map_err(|error| failed(&m.folder, "read", error))?;
             stored.extend_from_slice(slice.value());
@@ -983,7 +924,7 @@ impl View {
             &m.versions,
         ];
         for (kind, table) in tables.into_iter().zip(at) {
-            let mut records = self.told(table.range::<&[u8]>(..))?;
+            let mut records = self.told(table.range(..))?;
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&OWED)) => Owed,
@@ -1047,15 +988,15 @@ impl View {
             Ok(())
         };
         self.pairs(&mut stage)?;
-        let mut beside = self.told(m.beside.range::<u64>(..))?;
+        let mut beside = self.told(m.beside.range(..))?;
         while let Some((k, v)) = self.told(beside.next_lent())? {
             stage(Slices, &k.to_le_bytes(), v)?;
         }
-        let mut schema = self.told(m.schema.range::<&str>(..))?;
+        let mut schema = self.told(m.schema.range(..))?;
         while let Some((k, v)) = self.told(schema.next_lent())? {
             stage(Schema, k.as_bytes(), v)?;
         }
-        for number in self.told(m.numbers.range::<u64>(..))? {
+        for number in self.told(m.numbers.range(..))? {
             let (k, v) = self.told(number)?;
             if k.value() != COMMIT {
                 stage(Numbers, &k.value().to_le_bytes(), &v.value().to_le_bytes())?;
@@ -1124,7 +1065,7 @@ impl View {
         each: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let m = &*self.moment;
-        let mut records = self.told(m.vectors.range::<&[u8]>(range))?;
+        let mut records = self.told(m.vectors.range(range))?;
         while let Some((key, value)) = self.told(records.next_lent())? {
             if !each(key, value)? {
                 break;
@@ -1216,7 +1157,9 @@ pub(super) fn write(
 }
 
 pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::WriteTransaction> {
-    let write = data.begin_write()?;
+    let mut write = data.begin_write()?;
+    // Under a disk limit a write that fits in the pages earlier commits freed takes them.
+    write.release_freed()?;
     {
         let mut numbers = write.open_table(NUMBERS)?;
         let newest = number(&numbers, COMMIT)?;

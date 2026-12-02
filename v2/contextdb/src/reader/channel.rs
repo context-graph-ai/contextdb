@@ -3,7 +3,7 @@ use super::ReadLimits;
 use crate::memory::{Budget, Reservation};
 use crate::system::locked;
 use crate::system::{self, Clock};
-use crate::types::{Error, MemoryLimit, Result};
+use crate::types::{Error, MemoryLimit, Result, StoreFormat};
 use std::cell::RefCell;
 use std::fs::{File, Permissions};
 use std::io::{Read, Write};
@@ -544,7 +544,26 @@ fn read_while_open(
         }
     })
 }
+/// A writer's refusal of an asker of another store format: nothing was changed, and the request
+/// goes from this writer's release.
+fn another_format(asker: &StoreFormat) -> Error {
+    let (this, id) = (StoreFormat::this(), crate::store::writer_id());
+    let reason = format!(
+        "the writer runs contextdb {} (store format {}, process {id}), and this contextdb {} \
+         uses format {}. Nothing was changed. Send the request from contextdb {}.",
+        this.release, this.number, asker.release, asker.number, this.release
+    );
+    Error::OwnerRefused { reason }
+}
+/// The first frame is the asker's store format line: an asker of another format is refused.
 fn handle(stream: &mut UnixStream, pool: &Pool) -> Result<Vec<u8>> {
+    let (line, _line) = read_while_open(stream, pool, 128)?;
+    let asker = String::from_utf8_lossy(&line).parse::<StoreFormat>();
+    let reason = "the request names no store format".into();
+    let asker = asker.map_err(|_| Error::OwnerRefused { reason })?;
+    if asker.number != StoreFormat::this().number {
+        return Err(another_format(&asker));
+    }
     let (namespace, _name) = read_while_open(stream, pool, u16::MAX.into())?;
     let (bytes, _held) = read_while_open(stream, pool, u32::MAX.into())?;
     if pool.cancel.is_cancelled() {
@@ -600,7 +619,9 @@ fn exchange(
         .map(|at| (at, &*clock));
     // A writer can refuse before reading our frames. A failed write must still read
     // its status: orderly closure is distinct from a connection with no reply.
-    let sent = write_frame(&mut stream, namespace.as_bytes(), wait)
+    let line = StoreFormat::this().to_string();
+    let sent = write_frame(&mut stream, line.as_bytes(), wait)
+        .and_then(|()| write_frame(&mut stream, namespace.as_bytes(), wait))
         .and_then(|()| write_frame(&mut stream, bytes, wait));
     if matches!(sent, Err(Error::QueryCanceled { .. })) {
         return sent.map(|()| Vec::new());

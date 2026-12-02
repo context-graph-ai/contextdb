@@ -238,6 +238,26 @@ pub(crate) fn wait_readable(
     Ok(fds[1].revents != 0)
 }
 
+/// Reserves the disk blocks of `amount` bytes of `file` from `start`; false where the file's
+/// system cannot.
+#[cfg(target_os = "linux")]
+pub(crate) fn reserve(
+    file: &std::fs::File,
+    start: libc::off_t,
+    amount: libc::off_t,
+) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: the file descriptor and the checked positive extent are valid.
+        match unsafe { libc::posix_fallocate(file.as_raw_fd(), start, amount) } {
+            0 => return Ok(true),
+            libc::EINTR => {}
+            libc::EINVAL | libc::EOPNOTSUPP => return Ok(false),
+            other => return Err(std::io::Error::from_raw_os_error(other)),
+        }
+    }
+}
+
 /// Removes `name` from the open `directory`, wherever that directory has since been moved.
 pub(crate) fn unlink_in(directory: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
