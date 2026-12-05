@@ -7,7 +7,7 @@
 
 use super::rules::{self, Count, RankPolicy};
 use super::{Catalog, Kind, RESERVED_PREFIXES, Table, VectorColumn, check, record, render};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::sql::ast::{AlterAction, EventDeclaration::*, Statement, VectorClauses};
 use crate::sql::plan::CreateTablePlan;
 use crate::sql::{self, Plan};
@@ -48,9 +48,9 @@ pub(super) fn declare(
     catalog: &Catalog,
     changes: &mut ChangeSet,
     now: i64,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<Declared> {
-    let mut declared = Declared::from(catalog.next(budget)?);
+    let mut declared = Declared::from(catalog.next(quota)?);
     let Some(name) = super::subject(plan) else {
         return Ok(declared);
     };
@@ -62,7 +62,7 @@ pub(super) fn declare(
             false => Err(Error::TableNotFound(name.clone())),
         };
     };
-    let _working = budget.reserve(64 * u64::from(old.stored), "altering a declaration")?;
+    let _working = quota.lease(64 * u64::from(old.stored), "altering a declaration")?;
     let table = match plan {
         Plan::AlterTable(alter) => {
             let action = &alter.action;
@@ -73,7 +73,7 @@ pub(super) fn declare(
                 changes,
                 now,
                 &mut declared,
-                budget,
+                quota,
             )?)
         }
         Plan::DropIndex(drop) => {
@@ -92,7 +92,7 @@ pub(super) fn declare(
             let without = |_: &mut CreateTablePlan, made: &mut Vec<(IndexDecl, IndexId)>| {
                 made.retain(|(index, _)| index.name != drop.name);
             };
-            Some(again(old, catalog, budget, without)?)
+            Some(again(old, catalog, quota, without)?)
         }
         _ => {
             if let Some(child) = catalog.children(old).find(|child| child.name != *name) {
@@ -144,17 +144,17 @@ pub(super) fn declare(
             declared.counts = kept;
             declared.counts.retain(|id| !before.contains(id));
             changes.put_schema(&Kind::Table.key(name), record::encode(&mut table))?;
-            let held = budget.reserve(table.heap, "a declaration")?;
-            declared.catalog.put(table.shaped(), held, budget)?;
+            let held = quota.lease(table.heap, "a declaration")?;
+            declared.catalog.put(table.shaped(), held, quota)?;
         }
         None => {
             changes.stage_drop(Dropped::Rows(old.id))?;
             changes.delete_schema(&Kind::Table.key(name))?;
-            declared.catalog.take(name, budget)?;
+            declared.catalog.take(name, quota)?;
             // Its triggers, its event types and the routes they feed go with it.
             for key in catalog.ids[&old.id].events.iter() {
                 changes.delete_schema(&key.0.key(&key.1))?;
-                declared.catalog.take_event(key, budget)?;
+                declared.catalog.take_event(key, quota)?;
             }
         }
     }
@@ -171,7 +171,7 @@ fn altered(
     changes: &mut ChangeSet,
     now: i64,
     declared: &mut Declared,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<Table> {
     let name = &old.name;
     let position = |column: &str| rules::position(name, &old.meta, column);
@@ -191,7 +191,7 @@ fn altered(
     };
     // The table declared again with one of its options changed.
     let option =
-        |set: &dyn Fn(&mut CreateTablePlan)| again(old, catalog, budget, |create, _| set(create));
+        |set: &dyn Fn(&mut CreateTablePlan)| again(old, catalog, quota, |create, _| set(create));
     // The table declared again with a clause of one of its VECTOR columns changed.
     let clause = |column: &str, set: &dyn Fn(&mut VectorClauses)| {
         vector(column)?;
@@ -219,7 +219,7 @@ fn altered(
             let add = |create: &mut CreateTablePlan, _: &mut Vec<(IndexDecl, IndexId)>| {
                 create.columns.push((**column).clone());
             };
-            let mut table = again(old, catalog, budget, add)?;
+            let mut table = again(old, catalog, quota, add)?;
             // What a row written before the column reads in it, worked out once, here.
             let added = table.meta.columns.last();
             let default = added.and_then(|c| Some((c, c.default.clone()?)));
@@ -233,7 +233,7 @@ fn altered(
         }
         AlterAction::DropColumn { column, cascade } => {
             let at = position(column)?;
-            held(old, column, at, catalog, budget)?;
+            held(old, column, at, catalog, quota)?;
             let mut routes = catalog.on(old.id, Kind::Route).map(|(e, _)| e);
             if let Some(Route(r)) = routes.find(|e| matches!(e, Route(r) if uses(r, column))) {
                 return Err(check::invalid(format!(
@@ -280,7 +280,7 @@ fn altered(
                 });
             }
             declared.dropped = stopping.map(|index| index.name.clone()).collect();
-            let table = again(old, catalog, budget, |create, made| {
+            let table = again(old, catalog, quota, |create, made| {
                 create.columns.retain(|c| c.name != *column);
                 create.unique_constraints.retain(|c| !c.contains(column));
                 create.foreign_keys.retain(|(c, _)| !c.contains(column));
@@ -292,7 +292,7 @@ fn altered(
         }
         AlterAction::RenameColumn { from, to } => {
             let at = position(from)?;
-            held(old, from, at, catalog, budget)?;
+            held(old, from, at, catalog, quota)?;
             if old.meta.columns.iter().any(|column| column.name == *to) {
                 return Err(check::invalid(format!(
                     "table '{name}' already has a column '{to}'; choose another name"
@@ -306,7 +306,7 @@ fn altered(
                     .map(|(_, heap)| *heap + size_of::<crate::sql::ast::EventDeclaration>() as u64)
                     .sum::<u64>();
             let _related =
-                budget.reserve(super::SCHEMA * related, "renaming dependent declarations")?;
+                quota.lease(super::SCHEMA * related, "renaming dependent declarations")?;
             let rename = |c: &mut String| {
                 let changed = c == from;
                 if changed {
@@ -362,8 +362,8 @@ fn altered(
                 if follow(&mut other) {
                     changes
                         .put_schema(&Kind::Table.key(&other.name), record::encode(&mut other))?;
-                    let held = budget.reserve(other.heap, "a declaration")?;
-                    declared.catalog.put(other, held, budget)?;
+                    let held = quota.lease(other.heap, "a declaration")?;
+                    declared.catalog.put(other, held, quota)?;
                 }
             }
             for (route, _) in catalog.on(old.id, Kind::Route) {
@@ -373,11 +373,11 @@ fn altered(
                     let route = Route(r);
                     let (record, heap) = record::encode_event(&route);
                     changes.put_schema(&Kind::Route.key(route.identity().1), record)?;
-                    let held = budget.reserve(heap, "a declaration")?;
-                    declared.catalog.put_event((route, heap), held, budget)?;
+                    let held = quota.lease(heap, "a declaration")?;
+                    declared.catalog.put_event((route, heap), held, quota)?;
                 }
             }
-            again(&table, catalog, budget, |_, _| {})
+            again(&table, catalog, quota, |_, _| {})
         }
         AlterAction::SetRetain(retain) => {
             option(&|create| create.options.retain = Some(retain.clone()))
@@ -464,7 +464,7 @@ fn engine(index: &IndexDecl) -> bool {
 fn again(
     old: &Table,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     edit: impl FnOnce(&mut CreateTablePlan, &mut Vec<(IndexDecl, IndexId)>),
 ) -> Result<Table> {
     // A kept count may be led by an index of CREATE INDEX, so the counts are settled after
@@ -474,7 +474,7 @@ fn again(
     bare.meta.indexes.retain(engine);
     let text = render::declaration(&bare);
     let text = text.trim_end().trim_end_matches(';');
-    let (statement, ..) = sql::parse(text, budget)?;
+    let (statement, ..) = sql::parse(text, quota)?;
     let Statement::CreateTable(mut create) = statement else {
         unreachable!("a table is printed back as a CREATE TABLE");
     };
@@ -489,7 +489,7 @@ fn again(
     edit(&mut create, &mut made);
     let kept_counts = create.options.kept_counts.take();
 
-    let mut table = check::new_table(&create, Some(catalog), budget)?;
+    let mut table = check::new_table(&create, Some(catalog), quota)?;
     table.id = old.id;
     for (index, id) in table.meta.indexes.iter().zip(&mut table.index_ids) {
         if let Some(at) = old
@@ -554,7 +554,7 @@ fn again(
 
 /// Refuses to drop or rename a column that something of its table is declared by: a VECTOR
 /// column's PARTITION_KEY, IMMUTABLE, the primary key, the shape of a DAG table, a rank policy.
-fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, budget: &Budget) -> Result<()> {
+fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, quota: &Quota) -> Result<()> {
     let (table, column) = (old.name.clone(), column.to_owned());
     let in_key = |vector: &&VectorColumn| vector.partition_key.contains(&column);
     if let Some(vector) = old.vectors.iter().find(in_key) {
@@ -582,7 +582,7 @@ fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, budget: &Budget
         )));
     }
     ranked(catalog, &table, |reader, policy| {
-        let read = rules::formula_reads(&policy.policy.formula, budget)?;
+        let read = rules::formula_reads(&policy.policy.formula, quota)?;
         let read = read.contains(&column);
         let own = reader.id == old.id
             && (read || reader.meta.columns[policy.anchor].name == column)

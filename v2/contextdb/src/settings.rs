@@ -63,7 +63,7 @@ use Kind::*;
 const START: u64 = 0.05f64.to_bits();
 const STOP: u64 = 0.02f64.to_bits();
 /// Each setting's statement, kind and default number. The byte limits have no default number:
-/// [`applied`] gives memory a share of the machine and the disk no ceiling.
+/// memory's default is a share of the machine, and the disk's is no ceiling.
 pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET MEMORY_LIMIT", Bytes, 0),
     ("SET DISK_LIMIT", Bytes, 0),
@@ -82,20 +82,6 @@ pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET STATEMENT_STATISTICS_LIMIT", Many, 1024),
     ("SET MAINTENANCE_POLL_INTERVAL", Seconds, 60_000),
 ];
-/// The value in force for `declared` at `at`, `None` for no ceiling; a default memory limit is
-/// the one above `floor`.
-pub(crate) fn applied(at: Setting, declared: Declared, floor: u64) -> Option<u64> {
-    match declared {
-        Declared::Value(n) => Some(n),
-        Declared::Unlimited => None,
-        Declared::Default => match at {
-            MemoryLimit => Some(crate::system::default_memory_limit(floor)),
-            DiskLimit => None,
-            _ => Some(at.default()),
-        },
-    }
-}
-
 impl From<Declared> for MemoryLimit {
     fn from(declared: Declared) -> Self {
         match declared {
@@ -114,16 +100,6 @@ impl From<MemoryLimit> for Declared {
             MemoryLimit::Bytes(bytes) => Declared::Value(bytes),
         }
     }
-}
-
-/// Decodes the stored persistent representation of a memory limit into a domain [`MemoryLimit`].
-pub(crate) fn decode_memory_limit(declared: Declared) -> MemoryLimit {
-    declared.into()
-}
-
-/// Encodes a domain [`MemoryLimit`] into its stored persistent representation.
-pub(crate) fn encode_memory_limit(limit: MemoryLimit) -> Declared {
-    limit.into()
 }
 pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
     Setting::ALL
@@ -179,7 +155,7 @@ impl std::str::FromStr for MemoryLimit {
         }
     }
 }
-/// Refuses `Bytes(u64::MAX)`, which a budget would read as no ceiling while sizing caches from it.
+/// Refuses `Bytes(u64::MAX)`, which a quota would read as no ceiling while sizing caches from it.
 /// `u64::MAX - 1` is a valid ceiling for a session; only a stored declaration refuses it (`check`).
 pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
     if limit == MemoryLimit::Bytes(u64::MAX) {

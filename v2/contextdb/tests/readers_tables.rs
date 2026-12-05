@@ -67,7 +67,7 @@ fn charged<T>(
     let ready = support::opening::reader_ready_limit(folder, 0);
     // A reader this tight may not even parse SHOW, whose refusal names the room it had.
     let room = |s: &ReadSession| match s.execute("SHOW MEMORY_LIMIT", &contextdb::params! {}) {
-        Err(contextdb::Error::MemoryBudgetExceeded {
+        Err(contextdb::Error::MemoryLimitExceeded {
             available_bytes, ..
         }) => available_bytes as usize,
         Ok(report) => {
@@ -98,7 +98,7 @@ fn charged<T>(
     };
     assert!(
         !attempt(ready + short),
-        "{what}: an answer one byte over the budget was admitted"
+        "{what}: an answer one byte over the limit was admitted"
     );
     assert!(
         attempt(ready + short + 1),

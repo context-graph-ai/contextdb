@@ -160,7 +160,7 @@ fn declared_table_refuses_oversized_text_and_still_reads_an_ordinary_one() {
     assert!(
         matches!(
             Database::declared_table(&huge),
-            Err(contextdb::Error::MemoryBudgetExceeded { .. })
+            Err(contextdb::Error::MemoryLimitExceeded { .. })
         ),
         "text of 8 MiB was parsed without the bounded parse refusal"
     );

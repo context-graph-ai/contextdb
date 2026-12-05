@@ -13,7 +13,7 @@ use super::plan::{self, Each, Given, Source};
 use super::rank::Rank;
 use super::table;
 use super::visible::{Reader, Visible};
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::{Table, VectorColumn};
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef, SortDirection};
@@ -129,7 +129,7 @@ pub(super) struct Search<'a> {
 }
 
 impl Source for Search<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let (table, vector, select, given) = (self.table, self.vector, self.select, self.given);
         let (ctx, at) = (&given.ctx, self.at);
         let (bound, rest) = bound(select, ctx);
@@ -139,11 +139,11 @@ impl Source for Search<'_> {
         let Some(near) = &self.near else {
             return Ok(());
         };
-        let reserve = || given.budget.reserve(0, "query");
+        let reserve = || given.quota.lease(0, "query");
         // The vector searched for is the plan's copy of the one bound or written, held as it runs.
         let _near = given
-            .budget
-            .reserve(size_of_val(near.as_slice()) as u64, "query")?;
+            .quota
+            .lease(size_of_val(near.as_slice()) as u64, "query")?;
         let (mut seeing, mut looking, mut kept) = (reserve()?, reserve()?, reserve()?);
         // A row is read for the filter, its vector, its state and what its rank reads.
         let (columns, states) = (&table.meta.columns, &table.rules.exclude_vector_states);
@@ -174,12 +174,12 @@ impl Source for Search<'_> {
         let shown = Visible::new(table, given.catalog, &admin, &mut shown)?;
         let shown = table::Source::new(table, None, ctx, given.read, shown).counted(given.examined);
         let shown = shown.reading(vec![false; columns.len()], &self.wanted);
-        let mut answer = |key: &Key, by: &Value, reservation: &mut Reservation| {
-            let Some((mut row, bytes)) = shown.row(key, reservation)? else {
+        let mut answer = |key: &Key, by: &Value, lease: &mut Lease| {
+            let Some((mut row, bytes)) = shown.row(key, lease)? else {
                 return Ok(true);
             };
             row.extend(plan::list(select).map(|_| by.clone()));
-            each(row, bytes, reservation)
+            each(row, bytes, lease)
         };
 
         let further = select.order_by.len() > 1;
@@ -219,7 +219,7 @@ impl Source for Search<'_> {
         let named =
             matches!(path.reach, table::Reach::Keys(_)) && mode != VectorSearchMode::Indexed;
         let walks = owned && !named;
-        let mut searching = given.budget.reserve(0, "query")?;
+        let mut searching = given.quota.lease(0, "query")?;
         let mut planned = Vec::new();
         if walks {
             planned = vector::plan(&nearest, given.read, &mut searching)?;
@@ -249,7 +249,7 @@ impl Source for Search<'_> {
         let ties = Cell::new(None);
         // Works a row's distance out from its stored vector and offers the row to the answer
         // by that distance, or by its rank; the vector part keeps the nearest itself.
-        let offer = |key: &Key, row: &[Value], kept: &mut Reservation, best: &mut Vec<_>| {
+        let offer = |key: &Key, row: &[Value], kept: &mut Lease, best: &mut Vec<_>| {
             let Some(distance) = measured(row) else {
                 return Ok(None);
             };
@@ -356,7 +356,7 @@ impl Source for Search<'_> {
         if further && tied && exact {
             asked.walk(path, &mut kept, |key, row, bytes, kept| {
                 kept.shrink(bytes);
-                measured(&row).map_or(Ok(true), |d| answer(&key, &Value::Float64(d), reservation))
+                measured(&row).map_or(Ok(true), |d| answer(&key, &Value::Float64(d), lease))
             })?;
             return Ok(());
         }
@@ -366,7 +366,7 @@ impl Source for Search<'_> {
         let within =
             |(by, _): &&(Value, Key)| cut.is_none_or(|(cut, _)| sort_order(cut, by).is_ge());
         for (by, key) in best.iter().take_while(within) {
-            if !answer(key, by, reservation)? {
+            if !answer(key, by, lease)? {
                 break;
             }
         }
@@ -515,7 +515,7 @@ pub(super) fn refusal(
 /// pair offered whose value is that of the `ties`-th, the cutoff, so that a later sort on
 /// other keys sees each of them as pgvector's does; only pairs beyond the cutoff are dropped.
 /// A key `best` holds is not offered again: the same row comes with the same value, so it is
-/// where the pair would go. What a pair holds is taken from `reservation` while it is held.
+/// where the pair would go. What a pair holds is taken from `lease` while it is held.
 /// The room `best` grows to is taken as it grows and kept until `best` is dropped, since a
 /// pair let go leaves that room allocated. Pairs held for ties are let go by [`let_go`] when
 /// ties are no longer held.
@@ -523,7 +523,7 @@ pub(super) fn keep(
     best: &mut Vec<(Value, Key)>,
     (most, ties): (usize, Option<usize>),
     (value, key): (Value, &Key),
-    reservation: &mut Reservation,
+    lease: &mut Lease,
 ) -> Result<()> {
     let bytes = |key: &Key| key.as_bytes().len() as u64;
     let before = |(held, by): &(_, Key)| sort_order(held, &value).then(by.cmp(key)).is_lt();
@@ -531,44 +531,40 @@ pub(super) fn keep(
         let cutoff = ties.and_then(|ties| best.get(ties.checked_sub(1)?));
         cutoff.is_none_or(|(held, _)| sort_order(held, value).is_lt())
     };
-    let trim = |best: &mut Vec<(Value, Key)>, reservation: &mut Reservation| {
+    let trim = |best: &mut Vec<(Value, Key)>, lease: &mut Lease| {
         while best.len() > most
             && beyond(best, &best[best.len() - 1].0)
             && let Some((_, out)) = best.pop()
         {
-            reservation.shrink(bytes(&out));
+            lease.shrink(bytes(&out));
         }
     };
     let at = best.partition_point(before);
     if at >= most && beyond(best, &value) || best.get(at).is_some_and(|(_, held)| held == key) {
         return Ok(());
     }
-    reservation.room(best, usize::MAX)?;
-    reservation.grow(bytes(key))?;
+    lease.room(best, usize::MAX)?;
+    lease.grow(bytes(key))?;
     best.insert(at, (value, key.clone()));
-    trim(best, reservation);
+    trim(best, lease);
     Ok(())
 }
 
 /// Lets go, at once, of the pairs `best` holds past its `most` when ties stop being held, and of
 /// the room they grew it to: a list just large enough for what is left, taken first, replaces
 /// it, so that nothing read after is charged beside room no pair uses.
-pub(super) fn let_go(
-    best: &mut Vec<(Value, Key)>,
-    most: usize,
-    reservation: &mut Reservation,
-) -> Result<()> {
+pub(super) fn let_go(best: &mut Vec<(Value, Key)>, most: usize, lease: &mut Lease) -> Result<()> {
     let past = most.min(best.len());
     for (_, out) in best.drain(past..) {
-        reservation.shrink(out.as_bytes().len() as u64);
+        lease.shrink(out.as_bytes().len() as u64);
     }
     if best.capacity() > best.len() {
         let slot = size_of::<(Value, Key)>();
-        reservation.grow((best.len() * slot) as u64)?;
+        lease.grow((best.len() * slot) as u64)?;
         let mut fresh = Vec::with_capacity(best.len());
         fresh.append(best);
         let large = std::mem::replace(best, fresh).capacity();
-        reservation.shrink((large * slot) as u64);
+        lease.shrink((large * slot) as u64);
     }
     Ok(())
 }
@@ -583,7 +579,7 @@ pub(super) struct Scope<'a> {
     pub(super) ctx: EvalContext<'a>,
     reader: &'a Reader,
     /// What the keys of the partitions the filter names hold.
-    held: RefCell<Reservation>,
+    held: RefCell<Lease>,
     /// Each `$name` beside a key column that nothing is bound to, as it is met; its column is
     /// left open. A search refuses such a name before it asks; `explain` binds nothing, lists
     /// every partition and names the last.
@@ -611,7 +607,7 @@ impl<'a> Scope<'a> {
             key: key.collect(),
             ctx: given.ctx,
             reader: given.reader,
-            held: RefCell::new(given.budget.reserve(0, "partition tuples").unwrap()),
+            held: RefCell::new(given.quota.lease(0, "partition tuples").unwrap()),
             unbound: RefCell::default(),
             lists: RefCell::default(),
         }

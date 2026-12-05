@@ -195,7 +195,7 @@ fn statement_work_totals_include_hidden_reads_and_vector_distances() {
     assert_eq!(write, (3, 3), "a write counts its subquery's vectors");
 }
 
-// A cold 8 MiB cache at both sizes; raising the statement budget leaves that cache unchanged.
+// A cold 8 MiB cache at both sizes; raising the statement's work limit leaves that cache unchanged.
 fn read_fixture(
     name: &str,
     rows: i64,

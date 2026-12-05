@@ -11,7 +11,7 @@ pub(super) type Stored<T> = std::result::Result<T, Failed>;
 #[derive(Debug)]
 pub(super) enum Failed {
     Storage(redb::Error),
-    Budget(Error),
+    Quota(Error),
 }
 macro_rules! storage_errors {
     ($($error:ty),*) => {$(impl From<$error> for Failed {
@@ -30,7 +30,7 @@ storage_errors!(
 );
 impl From<Error> for Failed {
     fn from(error: Error) -> Self {
-        Self::Budget(error)
+        Self::Quota(error)
     }
 }
 
@@ -40,13 +40,13 @@ impl From<Error> for Failed {
 pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Failed>) -> Error {
     let path = folder.to_path_buf();
     match error.into() {
-        Failed::Budget(error) => error,
+        Failed::Quota(error) => error,
         Failed::Storage(redb::Error::Io(error))
             if error
                 .get_ref()
                 .is_some_and(|e| e.is::<redb::FileSizeLimit>()) =>
         {
-            let redb::FileSizeLimit(current_bytes, budget_limit_bytes) = *error
+            let redb::FileSizeLimit(current_bytes, limit_bytes) = *error
                 .get_ref()
                 .unwrap()
                 .downcast_ref::<redb::FileSizeLimit>()
@@ -54,7 +54,7 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
             Error::DiskLimitExceeded {
                 operation,
                 current_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint: "raise or clear DISK_LIMIT, or let maintenance free pages",
             }
         }
@@ -62,7 +62,7 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
         Failed::Storage(redb::Error::Io(error))
             if matches!(
                 error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::MemoryBudgetExceeded { .. })
+                Some(Error::MemoryLimitExceeded { .. })
             ) =>
         {
             *error.into_inner().unwrap().downcast::<Error>().unwrap()

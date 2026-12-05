@@ -17,13 +17,13 @@ impl Drop for Host {
 }
 
 /// A durable commit's summary. Receivers retain its memory charge until the event is dropped.
-/// Its private reservation keeps queued bytes charged; instances come from subscriptions.
+/// Its private lease keeps queued bytes charged; instances come from subscriptions.
 #[derive(Clone)]
 pub struct CommitEvent {
     pub source: CommitSource,
     pub lsn: TxId,
     pub row_count: usize,
-    tables_changed: Option<Arc<(Box<[String]>, Reservation)>>,
+    tables_changed: Option<Arc<(Box<[String]>, Lease)>>,
 }
 impl CommitEvent {
     /// The names of the tables the commit changed, in name order.
@@ -59,7 +59,7 @@ pub struct SubscriptionMetrics {
     pub events_sent: u64,
     pub events_dropped: u64,
 }
-pub(crate) type Sent = (Vec<(SyncSender<CommitEvent>, Reservation)>, u64, u64);
+pub(crate) type Sent = (Vec<(SyncSender<CommitEvent>, Lease)>, u64, u64);
 #[derive(Default)]
 pub(crate) struct Subscribers(pub(super) Mutex<Sent>);
 impl Open {

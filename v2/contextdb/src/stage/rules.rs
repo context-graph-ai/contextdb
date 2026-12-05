@@ -144,7 +144,7 @@ impl Rules<'_> {
         let mut needed = vec![false; table.meta.columns.len()];
         needed[at[1]] = true;
         let reader = Reader::admin();
-        let mut reserved = given.budget.reserve(0, "query")?;
+        let mut reserved = given.quota.lease(0, "query")?;
         let (mut reached, mut leave) = (BTreeSet::new(), vec![to]);
         while let Some(node) = leave.pop() {
             if node == from {
@@ -157,7 +157,7 @@ impl Rules<'_> {
             let asked = self.asked(Some(&filter), &bound, &[], &needed, &reader);
             let mut after = None;
             while let Some((edges, _held)) =
-                query::rows_for_write(&asked, Some(&mut after), given.catalog, read, given.budget)?
+                query::rows_for_write(&asked, Some(&mut after), given.catalog, read, given.quota)?
             {
                 for (_, cells) in &edges {
                     if let Cell::Here(Value::Uuid(next)) = cells[at[1]]

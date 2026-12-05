@@ -90,7 +90,7 @@ fn vector_search_ends_complete_or_refused() {
                 }
                 // A statement refused for room to read its text has no form to keep a line for:
                 // that refusal finds the whole of the limit free; planning's copy finds the text held (M5).
-                Err(Error::MemoryBudgetExceeded {
+                Err(Error::MemoryLimitExceeded {
                     available_bytes, ..
                 }) => (false, before, available_bytes as usize != limit - before),
                 Err(other) => panic!("{state}: {sql}\nwas refused as {other:?}"),
@@ -121,7 +121,7 @@ fn vector_search_ends_complete_or_refused() {
         let reader = support::open_reader(&folder, Some(smallest));
         drop(reader.table_names().expect("admit the reader catalog"));
         match reader.execute("SHOW MEMORY_LIMIT", &params! {}) {
-            Err(Error::MemoryBudgetExceeded {
+            Err(Error::MemoryLimitExceeded {
                 requested_bytes,
                 available_bytes,
                 ..
@@ -178,7 +178,7 @@ fn vector_search_ends_complete_or_refused() {
     let db = support::open_limited(&folder, opening + 64 * KIB);
     let before = support::used(&db);
     match db.run_maintenance_cycle() {
-        Err(Error::MemoryBudgetExceeded { .. }) => {}
+        Err(Error::MemoryLimitExceeded { .. }) => {}
         other => panic!("a cycle with 64 KiB to work in got {other:?}"),
     }
     assert_eq!(
@@ -453,7 +453,7 @@ fn refused_below_the_cache(refused: contextdb::Result<()>, asked: usize, smalles
     };
     let sentence = error.to_string();
     match error {
-        Error::MemoryBudgetExceeded { operation, .. } => {
+        Error::MemoryLimitExceeded { operation, .. } => {
             assert_eq!(operation, "set_limit", "{sentence}");
         }
         other => panic!("a limit of {asked} bytes was refused as {other:?}"),
@@ -574,17 +574,17 @@ fn a_limit_below_the_sessions_cache_is_refused_and_one_above_it_is_taken() {
         ),
     ];
     for (how, refusal) in refusals {
-        let Some(Error::MemoryBudgetExceeded {
+        let Some(Error::MemoryLimitExceeded {
             requested_bytes,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         }) = refusal
         else {
             panic!("an open for {how} under 1 MiB was not a memory refusal: {refusal:?}");
         };
         assert!(
-            budget_limit_bytes == MIB as u64 && requested_bytes > MIB as u64,
-            "an open for {how}: the refusal names the limit ({budget_limit_bytes}) and the \
+            limit_bytes == MIB as u64 && requested_bytes > MIB as u64,
+            "an open for {how}: the refusal names the limit ({limit_bytes}) and the \
              bytes the session needs ({requested_bytes}), which are more than the limit"
         );
     }
@@ -603,13 +603,13 @@ fn a_limit_of_64_mib_is_taken_in_a_store_opened_with_no_limit() {
     // Refused by the memory limit, which the refusal names as 64 MiB.
     let over_64_mib =
         |refused: contextdb::Result<contextdb::QueryResult>, state: &str| match refused {
-            Err(Error::MemoryBudgetExceeded {
+            Err(Error::MemoryLimitExceeded {
                 requested_bytes,
                 available_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 ..
             }) => {
-                assert_eq!(budget_limit_bytes, 64 * MIB as u64, "{state}");
+                assert_eq!(limit_bytes, 64 * MIB as u64, "{state}");
                 assert!(requested_bytes > available_bytes, "{state}");
             }
             Err(other) => panic!("{state}: refused as {other:?}"),
@@ -823,13 +823,13 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
     let db = support::open_limited(&folder, short);
     let (set_aside, position) = (support::used(&db), support::watermark(&db));
     match db.run_maintenance_cycle() {
-        Err(Error::MemoryBudgetExceeded {
+        Err(Error::MemoryLimitExceeded {
             operation,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         }) => {
             assert_eq!(operation, "maintenance");
-            assert_eq!(budget_limit_bytes, short as u64);
+            assert_eq!(limit_bytes, short as u64);
         }
         other => panic!("a cycle with half a block of room got {other:?}"),
     }
@@ -1021,7 +1021,7 @@ fn a_commit_with_no_room_for_its_vector_records_changes_nothing() {
                 committed = true;
                 break;
             }
-            Err(Error::MemoryBudgetExceeded { .. }) => {
+            Err(Error::MemoryLimitExceeded { .. }) => {
                 let state = format!("refused under {limit} bytes");
                 assert!(
                     support::rows(&db, rows) == untouched.0,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::build::{self, Build, Phase};
 use super::directory::Partition;
 use super::ivf::{Ivf, LEVELS};
-use crate::memory::Reservation as Held;
+use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
 use crate::types::{Error, Result, Value};
@@ -291,7 +291,7 @@ pub(crate) fn verify_record(
     owners: &Owners,
     record: VectorRecord<'_>,
     bytes: &[u8],
-    cover: &mut crate::memory::Passing,
+    cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
     use super::{directory, directory::kept, pack};
     use VectorRecord::*;

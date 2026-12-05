@@ -12,7 +12,7 @@ use super::row_overhead;
 use super::subquery::Named;
 use super::table::{self, as_key};
 use super::visible::Visible;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::BinOp;
 use crate::sql::plan::{FromItem, SelectPlan, SortKey};
@@ -49,7 +49,7 @@ pub(super) struct Held<'c> {
     /// applies before the join.
     filters: Vec<Option<Expr>>,
     /// For each relation, what the reader's filter of its table holds.
-    seeing: Vec<Reservation>,
+    seeing: Vec<Lease>,
     /// Of each column of a joined row: whether a part of WHERE its table source applies reads
     /// it, and whether the statement reads it above the sources.
     read: (Vec<bool>, Vec<bool>),
@@ -91,7 +91,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
         };
         let bytes = |c: &ColumnDef| c.name.len() as u64 + 32;
         let names = columns.iter().map(bytes).sum::<u64>();
-        seeing.push(given.budget.reserve(heap + names, "query")?);
+        seeing.push(given.quota.lease(heap + names, "query")?);
         relations.push(Relation {
             qualifier,
             columns,
@@ -291,19 +291,17 @@ enum Side<'a> {
 }
 
 impl Source for Side<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         match self {
-            Side::Joined(join) => join.rows(reservation, each),
+            Side::Joined(join) => join.rows(lease, each),
             Side::Table(table) => {
                 // A joined table is read as a list: a row it hides is left out, named or not.
                 let mut path = table.choose(&[], &[])?;
                 path.one = false;
-                table.walk(&path, reservation, |_, row, bytes, reservation| {
-                    each(row, bytes, reservation)
-                })
+                table.walk(&path, lease, |_, row, bytes, lease| each(row, bytes, lease))
             }
             Side::Named(named, given, bound, depth) => {
-                named.rows(given, *bound, *depth, reservation, each)
+                named.rows(given, *bound, *depth, lease, each)
             }
         }
     }
@@ -330,7 +328,7 @@ struct Join<'a> {
 }
 
 impl Source for Join<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         // How many leading columns the right table's own filter gives its best path. A path
         // serves the join when a left row's values give it more, or its whole key; the right
         // side is held only when no path would.
@@ -345,80 +343,74 @@ impl Source for Join<'_> {
         };
         let mut kept: Option<Vec<Vec<Value>>> = None;
         let mut held = 0;
-        self.left
-            .rows(reservation, &mut |left, took, reservation| {
-                let (matched, mut more) = (Cell::new(false), true);
-                let mut pair =
-                    |right: &[Value], on: Option<&Expr>, reservation: &mut Reservation| {
-                        let values = left.iter().chain(right);
-                        let bytes = row_overhead(left.len() + right.len())
-                            + values.map(heap_bytes).sum::<u64>();
-                        reservation.grow(bytes)?;
-                        let row = if self.swapped {
-                            [right, left.as_slice()]
-                        } else {
-                            [left.as_slice(), right]
-                        }
-                        .concat();
-                        if let Some(on) = on
-                            && *eval(on, &self.scope, &row, self.ctx)? != Value::Bool(true)
-                        {
-                            reservation.shrink(bytes);
-                            return Ok(true);
-                        }
-                        matched.set(true);
-                        each(row, bytes, reservation)
+        self.left.rows(lease, &mut |left, took, lease| {
+            let (matched, mut more) = (Cell::new(false), true);
+            let mut pair = |right: &[Value], on: Option<&Expr>, lease: &mut Lease| {
+                let values = left.iter().chain(right);
+                let bytes =
+                    row_overhead(left.len() + right.len()) + values.map(heap_bytes).sum::<u64>();
+                lease.grow(bytes)?;
+                let row = if self.swapped {
+                    [right, left.as_slice()]
+                } else {
+                    [left.as_slice(), right]
+                }
+                .concat();
+                if let Some(on) = on
+                    && *eval(on, &self.scope, &row, self.ctx)? != Value::Bool(true)
+                {
+                    lease.shrink(bytes);
+                    return Ok(true);
+                }
+                matched.set(true);
+                each(row, bytes, lease)
+            };
+            let given: Vec<(usize, Option<&Value>)> = (self.pins.iter())
+                .map(|&(column, at)| (column, Some(&left[at])))
+                .collect();
+            // Nothing equals NULL: such a left row has no partner, and reads none.
+            if given.iter().all(|(_, value)| *value != Some(&Value::Null)) {
+                if let Some((table, own)) = served {
+                    let mut paired = |right: Vec<Value>, bytes, lease: &mut Lease| {
+                        more = pair(&right, self.on, lease)?;
+                        lease.shrink(bytes);
+                        Ok(more)
                     };
-                let given: Vec<(usize, Option<&Value>)> = (self.pins.iter())
-                    .map(|&(column, at)| (column, Some(&left[at])))
-                    .collect();
-                // Nothing equals NULL: such a left row has no partner, and reads none.
-                if given.iter().all(|(_, value)| *value != Some(&Value::Null)) {
-                    if let Some((table, own)) = served {
-                        let mut paired =
-                            |right: Vec<Value>, bytes, reservation: &mut Reservation| {
-                                more = pair(&right, self.on, reservation)?;
-                                reservation.shrink(bytes);
-                                Ok(more)
-                            };
-                        // A value no path takes reads the right side through, holding none of it.
-                        let mut path = table.given(&given, &[], &[])?;
-                        path.one = false;
-                        match path.serves(own) {
-                            true => {
-                                table.walk(&path, reservation, |_, right, bytes, reservation| {
-                                    paired(right, bytes, reservation)
-                                })?
-                            }
-                            false => self.right.rows(reservation, &mut paired)?,
-                        }
-                    } else {
-                        if kept.is_none() {
-                            let mut rows = Vec::new();
-                            self.right
-                                .rows(reservation, &mut |row, bytes, reservation| {
-                                    reservation.room(&mut rows, usize::MAX)?;
-                                    held += bytes;
-                                    rows.push(row);
-                                    Ok(true)
-                                })?;
-                            kept = Some(rows);
-                        }
-                        for right in kept.iter().flatten() {
-                            more = pair(right, self.on, reservation)?;
-                            if !more {
-                                break;
-                            }
+                    // A value no path takes reads the right side through, holding none of it.
+                    let mut path = table.given(&given, &[], &[])?;
+                    path.one = false;
+                    match path.serves(own) {
+                        true => table.walk(&path, lease, |_, right, bytes, lease| {
+                            paired(right, bytes, lease)
+                        })?,
+                        false => self.right.rows(lease, &mut paired)?,
+                    }
+                } else {
+                    if kept.is_none() {
+                        let mut rows = Vec::new();
+                        self.right.rows(lease, &mut |row, bytes, lease| {
+                            lease.room(&mut rows, usize::MAX)?;
+                            held += bytes;
+                            rows.push(row);
+                            Ok(true)
+                        })?;
+                        kept = Some(rows);
+                    }
+                    for right in kept.iter().flatten() {
+                        more = pair(right, self.on, lease)?;
+                        if !more {
+                            break;
                         }
                     }
                 }
-                if self.outer && !matched.get() {
-                    more = pair(&vec![Value::Null; self.width], None, reservation)?;
-                }
-                reservation.shrink(took);
-                Ok(more)
-            })?;
-        reservation.shrink(held);
+            }
+            if self.outer && !matched.get() {
+                more = pair(&vec![Value::Null; self.width], None, lease)?;
+            }
+            lease.shrink(took);
+            Ok(more)
+        })?;
+        lease.shrink(held);
         Ok(())
     }
 }
@@ -432,7 +424,7 @@ pub(super) struct Firsts<'c> {
     wanted: Vec<bool>,
     /// For each partition asked for: the SELECT's filter with the partition's value, how
     /// many of its rows are asked for, and what the reader's filter of its source holds.
-    parts: Vec<(Expr, usize, Reservation)>,
+    parts: Vec<(Expr, usize, Lease)>,
 }
 
 /// For the SELECT of a WITH name that numbers the rows of one stored table in partitions of
@@ -533,7 +525,7 @@ pub(super) fn firsts<'c>(
     let width = 32 * table.meta.columns.len() + 3 * size_of::<Expr>() + named;
     let parts = asked.into_iter().map(|(_, value, most)| {
         let copy = width as u64 + copied(value) + inner.map_or(0, copied);
-        let held = given.budget.reserve(copy, "query")?;
+        let held = given.quota.lease(copy, "query")?;
         // The partition's value first: it is the one value the path reads the column at, as
         // a list, so that it names no row the SELECT's own filter does not.
         let mut filter = Expr::InList {
@@ -613,19 +605,19 @@ pub(super) struct Parts<'a>(
 );
 
 impl Source for Parts<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let mut more = true;
         for part in &self.0 {
             if !more {
                 break;
             }
-            part.rows(reservation, &mut |mut row, bytes, reservation| {
+            part.rows(lease, &mut |mut row, bytes, lease| {
                 for (value, column) in row.iter_mut().zip(self.1) {
                     if let (Value::Int64(whole), ColumnType::Real) = (&*value, column.column_type) {
                         *value = Value::Float64(*whole as f64);
                     }
                 }
-                more = each(row, bytes, reservation)?;
+                more = each(row, bytes, lease)?;
                 Ok(more)
             })?;
         }

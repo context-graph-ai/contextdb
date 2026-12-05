@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{Push, Work};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::sql::ast::Show;
 use crate::system::locked;
 use crate::types::{Result, Value};
@@ -21,18 +21,13 @@ const KEPT_TEXT: usize = 2048;
 pub(crate) struct Statements {
     lines: Mutex<HashMap<u64, Line>>,
     pub(crate) limit: AtomicU64,
-    budget: Budget,
+    quota: Quota,
 }
 
 /// One form: its text; its calls, then its rows, rows examined and distance evaluations in all
 /// and the most of each in one run; the index its latest run left unused, with why; and the
 /// line's charge.
-type Line = (
-    Box<str>,
-    [u64; 7],
-    Option<(String, &'static str)>,
-    Reservation,
-);
+type Line = (Box<str>, [u64; 7], Option<(String, &'static str)>, Lease);
 
 /// Drops the least called forms until no more than `room` are left.
 fn evict(lines: &mut HashMap<u64, Line>, room: usize) {
@@ -44,14 +39,14 @@ fn evict(lines: &mut HashMap<u64, Line>, room: usize) {
 }
 
 impl Statements {
-    pub(crate) fn new(budget: &Budget, limit: Option<u64>) -> Self {
+    pub(crate) fn new(quota: &Quota, limit: Option<u64>) -> Self {
         let limit =
             AtomicU64::new(limit.unwrap_or(crate::settings::StatementStatisticsLimit.default()));
-        let (lines, budget) = (Mutex::default(), budget.clone());
+        let (lines, quota) = (Mutex::default(), quota.clone());
         Self {
             lines,
             limit,
-            budget,
+            quota,
         }
     }
 
@@ -90,7 +85,7 @@ impl Statements {
             let end = (0..=form.len().min(KEPT_TEXT)).rfind(|&at| form.is_char_boundary(at));
             let text: Box<str> = form[..end.unwrap_or(0)].into();
             let bytes = (size_of::<Line>() + text.len()) as u64;
-            let held = self.budget.reserve(bytes, "statement statistics");
+            let held = self.quota.lease(bytes, "statement statistics");
             let (Ok(held), true) = (held, limit > 0) else {
                 return;
             };

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
 use crate::types::Result;
@@ -198,13 +198,13 @@ pub(super) const HELD: u64 = 2 * size_of::<(Key, Partition)>() as u64;
 /// The partitions a search covers: those whose key tuple begins with one of `scope`, or every
 /// partition of the column when `scope` is empty. Each comes once with its key tuple, in the
 /// order of the numbers, whatever the order of `scope`. A tuple no row has a vector under
-/// selects nothing. [`HELD`] bytes and those of its key tuple are taken from `reservation` for
+/// selects nothing. [`HELD`] bytes and those of its key tuple are taken from `lease` for
 /// each before it is kept; the caller gives them back when it lets the list go.
 pub(super) fn selected(
     read: &dyn Read,
     column: &VectorColumn,
     scope: &[Key],
-    reservation: &mut Reservation,
+    lease: &mut Lease,
 ) -> Result<Vec<(Key, Partition)>> {
     // Every key tuple begins with the key of no values.
     let every = [Key::from_values(&[], &[])?];
@@ -219,7 +219,7 @@ pub(super) fn selected(
                 {
                     let partition = Partition::read(read, column, tuple, entry)?;
                     if let Entry::Vacant(place) = found.entry(partition.number) {
-                        reservation.grow(HELD + tuple.as_bytes().len() as u64)?;
+                        lease.grow(HELD + tuple.as_bytes().len() as u64)?;
                         place.insert((tuple.clone(), partition));
                     }
                     Ok(true)
@@ -241,7 +241,7 @@ pub(super) fn hold(
     (vector, p): (VectorId, &Partition),
     key: &Key,
     at: Option<[u32; 3]>,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<()> {
     let record = VectorRecord::Slot(vector, p.number, key);
     let live = |held: &&[u8]| {

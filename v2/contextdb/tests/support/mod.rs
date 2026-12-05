@@ -243,7 +243,7 @@ pub fn statement_text_bytes(sql: &str) -> usize {
         open_reader(&folder, Some(used))
     });
     match reader.execute(sql, &params! {}) {
-        Err(Error::MemoryBudgetExceeded {
+        Err(Error::MemoryLimitExceeded {
             operation: "SQL parsing",
             requested_bytes,
             ..

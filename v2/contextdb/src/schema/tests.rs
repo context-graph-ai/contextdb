@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{Catalog, Table, render};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::store::{ChangeSet, Store};
-use crate::types::{Error, Result};
+use crate::types::{Ceiling, Error, Result};
 use crate::{Database, DatabaseOpenOptions};
 
 /// An empty folder for one test's store.
@@ -43,11 +43,11 @@ fn declare(folder: &Path, statements: &[&str]) {
 
 /// The tables of the store in a folder, as `schema` reads them from its newest commit.
 fn load(folder: &Path) -> Result<Catalog> {
-    let budget = Budget::new(None).expect("a budget");
-    let store = Store::open_for_writing(folder, &budget, &DatabaseOpenOptions::default())
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
         .expect("open the store");
     let view = store.view().expect("the newest commit");
-    Catalog::load(&view, &budget)
+    Catalog::load(&view, &quota)
 }
 
 /// One table of the store in a folder.
@@ -85,8 +85,8 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
             "CREATE INDEX z_by_owner ON z_rules ((doc -> 'owner'))",
         ],
     );
-    let budget = Budget::new(None).expect("a budget");
-    let store = Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default())
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
         .expect("open the store");
     // The records come in the order of their tables' names.
     let record = {
@@ -105,10 +105,10 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
     assert!(record.len() > 200, "a record of {} bytes", record.len());
     // What `schema` reads once the store alone has written this record for `z_rules`.
     let load_with = |record: Vec<u8>| {
-        let mut changes = ChangeSet::new(store.view().expect("a view"), &budget).expect("begin");
+        let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
         changes.put_schema("z_rules", record).expect("stage");
         store.commit(changes).expect("commit the record");
-        Catalog::load(&store.view().expect("the newest commit"), &budget)
+        Catalog::load(&store.view().expect("the newest commit"), &quota)
     };
     let byte = |at: usize, to: u8| [&record[..at], &[to], &record[at + 1..]].concat();
     // The one place `from` stands in the record, its last byte made `to`.
@@ -218,10 +218,8 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
     }
     let view = store.view().unwrap();
     for bytes in [&[1, 255][..], &[0, 1][..]] {
-        let mut held = budget
-            .reserve(0, "schema damage fixture")
-            .expect("a reservation");
-        let mut cover = budget.passing("schema damage fixture").expect("a cover");
+        let mut held = quota.lease(0, "schema damage fixture").expect("a lease");
+        let mut cover = quota.peak_lease("schema damage fixture").expect("a cover");
         let decoded = super::record::decode_event(bytes, &view, &mut held, &mut cover);
         assert!(matches!(decoded, Err(Error::StoreCorrupted { .. })));
     }
@@ -313,18 +311,18 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
         Left(id, 1, &row),
         Slot(id, 1, &row),
     ];
-    let budget = Budget::new(None).expect("a budget");
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     {
-        let store = Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default())
+        let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
             .expect("open the store");
-        let mut changes = ChangeSet::new(store.view().expect("a view"), &budget).expect("begin");
+        let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
         for record in &records[1..] {
             changes.put_vector(*record, vec![0; 8]).expect("stage");
         }
         store.commit(changes).expect("commit the records");
     }
     declare(&folder, &["ALTER TABLE t DROP COLUMN v"]);
-    let store = Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default())
+    let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
         .expect("open the store");
     let view = store.view().expect("the newest commit");
     let mut left = Vec::new();

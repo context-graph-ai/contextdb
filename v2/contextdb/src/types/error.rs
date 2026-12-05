@@ -175,7 +175,7 @@ pub enum Error {
     DiskLimitExceeded {
         operation: &'static str,
         current_bytes: u64,
-        budget_limit_bytes: u64,
+        limit_bytes: u64,
         hint: &'static str,
     },
     /// Memory that grows with data would have passed the declared memory limit. Nothing was
@@ -185,14 +185,14 @@ pub enum Error {
     ///
     /// `operation` says what was being done, `requested_bytes` what it asked for,
     /// `available_bytes` what was free (or the rejected new limit for a `set_limit`
-    /// refusal), and `budget_limit_bytes` the limit, all in bytes. `subsystem` identifies
-    /// the budgeted part; `hint` is human-readable recovery advice, not a stable code.
-    MemoryBudgetExceeded {
+    /// refusal), and `limit_bytes` the limit, all in bytes. `subsystem` identifies
+    /// the part that asked; `hint` is human-readable recovery advice, not a stable code.
+    MemoryLimitExceeded {
         subsystem: &'static str,
         operation: &'static str,
         requested_bytes: u64,
         available_bytes: u64,
-        budget_limit_bytes: u64,
+        limit_bytes: u64,
         hint: &'static str,
     },
     /// A vector written into a VECTOR column, or the vector of a search, holds a number that
@@ -547,23 +547,23 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
             Error::DiskLimitExceeded {
                 operation,
                 current_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint,
             } => write!(
                 f,
-                "disk limit reached during {operation}: the file holds {current_bytes} bytes under the {budget_limit_bytes}-byte limit. {hint}"
+                "disk limit reached during {operation}: the file holds {current_bytes} bytes under the {limit_bytes}-byte limit. {hint}"
             ),
-            Error::MemoryBudgetExceeded {
+            Error::MemoryLimitExceeded {
                 operation,
                 requested_bytes,
                 available_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint,
                 ..
             } => write!(
                 f,
                 "memory limit reached during {operation}: {requested_bytes} bytes were needed and \
-                 {available_bytes} bytes of the {budget_limit_bytes}-byte limit were free. {hint}"
+                 {available_bytes} bytes of the {limit_bytes}-byte limit were free. {hint}"
             ),
             Error::InvalidVectorValue { index, position } => write!(
                 f,

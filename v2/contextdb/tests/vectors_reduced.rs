@@ -112,7 +112,7 @@ fn a_reduced_value_that_would_expand_past_the_limit_is_refused_by_name() {
         db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
             .expect("1 MiB beyond what an open sets aside");
         match support::refusal(&db, "SELECT v FROM docs WHERE id = 1") {
-            Error::MemoryBudgetExceeded { .. } => {}
+            Error::MemoryLimitExceeded { .. } => {}
             other => panic!("a value that expands past the limit was refused as {other:?}"),
         }
         support::run(&db, "SET MEMORY_LIMIT 256M");
@@ -122,7 +122,7 @@ fn a_reduced_value_that_would_expand_past_the_limit_is_refused_by_name() {
         let reader = support::open_reader(&folder, Some(room));
         assert_eq!(support::ids(&reader, "SELECT id FROM docs"), [1]);
         let error = support::refusal(&reader, "SELECT v FROM docs");
-        assert!(matches!(error, Error::MemoryBudgetExceeded { .. }));
+        assert!(matches!(error, Error::MemoryLimitExceeded { .. }));
     }
 }
 

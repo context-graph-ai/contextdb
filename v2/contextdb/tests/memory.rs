@@ -182,7 +182,7 @@ fn a_value_too_large_for_the_limit_is_refused_while_its_row_is_still_counted() {
     assert!(
         matches!(
             db.execute("SELECT d ->> 'k' FROM fields WHERE id = 2", &params! {}),
-            Err(Error::MemoryBudgetExceeded { .. })
+            Err(Error::MemoryLimitExceeded { .. })
         ),
         "the larger field must exceed the same limit"
     );
@@ -364,7 +364,7 @@ fn an_in_list_over_a_join_needs_the_room_of_the_same_list_over_a_table() {
             .expect("a limit above what is in use");
         match db.execute(sql, &params! {}) {
             Ok(_) => true,
-            Err(Error::MemoryBudgetExceeded { .. }) => false,
+            Err(Error::MemoryLimitExceeded { .. }) => false,
             Err(other) => panic!("{sql}\nwith {room} bytes of room was refused as {other:?}"),
         }
     };
@@ -469,7 +469,7 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
             "statement scratch was released"
         );
     }
-    assert!(matches!(db.execute("SELECT COUNT(*) FROM digits WHERE n IN (SELECT a.n FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d CROSS JOIN digits e)", &params! {}), Err(Error::MemoryBudgetExceeded { .. })));
+    assert!(matches!(db.execute("SELECT COUNT(*) FROM digits WHERE n IN (SELECT a.n FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d CROSS JOIN digits e)", &params! {}), Err(Error::MemoryLimitExceeded { .. })));
     assert_eq!(
         support::used(&db),
         baseline,
@@ -504,7 +504,7 @@ fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
     assert!(support::run(&db, plain).rows().is_empty());
     assert!(matches!(
         db.execute(nested, &params! {}),
-        Err(Error::MemoryBudgetExceeded { .. })
+        Err(Error::MemoryLimitExceeded { .. })
     ));
 }
 
@@ -578,9 +578,8 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     let db = support::reopen(db, &folder);
     assert_eq!(support::limit_bytes(&db), 1_073_741_824);
 
-    // M4: with no opening option the session has no starting ceiling, takes UNLIMITED and any size
-    // at or above its floor, and UNLIMITED survives reopen.
-    assert_eq!(support::memory_shown(&db, "startup_ceiling"), Value::Null);
+    // M4: with no opening option the session takes UNLIMITED and any size at or above its floor,
+    // and UNLIMITED survives reopen.
     support::run(&db, "SET MEMORY_LIMIT 4096G");
     assert_eq!(
         support::limit_bytes(&db),
@@ -631,12 +630,6 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
     let db = support::reopen(db, &folder);
     // An opening option is the ceiling: a value above it is refused naming it.
     let opened = support::open_limited(&support::folder("limit-above-option"), 64 * MIB);
-    let ceiling = support::memory_shown(&opened, "startup_ceiling");
-    assert_eq!(
-        ceiling,
-        Value::Int64(64 << 20),
-        "the option is the starting ceiling"
-    );
     for past in ["SET MEMORY_LIMIT 65M", "SET MEMORY_LIMIT UNLIMITED"] {
         let refused = support::refusal(&opened, past).to_string();
         assert!(
@@ -655,13 +648,7 @@ fn a_declared_limit_survives_reopen_however_it_was_set() {
 
     // A reader reports a limit too, and it is the reader's own, not the one the store keeps.
     support::run(&db, "SET MEMORY_LIMIT 1G");
-    let columns = [
-        "limit",
-        "used",
-        "available",
-        "startup_ceiling",
-        "ceiling_refresh_failures",
-    ];
+    let columns = ["limit", "used", "available"];
     let reader = support::open_reader(&folder, Some(64 * MIB));
     assert_eq!(
         support::run(&reader, "SHOW MEMORY_LIMIT").columns(),
@@ -824,7 +811,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
             .unwrap();
         assert!(matches!(
             support::refusal(&db, window),
-            Error::MemoryBudgetExceeded { .. }
+            Error::MemoryLimitExceeded { .. }
         ));
         assert_eq!(
             support::used(&db),
@@ -844,14 +831,14 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
 /// were asked for and the bytes that were left.
 fn over_the_limit(refusal: Error, limit: usize) -> (u64, u64) {
     match refusal {
-        Error::MemoryBudgetExceeded {
+        Error::MemoryLimitExceeded {
             requested_bytes,
             available_bytes,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         } => {
             assert_eq!(
-                budget_limit_bytes, limit as u64,
+                limit_bytes, limit as u64,
                 "the refusal names the limit it reached"
             );
             assert!(
@@ -873,4 +860,76 @@ fn only_two_methods_change_the_limits() {
         2,
         "set_memory_limit, set_disk_limit"
     );
+}
+
+/// Runs a statement on a second store when a read session's statement on the first completes,
+/// and keeps how much the second store's memory in use rose.
+struct OnSecondStore {
+    db: contextdb::Database,
+    rise: std::sync::Mutex<Option<usize>>,
+}
+const ON_SECOND: &str = "SELECT id, tag FROM second WHERE id = 1";
+impl contextdb::ReadProgressObserver for OnSecondStore {
+    fn progress(&self, _: contextdb::ReadProgress) {}
+    fn completed(&self, _: contextdb::ReadProgress) {
+        let before = support::used(&self.db);
+        drop(support::run(&self.db, ON_SECOND));
+        *self.rise.lock().unwrap() = Some(support::used(&self.db) - before);
+    }
+}
+
+#[test]
+fn a_statement_run_from_a_read_sessions_callback_is_charged_to_its_own_store() {
+    let first = support::open(&support::folder("statement-line-first-store"));
+    support::run(&first, "CREATE TABLE first (id INTEGER PRIMARY KEY)");
+    let second = support::open(&support::folder("statement-line-second-store"));
+    support::run(
+        &second,
+        "CREATE TABLE second (id INTEGER PRIMARY KEY, tag TEXT)",
+    );
+    let observer = std::sync::Arc::new(OnSecondStore {
+        db: second,
+        rise: Default::default(),
+    });
+    let reader = first
+        .read_session_with_progress(ReadLimits::default(), observer.clone())
+        .unwrap();
+    drop(support::run(&reader, "SELECT id FROM first"));
+    let line = support::form_charge(&support::form_of(ON_SECOND));
+    assert_eq!(*observer.rise.lock().unwrap(), Some(line));
+}
+
+#[test]
+fn a_read_sessions_statement_lines_are_charged_to_the_writer_and_survive_closing_the_reader() {
+    let db = support::open(&support::folder("statement-lines-writer-pays"));
+    support::run(
+        &db,
+        "CREATE TABLE lines (id INTEGER PRIMARY KEY, tag TEXT, note TEXT)",
+    );
+    let reader = db.read_session(ReadLimits::default()).unwrap();
+    let reader_before = support::memory_shown(&reader, "used");
+    let writer_before = support::used(&db);
+    let statements = [
+        "SELECT id FROM lines",
+        "SELECT tag FROM lines WHERE id = 1",
+        "SELECT note, tag FROM lines ORDER BY id",
+    ];
+    for sql in statements {
+        drop(support::run(&reader, sql));
+    }
+    let charged: usize = statements
+        .iter()
+        .map(|sql| support::form_charge(&support::form_of(sql)))
+        .sum();
+    assert_eq!(support::used(&db) - writer_before, charged);
+    assert_eq!(support::memory_shown(&reader, "used"), reader_before);
+    drop(reader);
+    assert_eq!(support::used(&db) - writer_before, charged);
+    let forms: Vec<Value> = support::rows(&db, "SHOW STATEMENT_STATISTICS")
+        .into_iter()
+        .map(|line| line[0].clone())
+        .collect();
+    for sql in statements {
+        assert!(forms.contains(&Value::Text(support::form_of(sql))), "{sql}");
+    }
 }

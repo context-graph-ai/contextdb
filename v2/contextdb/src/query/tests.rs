@@ -3,11 +3,14 @@
 use std::{cmp::Ordering, collections::HashMap};
 
 use super::{EvalContext, Kept, Scope, compare, eval};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::schema::Catalog;
 use crate::sql::ast::Statement;
 use crate::store::Store;
-use crate::{Database, DatabaseOpenOptions, Maintenance, types::Value};
+use crate::{
+    Database, DatabaseOpenOptions, Maintenance,
+    types::{Ceiling, Value},
+};
 
 #[test]
 fn a_real_compares_as_a_key_holds_it() {
@@ -26,7 +29,7 @@ fn a_real_compares_as_a_key_holds_it() {
 
 #[test]
 fn a_json_literal_is_read_once_for_one_statement() {
-    let budget = Budget::new(None).expect("a statement budget");
+    let quota = Quota::new(Ceiling::Unlimited).expect("a statement quota");
     let folder = crate::vector::tests::fresh("json-cache");
     let options = DatabaseOpenOptions {
         maintenance: Maintenance::Caller,
@@ -43,12 +46,12 @@ fn a_json_literal_is_read_once_for_one_statement() {
     db.execute("CREATE INDEX j2 ON t((e -> 'k'))", &crate::params! {})
         .unwrap();
     db.close().unwrap();
-    let store = Store::open_for_writing(&folder, &budget, &options).unwrap();
+    let store = Store::open_for_writing(&folder, &quota, &options).unwrap();
     let view = store.view().unwrap();
-    let catalog = Catalog::load(&view, &budget).unwrap();
+    let catalog = Catalog::load(&view, &quota).unwrap();
     let table = catalog.table("t").unwrap();
     let scope = Scope::of("t", &table.meta.columns);
-    let kept = Kept::new(budget.passing("literal comparison").expect("a cover"));
+    let kept = Kept::new(quota.peak_lease("literal comparison").expect("a cover"));
     let params = HashMap::from([
         ("x".to_owned(), Value::Text("1".to_owned())),
         ("y".to_owned(), Value::Text("1".to_owned())),
@@ -57,7 +60,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
     let (statement, _parsing, _) = crate::sql::parse(
         "SELECT id FROM t WHERE d -> 'k' = $x AND e -> 'k' = $x \
              AND d -> 'k' = '1' AND e -> 'k' = $y",
-        &budget,
+        &quota,
     )
     .unwrap();
     let Statement::Select(select) = statement else {
@@ -102,8 +105,8 @@ fn a_json_literal_is_read_once_for_one_statement() {
 #[test]
 fn ties_let_go_when_a_walk_turns_direct_take_their_room_with_them() {
     use crate::query::search::{keep, let_go};
-    let budget = Budget::new(None).expect("a statement budget");
-    let mut held = budget.reserve(0, "query").expect("a reservation");
+    let quota = Quota::new(Ceiling::Unlimited).expect("a statement quota");
+    let mut held = quota.lease(0, "query").expect("a lease");
     let mut best = Vec::new();
     for n in 0..600_u32 {
         let key = crate::store::Key::from_bytes(&n.to_be_bytes());

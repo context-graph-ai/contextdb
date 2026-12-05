@@ -94,7 +94,7 @@ error: PlanError
 
 SHOW READ_CACHE_SHARE;
 ----
-declared | default_percent | effective_percent | effective_bytes | budget_bytes  (read 0, compared 0)
+declared | default_percent | effective_percent | effective_bytes | limit_bytes  (read 0, compared 0)
 NULL | NULL | NULL | NULL | NULL
 
 SET STORAGE_COMPACTION MIN_INTERVAL 10 MINUTES;

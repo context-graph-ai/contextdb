@@ -7,7 +7,7 @@ use super::aggregate::made;
 use super::expression::{EvalContext, Scope, eval, most_bytes, sort_order};
 use super::plan::{Each, Source, listed};
 use super::sort::Sort;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, inside_mut};
 use crate::types::{ColumnDef, Error, Result, SortDirection, Value};
@@ -111,12 +111,12 @@ pub(super) struct Numbered<'a> {
 }
 
 impl Source for Numbered<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let (window, ctx) = (&self.window, self.ctx);
         let scope = self.scope.clone().and(NUMBER, &window.number);
         let rows = Box::new(Numbers(self));
         let written = (window.order.as_slice(), window.list.as_slice());
-        listed(rows, scope, written, ctx, self.most).rows(reservation, each)
+        listed(rows, scope, written, ctx, self.most).rows(lease, each)
     }
 }
 
@@ -125,7 +125,7 @@ impl Source for Numbered<'_> {
 struct Numbers<'s, 'a>(&'s Numbered<'a>);
 
 impl Source for Numbers<'_, '_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let Numbered {
             input,
             scope,
@@ -145,28 +145,28 @@ impl Source for Numbers<'_, '_> {
         let partition = &window.keys[..window.partition];
         let cell = size_of::<Value>() as u64;
         let (mut before, mut held, mut number) = (Vec::new(), 0, 0);
-        input.rows(reservation, &mut |mut row, bytes, reservation| {
+        input.rows(lease, &mut |mut row, bytes, lease| {
             let most = partition.iter();
             let most = most.map(|key| most_bytes(&key.expr, scope, &row, ctx));
             let most = most.sum::<u64>();
-            reservation.grow(most)?;
-            reservation.room(&mut row, usize::MAX)?;
+            lease.grow(most)?;
+            lease.room(&mut row, usize::MAX)?;
             let values = partition
                 .iter()
                 .map(|key| eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned))
                 .collect::<Result<Vec<_>>>()?;
             let same = |(left, right)| sort_order(left, right) == Ordering::Equal;
             if number > 0 && values.iter().zip(&before).all(same) {
-                reservation.shrink(most);
+                lease.shrink(most);
                 number += 1;
             } else {
-                reservation.shrink(held);
+                lease.shrink(held);
                 (before, held, number) = (values, most, 1);
             }
             row.push(Value::Int64(number));
-            each(row, bytes + cell, reservation)
+            each(row, bytes + cell, lease)
         })?;
-        reservation.shrink(held);
+        lease.shrink(held);
         Ok(())
     }
 }

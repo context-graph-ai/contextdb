@@ -169,7 +169,7 @@ fn a_walk_whose_visited_set_is_over_the_limit_is_refused_and_one_that_fits_is_an
     let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("graph-walk-memory");
     let db = support::open_limited(&folder, limit);
     match db.execute(&wide, &params! {}) {
-        Err(Error::MemoryBudgetExceeded { .. }) => {}
+        Err(Error::MemoryLimitExceeded { .. }) => {}
         other => panic!("a walk over 8,001 nodes in 64 KiB got {other:?}"),
     }
     assert_eq!(

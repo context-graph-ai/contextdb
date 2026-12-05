@@ -1,9 +1,9 @@
 //! One bounded opaque exchange per connection; four listeners belong to the writer.
 use super::ReadLimits;
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::system::locked;
 use crate::system::{self, Clock};
-use crate::types::{Error, MemoryLimit, Result, StoreFormat};
+use crate::types::{Ceiling, Error, Result, StoreFormat};
 use std::cell::RefCell;
 use std::fs::{File, Permissions};
 use std::io::{Read, Write};
@@ -27,9 +27,9 @@ pub trait OwnerRequestHandler: Send + Sync + 'static {
 type Wake = Arc<dyn Fn() + Send + Sync>;
 /// Cooperative cancellation of a writer's dispatched requests.
 #[derive(Clone)]
-pub struct OwnerReadCancellation(Arc<Mutex<(bool, Vec<Wake>, Reservation)>>);
+pub struct OwnerReadCancellation(Arc<Mutex<(bool, Vec<Wake>, Lease)>>);
 /// What [`OwnerReadCancellation::tell_on_cancel`] returns. Holding it keeps the callback
-/// registered and its bytes charged to the channel's budget; dropping it unregisters the
+/// registered and its bytes charged to the channel's quota; dropping it unregisters the
 /// callback, which then never runs, and lets the charge go.
 pub struct CancellationListener(OwnerReadCancellation, Wake, u64);
 impl Drop for CancellationListener {
@@ -44,7 +44,7 @@ impl OwnerReadCancellation {
     pub fn is_cancelled(&self) -> bool {
         locked(&self.0).0
     }
-    /// Registers a wake charged to the channel's budget, or calls it when closing already began.
+    /// Registers a wake charged to the channel's quota, or calls it when closing already began.
     pub fn tell_on_cancel(
         &self,
         wake: impl Fn() + Send + Sync + 'static,
@@ -163,8 +163,8 @@ fn disconnected(_: std::io::Error) -> Error {
     Error::OwnerDisconnected
 }
 type Wait<'a> = Option<(SystemTime, &'a dyn Clock)>;
-fn charge(budget: &Budget, bytes: usize) -> Result<Reservation> {
-    budget.reserve(bytes as u64, "writer request channel")
+fn charge(quota: &Quota, bytes: usize) -> Result<Lease> {
+    quota.lease(bytes as u64, "writer request channel")
 }
 fn wait_io(n: usize, w: Wait<'_>, f: impl FnMut(usize) -> std::io::Result<usize>) -> Result<()> {
     let canceled = Error::QueryCanceled {
@@ -186,16 +186,16 @@ fn write_frame(stream: &mut UnixStream, bytes: &[u8], wait: Wait<'_>) -> Result<
 fn read_frame(
     stream: &mut UnixStream,
     cap: u64,
-    budget: &Budget,
+    quota: &Quota,
     wait: Wait<'_>,
-) -> Result<(Vec<u8>, Reservation)> {
+) -> Result<(Vec<u8>, Lease)> {
     let mut header = [0; 4];
     wait_io(4, wait, |at| stream.read(&mut header[at..]))?;
     let length = u32::from_be_bytes(header) as usize;
     if length as u64 > cap {
         return Err(Error::OwnerLimitExceeded);
     }
-    let held = charge(budget, length)?;
+    let held = charge(quota, length)?;
     let mut bytes = vec![0; length];
     wait_io(length, wait, |at| stream.read(&mut bytes[at..]))?;
     Ok((bytes, held))
@@ -207,8 +207,8 @@ struct Pool {
     accepting: Mutex<std::io::PipeReader>,
     handler: Arc<dyn OwnerRequestHandler>,
     namespace: String,
-    _namespace: Reservation,
-    budget: Budget,
+    _namespace: Lease,
+    quota: Quota,
 }
 /// The final teardown of a store whose last handle dropped where it could not wait for its
 /// request channel's retirements, run by whichever thread ends the last of them.
@@ -331,14 +331,14 @@ impl Channel {
         directory: &Path,
         namespace: &str,
         handler: Arc<dyn OwnerRequestHandler>,
-        budget: &Budget,
+        quota: &Quota,
         retirements: &Arc<Retirements>,
     ) -> std::result::Result<Self, Unstarted> {
         let unstarted = |error| Unstarted {
             draining: None,
             error,
         };
-        let mut channel = Self::bound(folder, directory, namespace, handler, budget, retirements)
+        let mut channel = Self::bound(folder, directory, namespace, handler, quota, retirements)
             .map_err(unstarted)?;
         match channel.listen() {
             Ok(()) => Ok(channel),
@@ -353,7 +353,7 @@ impl Channel {
         directory: &Path,
         namespace: &str,
         handler: Arc<dyn OwnerRequestHandler>,
-        budget: &Budget,
+        quota: &Quota,
         retirements: &Arc<Retirements>,
     ) -> Result<Self> {
         if namespace.len() > u16::MAX as usize {
@@ -366,8 +366,8 @@ impl Channel {
             .map_err(io)?;
         let endpoint = Endpoint::new(directory, folder).map_err(io)?;
         crate::store::remove_stale_socket(&endpoint.address).map_err(io)?;
-        let namespace_held = charge(budget, namespace.len())?;
-        let cancel = (false, Vec::new(), charge(budget, 0)?);
+        let namespace_held = charge(quota, namespace.len())?;
+        let cancel = (false, Vec::new(), charge(quota, 0)?);
         let (stopped, stop) = std::io::pipe().map_err(io)?;
         let listener = UnixListener::bind(&endpoint.address).map_err(io)?;
         // From the bind on, a failure unlinks the socket, whatever fails next.
@@ -385,7 +385,7 @@ impl Channel {
                 handler,
                 namespace: namespace.into(),
                 _namespace: namespace_held,
-                budget: budget.clone(),
+                quota: quota.clone(),
             }),
         })
     }
@@ -487,19 +487,19 @@ fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
         }
         let sent = (|| {
             let (status, _held, bytes) = match handle(&mut stream, &pool) {
-                Ok(bytes) => (0, Some(charge(&pool.budget, bytes.len())?), bytes),
+                Ok(bytes) => (0, Some(charge(&pool.quota, bytes.len())?), bytes),
                 Err(Error::OwnerNotServing) => (1, None, Vec::new()),
                 Err(Error::OwnerLimitExceeded) => (3, None, Vec::new()),
-                Err(error @ Error::MemoryBudgetExceeded { .. }) => return Err(error),
-                Err(error) => refusal(&error, &pool.budget).map(|(b, h)| (2, Some(h), b))?,
+                Err(error @ Error::MemoryLimitExceeded { .. }) => return Err(error),
+                Err(error) => refusal(&error, &pool.quota).map(|(b, h)| (2, Some(h), b))?,
             };
             stream.write_all(&[status]).map_err(disconnected)?;
             write_frame(&mut stream, &bytes, None)
         })();
-        if let Err(Error::MemoryBudgetExceeded {
+        if let Err(Error::MemoryLimitExceeded {
             requested_bytes: a,
             available_bytes: b,
-            budget_limit_bytes: c,
+            limit_bytes: c,
             ..
         }) = sent
         {
@@ -512,7 +512,7 @@ fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
 }
 // Host error formatting is bounded too: truncating after to_string would first allocate
 // the host's entire message. The four fixed scratch buffers fit the opening allowance.
-fn refusal(error: &Error, budget: &Budget) -> Result<(Vec<u8>, Reservation)> {
+fn refusal(error: &Error, quota: &Quota) -> Result<(Vec<u8>, Lease)> {
     struct Reason([u8; u16::MAX as usize], usize);
     impl std::fmt::Write for Reason {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
@@ -527,15 +527,11 @@ fn refusal(error: &Error, budget: &Budget) -> Result<(Vec<u8>, Reservation)> {
     }
     let mut reason = Reason([0; u16::MAX as usize], 0);
     let _ = std::fmt::write(&mut reason, format_args!("{error}"));
-    let held = charge(budget, reason.1)?;
+    let held = charge(quota, reason.1)?;
     Ok((reason.0[..reason.1].to_vec(), held))
 }
-fn read_while_open(
-    stream: &mut UnixStream,
-    pool: &Pool,
-    cap: u64,
-) -> Result<(Vec<u8>, Reservation)> {
-    read_frame(stream, cap, &pool.budget, None).map_err(|error| {
+fn read_while_open(stream: &mut UnixStream, pool: &Pool, cap: u64) -> Result<(Vec<u8>, Lease)> {
+    read_frame(stream, cap, &pool.quota, None).map_err(|error| {
         // Close stops the read. That answer is the writer closing, not a severed connection.
         if pool.cancel.is_cancelled() && matches!(error, Error::OwnerDisconnected) {
             Error::OwnerNotServing
@@ -584,32 +580,32 @@ pub fn request_owner(
     bytes: &[u8],
     limits: &ReadLimits,
 ) -> Result<Vec<u8>> {
-    let memory = limits.memory_limit();
-    crate::settings::sized(memory)?;
+    crate::settings::sized(limits.memory)?;
+    let memory = crate::memory::reader_ceiling(limits.memory);
     let size = namespace
         .len()
         .checked_add(bytes.len())
         .ok_or(Error::OwnerLimitExceeded)?;
     if namespace.len() > u16::MAX as usize
         || bytes.len() > u32::MAX as usize
-        || matches!(memory, MemoryLimit::Bytes(m) if size as u64 > m)
+        || matches!(memory, Ceiling::Bytes(m) if size as u64 > m)
     {
         return Err(Error::OwnerLimitExceeded);
     }
-    let budget = Budget::new(None)?;
-    let _request = charge(&budget, size)?;
+    let quota = Quota::new(Ceiling::Unlimited)?;
+    let _request = charge(&quota, size)?;
     let directory = crate::store::channel_directory(path.as_ref());
     let endpoint = Endpoint::new(&directory, path.as_ref()).map_err(|_| Error::OwnerNotRunning)?;
     let stream = endpoint.connect().map_err(|_| Error::OwnerNotRunning)?;
-    exchange(stream, namespace, bytes, limits, memory, &budget)
+    exchange(stream, namespace, bytes, limits, memory, &quota)
 }
 fn exchange(
     mut stream: UnixStream,
     namespace: &str,
     bytes: &[u8],
     limits: &ReadLimits,
-    memory: MemoryLimit,
-    budget: &Budget,
+    memory: Ceiling,
+    quota: &Quota,
 ) -> Result<Vec<u8>> {
     stream.set_nonblocking(true).map_err(disconnected)?;
     let clock = system::machine_clock();
@@ -635,19 +631,18 @@ fn exchange(
             return Err(Error::OwnerDisconnected);
         }
         let num = |at| u64::from_be_bytes(control[at..at + 8].try_into().expect("8"));
-        return Err(Error::MemoryBudgetExceeded {
+        return Err(Error::MemoryLimitExceeded {
             subsystem: "writer request channel",
             operation: "writer request",
             requested_bytes: num(4),
             available_bytes: num(12),
-            budget_limit_bytes: num(20),
+            limit_bytes: num(20),
             hint: "raise the writer memory limit or reduce the request",
         });
     }
     let cap = match memory {
-        MemoryLimit::Bytes(m) => m - (namespace.len() + bytes.len()) as u64,
-        MemoryLimit::Unlimited => u64::MAX,
-        MemoryLimit::Default => unreachable!("reader memory limit is resolved before exchange"),
+        Ceiling::Bytes(m) => m - (namespace.len() + bytes.len()) as u64,
+        Ceiling::Unlimited => u64::MAX,
     };
     let (answer, _answer) = read_frame(
         &mut stream,
@@ -656,7 +651,7 @@ fn exchange(
         } else {
             u16::MAX.into()
         }),
-        budget,
+        quota,
         wait,
     )?;
     match status[0] {

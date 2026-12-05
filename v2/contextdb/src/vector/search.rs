@@ -16,7 +16,7 @@ use super::ivf::{self, Ivf, LEVELS, Place, level};
 use super::pack;
 use super::slot::{Screen, slot_len, summed};
 use super::train;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
 use crate::types::{Error, Result, VectorSearchMode};
@@ -124,17 +124,17 @@ impl Planned {
 /// rows changes no route: it is asked of each row as the search visits it.
 ///
 /// Only partition, pending and IVF records are read; EXACT reads no IVF record and
-/// answers no `probes`. What the list takes is taken from `reservation` first and stays taken
+/// answers no `probes`. What the list takes is taken from `lease` first and stays taken
 /// until the caller lets it go: [`directory::HELD`], its key tuple and the bytes of a `Planned`
 /// for each.
 pub(crate) fn plan(
     nearest: &Nearest<'_>,
     read: &dyn Read,
-    reservation: &mut Reservation,
+    lease: &mut Lease,
 ) -> Result<Vec<Planned>> {
-    let mut partitions = directory::selected(read, nearest.column, nearest.scope, reservation)?;
+    let mut partitions = directory::selected(read, nearest.column, nearest.scope, lease)?;
     partitions.retain(|(tuple, _)| nearest.matching.is_none_or(|can| can(tuple)));
-    reservation.grow((partitions.len() * size_of::<Planned>()) as u64)?;
+    lease.grow((partitions.len() * size_of::<Planned>()) as u64)?;
     let live: u64 = partitions.iter().map(|(_, partition)| partition.live).sum();
     let mode = match nearest.mode {
         VectorSearchMode::Auto if live < nearest.column.index_at() => VectorSearchMode::Exact,
@@ -142,7 +142,7 @@ pub(crate) fn plan(
     };
     let mut targets = Vec::with_capacity(partitions.len());
     // The places of an IVF's record, eight bytes a group and one more, are taken first.
-    let mut record_of = |grouped: Grouped| Ivf::read(read, nearest.vector, grouped, reservation);
+    let mut record_of = |grouped: Grouped| Ivf::read(read, nearest.vector, grouped, lease);
     for (tuple, partition) in partitions {
         let pending = u64::from(partition.unindexed);
         let usable = usable(read, &partition, pending, nearest.column);
@@ -263,9 +263,9 @@ struct Wide {
 impl Wide {
     /// Takes the planes of the vector, 32 bytes for every 64 numbers begun, and eight bytes
     /// for each slot the largest block can have, before either is made.
-    fn new(query: &[f32], reservation: &mut Reservation) -> Result<Wide> {
+    fn new(query: &[f32], lease: &mut Lease) -> Result<Wide> {
         let slots = (BLOCK_BYTES / slot_len(query.len())).max(1);
-        reservation.grow((32 * query.len().div_ceil(64) + 8 * slots) as u64)?;
+        lease.grow((32 * query.len().div_ceil(64) + 8 * slots) as u64)?;
         Ok(Wide {
             estimate: Estimate::new(query),
             ranges: Vec::with_capacity(slots),
@@ -322,11 +322,11 @@ pub(super) fn gap_needed(
     grouped: Grouped,
     ivf: &Ivf,
     query: &[f32],
-    reservation: &mut Reservation,
+    lease: &mut Lease,
     reach: &mut [u32; LEVELS],
 ) -> Result<(u32, Vec<Place>)> {
-    let before = reservation.bytes();
-    reservation.grow(4 * (query.len() + (LEVELS + 1) * grouped.groups as usize) as u64)?;
+    let before = lease.bytes();
+    lease.grow(4 * (query.len() + (LEVELS + 1) * grouped.groups as usize) as u64)?;
     let screen = Screen::new(query);
     // Each group's row counts its slots by the highest level they reach, none at the row's start.
     let mut counts = vec![0_u32; (LEVELS + 1) * grouped.groups as usize];
@@ -354,7 +354,7 @@ pub(super) fn gap_needed(
             Ok(())
         })?;
     }
-    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), reservation, None)?;
+    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), lease, None)?;
     ranked.retain(|(group, _)| ivf.nonempty(*group));
     for (rank, (group, _)) in (1..).zip(&ranked) {
         let (row, mut above) = (&counts[(LEVELS + 1) * *group as usize..], 0);
@@ -378,7 +378,7 @@ pub(super) fn gap_needed(
     };
     let least = ten.iter().map(|(_, place, ..)| of(place));
     let least = least.fold(nearest, f32::min);
-    reservation.shrink(reservation.bytes() - before);
+    lease.shrink(lease.bytes() - before);
     let places = ten.into_iter().map(|(_, place, ..)| place);
     Ok((apart(nearest, least).ceil() as u32, places.collect()))
 }
@@ -398,12 +398,12 @@ pub(super) fn kept_by_width(
     ivf: &Ivf,
     (query, mean): (&[f32], &[f32]),
     wanted: &[Place],
-    reservation: &mut Reservation,
+    lease: &mut Lease,
 ) -> Result<([u32; 15], u32)> {
-    let before = reservation.bytes();
+    let before = lease.bytes();
     let dimension = query.len();
     let found = wanted.len() * size_of::<(Place, f32, f32)>();
-    reservation.grow((4 * dimension + found + 4 + code_len(dimension)) as u64)?;
+    lease.grow((4 * dimension + found + 4 + code_len(dimension)) as u64)?;
     let screen = Screen::new(query);
     let asked = Asked {
         count: None,
@@ -412,8 +412,8 @@ pub(super) fn kept_by_width(
         dimension: query.len(),
         screen: &screen,
     };
-    let mut wide = Wide::new(query, reservation)?;
-    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), reservation, None)?;
+    let mut wide = Wide::new(query, lease)?;
+    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), lease, None)?;
     ranked.retain(|(group, _)| ivf.nonempty(*group));
     let inside = within(&ranked, f64::from(ivf.gap));
     ranked.truncate(inside);
@@ -472,7 +472,7 @@ pub(super) fn kept_by_width(
             Ok(())
         })?;
     }
-    reservation.shrink(reservation.bytes() - before);
+    lease.shrink(lease.bytes() - before);
     Ok((kept, inside as u32))
 }
 
@@ -513,7 +513,7 @@ const HELD: usize = 1_024;
 /// taken. The walk takes the groups inside the IVF's gap, or the declared `PROBES`, and goes on
 /// past them only while the answer is short of `k` rows and its bound cut nothing; it ends at
 /// the last group. Blocks and binary codes are read in place from the page cache; everything
-/// that grows is taken from `reservation` first. When the answer is returned, `reservation`
+/// that grows is taken from `lease` first. When the answer is returned, `lease`
 /// holds 32 bytes and the key's for each of its rows and nothing else of the search but what
 /// [`plan`] took. `targets` are what [`plan`] gave for `nearest`.
 ///
@@ -521,20 +521,20 @@ const HELD: usize = 1_024;
 pub(crate) fn search(
     nearest: &Nearest<'_>,
     read: &dyn Read,
-    reservation: &mut Reservation,
+    lease: &mut Lease,
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     (limit, evaluations): (&Cell<u64>, &Cell<u64>),
 ) -> Result<Outcome> {
     let work = Work { evaluations, limit };
-    answer(nearest, read, reservation, targets, distance_of, &work).inspect_err(|_| reading(None))
+    answer(nearest, read, lease, targets, distance_of, &work).inspect_err(|_| reading(None))
 }
 
 /// [`search`], in the mode it is given.
 fn answer(
     nearest: &Nearest<'_>,
     read: &dyn Read,
-    reservation: &mut Reservation,
+    lease: &mut Lease,
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     work: &Work<'_>,
@@ -545,9 +545,9 @@ fn answer(
             stopped: false,
         });
     }
-    let before = reservation.bytes();
+    let before = lease.bytes();
     // The vector at length one that the screen keeps: four bytes a number.
-    reservation.grow(4 * nearest.query.len() as u64)?;
+    lease.grow(4 * nearest.query.len() as u64)?;
     let screen = Screen::new(nearest.query);
     let asked = Asked {
         count: nearest.count,
@@ -558,14 +558,14 @@ fn answer(
     };
     let mut wide = None;
     if targets.iter().any(|target| target.codes() > 0) {
-        wide = Some(Wide::new(nearest.query, reservation)?);
+        wide = Some(Wide::new(nearest.query, lease)?);
     }
     let mut found = Found {
         k: nearest.k,
         declared: nearest.column.probes,
         answer: BTreeSet::new(),
         lows: Default::default(),
-        reservation,
+        lease,
         distance_of,
         kept: Kept::default(),
         ranked: nearest.ranked,
@@ -591,7 +591,7 @@ fn answer(
     let pairs = found.answer.iter();
     let pairs = pairs.map(|(_, key)| PAIR + key.as_bytes().len() as u64);
     let held = before + pairs.sum::<u64>();
-    found.reservation.shrink(found.reservation.bytes() - held);
+    found.lease.shrink(found.lease.bytes() - held);
     let hits = found.answer.into_iter();
     let hits = hits.map(|(Order(distance), key)| Hit { key, distance });
     Ok(Outcome {
@@ -647,7 +647,7 @@ struct Found<'a> {
     declared: Option<u32>,
     /// The answer so far: the `k` least pairs of distance and key among the rows scored.
     answer: BTreeSet<(Order, Key)>,
-    reservation: &'a mut Reservation,
+    lease: &'a mut Lease,
     distance_of: &'a mut dyn FnMut(&Key) -> Result<Option<f64>>,
     /// The `k` greatest lower ends of the rows read and the slots screened, whose fall to the
     /// answer's last row widens the gap in the proof; and of the binary codes estimated, below
@@ -684,7 +684,7 @@ impl Found<'_> {
     fn low(&mut self, list: usize, low: f64) -> Result<()> {
         let lows = &mut self.lows[list];
         if lows.len() < self.k {
-            self.reservation.grow(LOW)?;
+            self.lease.grow(LOW)?;
             lows.push(Reverse(Order(low)));
         } else if let Some(mut least) = lows.peek_mut()
             && Order(low) > least.0
@@ -720,16 +720,16 @@ impl Found<'_> {
         }
         // The pair's bytes are asked for before the key is copied.
         let bytes = PAIR + key.as_bytes().len() as u64;
-        self.reservation.grow(bytes)?;
+        self.lease.grow(bytes)?;
         let pair = (Order(distance), key.clone());
         let full = self.answer.len() == self.k;
         let worse = full && self.answer.last().is_some_and(|last| pair > *last);
         if worse || self.answer.contains(&pair) {
-            self.reservation.shrink(bytes);
+            self.lease.shrink(bytes);
             return Ok(false);
         }
         if full && let Some((_, out)) = self.answer.pop_last() {
-            self.reservation.shrink(PAIR + out.as_bytes().len() as u64);
+            self.lease.shrink(PAIR + out.as_bytes().len() as u64);
         }
         self.answer.insert(pair);
         Ok(true)
@@ -774,7 +774,7 @@ impl Found<'_> {
         if self.kept.slots.len() == HELD {
             self.verify()?;
         }
-        self.kept.keep(high, key, self.reservation)
+        self.kept.keep(high, key, self.lease)
     }
 
     /// Asks for the rows of the kept slots, best `high` first, while a `high` reaches the
@@ -861,7 +861,7 @@ impl Found<'_> {
         if held.len() == HELD {
             self.screen_held(asked, at, held)?;
         }
-        self.reservation.room(held, HELD)?;
+        self.lease.room(held, HELD)?;
         held.push((high, place));
         Ok(())
     }
@@ -961,7 +961,7 @@ impl Found<'_> {
             asked.vector,
             grouped,
             unit,
-            self.reservation,
+            self.lease,
             asked.count,
         )?;
         ranked.retain(|(group, _)| ivf.nonempty(*group));
@@ -969,15 +969,9 @@ impl Found<'_> {
         let mean = if width == 0 {
             0.0
         } else {
-            let mean = ivf::mean(
-                asked.read,
-                asked.vector,
-                grouped.number,
-                n,
-                self.reservation,
-            )?;
+            let mean = ivf::mean(asked.read, asked.vector, grouped.number, n, self.lease)?;
             asked.count.map(|c| c(1)).transpose()?;
-            self.reservation.shrink(4 * n as u64);
+            self.lease.shrink(4 * n as u64);
             summed(&mean, unit, |number| number)
         };
         // The tail's binary codes are held against the mean, as the build measured them.
@@ -1012,7 +1006,7 @@ impl Found<'_> {
             // rest wait, so a row a nearer group would push out is not read now.
             self.ask(self.k)?;
         }
-        self.reservation.shrink(8 * u64::from(grouped.groups));
+        self.lease.shrink(8 * u64::from(grouped.groups));
         self.verify()
     }
 }
@@ -1029,7 +1023,7 @@ struct Kept {
     slots: Vec<Slot>,
     /// The keys of the slots, one after another.
     keys: Vec<u8>,
-    /// How many bytes of keys the reservation holds room for.
+    /// How many bytes of keys the lease holds room for.
     key_room: usize,
 }
 
@@ -1054,15 +1048,15 @@ impl Kept {
     }
 
     /// Adds a slot to a list that holds fewer than `HELD`.
-    fn keep(&mut self, high: f32, key: &Key, reservation: &mut Reservation) -> Result<()> {
-        reservation.room(&mut self.slots, HELD)?;
+    fn keep(&mut self, high: f32, key: &Key, lease: &mut Lease) -> Result<()> {
+        lease.room(&mut self.slots, HELD)?;
         let key = key.as_bytes();
         let start = self.keys.len();
         if start + key.len() > self.key_room {
             let more = (start + key.len() - self.key_room).max(self.key_room);
-            reservation.grow((self.key_room + more) as u64)?;
+            lease.grow((self.key_room + more) as u64)?;
             self.keys.reserve_exact(self.key_room + more - start);
-            reservation.shrink(self.key_room as u64);
+            lease.shrink(self.key_room as u64);
             self.key_room += more;
         }
         self.keys.extend_from_slice(key);

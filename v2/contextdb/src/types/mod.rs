@@ -226,6 +226,7 @@ mod format;
 pub(crate) use format::RELEASE;
 pub use format::{FormatRefusal, StoreFormat};
 mod memory;
+pub(crate) use memory::Ceiling;
 pub use memory::MemoryLimit;
 
 #[cfg(test)]

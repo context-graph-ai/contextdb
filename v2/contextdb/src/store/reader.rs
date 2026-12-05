@@ -12,10 +12,10 @@ use super::failure::{self, Stored};
 use super::folder::{self, DataFile, Hold, Locked, admit, kept};
 use super::format::{self, Lines};
 use super::{
-    CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, maps,
+    CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, reader_commit_check_bytes,
     reader_page_cache_bytes,
 };
-use crate::memory::{Budget, account};
+use crate::memory::Quota;
 use crate::types::{Error, Result, StoreFormat};
 use redb::ReadableDatabase;
 
@@ -93,7 +93,7 @@ type Opened = (Lines, Arc<redb::ReadOnlyDatabase>, Mutex<Fixing>);
 impl Viewing for ReadStore {
     /// Takes the short shared lock, reads which commit is newest and leaves the reader's file
     /// naming it; a view of the commit this store already holds costs no file work.
-    fn view_on(&self, standing: &Budget, alone: bool) -> Result<View> {
+    fn view_on(&self, standing: &Quota, alone: bool) -> Result<View> {
         let mut fixing = self.fixing.lock().unwrap_or_else(PoisonError::into_inner);
         let fixed = fixing.fixed(&self.data, alone);
         drop(fixing);
@@ -109,18 +109,17 @@ impl ReadStore {
     /// there is no store. At open, waits for an owning writer to pass the readers gate; a
     /// writer waiting for store ownership does not hold readers back. Existing sessions keep
     /// reading, and each view holds the gate only while choosing and registering its commit.
-    /// Reserves the page cache that the budget's limit calls for, not the remembered limit.
+    /// Reserves the page cache that the quota's limit calls for, not the remembered limit.
     pub(crate) fn open(
         folder: &Path,
-        budget: &Budget,
+        quota: &Quota,
         cache_share: Option<u64>,
         storage: Option<&WrapStorage>,
     ) -> Result<ReadStore> {
-        let cache = reader_page_cache_bytes(budget.memory_limit(), cache_share);
-        let account = account(budget.limit(), cache, maps(None));
-        let reserved = budget.reserve(account.cache + account.maps, CACHE_NEEDED)?;
+        let cache = reader_page_cache_bytes(quota.ceiling(), cache_share);
+        let reserved = quota.lease(cache + reader_commit_check_bytes(), CACHE_NEEDED)?;
         let maps = Arc::new((
-            Mutex::new(reserved.passing()),
+            Mutex::new(reserved.peak_lease()),
             Default::default(),
             Default::default(),
         ));
@@ -135,7 +134,7 @@ impl ReadStore {
         let held = Held {
             maps,
             folder: folder.into(),
-            budget: budget.clone(),
+            quota: quota.clone(),
             _cache: reserved,
         };
         Ok(ReadStore {
@@ -148,7 +147,7 @@ impl ReadStore {
 
     /// The newest committed moment.
     pub(crate) fn view(&self) -> Result<View> {
-        self.view_on(&self.held.budget, false)
+        self.view_on(&self.held.quota, false)
     }
 
     /// Whether a commit has come after `view`'s, read from the file's header alone: no file is
