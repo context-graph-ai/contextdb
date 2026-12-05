@@ -9,7 +9,7 @@ use super::expression::{Scope, column_index, compare, eval, reads};
 use super::plan::Given;
 use super::table::Source;
 use super::visible::Visible;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
@@ -18,7 +18,7 @@ use crate::types::{ColumnDef, Error, Result, Value};
 /// A rank policy ready to rank rows.
 pub(super) struct Rank<'a> {
     formula: Expr,
-    _formula: Reservation,
+    _formula: Lease,
     /// The columns of the table, then those of the joined table, then `vector_score`.
     scope: Scope<'a>,
     /// The joined table's rows the reader may see, read for what the formula reads of them.
@@ -40,7 +40,7 @@ impl<'a> Rank<'a> {
         policy: usize,
         score: &'a [ColumnDef],
         given: &'a Given<'a>,
-        seeing: &'a mut Reservation,
+        seeing: &'a mut Lease,
         read: &mut [bool],
     ) -> Result<Rank<'a>> {
         let (ranked, catalog) = (&table.rules.rank_policies[policy], given.catalog);
@@ -53,7 +53,7 @@ impl<'a> Rank<'a> {
         };
         let scope = Scope::of(&table.name, &table.meta.columns);
         let scope = scope.and(&joined.name, &joined.meta.columns).and("", score);
-        let (formula, held) = crate::sql::formula(&policy.formula, given.budget)?;
+        let (formula, held) = crate::sql::formula(&policy.formula, given.quota)?;
         let mut every = vec![false; scope.columns().count()];
         reads(&formula, &scope, given.params, &mut every)?;
         // The joined column is read: a row found through a digest is checked against it.
@@ -88,15 +88,15 @@ impl<'a> Rank<'a> {
         row: &[Value],
         distance: f64,
         given: &Given,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
     ) -> Result<Value> {
         let (mut lowest, mut joined) = (None, vec![Value::Null; self.width]);
         let path = (self.lookup).given(&[(self.on, Some(&row[self.anchor]))], &[], &[])?;
         // A value that is no key of the joined column, NULL among them, finds no row.
         if path.pinned > 0 {
             self.lookup
-                .walk(&path, reservation, |key, values, bytes, reservation| {
-                    reservation.shrink(bytes);
+                .walk(&path, lease, |key, values, bytes, lease| {
+                    lease.shrink(bytes);
                     // An index entry of a long text stands for every text with its digest.
                     let equal =
                         compare(&values[self.on], &row[self.anchor]) == Some(Ordering::Equal);

@@ -18,7 +18,7 @@ The library is sixteen parts, one folder each under `contextdb/src/` (`settings`
 | Part | Does | Never |
 |---|---|---|
 | `types` | `Value`, the one `Error`, ids, table and event descriptions | holds behaviour: reads no store, checks no rule of a table, decides no answer; the one refusal it makes is `typed`, which turns away a value that is not of its column's type |
-| `memory` | the budget and the reservations taken from it | allocates for another part: it counts what they are about to take and says no first |
+| `memory` | the quota and the leases taken from it | allocates for another part: it counts what they are about to take and says no first |
 | `system` | time through `Clock`, and the maintenance worker's thread and condition-variable wait | implements a maintenance step |
 | `settings` | `settings.rs`: the declared settings, one slot, reader and check for every policy | reads a store: its caller hands it each stored value |
 | `store` | the folder and data file, how each record is keyed, a row's large text, JSON and vectors kept beside the row in slices (text and JSON compressed there when that saves an eighth, `store/record.rs`), views of one moment, the reader files (one in `readers/` per reader that is inside a statement, naming the commit it reads) and the locks | interprets SQL or a table's rules |
@@ -61,7 +61,7 @@ A part reaches another only through what that part makes visible: the `pub(crate
 | `Read` (implemented by `View`, the store as of one commit, and by `ChangeSet`) | `store` | `query` and `stage` read through it |
 | `ChangeSet`, everything one transaction means to change, held in memory over a `View` | `store` | `schema` and `stage` stage into it; `commit` hands it to `Store::commit` |
 | `Store`, `ReadStore`, `Viewing`, `Key`, `Row`, `Cell`, `TableId`, `IndexId` | `store` | `commit` opens a `Store`, held for writing, and `reader` a `ReadStore`, held for reading, which has no commit, no part written through, no compaction and no recovery; both make views through `Viewing`; the rest name rows and indexes |
-| `Budget`, `Reservation` | `memory` | everything whose memory grows with data holds a reservation |
+| `Quota`, `Lease`, `PeakLease` | `memory` | everything whose memory grows with data holds a lease |
 | `Catalog`, `Table`, `Rules` | `schema` | `query`, `stage`, `database` and `reader` look tables up in it; a table's references, immutable columns, propagation edges and its Context, label and access columns are fields of `Table::rules`, the other options are in `Table::meta` |
 | `Reader`, `Visible` | `query` | `database` and `reader` make a `Reader` for a handle (what it is narrowed to); `stage` and `query` ask `Visible` before any row is shown or staged |
 | `eval`, `rows_for_write` | `query` | `stage` finds the rows of an UPDATE or DELETE with `query::rows_for_write`, a batch at a time, and works out values with `query::eval` |

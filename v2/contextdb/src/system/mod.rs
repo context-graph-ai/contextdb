@@ -522,8 +522,8 @@ pub(crate) fn machine_memory() -> Option<u64> {
 }
 
 /// The writer's undeclared limit.
-pub(crate) fn default_memory_limit(floor: u64) -> u64 {
-    crate::memory::default_limit(machine_memory(), floor)
+pub(crate) fn default_memory_limit(minimum: u64) -> u64 {
+    crate::memory::default_writer_memory_limit_bytes(machine_memory(), minimum)
 }
 
 /// Takes a lock. None of this part's locks is held across a step that can leave what the lock

@@ -708,7 +708,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             let huge = Value::Json(serde_json::json!(vec![serde_json::json!({}); 100_000]));
             let sql = "INSERT INTO notices (id, doc) VALUES (2, $doc)";
             let refused = db.execute(sql, &params! { "doc" => huge });
-            assert!(matches!(refused, Err(Error::MemoryBudgetExceeded { .. })));
+            assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));
         }
         if case == "dropped" {
             run(&db, "DROP TABLE notices");

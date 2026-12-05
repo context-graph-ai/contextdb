@@ -8,7 +8,7 @@ use super::ivf;
 use super::pack;
 use super::slot::slot_len;
 use super::tally::position;
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{ColumnType, Error, Result};
@@ -30,8 +30,8 @@ const UNINDEXED: &str = "a pending record of the vector part is of no row with a
 /// nothing is pending.
 ///
 /// Every byte is reserved before it is taken. The blocks, the removals and the partition
-/// records it stages are charged to the change set's reservation as they are staged. What it
-/// works with is held by one reservation it takes from `budget`, named `maintenance`: the keys
+/// records it stages are charged to the change set's lease as they are staged. What it
+/// works with is held by one lease it takes from `quota`, named `maintenance`: the keys
 /// and slots of the pending records it collected, one block being put together (`BLOCK_BYTES`, taken once
 /// and kept for the call), the partition record it is adding to, the partition's mean, the
 /// and the record of one block's binary codes until it is staged.
@@ -45,10 +45,10 @@ const UNINDEXED: &str = "a pending record of the vector part is of no row with a
 pub(crate) fn seal(
     changes: &mut ChangeSet,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     most: usize,
 ) -> Result<u64> {
-    sealing(changes, catalog, budget, most, false).map(|(done, _)| done)
+    sealing(changes, catalog, quota, most, false).map(|(done, _)| done)
 }
 
 /// [`seal`], with `alone` of the first partition only; also gives that partition's column and
@@ -56,7 +56,7 @@ pub(crate) fn seal(
 pub(crate) fn sealing(
     changes: &mut ChangeSet,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     most: usize,
     alone: bool,
 ) -> Result<(u64, Option<Work>)> {
@@ -66,7 +66,7 @@ pub(crate) fn sealing(
         return Ok((done, first));
     }
     // One block is put together at a time, so its bytes are taken once.
-    let mut held = budget.reserve(BLOCK_BYTES as u64, "maintenance")?;
+    let mut held = quota.lease(BLOCK_BYTES as u64, "maintenance")?;
     let mut next = Some((VectorId(0), 0));
     while let Some(from) = next
         && (done as usize) < most
@@ -82,7 +82,7 @@ pub(crate) fn sealing(
             }
             Err(refused) => {
                 changes.rewind(mark);
-                let no_room = matches!(refused, Error::MemoryBudgetExceeded { .. });
+                let no_room = matches!(refused, Error::MemoryLimitExceeded { .. });
                 if done == 0 || !no_room {
                     return Err(refused);
                 }
@@ -110,7 +110,7 @@ type PartitionAt = (VectorId, u32);
 pub(super) fn seal_partition(
     changes: &mut ChangeSet,
     catalog: &Catalog,
-    held: &mut Reservation,
+    held: &mut Lease,
     from: PartitionAt,
     most: usize,
     remaining: u64,
@@ -168,10 +168,10 @@ pub(super) fn seal_partition(
         .map(|g| ivf::mean(&*changes, vector, g.number, dimension, held))
         .transpose()?;
     // Unlike pack, seal holds BLOCK_BYTES throughout and the change set charges each staged record.
-    let put = |changes: &mut ChangeSet, held: &mut Reservation, block, writer| {
+    let put = |changes: &mut ChangeSet, held: &mut Lease, block, writer| {
         let reference = mean.as_deref().map(|mean| move |_| mean);
         let sink = |record, value| changes.put_vector(record, value);
-        let held = (held, Reservation::shrink);
+        let held = (held, Lease::shrink);
         let reference = (dimension, reference);
         put_block((vector, number, block), writer, held, reference, sink)
     };
@@ -241,7 +241,7 @@ pub(super) fn recode(
     (vector, under, at): (VectorId, u32, u32),
     dimension: usize,
     mean: Option<&[f32]>,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<()> {
     let code = VectorRecord::Binary(vector, under, at);
     let Some(mean) = mean else {
@@ -261,7 +261,7 @@ pub(super) fn recode(
 pub(super) fn put_block<'a>(
     (vector, under, number): (VectorId, u32, u32),
     writer: BlockWriter,
-    (held, mut release): (&mut Reservation, impl FnMut(&mut Reservation, u64)),
+    (held, mut release): (&mut Lease, impl FnMut(&mut Lease, u64)),
     (dimension, reference): (usize, Option<impl FnMut((u32, u32)) -> &'a [f32]>),
     mut put: impl FnMut(VectorRecord<'static>, Vec<u8>) -> Result<()>,
 ) -> Result<()> {

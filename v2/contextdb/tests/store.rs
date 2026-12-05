@@ -325,7 +325,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     support::close(db);
     let db = support::open_limited(&folder, support::opening::opening_charge(&folder, None));
     match db.export_snapshot(around.join("no-room")).map(drop) {
-        Err(error @ Error::MemoryBudgetExceeded { .. }) => {
+        Err(error @ Error::MemoryLimitExceeded { .. }) => {
             assert!(error.to_string().contains("MEMORY_LIMIT"), "{error}");
         }
         other => panic!("export with no spare memory gave {other:?}"),

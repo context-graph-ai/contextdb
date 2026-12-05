@@ -46,7 +46,7 @@ pub(crate) use table::{index_place, resumed};
 pub(crate) use visible::{Reader, Visible};
 
 use crate::memory::Owned;
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::{Plan, not_supported};
 use crate::store::{Read, View};
@@ -96,7 +96,7 @@ impl Default for ReadLimits {
             caller_checks_metadata: false,
             work: None,
             active: Some(Duration::from_secs(5)),
-            memory: crate::memory::READER_DEFAULT_MEMORY,
+            memory: MemoryLimit::Bytes(crate::memory::READER_DEFAULT_MEMORY),
             cache_share: None,
             cursor_page_rows: 100,
             cursor_page_bytes: 1 << 20,
@@ -107,13 +107,6 @@ impl Default for ReadLimits {
     }
 }
 impl ReadLimits {
-    /// `memory` as it holds: `Bytes` or `Unlimited`, `Default` read as 16 MiB.
-    pub(crate) fn memory_limit(&self) -> MemoryLimit {
-        match self.memory {
-            MemoryLimit::Default => crate::memory::READER_DEFAULT_MEMORY,
-            limit => limit,
-        }
-    }
     /// No result, work or active-time ceiling: the writer's own statements.
     pub(crate) fn unlimited() -> Self {
         Self {
@@ -300,7 +293,7 @@ fn admit(counter: &Cell<u64>, amount: u64, work: Option<&Work<'_>>) -> Result<()
 }
 pub(crate) fn result_row(
     row: &[Value],
-    held: Option<&mut Reservation>,
+    held: Option<&mut Lease>,
     work: Option<&Work<'_>>,
 ) -> Result<()> {
     let bytes = row_overhead(row.len()) + row.iter().map(crate::types::heap_bytes).sum::<u64>();
@@ -325,7 +318,7 @@ pub struct QueryResult {
     peak_bytes: Option<u64>,
     /// Never read: held so that the memory the rows take stays counted against the limit, and
     /// dropping it with the result gives that memory back.
-    _reservation: Option<Reservation>,
+    _lease: Option<Lease>,
 }
 
 impl fmt::Debug for QueryResult {
@@ -388,21 +381,21 @@ impl QueryResult {
     }
 
     /// The highest charged bytes while this statement ran; withheld on a narrowed handle.
-    /// Reads measure their statement reservations; writes measure the handle's total.
+    /// Reads measure their statement leases; writes measure the handle's total.
     pub fn peak_bytes(&self) -> Option<u64> {
         self.peak_bytes
     }
 
-    pub(crate) fn measured(mut self, budget: &Budget, reader: &Reader) -> Self {
-        self.peak_bytes = reader.is_admin().then(|| budget.peak_bytes());
+    pub(crate) fn measured(mut self, quota: &Quota, reader: &Reader) -> Self {
+        self.peak_bytes = reader.is_admin().then(|| quota.peak_bytes());
         self
     }
 
-    pub(crate) fn answer(columns: Vec<String>, rows: Vec<Vec<Value>>, held: Reservation) -> Self {
+    pub(crate) fn answer(columns: Vec<String>, rows: Vec<Vec<Value>>, held: Lease) -> Self {
         QueryResult {
             columns,
             rows,
-            _reservation: Some(held),
+            _lease: Some(held),
             ..Self::affected(0, 0)
         }
     }
@@ -426,7 +419,7 @@ impl QueryResult {
             distance_evaluations: 0,
             peak_bytes: Some(0),
             report: false,
-            _reservation: None,
+            _lease: None,
         }
     }
 }
@@ -446,8 +439,8 @@ pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) ->
 /// aggregated, or sorted when the path does not give the order and the select list worked
 /// out; then DISTINCT, OFFSET and LIMIT. A `COUNT(*)` is answered with no row read when a kept
 /// number or the entries of one index range give it. The result, and whatever a source keeps
-/// on the way to it, grows through reservations on `budget` and refuses with
-/// `MemoryBudgetExceeded` before it grows.
+/// on the way to it, grows through leases on `quota` and refuses with
+/// `MemoryLimitExceeded` before it grows.
 ///
 /// A similarity search, `ORDER BY column <=> vector LIMIT k`, is the table source of its
 /// statement: the vector part finds the nearest of the rows this part lets it see.
@@ -457,7 +450,7 @@ pub(crate) fn run(
     catalog: &Catalog,
     read: &dyn Read,
     reader: &Reader,
-    budget: &Budget,
+    quota: &Quota,
     (now, work, figures, (parsing, parse_bytes)): (
         i64,
         Option<&Work<'_>>,
@@ -466,22 +459,22 @@ pub(crate) fn run(
     ),
 ) -> Result<QueryResult> {
     read.valid()?;
-    let statement = budget.statement();
+    let statement = quota.for_statement();
     statement.reset_peak(parsing);
-    let budget = &statement;
+    let quota = &statement;
     if let (Plan::ResetStatements, Some(statements)) = (plan, work.and_then(|w| w.statements)) {
         statements.reset();
-        return Ok(QueryResult::affected(0, 0).measured(budget, reader));
+        return Ok(QueryResult::affected(0, 0).measured(quota, reader));
     }
     if let Some(shown) = inspect::show(
         plan,
         catalog,
         read,
-        (budget, work, figures, parsing),
+        (quota, work, figures, parsing),
         work.and_then(|work| work.limits.tables.as_ref()),
         work.map(|work| work.verify),
     )? {
-        return Ok(shown.measured(budget, reader));
+        return Ok(shown.measured(quota, reader));
     }
     if let Plan::Explain(plan) = plan {
         let lines = inspect::explain(
@@ -490,10 +483,10 @@ pub(crate) fn run(
             catalog,
             read,
             reader,
-            budget,
+            quota,
             (now, work, parse_bytes),
         )?;
-        let mut held = budget.reserve(0, "materialize_answer")?;
+        let mut held = quota.lease(0, "materialize_answer")?;
         let mut rows = Vec::new();
         for line in lines.lines() {
             let row = vec![Value::Text(line.to_owned())];
@@ -502,21 +495,21 @@ pub(crate) fn run(
             rows.push(row);
         }
         let result = QueryResult::answer(vec!["QUERY PLAN".to_owned()], rows, held);
-        return Ok(result.measured(budget, reader));
+        return Ok(result.measured(quota, reader));
     }
     let Plan::Select(select) = plan else {
         return Err(not_supported("this statement"));
     };
     let (rows_read, distances) = (Cell::default(), Cell::default());
     let examined = work.map_or(&rows_read, |work| &work.examined);
-    let kept = Kept::new(budget.passing("expression evaluation")?);
+    let kept = Kept::new(quota.peak_lease("expression evaluation")?);
     let given = Given {
         allowed: work.and_then(|work| work.limits.tables.as_ref()),
         params,
         catalog,
         read,
         reader,
-        budget,
+        quota,
         ctx: EvalContext::new(params, now, &kept),
         evaluations: work.map_or(&distances, |work| &work.evaluations),
         examined: Some((examined, work)),
@@ -524,13 +517,13 @@ pub(crate) fn run(
         bound: None,
     };
     // What the reader's filter holds is given back with the statement.
-    let mut seeing = budget.reserve(0, "query")?;
+    let mut seeing = quota.lease(0, "query")?;
     let (columns, source) = plan::select(select, &given, &mut seeing)?;
-    let mut result = collect(columns, &*source, budget, work)?;
+    let mut result = collect(columns, &*source, quota, work)?;
     result.rows_examined = examined.get();
     result.cache = work.map_or((0, 0), Work::cached);
     result.distance_evaluations = given.evaluations.get();
-    Ok(result.measured(budget, reader))
+    Ok(result.measured(quota, reader))
 }
 
 fn columns_bytes(slots: usize, strings: impl Iterator<Item = usize>) -> u64 {
@@ -540,11 +533,11 @@ fn columns_bytes(slots: usize, strings: impl Iterator<Item = usize>) -> u64 {
 fn collect(
     columns: Vec<String>,
     source: &dyn plan::Source,
-    budget: &Budget,
+    quota: &Quota,
     work: Option<&Work<'_>>,
 ) -> Result<QueryResult> {
     let bytes = columns_bytes(columns.capacity(), columns.iter().map(String::capacity));
-    let mut held = budget.reserve(bytes, "materialize_answer")?;
+    let mut held = quota.lease(bytes, "materialize_answer")?;
     let mut rows = Vec::new();
     source.rows(&mut held, &mut |row, bytes, held| {
         if let Some(work) = work {
@@ -569,19 +562,19 @@ pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {
 /// What a writing handle tells a `SHOW` of itself: its settings as they stand, read only when
 /// a `SHOW` of a setting asks, and who drives its maintenance.
 pub(crate) struct Figures<'a> {
-    pub settings: &'a dyn Fn() -> Result<(View, [Option<u64>; 3])>,
+    pub settings: &'a dyn Fn() -> Result<(View, Option<u64>)>,
     pub maintenance: Maintenance,
 }
 
 /// The whole-store check `SHOW CONTENT_SIZE` reports from.
-pub(crate) type Verify = fn(&View, &Catalog, &Budget) -> Result<Owned<VerifyReport>>;
+pub(crate) type Verify = fn(&View, &Catalog, &Quota) -> Result<Owned<VerifyReport>>;
 
 /// What a write reads the SELECTs inside its statement with.
 #[derive(Clone, Copy)]
 pub(crate) struct Writing<'a> {
     pub params: &'a HashMap<String, Value>,
     pub catalog: &'a Catalog,
-    pub budget: &'a Budget,
+    pub quota: &'a Quota,
     pub kept: &'a Kept,
     pub reader: &'a Reader,
     pub now: i64,
@@ -595,7 +588,7 @@ pub(crate) fn written(
     plan: &Plan,
     write: Writing<'_>,
     read: &dyn Read,
-    held: &mut Reservation,
+    held: &mut Lease,
     sets: Option<SetContext<'_>>,
 ) -> Result<Values> {
     let distances = Cell::default();
@@ -609,7 +602,7 @@ pub(crate) fn written(
         catalog: write.catalog,
         read,
         reader: write.reader,
-        budget: write.budget,
+        quota: write.quota,
         ctx: EvalContext::new(write.params, write.now, write.kept).with_sets(sets),
         evaluations,
         examined: write.examined,

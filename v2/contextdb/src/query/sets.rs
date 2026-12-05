@@ -1,6 +1,6 @@
 //! Membership lists share the removal transaction's temporary records.
 use super::expression::{EvalContext, among};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::sql::Expr;
 use crate::store::{ChangeSet, Key, PART_BYTES, SET, put_value, read_value, value_len};
 use crate::types::{Error, Result, Value, heap_bytes};
@@ -15,7 +15,7 @@ const PLANNING_COPIES: u64 = 3;
 #[derive(Clone, Copy)]
 pub(crate) struct SetContext<'a> {
     pub(crate) changes: &'a dyn SetSlot,
-    pub(crate) budget: &'a Budget,
+    pub(crate) quota: &'a Quota,
 }
 
 pub(crate) trait SetSlot {
@@ -52,7 +52,7 @@ impl List {
         value: Value,
         at: usize,
         ctx: Option<SetContext<'_>>,
-        held: &mut Reservation,
+        held: &mut Lease,
     ) -> Result<()> {
         if let Self::Memory(values, bytes) = self {
             let incoming = heap_bytes(&value);
@@ -100,8 +100,8 @@ fn canonical_key(value: &Value) -> Result<Key> {
 impl Stored {
     fn put(&mut self, value: &Value, ctx: SetContext<'_>) -> Result<()> {
         let _room = ctx
-            .budget
-            .reserve((value_len(value) * 4 + 64) as u64, "stored set")?;
+            .quota
+            .lease((value_len(value) * 4 + 64) as u64, "stored set")?;
         let mut key = self.at.to_be_bytes().to_vec();
         match value {
             Value::Null => key.push(0),
@@ -131,7 +131,7 @@ impl Stored {
         let end = Key::from_bytes(&prefix)
             .prefix_end()
             .expect("set prefix end");
-        let mut after: Option<(Vec<u8>, Reservation)> = None;
+        let mut after: Option<(Vec<u8>, Lease)> = None;
         std::iter::from_fn(move || {
             let from = after
                 .as_ref()
@@ -141,14 +141,14 @@ impl Stored {
             let record =
                 ctx.changes
                     .loan()
-                    .next_temp(SET, (from, Excluded(end.as_bytes())), ctx.budget);
+                    .next_temp(SET, (from, Excluded(end.as_bytes())), ctx.quota);
             let next = (|| {
                 let Some(((key, bytes), mut held)) = record? else {
                     return Ok(None);
                 };
                 let value = read_value(&mut bytes.as_slice(), &mut held)?
                     .ok_or_else(|| Error::PlanError("invalid temporary membership value".into()))?;
-                let key_room = ctx.budget.reserve(key.len() as u64, "membership place")?;
+                let key_room = ctx.quota.lease(key.len() as u64, "membership place")?;
                 after = Some((key, key_room));
                 Ok(Some(Element {
                     value: [Cow::Owned(value)],
@@ -177,7 +177,7 @@ impl Stored {
         }
         let keyed = !matches!(*left, Value::Json(_) | Value::Vector(_));
         let bytes = if keyed { value_len(&left) * 4 + 64 } else { 0 };
-        let _room = ctx.budget.reserve(bytes as u64, "set key")?;
+        let _room = ctx.quota.lease(bytes as u64, "set key")?;
         let own = keyed.then(|| canonical_key(&left)).transpose()?;
         if let Some(own) = &own {
             let mut key = self.at.to_be_bytes().to_vec();
@@ -185,7 +185,7 @@ impl Stored {
             if ctx
                 .changes
                 .loan()
-                .next_temp(SET, (Included(&key), Included(&key)), ctx.budget)?
+                .next_temp(SET, (Included(&key), Included(&key)), ctx.quota)?
                 .is_some()
             {
                 return Ok(Value::Bool(!negated));
@@ -212,7 +212,7 @@ impl Stored {
 
 pub(super) struct Element<'a> {
     pub(super) value: [Cow<'a, Value>; 1],
-    _held: Reservation,
+    _held: Lease,
 }
 impl<'a> AsRef<[Cow<'a, Value>]> for Element<'a> {
     fn as_ref(&self) -> &[Cow<'a, Value>] {

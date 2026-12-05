@@ -6,7 +6,7 @@
 //!
 //! The same count holds a refused read to its word: a value stored compressed whose real size
 //! does not fit the reader's limit is refused before its bytes exist. And it holds a sealing
-//! cycle to what it reserves: under a limit with exactly the room the cycle's reservations
+//! cycle to what it reserves: under a limit with exactly the room the cycle's leases
 //! come to, the cycle completes and the process stays within the limit. The cycle is measured
 //! with the page cache already full: the limit has room for the whole cache, and a cache that
 //! is half empty would hide whatever the cycle held without reserving it.
@@ -476,7 +476,7 @@ fn measured<T>(prefix: &str, statement: impl FnOnce() -> contextdb::Result<T>) -
     let outcome = statement();
     let peak = ALLOCATED.peak.load(Ordering::Relaxed);
     let refused = match outcome {
-        Err(Error::MemoryBudgetExceeded { .. }) => true,
+        Err(Error::MemoryLimitExceeded { .. }) => true,
         Err(other) => panic!("the statement was refused as {other:?}"),
         Ok(_) => false,
     };
@@ -588,7 +588,7 @@ const _: () = assert!(BLOCK == 249_860 && BLOCK <= 262_080);
 /// each its bytes and 24; one block being built, 262,080 bytes, taken once; the partition
 /// record it adds to, the bytes of its key tuple, here none, and 64; and one row with its
 /// vector, a row header and two decoded cells, and its numbers. The cycle also retains
-/// the initial four-entry candidate reservation and its final one-entry work list.
+/// the initial four-entry candidate lease and its final one-entry work list.
 // A decoded cell holds either a Value or the large-value pointer (two u64s).
 type SeenCell = std::result::Result<Value, (u64, u64)>;
 const LISTED: usize = 4 * size_of::<(bool, u32, u32, Vec<u8>)>() + size_of::<(u32, Vec<u8>)>();
@@ -618,7 +618,7 @@ const STAGED: usize = (BLOCK + 320 + 2 * 13)
     + 3 * (2 * SEALED + 3).next_power_of_two() / 2 * 136;
 
 /// A limit that is exactly enough for that one partition: what an open sets aside, and
-/// every reservation of one cycle, each once.
+/// every lease of one cycle, each once.
 fn sealing_limit(folder: &std::path::Path) -> usize {
     support::opening::opening_charge(folder, None)
         + WORKING
@@ -656,7 +656,7 @@ fn a_sealing_cycle_with_exactly_the_room_it_reserves_completes_within_the_limit(
         &folder,
     )
     .end();
-    // The open set its floor aside, so what the limit left the cycle is exactly its reservations.
+    // The open set its floor aside, so what the limit left the cycle is exactly its leases.
     assert_eq!(
         support::last_number(&lines, "set_aside"),
         Some(support::opening::opening_charge(&folder, None) as u64),
@@ -1013,7 +1013,7 @@ fn a_large_value_updated_twice_in_one_transaction_keeps_the_last() {
 
 /// An erase the memory limit refuses never damages the store: under a limit with room beyond what
 /// the open sets aside for one transaction and nothing more, a PURGE of 1,500 rows and their kept
-/// versions is refused as `MemoryBudgetExceeded`, and the store is the store before it: the same
+/// versions is refused as `MemoryLimitExceeded`, and the store is the store before it: the same
 /// rows with their index, it verifies, the same handle takes the next write, and it opens again
 /// and verifies.
 #[test]
@@ -1031,7 +1031,7 @@ fn a_purge_refused_for_memory_leaves_the_store_as_it_was() {
     // shortfall the refusal names when that is too little for the transaction that sets it.
     let mut limit = value_limit(&folder) as u64;
     let db = support::open_limited(&folder, 32 << 20);
-    if let Err(Error::MemoryBudgetExceeded {
+    if let Err(Error::MemoryLimitExceeded {
         requested_bytes,
         available_bytes,
         ..
@@ -1043,7 +1043,7 @@ fn a_purge_refused_for_memory_leaves_the_store_as_it_was() {
     }
     let refused = db.execute("PURGE FROM t WHERE id > 1000", &params! {});
     assert!(
-        matches!(refused, Err(Error::MemoryBudgetExceeded { .. })),
+        matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
         "a PURGE of 1,500 rows needs more than one transaction's room, so the limit of {limit} bytes refuses it: {refused:?}"
     );
     db.set_memory_limit(32_u64 << 20)

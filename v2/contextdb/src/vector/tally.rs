@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use super::directory;
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, Key, Read, Row, StagedValues, VectorId, VectorNumber};
 use crate::types::{Error, Result, Value};
@@ -27,9 +27,9 @@ pub(crate) struct Tally {
     partitions: BTreeMap<VectorId, u64>,
     /// What the statement that is running has noted, in order, so that it can be undone.
     noted: Vec<Note>,
-    notes: Reservation,
+    notes: Lease,
     /// Never read: holds what the three lists above take.
-    reserved: Reservation,
+    reserved: Lease,
 }
 
 /// One vector that a statement put under a key tuple or took from it.
@@ -56,13 +56,13 @@ fn shift(live: &mut u64, partitions: &mut u64, arrives: bool) -> bool {
 
 impl Tally {
     /// The tally of a transaction that has staged nothing.
-    pub(crate) fn new(budget: &Budget) -> Result<Tally> {
+    pub(crate) fn new(quota: &Quota) -> Result<Tally> {
         Ok(Tally {
             live: BTreeMap::new(),
             partitions: BTreeMap::new(),
             noted: Vec::new(),
-            notes: budget.reserve(0, "partition notes")?,
-            reserved: budget.reserve(0, "transaction")?,
+            notes: quota.lease(0, "partition notes")?,
+            reserved: quota.lease(0, "transaction")?,
         })
     }
 
@@ -205,7 +205,7 @@ pub(super) fn tuples(
     before: Option<&Row>,
     after: Option<StagedValues<'_>>,
     read: &dyn Read,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<(Option<Key>, Option<Key>)> {
     let at = |name: &str| position(table, name, read);
     let vector = at(&column.column)?;

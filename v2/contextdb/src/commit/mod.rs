@@ -12,7 +12,7 @@ pub use triggers::InSave;
 pub(crate) use triggers::{Triggers, fire, running, running_here, with_bound};
 pub(crate) use turn::{Draft, Turn};
 
-use crate::settings::{DiskLimit, MemoryLimit, StatementStatisticsLimit};
+use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,17 +20,26 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::query::{self, QueryResult, Statements, admin};
 use crate::schema::{self, Catalog};
 use crate::sql::plan::KeptPlans;
 use crate::sql::{self, Effect, Plan};
 use crate::stage;
-use crate::store::{ChangeSet, Create, Read, Store, View, WrapStorage, maps, memory_floor};
+use crate::store::{ChangeSet, Create, Read, Store, View, WrapStorage};
 use crate::system::{self, Clock, locked};
-use crate::types::{Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value};
+use crate::types::{
+    Ceiling, Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value,
+};
 use crate::vector::{self, Tally};
 pub use plugin::{CommitSource, CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
+
+/// The ceiling a declared memory limit puts in force for a writer.
+fn memory_ceiling(declared: Declared) -> Ceiling {
+    crate::memory::writer_ceiling(declared.into(), || {
+        crate::system::default_memory_limit(crate::store::minimum_writer_memory_bytes())
+    })
+}
 
 /// What a host may say when it opens a store for writing.
 ///
@@ -63,7 +72,7 @@ pub struct DatabaseOpenOptions {
     /// between 1 and 8 MiB. With no declaration both take their minima and keep their opening
     /// size. A writer also holds 768 KiB for each started 4 GiB of its file. A limit below the
     /// sum, 11,272,192 bytes for a file under 4 GiB, is refused with
-    /// [`crate::Error::MemoryBudgetExceeded`] and opens no store.
+    /// [`crate::Error::MemoryLimitExceeded`] and opens no store.
     ///
     /// A [`crate::ReadSession`] uses its own declared `ReadLimits::memory` ceiling.
     pub memory_limit: crate::types::MemoryLimit,
@@ -171,7 +180,7 @@ pub(crate) struct Open {
     pub(crate) triggers: Triggers,
     path: PathBuf,
     storage: Option<WrapStorage>,
-    pub(crate) budget: Budget,
+    pub(crate) quota: Quota,
     pub(crate) live: Mutex<vector::Totals>,
     pub(crate) work: Mutex<WorkDone>,
     pub(crate) signal: Arc<system::Signal>,
@@ -179,9 +188,8 @@ pub(crate) struct Open {
     pub(crate) clock: Arc<dyn Clock>,
     /// The trigger history's retention in milliseconds.
     pub(crate) audit_retention: std::sync::atomic::AtomicU64,
-    /// The limit this open started under, as `SHOW MEMORY_LIMIT` reports it.
+    /// The limit this open started under, which a later `SET MEMORY_LIMIT` may not go above.
     started_under: Option<u64>,
-    disk_started_under: Option<u64>,
     /// The commit this open stood on after dropping a damaged newest commit.
     pub(crate) past_damage: Option<TxId>,
     disk: Mutex<Option<u64>>,
@@ -228,7 +236,7 @@ pub(crate) struct Work<'a> {
     pub(crate) partitions: &'a mut Tally,
     pub(crate) erasing: &'a mut Erasure,
     pub(crate) counted: &'a mut u64,
-    pub(crate) budget: &'a Budget,
+    pub(crate) quota: &'a Quota,
     pub(crate) reader: &'a query::Reader,
     pub(crate) number: TxId,
 }
@@ -241,7 +249,7 @@ impl Staged {
             partitions: &mut self.partitions,
             erasing: &mut self.erasing,
             counted: &mut self.counted,
-            budget: &self.budget,
+            quota: &self.quota,
             reader: &self.reader,
             number: self.number,
         }
@@ -253,7 +261,7 @@ pub(crate) struct Staged {
     pub(crate) kind: Staging,
     pub(crate) erasing: Erasure,
     pub(crate) passes: Option<vector::Committed>,
-    pub(crate) budget: Budget,
+    pub(crate) quota: Quota,
     pub(crate) reader: query::Reader,
     pub(crate) changes: ChangeSet,
     /// The tables as the transaction sees them: those of the moment it began at and those it
@@ -261,7 +269,7 @@ pub(crate) struct Staged {
     pub(crate) catalog: Arc<Catalog>,
     /// The declarations it ran, in order, each with the time it read, for a commit that has
     /// to run them again.
-    pub(crate) declared: Vec<(Plan, Box<str>, Reservation, i64)>,
+    pub(crate) declared: Vec<(Plan, Box<str>, Lease, i64)>,
     /// The vector partitions its statements have made and emptied, for the limit a statement
     /// is refused by. The commit function does not read it: it counts again.
     pub(crate) partitions: Tally,
@@ -286,12 +294,12 @@ impl Core {
     pub(crate) fn load(
         view: View,
         kept: &mut Option<(TxId, Arc<Catalog>)>,
-        budget: &Budget,
+        quota: &Quota,
     ) -> Result<Self> {
         let declared = view.schema_commit()?;
         let catalog = match kept {
             Some((at, catalog)) if *at == declared => catalog.clone(),
-            _ => Arc::new(Catalog::load(&view, budget)?),
+            _ => Arc::new(Catalog::load(&view, quota)?),
         };
         *kept = Some((declared, catalog.clone()));
         Ok(Self {
@@ -303,10 +311,10 @@ impl Core {
     pub(crate) fn newest(
         &mut self,
         store: &impl crate::store::Viewing,
-        budget: &Budget,
+        quota: &Quota,
     ) -> Result<(View, Arc<Catalog>)> {
         if self.view.is_none() {
-            self.view = Some(store.view_on(budget.standing(), false)?);
+            self.view = Some(store.view_on(quota.standing(), false)?);
         }
         Ok((
             self.view.as_ref().expect("loaded view").clone(),
@@ -316,9 +324,9 @@ impl Core {
     pub(crate) fn declaration(
         &self,
         table: &str,
-        budget: &Budget,
+        quota: &Quota,
     ) -> Result<crate::memory::Owned<String>> {
-        self.catalog.declaration(table, budget)
+        self.catalog.declaration(table, quota)
     }
 }
 
@@ -384,53 +392,50 @@ impl Open {
     ) -> Result<Arc<Open>> {
         // The opening option is the session's ceiling, and the only one.
         crate::settings::sized(options.memory_limit)?;
+        // "You choose" is resolved once the store's remembered limit can be read.
         let ceiling = match options.memory_limit {
-            crate::types::MemoryLimit::Bytes(b) => Some(b),
-            crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => None,
+            crate::types::MemoryLimit::Bytes(b) => Ceiling::Bytes(b),
+            crate::types::MemoryLimit::Default | crate::types::MemoryLimit::Unlimited => {
+                Ceiling::Unlimited
+            }
         };
         let file = crate::store::data_len(path).unwrap_or(0);
         let cache = crate::memory::writer_page_cache_bytes(options.memory_limit);
-        crate::memory::admit(
-            ceiling,
-            crate::memory::account(ceiling, cache, maps(Some(file))),
-        )?;
-        let budget = Budget::new(ceiling)?;
-        let store = Store::open_for_writing(path, &budget, &options)?;
+        let baseline = crate::memory::StartupBaseline::new(
+            crate::memory::statement_plan_cache_bytes(ceiling.bytes()),
+            cache,
+            crate::store::writer_file_index_bytes(file),
+        );
+        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
+        let quota = Quota::new(ceiling)?;
+        let store = Store::open_for_writing(path, &quota, &options)?;
         let dropped = store.past_damage();
-        Self::start_on(store, budget, ceiling, path, options, verify)
+        Self::start_on(store, quota, ceiling.bytes(), path, options, verify)
             .map_err(|e| e.past_damage(dropped, path))
     }
 
     /// The rest of [`Open::start`], on the store it opened.
     fn start_on(
         store: Store,
-        budget: Budget,
+        quota: Quota,
         ceiling: Option<u64>,
         path: &Path,
         mut options: DatabaseOpenOptions,
         verify: query::Verify,
     ) -> Result<Arc<Open>> {
         let mut cache_limit = ceiling;
-        let view = crate::store::Viewing::view_on(&store, budget.standing(), false)?;
+        let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
         let settings = crate::settings::load(|at| view.setting(at))?;
         // With none named, the limit is the one the store remembers, or the default.
         if options.memory_limit.is_default() {
             let remembered = settings[MemoryLimit as usize];
             cache_limit = remembered.number();
-            budget.set_limit(crate::settings::applied(
-                MemoryLimit,
-                remembered,
-                memory_floor(),
-            ))?;
+            quota.set_ceiling(memory_ceiling(remembered))?;
         }
-        let disk_started_under = options.disk_limit.or(crate::settings::applied(
-            DiskLimit,
-            settings[DiskLimit as usize],
-            0,
-        ));
+        let disk_started_under = options.disk_limit.or(settings[DiskLimit as usize].number());
         store.disk_limit(disk_started_under);
-        let catalog = Arc::new(Catalog::load(&view, &budget)?);
-        let triggers = Triggers::new(&budget, std::mem::take(&mut options.code), &catalog)?;
+        let catalog = Arc::new(Catalog::load(&view, &quota)?);
+        let triggers = Triggers::new(&quota, std::mem::take(&mut options.code), &catalog)?;
         let live = vector::Totals::load(&view, &catalog)?;
         let past_damage = store.past_damage().then_some(view.commit());
         let newest = Core {
@@ -438,7 +443,7 @@ impl Open {
             catalog,
             view: Some(view),
         };
-        let plans = KeptPlans::new(&budget, cache_limit)?;
+        let plans = KeptPlans::new(&quota, cache_limit)?;
         if let Some(plugin) = &options.plugin {
             plugin.on_open()?;
         }
@@ -448,7 +453,7 @@ impl Open {
             last_cycle: Mutex::new(None),
             plans,
             statements: Arc::new(Statements::new(
-                &budget,
+                &quota,
                 settings[StatementStatisticsLimit as usize].number(),
             )),
             verify,
@@ -466,10 +471,9 @@ impl Open {
             cancelled: Default::default(),
             transactions: Arc::default(),
             started_under: ceiling,
-            disk_started_under,
             past_damage,
             disk: Mutex::new(disk_started_under),
-            budget,
+            quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
             committing: turn::Turn(Mutex::new(false), Default::default()),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),

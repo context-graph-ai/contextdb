@@ -14,9 +14,9 @@ use super::disk::{self, ByteTable, OWED};
 use super::failure::{self, Stored};
 use super::keys::{self, stored};
 use super::record;
-use super::{Beside, Passing};
+use super::{Beside, PeakLease};
 use super::{ChangeSet, CountId, IndexId, STAGED_BYTES, TableId, Undo, VectorId, VectorNumber};
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::types::Result;
 
 /// One thing a transaction has staged to drop.
@@ -76,7 +76,7 @@ type Slices<'t> = Table<'t, u64, &'static [u8]>;
 struct Batch<'a> {
     left: u64,
     done: Reclaim,
-    held: &'a mut Reservation,
+    held: &'a mut Lease,
 }
 
 impl Batch<'_> {
@@ -142,7 +142,7 @@ fn take(
     (t, slices): (&mut Tables, &mut Slices),
     (key, value): (&[u8], &[u8]),
     b: &mut Batch,
-    cover: &mut Passing,
+    cover: &mut PeakLease,
     write: &Write,
 ) -> Stored<Option<Vec<u8>>> {
     let (source, named) = (key[1], &key[2..]);
@@ -158,7 +158,7 @@ fn take(
         return Ok(None);
     }
     let id = u32::from_be_bytes(*named.first_chunk().ok_or_else(failure::unsound)?);
-    let besides = |bytes: &[u8], cover: &mut Passing| -> Stored<Vec<Beside>> {
+    let besides = |bytes: &[u8], cover: &mut PeakLease| -> Stored<Vec<Beside>> {
         Ok(record::decode_record(bytes, cover)?.besides().collect())
     };
     let mut done = true;
@@ -254,7 +254,7 @@ fn take(
 pub(super) fn reclaim(
     given: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     (t, slices): (&mut Tables, &mut Slices),
-    (held, cover): (&mut Reservation, &mut Passing),
+    (held, cover): (&mut Lease, &mut PeakLease),
     write: &Write,
 ) -> Stored<Reclaim> {
     let mut b = Batch {
@@ -318,7 +318,7 @@ pub(super) fn write(
     numbers: &mut Table<'_, u64, u64>,
     write: &redb::WriteTransaction,
 ) -> Stored<()> {
-    let mut cover = changes.reserved.passing();
+    let mut cover = changes.reserved.peak_lease();
     let commit = changes.commit_number().0.to_le_bytes();
     let mut marks = Vec::new();
     for dropped in &changes.dropped {
@@ -345,7 +345,7 @@ pub(super) fn write(
                 // The versions first: a version's cell goes free at the last holder of it in
                 // commit order, unless the row holds it, whose own cell goes after.
                 let [rows, .., versions] = &mut *t;
-                let mut second = changes.reserved.passing();
+                let mut second = changes.reserved.peak_lease();
                 let mut cell = |key: &[u8]| -> Stored<Option<Beside>> {
                     let Some(row) = rows.get(key)? else {
                         return Ok(None);
@@ -412,7 +412,7 @@ fn rewrite(
     records: &mut ByteTable<'_>,
     table: TableId,
     slot: usize,
-    (reserved, cover): (&mut Reservation, &mut Passing),
+    (reserved, cover): (&mut Lease, &mut PeakLease),
     write: &redb::WriteTransaction,
     mut kept: impl FnMut(&[u8], Option<Beside>) -> Stored<()>,
 ) -> Stored<()> {

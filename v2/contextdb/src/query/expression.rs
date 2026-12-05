@@ -10,7 +10,7 @@ use std::io::{Cursor, Write};
 use serde_json::{Number, Value as Json};
 
 use super::bind::bind;
-use crate::memory::{Passing, Reservation, node};
+use crate::memory::{Lease, PeakLease, node};
 use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, not_supported};
@@ -121,10 +121,10 @@ pub(crate) struct Kept {
     values: RefCell<Vec<(String, Json)>>,
     bytes: Cell<u64>,
     live: Cell<u64>,
-    cover: RefCell<Passing>,
+    cover: RefCell<PeakLease>,
 }
 impl Kept {
-    pub(crate) fn new(cover: Passing) -> Self {
+    pub(crate) fn new(cover: PeakLease) -> Self {
         Self {
             values: RefCell::default(),
             bytes: Cell::new(0),
@@ -185,7 +185,7 @@ pub(crate) struct EvalContext<'a> {
     now: i64,
     subqueries: &'a [(usize, List)],
     pub(super) said: Option<&'a RefCell<Vec<String>>>,
-    pub(super) held: Option<&'a RefCell<Reservation>>,
+    pub(super) held: Option<&'a RefCell<Lease>>,
     pub(super) explained: Option<&'a Plan>,
     pub(super) sets: Option<super::SetContext<'a>>,
     pub(super) membership: Option<usize>,

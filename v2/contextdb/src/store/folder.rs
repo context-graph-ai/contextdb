@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::system::{self, Clock, Folder, Opening};
 use crate::types::{Error, Result};
 
@@ -145,10 +145,10 @@ impl Export {
     }
 
     /// The store written in the export's folder, every file of it opened in that folder.
-    pub(super) fn writer(&self, budget: &Budget, options: &WriteOpenOptions) -> Result<Store> {
+    pub(super) fn writer(&self, quota: &Quota, options: &WriteOpenOptions) -> Result<Store> {
         let dir = self.made.0.try_clone().map(|made| Folder(made, true));
         let dir = dir.map_err(|e| failure::failed(&self.path, "export", e))?;
-        writing_in(&self.path, dir, budget, options, 0)
+        writing_in(&self.path, dir, quota, options, 0)
     }
 
     /// The bytes of the data file in the export's folder, wherever that has moved.
@@ -279,7 +279,7 @@ impl redb::StorageBackend for DataFile {
             .0
             .lock()
             .unwrap()
-            .cover(super::maps(Some(len)))
+            .cover(super::writer_file_index_bytes(len))
             .map_err(io::Error::other)?;
         Ok(sound(&self.1)?)
     }
@@ -342,7 +342,7 @@ impl StorageBackend for Plain {
 
     /// A lengthening reserves its disk blocks first, natively where the system can and
     /// otherwise by writing zeros, so a later write into it does not find the disk full; a
-    /// failed reservation leaves the contents as they were.
+    /// failed lease leaves the contents as they were.
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut from = self.0.metadata()?.len();
         if len > from {
@@ -843,7 +843,7 @@ pub(super) fn writer_running(folder: &Path) -> io::Result<bool> {
 /// Opens `folder` for writing, making it when the open may create the store.
 pub(super) fn writing(
     folder: &Path,
-    budget: &Budget,
+    quota: &Quota,
     options: &WriteOpenOptions,
     bytes: u64,
 ) -> Result<Store> {
@@ -855,7 +855,7 @@ pub(super) fn writing(
     }
     let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
     let dir = dir.map(|dir| Folder(dir, false));
-    writing_in(folder, dir.map_err(failed)?, budget, options, bytes)
+    writing_in(folder, dir.map_err(failed)?, quota, options, bytes)
 }
 
 /// Takes writer ownership of the folder open as `dir`, named `folder`, within the caller's
@@ -864,14 +864,14 @@ pub(super) fn writing(
 fn writing_in(
     folder: &Path,
     dir: Folder,
-    budget: &Budget,
+    quota: &Quota,
     options: &WriteOpenOptions,
     mut bytes: u64,
 ) -> Result<Store> {
     let failed = |e| failure::failed(folder, "open", e);
-    let mut cache = budget.reserve(bytes, super::CACHE_NEEDED)?;
+    let mut cache = quota.lease(bytes, super::CACHE_NEEDED)?;
     let maps: MapCover = Arc::new((
-        Mutex::new(cache.passing()),
+        Mutex::new(cache.peak_lease()),
         Default::default(),
         Default::default(),
     ));
@@ -884,7 +884,9 @@ fn writing_in(
         let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &maps)?;
         super::format::opened(&backend, folder)?;
         // Only a writer holds the page maps of its file.
-        locked(&maps.0).cover(super::maps(Some(redb::StorageBackend::len(&backend)?)))?;
+        locked(&maps.0).cover(super::writer_file_index_bytes(redb::StorageBackend::len(
+            &backend,
+        )?))?;
         // Waits at most for a probe's instant.
         let running = Locked::exclusive(open(name, Opening::Read)?)?;
         if options.memory_limit.is_default() && bytes != 0 {
@@ -928,7 +930,7 @@ fn writing_in(
         held: Held {
             maps,
             folder: folder.into(),
-            budget: budget.clone(),
+            quota: quota.clone(),
             _cache: cache,
         },
     };

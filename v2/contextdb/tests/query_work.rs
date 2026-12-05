@@ -179,7 +179,7 @@ fn padded(number: i64, len: usize) -> String {
 fn assert_refused_by_the_memory_limit(db: &Database, sql: &str) {
     let refusal = support::refusal(db, sql);
     assert!(
-        matches!(refusal, Error::MemoryBudgetExceeded { .. }),
+        matches!(refusal, Error::MemoryLimitExceeded { .. }),
         "{sql}\nwas refused by {refusal:?}, not by the memory limit"
     );
 }

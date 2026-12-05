@@ -113,7 +113,7 @@ fn stages(
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
     changed |= expire::audit(open, state)? > 0;
     let (view, catalog) = open.newest()?;
-    let mut listed = open.budget.reserve(0, "maintenance")?;
+    let mut listed = open.quota.lease(0, "maintenance")?;
     let totals = locked(&open.live).clone();
     let work = vector::unindexed_work(&view, &catalog, &mut listed, &totals)?;
     drop((view, catalog));
@@ -137,7 +137,7 @@ fn stages(
             check()?;
             let (view, catalog) = open.newest()?;
             let vectors = locked(&open.live).live(item.vector);
-            let step = vector::prepare(item, &view, &catalog, &open.budget, vectors);
+            let step = vector::prepare(item, &view, &catalog, &open.quota, vectors);
             drop((view, catalog));
             let mut staged = open.turn()?.begin()?;
             let step = step.and_then(|step| match step {
@@ -150,7 +150,7 @@ fn stages(
             });
             match step {
                 Ok(rows) => done += rows,
-                Err(Error::MemoryBudgetExceeded {
+                Err(Error::MemoryLimitExceeded {
                     requested_bytes, ..
                 }) => {
                     staged.again()?;
@@ -160,7 +160,7 @@ fn stages(
                         requested_bytes,
                         s.changes,
                         s.catalog,
-                        &mut open.budget.reserve(0, "maintenance")?,
+                        &mut open.quota.lease(0, "maintenance")?,
                     )?;
                 }
                 Err(other) => return Err(other),
@@ -181,10 +181,10 @@ fn stages(
             let mut alone = false;
             loop {
                 let mut staged = open.turn()?.begin()?;
-                let (budget, rows, s) = (&open.budget, SEAL_ROWS, staged.work());
+                let (quota, rows, s) = (&open.quota, SEAL_ROWS, staged.work());
                 let (sealed, first) = match alone {
-                    true => vector::sealing(s.changes, s.catalog, budget, rows, true)?,
-                    false => (vector::seal(s.changes, s.catalog, budget, rows)?, None),
+                    true => vector::sealing(s.changes, s.catalog, quota, rows, true)?,
+                    false => (vector::seal(s.changes, s.catalog, quota, rows)?, None),
                 };
                 let staging = !staged.changes.is_empty();
                 let base = staged.changes.first().commit();
@@ -247,7 +247,7 @@ fn stages(
 fn stalls(
     open: &Open,
     full: Vec<(crate::store::VectorId, u32, u64)>,
-    held: &mut crate::memory::Reservation,
+    held: &mut crate::memory::Lease,
 ) -> Result<()> {
     let kept = open.store.space().full;
     if kept.is_empty() && full.is_empty() {
@@ -343,8 +343,8 @@ pub(crate) fn compact(
     }
     report.compaction_free_ratio = Some(free as f64 / total.max(1) as f64);
     let _room = open
-        .budget
-        .reserve(crate::store::COMPACTION_ROOM, "transaction")
+        .quota
+        .lease(crate::store::COMPACTION_ROOM, "transaction")
         .inspect_err(|_| report.memory_refused = Some(true))?;
     let stop = if running {
         (total as f64 * ratio(CompactionStop)).ceil() as u64
@@ -397,12 +397,12 @@ pub struct ExportReport {
 pub(crate) fn export(
     view: &crate::store::View,
     dest: &std::path::Path,
-    budget: &crate::memory::Budget,
+    quota: &crate::memory::Quota,
 ) -> Result<ExportReport> {
-    let budget = budget.statement();
-    let catalog = crate::schema::Catalog::load(view, &budget)?;
-    verify(view, &catalog, &budget)?;
-    let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &budget)?;
+    let quota = quota.for_statement();
+    let catalog = crate::schema::Catalog::load(view, &quota)?;
+    verify(view, &catalog, &quota)?;
+    let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &quota)?;
     Ok(ExportReport {
         snapshot_tx: view.commit(),
         records,
@@ -486,10 +486,10 @@ fn pass(
         view.deliveries(
             (Excluded(cursor.as_slice()), Included(upper.as_slice())),
             &mut |k, bytes| {
-                let mut held = open.budget.reserve(0, "delivery attempt")?;
+                let mut held = open.quota.lease(0, "delivery attempt")?;
                 let mut delivery = identity(&view, k, bytes, &mut held)?;
                 let (sink, action) = (&delivery.sink, delivery.event.action_id);
-                open.deliveries.examine(&open.budget, sink, action)?;
+                open.deliveries.examine(&open.quota, sink, action)?;
                 let registration = locked(&open.deliveries.callbacks)
                     .get(&delivery.sink)
                     .cloned();
@@ -502,7 +502,7 @@ fn pass(
                     Ok(())
                 };
                 let admitted = match (table, &registration, loaded) {
-                    (_, _, Err(Error::MemoryBudgetExceeded { .. })) => {
+                    (_, _, Err(Error::MemoryLimitExceeded { .. })) => {
                         let mut counters = locked(&open.deliveries.counters);
                         let window = &mut counters.get_mut(&delivery.sink).expect("examined").0;
                         (window.window_refusals, window.window_refused) =
@@ -589,8 +589,8 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             }
             let mut staged = guard.stage(false, &crate::query::Reader::admin())?;
             let mut held = open
-                .budget
-                .reserve((name.len() * 2 + 160) as u64, "schedule dispatch")?;
+                .quota
+                .lease((name.len() * 2 + 160) as u64, "schedule dispatch")?;
             let Some((EventDeclaration::Schedule(schedule), _)) =
                 staged.catalog.event(&(Kind::Schedule, name.clone()))
             else {
@@ -610,7 +610,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let next = due.saturating_add(every.saturating_mul(advance));
             let missed = schedule.missed_tick_policy == FailLoud && ticks > 1;
             let callback = open.triggers.schedule(schedule)?;
-            let mut catalog = staged.catalog.next(&staged.budget)?;
+            let mut catalog = staged.catalog.next(&staged.quota)?;
             catalog.advance_schedule(name, next, staged.work().changes)?;
             *staged.work().catalog = Arc::new(catalog);
             let (staged, result) = staged.bound(|save| {
@@ -631,7 +631,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             if let Err(error) = result {
                 let mut settlement = open.turn()?.begin()?;
                 if settlement.catalog.schedules.get(name) == Some(&due) {
-                    let mut catalog = settlement.catalog.next(&settlement.budget)?;
+                    let mut catalog = settlement.catalog.next(&settlement.quota)?;
                     catalog.advance_schedule(name, next, settlement.work().changes)?;
                     *settlement.work().catalog = Arc::new(catalog);
                     settlement.commit()?;

@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 pub(crate) use self::alter::{Declared, named};
 pub(crate) use self::rules::{Reference, Rules};
-use crate::memory::{self, Budget, Owned, Reservation};
+use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::ast::EventDeclaration;
 use crate::sql::plan::{CreateTablePlan, InsertPlan};
 use crate::sql::{self, Expr, Plan};
@@ -394,7 +394,7 @@ pub(crate) struct Catalog {
     numbers: [u32; 3],
     /// What the entries are charged, together.
     entries: u64,
-    held: Reservation,
+    held: Lease,
 }
 
 /// Puts `item` in its place in a sorted list, or takes it out.
@@ -454,8 +454,8 @@ impl Catalog {
         self.edges.iter().filter_map(|id| self.by_id(*id))
     }
 
-    fn empty(budget: &Budget) -> Result<Self> {
-        let none = || budget.reserve(0, "loading declarations");
+    fn empty(quota: &Quota) -> Result<Self> {
+        let none = || quota.lease(0, "loading declarations");
         Ok(Self {
             tables: BTreeMap::new(),
             events: BTreeMap::new(),
@@ -470,12 +470,12 @@ impl Catalog {
     }
 
     /// Loads each declaration under a temporary bound; keeps its counted allocation charge.
-    pub(crate) fn load(view: &View, budget: &Budget) -> Result<Catalog> {
-        let mut catalog = Self::empty(budget)?;
-        let mut cover = budget.passing("decoding declaration values")?;
+    pub(crate) fn load(view: &View, quota: &Quota) -> Result<Catalog> {
+        let mut catalog = Self::empty(quota)?;
+        let mut cover = quota.peak_lease("decoding declaration values")?;
         // Every table comes before every event declaration, and an event type before a route.
         view.each_schema(|bytes| {
-            let mut charge = budget.reserve(0, "loading declarations")?;
+            let mut charge = quota.lease(0, "loading declarations")?;
             if bytes.first() != Some(&(Kind::Table as u8)) {
                 let (event, heap) = record::decode_event(bytes, view, &mut charge, &mut cover)?;
                 if let EventDeclaration::Schedule(d) = &event
@@ -483,7 +483,7 @@ impl Catalog {
                 {
                     return Err(view.damaged("inconsistent schedule runtime state"));
                 }
-                catalog.put_event((event, heap), charge, budget)
+                catalog.put_event((event, heap), charge, quota)
             } else {
                 let (mut table, _) = record::decode(bytes, view, &mut charge, &mut cover)?;
                 table.stored = bytes.len() as u32;
@@ -491,7 +491,7 @@ impl Catalog {
                 charge.grow(3 * shapes)?;
                 let table = table.shaped();
                 charge.shrink(2 * shapes);
-                catalog.put(table, charge, budget)
+                catalog.put(table, charge, quota)
             }
         })?;
         view.deliveries(
@@ -519,18 +519,18 @@ impl Catalog {
             )?;
         }
         // A reference may name a table loaded after its own.
-        let _copy = budget.reserve(catalog.pointers(), "loading declarations")?;
+        let _copy = quota.lease(catalog.pointers(), "loading declarations")?;
         for table in catalog.tables.clone().into_values() {
-            catalog.relate(&table, true, budget)?;
+            catalog.relate(&table, true, quota)?;
         }
         catalog.fit()?;
         Ok(catalog)
     }
 
     /// A version that shares every entry with this one.
-    pub(crate) fn next(&self, budget: &Budget) -> Result<Self> {
+    pub(crate) fn next(&self, quota: &Quota) -> Result<Self> {
         Ok(Self {
-            held: budget.reserve(self.pointers(), "copying declarations")?,
+            held: quota.lease(self.pointers(), "copying declarations")?,
             tables: self.tables.clone(),
             events: self.events.clone(),
             schedules: self.schedules.clone(),
@@ -568,27 +568,27 @@ impl Catalog {
     }
 
     /// Puts a table, charged `held`, in place of the one of its name.
-    fn put(&mut self, table: Table, held: Reservation, budget: &Budget) -> Result<()> {
+    fn put(&mut self, table: Table, held: Lease, quota: &Quota) -> Result<()> {
         let table = Owned::shared(table, held)?;
         if let Some(old) = self.tables.insert(table.name.clone(), table.clone()) {
-            self.relate(&old, false, budget)?;
+            self.relate(&old, false, quota)?;
         }
         if !self.ids.contains_key(&table.id) {
             let name = table.name.clone();
-            self.edit(table.id, budget, |on| on.name = name)?;
+            self.edit(table.id, quota, |on| on.name = name)?;
         }
-        self.relate(&table, true, budget)
+        self.relate(&table, true, quota)
     }
 
     /// Takes a table out, with what a commit looks up for it.
-    fn take(&mut self, name: &str, budget: &Budget) -> Result<()> {
+    fn take(&mut self, name: &str, quota: &Quota) -> Result<()> {
         let old = self.tables.remove(name).expect("a declared table");
         self.ids.remove(&old.id);
-        self.relate(&old, false, budget)
+        self.relate(&old, false, quota)
     }
 
     /// Puts or takes out a table's VECTOR columns, edges and references; numbers count past it.
-    fn relate(&mut self, table: &Table, put: bool, budget: &Budget) -> Result<()> {
+    fn relate(&mut self, table: &Table, put: bool, quota: &Quota) -> Result<()> {
         for vector in &table.vectors {
             match put {
                 true => self.vectors.insert(vector.id, table.id),
@@ -599,13 +599,13 @@ impl Catalog {
         if indexes.any(|index| index.name.starts_with("__graph_edge_")) {
             let mut edges = Vec::clone(&self.edges);
             toggle(&mut edges, table.id, put);
-            let held = budget.reserve(size_of_val(&edges[..]) as u64, "a declaration")?;
+            let held = quota.lease(size_of_val(&edges[..]) as u64, "a declaration")?;
             self.edges = Arc::new(Owned::charged(edges, held));
         }
         for reference in &table.rules.references {
             if let Some(parent) = self.table(&reference.parent).map(|parent| parent.id) {
                 let child = table.name.clone();
-                self.edit(parent, budget, |on| toggle(&mut on.children, child, put))?;
+                self.edit(parent, quota, |on| toggle(&mut on.children, child, put))?;
             }
         }
         let [vectors, indexes, counts] = &mut self.numbers;
@@ -617,8 +617,8 @@ impl Catalog {
     }
 
     /// Puts an event declaration, charged `held`, ON its table.
-    fn put_event(&mut self, event: Event, held: Reservation, budget: &Budget) -> Result<()> {
-        self.mention(&event.0, true, budget)?;
+    fn put_event(&mut self, event: Event, held: Lease, quota: &Quota) -> Result<()> {
+        self.mention(&event.0, true, quota)?;
         let (kind, name) = event.0.identity();
         let key = (kind, name.to_owned());
         self.events.insert(key, Owned::shared(event, held)?);
@@ -626,13 +626,13 @@ impl Catalog {
     }
 
     /// Takes an event declaration out.
-    fn take_event(&mut self, key: &(Kind, String), budget: &Budget) -> Result<()> {
+    fn take_event(&mut self, key: &(Kind, String), quota: &Quota) -> Result<()> {
         let old = self.events.remove(key).expect("a declared event");
-        self.mention(&old.0, false, budget)
+        self.mention(&old.0, false, quota)
     }
 
     /// Names a trigger, an event type or a route ON the table it is of, or no longer.
-    fn mention(&mut self, event: &EventDeclaration, put: bool, budget: &Budget) -> Result<()> {
+    fn mention(&mut self, event: &EventDeclaration, put: bool, quota: &Quota) -> Result<()> {
         use EventDeclaration::{EventType, Route, Trigger};
         let table = match event {
             Trigger(d) => &d.table,
@@ -648,18 +648,18 @@ impl Catalog {
         };
         let (kind, name) = event.identity();
         let key = (kind, name.to_owned());
-        self.edit(id, budget, |on| toggle(&mut on.events, key, put))
+        self.edit(id, quota, |on| toggle(&mut on.events, key, put))
     }
 
     /// Puts what a commit looks up for a table, as `change` leaves it, as a new entry.
-    fn edit(&mut self, id: TableId, budget: &Budget, change: impl FnOnce(&mut On)) -> Result<()> {
+    fn edit(&mut self, id: TableId, quota: &Quota, change: impl FnOnce(&mut On)) -> Result<()> {
         let on = self.ids.get(&id);
         let mut on = on.map_or_else(On::default, |on| On::clone(on));
         change(&mut on);
         let slot = size_of::<(Kind, String)>() as u64;
         let names = on.events.iter().map(|(_, n)| n).chain(&on.children);
         let bytes = names.chain([&on.name]).map(|n| n.len() as u64 + slot);
-        let held = budget.reserve(bytes.sum(), "a declaration")?;
+        let held = quota.lease(bytes.sum(), "a declaration")?;
         self.ids.insert(id, Owned::shared(on, held)?);
         Ok(())
     }
@@ -675,7 +675,7 @@ impl Catalog {
         plans: impl Iterator<Item = &'p Plan>,
         changes: &mut ChangeSet,
         now: u32,
-        budget: &Budget,
+        quota: &Quota,
     ) -> Result<()> {
         for name in plans.filter_map(subject) {
             let stamped = |t: &&Table| t.meta.retain.is_some() && t.rules.retain_since.is_none();
@@ -684,8 +684,8 @@ impl Catalog {
             };
             table.rules.retain_since = Some(now);
             changes.put_schema(&Kind::Table.key(name), record::encode(&mut table))?;
-            let held = budget.reserve(table.heap, "a declaration")?;
-            self.put(table, held, budget)?;
+            let held = quota.lease(table.heap, "a declaration")?;
+            self.put(table, held, quota)?;
         }
         self.fit()
     }
@@ -702,10 +702,10 @@ impl Catalog {
     /// The name of every table, in name order.
     pub(crate) fn table_names(
         &self,
-        budget: &Budget,
+        quota: &Quota,
         allowed: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Owned<Vec<String>>> {
-        let held = self.answering(budget, 1)?;
+        let held = self.answering(quota, 1)?;
         let names = self
             .tables
             .keys()
@@ -716,20 +716,19 @@ impl Catalog {
     }
 
     /// Holds `copies` of the whole catalog: this version's nodes and keys, and every entry.
-    pub(crate) fn answering(&self, budget: &Budget, copies: u64) -> Result<Reservation> {
+    pub(crate) fn answering(&self, quota: &Quota, copies: u64) -> Result<Lease> {
         let whole = self.held.bytes() + self.entries;
-        budget.reserve(copies * whole, "catalog answer")
+        quota.lease(copies * whole, "catalog answer")
     }
 
     /// A table's declaration as `.schema` prints it, or `TableNotFound`.
     /// The text, run again, declares the same table.
-    pub(crate) fn declaration(&self, name: &str, budget: &Budget) -> Result<Owned<String>> {
+    pub(crate) fn declaration(&self, name: &str, quota: &Quota) -> Result<Owned<String>> {
         let name = crate::sql::identifier(name);
         let table = self
             .table(name)
             .ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
-        let mut held =
-            budget.reserve(SCHEMA * u64::from(table.stored), "rendering a declaration")?;
+        let mut held = quota.lease(SCHEMA * u64::from(table.stored), "rendering a declaration")?;
         let text = render::declaration(table);
         held.shrink(held.bytes().saturating_sub(text.capacity() as u64));
         Ok(Owned::charged(text, held))
@@ -737,18 +736,18 @@ impl Catalog {
 
     /// Projects a supplied declaration through the same metadata as stored tables.
     pub(crate) fn declared_table(create: &CreateTablePlan) -> Result<(String, TableMeta)> {
-        let budget = Budget::new(None)?;
-        let mut catalog = Self::empty(&budget)?;
-        let table = check::new_table(create, None, &budget)?;
-        catalog.put(table, budget.reserve(0, "a declaration")?, &budget)?;
+        let quota = Quota::new(crate::types::Ceiling::Unlimited)?;
+        let mut catalog = Self::empty(&quota)?;
+        let table = check::new_table(create, None, &quota)?;
+        catalog.put(table, quota.lease(0, "a declaration")?, &quota)?;
         Ok((create.name.clone(), catalog.table_meta(&create.name)?))
     }
 
-    /// [`Self::table_meta`] as an answer charged to `budget`, which holds twice the table's heap.
-    pub(crate) fn meta_answer(&self, name: &str, budget: &Budget) -> Result<Owned<TableMeta>> {
+    /// [`Self::table_meta`] as an answer charged to `quota`, which holds twice the table's heap.
+    pub(crate) fn meta_answer(&self, name: &str, quota: &Quota) -> Result<Owned<TableMeta>> {
         let name = crate::sql::identifier(name);
         let heap = self.table(name).map_or(0, |t| t.heap);
-        let held = budget.reserve(2 * heap, "table metadata answer")?;
+        let held = quota.lease(2 * heap, "table metadata answer")?;
         Ok(Owned::charged(self.table_meta(name)?, held))
     }
 
@@ -839,14 +838,14 @@ pub(crate) fn declare(
     catalog: &Catalog,
     changes: &mut ChangeSet,
     now: i64,
-    budget: &crate::memory::Budget,
+    quota: &crate::memory::Quota,
 ) -> Result<Declared> {
     use EventDeclaration::*;
     let copied = match plan {
         Plan::CreateIndex(c) => catalog.table(&c.table).map_or(0, |t| t.stored),
         _ => 0,
     };
-    let _copying = budget.reserve(
+    let _copying = quota.lease(
         SCHEMA * u64::from(copied),
         "assembling an index declaration",
     )?;
@@ -854,9 +853,9 @@ pub(crate) fn declare(
         plan,
         Plan::AlterTable(_) | Plan::DropTable(_) | Plan::DropIndex(_)
     ) {
-        return alter::declare(plan, catalog, changes, now, budget);
+        return alter::declare(plan, catalog, changes, now, quota);
     }
-    let mut next = catalog.next(budget)?;
+    let mut next = catalog.next(quota)?;
     let mut table = match plan {
         Plan::DeclareEvent(event) => {
             let (kind, name) = event.identity();
@@ -889,8 +888,8 @@ pub(crate) fn declare(
             }
             let (record, heap) = record::encode_event(event);
             changes.put_schema(&kind.key(name), record)?;
-            let held = budget.reserve(heap, "a declaration")?;
-            next.put_event((event.clone(), heap), held, budget)?;
+            let held = quota.lease(heap, "a declaration")?;
+            next.put_event((event.clone(), heap), held, quota)?;
             if let Schedule(d) = event {
                 next.advance_schedule(
                     name,
@@ -926,7 +925,7 @@ pub(crate) fn declare(
                     "{noun} '{name}'{on} does not exist"
                 )));
             }
-            next.take_event(&key, budget)?;
+            next.take_event(&key, quota)?;
             if *kind == Kind::Schedule {
                 next.schedules.remove(name);
                 changes.put_schedule(name, None)?;
@@ -935,7 +934,7 @@ pub(crate) fn declare(
             return Ok(next.into());
         }
         Plan::CreateTable(create) if !next.tables.contains_key(&create.name) => {
-            let mut table = check::new_table(create, Some(catalog), budget)?;
+            let mut table = check::new_table(create, Some(catalog), quota)?;
             table.id = changes.take_table_number()?;
             table
         }
@@ -961,8 +960,8 @@ pub(crate) fn declare(
     let made = table.rules.counts.iter().map(|count| count.id);
     let counts = made.filter(|id| !before(*id)).collect();
     changes.put_schema(&Kind::Table.key(&table.name), record::encode(&mut table))?;
-    let held = budget.reserve(table.heap, "a declaration")?;
-    next.put(table.shaped(), held, budget)?;
+    let held = quota.lease(table.heap, "a declaration")?;
+    next.put(table.shaped(), held, quota)?;
     let mut declared = Declared::from(next);
     declared.counts = counts;
     Ok(declared)

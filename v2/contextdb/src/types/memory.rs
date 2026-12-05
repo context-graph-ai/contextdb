@@ -51,6 +51,32 @@ impl MemoryLimit {
     }
 }
 
+/// The limit in force once a store is open: a number of bytes, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ceiling {
+    Bytes(u64),
+    Unlimited,
+}
+
+impl Ceiling {
+    pub(crate) const fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Unlimited => None,
+        }
+    }
+}
+
+/// What `Database::memory_limit()` hands back to the user.
+impl From<Ceiling> for MemoryLimit {
+    fn from(ceiling: Ceiling) -> Self {
+        match ceiling {
+            Ceiling::Bytes(bytes) => Self::Bytes(bytes),
+            Ceiling::Unlimited => Self::Unlimited,
+        }
+    }
+}
+
 impl From<u64> for MemoryLimit {
     fn from(bytes: u64) -> Self {
         Self::from_bytes(bytes)

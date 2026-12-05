@@ -112,7 +112,7 @@ fn each_read_limit_refuses_by_name() {
         })
         .err();
     assert!(
-        matches!(overflow_open, Some(Error::MemoryBudgetExceeded { .. })),
+        matches!(overflow_open, Some(Error::MemoryLimitExceeded { .. })),
         "u64::MAX - 1 at 100% cache share must refuse instead of overflowing: {overflow_open:?}"
     );
     let huge = 1u64 << 60;
@@ -151,7 +151,7 @@ fn each_read_limit_refuses_by_name() {
             Value::Int64(0),
             support::text(&max_finite.to_string()),
         ],
-        "SHOW READ_CACHE_SHARE must not silently clamp u64 budgets above i64::MAX"
+        "SHOW READ_CACHE_SHARE must not silently clamp u64 limits above i64::MAX"
     );
     for share in [95, 100] {
         let limits = ReadLimits {
@@ -161,7 +161,7 @@ fn each_read_limit_refuses_by_name() {
         assert!(
             matches!(
                 db.read_session(limits),
-                Err(Error::MemoryBudgetExceeded { .. })
+                Err(Error::MemoryLimitExceeded { .. })
             ),
             "a cache of {share}% leaves the session no memory"
         );
@@ -259,7 +259,7 @@ fn each_read_limit_refuses_by_name() {
         let mut floor = wide.clone();
         floor.memory = MemoryLimit::Bytes(1 << 20);
         let bytes = match open(floor.clone()) {
-            Err(Error::MemoryBudgetExceeded {
+            Err(Error::MemoryLimitExceeded {
                 requested_bytes, ..
             }) => requested_bytes,
             _ => panic!("M1: 1 MiB is under a reader's floor, and its refusal names it"),
@@ -269,7 +269,7 @@ fn each_read_limit_refuses_by_name() {
         floor.memory = MemoryLimit::Bytes(bytes - 1);
         assert!(matches!(
             open(floor),
-            Err(Error::MemoryBudgetExceeded { .. })
+            Err(Error::MemoryLimitExceeded { .. })
         ));
         let mut small = wide.clone();
         small.memory = MemoryLimit::Bytes(16 << 20);
@@ -277,7 +277,7 @@ fn each_read_limit_refuses_by_name() {
         let result = open(small)
             .unwrap()
             .execute("SELECT $body", &params! { "body" => "x".repeat(17 << 20) });
-        assert!(matches!(result, Err(Error::MemoryBudgetExceeded { .. })));
+        assert!(matches!(result, Err(Error::MemoryLimitExceeded { .. })));
         let mut tables = wide.clone();
         tables.tables = Some(["t".to_owned()].into());
         let only = open(tables).unwrap();
@@ -489,7 +489,7 @@ fn a_default_reader_holds_no_page_maps_and_a_writer_holds_what_it_did() {
                 .map(drop),
         };
         match opened {
-            Err(Error::MemoryBudgetExceeded {
+            Err(Error::MemoryLimitExceeded {
                 requested_bytes, ..
             }) => requested_bytes as usize,
             other => panic!("a limit of {limit} below the floor gave {other:?}"),

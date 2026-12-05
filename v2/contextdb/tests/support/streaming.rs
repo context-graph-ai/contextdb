@@ -674,7 +674,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let tx = db.transaction().unwrap();
     let held = tx.execute("UPDATE u SET body = $body", &params! {"body" => body});
     assert!(
-        matches!(held, Err(Error::MemoryBudgetExceeded { .. })),
+        matches!(held, Err(Error::MemoryLimitExceeded { .. })),
         "{held:?}"
     );
 }

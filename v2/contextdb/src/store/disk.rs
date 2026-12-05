@@ -32,7 +32,7 @@ use super::{
 };
 use super::{NOTE, SET, counts, drop, locked, record, split};
 use super::{VectorId, VectorNumber, VectorRecord};
-use crate::memory::{Budget, Passing, Reservation};
+use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::{Error, MemoryLimit, Result, TxId, Value};
 
 /// Rows: table number and key, to the row as `record` writes it.
@@ -169,7 +169,7 @@ pub(super) fn release(
     key: &[u8],
     (before, after): (Row, &[Beside]),
     (commit, erasing): (u64, bool),
-    cover: &mut Passing,
+    cover: &mut PeakLease,
     write: &redb::WriteTransaction,
 ) -> Stored<()> {
     use redb::ReadableTableMetadata as _;
@@ -245,10 +245,7 @@ fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Declared
 pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<MemoryLimit> {
     let read = data.begin_read()?;
     let numbers = read.open_table(NUMBERS)?;
-    Ok(crate::settings::decode_memory_limit(setting(
-        &numbers,
-        Setting::MemoryLimit as usize,
-    )?))
+    Ok(setting(&numbers, Setting::MemoryLimit as usize)?.into())
 }
 
 /// Makes the tables in a data file that does not have them yet.
@@ -288,7 +285,7 @@ pub(crate) struct Moment {
     commit: TxId,
     pub(super) folder: Arc<Path>,
     pub(super) _pin: Option<super::Pin>,
-    _roots: Option<(Reservation, Reservation)>,
+    _roots: Option<(Lease, Lease)>,
 }
 
 // A walk over a span: forward it lends each pair, backward it is the library's range
@@ -299,7 +296,7 @@ enum Walk {
 }
 
 pub(super) enum Tables<'a> {
-    Read(&'a ReadTransaction, (Reservation, Reservation)),
+    Read(&'a ReadTransaction, (Lease, Lease)),
     Write(&'a redb::WriteTransaction, &'a Moment),
 }
 impl Tables<'_> {
@@ -422,7 +419,7 @@ impl Moment {
         table: u32,
         span: &Span,
         back: bool,
-        cover: &'a mut Passing,
+        cover: &'a mut PeakLease,
     ) -> Result<impl Iterator<Item = Result<(Key, Row)>> + use<'a>> {
         self.scan(&self.rows, table, span, back, move |key, row| {
             if key.len() > super::KEY_LIMIT {
@@ -476,7 +473,7 @@ impl Moment {
         })
     }
 
-    fn row(&self, table: u32, key: &Key, cover: &mut Passing) -> Stored<Option<Row>> {
+    fn row(&self, table: u32, key: &Key, cover: &mut PeakLease) -> Stored<Option<Row>> {
         let row = self.rows.get(stored(table, &key.0).as_slice())?;
         let row = row.map(|row| record::decode_record(row.value(), cover));
         row.transpose()
@@ -525,7 +522,7 @@ impl Read for View {
         self.moment.commit
     }
 
-    fn row(&self, table: TableId, key: &Key, cover: &mut Passing) -> Result<Option<Row>> {
+    fn row(&self, table: TableId, key: &Key, cover: &mut PeakLease) -> Result<Option<Row>> {
         let row = self.told(self.moment.row(table.0, key, cover))?;
         self.tally(u64::from(row.is_some()));
         Ok(row)
@@ -537,7 +534,7 @@ impl Read for View {
         from: Bound<&Key>,
         to: Bound<&Key>,
         back: bool,
-        cover: &'a mut Passing,
+        cover: &'a mut PeakLease,
     ) -> Result<RowIter<'a>> {
         let span = keys::span(from, to);
         let rows = self.moment.rows(table.0, &span, back, cover)?;
@@ -596,12 +593,12 @@ impl Read for View {
         self.number(count_of(table.0))
     }
 
-    fn load(&self, beside: &Beside, reservation: &mut Reservation) -> Result<Value> {
-        let held = reservation.bytes();
-        let loaded = self.kept_beside(beside, reservation);
+    fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {
+        let held = lease.bytes();
+        let loaded = self.kept_beside(beside, lease);
         if loaded.is_err() {
             // A load that made no value holds nothing: what it grew is given back.
-            reservation.shrink(reservation.bytes() - held);
+            lease.shrink(lease.bytes() - held);
         }
         loaded
     }
@@ -667,13 +664,13 @@ pub(crate) enum Record<'a> {
 
 impl View {
     /// Reserves first, then gathers a large value or delivery body with one slice range.
-    fn gather(&self, kept: &Beside, reservation: &mut Reservation) -> Result<Vec<u8>> {
+    fn gather(&self, kept: &Beside, lease: &mut Lease) -> Result<Vec<u8>> {
         let m = &*self.moment;
         let places = self.told(places(kept))?;
         if places.end > self.number(NEXT_PLACE)? || kept.bytes > isize::MAX as u64 {
             return Err(m.damaged("a large value's address or length is outside the store"));
         }
-        reservation.grow(kept.bytes)?;
+        lease.grow(kept.bytes)?;
         let mut stored = Vec::with_capacity(kept.bytes as usize);
         let slices = m.beside.range(places);
         for slice in slices.map_err(|error| failed(&m.folder, "read", error))? {
@@ -685,10 +682,10 @@ impl View {
         }
         Ok(stored)
     }
-    fn kept_beside(&self, kept: &Beside, reservation: &mut Reservation) -> Result<Value> {
-        let stored = self.gather(kept, reservation)?;
+    fn kept_beside(&self, kept: &Beside, lease: &mut Lease) -> Result<Value> {
+        let stored = self.gather(kept, lease)?;
         // A record its own bytes do not support is damage.
-        let loaded = record::load(stored, reservation)?;
+        let loaded = record::load(stored, lease)?;
         loaded.map_err(|reason| self.moment.damaged(reason))
     }
 
@@ -717,7 +714,7 @@ impl View {
         &self,
         table: TableId,
         key: &Key,
-        cover: &'a mut Passing,
+        cover: &'a mut PeakLease,
     ) -> Result<impl Iterator<Item = Result<(TxId, Row)>> + use<'a>> {
         let span = (
             [&key.0[..], &[0; 8]].concat(),
@@ -805,7 +802,7 @@ impl View {
         other: &View,
         table: TableId,
         key: &Key,
-        budget: &Budget,
+        quota: &Quota,
         eq: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool> {
         let stored = super::keys::stored(table.0, key.as_bytes());
@@ -817,9 +814,9 @@ impl View {
         let (Some(a), Some(b)) = (a, b) else {
             return Ok(false);
         };
-        let mut cover = budget.passing("compare row")?;
+        let mut cover = quota.peak_lease("compare row")?;
         let a = self.told(record::decode_record(a.value(), &mut cover))?;
-        let mut second = budget.passing("compare row")?;
+        let mut second = quota.peak_lease("compare row")?;
         let b = other.told(record::decode_record(b.value(), &mut second))?;
         Ok(a.written == b.written
             && a.cells.len() == b.cells.len()
@@ -832,10 +829,10 @@ impl View {
     /// Visits every physical record, decoding its store-owned framing exactly once.
     pub(crate) fn records(
         &self,
-        budget: &Budget,
+        quota: &Quota,
         mut f: impl FnMut(Record<'_>, u64) -> Result<()>,
     ) -> Result<()> {
-        let mut cover = budget.passing("verify row")?;
+        let mut cover = quota.peak_lease("verify row")?;
         let m = &*self.moment;
         let mut lent = Key(Vec::new());
         self.pairs(|kind, key, value| {
@@ -938,18 +935,18 @@ impl View {
     }
 
     /// Preserves physical framing while using the existing staging methods and writer.
-    pub(super) fn copy_to(&self, dest: &super::Store, budget: &super::Budget) -> Result<u64> {
+    pub(super) fn copy_to(&self, dest: &super::Store, quota: &super::Quota) -> Result<u64> {
         let m = &*self.moment;
-        let mut changes = ChangeSet::new(dest.view()?, budget)?;
+        let mut changes = ChangeSet::new(dest.view()?, quota)?;
         let mut records = 0;
         let mut key = Key(Vec::new());
         let mut stage = |kind, k: &[u8], v: &[u8]| -> Result<()> {
             if changes.reserved.bytes() >= super::PART_BYTES {
-                let batch = std::mem::replace(&mut changes, ChangeSet::new(dest.view()?, budget)?);
+                let batch = std::mem::replace(&mut changes, ChangeSet::new(dest.view()?, quota)?);
                 dest.commit(batch)?;
                 changes.rebase(dest.view()?);
             }
-            let held = budget.reserve((128 + 2 * k.len() + v.len()) as u64, "export")?;
+            let held = quota.lease((128 + 2 * k.len() + v.len()) as u64, "export")?;
             match kind {
                 Index => {
                     let id = IndexId(u32::from_be_bytes(
@@ -1010,7 +1007,7 @@ impl View {
     pub(crate) fn delivery_body<'a>(
         &self,
         bytes: &'a [u8],
-        held: &mut Reservation,
+        held: &mut Lease,
     ) -> Result<std::borrow::Cow<'a, [u8]>> {
         let (_, body, kept) = self.told(record::delivery_parts(bytes))?;
         match kept {
@@ -1133,7 +1130,7 @@ pub(super) fn write(
     // A key whose last write removed its row from a table that keeps no removed row's
     // versions takes its versions with it, as it would have in one part.
     if changes.data.is_some() && changes.keeps.values().any(|removed| !removed) {
-        let mut cover = changes.reserved.passing();
+        let mut cover = changes.reserved.peak_lease();
         let (mut versions, mut beside) = (write.open_table(VERSIONS)?, write.open_table(BESIDE)?);
         let mut marks = write.open_table(VECTORS)?;
         let notes = write.open_table(super::through::NOTES)?;
@@ -1175,7 +1172,7 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
 
 pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> Stored<()> {
     put_derived(write, changes)?;
-    let mut cover = changes.reserved.passing();
+    let mut cover = changes.reserved.peak_lease();
     {
         let mut numbers = write.open_table(NUMBERS)?;
         let mut rows = write.open_table(ROWS)?;

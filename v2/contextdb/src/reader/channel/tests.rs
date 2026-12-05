@@ -3,15 +3,15 @@ use std::time::Duration;
 #[test]
 fn a_refusal_is_read_even_when_the_owner_has_stopped_reading_requests() {
     let limits = ReadLimits::default();
-    let memory = limits.memory_limit();
-    let budget = Budget::new(None).unwrap();
+    let memory = crate::memory::reader_ceiling(limits.memory);
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
     for status in [Some(1), Some(3), None] {
         let (client, mut owner) = UnixStream::pair().unwrap();
         if let Some(status) = status {
             owner.write_all(&[status, 0, 0, 0, 0]).unwrap();
         }
         drop(owner); // All request writes now fail; any buffered status remains readable.
-        let error = exchange(client, "opaque", b"request", &limits, memory, &budget).unwrap_err();
+        let error = exchange(client, "opaque", b"request", &limits, memory, &quota).unwrap_err();
         assert!(matches!(
             (status, error),
             (Some(1), Error::OwnerNotServing)

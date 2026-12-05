@@ -1,42 +1,42 @@
-use super::{ALLOWANCE, Budget};
-use crate::types::Error;
+use super::{BASE_CUSHION_BYTES, Quota};
+use crate::types::{Ceiling, Error};
 
-/// A budget with `room` bytes left after its allowance, and what it counts as used when new.
-fn budget_with_room(room: u64) -> (Budget, u64) {
-    let limit = ALLOWANCE + room;
-    let budget = Budget::new(Some(limit)).expect("a limit that holds the allowance");
-    assert_eq!(budget.limit(), Some(limit));
-    let baseline = budget.used();
-    (budget, baseline)
+/// A quota with `room` bytes left after its cushion, and what it counts as used when new.
+fn quota_with_room(room: u64) -> (Quota, u64) {
+    let limit = BASE_CUSHION_BYTES + room;
+    let quota = Quota::new(Ceiling::Bytes(limit)).expect("a limit that holds the cushion");
+    assert_eq!(quota.ceiling(), Ceiling::Bytes(limit));
+    let baseline = quota.used();
+    (quota, baseline)
 }
 
 #[test]
 fn a_refusal_names_what_was_asked_and_what_was_left_and_counts_nothing() {
-    let (budget, baseline) = budget_with_room(100);
-    let mut held = budget.reserve(60, "sort").expect("60 of 100");
-    for refusal in [budget.reserve(41, "sort").err(), held.grow(41).err()] {
+    let (quota, baseline) = quota_with_room(100);
+    let mut held = quota.lease(60, "sort").expect("60 of 100");
+    for refusal in [quota.lease(41, "sort").err(), held.grow(41).err()] {
         match refusal {
-            Some(Error::MemoryBudgetExceeded {
+            Some(Error::MemoryLimitExceeded {
                 operation: "sort",
                 requested_bytes: 41,
                 available_bytes: 40,
-                budget_limit_bytes,
+                limit_bytes,
                 ..
-            }) => assert_eq!(budget_limit_bytes, ALLOWANCE + 100),
+            }) => assert_eq!(limit_bytes, BASE_CUSHION_BYTES + 100),
             other => panic!("41 bytes of 40 gave {other:?}"),
         }
     }
-    assert_eq!((held.bytes(), budget.used()), (60, baseline + 60));
+    assert_eq!((held.bytes(), quota.used()), (60, baseline + 60));
     held.grow(40).expect("exactly what was left");
 }
 
 #[test]
 fn a_limit_below_what_is_in_use_is_refused_and_the_old_one_stays() {
-    assert!(Budget::new(Some(ALLOWANCE - 1)).is_err());
-    let (budget, baseline) = budget_with_room(100);
-    let held = budget.reserve(60, "result").expect("60 of 100");
-    match budget.set_limit(Some(baseline + 59)) {
-        Err(Error::MemoryBudgetExceeded {
+    assert!(Quota::new(Ceiling::Bytes(BASE_CUSHION_BYTES - 1)).is_err());
+    let (quota, baseline) = quota_with_room(100);
+    let held = quota.lease(60, "result").expect("60 of 100");
+    match quota.set_ceiling(Ceiling::Bytes(baseline + 59)) {
+        Err(Error::MemoryLimitExceeded {
             requested_bytes,
             available_bytes,
             ..
@@ -46,15 +46,15 @@ fn a_limit_below_what_is_in_use_is_refused_and_the_old_one_stays() {
         ),
         other => panic!("a limit one byte below what is in use gave {other:?}"),
     }
-    assert_eq!(budget.limit(), Some(ALLOWANCE + 100));
-    budget
-        .set_limit(Some(baseline + 60))
+    assert_eq!(quota.ceiling(), Ceiling::Bytes(BASE_CUSHION_BYTES + 100));
+    quota
+        .set_ceiling(Ceiling::Bytes(baseline + 60))
         .expect("exactly what is in use");
-    assert!(budget.reserve(1, "result").is_err());
-    budget.set_limit(None).expect("no ceiling");
-    assert_eq!(budget.limit(), None);
+    assert!(quota.lease(1, "result").is_err());
+    quota.set_ceiling(Ceiling::Unlimited).expect("no ceiling");
+    assert_eq!(quota.ceiling(), Ceiling::Unlimited);
     drop(held);
-    assert_eq!(budget.used(), baseline);
+    assert_eq!(quota.used(), baseline);
 }
 
 // M4: the default limit is a quarter of what the process may use, never below the door's floor,
@@ -62,60 +62,50 @@ fn a_limit_below_what_is_in_use_is_refused_and_the_old_one_stays() {
 #[test]
 fn a_process_allowed_32_mib_gets_the_floor_as_its_default() {
     let floor = (10 << 20) + (768 << 10);
-    assert_eq!(super::default_limit(Some(32 << 20), floor), floor);
-    assert_eq!(super::default_limit(None, floor), 2 << 30);
-    assert_eq!(super::default_limit(Some(64 << 30), floor), 16 << 30);
+    assert_eq!(
+        super::default_writer_memory_limit_bytes(Some(32 << 20), floor),
+        floor
+    );
+    assert_eq!(
+        super::default_writer_memory_limit_bytes(None, floor),
+        2 << 30
+    );
+    assert_eq!(
+        super::default_writer_memory_limit_bytes(Some(64 << 30), floor),
+        16 << 30
+    );
 }
 
 #[test]
 fn page_cache_bounds_under_unlimited_and_shares() {
+    use super::{reader_ceiling, reader_page_cache_bytes, writer_page_cache_bytes};
     use crate::types::MemoryLimit;
+    use MemoryLimit::{Default, Unlimited};
 
-    assert_eq!(
-        super::writer_page_cache_bytes(MemoryLimit::Unlimited),
-        8 << 20
-    );
-    assert_eq!(
-        super::writer_page_cache_bytes(MemoryLimit::Default),
-        8 << 20
-    );
-    assert_eq!(
-        super::writer_page_cache_bytes(MemoryLimit::from_gib(1)),
-        256 << 20
-    );
-
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Unlimited, None),
-        8 << 20
-    );
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Unlimited, Some(50)),
-        8 << 20
-    );
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Unlimited, Some(100)),
-        8 << 20
-    );
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Unlimited, Some(0)),
-        0
-    );
-
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Default, None),
-        8 << 20
-    );
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Default, Some(10)),
-        (16 << 20) / 100 * 10 + (16 << 20) % 100 * 10 / 100
-    );
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::Default, Some(50)),
-        8 << 20
-    );
-
-    assert_eq!(
-        super::reader_page_cache_bytes(MemoryLimit::from_mib(64), Some(50)),
-        32 << 20
-    );
+    let writers = [
+        (Unlimited, 8 << 20),
+        (Default, 8 << 20),
+        (MemoryLimit::from_gib(1), 256 << 20),
+    ];
+    for (limit, bytes) in writers {
+        assert_eq!(writer_page_cache_bytes(limit), bytes, "{limit:?}");
+    }
+    let readers = [
+        (Unlimited, None, 8 << 20),
+        (Unlimited, Some(50), 8 << 20),
+        (Unlimited, Some(100), 8 << 20),
+        (Unlimited, Some(0), 0),
+        (Default, None, 8 << 20),
+        (
+            Default,
+            Some(10),
+            (16 << 20) / 100 * 10 + (16 << 20) % 100 * 10 / 100,
+        ),
+        (Default, Some(50), 8 << 20),
+        (MemoryLimit::from_mib(64), Some(50), 32 << 20),
+    ];
+    for (limit, share, bytes) in readers {
+        let cache = reader_page_cache_bytes(reader_ceiling(limit), share);
+        assert_eq!(cache, bytes, "{limit:?} {share:?}");
+    }
 }

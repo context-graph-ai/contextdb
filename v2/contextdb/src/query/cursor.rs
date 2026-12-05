@@ -6,24 +6,24 @@ use std::sync::Arc;
 
 pub(crate) struct CursorRows {
     plan: Plan,
-    _parsing: Reservation,
+    _parsing: Lease,
     params: HashMap<String, Value>,
     catalog: Arc<Catalog>,
     pub(crate) view: View,
     reader: Reader,
-    budget: Budget,
+    quota: Quota,
     now: i64,
     walk: plan::Walk,
     whole: Option<QueryResult>,
     pending: Option<(Vec<Value>, u64)>,
-    held: Reservation,
+    held: Lease,
 }
 impl CursorRows {
     pub(crate) fn open(
-        (plan, parsing): (Plan, Reservation),
+        (plan, parsing): (Plan, Lease),
         params: &HashMap<String, Value>,
         _text_bytes: usize,
-        (view, catalog, reader, budget, now): (View, Arc<Catalog>, Reader, Budget, i64),
+        (view, catalog, reader, quota, now): (View, Arc<Catalog>, Reader, Quota, i64),
     ) -> Result<Self> {
         let (left, offset) = match &plan {
             Plan::Select(select) => plan::limits(select, params)?,
@@ -43,15 +43,15 @@ impl CursorRows {
                 &plan,
                 &catalog,
                 &view,
-                (&budget, None, None, parsing.bytes()),
+                (&quota, None, None, parsing.bytes()),
                 None,
                 None,
             )?
         } else {
             None
         };
-        let budget = budget.statement();
-        let held = budget.reserve(bytes, "cursor")?;
+        let quota = quota.for_statement();
+        let held = quota.lease(bytes, "cursor")?;
         Ok(Self {
             plan,
             _parsing: parsing,
@@ -59,7 +59,7 @@ impl CursorRows {
             catalog,
             view,
             reader,
-            budget,
+            quota,
             now,
             walk: plan::Walk {
                 left: Cell::new(left),
@@ -87,46 +87,46 @@ impl CursorRows {
                 &self.plan,
                 &self.catalog,
                 &self.view,
-                (&self.budget, None, None, self._parsing.bytes()),
+                (&self.quota, None, None, self._parsing.bytes()),
                 work.limits.tables.as_ref(),
                 Some(work.verify),
             )?;
         }
         if let Some(whole) = &mut self.whole {
             let page = whole.take_page(rows, bytes, work)?;
-            return Ok(page.measured(&self.budget, &self.reader));
+            return Ok(page.measured(&self.quota, &self.reader));
         }
         let Plan::Select(select) = &self.plan else {
             unreachable!()
         };
-        let kept = Kept::new(self.budget.passing("cursor expression")?);
+        let kept = Kept::new(self.quota.peak_lease("cursor expression")?);
         let given = Given {
             allowed: work.limits.tables.as_ref(),
             params: &self.params,
             catalog: &self.catalog,
             read: &self.view,
             reader: &self.reader,
-            budget: &self.budget,
+            quota: &self.quota,
             ctx: EvalContext::new(&self.params, self.now, &kept),
             evaluations: &work.evaluations,
             examined: Some((&work.examined, Some(work))),
             named: None,
             bound: None,
         };
-        let mut seeing = self.budget.reserve(0, "query")?;
+        let mut seeing = self.quota.lease(0, "query")?;
         let (columns, source) = plan::select(select, &given, &mut seeing)?;
         if !source.streaming() {
-            let mut whole = collect(columns, &*source, &self.budget, None)?;
+            let mut whole = collect(columns, &*source, &self.quota, None)?;
             let page = whole.take_page(rows, bytes, work)?;
             self.whole = Some(whole);
-            return Ok(page.measured(&self.budget, &self.reader));
+            return Ok(page.measured(&self.quota, &self.reader));
         }
         let columns_bytes = columns_bytes(columns.capacity(), columns.iter().map(String::capacity));
         self.held.grow(columns_bytes)?;
         let mut page = Vec::new();
         let mut published = 0;
         let pending = self.pending.take();
-        let mut take = |row: Vec<Value>, charge: u64, held: &mut Reservation| -> Result<bool> {
+        let mut take = |row: Vec<Value>, charge: u64, held: &mut Lease| -> Result<bool> {
             if !page.is_empty() && published + charge > bytes {
                 self.pending = Some((row, charge));
                 return Ok(false);
@@ -151,7 +151,7 @@ impl CursorRows {
         page.rows_examined = work.examined.get();
         page.cache = work.cached();
         page.distance_evaluations = work.evaluations.get();
-        Ok(page.measured(&self.budget, &self.reader))
+        Ok(page.measured(&self.quota, &self.reader))
     }
 }
 
@@ -178,7 +178,7 @@ impl QueryResult {
         }
         let copied = columns_bytes(self.columns.len(), self.columns.iter().map(String::len))
             + (count * size_of::<Vec<Value>>()) as u64;
-        let held = self._reservation.as_mut().expect("a charged answer");
+        let held = self._lease.as_mut().expect("a charged answer");
         // An answer held at no charge, as a fixed SHOW is, hands out its pages at no charge.
         let moved = u64::from(held.bytes() != 0) * (published + copied);
         held.grow(moved.saturating_sub(published))?;
