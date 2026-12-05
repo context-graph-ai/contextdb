@@ -146,7 +146,7 @@ pub fn writer(folder: &Path, custom: bool) {
                 support::say("committed");
             }
             "listen" => {
-                // The channel's budget has room for a few listeners and then none.
+                // The channel's quota has room for a few listeners and then none.
                 let cancel = weak
                     .upgrade()
                     .unwrap()
@@ -170,7 +170,7 @@ pub fn writer(folder: &Path, custom: bool) {
                 let mut held = Vec::new();
                 let error = register(&mut held);
                 assert!(
-                    matches!(error, Error::MemoryBudgetExceeded { .. }),
+                    matches!(error, Error::MemoryLimitExceeded { .. }),
                     "{error:?}"
                 );
                 assert!(!held.is_empty(), "no listener fit in the spare room");
@@ -187,7 +187,7 @@ pub fn writer(folder: &Path, custom: bool) {
                 );
                 let error = register(&mut held);
                 assert!(
-                    matches!(error, Error::MemoryBudgetExceeded { .. }),
+                    matches!(error, Error::MemoryLimitExceeded { .. }),
                     "{error:?}"
                 );
                 assert!(

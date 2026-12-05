@@ -119,7 +119,7 @@ pub enum Error {
     OwnerNotServing,
     /// The host refused these opaque bytes.
     OwnerRefused { reason: String },
-    /// The request or answer exceeds its byte ceiling.
+    /// The request or answer exceeds its byte limit.
     OwnerLimitExceeded,
     /// The connection ended before the answer was complete.
     OwnerDisconnected,
@@ -132,8 +132,9 @@ pub enum Error {
     PurgeRequiresStandaloneExecution,
     /// Only SELECT statements can be opened as cursors.
     CursorInvalidStatement,
-    /// A bounded read would exceed this declared ceiling; the session stays usable.
-    /// `field` is `"work"`, `"result_rows"` or `"result_bytes"`; `limit` is its ceiling.
+    /// A bounded read would exceed this declared limit; the session stays usable.
+    /// `field` is `"work"`, `"result_rows"` or `"result_bytes"`; `limit` is the value declared
+    /// for it.
     ReadLimitExceeded { field: &'static str, limit: u64 },
     /// A statement ended by its timeout or the caller's cancellation (SQLSTATE 57014).
     QueryCanceled { statement_timeout: bool },
@@ -171,28 +172,29 @@ pub enum Error {
         path: PathBuf,
         reason: String,
     },
-    /// A declared disk ceiling refused growth; committed work is intact and the handle stays usable.
+    /// A declared disk limit refused growth; committed work is intact and the handle stays usable.
     DiskLimitExceeded {
         operation: &'static str,
         current_bytes: u64,
-        budget_limit_bytes: u64,
+        limit_bytes: u64,
         hint: &'static str,
     },
     /// Memory that grows with data would have passed the declared memory limit. Nothing was
     /// taken, committed work is intact, and the handle stays usable. Returned by an open whose
     /// limit is too small to open with, by any `execute` or commit, and by
-    /// `Database::set_memory_limit` when more than the new limit is in use.
+    /// `Database::set_memory_limit` when the new limit is below what is in use and the room to
+    /// commit one setting.
     ///
     /// `operation` says what was being done, `requested_bytes` what it asked for,
     /// `available_bytes` what was free (or the rejected new limit for a `set_limit`
-    /// refusal), and `budget_limit_bytes` the limit, all in bytes. `subsystem` identifies
-    /// the budgeted part; `hint` is human-readable recovery advice, not a stable code.
-    MemoryBudgetExceeded {
+    /// refusal), and `limit_bytes` the limit, all in bytes. `subsystem` identifies
+    /// the part that asked; `hint` is human-readable recovery advice, not a stable code.
+    MemoryLimitExceeded {
         subsystem: &'static str,
         operation: &'static str,
         requested_bytes: u64,
         available_bytes: u64,
-        budget_limit_bytes: u64,
+        limit_bytes: u64,
         hint: &'static str,
     },
     /// A vector written into a VECTOR column, or the vector of a search, holds a number that
@@ -547,23 +549,23 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
             Error::DiskLimitExceeded {
                 operation,
                 current_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint,
             } => write!(
                 f,
-                "disk limit reached during {operation}: the file holds {current_bytes} bytes under the {budget_limit_bytes}-byte limit. {hint}"
+                "disk limit reached during {operation}: the file holds {current_bytes} bytes under the {limit_bytes}-byte limit. {hint}"
             ),
-            Error::MemoryBudgetExceeded {
+            Error::MemoryLimitExceeded {
                 operation,
                 requested_bytes,
                 available_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint,
                 ..
             } => write!(
                 f,
                 "memory limit reached during {operation}: {requested_bytes} bytes were needed and \
-                 {available_bytes} bytes of the {budget_limit_bytes}-byte limit were free. {hint}"
+                 {available_bytes} bytes of the {limit_bytes}-byte limit were free. {hint}"
             ),
             Error::InvalidVectorValue { index, position } => write!(
                 f,

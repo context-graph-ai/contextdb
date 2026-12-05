@@ -11,9 +11,9 @@ impl Staged {
         &mut self,
         catalog: Catalog,
         dropped: Vec<String>,
-        kept: (Plan, Box<str>, Reservation, i64),
-    ) -> Result<Option<(Vec<Vec<Value>>, Reservation)>> {
-        let mut held = self.budget.reserve(0, "dropped indexes answer")?;
+        kept: (Plan, Box<str>, Lease, i64),
+    ) -> Result<Option<(Vec<Vec<Value>>, Lease)>> {
+        let mut held = self.quota.lease(0, "dropped indexes answer")?;
         let mut rows = Vec::new();
         for index in dropped {
             let row = vec![Value::Text(index)];
@@ -34,27 +34,28 @@ impl Open {
     /// A view of the newest commit and the tables declared as of it.
     pub(crate) fn newest(&self) -> Result<(View, Arc<Catalog>)> {
         self.store.valid()?;
-        locked(&self.newest).newest(&self.store, &self.budget)
+        locked(&self.newest).newest(&self.store, &self.quota)
     }
 
     /// An empty transaction over the newest commit.
     pub(crate) fn begin(&self) -> Result<Staged> {
         let (view, catalog) = self.newest()?;
-        let budget = self.budget.statement();
+        let quota = self.quota.for_statement();
         Ok(Staged {
             kind: Staging::Empty,
             erasing: Erasure::Normal,
             passes: None,
-            changes: ChangeSet::new(view, &budget)?,
+            changes: ChangeSet::new(view, &quota)?,
             catalog,
             declared: Vec::new(),
-            partitions: Tally::new(&budget)?,
-            audit: (Default::default(), budget.reserve(0, "trigger audit")?),
-            budget,
+            partitions: Tally::new(&quota)?,
+            audit: (Default::default(), quota.lease(0, "trigger audit")?),
+            quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,
             counted: 0,
             reader: query::Reader::admin(),
+            memory_limit: None,
         })
     }
 
@@ -65,13 +66,13 @@ impl Open {
         let mut waited = false;
         loop {
             let held = self.turn()?;
-            let Some((current_bytes, budget_limit_bytes)) = self.store.recovery_wait()? else {
+            let Some((current_bytes, limit_bytes)) = self.store.recovery_wait()? else {
                 return Ok(held);
             };
             let refused = |hint| Error::DiskLimitExceeded {
                 operation: "write",
                 current_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint,
             };
             let r = locked(&self.last_cycle).clone().unwrap_or_default();
@@ -130,7 +131,7 @@ impl Open {
     pub(crate) fn run(
         &self,
         plan: Plan,
-        (text, parsing, form): (&str, Reservation, Option<Arc<str>>),
+        (text, parsing, form): (&str, Lease, Option<Arc<str>>),
         params: &HashMap<String, Value>,
         staged: &mut Staged,
         reader: &query::Reader,
@@ -171,7 +172,7 @@ impl Open {
     fn statement(
         &self,
         mut plan: Plan,
-        parsed: (&str, Reservation),
+        parsed: (&str, Lease),
         params: &HashMap<String, Value>,
         staged: &mut Staged,
         reader: &query::Reader,
@@ -188,8 +189,8 @@ impl Open {
         admin(reader, plan.admin_only())?;
         if !matches!(plan.effect(), Effect::Reads) {
             staged
-                .budget
-                .reset_peak(self.budget.used().saturating_sub(staged.budget.used()));
+                .quota
+                .reset_peak(self.quota.used().saturating_sub(staged.quota.used()));
         }
         let result = match plan.effect() {
             Effect::Declares => {
@@ -204,12 +205,12 @@ impl Open {
                     &plan,
                     &staged.catalog,
                     &mut staged.changes,
-                    &staged.budget,
+                    &staged.quota,
                     now,
                 )?;
                 let kept = (plan.clone(), text.into(), parsing, now);
                 match staged.keep_declaration(catalog, dropped, kept)? {
-                    None => Ok(QueryResult::affected(0, 0).measured(&staged.budget, reader)),
+                    None => Ok(QueryResult::affected(0, 0).measured(&staged.quota, reader)),
                     Some((rows, held)) => {
                         let columns = vec!["dropped_indexes".to_owned()];
                         Ok(QueryResult::answer(columns, rows, held))
@@ -222,10 +223,10 @@ impl Open {
                 }
                 let (catalog, changes) = (&staged.catalog, &mut staged.changes);
                 let partitions = &mut staged.partitions;
-                let kept = query::Kept::new(staged.budget.passing("expression evaluation")?);
+                let kept = query::Kept::new(staged.quota.peak_lease("expression evaluation")?);
                 let passes = std::cell::RefCell::new(&mut staged.passes);
                 let part = |changes: &mut ChangeSet| {
-                    self.part(changes, catalog, &staged.budget, &mut passes.borrow_mut())
+                    self.part(changes, catalog, &staged.quota, &mut passes.borrow_mut())
                 };
                 // A callback's statement is staged in memory, over the rows its commit wrote.
                 let part: stage::Part = &part;
@@ -234,7 +235,7 @@ impl Open {
                     part: (!self.triggers.firing_here()).then_some(part),
                     params,
                     catalog,
-                    budget: &staged.budget,
+                    quota: &staged.quota,
                     kept: &kept,
                     reader,
                     now,
@@ -260,7 +261,7 @@ impl Open {
                     catalog,
                     changes,
                     reader,
-                    &self.budget,
+                    &self.quota,
                     (now, Some(counted), Some(&self.figures(&settings)), charge),
                 )
             }
@@ -271,12 +272,12 @@ impl Open {
                 drop(parsing);
                 return self
                     .set(at, n)
-                    .map(|()| QueryResult::affected(0, 0).measured(&staged.budget, reader));
+                    .map(|()| QueryResult::affected(0, 0).measured(&staged.quota, reader));
             }
         };
         result.map(|result| match plan.effect() {
             Effect::Reads => result,
-            _ => result.measured(&staged.budget, reader),
+            _ => result.measured(&staged.quota, reader),
         })
     }
 
@@ -287,10 +288,10 @@ impl Open {
         plan: &Plan,
         catalog: &Catalog,
         changes: &mut ChangeSet,
-        budget: &Budget,
+        quota: &Quota,
         now: i64,
     ) -> Result<(Catalog, Vec<String>)> {
-        let declared = schema::declare(plan, catalog, changes, now, budget)?;
+        let declared = schema::declare(plan, catalog, changes, now, quota)?;
         for vector in &declared.dropped_vectors {
             let pending = vector::pending_count(changes, vector)?;
             changes.stage_drop(crate::store::Dropped::Vectors(vector.id, pending))?;
@@ -299,13 +300,13 @@ impl Open {
         catalog.fit()?;
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::subject(plan).and_then(|name| catalog.table(name)) {
-            stage::fill_kept_count(&declared.counts, table, &catalog, changes, budget)?;
+            stage::fill_kept_count(&declared.counts, table, &catalog, changes, quota)?;
             let mut made = declared.indexes;
             if let Plan::CreateIndex(_) = plan {
                 made.push(table.index_ids[table.meta.indexes.len() - 1]);
             }
             for index in made {
-                stage::fill_index(table, index, &catalog, changes, budget)?;
+                stage::fill_index(table, index, &catalog, changes, quota)?;
             }
         }
         Ok((catalog, declared.dropped))
@@ -324,11 +325,11 @@ impl Open {
     /// commit carries the transaction's number, or the next after the newest commit when that
     /// is higher.
     pub(crate) fn rebase(&self, staged: &mut Staged) -> Result<Option<View>> {
-        let (changes, catalog, declared, budget) = (
+        let (changes, catalog, declared, quota) = (
             &mut staged.changes,
             &mut staged.catalog,
             &staged.declared,
-            &staged.budget,
+            &staged.quota,
         );
         let (view, tables) = self.newest()?;
         let mut overtaken = None;
@@ -353,9 +354,9 @@ impl Open {
             }
             *catalog = tables;
             for (plan, _text, _held, now) in declared {
-                *catalog = Arc::new(Self::declare(plan, catalog, changes, budget, *now)?.0);
+                *catalog = Arc::new(Self::declare(plan, catalog, changes, quota, *now)?.0);
             }
-            stage::check_provenance(changes, &before, budget)?;
+            stage::check_provenance(changes, &before, quota)?;
             overtaken = Some(before);
         }
         Ok(overtaken)
@@ -364,7 +365,7 @@ impl Open {
     /// What this handle tells a `SHOW` of itself, its settings read by `settings` when asked.
     pub(crate) fn figures<'a>(
         &self,
-        settings: &'a dyn Fn() -> Result<(View, [Option<u64>; 3])>,
+        settings: &'a dyn Fn() -> Result<(View, Option<u64>)>,
     ) -> query::Figures<'a> {
         query::Figures {
             settings,
@@ -372,13 +373,12 @@ impl Open {
         }
     }
 
-    pub(crate) fn settings(&self) -> Result<(View, [Option<u64>; 3])> {
+    pub(crate) fn settings(&self) -> Result<(View, Option<u64>)> {
         let view = self.newest()?.0;
-        let disk = *locked(&self.disk);
-        Ok((view, [self.started_under, self.disk_started_under, disk]))
+        Ok((view, *locked(&self.disk)))
     }
 
-    /// Every setter validates, stages and commits its row; a refused commit leaves live values intact.
+    /// Every setter validates, stages and commits its row; a value takes effect once committed.
     pub(crate) fn set(&self, at: Setting, n: Declared) -> Result<()> {
         let mut staged = self.turn()?.begin()?;
         crate::settings::check(
@@ -386,32 +386,41 @@ impl Open {
             n,
             &crate::settings::load(|at| staged.changes.setting(at))?,
         )?;
-        let over =
-            |c: u64| crate::settings::applied(MemoryLimit, n, memory_floor()).is_none_or(|l| l > c);
-        if let Some(ceiling) = self.started_under.filter(|c| at == MemoryLimit && over(*c)) {
-            let refused =
-                format!("SET MEMORY_LIMIT is above this session's ceiling of {ceiling} bytes");
-            return Err(Error::PlanError(refused));
-        }
-        let before = self.budget.limit();
         if at == MemoryLimit {
-            let limit = crate::settings::applied(MemoryLimit, n, memory_floor());
-            self.store.count_cache_under(limit)?;
-            self.budget.set_limit(limit)?;
+            let next = memory_ceiling(n, staged.changes.base().file_bytes()?);
+            self.memory_limit_before_commit(next)?;
+            staged.1.memory_limit = Some(next);
         }
-        let committed = (|| {
-            staged.1.changes.put_setting(at as usize, n)?;
-            staged.commit()
-        })();
-        if at == MemoryLimit && committed.is_err() {
-            self.budget.restore_limit(before);
-        }
-        committed?;
+        staged.1.changes.put_setting(at as usize, n)?;
+        staged.commit()?;
         if at == StatementStatisticsLimit {
-            self.statements
-                .set_limit(crate::settings::applied(StatementStatisticsLimit, n, 0).unwrap_or(0));
+            self.statements.set_limit(match n {
+                Declared::Value(kept) => kept,
+                Declared::Default => StatementStatisticsLimit.default(),
+                Declared::Unlimited => 0,
+            });
         }
         self.signal.wake();
         Ok(())
+    }
+
+    /// Before the commit of a changed memory limit: refuses a limit this session cannot run
+    /// under. It changes nothing. The event pass moves this to a system adapter that runs
+    /// before commit.
+    fn memory_limit_before_commit(&self, next: Ceiling) -> Result<()> {
+        let over = |c: &u64| next.bytes().is_none_or(|l| l > *c);
+        if let Some(ceiling) = self.started_under.filter(over) {
+            let refused = format!(
+                "SET MEMORY_LIMIT is above the {ceiling}-byte limit this session was opened with"
+            );
+            return Err(Error::PlanError(refused));
+        }
+        self.store.count_cache_under(next.bytes())
+    }
+
+    /// After the commit of a changed memory limit: puts the committed limit in force.
+    /// The event pass moves this to a system adapter that runs after commit.
+    pub(super) fn memory_limit_after_commit(&self, next: Ceiling) {
+        self.quota.commit_ceiling(next);
     }
 }

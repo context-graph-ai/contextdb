@@ -134,25 +134,25 @@ impl Output {
         let line = at.map(|a| a.0);
         let mut detail = Map::new();
         detail.insert("kind".to_owned(), json!(kind(error)));
-        if let Error::MemoryBudgetExceeded {
+        if let Error::MemoryLimitExceeded {
             requested_bytes,
             available_bytes,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         } = error
         {
             detail.insert("requested_bytes".to_owned(), json!(requested_bytes));
             detail.insert("available_bytes".to_owned(), json!(available_bytes));
-            detail.insert("budget_limit_bytes".to_owned(), json!(budget_limit_bytes));
+            detail.insert("limit_bytes".to_owned(), json!(limit_bytes));
         }
         if let Error::DiskLimitExceeded {
             current_bytes,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         } = error
         {
             detail.insert("current_bytes".to_owned(), json!(current_bytes));
-            detail.insert("budget_limit_bytes".to_owned(), json!(budget_limit_bytes));
+            detail.insert("limit_bytes".to_owned(), json!(limit_bytes));
         }
         if let (Error::ReadLimitExceeded { field, limit }, Some((_, sql))) = (error, at) {
             let fetch = sql
@@ -177,10 +177,10 @@ impl Output {
             Error::ReadOnlySession => {
                 "this statement writes and this session only reads; rerun with --write".to_owned()
             }
-            Error::MemoryBudgetExceeded { hint, .. } => {
+            Error::MemoryLimitExceeded { hint, .. } => {
                 let s = error.to_string();
                 let s = s.trim_end_matches(hint).trim_end_matches([' ', '.']);
-                let f = self.read.filter(|r| detail["budget_limit_bytes"] == r.0);
+                let f = self.read.filter(|r| detail["limit_bytes"] == r.0);
                 format!("{s}; raise it with {}", f.map_or("--memory-limit", |r| r.1))
             }
             Error::StoreCorrupted { path, .. } => {
@@ -338,7 +338,7 @@ pub(crate) fn class(error: &Error) -> &'static str {
         | Error::StoreCorrupted { .. }
         | Error::StoreFormat { .. }
         | Error::StoreIo { .. }
-        | Error::MemoryBudgetExceeded { .. }
+        | Error::MemoryLimitExceeded { .. }
         | Error::DiskLimitExceeded { .. }
         | Error::ReadLimitExceeded { .. }
         | Error::OwnerNotRunning

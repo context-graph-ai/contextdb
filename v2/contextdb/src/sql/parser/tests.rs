@@ -1,11 +1,14 @@
-use crate::memory::{Budget, Owned, Reservation};
+use crate::memory::{Lease, Owned, Quota};
 use crate::sql::ast::{BinOp, ColumnRef, Expr, Select, Statement};
 use crate::sql::plan;
-use crate::types::{Error, Result, Value};
+use crate::types::{Ceiling, Error, Result, Value};
 
-fn parse(sql: &str) -> Result<(Statement, Reservation)> {
-    crate::sql::parse(sql, &Budget::new(None).expect("a parser fixture budget"))
-        .map(|(statement, held, _)| (statement, held))
+fn parse(sql: &str) -> Result<(Statement, Lease)> {
+    crate::sql::parse(
+        sql,
+        &Quota::new(Ceiling::Unlimited).expect("a parser fixture quota"),
+    )
+    .map(|(statement, held, _)| (statement, held))
 }
 
 fn refusal(sql: &str) -> String {
@@ -204,10 +207,10 @@ fn a_statement_is_charged_at_least_what_parsing_it_allocates_and_at_most_twice()
             "x".repeat(2_000_000)
         ),
     ] {
-        let budget = Budget::new(None).expect("a budget with no ceiling");
+        let quota = Quota::new(Ceiling::Unlimited).expect("a quota with no ceiling");
         let start = PARSED.with(|v| v.get().0);
         PARSED.with(|v| v.set((start, start)));
-        let parsed = crate::sql::parse(&sql, &budget).expect("the statement parses");
+        let parsed = crate::sql::parse(&sql, &quota).expect("the statement parses");
         let peak = PARSED.with(|v| v.get().1 - start) as u64;
         let charged = parsed.1.bytes();
         let what = &sql[..40];

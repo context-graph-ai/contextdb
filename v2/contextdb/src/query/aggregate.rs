@@ -18,7 +18,7 @@ use super::plan::{Each, Filter, Source, hand_on, listed};
 use super::row_overhead;
 use super::sort::Key;
 use super::visible::Reader;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
@@ -382,7 +382,7 @@ pub(super) struct Grouped<'a> {
 }
 
 impl Source for Grouped<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let groups = &self.groups;
         let (scope, ctx) = (Scope::of("", &groups.columns), self.ctx);
         let mut rows: Box<dyn Source + '_> = Box::new(Entries(self));
@@ -396,7 +396,7 @@ impl Source for Grouped<'_> {
             });
         }
         let written = (groups.order.as_slice(), groups.list.as_slice());
-        listed(rows, scope, written, ctx, self.most).rows(reservation, each)
+        listed(rows, scope, written, ctx, self.most).rows(lease, each)
     }
 }
 
@@ -405,7 +405,7 @@ impl Source for Grouped<'_> {
 struct Entries<'s, 'a>(&'s Grouped<'a>);
 
 impl Source for Entries<'_, '_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let Grouped {
             input,
             scope,
@@ -423,7 +423,7 @@ impl Source for Entries<'_, '_> {
         let entry =
             row_overhead(groups.columns.len()) + crate::memory::node::<(Key<'_, ()>, Held)>();
         let mut held: BTreeMap<Key<'_, ()>, Held> = BTreeMap::new();
-        reservation.grow(3 * crate::memory::node::<(Key<'_, ()>, Held)>())?;
+        lease.grow(3 * crate::memory::node::<(Key<'_, ()>, Held)>())?;
         if let Some(kept) = kept {
             let damaged = || {
                 kept.read
@@ -442,18 +442,18 @@ impl Source for Entries<'_, '_> {
                     places.map(|at| values.get(*at).cloned()).collect();
                 let values = values.ok_or_else(damaged)?;
                 let beside = entry + values.iter().map(heap_bytes).sum::<u64>();
-                reservation.grow(beside)?;
+                lease.grow(beside)?;
                 held.insert(
                     Key(values, &groups.descending, ()),
                     (fresh(rows as i64), beside),
                 );
             }
         } else if counted.is_none() {
-            input.rows(reservation, &mut |row, bytes, reservation| {
+            input.rows(lease, &mut |row, bytes, lease| {
                 let keys = groups.keys.iter();
                 let most = keys.map(|key| most_bytes(key, scope, &row, ctx));
                 let beside = entry + most.sum::<u64>();
-                reservation.grow(beside)?;
+                lease.grow(beside)?;
                 let keys = groups.keys.iter();
                 let values = keys
                     .map(|key| eval(key, scope, &row, ctx).map(std::borrow::Cow::into_owned))
@@ -461,20 +461,20 @@ impl Source for Entries<'_, '_> {
                 let (running, _) = match held.entry(Key(values, &groups.descending, ())) {
                     Entry::Vacant(new) => new.insert((fresh(0), beside)),
                     Entry::Occupied(found) => {
-                        reservation.shrink(beside);
+                        lease.shrink(beside);
                         found.into_mut()
                     }
                 };
                 for (call, running) in groups.calls.iter().zip(running) {
-                    running.add(call, scope, &row, ctx, reservation)?;
+                    running.add(call, scope, &row, ctx, lease)?;
                 }
-                reservation.shrink(bytes);
+                lease.shrink(bytes);
                 Ok(true)
             })?;
         }
         // Without GROUP BY every row is in the one group, which is there with no row too.
         if groups.keys.is_empty() && held.is_empty() {
-            reservation.grow(entry)?;
+            lease.grow(entry)?;
             let seen = counted.unwrap_or(0) as i64;
             held.insert(Key(Vec::new(), &[], ()), (fresh(seen), entry));
         }
@@ -486,13 +486,13 @@ impl Source for Entries<'_, '_> {
                 row.extend(groups.calls.iter().zip(running).map(Running::answer));
                 (row, bytes, 0)
             });
-        hand_on(rows, reservation, each)?;
+        hand_on(rows, lease, each)?;
         Ok(())
     }
 }
 
 /// What is held for one group beside its grouping values: each aggregate's answer so far, and
-/// the bytes of the statement's reservation that the group's entry holds.
+/// the bytes of the statement's lease that the group's entry holds.
 type Held = (Vec<Running>, u64);
 
 /// The answer of one aggregate over the rows of one group seen so far.
@@ -502,7 +502,7 @@ struct Running {
     seen: i64,
     /// The sum, the least or the greatest so far; NULL until a row takes part.
     value: Value,
-    /// The bytes of the statement's reservation that `value` holds.
+    /// The bytes of the statement's lease that `value` holds.
     held: u64,
 }
 
@@ -524,14 +524,14 @@ impl Running {
         scope: &Scope,
         row: &[Value],
         ctx: &EvalContext,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
     ) -> Result<()> {
         if let Some(of) = &call.of {
             let most = most_bytes(of, scope, row, ctx);
-            reservation.grow(most)?;
+            lease.grow(most)?;
             let value = eval(of, scope, row, ctx)?.into_owned();
             if value == Value::Null {
-                reservation.shrink(most);
+                lease.shrink(most);
                 return Ok(());
             }
             let first = self.value == Value::Null;
@@ -546,10 +546,10 @@ impl Running {
                 Function::Max => Some(Ordering::Greater),
             };
             if better.is_some_and(|better| first || compare(&value, &self.value) == Some(better)) {
-                reservation.shrink(self.held);
+                lease.shrink(self.held);
                 (self.value, self.held) = (value, most);
             } else {
-                reservation.shrink(most);
+                lease.shrink(most);
             }
         }
         self.seen += 1;

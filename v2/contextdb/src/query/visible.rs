@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::expression::{EvalContext, reads};
 use super::table::Source;
-use crate::memory::{Passing, Reservation};
+use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef};
@@ -49,7 +49,7 @@ const ROOM: u64 = 64 * 1024;
 
 /// The filter of one table for one reader, made for one statement.
 pub(crate) struct Visible<'a> {
-    pub(super) cover: Passing,
+    pub(super) cover: PeakLease,
     table: &'a Table,
     reader: &'a Reader,
     /// The table's access column and the grants its rows are asked for; `None` when no row is
@@ -68,7 +68,7 @@ struct Grants<'a> {
     params: HashMap<String, Value>,
     filtered: Vec<bool>,
     /// What a grant kept beside its row is loaded under.
-    reservation: &'a mut Reservation,
+    lease: &'a mut Lease,
     /// Whether the principal holds a grant, for at most the `REMEMBERED` ids looked up last.
     known: BTreeMap<Uuid, bool>,
 }
@@ -80,9 +80,9 @@ impl<'a> Visible<'a> {
         table: &'a Table,
         catalog: &'a Catalog,
         reader: &'a Reader,
-        reservation: &'a mut Reservation,
+        lease: &'a mut Lease,
     ) -> Result<Visible<'a>> {
-        let cover = reservation.passing();
+        let cover = lease.peak_lease();
         let mut acl = None;
         // A reader that declares no rule sees every row, administrator or not.
         let declares = reader.contexts.is_some() || reader.scope_labels.is_some();
@@ -132,13 +132,13 @@ impl<'a> Visible<'a> {
             });
             let grants = match grants {
                 Some((table, filtered)) => {
-                    reservation.grow(ROOM)?;
+                    lease.grow(ROOM)?;
                     Some(Grants {
                         table,
                         filter,
                         params,
                         filtered,
-                        reservation,
+                        lease,
                         known: BTreeMap::new(),
                     })
                 }
@@ -272,12 +272,12 @@ impl Grants<'_> {
     fn find(&mut self, id: Uuid, reader: &Reader, read: &dyn Read) -> Result<bool> {
         self.params.insert("id".to_owned(), Value::Uuid(id));
         let seen = Visible {
-            cover: self.reservation.passing(),
+            cover: self.lease.peak_lease(),
             table: self.table,
             reader,
             acl: None,
         };
-        let kept = super::Kept::new(self.reservation.passing());
+        let kept = super::Kept::new(self.lease.peak_lease());
         let ctx = EvalContext::new(&self.params, 0, &kept);
         let source = Source::new(self.table, Some(&self.filter), &ctx, read, seen)
             .reading(self.filtered.clone(), &self.filtered);
@@ -285,8 +285,8 @@ impl Grants<'_> {
         // A grant row the reader may not see is no grant, however the lookup names it.
         path.one = false;
         let mut found = false;
-        source.walk(&path, self.reservation, |_, _, bytes, reservation| {
-            reservation.shrink(bytes);
+        source.walk(&path, self.lease, |_, _, bytes, lease| {
+            lease.shrink(bytes);
             found = true;
             Ok(false)
         })?;

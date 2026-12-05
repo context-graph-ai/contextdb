@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound::Included;
 
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::store::{Cell, CountId, Entry, Key, Read, Record, Row, View, reading};
 use crate::types::{ContentSize, Kind, Result, Value, VerifyReport};
@@ -11,11 +11,11 @@ use crate::vector::verify_record;
 pub(crate) fn verify(
     view: &View,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<crate::Owned<VerifyReport>> {
     let tables = catalog.tables();
-    let mut held = budget.reserve(0, "verify")?;
-    let mut answer = budget.reserve(0, "verify answer")?;
+    let mut held = quota.lease(0, "verify")?;
+    let mut answer = quota.lease(0, "verify answer")?;
     let mut report = VerifyReport::default();
     let mut indexes = BTreeMap::new();
     let mut counts = BTreeMap::new();
@@ -43,10 +43,10 @@ pub(crate) fn verify(
         }
     }
     let mut rows = vec![0u64; tables.len()];
-    let mut cover = budget.passing("verify row")?;
-    view.records(budget, |record, bytes| {
+    let mut cover = quota.peak_lease("verify row")?;
+    view.records(quota, |record, bytes| {
         let missing = || view.damaged("a record has no declared owner");
-        let mut loaded = budget.reserve(0, "verify record")?;
+        let mut loaded = quota.lease(0, "verify record")?;
         match record {
             Record::Row(id, value, large) => {
                 let at = tables.iter().position(|t| t.id == id).ok_or_else(missing)?;
@@ -186,7 +186,7 @@ fn entry(
     table: &Table,
     index: usize,
     row: &Row,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<(Vec<Value>, Option<Entry>)> {
     if index == table.meta.indexes.len() {
         return Ok((Vec::new(), table.retention_entry(row)));

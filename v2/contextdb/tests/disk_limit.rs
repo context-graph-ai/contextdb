@@ -64,8 +64,8 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         if mode == contextdb::Maintenance::Caller {
             let error = recovered.execute(sql, &params! {}).unwrap_err();
             assert!(matches!(error, Error::DiskLimitExceeded {
-                operation: "write", current_bytes, budget_limit_bytes, hint,
-            } if current_bytes == bytes && budget_limit_bytes == bytes
+                operation: "write", current_bytes, limit_bytes, hint,
+            } if current_bytes == bytes && limit_bytes == bytes
                 && hint.contains("free space is being found") && hint.contains("run maintenance")));
             // The rebuild's own step says it advanced even when the count still to class does
             // not move, which is what a waiting writer reads (design 4, S2 rule 3).

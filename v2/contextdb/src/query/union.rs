@@ -7,7 +7,7 @@ use super::join::Parts;
 use super::plan::{Cut, Distinct, Each, Given, Source, limits};
 use super::sort::Sort;
 use super::subquery::{Pass, Then, Whole};
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::sql::plan::{ProjectColumn, SelectPlan};
 use crate::types::ColumnType::{self, Integer, Real};
@@ -107,7 +107,7 @@ pub(super) fn meet(left: ColumnType, right: ColumnType) -> Option<ColumnType> {
 }
 
 impl<S: Source + ?Sized> Source for &S {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        (**self).rows(reservation, each)
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        (**self).rows(lease, each)
     }
 }

@@ -12,7 +12,7 @@
 
 use super::rules::{Count, RankPolicy, Reference};
 use super::{Compaction, Kind, Quantization, Rules, Table, VectorColumn};
-use crate::memory::{Passing, Reservation};
+use crate::memory::{Lease, PeakLease};
 use crate::sql::ast;
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
@@ -40,8 +40,8 @@ pub(super) fn encode(table: &mut Table) -> Vec<u8> {
 pub(super) fn decode(
     record: &[u8],
     view: &View,
-    held: &mut Reservation,
-    cover: &mut Passing,
+    held: &mut Lease,
+    cover: &mut PeakLease,
 ) -> Result<(Table, u64)> {
     let mut read = Reader::new(record, held, cover)?;
     let table = match u8::get(&mut read) {
@@ -102,13 +102,13 @@ struct Reader<'a, 'b> {
     bytes: &'a [u8],
     heap: u64,
     funded: u64,
-    held: &'b mut Reservation,
-    cover: &'b mut Passing,
+    held: &'b mut Lease,
+    cover: &'b mut PeakLease,
     refused: Option<Error>,
 }
 
 impl<'a, 'b> Reader<'a, 'b> {
-    fn new(bytes: &'a [u8], held: &'b mut Reservation, cover: &'b mut Passing) -> Result<Self> {
+    fn new(bytes: &'a [u8], held: &'b mut Lease, cover: &'b mut PeakLease) -> Result<Self> {
         let funded = super::SCHEMA * bytes.len() as u64;
         held.grow(funded)?;
         Ok(Self {
@@ -477,8 +477,8 @@ pub(super) fn encode_event(event: &ast::EventDeclaration) -> Encoded {
 pub(super) fn decode_event(
     bytes: &[u8],
     view: &View,
-    held: &mut Reservation,
-    cover: &mut Passing,
+    held: &mut Lease,
+    cover: &mut PeakLease,
 ) -> Result<(ast::EventDeclaration, u64)> {
     use ast::EventDeclaration::*;
     let mut read = Reader::new(bytes, held, cover)?;

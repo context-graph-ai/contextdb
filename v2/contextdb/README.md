@@ -623,7 +623,7 @@ and `plugin_describe()` return the host's health and description.
 `db.subscribe_with_capacity(n)?` chooses its capacity (zero means one). Each event has `source`
 (`CommitSource::User` for a transaction or `AutoCommit` for an implicit commit), `lsn` (the
 confirmed lean `TxId`), sorted `tables_changed` and `row_count`. Delivery is best-effort: a full
-channel or exhausted notification budget drops the notification and never blocks the commit.
+channel or exhausted notification allowance drops the notification and never blocks the commit.
 Receivers should use it to wake and re-query, rather than as a durable event log. A queued
 event retains its memory charge until dropped; disconnected channels are removed on publication.
 
@@ -846,7 +846,7 @@ and compaction clauses, plain references, rank policies, delivery manifests, Con
 rules remain in the text `declaration` returns. `scope_label` is a column name and
 `ScopeLabels { read, write }`: when `write` is `None`, the list stored in `read` is the
 single-list, write-only rule and hides no rows. With `write: Some(...)`, `read` is the read
-allowlist and `write` is the write allowlist. Metadata and audit reads use the reader budget
+allowlist and `write` is the write allowlist. Metadata and audit reads use the reader memory limit
 and its bounds, as statement reads do.
 <!-- enforced by: table_meta_gives_each_tables_rules -->
 
@@ -1370,13 +1370,13 @@ dropped and reads as the value it holds. `memory_limit()?` gives `MemoryLimit::B
 on an undeclared store and `MemoryLimit::Unlimited` for no ceiling, including explicit
 `UNLIMITED`; it never gives `MemoryLimit::Default`.
 Maintenance commits can advance the watermark without
-a host write. `memory_used` includes plan-cache, trigger and request-buffer reservations.
+a host write. `memory_used` includes plan-cache, trigger and request-buffer memory.
 Database control and inspection calls also return `CallbackReentry` on the firing thread
 during dispatch. `plugin_health` and `plugin_describe` are infallible.
 
 `Error` is `#[non_exhaustive]`: include a wildcard arm when matching it. A program
 matches on the kind (`Error::UniqueViolation { table, column, key }`, `Error::ColumnNotNullable`,
-`Error::TableNotFound`, `Error::DatabaseLocked`, `Error::MemoryBudgetExceeded`, and the rest
+`Error::TableNotFound`, `Error::DatabaseLocked`, `Error::MemoryLimitExceeded`, and the rest
 listed on the `Error` type); a person reads the sentence it prints:
 
 ```text
@@ -1414,7 +1414,7 @@ Read sessions default to 500 result rows, 4 MiB of result bytes, 5,000 active mi
 16 MiB of memory. Work (rows read plus distance evaluations) has no ceiling unless a caller
 declares one.
 Equality is accepted; exceeding a result or work ceiling gives `ReadLimitExceeded` with its
-name, exceeding memory gives `MemoryBudgetExceeded`, and time or cancellation gives
+name, exceeding memory gives `MemoryLimitExceeded`, and time or cancellation gives
 `QueryCanceled` (SQLSTATE 57014). The session remains usable. `ReadSession::cancel()` ends
 statements already running through it; later statements can run. The shell lifts the result-row
 and result-byte ceilings, while retaining the time and memory defaults.
@@ -1531,13 +1531,14 @@ an unbound plan within the reserved cache; bound values are supplied on every ca
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set, each_read_limit_refuses_by_name -->
 
 A limit declared in an open session has to hold with the cache that session already has: the
-smallest one it takes includes the 1 MiB allowance, both caches, and what its open transactions
-and results hold. In a store opened with neither an opening nor remembered limit, that is
-10 MiB plus what is held, so
-`SET MEMORY_LIMIT 64M` is accepted at once. A smaller limit is refused with
-`Error::MemoryBudgetExceeded`, changes nothing and is not remembered; the bytes the refusal
-says were needed are the smallest limit that session takes. Any other limit holds at once for
-what statements take, and the next open sizes its cache from it.
+smallest one it takes includes the 1 MiB allowance, both caches, what its open transactions
+and results hold, and about 350 KB of room to commit one setting, so that the session can
+always commit another. In a store opened with neither an opening nor remembered limit, that is
+10 MiB plus what is held plus that room, so `SET MEMORY_LIMIT 64M` is accepted. A smaller
+limit is refused with `Error::MemoryLimitExceeded`, changes nothing and is not remembered; the
+bytes the refusal says were needed are the smallest limit that session takes. Any other limit
+holds for what statements take once its commit has succeeded, never before, and a commit that
+fails leaves the limit that was in force; the next open sizes its cache from it.
 
 Only a limit below the cache of a session opened under a larger limit needs two steps: open the
 store with the smaller limit, which sizes the cache from it, and declare it in that session,
@@ -1549,15 +1550,14 @@ echo "SET MEMORY_LIMIT 64M;" | contextdb ./notes --write --memory-limit 64M
 
 `SHOW MEMORY_LIMIT` returns one row about the session that asks, a writer's or a reader's:
 `limit` (its limit in bytes, or `unlimited`), `used` (bytes in use now, the 1 MiB and the page cache
-included), `available` (what is left under the limit), `startup_ceiling` (the limit the session
-was opened under) and `ceiling_refresh_failures` (always 0 in this version). In a session with
+included) and `available` (what is left under the limit). In a session with
 no limit it reports `unlimited` as the limit and includes both caches in `used`: at least
 10 MiB, plus live allocations. A narrowed handle receives the same columns for its own limit,
 with `QueryResult::peak_bytes()` withheld as `None`.
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
 
 `QueryResult::peak_bytes()` reports the highest charged memory while a statement ran. Reads
-measure their statement reservations; writes include the handle's other charges and commit
+measure the memory their statement holds; writes include the handle's other charges and commit
 work. It is `None` on narrowed handles. `rows_examined()` counts the visible rows a statement
 read, and, for a `COUNT(*)` answered from the keys or index entries its path reaches with no row
 read, each key or entry counted, so that such a count is charged against the statement's work
@@ -1583,7 +1583,8 @@ with the reason, or is NULL. A cursor is one call, and each fetch adds its count
 record is full, and keeps the first 2,048 bytes of a form's text. The record is held in memory,
 charged to the memory limit, and never written to the store, so a reopened store starts empty;
 the limit is a setting and persists. A narrowed handle is refused the statements with
-`AdminRequired`; a read session made from an open handle shares that handle's record.
+`AdminRequired`; a read session made from an open handle shares that handle's record, and its
+lines are charged to that handle's memory limit.
 
 ```sql
 CREATE TABLE statement_demo (id INTEGER PRIMARY KEY, tag TEXT);

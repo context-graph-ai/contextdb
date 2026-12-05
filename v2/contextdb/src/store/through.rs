@@ -153,7 +153,7 @@ impl ChangeSet {
         &self,
         kind: u8,
         (from, to): (Bound<&[u8]>, Bound<&[u8]>),
-        budget: &Budget,
+        quota: &Quota,
     ) -> Result<Option<SetRecord>> {
         let framed = |bound: Bound<&[u8]>, edge| match bound {
             Unbounded => edge,
@@ -184,8 +184,8 @@ impl ChangeSet {
             };
             Ok(picked
                 .map(|(key, value)| {
-                    let held = budget
-                        .reserve((key.len() + value.len() + 48) as u64, "temporary record")?;
+                    let held =
+                        quota.lease((key.len() + value.len() + 48) as u64, "temporary record")?;
                     Ok(((key[1..].to_vec(), value.to_vec()), held))
                 })
                 .transpose())
@@ -199,40 +199,34 @@ impl ChangeSet {
         kind: u8,
         table: TableId,
         from: &Key,
-        budget: &Budget,
-    ) -> Result<Option<(Key, Reservation)>> {
-        let _seek = budget.reserve((from.0.len() + 10) as u64, "note seek")?;
+        quota: &Quota,
+    ) -> Result<Option<(Key, Lease)>> {
+        let _seek = quota.lease((from.0.len() + 10) as u64, "note seek")?;
         let prefix = [&[kind][..], &table.0.to_be_bytes()].concat();
         let from = [prefix.as_slice(), &from.0].concat();
         Ok(self
-            .next_temp(NOTE, (Included(&from), Unbounded), budget)?
+            .next_temp(NOTE, (Included(&from), Unbounded), quota)?
             .filter(|((key, _), _)| key.starts_with(&prefix))
             .map(|((mut key, _), held)| {
                 key.drain(..5);
                 (Key(key), held)
             }))
     }
-    pub(crate) fn has_note(&self, kind: u8, table: TableId, budget: &Budget) -> Result<bool> {
+    pub(crate) fn has_note(&self, kind: u8, table: TableId, quota: &Quota) -> Result<bool> {
         let from = [&[kind][..], &table.0.to_be_bytes()].concat();
         let end = match table.0.checked_add(1) {
             Some(next) => [&[kind][..], &next.to_be_bytes()].concat(),
             None => vec![kind + 1],
         };
         Ok(self
-            .next_temp(NOTE, (Included(&from), Excluded(&end)), budget)?
+            .next_temp(NOTE, (Included(&from), Excluded(&end)), quota)?
             .is_some())
     }
-    pub(crate) fn noted(
-        &self,
-        kind: u8,
-        table: TableId,
-        key: &Key,
-        budget: &Budget,
-    ) -> Result<bool> {
-        let _held = budget.reserve((key.0.len() + 5) as u64, "note probe")?;
+    pub(crate) fn noted(&self, kind: u8, table: TableId, key: &Key, quota: &Quota) -> Result<bool> {
+        let _held = quota.lease((key.0.len() + 5) as u64, "note probe")?;
         let key = [&[kind][..], &keys::stored(table.0, &key.0)].concat();
         Ok(self
-            .next_temp(NOTE, (Included(&key), Included(&key)), budget)?
+            .next_temp(NOTE, (Included(&key), Included(&key)), quota)?
             .is_some())
     }
     /// One note or follower, decoded with the framing used to stage it.
@@ -240,11 +234,11 @@ impl ChangeSet {
         &self,
         kind: u8,
         after: &mut Vec<u8>,
-        budget: &Budget,
-    ) -> Result<Option<(TableId, Key, Reservation)>> {
+        quota: &Quota,
+    ) -> Result<Option<(TableId, Key, Lease)>> {
         let end = [kind + 1];
         let Some(((key, value), held)) =
-            self.next_temp(NOTE, (Excluded(after.as_slice()), Excluded(&end)), budget)?
+            self.next_temp(NOTE, (Excluded(after.as_slice()), Excluded(&end)), quota)?
         else {
             return Ok(None);
         };
@@ -286,9 +280,9 @@ impl ChangeSet {
         view: &dyn Read,
         after: &mut Vec<u8>,
         wanted: &dyn Fn(TableId) -> bool,
-        (budget, cover): (&Budget, &mut Passing),
+        (quota, cover): (&Quota, &mut PeakLease),
     ) -> Result<Option<(TableId, Key, Option<Row>)>> {
-        while let Some((id, key, _held)) = self.next_note(b'N', after, budget)? {
+        while let Some((id, key, _held)) = self.next_note(b'N', after, quota)? {
             if wanted(id) {
                 let row = view.row(id, &key, cover)?;
                 return Ok(Some((id, key, row)));
@@ -312,7 +306,7 @@ impl Read for ChangeSet {
         self.base.commit()
     }
 
-    fn row(&self, table: TableId, key: &Key, cover: &mut Passing) -> Result<Option<Row>> {
+    fn row(&self, table: TableId, key: &Key, cover: &mut PeakLease) -> Result<Option<Row>> {
         let row = match self.rows.get(&table.0).and_then(|staged| staged.get(key)) {
             Some(staged) => shown(staged, cover),
             None => Ok(self
@@ -331,12 +325,12 @@ impl Read for ChangeSet {
         from: Bound<&Key>,
         to: Bound<&Key>,
         back: bool,
-        cover: &'a mut Passing,
+        cover: &'a mut PeakLease,
     ) -> Result<RowIter<'a>> {
         let span = keys::span(from, to);
         let stored = self.base.moment.rows(table.0, &span, back, cover)?;
         let staged = staged_in(&self.rows, table.0, span, back);
-        let mut staged_cover = self.reserved.passing();
+        let mut staged_cover = self.reserved.peak_lease();
         let staged = staged.map(move |(key, row)| (key, shown(row, &mut staged_cover)));
         // A stored row is reshaped only while this change set drops something.
         let stored = stored.map(move |row| row.map(|(key, row)| (key, self.shaped(table, row))));
@@ -400,8 +394,8 @@ impl Read for ChangeSet {
         Ok(self.base.count(table)?.saturating_add_signed(change))
     }
 
-    fn load(&self, beside: &Beside, reservation: &mut Reservation) -> Result<Value> {
-        self.base.load(beside, reservation)
+    fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {
+        self.base.load(beside, lease)
     }
 
     fn staged(&self, table: TableId, each: &mut dyn FnMut(&Key) -> Result<bool>) -> Result<()> {

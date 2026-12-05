@@ -405,7 +405,7 @@ fn imported(
             .as_ref()
             .err()
             .and_then(|e| e.downcast_ref::<contextdb::Error>()),
-        Some(contextdb::Error::MemoryBudgetExceeded { .. })
+        Some(contextdb::Error::MemoryLimitExceeded { .. })
     ));
     line(&name("refused"), refused, "statements");
     line(&name("wall"), seconds(wall), "s");

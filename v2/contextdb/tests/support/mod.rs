@@ -86,9 +86,10 @@ pub mod damage;
 pub mod opening;
 pub mod raw;
 
-/// The storage library's bounded freed-page workspace.
+/// The memory the commit of one setting needs: the storage library's bounded freed-page
+/// workspace and the first room of the commit's undo list, four entries of 136 bytes.
 pub fn limit_commit_bytes() -> usize {
-    raw::DRAIN_BYTES
+    raw::DRAIN_BYTES + 4 * 136
 }
 
 /// Spare for changing a limit and observing it, beside the data room a test specifies.
@@ -243,7 +244,7 @@ pub fn statement_text_bytes(sql: &str) -> usize {
         open_reader(&folder, Some(used))
     });
     match reader.execute(sql, &params! {}) {
-        Err(Error::MemoryBudgetExceeded {
+        Err(Error::MemoryLimitExceeded {
             operation: "SQL parsing",
             requested_bytes,
             ..

@@ -11,7 +11,7 @@ use std::thread::ThreadId;
 
 use super::{Open, Staged};
 use crate::events::{CASCADE_DEPTH_CAP, audit_fired};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
 use crate::schema::Catalog;
 use crate::sql::Effect;
@@ -38,7 +38,7 @@ pub(crate) struct Code {
 
 pub(crate) struct Triggers {
     code: Code,
-    _held: Reservation,
+    _held: Lease,
     /// Opened without code: schedules are paused and a write to a table whose triggers have no
     /// code is refused when its statement is admitted.
     pub(crate) without_code: bool,
@@ -49,7 +49,7 @@ pub(crate) struct Triggers {
 impl Triggers {
     /// The code given at open, charged; unless opened without code, the first stored trigger
     /// or schedule of `catalog` with no code refuses the open.
-    pub(crate) fn new(budget: &Budget, code: Code, catalog: &Catalog) -> Result<Self> {
+    pub(crate) fn new(quota: &Quota, code: Code, catalog: &Catalog) -> Result<Self> {
         let triggers = code
             .triggers
             .iter()
@@ -60,7 +60,7 @@ impl Triggers {
             .map(|(n, c)| n.len() + size_of_val(&**c));
         let bytes = triggers.chain(schedules).map(|b| b + 160).sum::<usize>();
         let triggers = Self {
-            _held: budget.reserve(bytes as u64, "trigger and schedule code")?,
+            _held: quota.lease(bytes as u64, "trigger and schedule code")?,
             without_code: code.without,
             code,
             firing: Mutex::new(None),
@@ -166,7 +166,7 @@ impl InSave<'_> {
     /// `DROP TRIGGER`.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let open = self.open;
-        let (plan, parsing, form) = open.plans().planned(sql, &open.budget)?;
+        let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
         let refused = plan
             .admin_only()
             .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
@@ -204,10 +204,10 @@ impl Drop for Firing<'_> {
 
 struct Dispatch {
     /// The initial rows' firings, fired before any a callback's writes give (`pending`).
-    initial: VecDeque<(TriggerContext, Reservation)>,
-    pending: VecDeque<(TriggerContext, Reservation)>,
+    initial: VecDeque<(TriggerContext, Lease)>,
+    pending: VecDeque<(TriggerContext, Lease)>,
     seen: BTreeSet<(String, TableId, Key)>,
-    held: Reservation,
+    held: Lease,
     /// The event the rows of a set written through fire, each read from its note.
     through: Option<TriggerEvent>,
 }
@@ -219,7 +219,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> (Staged, Result<()>) {
     if staged.changes.is_empty() || staged.catalog.events.is_empty() {
         return (staged, Ok(()));
     }
-    let budget = staged.budget.clone();
+    let quota = staged.quota.clone();
     let begun = open.cancels(0);
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |(table, _): (TableId, u64)| catalog.on(table, Kind::Trigger).next().is_some();
@@ -231,7 +231,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> (Staged, Result<()>) {
             initial: VecDeque::new(),
             pending: VecDeque::new(),
             seen: BTreeSet::new(),
-            held: budget.reserve(0, "trigger dispatch identities")?,
+            held: quota.lease(0, "trigger dispatch identities")?,
             through,
         };
         let first = save.staged.borrow();
@@ -328,7 +328,7 @@ impl Dispatch {
             let changes = &staged.changes;
             if !noted
                 && self.through == Some(event)
-                && changes.noted(b'N', table_id, key, &staged.budget)?
+                && changes.noted(b'N', table_id, key, &staged.quota)?
                 && changes.committed().contains(table_id, key)?
             {
                 continue;
@@ -352,7 +352,7 @@ impl Dispatch {
                         continue;
                     }
                 }
-                let mut row_held = staged.budget.reserve(
+                let mut row_held = staged.quota.lease(
                     (trigger.name.len()
                         + trigger.table.len()
                         + table
@@ -400,12 +400,12 @@ impl Dispatch {
         let (Some(event), false) = (self.through, after.is_empty()) else {
             return Ok(());
         };
-        let (changes, budget) = (&staged.changes, &staged.budget);
+        let (changes, quota) = (&staged.changes, &staged.quota);
         let fires = |id| staged.catalog.on(id, Kind::Trigger).next().is_some();
-        let mut cover = budget.passing("trigger row")?;
+        let mut cover = quota.peak_lease("trigger row")?;
         while self.initial.is_empty() && !after.is_empty() {
             let view = changes.committed();
-            match changes.next_written(view, after, &fires, (budget, &mut cover))? {
+            match changes.next_written(view, after, &fires, (quota, &mut cover))? {
                 Some((id, key, Some(row))) => {
                     let (values, left) = crate::store::split_cells(row.cells);
                     let row = (id, &key, (&values[..], &left[..]), event);

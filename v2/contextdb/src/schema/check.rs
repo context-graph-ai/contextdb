@@ -1,7 +1,7 @@
 //! Checking a declaration: what CREATE TABLE and CREATE INDEX may say, and the table each gives.
 
 use super::{Catalog, Compaction, Quantization, RESERVED_PREFIXES, Table, VectorColumn, rules};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::sql::ast::{self, CompactionClause, Expr};
 use crate::sql::not_carried;
 use crate::sql::plan::{CreateIndexPlan, CreateTablePlan};
@@ -20,7 +20,7 @@ pub(super) fn invalid(reason: String) -> Error {
 pub(super) fn new_table(
     create: &CreateTablePlan,
     catalog: Option<&Catalog>,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<Table> {
     let table = &create.name;
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(create.columns.len());
@@ -81,8 +81,8 @@ pub(super) fn new_table(
         let name = format!("{prefix}{}", rule.join("_"));
         engine_index(table, &mut meta, name, rule, true)?;
     }
-    let rules = rules::of(create, &mut meta, catalog, budget)?;
-    let empty = Catalog::empty(budget)?;
+    let rules = rules::of(create, &mut meta, catalog, quota)?;
+    let empty = Catalog::empty(quota)?;
     let catalog = catalog.unwrap_or(&empty);
     let position = |name: &String| meta.columns.iter().position(|column| column.name == *name);
     let key: Vec<usize> = key.iter().filter_map(position).collect();

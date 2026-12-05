@@ -10,14 +10,14 @@ use std::ops::Bound::{Excluded, Included};
 
 type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
 /// A connected sink's reader, code and charge, and the generation its connection names.
-type SinkEntry = Arc<(Reader, Box<Handler>, Reservation, u64)>;
+type SinkEntry = Arc<(Reader, Box<Handler>, Lease, u64)>;
 /// Each sink's counters, with the count of its uncertain pending deliveries beside them.
 type Metrics = BTreeMap<String, (SinkMetrics, u64)>;
 #[derive(Default)]
 pub(crate) struct Deliveries {
     pub(crate) callbacks: Mutex<BTreeMap<String, SinkEntry>>,
     pub(crate) active: Mutex<()>,
-    pub(crate) counters: Mutex<BTreeMap<String, (SinkMetrics, Reservation, u64)>>,
+    pub(crate) counters: Mutex<BTreeMap<String, (SinkMetrics, Lease, u64)>>,
     /// The generation the next connection is given.
     next: std::sync::atomic::AtomicU64,
 }
@@ -25,7 +25,7 @@ impl Deliveries {
     /// Connects `deliver` as the sink's code, replacing any, and returns its generation.
     pub(crate) fn register<F>(
         &self,
-        (catalog, budget): (&Catalog, &Budget),
+        (catalog, quota): (&Catalog, &Quota),
         name: &str,
         reader: &Reader,
         principal: Option<Principal>,
@@ -44,7 +44,7 @@ impl Deliveries {
         }
         let principal = reader.principal.clone().or_else(|| principal.map(Arc::new));
         let bytes = name.len() + size_of::<F>() + 256;
-        let held = budget.reserve(bytes as u64, "sink registration")?;
+        let held = quota.lease(bytes as u64, "sink registration")?;
         let mut reader = reader.clone();
         reader.principal = principal;
         let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -79,8 +79,8 @@ pub(crate) fn key(action: u64) -> [u8; 9] {
     key[1..].copy_from_slice(&action.to_be_bytes());
     key
 }
-pub(crate) fn prepare(changes: &mut ChangeSet, catalog: &Catalog, budget: &Budget) -> Result<bool> {
-    let mut held = budget.reserve(0, "delivery preparation")?;
+pub(crate) fn prepare(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -> Result<bool> {
+    let mut held = quota.lease(0, "delivery preparation")?;
     let mut routes = Vec::new();
     for (id, _) in changes.changed_tables() {
         let table = catalog.by_id(id);
@@ -108,12 +108,12 @@ pub(crate) fn prepare(changes: &mut ChangeSet, catalog: &Catalog, budget: &Budge
     // without it, and read as the set began when it is gone.
     let (first, mut after) = (changes.first().clone(), vec![b'N']);
     let (mut changed, mut queued) = (changed.into_iter(), false);
-    let mut read = budget.passing("routed row")?;
+    let mut read = quota.peak_lease("routed row")?;
     loop {
         let (id, row_key, present, inserted) = match changed.next() {
             Some(row) => row,
             None if !routes.is_empty() && changes.streaming() => {
-                let cover = (budget, &mut read);
+                let cover = (quota, &mut read);
                 let next = changes.next_written(&*changes, &mut after, &routed, cover)?;
                 let Some((id, key, row)) = next else {
                     break;
@@ -139,14 +139,14 @@ pub(crate) fn prepare(changes: &mut ChangeSet, catalog: &Catalog, budget: &Budge
         {
             let commit = changes.commit_number();
             let row = Some((id, &row_key));
-            let mut cover = held.passing();
+            let mut cover = held.peak_lease();
             queued |= changes.put_delivery(None, row, |view, staged, encoded| {
                 let from = if present { view } else { &first };
                 let base = match staged {
                     Some(_) => None,
                     None => from.row(id, &row_key, &mut cover)?,
                 };
-                let cell = |at: usize, loaded: &mut Reservation| -> Result<Cow<'_, Value>> {
+                let cell = |at: usize, loaded: &mut Lease| -> Result<Cow<'_, Value>> {
                     if let Some((values, left)) = staged {
                         return match left.iter().find(|(slot, _)| *slot == at) {
                             Some((_, beside)) => view.load(beside, loaded).map(Cow::Owned),
@@ -159,7 +159,7 @@ pub(crate) fn prepare(changes: &mut ChangeSet, catalog: &Catalog, budget: &Budge
                         None => Ok(Cow::Borrowed(&table.missing[at])),
                     }
                 };
-                let mut loaded = budget.reserve(0, "delivery cell")?;
+                let mut loaded = quota.lease(0, "delivery cell")?;
                 if let Some(predicate) = &route.where_in {
                     let at = table.column(&predicate.column)?;
                     let value = cell(at, &mut loaded)?;
@@ -207,7 +207,7 @@ pub(crate) fn identity(
     view: &View,
     key: &[u8],
     bytes: &[u8],
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Delivery> {
     if key.len() != 9 || key[0] != DELIVERY || key[1..] == [0; 8] {
         return Err(view.damaged("an invalid delivery key"));
@@ -234,7 +234,7 @@ pub(crate) fn identity(
     held.grow(row_key.len() as u64)?;
     let row_key = Key::from_bytes(row_key);
     bytes = rest;
-    let text = |bytes: &mut &[u8], held: &mut Reservation| match read_value(bytes, held)? {
+    let text = |bytes: &mut &[u8], held: &mut Lease| match read_value(bytes, held)? {
         Some(Value::Text(s)) => Ok(s),
         _ => Err(bad()),
     };
@@ -264,7 +264,7 @@ pub(crate) fn load_body(
     view: &View,
     bytes: &[u8],
     delivery: &mut Delivery,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<()> {
     let body = view.delivery_body(bytes, held)?;
     let copied = u64::from(matches!(body, Cow::Owned(_))) * body.len() as u64;
@@ -297,7 +297,7 @@ pub(crate) fn validate(
     view: &View,
     key: &[u8],
     bytes: &[u8],
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Delivery> {
     let mut delivery = identity(view, key, bytes, held)?;
     load_body(view, bytes, &mut delivery, held)?;
@@ -329,16 +329,16 @@ pub(crate) type Taken<'a> = dyn FnMut(&mut ChangeSet, &Key, &[Value]) -> Result<
 pub(crate) fn erase_gone(
     slot: &std::cell::RefCell<&mut ChangeSet>,
     (table, reach): (&crate::schema::Table, Option<&[Key]>),
-    budget: &Budget,
+    quota: &Quota,
     passes: &mut dyn FnMut(&[Value]) -> Result<bool>,
     each: &mut Taken,
 ) -> Result<()> {
     let first = slot.borrow().first().clone();
-    let mut cover = budget.passing("purge delivery row")?;
+    let mut cover = quota.peak_lease("purge delivery row")?;
     let (from, upper) = (key(0), key(u64::MAX));
     let bounds = (Excluded(from.as_slice()), Included(upper.as_slice()));
     first.deliveries(bounds, &mut |k, bytes| {
-        let mut decoded = budget.reserve(0, "purge delivery")?;
+        let mut decoded = quota.lease(0, "purge delivery")?;
         let mut d = identity(&first, k, bytes, &mut decoded)?;
         if d.table != table.id
             || reach.is_some_and(|keys| keys.binary_search(&d.row_key).is_err())
@@ -370,8 +370,8 @@ pub(crate) fn erase_gone(
 }
 
 /// PURGE stages no deliveries of its own; only prior removals overlay this walk.
-pub(crate) fn erase(changes: &mut ChangeSet, budget: &Budget) -> Result<()> {
-    let _held = budget.reserve(256 * 8, "purge deliveries")?;
+pub(crate) fn erase(changes: &mut ChangeSet, quota: &Quota) -> Result<()> {
+    let _held = quota.lease(256 * 8, "purge deliveries")?;
     let mut cursor = key(0);
     loop {
         let mut actions = [0; 256];
@@ -383,10 +383,10 @@ pub(crate) fn erase(changes: &mut ChangeSet, budget: &Budget) -> Result<()> {
                 Included(key(u64::MAX).as_slice()),
             ),
             &mut |k, bytes| {
-                let mut decoded = budget.reserve(0, "purge delivery")?;
+                let mut decoded = quota.lease(0, "purge delivery")?;
                 let d = identity(changes.base(), k, bytes, &mut decoded)?;
                 cursor.copy_from_slice(k);
-                if changes.noted(b'N', d.table, &d.row_key, budget)? {
+                if changes.noted(b'N', d.table, &d.row_key, quota)? {
                     actions[visited] = d.event.action_id;
                 }
                 visited += 1;
@@ -404,10 +404,10 @@ pub(crate) fn erase(changes: &mut ChangeSet, budget: &Budget) -> Result<()> {
 }
 
 impl Deliveries {
-    pub(crate) fn examine(&self, budget: &Budget, sink: &str, action: u64) -> Result<()> {
+    pub(crate) fn examine(&self, quota: &Quota, sink: &str, action: u64) -> Result<()> {
         let mut counters = locked(&self.counters);
         if !counters.contains_key(sink) {
-            let held = budget.reserve((sink.len() + 256) as u64, "sink counters")?;
+            let held = quota.lease((sink.len() + 256) as u64, "sink counters")?;
             counters.insert(sink.into(), (SinkMetrics::default(), held, 0));
         }
         let (metrics, _, seen) = counters.get_mut(sink).expect("counter inserted");
@@ -415,17 +415,12 @@ impl Deliveries {
         *seen = (*seen).max(action);
         Ok(())
     }
-    pub(crate) fn metrics(&self, budget: &Budget, view: &View, sink: &str) -> Result<SinkMetrics> {
-        let (mut metrics, _held) = self.collected(budget, view, true)?;
+    pub(crate) fn metrics(&self, quota: &Quota, view: &View, sink: &str) -> Result<SinkMetrics> {
+        let (mut metrics, _held) = self.collected(quota, view, true)?;
         Ok(metrics.remove(sink).unwrap_or_default().0)
     }
-    fn collected(
-        &self,
-        budget: &Budget,
-        view: &View,
-        live: bool,
-    ) -> Result<(Metrics, Reservation)> {
-        let mut held = budget.reserve(0, "sink metrics")?;
+    fn collected(&self, quota: &Quota, view: &View, live: bool) -> Result<(Metrics, Lease)> {
+        let mut held = quota.lease(0, "sink metrics")?;
         let mut metrics = BTreeMap::new();
         for (name, (counters, ..)) in locked(&self.counters).iter().filter(|_| live) {
             held.grow((name.len() + 256) as u64)?;
@@ -437,7 +432,7 @@ impl Deliveries {
                 Included(key(u64::MAX).as_slice()),
             ),
             &mut |key, bytes| {
-                let mut loaded = budget.reserve(0, "pending delivery metrics")?;
+                let mut loaded = quota.lease(0, "pending delivery metrics")?;
                 let delivery = identity(view, key, bytes, &mut loaded)?;
                 if !metrics.contains_key(&delivery.sink) {
                     held.grow((delivery.sink.len() + 256) as u64)?;
@@ -457,11 +452,11 @@ impl Deliveries {
         &self,
         view: &View,
         catalog: &Catalog,
-        budget: &Budget,
+        quota: &Quota,
         (live, paused): (bool, bool),
     ) -> Result<crate::Owned<EventBusStatus>> {
-        let (mut metrics, _metrics) = self.collected(budget, view, live)?;
-        let held = catalog.answering(budget, 1)?;
+        let (mut metrics, _metrics) = self.collected(quota, view, live)?;
+        let held = catalog.answering(quota, 1)?;
         let callbacks = locked(&self.callbacks);
         let mut status = EventBusStatus {
             live,

@@ -14,7 +14,7 @@ mod through;
 pub(crate) const PART_BYTES: u64 = 1 << 20;
 pub(crate) const NOTE: u8 = 253;
 pub(crate) const SET: u8 = 254;
-pub(crate) type SetRecord = ((Vec<u8>, Vec<u8>), Reservation);
+pub(crate) type SetRecord = ((Vec<u8>, Vec<u8>), Lease);
 mod drop;
 mod failure;
 mod folder;
@@ -60,7 +60,7 @@ pub trait StorageBackend: std::fmt::Debug + Send + Sync {
 }
 use redb::{ReadTransaction, ReadableDatabase, TableDefinition, WriteTransaction};
 
-use crate::memory::{Budget, Passing, Reservation, account};
+use crate::memory::{Lease, PeakLease, Quota};
 pub(crate) use crate::memory::{reader_page_cache_bytes, writer_page_cache_bytes};
 use crate::settings::Declared;
 use crate::system::{Opening::Folder, locked};
@@ -85,20 +85,15 @@ pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
 /// page. A writer checks only at open, with its cache empty, and sets none aside.
 const CHECK: u64 = 65_536 * 8 + 65_536 / 8;
 
-/// The bytes an open sets aside to read a file of `file` bytes: a writer's page maps, 768 KiB
-/// for each started 4 GiB region, or with no file a reader's check.
-pub(crate) fn maps(file: Option<u64>) -> u64 {
-    file.map_or(CHECK, |len| (len / (4 << 30) + 1) * (768 << 10))
+/// A writer's bookkeeping for a file of `file_bytes`: its page maps, 768 KiB for each started
+/// 4 GiB region.
+pub(crate) const fn writer_file_index_bytes(file_bytes: u64) -> u64 {
+    (file_bytes / (4 << 30) + 1) * (768 << 10)
 }
 
-/// The lowest memory limit a writer opens under: what an open of an empty file sets aside.
-pub(crate) fn memory_floor() -> u64 {
-    account(
-        Some(0),
-        writer_page_cache_bytes(crate::types::MemoryLimit::Bytes(0)),
-        maps(Some(0)),
-    )
-    .floor()
+/// A reader's bookkeeping: its room to check one commit.
+pub(crate) const fn reader_commit_check_bytes() -> u64 {
+    CHECK
 }
 
 /// The bytes of pages a page cache of `cache` bytes holds: each 4 KiB page keeps 160 bytes of
@@ -120,6 +115,11 @@ impl Pages {
 
 /// The room a write transaction sets aside for the storage library's buffered changes.
 pub(crate) const DRAIN_BYTES: usize = WriteTransaction::DRAIN_BYTES;
+
+/// The memory the commit of one setting needs: the storage library's, and the first room of
+/// the commit's undo list.
+pub(crate) const SETTING_COMMIT_BYTES: u64 =
+    DRAIN_BYTES as u64 + 4 * size_of::<(Undo, u64)>() as u64;
 
 /// What a refusal names when the memory limit cannot hold the page cache.
 const CACHE_NEEDED: &str = "page cache needed to open the store";
@@ -369,7 +369,7 @@ pub(crate) trait Read {
     fn commit(&self) -> TxId;
 
     /// One row by key. Costs one walk down the tree: the pages on that path, through the cache.
-    fn row(&self, table: TableId, key: &Key, cover: &mut Passing) -> Result<Option<Row>>;
+    fn row(&self, table: TableId, key: &Key, cover: &mut PeakLease) -> Result<Option<Row>>;
 
     /// The rows of a table between two keys, in key order or, `back`, from the last key down.
     /// Pages are read as the iterator moves, so stopping early costs only what was visited.
@@ -383,7 +383,7 @@ pub(crate) trait Read {
         from: Bound<&Key>,
         to: Bound<&Key>,
         back: bool,
-        cover: &'a mut Passing,
+        cover: &'a mut PeakLease,
     ) -> Result<RowIter<'a>>;
 
     /// One unit for each row [`Read::rows`] or entry [`Read::index`] gives between two keys,
@@ -420,16 +420,16 @@ pub(crate) trait Read {
     /// How many rows the table holds at this moment. One small record, never a scan.
     fn count(&self, table: TableId) -> Result<u64>;
 
-    /// Loads a value kept beside its row. Grows `reservation` by the bytes stored for the
-    /// value first and refuses with `MemoryBudgetExceeded` before reading anything if that does
+    /// Loads a value kept beside its row. Grows `lease` by the bytes stored for the
+    /// value first and refuses with `MemoryLimitExceeded` before reading anything if that does
     /// not fit. A value that is stored compressed can be refused a second time, after its
-    /// stored bytes are read and before any byte of the value exists: the reservation is then
+    /// stored bytes are read and before any byte of the value exists: the lease is then
     /// grown by the bytes the value really takes.
     ///
-    /// After a load the reservation holds the bytes the value takes, however it was stored;
+    /// After a load the lease holds the bytes the value takes, however it was stored;
     /// while a JSON or vector value is made it holds them twice. A load that fails gives back
     /// all it grew. A stored length the stored bytes do not support is `StoreCorrupted`.
-    fn load(&self, beside: &Beside, reservation: &mut Reservation) -> Result<Value>;
+    fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value>;
 
     /// Calls `each` with the key of every row of the table that this reader has staged over
     /// its committed moment, in key order, until `each` answers false: the rows a transaction
@@ -500,8 +500,8 @@ impl View {
 /// The change set to write with: everything one transaction means to change, held in memory
 /// until it is committed or dropped.
 ///
-/// Its memory is charged to the budget it was made with, and every `put` refuses with
-/// `MemoryBudgetExceeded` rather than grow past the limit. Dropping it discards the changes.
+/// Its memory is charged to the quota it was made with, and every `put` refuses with
+/// `MemoryLimitExceeded` rather than grow past the limit. Dropping it discards the changes.
 /// `write` decides which index entries and count changes go with a row; this type records them
 /// and nothing more.
 pub struct ChangeSet {
@@ -514,7 +514,7 @@ pub struct ChangeSet {
     written: bool,
     derived: u64,
     tally: BTreeMap<TableId, u64>,
-    held: Reservation,
+    held: Lease,
     /// The number of the last note queued: a statement's own are those queued after its start.
     pub(crate) queued: u64,
     /// Staged rows by table and key.
@@ -556,8 +556,8 @@ pub struct ChangeSet {
     /// Every staging call of a statement in order, each with what it put aside and the bytes it
     /// was counted as, so that the calls after a mark can be undone.
     calls: Vec<(Undo, u64)>,
-    undo: Reservation,
-    reserved: Reservation,
+    undo: Lease,
+    reserved: Lease,
     drain: bool,
 }
 
@@ -615,7 +615,7 @@ fn staged_bytes(key: &Key, held: u64) -> u64 {
 
 impl ChangeSet {
     /// An empty change set over the moment its transaction began.
-    pub(crate) fn new(base: View, budget: &Budget) -> Result<ChangeSet> {
+    pub(crate) fn new(base: View, quota: &Quota) -> Result<ChangeSet> {
         Ok(ChangeSet {
             rows_read: Counter::default(),
             base,
@@ -625,7 +625,7 @@ impl ChangeSet {
             written: false,
             derived: 0,
             tally: BTreeMap::new(),
-            held: budget.reserve(0, "transaction summary")?,
+            held: quota.lease(0, "transaction summary")?,
             queued: 0,
             rows: BTreeMap::new(),
             index: BTreeMap::new(),
@@ -645,8 +645,8 @@ impl ChangeSet {
             made: 0,
             operation: None,
             calls: Vec::new(),
-            undo: budget.reserve(0, "transaction undo")?,
-            reserved: budget.reserve(0, "transaction")?,
+            undo: quota.lease(0, "transaction undo")?,
+            reserved: quota.lease(0, "transaction")?,
             drain: false,
         })
     }
@@ -892,7 +892,7 @@ impl ChangeSet {
     }
 
     /// Stages a record of the vector part, new or in place of the record with that key. The
-    /// value's bytes are charged to the change set's reservation until it is committed or
+    /// value's bytes are charged to the change set's lease until it is committed or
     /// dropped.
     pub(crate) fn put_vector(&mut self, record: VectorRecord<'_>, value: Vec<u8>) -> Result<()> {
         self.stage_vector(record, Some(value))
@@ -957,7 +957,7 @@ impl ChangeSet {
         build: impl FnOnce(
             &View,
             Option<StagedValues<'_>>,
-            &mut Reservation,
+            &mut Lease,
         ) -> Result<Option<Option<Vec<u8>>>>,
     ) -> Result<bool> {
         let mark = self.reserved.bytes();
@@ -1002,7 +1002,7 @@ impl ChangeSet {
 
     /// Stages a number at its physical key, also used to preserve export metadata.
     fn put_number(&mut self, at: u64, value: u64) -> Result<()> {
-        // The fixed setting inventory fits in the opening allowance, as MEMORY_LIMIT did.
+        // The fixed setting inventory fits in the opening cushion, as MEMORY_LIMIT did.
         let bytes = if (3..3 + crate::settings::SETTINGS.len() as u64).contains(&at) {
             0
         } else {
@@ -1013,7 +1013,7 @@ impl ChangeSet {
         self.remember((Undo::Number(at, before), bytes))
     }
 
-    /// Counts one staging call against the budget before anything is kept: its key twice, once
+    /// Counts one staging call against the quota before anything is kept: its key twice, once
     /// in the map and once in the list of calls, and what its values hold. Returns the bytes.
     fn counted(&mut self, key: &Key, held: u64) -> Result<u64> {
         let bytes = staged_bytes(key, held);
@@ -1072,7 +1072,7 @@ impl ChangeSet {
     }
 
     /// The charge of a commit notice naming `tables` tables, taken from what the write holds.
-    pub(crate) fn summary_charge(&mut self, tables: u64) -> Option<Reservation> {
+    pub(crate) fn summary_charge(&mut self, tables: u64) -> Option<Lease> {
         (tables > 0).then(|| self.held.split(128 + TABLE_SUMMARY * tables))
     }
     /// True when nothing is staged to be written; a row guard writes nothing. The commit
@@ -1166,7 +1166,7 @@ fn overlay<'a, T: 'a, C: 'a>(
 
 /// A staged row as a read returns it, `None` for a removal. Its values are in memory already,
 /// so none is beside but those it left where they are.
-fn shown(row: &StagedRow, cover: &mut Passing) -> Result<Option<Row>> {
+fn shown(row: &StagedRow, cover: &mut PeakLease) -> Result<Option<Row>> {
     let Some(values) = &row.values else {
         return Ok(None);
     };
@@ -1193,7 +1193,7 @@ fn split(joined: Result<(Key, Joined)>) -> Result<(Key, Key, Option<usize>)> {
 
 /// The page maps' memory, the record that a failed growth could not be cut back, and what
 /// else the store's process met that leaves it unreadable until it is opened again.
-type MapCover = Arc<(Mutex<Passing>, AtomicBool, Failures)>;
+type MapCover = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
 
 /// What a writer met that leaves its store unreadable until it is opened again: a write, sync
 /// or length of its data file that failed, and a commit that unwound once it may have written.
@@ -1206,18 +1206,18 @@ struct Failures {
 }
 
 /// What a store holds of its folder however it is held: the page maps' memory, the folder's
-/// path, the budget the page cache is reserved from, and that cache.
+/// path, the quota the page cache is reserved from, and that cache.
 struct Held {
     maps: MapCover,
     folder: Arc<Path>,
-    budget: Budget,
-    _cache: Reservation,
+    quota: Quota,
+    _cache: Lease,
 }
 
 /// A store that makes views of its newest commit: one held for writing, or for reading.
 pub(crate) trait Viewing {
     /// A view whose table roots are drawn on `standing` first and on fresh room beyond it.
-    fn view_on(&self, standing: &Budget, alone: bool) -> Result<View>;
+    fn view_on(&self, standing: &Quota, alone: bool) -> Result<View>;
 }
 
 /// One store folder held for writing. The storage library's handle comes first, so the data
@@ -1250,10 +1250,10 @@ type Fixed = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
 
 impl Held {
     /// The moment a fixed read is of. The short lock has gone before a page of it is read.
-    fn view(&self, standing: &Budget, fixed: Stored<Fixed>) -> Result<View> {
+    fn view(&self, standing: &Quota, fixed: Stored<Fixed>) -> Result<View> {
         let opened = fixed.and_then(|(read, hold, pin)| {
-            let (fresh, named) = (&self.budget, "pinned view");
-            let roots = (standing.reserve(0, named)?, fresh.reserve(0, named)?);
+            let (fresh, named) = (&self.quota, "pinned view");
+            let roots = (standing.lease(0, named)?, fresh.lease(0, named)?);
             let moment = Moment::open(Tables::Read(&read, roots), self.folder.clone(), pin)?;
             Ok((moment, hold))
         });
@@ -1268,7 +1268,7 @@ impl Held {
 
 impl Viewing for Store {
     /// Writing views count their pins in memory until dropped.
-    fn view_on(&self, standing: &Budget, _alone: bool) -> Result<View> {
+    fn view_on(&self, standing: &Quota, _alone: bool) -> Result<View> {
         let fixed = (|| -> Stored<Fixed> {
             let mut held = locked(&self.pins);
             let read = self.data.begin_read()?;
@@ -1302,7 +1302,7 @@ impl Viewing for Store {
 /// Weak, and never of the storage library's handle, so it keeps nothing of the store and
 /// never holds up its close; once the writer has let its store go a reopen answers for itself.
 #[derive(Clone)]
-pub(crate) struct Health(Weak<(Mutex<Passing>, AtomicBool, Failures)>, Arc<Path>);
+pub(crate) struct Health(Weak<(Mutex<PeakLease>, AtomicBool, Failures)>, Arc<Path>);
 
 impl Health {
     pub(crate) fn valid(&self) -> Result<()> {
@@ -1376,40 +1376,40 @@ impl Store {
     /// Waits for the folder's `lock` and holds it for the life of the value.
     /// Clears what a killed reader or writer left behind.
     ///
-    /// Reserves the page cache from `budget`: the cache the budget's limit calls for, and with
+    /// Reserves the page cache from `quota`: the cache the quota's limit calls for, and with
     /// no limit there the cache that the limit the store remembers calls for. The caller sets
-    /// the remembered limit on the budget afterwards, and the cache fits under it.
+    /// the remembered limit on the quota afterwards, and the cache fits under it.
     pub(crate) fn open_for_writing<'a>(
         folder: &Path,
-        budget: &Budget,
+        quota: &Quota,
         options: impl Into<WriteOpenOptions<'a>>,
     ) -> Result<Store> {
         let options = options.into();
         folder::writing(
             folder,
-            budget,
+            quota,
             &options,
-            writer_page_cache_bytes(budget.memory_limit()),
+            writer_page_cache_bytes(quota.ceiling().into()),
         )
     }
 
-    /// Refuses a ceiling below cache, transactions and answers, naming the smallest limit.
-    /// MemoryBudgetExceeded/set_limit leaves the prior ceiling intact. Cache size changes at
-    /// next open; UNLIMITED is accepted, and the caller persists declarations.
+    /// Refuses a ceiling below cache, transactions and answers plus the room to commit one
+    /// setting, naming the smallest limit. It changes nothing: the caller commits the limit,
+    /// which is in force once committed. Cache size changes at next open; UNLIMITED is accepted.
     pub(crate) fn count_cache_under(&self, limit: Option<u64>) -> Result<()> {
-        let smallest = self.held.budget.used();
+        let smallest = self.held.quota.used() + SETTING_COMMIT_BYTES;
         match limit {
-            Some(limit) if limit < smallest => Err(Error::MemoryBudgetExceeded {
+            Some(limit) if limit < smallest => Err(Error::MemoryLimitExceeded {
                 subsystem: "store",
                 operation: "set_limit",
                 requested_bytes: smallest,
                 available_bytes: limit,
-                budget_limit_bytes: limit,
-                hint: "the bytes needed are the smallest limit this session can take, because \
-                       its page cache keeps the size it was opened with; for a lower limit, \
-                       open the store with the limit as an open option, which sizes the \
-                       page cache from the limit, and declare the limit in that session for \
-                       the store to remember it",
+                limit_bytes: limit,
+                hint: "the bytes needed are the smallest limit this session can take: what it \
+                       holds and room to commit one setting, as its page cache keeps the size it \
+                       was opened with; for a lower limit, open the store with the limit as an \
+                       open option, which sizes the page cache from the limit, and declare the \
+                       limit in that session for the store to remember it",
             }),
             _ => Ok(()),
         }
@@ -1417,7 +1417,7 @@ impl Store {
 
     /// The newest committed moment.
     pub(crate) fn view(&self) -> Result<View> {
-        self.view_on(&self.held.budget, false)
+        self.view_on(&self.held.quota, false)
     }
 
     pub(crate) fn cut_off(&self, before: Option<&View>) -> Result<()> {
@@ -1437,14 +1437,14 @@ impl Store {
     /// Copies records through bounded commits into a folder of its own beside `dest`, closes
     /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
     /// purges wait for the move; a failure before it leaves nothing behind.
-    pub(crate) fn copy_view(view: &View, dest: &Path, budget: &Budget) -> Result<(u64, u64)> {
+    pub(crate) fn copy_view(view: &View, dest: &Path, quota: &Quota) -> Result<(u64, u64)> {
         let failed = |e| failure::failed(dest, "export", e);
         let temp = Export::beside(dest).map_err(failed)?;
-        let store = temp.writer(budget, &Default::default())?;
+        let store = temp.writer(quota, &Default::default())?;
         let gate = File::open(view.folder().join("readers")).and_then(Locked::shared);
         let gate = gate.map_err(failed)?;
         view.valid()?;
-        let published = match view.copy_to(&store, budget) {
+        let published = match view.copy_to(&store, quota) {
             Ok(records) => store.publish(temp, dest).map(|bytes| (records, bytes)),
             Err(error) => Err(error),
         };
@@ -1459,7 +1459,7 @@ impl Store {
     /// or one cell of every row of a table, a storage page or a row at a time. Rows, the values kept beside them, index entries, counts, schema records, the vector
     /// part's records and numbers and the list of changed keys go in one storage transaction:
     /// after a kill either all of it is there or none. A large text or JSON value is compressed
-    /// on its way in, in a buffer counted against the change set's reservation while it is
+    /// on its way in, in a buffer counted against the change set's lease while it is
     /// used. The commit takes the number the change set's transaction took, or the next after
     /// the newest commit when that is higher. The caller holds the commit lock and has laid the change set over the newest
     /// moment; one over an older moment is refused with `StoreIo` and writes nothing. Returns

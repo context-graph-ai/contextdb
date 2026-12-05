@@ -16,7 +16,7 @@ use super::train::{
 };
 use super::unindexed::Totals;
 use super::{pack, seal};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::sql::not_supported;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -281,7 +281,7 @@ impl Build {
         id: VectorId,
         at: u32,
         n: usize,
-        held: &mut Reservation,
+        held: &mut Lease,
     ) -> Result<Option<Build>> {
         let ok = |b: &Build| [0, n].contains(&b.sum.len());
         let found = kept(read, VectorRecord::Build(id, at), |v| -> Result<_> {
@@ -399,7 +399,7 @@ pub(crate) struct Step {
     /// The comparisons assigning made, apart from `done`.
     pub(crate) compared: u64,
     /// Never read: holds what the records above take until they are staged.
-    pub(super) held: Reservation,
+    pub(super) held: Lease,
 }
 
 /// What a build is given to work on: one partition at one committed moment.
@@ -526,12 +526,12 @@ pub(crate) fn pending_count(read: &dyn Read, column: &VectorColumn) -> Result<u6
     Ok(pending)
 }
 
-/// Whether the IVF record requires a rebuild. Its temporary bytes are always budgeted.
+/// Whether the IVF record requires a rebuild. Its temporary bytes are always counted against the quota.
 fn repair(
     read: &dyn Read,
     vector: VectorId,
     partition: &Partition,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<bool> {
     let Some(grouped) = partition.ivf else {
         return Ok(false);
@@ -549,7 +549,7 @@ fn repair(
 pub(crate) fn unindexed_work(
     read: &dyn Read,
     catalog: &Catalog,
-    held: &mut Reservation,
+    held: &mut Lease,
     totals: &Totals,
 ) -> Result<Vec<Work>> {
     let mut found = Vec::new();
@@ -589,13 +589,13 @@ pub(crate) fn unindexed_work(
 
 /// Works out the next step for one partition from this moment: the beginning of a build that
 /// is due, or the next step of the one under way. `None` when the partition has no work left.
-/// It reads and works out only, and holds what it made through a reservation named
+/// It reads and works out only, and holds what it made through a lease named
 /// `maintenance`; a refusal for memory is the step's answer, with nothing changed.
 pub(crate) fn prepare(
     work: &Work,
     read: &dyn Read,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     vectors: u64,
 ) -> Result<Option<Step>> {
     let vector = work.vector;
@@ -619,7 +619,7 @@ pub(crate) fn prepare(
         slots: Vec::new(),
         done: 0,
         compared: 0,
-        held: budget.reserve(0, "maintenance")?,
+        held: quota.lease(0, "maintenance")?,
     };
     let found = Build::read(
         read,
@@ -900,7 +900,7 @@ pub(crate) fn stage_refusal(
     needed: u64,
     changes: &mut ChangeSet,
     catalog: &Catalog,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<()> {
     if let Some((t, c)) = catalog.vector(work.vector)
         && let Some(p) = directory::partition(&*changes, c, &work.tuple)?
@@ -918,7 +918,7 @@ pub(crate) fn progress(
     work: &Work,
     read: &dyn Read,
     catalog: &Catalog,
-    held: &mut Reservation,
+    held: &mut Lease,
     vectors: u64,
 ) -> Result<(u64, u64, u64)> {
     let Some((table, column)) = catalog.vector(work.vector) else {
@@ -1109,7 +1109,7 @@ pub(super) fn left_at(read: &dyn Read, p: &Partition, value: &[u8]) -> Result<[(
 /// reads, all sealed before that IVF's `upto`, when the row left at that count or
 /// later; a tail slot when its own place among the slots ever sealed is below the count.
 ///
-/// The step's reservation is grown first by the build's record and its copy, the centroids,
+/// The step's lease is grown first by the build's record and its copy, the centroids,
 /// and two bytes for each slot of a block.
 fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<()> {
     let (build, read, dimension) = (&ground.build, ground.read, ground.dimension);

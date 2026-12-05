@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::slot::{self, SLOT_HEADER};
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::types::Result;
 
 /// How many times a build goes over its sample.
@@ -108,7 +108,7 @@ pub(super) struct Round {
 impl Round {
     /// A round for this many centroids. `held` is grown by what the sums take: eight bytes a
     /// number and four a centroid.
-    pub(super) fn new(groups: u32, dimension: usize, held: &mut Reservation) -> Result<Round> {
+    pub(super) fn new(groups: u32, dimension: usize, held: &mut Lease) -> Result<Round> {
         let groups = groups as usize;
         held.grow((8 * dimension * groups + 4 * groups) as u64)?;
         Ok(Round {
@@ -148,7 +148,7 @@ pub(super) struct Mean {
 
 impl Mean {
     /// A mean of vectors of this dimension. `held` is grown by eight bytes a number.
-    pub(super) fn new(dimension: usize, held: &mut Reservation) -> Result<Mean> {
+    pub(super) fn new(dimension: usize, held: &mut Lease) -> Result<Mean> {
         held.grow(8 * dimension as u64)?;
         Ok(Mean {
             sum: vec![0.0; dimension],

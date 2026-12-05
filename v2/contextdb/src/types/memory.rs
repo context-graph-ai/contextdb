@@ -1,16 +1,16 @@
 //! Domain types for memory configuration.
 
-/// The memory ceiling declared for a database or session.
+/// The memory limit declared for a database or session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MemoryLimit {
-    /// The default ceiling. A writer takes the limit the store remembers, else a quarter of the
+    /// The default limit. A writer takes the limit the store remembers, else a quarter of the
     /// memory the process may use, 2 GiB where that is unknown. A reader takes 16 MiB.
     #[default]
     Default,
-    /// A ceiling of this many bytes. `u64::MAX` is not a size: [`MemoryLimit::from_bytes`]
+    /// A limit of this many bytes. `u64::MAX` is not a size: [`MemoryLimit::from_bytes`]
     /// reads it as [`MemoryLimit::Unlimited`], and `Bytes(u64::MAX)` is refused.
     Bytes(u64),
-    /// No ceiling. The page cache takes 8 MiB (0 bytes for a reader with `cache_share: Some(0)`).
+    /// No limit. The page cache takes 8 MiB (0 bytes for a reader with `cache_share: Some(0)`).
     Unlimited,
 }
 
@@ -48,6 +48,32 @@ impl MemoryLimit {
     /// Whether this limit is [`MemoryLimit::Unlimited`].
     pub const fn is_unlimited(self) -> bool {
         matches!(self, Self::Unlimited)
+    }
+}
+
+/// The limit in force once a store is open: a number of bytes, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ceiling {
+    Bytes(u64),
+    Unlimited,
+}
+
+impl Ceiling {
+    pub(crate) const fn bytes(self) -> Option<u64> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Unlimited => None,
+        }
+    }
+}
+
+/// What `Database::memory_limit()` hands back to the user.
+impl From<Ceiling> for MemoryLimit {
+    fn from(ceiling: Ceiling) -> Self {
+        match ceiling {
+            Ceiling::Bytes(bytes) => Self::Bytes(bytes),
+            Ceiling::Unlimited => Self::Unlimited,
+        }
     }
 }
 

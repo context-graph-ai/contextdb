@@ -106,7 +106,7 @@ fn a_cursor_page_reads_its_own_rows() {
         let whole = bounded
             .open_cursor("SELECT DISTINCT id, $big FROM t", &big)
             .and_then(|mut cursor| cursor.fetch(None));
-        assert!(matches!(whole, Err(Error::MemoryBudgetExceeded { .. })));
+        assert!(matches!(whole, Err(Error::MemoryLimitExceeded { .. })));
         assert!(support::listing(&folder.join("readers")).is_empty());
         for table in ["a", "b", "c"] {
             support::run(&db, &format!("CREATE TABLE {table} (v VECTOR(2))"));

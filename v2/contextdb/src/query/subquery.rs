@@ -9,7 +9,7 @@ use super::bind::{bind, kind};
 use super::expression::Scope;
 use super::plan::{self, Each, Given, Source};
 use super::{Values, Visible, aggregate, join, sets::List, union};
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::Catalog;
 use crate::sql::ast::Select;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
@@ -25,8 +25,8 @@ pub(super) enum Purpose {
 
 /// What a statement is put together with.
 pub(super) struct Pass<'r> {
-    /// The statement's reservation: whatever is kept is asked of it first.
-    pub(super) reservation: &'r mut Reservation,
+    /// The statement's lease: whatever is kept is asked of it first.
+    pub(super) lease: &'r mut Lease,
     /// False while the statement is only bound: no row is read.
     pub(super) run: bool,
 }
@@ -55,9 +55,9 @@ impl<'a> Whole<'a> {
 
     /// Binds the statement, reading no row: its columns, or its refusal.
     pub(super) fn bound(&self) -> Result<Vec<ColumnDef>> {
-        let mut nothing = self.given.budget.reserve(0, "query")?;
+        let mut nothing = self.given.quota.lease(0, "query")?;
         let mut pass = Pass {
-            reservation: &mut nothing,
+            lease: &mut nothing,
             run: false,
         };
         let columns =
@@ -67,18 +67,15 @@ impl<'a> Whole<'a> {
 }
 
 impl Source for Whole<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        let mut pass = Pass {
-            reservation,
-            run: true,
-        };
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        let mut pass = Pass { lease, run: true };
         frame(
             self.select,
             0,
             self.depth,
             self.given,
             &mut pass,
-            &mut |_, source, pass| source.rows(pass.reservation, each),
+            &mut |_, source, pass| source.rows(pass.lease, each),
         )
     }
 }
@@ -114,7 +111,7 @@ impl<'a> Named<'a> {
         given: &Given<'_>,
         bound: Option<&Expr>,
         depth: usize,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
         each: &mut Each<'_>,
     ) -> Result<()> {
         let Some(kept) = &self.kept else {
@@ -128,11 +125,11 @@ impl<'a> Named<'a> {
                 given: &given,
                 depth,
             };
-            return whole.rows(reservation, each);
+            return whole.rows(lease, each);
         };
         for (row, bytes) in kept {
-            reservation.grow(*bytes)?;
-            if !each(row.clone(), *bytes, reservation)? {
+            lease.grow(*bytes)?;
+            if !each(row.clone(), *bytes, lease)? {
                 break;
             }
         }
@@ -162,7 +159,7 @@ pub(super) fn frame<R>(
         bound: None,
         ..*given
     };
-    let start = pass.reservation.bytes();
+    let start = pass.lease.bytes();
     if let Some((name, plan)) = select.with.get(at) {
         let mut columns = Whole {
             select: plan,
@@ -190,8 +187,8 @@ pub(super) fn frame<R>(
         if pass.run && reads(select, at + 1, name) > 1 {
             let mut rows = Vec::new();
             frame(plan, 0, depth, given, pass, &mut |_, source, pass| {
-                source.rows(pass.reservation, &mut |row, bytes, reservation| {
-                    reservation.room(&mut rows, usize::MAX)?;
+                source.rows(pass.lease, &mut |row, bytes, lease| {
+                    lease.room(&mut rows, usize::MAX)?;
                     rows.push((row, bytes));
                     Ok(true)
                 })
@@ -203,9 +200,9 @@ pub(super) fn frame<R>(
             bound,
             ..*given
         };
-        let taken = pass.reservation.bytes() - start;
+        let taken = pass.lease.bytes() - start;
         let framed = frame(select, at + 1, depth, &given, pass, then);
-        pass.reservation.shrink(taken);
+        pass.lease.shrink(taken);
         return framed;
     }
     if !select.union.is_empty() {
@@ -214,12 +211,12 @@ pub(super) fn frame<R>(
 
     let outer: Vec<_> = relations(select).collect();
     let values = values(subqueries(select), &outer, depth, given, pass)?;
-    let taken = pass.reservation.bytes() - start;
+    let taken = pass.lease.bytes() - start;
     let given = Given {
         ctx: given.ctx.over(&values),
         ..*given
     };
-    let mut seeing = given.budget.reserve(0, "query")?;
+    let mut seeing = given.quota.lease(0, "query")?;
     let mut firsts = match bound {
         Some(bound) => join::firsts(select, bound, &given)?,
         None => None,
@@ -239,7 +236,7 @@ pub(super) fn frame<R>(
     };
     let (columns, source) = plan::one(select, &given, &mut seeing, from, pass.run)?;
     let framed = then(&columns, &*source, pass);
-    pass.reservation.shrink(taken);
+    pass.lease.shrink(taken);
     framed
 }
 
@@ -264,19 +261,19 @@ pub(super) fn values(
             let mut found = List::Memory(Vec::new(), 0);
             if pass.run {
                 // What the row holds stays held for its value.
-                let rows = &mut |mut row: Vec<Value>, bytes, reservation: &mut Reservation| {
+                let rows = &mut |mut row: Vec<Value>, bytes, lease: &mut Lease| {
                     if purpose == Purpose::Scalar && !found.small()?.is_empty() {
                         return Err(Error::PlanError(
                             "a SELECT that stands for one value gives one row".to_owned(),
                         ));
                     }
                     let value = row.swap_remove(0);
-                    reservation.shrink(bytes - heap_bytes(&value));
+                    lease.shrink(bytes - heap_bytes(&value));
                     let sets = given.ctx.sets.filter(|_| purpose == Purpose::Membership);
-                    found.push(value, query.at.0, sets, reservation)?;
+                    found.push(value, query.at.0, sets, lease)?;
                     Ok(true)
                 };
-                source.rows(pass.reservation, rows)?;
+                source.rows(pass.lease, rows)?;
             }
             Ok(found)
         };
@@ -284,7 +281,7 @@ pub(super) fn values(
         given.ctx.membership =
             (purpose == Purpose::Membership && given.ctx.sets.is_some()).then_some(query.at.0);
         let found = frame(query, 0, depth, &given, pass, single);
-        pass.reservation.room(&mut values, usize::MAX)?;
+        pass.lease.room(&mut values, usize::MAX)?;
         values.push((
             query.at.0,
             found.map_err(|refused| around(outer, query, refused))?,
@@ -296,7 +293,7 @@ pub(super) fn values(
 /// The values of the SELECTs inside the INSERT, UPDATE or DELETE `plan`, each worked out once
 /// before the write changes a row (when it is explained, bound and no row read); then every
 /// expression of it bound, those of VALUES with no column in reach.
-pub(super) fn written(plan: &Plan, given: &Given, held: &mut Reservation) -> Result<Values> {
+pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Values> {
     let Some((name, exprs)) = plan.written() else {
         return Ok(Vec::new());
     };
@@ -304,13 +301,13 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Reservation) -> Res
     let table = given.catalog.table(name);
     let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
     let mut seeing = given
-        .budget
-        .reserve(table.heap + 32 * table.meta.columns.len() as u64, "query")?;
+        .quota
+        .lease(table.heap + 32 * table.meta.columns.len() as u64, "query")?;
     Visible::new(table, given.catalog, given.reader, &mut seeing)?;
     let mut found = Vec::new();
     exprs.iter().for_each(|expr| gather(expr, &mut found));
     let mut pass = Pass {
-        reservation: held,
+        lease: held,
         run: given.ctx.said.is_none(),
     };
     let found = values(found, &[name], 0, given, &mut pass)?;

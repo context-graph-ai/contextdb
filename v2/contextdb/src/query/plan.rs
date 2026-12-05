@@ -17,29 +17,29 @@ use super::table::{self, Path};
 use super::visible::{Reader, Visible};
 use super::window::{Numbered, Window};
 use super::{counts, join, row_overhead, subquery};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, Plan, not_supported};
 use crate::store::Read;
 use crate::types::{ColumnDef, Error, Result, Value, VectorIndexRef, heap_bytes};
 
-/// What takes the rows of a source: one row, and the bytes of the statement's reservation the
+/// What takes the rows of a source: one row, and the bytes of the statement's lease the
 /// row holds, which are the taker's from then on to pass on or give back. Answers false when
 /// it wants no more rows.
-pub(super) type Each<'e> = dyn FnMut(Vec<Value>, u64, &mut Reservation) -> Result<bool> + 'e;
+pub(super) type Each<'e> = dyn FnMut(Vec<Value>, u64, &mut Lease) -> Result<bool> + 'e;
 
 /// Something that gives rows, one at a time and in its own order. What its columns are is
 /// the `Scope` that is made with it and handed to every stage that reads its rows.
 pub(super) trait Source {
     /// Hands `each` every row until it answers false. What the source keeps on the way is
-    /// asked of `reservation` before it is kept.
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()>;
+    /// asked of `lease` before it is kept.
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()>;
     fn streaming(&self) -> bool {
         false
     }
-    fn page(&self, _walk: &Walk, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        self.rows(reservation, each)
+    fn page(&self, _walk: &Walk, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        self.rows(lease, each)
     }
 }
 
@@ -64,7 +64,7 @@ pub(super) struct Given<'a> {
     pub(super) read: &'a dyn Read,
     pub(super) reader: &'a Reader,
     /// What a source asks for the memory of a reader's filter it makes for itself.
-    pub(super) budget: &'a Budget,
+    pub(super) quota: &'a Quota,
     /// What every expression of the statement is worked out with beside its row.
     pub(super) ctx: EvalContext<'a>,
     /// The distances the statement's searches worked out, counted as they are.
@@ -83,7 +83,7 @@ pub(super) struct Given<'a> {
 pub(super) fn select<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
-    seeing: &'a mut Reservation,
+    seeing: &'a mut Lease,
 ) -> Result<(Vec<String>, Box<dyn Source + 'a>)> {
     let (columns, source) = match subquery::Whole::of(select, given) {
         Some(whole) => (whole.bound()?, Box::new(whole) as Box<dyn Source + 'a>),
@@ -105,7 +105,7 @@ pub(super) fn select<'a>(
 pub(super) fn one<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
-    seeing: &'a mut Reservation,
+    seeing: &'a mut Lease,
     from: Option<join::From<'a>>,
     run: bool,
 ) -> Result<(Vec<ColumnDef>, Box<dyn Source + 'a>)> {
@@ -180,7 +180,7 @@ pub(super) fn one<'a>(
             let joined = rank.map(|at| &table.rules.rank_policies[at].policy.table);
             let joined = joined.and_then(|name| given.catalog.table(name));
             for table in joined.into_iter().chain([table]) {
-                let mut held = given.budget.reserve(0, "query")?;
+                let mut held = given.quota.lease(0, "query")?;
                 Visible::new(table, given.catalog, given.reader, &mut held)?;
             }
             Some((vector, at, near, rank))
@@ -462,15 +462,15 @@ pub(super) fn limits(
 /// beside it, which are given back. Once `each` answers false the rest give back theirs too.
 pub(super) fn hand_on(
     kept: impl Iterator<Item = (Vec<Value>, u64, u64)>,
-    reservation: &mut Reservation,
+    lease: &mut Lease,
     each: &mut Each<'_>,
 ) -> Result<()> {
     let mut more = true;
     for (row, bytes, beside) in kept {
-        reservation.shrink(beside);
+        lease.shrink(beside);
         match more {
-            true => more = each(row, bytes, reservation)?,
-            false => reservation.shrink(bytes),
+            true => more = each(row, bytes, lease)?,
+            false => lease.shrink(bytes),
         }
     }
     Ok(())
@@ -500,36 +500,36 @@ impl Rows<'_> {
 }
 
 impl Source for Rows<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let last = RefCell::default();
-        let each = |_, row: Vec<Value>, bytes, reservation: &mut Reservation| {
+        let each = |_, row: Vec<Value>, bytes, lease: &mut Lease| {
             self.checked(&last, &row);
-            each(row, bytes, reservation)
+            each(row, bytes, lease)
         };
-        self.table.walk(&self.path, reservation, each)
+        self.table.walk(&self.path, lease, each)
     }
     fn streaming(&self) -> bool {
         true
     }
-    fn page(&self, walk: &Walk, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn page(&self, walk: &Walk, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let (mut after, mut run) = (walk.after.borrow_mut(), walk.run.take());
         // The places a held run has left empty stay charged while the list holds them.
         let spare = |run: &Vec<_>| ((run.capacity() - run.len()) * size_of::<table::Held>()) as u64;
-        reservation.shrink(spare(&run));
+        lease.shrink(spare(&run));
         walk.more.set(false);
-        let give = &mut |(_, row, _, bytes): table::Held, held: &mut Reservation| {
+        let give = &mut |(_, row, _, bytes): table::Held, held: &mut Lease| {
             self.checked(&walk.last, &row);
             let more = each(row, bytes, held)?;
             walk.more.set(!more);
             Ok(more)
         };
         // The rows of a run the last page stopped inside go first.
-        if !self.table.hand_on(&mut run, &[], reservation, give)? {
+        if !self.table.hand_on(&mut run, &[], lease, give)? {
             run.reverse();
         } else {
-            run = (self.table).cells(&self.path, Some(&mut after), reservation, give)?;
+            run = (self.table).cells(&self.path, Some(&mut after), lease, give)?;
         }
-        reservation.grow(spare(&run))?;
+        lease.grow(spare(&run))?;
         walk.run.replace(run);
         Ok(())
     }
@@ -540,10 +540,10 @@ impl Source for Rows<'_> {
 struct One(Vec<Value>);
 
 impl Source for One {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let bytes = row_overhead(self.0.len());
-        reservation.grow(bytes)?;
-        each(self.0.clone(), bytes, reservation)?;
+        lease.grow(bytes)?;
+        each(self.0.clone(), bytes, lease)?;
         Ok(())
     }
 }
@@ -558,15 +558,14 @@ pub(super) struct Filter<'a> {
 }
 
 impl Source for Filter<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        self.input
-            .rows(reservation, &mut |row, bytes, reservation| {
-                if *eval(self.filter, &self.scope, &row, self.ctx)? == Value::Bool(true) {
-                    return each(row, bytes, reservation);
-                }
-                reservation.shrink(bytes);
-                Ok(true)
-            })
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        self.input.rows(lease, &mut |row, bytes, lease| {
+            if *eval(self.filter, &self.scope, &row, self.ctx)? == Value::Bool(true) {
+                return each(row, bytes, lease);
+            }
+            lease.shrink(bytes);
+            Ok(true)
+        })
     }
 }
 
@@ -601,7 +600,7 @@ pub(super) struct List<'s, 'a> {
 }
 
 impl List<'_, '_> {
-    /// The select list worked out for one row that holds `bytes` of `reservation`, or the row
+    /// The select list worked out for one row that holds `bytes` of `lease`, or the row
     /// itself for `SELECT *`. The memory of the values is asked for before they are made, and
     /// the row's bytes are given back once they are. A value that is moved is held once: what
     /// it takes passes from the row to the result and is not asked for again.
@@ -609,7 +608,7 @@ impl List<'_, '_> {
         &self,
         mut row: Vec<Value>,
         bytes: u64,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
     ) -> Result<Vec<Value>> {
         let Some(columns) = self.columns else {
             return Ok(row);
@@ -619,7 +618,7 @@ impl List<'_, '_> {
             .map(|column| most_bytes(&column.expr, self.scope, &row, self.ctx));
         let passed = self.moved.iter().flatten().map(|at| heap_bytes(&row[*at]));
         let passed = passed.sum::<u64>().min(bytes);
-        reservation.grow(row_overhead(columns.len()) + most.sum::<u64>() - passed)?;
+        lease.grow(row_overhead(columns.len()) + most.sum::<u64>() - passed)?;
         let values = columns
             .iter()
             .zip(self.moved)
@@ -628,7 +627,7 @@ impl List<'_, '_> {
                 None => eval(&column.expr, self.scope, &row, self.ctx).map(Cow::into_owned),
             })
             .collect::<Result<Vec<_>>>()?;
-        reservation.shrink(bytes - passed);
+        lease.shrink(bytes - passed);
         Ok(values)
     }
 }
@@ -674,38 +673,33 @@ struct Project<'a> {
 }
 
 impl Source for Project<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        self.give(None, reservation, each)
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        self.give(None, lease, each)
     }
     fn streaming(&self) -> bool {
         self.input.streaming()
     }
-    fn page(&self, walk: &Walk, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        self.give(Some(walk), reservation, each)
+    fn page(&self, walk: &Walk, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        self.give(Some(walk), lease, each)
     }
 }
 impl Project<'_> {
-    fn give(
-        &self,
-        walk: Option<&Walk>,
-        reservation: &mut Reservation,
-        each: &mut Each<'_>,
-    ) -> Result<()> {
+    fn give(&self, walk: Option<&Walk>, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let list = List {
             columns: self.columns,
             moved: &self.moved,
             scope: &self.scope,
             ctx: self.ctx,
         };
-        let mut each = |row, bytes, reservation: &mut Reservation| {
-            let before = reservation.bytes();
-            let row = list.of(row, bytes, reservation)?;
+        let mut each = |row, bytes, lease: &mut Lease| {
+            let before = lease.bytes();
+            let row = list.of(row, bytes, lease)?;
             // What the row held has become what the worked-out values hold.
-            each(row, reservation.bytes() + bytes - before, reservation)
+            each(row, lease.bytes() + bytes - before, lease)
         };
         match walk {
-            Some(walk) => self.input.page(walk, reservation, &mut each),
-            None => self.input.rows(reservation, &mut each),
+            Some(walk) => self.input.page(walk, lease, &mut each),
+            None => self.input.rows(lease, &mut each),
         }
     }
 }
@@ -719,40 +713,35 @@ pub(super) struct Cut<'s> {
 }
 
 impl Source for Cut<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        self.give(None, reservation, each)
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        self.give(None, lease, each)
     }
     fn streaming(&self) -> bool {
         self.input.streaming()
     }
-    fn page(&self, walk: &Walk, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        self.give(Some(walk), reservation, each)
+    fn page(&self, walk: &Walk, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        self.give(Some(walk), lease, each)
     }
 }
 impl Cut<'_> {
-    fn give(
-        &self,
-        walk: Option<&Walk>,
-        reservation: &mut Reservation,
-        each: &mut Each<'_>,
-    ) -> Result<()> {
+    fn give(&self, walk: Option<&Walk>, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let (offset, left) = (Cell::new(self.offset), Cell::new(self.limit));
         let (offset, left) = walk.map_or((&offset, &left), |walk| (&walk.offset, &walk.left));
         if left.get() == 0 {
             return Ok(());
         }
-        let mut each = |row, bytes, reservation: &mut Reservation| {
+        let mut each = |row, bytes, lease: &mut Lease| {
             if offset.get() > 0 {
                 offset.set(offset.get() - 1);
-                reservation.shrink(bytes);
+                lease.shrink(bytes);
                 return Ok(true);
             }
             left.set(left.get() - 1);
-            Ok(each(row, bytes, reservation)? && left.get() > 0)
+            Ok(each(row, bytes, lease)? && left.get() > 0)
         };
         match walk {
-            Some(walk) => self.input.page(walk, reservation, &mut each),
-            None => self.input.rows(reservation, &mut each),
+            Some(walk) => self.input.page(walk, lease, &mut each),
+            None => self.input.rows(lease, &mut each),
         }
     }
 }
@@ -764,26 +753,24 @@ pub(super) struct Distinct<'s> {
 }
 
 impl Source for Distinct<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         // A row is handed on when it is first seen; the copy kept to know it again is charged
         // here, with its entry, until the rows end.
         let beside = crate::memory::node::<Key<'_, ()>>();
         let (mut seen, mut held) = (BTreeSet::new(), 0);
-        let more = self
-            .input
-            .rows(reservation, &mut |row, bytes, reservation| {
-                let row = Key(row, &[], ());
-                if seen.contains(&row) {
-                    reservation.shrink(bytes);
-                    return Ok(true);
-                }
-                let kept = bytes + beside * if seen.is_empty() { 4 } else { 1 };
-                reservation.grow(kept)?;
-                held += kept;
-                seen.insert(Key(row.0.clone(), &[], ()));
-                each(row.0, bytes, reservation)
-            });
-        reservation.shrink(held);
+        let more = self.input.rows(lease, &mut |row, bytes, lease| {
+            let row = Key(row, &[], ());
+            if seen.contains(&row) {
+                lease.shrink(bytes);
+                return Ok(true);
+            }
+            let kept = bytes + beside * if seen.is_empty() { 4 } else { 1 };
+            lease.grow(kept)?;
+            held += kept;
+            seen.insert(Key(row.0.clone(), &[], ()));
+            each(row.0, bytes, lease)
+        });
+        lease.shrink(held);
         more
     }
 }
