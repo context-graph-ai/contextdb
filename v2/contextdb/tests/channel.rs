@@ -434,12 +434,24 @@ fn each_way_a_request_fails_has_its_kind() {
     writer.ask("commit", "committed");
     #[cfg(target_os = "linux")]
     {
+        // Out of descriptors, each caller is cut at once and no listener is lost: more callers
+        // than the four listeners are cut, and once descriptors are free the next is served.
+        writer.tell("census");
+        let census = writer.line();
         let old = writer.limit("nofile", "64");
         writer.ask("fill", "filled");
-        assert_kind(request(&folder, PAYLOAD).unwrap_err(), "cut");
+        for _ in 0..6 {
+            assert_kind(request(&folder, PAYLOAD).unwrap_err(), "cut");
+        }
         writer.ask("free", "freed");
         writer.limit("nofile", &old);
         assert_eq!(request(&folder, PAYLOAD).unwrap(), PAYLOAD);
+        writer.tell("census");
+        assert_eq!(
+            writer.line(),
+            census,
+            "every listener outlives the descriptor limit"
+        );
         writer.ask("commit", "committed");
     }
     assert!(

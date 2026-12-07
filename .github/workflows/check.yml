@@ -28,9 +28,9 @@ env:
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
   # only when a planned stage of the work ends, never inside a fix (v2/AGENTS.md). Neither size
   # ever passes 150,000 lines or 1,000 tests.
-  SHIPPED_LINES: 42687
+  SHIPPED_LINES: 42756
   TESTS: 619
-  TEST_LINES: 57708
+  TEST_LINES: 57720
 
 jobs:
   lint:
@@ -64,8 +64,8 @@ jobs:
         run: test -z "$(grep -rnE --include='*.rs' --exclude=tests.rs '_for_test|test[-_]seam|feature *= *"test' v2/contextdb/src v2/contextdb-cli/src)"
       - name: No ignored test
         run: test -z "$(grep -rn --include='*.rs' '#\[ignore' v2/contextdb v2/contextdb-cli)"
-      - name: Only the seven allow attributes that v2/AGENTS.md names, and no expect attribute
-        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' v2/contextdb v2/contextdb-cli | wc -l)" -eq 7 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' v2/contextdb v2/contextdb-cli)"
+      - name: Only the eight allow attributes that v2/AGENTS.md names, and no expect attribute
+        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' v2/contextdb v2/contextdb-cli | wc -l)" -eq 8 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' v2/contextdb v2/contextdb-cli)"
       - name: No old name for the IVF index, its maintenance or its unindexed list
         run: |
           old=$(grep -rnIwiE --exclude-dir=target --exclude=aggregate.rs --exclude=group_by.sql --exclude=query-language.md 'upkeep|sketch|groupings?' v2 docs | grep -vE 'joins, grouping|unions, grouping|a sort or a grouping' || true)

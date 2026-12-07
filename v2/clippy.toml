@@ -2,6 +2,7 @@
 # only its `system` module makes.
 disallowed-methods = [
     { path = "std::thread::sleep", reason = "wait on something a process announces; the worker waits on its condition variable" },
+    { path = "libc::poll", reason = "wait on OS descriptors only through system::poll_fds; a timed poll is allowed only when the OS offers no wakeup event" },
     { path = "std::thread::spawn", reason = "only system::launch starts maintenance and request-listener threads" },
     { path = "std::thread::Builder::spawn", reason = "only system::launch starts maintenance and request-listener threads" },
     { path = "std::time::Instant::now", reason = "read the time through contextdb::Clock" },

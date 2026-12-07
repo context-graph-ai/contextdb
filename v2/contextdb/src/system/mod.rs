@@ -44,6 +44,10 @@ pub(crate) fn now_millis(clock: &dyn Clock) -> i64 {
 }
 
 /// Pause between lock attempts; the caller owns the deadline and cancellation checks.
+///
+/// Timed retry waits (`pause` and timed `stopped_within`) are allowed only inside `system` and
+/// only where the OS offers no wakeup event for the condition (`flock` with deadline/cancel, or
+/// `EMFILE`/`ENFILE` descriptor recovery) — never to synchronize threads.
 #[allow(clippy::disallowed_methods, reason = "caller bounds wait")]
 pub(crate) fn pause() {
     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -219,6 +223,22 @@ pub(crate) fn wait_at_most<'a, T>(
     woken.unwrap_or_else(PoisonError::into_inner).0
 }
 
+/// The one place the engine calls `libc::poll`. A finite `timeout_ms` is allowed only where the
+/// OS offers no wakeup event for the condition (such as `EMFILE`/`ENFILE` descriptor recovery),
+/// never as a substitute for synchronization.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "single OS poll entry point; finite timeout only where OS has no wakeup event"
+)]
+fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<()> {
+    let count = libc::nfds_t::try_from(fds.len()).expect("poll_fds count fits nfds_t");
+    // SAFETY: `fds` holds `count` valid records, alive for the whole call.
+    if unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Waits until `listener` has a connection waiting or `stop` can be read; true when `stop` can.
 pub(crate) fn wait_readable(
     listener: &impl std::os::fd::AsFd,
@@ -231,11 +251,39 @@ pub(crate) fn wait_readable(
         revents: 0,
     };
     let mut fds = [fd(listener.as_fd()), fd(stop.as_fd())];
-    // SAFETY: `fds` holds the two records the count names, alive for the whole call.
-    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    poll_fds(&mut fds, -1)?;
     Ok(fds[1].revents != 0)
+}
+
+/// Whether `error` is the process or the system out of file descriptors.
+pub(crate) fn out_of_descriptors(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+/// A descriptor held back for the moment the process has no other: giving it up lets a listener
+/// at the limit take one connection off its queue.
+pub(crate) fn spare_descriptor() -> Option<std::fs::File> {
+    std::fs::File::open("/dev/null").ok()
+}
+
+/// Waits on `stop` for at most `at_most`; true when `stop` can be read.
+///
+/// Used only when the process is out of file descriptors and the spare descriptor could not be
+/// reopened: POSIX has no wakeup event for "a descriptor was freed", so this bounds retry rate
+/// while still waking immediately if `stop` fires.
+pub(crate) fn stopped_within(
+    stop: &impl std::os::fd::AsFd,
+    at_most: Duration,
+) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut fds = [libc::pollfd {
+        fd: stop.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let wait = libc::c_int::try_from(at_most.as_millis()).unwrap_or(libc::c_int::MAX);
+    poll_fds(&mut fds, wait)?;
+    Ok(fds[0].revents != 0)
 }
 
 /// Reserves the disk blocks of `amount` bytes of `file` from `start`; false where the file's

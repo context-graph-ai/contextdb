@@ -203,8 +203,9 @@ fn read_frame(
 struct Pool {
     cancel: Arc<OwnerReadCancellation>,
     streams: Mutex<[Option<UnixStream>; 4]>,
-    /// The stop pipe's read end, held by the one listener waiting for a connection.
-    accepting: Mutex<std::io::PipeReader>,
+    /// The stop pipe's read end, held by the one listener waiting for a connection, with the
+    /// descriptor that listener gives up to refuse a caller when the process has no other.
+    accepting: Mutex<(std::io::PipeReader, Option<File>)>,
     handler: Arc<dyn OwnerRequestHandler>,
     namespace: String,
     _namespace: Reservation,
@@ -381,7 +382,7 @@ impl Channel {
             pool: Arc::new(Pool {
                 cancel: Arc::new(OwnerReadCancellation(Arc::new(Mutex::new(cancel)))),
                 streams: Mutex::new([None, None, None, None]),
-                accepting: Mutex::new(stopped),
+                accepting: Mutex::new((stopped, system::spare_descriptor())),
                 handler,
                 namespace: namespace.into(),
                 _namespace: namespace_held,
@@ -460,14 +461,34 @@ impl Draining {
         drop(pool);
     }
 }
+/// How long a listener out of descriptors waits before it tries again.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 fn serve(listener: UnixListener, pool: Arc<Pool>, slot: usize) {
     loop {
         // One listener at a time waits, as one blocked in `accept` would; the stream blocks.
-        let accepting = locked(&pool.accepting);
-        let mut stream = match system::wait_readable(&listener, &*accepting) {
+        let mut accepting = locked(&pool.accepting);
+        let (stop, spare) = &mut *accepting;
+        let mut stream = match system::wait_readable(&listener, stop) {
             Ok(false) => match listener.accept() {
                 Ok((stream, _)) if stream.set_nonblocking(false).is_ok() => stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                // Out of descriptors, the listener stays: the spare is given up to take the
+                // waiting caller, whose connection closes unanswered, and is taken back. With
+                // no spare to give, it waits a moment for one, waking at once on close.
+                Err(error) if system::out_of_descriptors(&error) => {
+                    if spare.take().is_some() {
+                        drop(listener.accept());
+                    }
+                    *spare = system::spare_descriptor();
+                    if spare.is_none() {
+                        match system::stopped_within(stop, PAUSE) {
+                            Ok(false) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                            _ => return,
+                        }
+                    }
+                    continue;
+                }
                 _ => return,
             },
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
