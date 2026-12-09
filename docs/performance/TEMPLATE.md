@@ -1,6 +1,6 @@
 # Performance result: <promise> on <machine>, <date>
 
-Copy this file to `docs/performance/results/<unique-id>.md` and fill every `<...>` from a
+Copy this file to `docs/performance/runs/<date>/<short-name>.md` and fill every `<...>` from a
 measurement. A row of [the bars](../README.md#the-bars) takes its last figure from
 here.
 

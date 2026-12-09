@@ -390,7 +390,7 @@ Each phase charges the same executing reader.
 
 Fallible engine reads that return history-sized results use a per-operation reader child and
 admit retained output as it is built. `trigger_audit_history` and `changes_since_with_arrivals`
-therefore refuse with `MemoryBudgetExceeded` when their selected history exceeds that child;
+therefore refuse with `MemoryBudgetExceeded` (in v2, `MemoryLimitExceeded`) when their selected history exceeds that child;
 `get_edge_properties` uses the same pattern for its returned properties. Configuration-scale
 metadata reads (`table_names`, `table_meta`, `retention_sync_peer`, `list_triggers`, and
 `registered_trigger_callbacks`) remain infallible and are exempt from per-operation admission.
@@ -1325,16 +1325,34 @@ The database tracks all row, graph, and vector allocations against one memory
 budget. Embedding callers use the durable
 `Database::set_memory_limit(MemoryLimit::from_bytes(bytes))`; its setting survives reopen and
 remains runtime-configurable. A process that needs a non-raisable startup
-ceiling names it in `DatabaseOpenOptions::memory_limit`. The CLI's `--memory-limit` uses that same
-startup path. Budget exceeded →
-operations return `MemoryBudgetExceeded`. The raw mutable accountant is an
+limit names it in `DatabaseOpenOptions::memory_limit`. The CLI's `--memory-limit` uses that same
+startup path. Over the limit,
+operations return `MemoryLimitExceeded`. The raw mutable accountant is an
 engine implementation detail and is not attachable or reachable through the
 normal public API.
 
 File-backed databases also support a persisted disk budget:
 
-- startup ceiling/default via `--disk-limit`
+- the open's `disk_limit` (the CLI's `--disk-limit`, which requires `--write`), saved into the
+  store by a commit exactly as `SET DISK_LIMIT` saves it; left out, the saved limit stays
 - runtime control via `SET DISK_LIMIT` / `SHOW DISK_LIMIT`
 - persisted live config in the redb file so reopen preserves the limit
 
-Disk enforcement happens in the engine write paths before `INSERT`, `UPDATE`, and sync-apply work begins. The storage allocator also reserves each projected physical file growth before allocating it, so pages retained for a live file reader and newly allocated writer pages cannot carry the file past the configured limit. Once the on-disk file is at or above the configured limit, or an allocator growth would cross it, further file-backed writes fail with `DiskBudgetExceeded` without poisoning the writer.
+Disk enforcement runs across the whole store folder (`data` plus active temporary spill stores in `work/`, tracked together in the shared `room` page). On write paths (`INSERT`, `UPDATE`, maintenance, sync-apply), the storage allocator reserves each projected physical file growth before allocating it so pages retained for a live reader and newly allocated writer pages cannot carry the store past the configured limit; crossing it fails cleanly with `DiskLimitExceeded` without poisoning the writer. Writes come
+before spills: the last tenth of a finite limit, at most 16 MiB, is a write reserve that only
+`data` grows into, so a spill in `work/` is refused short of it and a commit still has room.
+
+A store folder must live on a local filesystem of one machine (a local disk, a pod's own volume,
+or `tmpfs`), never on NFS or SMB shared between machines: `room` is a page of memory every
+process that opens the store maps and changes atomically, and the locks on `lock` and in
+`readers/` and the socket `writer.sock` likewise work only within one operating system. No other
+tool may modify or truncate `room` while the store is open.
+
+### Working Past Memory (Spill to `work/`)
+
+When a read query or cursor holds more working rows than the session's `MEMORY_LIMIT` leaves room for — `ORDER BY`, `GROUP BY`, `DISTINCT`, `UNION`, an unindexed right-hand `JOIN`, a `WITH` name read more than once, a long `IN (SELECT ...)`, a `GRAPH_TABLE` walk, or a materialized cursor — it moves those rows into an un-fsynced temporary store inside `<store>/work/` instead of failing for memory.
+
+- **One shared store per statement:** Overlapping spilled operators in the same statement share one `work/` store (each in its own table), paying the store's opening memory (~1.06 MiB) once while it stays open.
+- **Automatic cleanup:** Nothing in `work/` is flushed to disk (`no fsync`) or recovered after a crash; Rust ownership (`Drop`) removes the folder automatically as soon as its last active operator or cursor drops; an idle or expired cursor frees its folder at its next `FETCH`, at `CLOSE`, or when dropped. Folders left behind by a `SIGKILL`ed process are swept on the next writer open or next spill.
+- **Counted against `DISK_LIMIT`:** Bytes in `work/` count alongside `data` in `room` against `DISK_LIMIT`, so a spilling query or cursor that runs out of disk room (or reaches the write reserve) fails cleanly with `DiskLimitExceeded` naming the holder (`sort`, `group`, `distinct`, `join`, `with`, `in_list`, `graph`, or `cursor`).
+- **Authoritative erasure (`PURGE`):** A concurrent writer running `PURGE` truncates still-open `work/` files belonging to older commits to 0 bytes so erased rows never linger on disk; the reader's next step returns `AuthoritativeErasure`.

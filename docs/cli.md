@@ -16,9 +16,12 @@ contextdb <PATH> [OPTIONS]
 `<PATH>` is the database file.
 
 **Reading is the default.** `contextdb <PATH>` opens an existing store for bounded, read-only
-inspection: it never creates the store, never mutates it, and leaves every byte in the store
-folder unchanged. A no-op meta-command like `.help` does not rewrite anything either. There is
-nothing to copy first — reading never requires a peek copy.
+inspection: it never creates the store, never mutates committed data, and leaves every byte in
+the store folder unchanged when a query fits in memory. (If a query or cursor holds more working
+rows than the session's `MEMORY_LIMIT` leaves room for, it creates a temporary un-fsynced spill
+store inside `<PATH>/work/` while running and deletes it automatically when the statement or
+cursor ends; committed `data` is never modified.) A no-op meta-command like `.help` does not
+rewrite anything either. There is nothing to copy first — reading never requires a peek copy.
 <!-- enforced by: read_cli_journeys_invocation::reading_an_idle_store_leaves_every_byte_and_the_folder_listing_unchanged, read_cli_journeys_invocation::bare_path_on_a_missing_store_refuses_and_creates_nothing --> Anything that would write — creating a
 store, DML, DDL, transactions, maintenance, sync operations — takes the explicit `--write`
 flag; a read session refuses it before execution with `write_requires_flag`.
@@ -44,8 +47,8 @@ The same command works whether the store is idle or already owned by a live proc
 | `--sync-endpoint <TICKET>` | *(none)* | Writer-only: server's enrollment ticket to sync with (dial-by-key). |
 | `--tenant-id <ID>` | *(none)* | Writer-only: sync namespace. Omit for local-only mode. |
 | `--sync-debounce-ms <MS>` | 500 | Writer-only: auto-sync batching window. |
-| `--memory-limit <SIZE>` | `default`: for a writer the limit the store remembers, else a quarter of machine memory; for a reader 16 MiB | Whole-session memory ceiling, read or write mode: a size in bytes or with `K`, `M`, `G`, or `unlimited` or `default`, in any letter case. A reader never goes above a sized `--memory-limit`. A read-only open first reserves about 200 KB (197,048 bytes) of fixed source memory plus its cache share, so a limit below that is refused; the floor is necessary, not sufficient, because the schema, controls and cache need more. |
-| `--disk-limit <SIZE>` | *(unlimited)* | Session disk ceiling. Never authorizes writes. |
+| `--memory-limit <SIZE>` | `default`: for a writer the limit the store remembers, else a quarter of machine memory; for a reader 16 MiB | Whole-session memory limit, read or write mode: a size in bytes or with `K`, `M`, `G`, or `unlimited` or `default`, in any letter case. A reader never goes above a sized `--memory-limit`. Queries and cursors whose working rows exceed what the limit leaves room for spill automatically to `<PATH>/work/` under `DISK_LIMIT`. |
+| `--disk-limit <SIZE>` | *(the store's saved limit, or unlimited if none was set)* | Requires `--write`. Saved into the store as `SET DISK_LIMIT` saves it; left out, the store's saved limit stays. Covers `data` plus active `work/` spill stores together, and keeps the last tenth of the limit (at most 16 MiB) for writes to `data`. |
 | `--maintenance <MODE>` | `engine-owned` | Maintenance schedule for this process: `engine-owned` starts the database worker when work is declared; `caller-driven` starts no worker and leaves scheduling to `.maintenance run` or the embedding host. Writer-only for file-backed stores. |
 | `--maintenance-poll-ms <MS>` | persisted value, else `60000` | Positive engine-owned poll interval in milliseconds. A supplied value is persisted for a file-backed database; omitting the flag uses that persisted value on later opens rather than overwriting it. Writer-only for file-backed stores. |
 
@@ -251,7 +254,39 @@ A `--write` session may use the cursor while no transaction is open; `.cursor op
 active transaction refuses with `cursor_transaction_active` without disturbing the transaction.
 <!-- enforced by: read_cli_journeys_cursor::a_write_session_may_page_outside_a_transaction_but_not_inside_one -->
 
-A cursor you opened while the writer was running keeps its results after the writer stops; it uses the memory you gave the reader, not the writer's.
+A cursor you opened while the writer was running keeps its results after the writer stops; it uses the memory you gave the reader, not the writer's. If the cursor's query must materialize its answer before returning the first row (such as `ORDER BY`, `GROUP BY`, `DISTINCT`, or `UNION`) and exceeds session memory, it spills to `<PATH>/work/`, counts against `DISK_LIMIT` while open, and removes its temporary folder as soon as the cursor finishes, closes or is dropped. An idle or expired cursor frees its `work/` folder at its next `FETCH`, at `CLOSE`, or when dropped. A `PURGE` cuts the cursor with `AuthoritativeErasure` and empties its `work/` data file to 0 bytes at once; the folder itself goes at the next `FETCH`, `CLOSE` or drop. A spill never grows into the last tenth of `DISK_LIMIT` (at most 16 MiB), which is kept for writes, so a spill refused for the disk still leaves room to commit.
+
+#### Working past memory (spill to disk) — quick walkthrough
+
+```bash
+# A store of about 35 MB: sixty rows of 520 KB each
+{ echo "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);"
+  for i in $(seq 1 60); do
+    printf "INSERT INTO items VALUES (%d, '%s');\n" "$i" "$(head -c 400000 /dev/urandom | base64 -w0)"
+  done; } | contextdb --write /tmp/demo-spill
+
+# Open it with a 16 MiB session memory limit and cursor pages of one row
+contextdb --write --memory-limit 16M --read-active-ms 60000 --read-cursor-page-rows 1 /tmp/demo-spill
+```
+
+```text
+-- 1. Sort more data than fits in 16 MiB (spills to work/, then removes it when done)
+SELECT id FROM items ORDER BY body LIMIT 3 OFFSET 45;
+
+-- 2. Watch SHOW DISK_LIMIT grow while a spilled cursor is open, then shrink back on close
+SHOW DISK_LIMIT;
+DECLARE c CURSOR FOR SELECT DISTINCT id, body FROM items;
+FETCH 1 FROM c;
+SHOW DISK_LIMIT;   -- `used` includes the live work/ store
+CLOSE c;
+SHOW DISK_LIMIT;   -- work/ is deleted at once; `used` returns to the size of `data`
+
+-- 3. The disk limit stops a spill cleanly; raising it lets the query succeed
+SET DISK_LIMIT '40M';
+SELECT id FROM items ORDER BY body LIMIT 3 OFFSET 45;  -- refused: disk limit reached during sort
+SET DISK_LIMIT UNLIMITED;
+SELECT id FROM items ORDER BY body LIMIT 3 OFFSET 45;  -- answers
+```
 
 #### Metadata: bounded and resumable
 
