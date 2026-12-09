@@ -4,12 +4,12 @@
 
 use super::expression::{Scope, reads};
 use super::join::Parts;
-use super::plan::{Cut, Distinct, Each, Given, Source, limits};
-use super::sort::Sort;
-use super::subquery::{Pass, Then, Whole};
-use crate::memory::Reservation;
+use super::plan::{Cut, Distinct, Each, Given, Source, limits, list};
+use super::sort::{Sort, proven_types};
+use super::subquery::{Named, Pass, Then, Whole};
+use crate::memory::Lease;
 use crate::sql::Expr;
-use crate::sql::plan::{ProjectColumn, SelectPlan};
+use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
 use crate::types::ColumnType::{self, Integer, Real};
 use crate::types::Value;
 use crate::types::{Error, Result};
@@ -65,10 +65,70 @@ pub(super) fn after<R>(
         }
         sources.push(Box::new(arm) as Box<dyn Source>);
     }
+    // The rows of an arm have one order on disk when each column, typed by the stored tables
+    // the arm's FROM and JOINs name, does; an IN list's values are of one type when every
+    // arm's are.
+    let keyed = |arm: &SelectPlan, only: Option<&[bool]>| {
+        let items = arm
+            .from
+            .iter()
+            .chain(arm.joins.iter().map(|join| &join.item));
+        let (mut scope, mut star) = (Scope::default(), Vec::new());
+        for item in items {
+            let FromItem::Table { name, alias } = item else {
+                return None;
+            };
+            // A WITH name's column may hold values of more than the type it is given.
+            let table = given.catalog.table(name);
+            let table = table.filter(|_| Named::find(given, name).is_none())?;
+            scope = scope.and(alias.as_deref().unwrap_or(name), &table.meta.columns);
+            star.extend(table.meta.columns.iter().map(|c| match c.column_type {
+                Integer => Real,
+                other => other,
+            }));
+        }
+        let keep = |i| only.is_none_or(|mask| mask.get(i).copied().unwrap_or(false));
+        match list(arm) {
+            Some(list) => {
+                let exprs = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| keep(*i))
+                    .map(|(_, column)| &column.expr);
+                proven_types(exprs, &scope, &given.ctx)
+            }
+            None => Some(
+                star.into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| keep(*i))
+                    .map(|(_, of)| of)
+                    .collect(),
+            ),
+        }
+    };
+    let agreed = |arms: &[&SelectPlan], only: Option<&[bool]>| {
+        let first = arms.first().and_then(|arm| keyed(arm, only))?;
+        arms[1..]
+            .iter()
+            .all(|arm| keyed(arm, only).as_ref() == Some(&first))
+            .then_some(())
+    };
+    let all_arms: Vec<&SelectPlan> = std::iter::once(select)
+        .chain(select.union.iter().map(|(_, arm)| arm))
+        .collect();
+    if let Some((at, one)) = given.ctx.membership
+        && at == select.at.0
+    {
+        one.set(Some(agreed(&all_arms, None).is_some()));
+    }
     if let Some(last) = select.union.iter().rposition(|(all, _)| !all) {
         let rest = sources.split_off(last + 2);
         let input = Box::new(Parts(std::mem::replace(&mut sources, rest), &columns));
-        sources.insert(0, Box::new(Distinct { input }));
+        let disk = given
+            .ctx
+            .disk
+            .filter(|_| agreed(&all_arms[..=last + 1], None).is_some());
+        sources.insert(0, Box::new(Distinct { input, disk }));
     }
     let mut scope = Scope::of("", &columns);
     scope.checked = true;
@@ -81,13 +141,17 @@ pub(super) fn after<R>(
         reads(&key.expr, &scope, given.params, read)?;
     }
     let (limit, offset) = limits(select, given.params)?;
+    let mut sort_ctx = given.ctx;
+    if !select.order_by.is_empty() && agreed(&all_arms, Some(read)).is_none() {
+        sort_ctx.disk = None;
+    }
     let mut input: Box<dyn Source + '_> = Box::new(Parts(sources, &columns));
     if !select.order_by.is_empty() {
         input = Box::new(Sort {
             input,
             scope,
             order: &select.order_by,
-            ctx: &given.ctx,
+            ctx: &sort_ctx,
             most: limit.saturating_add(offset),
         });
     }
@@ -107,7 +171,7 @@ pub(super) fn meet(left: ColumnType, right: ColumnType) -> Option<ColumnType> {
 }
 
 impl<S: Source + ?Sized> Source for &S {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
-        (**self).rows(reservation, each)
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
+        (**self).rows(lease, each)
     }
 }

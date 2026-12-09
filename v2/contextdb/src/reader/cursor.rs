@@ -10,7 +10,7 @@ pub struct Cursor {
     /// The session's record, the cursor's form, and its rows, rows examined and distance
     /// evaluations so far: a cursor is one call.
     counted: (Arc<Statements>, Option<Arc<str>>, [u64; 3]),
-    budget: Budget,
+    quota: Quota,
     reader: query::Reader,
     limits: ReadLimits,
     clock: Arc<dyn Clock>,
@@ -44,11 +44,11 @@ impl Cursor {
         );
         let now = system::now_millis(&*session.clock);
         let mut form = None;
-        let (store, budget) = (&session.store, &session.budget);
+        let (store, quota) = (&session.store, &session.quota);
         let writer = session.writer.as_ref();
         let result = (|| {
             work.checkpoint(false)?;
-            let (plan, mut parsing, formed) = session.plans.planned(sql, budget)?;
+            let (plan, mut parsing, formed) = session.plans.planned(sql, quota)?;
             form = formed;
             parsing.grow(crate::sql::planning(sql))?;
             session.admit(&plan, None)?;
@@ -56,15 +56,15 @@ impl Cursor {
             // newest commit, with a file of the cursor's own.
             let (view, catalog) = match &session.moment {
                 Some(moment) => {
-                    let (view, catalog) = moment.clone().newest(&**store, budget)?;
+                    let (view, catalog) = moment.clone().newest(&**store, quota)?;
                     (view.held_again(store)?, catalog)
                 }
                 None => Core::load(
-                    store.view_on(budget, true)?,
+                    store.view_on(quota, true)?,
                     &mut locked(&session.catalog),
-                    budget,
+                    quota,
                 )?
-                .newest(&**store, budget)?,
+                .newest(&**store, quota)?,
             };
             published((store, writer), &view)?;
             session.admit(&plan, Some(&catalog))?;
@@ -72,7 +72,7 @@ impl Cursor {
                 (plan, parsing),
                 params,
                 sql.len(),
-                (view, catalog, session.reader.clone(), budget.clone(), now),
+                (view, catalog, session.reader.clone(), quota.clone(), now),
             )
         })();
         let result = work.finish(result);
@@ -88,7 +88,7 @@ impl Cursor {
             },
             writer: writer.cloned(),
             counted: (session.statements.clone(), form, work.counts()),
-            budget: budget.statement(),
+            quota: quota.for_statement(),
             reader: session.reader.clone(),
             limits: session.limits.clone(),
             clock: session.clock.clone(),
@@ -117,7 +117,7 @@ impl Cursor {
     pub fn fetch(&mut self, rows: Option<NonZeroUsize>) -> Result<QueryResult> {
         let writer = self.writer.as_ref();
         let State::Reading { rows: at, store } = &mut self.state else {
-            return Ok(QueryResult::affected(0, 0).measured(&self.budget, &self.reader));
+            return Ok(QueryResult::affected(0, 0).measured(&self.quota, &self.reader));
         };
         let rows = rows.map_or(self.limits.cursor_page_rows, |rows| rows.get() as u64);
         query::limit("result_rows", rows, self.limits.result_rows)?;

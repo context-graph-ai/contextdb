@@ -278,9 +278,7 @@ fn a_new_set_of_counts_on_a_table_with_rows_is_installed_whole_or_not_at_all() {
     let limit = support::used(&db) + support::limit_work_bytes() + (64 << 10);
     db.set_memory_limit(limit as u64).expect("set the limit");
     match support::refusal(&db, "ALTER TABLE groups SET MAINTAIN COUNT (tag)") {
-        Error::MemoryBudgetExceeded {
-            budget_limit_bytes, ..
-        } => assert_eq!(budget_limit_bytes, limit as u64),
+        Error::MemoryLimitExceeded { limit_bytes, .. } => assert_eq!(limit_bytes, limit as u64),
         other => panic!("counts that do not fit the limit were refused as {other:?}"),
     }
     assert_eq!(declaration(), declared);

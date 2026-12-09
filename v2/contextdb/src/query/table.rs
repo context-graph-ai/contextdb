@@ -9,9 +9,10 @@ use std::slice;
 
 use super::expression::{EvalContext, Scope, eval, sort_order};
 use super::filter::{self, Case, Columns, Fact, MOST_CASES, Part, Reading};
+use super::held::{Rows as Rest, Sorted};
 use super::row_overhead;
 use super::visible::Visible;
-use crate::memory::{Passing, Reservation};
+use crate::memory::{Lease, PeakLease};
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef, SortDirection as Asked};
@@ -21,7 +22,7 @@ use crate::types::{ColumnType, Error, Result, SortDirection, Value, timestamp_mi
 
 /// The keys or entries between two bounds.
 type Range = (Bound<Key>, Bound<Key>);
-pub(super) type Place = (Key, Reservation);
+pub(super) type Place = (Key, Lease);
 /// Why an index lost when no part of the filter reads its first column.
 const UNREAD: &str = "first column not in WHERE";
 
@@ -68,6 +69,32 @@ impl Path {
     pub(super) fn serves(&self, own: usize) -> bool {
         matches!(self.reach, Reach::Keys(_)) || self.pinned > own
     }
+}
+
+/// Hands on the rows of the run `run` in its order, leaving it as `fresh`; answers false when
+/// `each` stopped. A row comes without its key or cells (see [`Source::cells`]); once `each`
+/// stops, the rest go to `left` when there is one and the reader asks for more, for a walk
+/// that goes on.
+fn flush<'k>(
+    run: &mut Sorted<'k>,
+    fresh: Sorted<'k>,
+    (left, wanted): (&mut Option<Rest<'k>>, &dyn Fn() -> usize),
+    lease: &mut Lease,
+    each: &mut dyn FnMut(Held, &mut Lease) -> Result<bool>,
+) -> Result<bool> {
+    let (mut more, mut saved) = (true, 0_usize);
+    let to = &mut |values, bytes, lease: &mut Lease| {
+        if more {
+            more = each((Key::from_bytes(&[]), values, Vec::new(), bytes), lease)?;
+            return Ok(more || left.is_some() && wanted() > 0);
+        }
+        saved += 1;
+        let keep = saved < wanted();
+        let put = |left: &mut Rest| left.push(lease, values, bytes).map(|()| keep);
+        left.as_mut().map_or(Ok(false), put)
+    };
+    std::mem::replace(run, fresh).drain(Ok(()), lease, to)?;
+    Ok(more)
 }
 
 /// A key or index tried for a path, with how many of its leading columns were given a value and
@@ -248,7 +275,7 @@ pub(super) fn ordering(order: &[(usize, SortDirection)], a: &[Value], b: &[Value
 }
 
 /// The stored index pair and its charge, taken before the pair is copied.
-pub(crate) fn index_place(entry: &Key, row: &Key, held: &mut Reservation) -> Result<Place> {
+pub(crate) fn index_place(entry: &Key, row: &Key, held: &mut Lease) -> Result<Place> {
     let bytes = (entry.as_bytes().len() + row.as_bytes().len()) as u64;
     held.grow(bytes)?;
     Ok((entry.joined(row), held.split(bytes)))
@@ -278,11 +305,6 @@ pub(super) fn as_key(column: ColumnType, value: Value) -> Option<Value> {
 /// its values hold.
 pub(super) type Held = (Key, Vec<Value>, Vec<Cell>, u64);
 
-/// The bytes a held row takes beside its values.
-fn held_bytes(key: &Key) -> u64 {
-    (size_of::<Held>() + key.as_bytes().len()) as u64
-}
-
 /// One table as one statement reads it. Every row a statement reads or changes comes from
 /// here, so every one has passed the reader's filter.
 pub(super) struct Source<'a> {
@@ -296,7 +318,7 @@ pub(super) struct Source<'a> {
     /// whatever the statement worked out before any row.
     ctx: &'a EvalContext<'a>,
     read: &'a dyn Read,
-    cover: RefCell<Passing>,
+    cover: RefCell<PeakLease>,
     defaults: u64,
     examined: super::Counted<'a>,
     /// The reader's filter, which remembers the grants it has looked up; `None` when it reads
@@ -329,7 +351,7 @@ impl<'a> Source<'a> {
             reading: OnceCell::new(),
             ctx,
             read,
-            cover: RefCell::new(visible.cover.passing()),
+            cover: RefCell::new(visible.cover.peak_lease()),
             defaults: table.missing.iter().map(crate::types::heap_bytes).sum(),
             examined: None,
             visible: seen.contains(&true).then(|| RefCell::new(visible)),
@@ -866,31 +888,33 @@ impl<'a> Source<'a> {
     }
 
     /// Reads the rows the path reaches and hands `each` every one the reader may see and the
-    /// filter passes: its key, its values, and the bytes of `reservation` it holds. Stops when
+    /// filter passes: its key, its values, and the bytes of `lease` it holds. Stops when
     /// `each` answers false.
     pub(super) fn walk(
         &self,
         path: &Path,
-        reservation: &mut Reservation,
-        mut each: impl FnMut(Key, Vec<Value>, u64, &mut Reservation) -> Result<bool>,
+        lease: &mut Lease,
+        mut each: impl FnMut(Key, Vec<Value>, u64, &mut Lease) -> Result<bool>,
     ) -> Result<()> {
-        let mut each = |(key, values, _, bytes): Held, reservation: &mut Reservation| {
-            each(key, values, bytes, reservation)
-        };
-        self.cells(path, None, reservation, &mut each).map(drop)
+        let mut each =
+            |(key, values, _, bytes): Held, lease: &mut Lease| each(key, values, bytes, lease);
+        self.cells(path, (None, &|| 0), lease, &mut each).map(drop)
     }
 
     /// A full walk, or a walk resumed through `place`: a charged row key or joined index pair.
     /// A stop replaces that place; exhaustion clears it. Each row includes its untaken cells in
     /// column order. Answers, when a stop with a place falls inside a run of an index, the rows
     /// of the run not handed on, in their order and still charged; the place is the run's end.
+    /// A run's rows come without keys or cells: only a walk in an order makes runs, and its
+    /// reader reads neither. A stop with a place keeps the rest of its run only while the
+    /// reader is `wanted` for more, as a cursor past its LIMIT is not.
     pub(super) fn cells(
         &self,
         path: &Path,
-        mut place: Option<&mut Option<Place>>,
-        reservation: &mut Reservation,
-        each: &mut dyn FnMut(Held, &mut Reservation) -> Result<bool>,
-    ) -> Result<Vec<Held>> {
+        (mut place, wanted): (Option<&mut Option<Place>>, &dyn Fn() -> usize),
+        lease: &mut Lease,
+        each: &mut dyn FnMut(Held, &mut Lease) -> Result<bool>,
+    ) -> Result<Option<Rest<'static>>> {
         let previous = place.as_deref_mut().and_then(Option::take);
         let after = previous.as_ref().map(|(key, _)| key);
         let table = self.table.id;
@@ -905,15 +929,15 @@ impl<'a> Source<'a> {
                         continue;
                     };
                     if let Some((values, cells, bytes)) =
-                        self.pass(row, path.one, path.checks.as_deref(), reservation)?
-                        && !each((key.clone(), values, cells, bytes), reservation)?
+                        self.pass(row, path.one, path.checks.as_deref(), lease)?
+                        && !each((key.clone(), values, cells, bytes), lease)?
                     {
                         if let Some(place) = place {
                             let bytes = key.as_bytes().len() as u64;
-                            reservation.grow(bytes)?;
-                            *place = Some((key.clone(), reservation.split(bytes)));
+                            lease.grow(bytes)?;
+                            *place = Some((key.clone(), lease.split(bytes)));
                         }
-                        return Ok(Vec::new());
+                        return Ok(None);
                     }
                 }
             }
@@ -926,15 +950,15 @@ impl<'a> Source<'a> {
                         let (key, row) = item?;
                         after = Some(key.clone());
                         if let Some((values, cells, bytes)) =
-                            self.pass(row, path.one, path.checks.as_deref(), reservation)?
-                            && !each((key, values, cells, bytes), reservation)?
+                            self.pass(row, path.one, path.checks.as_deref(), lease)?
+                            && !each((key, values, cells, bytes), lease)?
                         {
                             if let Some(place) = place {
                                 let bytes = after.as_ref().map_or(0, |k| k.as_bytes().len() as u64);
-                                reservation.grow(bytes)?;
-                                *place = after.map(|key| (key, reservation.split(bytes)));
+                                lease.grow(bytes)?;
+                                *place = after.map(|key| (key, lease.split(bytes)));
                             }
-                            return Ok(Vec::new());
+                            return Ok(None);
                         }
                     }
                 }
@@ -943,16 +967,28 @@ impl<'a> Source<'a> {
                 let index = self.table.index_ids[*at];
                 let columns = &self.table.meta.indexes[*at].columns;
                 let turned = |at| matches!(columns.get(at), Some((_, SortDirection::Desc)));
-                // The run held back, the bytes its entries share, and its last entry.
-                let (mut run, mut shared, mut ends) = (Vec::new(), Vec::new(), None);
+                // Rows equal on the keys the walk gives of its order, and cut entries with the
+                // same kept bytes, are a run: held as a sort holds rows, past memory when it
+                // must, and handed on in the order of their values. The bytes its entries share,
+                // and its last entry; after a stop with a place, the rest of the run.
+                let (mut shared, mut ends) = (Vec::new(), None);
+                let descending = path
+                    .order
+                    .iter()
+                    .map(|(_, way)| *way == SortDirection::Desc);
+                let descending: Vec<bool> = descending.chain([false]).collect();
+                let (disk, how) = (self.ctx.disk, (&descending[..], "sort"));
+                let fresh = |lease: &mut Lease| Sorted::new(lease, disk, how);
+                let mut run = fresh(lease);
+                let mut left = place
+                    .is_some()
+                    .then(|| Rest::new(lease, disk, (&[], "sort")));
                 let more = 'walk: {
                     for (from, to) in taken(ranges, path.back) {
                         let (from, to) = resumed((from.as_ref(), to.as_ref()), after, path.back);
                         for entry in self.read.index(index, from, to, path.back)? {
                             let (entry, key, cut) = entry?;
                             let last = (entry.clone(), key.clone());
-                            // Rows equal on the keys the walk gives of its order are a run, told by
-                            // their entries' bytes, and so are cut entries with the same kept bytes.
                             let runs = cut.is_some() || path.tied < path.order.len();
                             let begins = match runs && !path.order.is_empty() {
                                 true => {
@@ -967,9 +1003,9 @@ impl<'a> Source<'a> {
                                 }
                                 false => None,
                             };
-                            if !run.is_empty()
-                                && begins.as_ref() != Some(&shared)
-                                && !self.hand_on(&mut run, &path.order, reservation, each)?
+                            if begins.as_ref() != Some(&shared)
+                                && run.len() > 0
+                                && !flush(&mut run, fresh(lease), (&mut left, wanted), lease, each)?
                             {
                                 break 'walk false;
                             }
@@ -977,19 +1013,25 @@ impl<'a> Source<'a> {
                                 return Err(self.read.damaged("an index entry names no row"));
                             };
                             let Some((values, cells, bytes)) =
-                                self.pass(row, path.one, path.checks.as_deref(), reservation)?
+                                self.pass(row, path.one, path.checks.as_deref(), lease)?
                             else {
                                 continue;
                             };
                             match begins {
                                 Some(begins) => {
-                                    reservation.grow(held_bytes(&key))?;
                                     (shared, ends) = (begins, Some(last));
-                                    reservation.room(&mut run, usize::MAX)?;
-                                    run.push((key, values, cells, bytes));
+                                    // The key's copy of the values is charged before it is made.
+                                    let order = path.order.iter().map(|(at, _)| &values[*at]);
+                                    let held = order.clone().map(crate::types::heap_bytes);
+                                    let beside =
+                                        row_overhead(path.order.len() + 1) + held.sum::<u64>();
+                                    lease.grow(beside)?;
+                                    let at = Value::Int64(run.len() as i64);
+                                    let key = order.cloned().chain([at]).collect();
+                                    run.put(lease, key, (values, bytes, beside))?;
                                 }
                                 None => {
-                                    if !each((key, values, cells, bytes), reservation)? {
+                                    if !each((key, values, cells, bytes), lease)? {
                                         ends = Some(last);
                                         break 'walk false;
                                     }
@@ -997,63 +1039,32 @@ impl<'a> Source<'a> {
                             }
                         }
                     }
-                    self.hand_on(&mut run, &path.order, reservation, each)?
+                    flush(&mut run, fresh(lease), (&mut left, wanted), lease, each)?
                 };
-                // The list's own room is given back; each row it holds stays charged as held.
-                reservation.shrink((run.capacity() * size_of::<Held>()) as u64);
                 if let (Some(place), Some((entry, key)), false) = (place, ends, more) {
-                    *place = Some(index_place(&entry, &key, reservation)?);
-                    run.reverse();
-                    return Ok(run);
-                }
-                for held in run {
-                    reservation.shrink(held.3 + held_bytes(&held.0));
+                    *place = Some(index_place(&entry, &key, lease)?);
+                    let left = left.filter(|left| left.len() > 0);
+                    return left.map(Rest::finished).transpose();
                 }
             }
         }
-        Ok(Vec::new())
-    }
-
-    /// Hands on a run of rows in the order of their values in the columns asked for, each in
-    /// its direction, and otherwise as their entries came. Answers false when `each` did; the
-    /// rows not handed on are left in the run, last first and still charged.
-    pub(super) fn hand_on(
-        &self,
-        run: &mut Vec<Held>,
-        order: &[(usize, SortDirection)],
-        reservation: &mut Reservation,
-        each: &mut dyn FnMut(Held, &mut Reservation) -> Result<bool>,
-    ) -> Result<bool> {
-        run.sort_by(|a, b| ordering(order, &a.1, &b.1));
-        // Taken from the end, so that the rows a stop leaves stay in the run, still charged.
-        run.reverse();
-        while let Some(held) = run.pop() {
-            reservation.shrink(held_bytes(&held.0));
-            if !each(held, reservation)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(None)
     }
 
     /// The row with this key if it is there, the reader may see it and it passes the filter,
-    /// as [`Source::walk`] hands a row over: its values, and the bytes of `reservation` it
+    /// as [`Source::walk`] hands a row over: its values, and the bytes of `lease` it
     /// holds.
-    pub(super) fn row(
-        &self,
-        key: &Key,
-        reservation: &mut Reservation,
-    ) -> Result<Option<(Vec<Value>, u64)>> {
+    pub(super) fn row(&self, key: &Key, lease: &mut Lease) -> Result<Option<(Vec<Value>, u64)>> {
         let mut cover = self.cover.borrow_mut();
         let Some(row) = self.read.row(self.table.id, key, &mut cover)? else {
             return Ok(None);
         };
-        let passed = self.pass(row, false, None, reservation)?;
+        let passed = self.pass(row, false, None, lease)?;
         Ok(passed.map(|(values, _, bytes)| (values, bytes)))
     }
 
     /// A stored row the reader may see and the filter passes: its values, the cells not taken
-    /// from it, both in column order, and the bytes of `reservation` the values hold. A row
+    /// from it, both in column order, and the bytes of `lease` the values hold. A row
     /// that does not pass holds none. A column the statement does not read is left as NULL.
     ///
     /// The reader's filter is asked first, and nothing else of a row it hides is looked at but
@@ -1065,18 +1076,18 @@ impl<'a> Source<'a> {
         row: Row,
         refuse: bool,
         checks: Option<&[usize]>,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
     ) -> Result<Option<Passed>> {
-        let before = reservation.bytes();
+        let before = lease.bytes();
         let missing = &self.table.missing;
-        reservation.grow(row.bytes + self.defaults + row_overhead(missing.len()))?;
+        lease.grow(row.bytes + self.defaults + row_overhead(missing.len()))?;
         // A column added since the row was written has no cell and reads as the table says.
         let mut cells = row.cells;
         cells.extend(missing.iter().skip(cells.len()).cloned().map(Cell::Here));
         let mut values = vec![Value::Null; cells.len()];
         let mut hidden = None;
         if let Some(visible) = &self.visible {
-            self.take(&mut cells, &mut values, &self.seen, reservation)?;
+            self.take(&mut cells, &mut values, &self.seen, lease)?;
             hidden = visible.borrow_mut().hidden(&values, self.read)?;
         }
         let mut passes = hidden.is_none() || refuse;
@@ -1084,7 +1095,7 @@ impl<'a> Source<'a> {
             if let (None, Some((examined, work))) = (&hidden, self.examined) {
                 super::admit(examined, 1, work)?;
             }
-            self.take(&mut cells, &mut values, &self.filtered, reservation)?;
+            self.take(&mut cells, &mut values, &self.filtered, lease)?;
             let parts = self.facts()?.parts.iter().enumerate();
             for (_, part) in parts.filter(|(at, _)| checks.is_none_or(|checks| checks.contains(at)))
             {
@@ -1105,11 +1116,11 @@ impl<'a> Source<'a> {
             }
         }
         if !passes || hidden.is_some() {
-            reservation.shrink(reservation.bytes() - before);
+            lease.shrink(lease.bytes() - before);
             return hidden.filter(|_| passes).map_or(Ok(None), Err);
         }
-        self.take(&mut cells, &mut values, &self.rest, reservation)?;
-        Ok(Some((values, cells, reservation.bytes() - before)))
+        self.take(&mut cells, &mut values, &self.rest, lease)?;
+        Ok(Some((values, cells, lease.bytes() - before)))
     }
 
     /// Moves the marked cells into `values`, loading a value kept beside its row. The memory
@@ -1119,7 +1130,7 @@ impl<'a> Source<'a> {
         cells: &mut [Cell],
         values: &mut [Value],
         marked: &[bool],
-        reservation: &mut Reservation,
+        lease: &mut Lease,
     ) -> Result<()> {
         for ((cell, value), _) in cells
             .iter_mut()
@@ -1129,7 +1140,7 @@ impl<'a> Source<'a> {
         {
             *value = match std::mem::replace(cell, Cell::Here(Value::Null)) {
                 Cell::Here(here) => here,
-                Cell::Beside(beside) => self.read.load(&beside, reservation)?,
+                Cell::Beside(beside) => self.read.load(&beside, lease)?,
             };
         }
         Ok(())

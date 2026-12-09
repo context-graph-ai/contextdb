@@ -111,6 +111,31 @@ impl Output {
         let note = json!({"class":"io","message":message,"detail":{"kind":kind}});
         let _ = self.render("notice", note);
     }
+    /// After the row of a `SET DISK_LIMIT` or `SHOW DISK_LIMIT`: a sentence when the file is
+    /// over its limit, and one when the disk has less free than the limit allows.
+    pub fn limit_notes(self, r: &QueryResult) {
+        let n = |at: usize| match r.rows().first()?.get(at)? {
+            Value::Int64(n) => u64::try_from(*n).ok(),
+            Value::Text(s) => s.parse::<u64>().ok(),
+            _ => None,
+        };
+        let (Some(limit), Some(used), Some(free)) = (n(0), n(1), n(2)) else {
+            return;
+        };
+        if used > limit {
+            self.notice(
+                "disk_limit",
+                "the file is already over this limit. It will not grow.",
+            );
+        }
+        if free < limit.saturating_sub(used) {
+            let short = "The store will run out of disk before it reaches its limit.";
+            self.notice(
+                "disk_limit",
+                &format!("this disk has only {free} bytes free. {short}"),
+            );
+        }
+    }
     pub fn warning(self, message: &str) {
         self.notice("warning", &format!("warning: {message}"));
     }
@@ -134,25 +159,28 @@ impl Output {
         let line = at.map(|a| a.0);
         let mut detail = Map::new();
         detail.insert("kind".to_owned(), json!(kind(error)));
-        if let Error::MemoryBudgetExceeded {
+        if let Error::MemoryLimitExceeded {
             requested_bytes,
             available_bytes,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         } = error
         {
             detail.insert("requested_bytes".to_owned(), json!(requested_bytes));
             detail.insert("available_bytes".to_owned(), json!(available_bytes));
-            detail.insert("budget_limit_bytes".to_owned(), json!(budget_limit_bytes));
+            detail.insert("limit_bytes".to_owned(), json!(limit_bytes));
+        }
+        if let Error::DiskFull { current_bytes, .. } = error {
+            detail.insert("current_bytes".to_owned(), json!(current_bytes));
         }
         if let Error::DiskLimitExceeded {
             current_bytes,
-            budget_limit_bytes,
+            limit_bytes,
             ..
         } = error
         {
             detail.insert("current_bytes".to_owned(), json!(current_bytes));
-            detail.insert("budget_limit_bytes".to_owned(), json!(budget_limit_bytes));
+            detail.insert("limit_bytes".to_owned(), json!(limit_bytes));
         }
         if let (Error::ReadLimitExceeded { field, limit }, Some((_, sql))) = (error, at) {
             let fetch = sql
@@ -177,10 +205,10 @@ impl Output {
             Error::ReadOnlySession => {
                 "this statement writes and this session only reads; rerun with --write".to_owned()
             }
-            Error::MemoryBudgetExceeded { hint, .. } => {
+            Error::MemoryLimitExceeded { hint, .. } => {
                 let s = error.to_string();
                 let s = s.trim_end_matches(hint).trim_end_matches([' ', '.']);
-                let f = self.read.filter(|r| detail["budget_limit_bytes"] == r.0);
+                let f = self.read.filter(|r| detail["limit_bytes"] == r.0);
                 format!("{s}; raise it with {}", f.map_or("--memory-limit", |r| r.1))
             }
             Error::StoreCorrupted { path, .. } => {
@@ -338,8 +366,9 @@ pub(crate) fn class(error: &Error) -> &'static str {
         | Error::StoreCorrupted { .. }
         | Error::StoreFormat { .. }
         | Error::StoreIo { .. }
-        | Error::MemoryBudgetExceeded { .. }
+        | Error::MemoryLimitExceeded { .. }
         | Error::DiskLimitExceeded { .. }
+        | Error::DiskFull { .. }
         | Error::ReadLimitExceeded { .. }
         | Error::OwnerNotRunning
         | Error::OwnerNotServing

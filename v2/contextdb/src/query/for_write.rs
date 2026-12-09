@@ -3,7 +3,7 @@
 use super::expression::{EvalContext, reads};
 use super::table::{Place, Reach, Source};
 use super::visible::{Reader, Visible};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
 use crate::store::{Cell, Key, Read};
@@ -38,7 +38,7 @@ pub(crate) type Batch = Vec<(Key, Vec<Cell>)>;
 /// The rows are read through the one table source, with the index choice and the evaluator of a
 /// SELECT, so a row the reader may not see is never handed over: named by its key, it is no
 /// row. The rows stay counted against the memory limit for as long as the caller holds the
-/// reservation that comes with them.
+/// lease that comes with them.
 ///
 /// A batch may be staged before the next is asked for. The continuation seeks past its last
 /// index entry and row key even when that row has since been deleted.
@@ -47,16 +47,16 @@ pub(crate) fn rows_for_write(
     place: Option<&mut Option<Place>>,
     catalog: &Catalog,
     read: &dyn Read,
-    budget: &Budget,
-) -> Result<Option<(Batch, Reservation)>> {
-    let mut reservation = budget.reserve(0, "query_decode")?;
+    quota: &Quota,
+) -> Result<Option<(Batch, Lease)>> {
+    let mut lease = quota.lease(0, "query_decode")?;
     let mut batch = Vec::new();
-    let mut keep = |(key, cells, _), _: &mut Reservation| {
+    let mut keep = |(key, cells, _), _: &mut Lease| {
         batch.push((key, cells));
         Ok(batch.len() < BATCH)
     };
-    walk_for_write(asked, place, catalog, read, &mut reservation, &mut keep)?;
-    Ok((!batch.is_empty()).then_some((batch, reservation)))
+    walk_for_write(asked, place, catalog, read, &mut lease, &mut keep)?;
+    Ok((!batch.is_empty()).then_some((batch, lease)))
 }
 
 /// Walks one table source without releasing or choosing its path between rows.
@@ -65,8 +65,8 @@ pub(crate) fn walk_for_write(
     place: Option<&mut Option<Place>>,
     catalog: &Catalog,
     read: &dyn Read,
-    reservation: &mut Reservation,
-    each: &mut impl FnMut((Key, Vec<Cell>, u64), &mut Reservation) -> Result<bool>,
+    lease: &mut Lease,
+    each: &mut impl FnMut((Key, Vec<Cell>, u64), &mut Lease) -> Result<bool>,
 ) -> Result<()> {
     let Asked { table, filter, .. } = *asked;
     let mut filtered = vec![false; table.meta.columns.len()];
@@ -79,7 +79,7 @@ pub(crate) fn walk_for_write(
         )?;
     }
     // What the reader's filter holds is given back when the batch is found.
-    let mut seeing = reservation.split(0);
+    let mut seeing = lease.split(0);
     let visible = Visible::new(table, catalog, asked.reader, &mut seeing)?;
     let source = Source::new(table, filter, &asked.ctx, read, visible)
         .counted(asked.examined)
@@ -87,23 +87,25 @@ pub(crate) fn walk_for_write(
     let mut path = source.choose(&[], asked.assigned)?;
     path.one = false;
     if let Some(keys) = asked.keys {
-        reservation.grow(keys.iter().map(|k| k.as_bytes().len() as u64 + 24).sum())?;
+        lease.grow(keys.iter().map(|k| k.as_bytes().len() as u64 + 24).sum())?;
         path.reach = Reach::Keys(keys.to_vec());
         path.checks = None;
     }
     let mut keep = |(key, values, left, bytes): (Key, Vec<Value>, Vec<Cell>, u64),
-                    reservation: &mut Reservation| {
+                    lease: &mut Lease| {
         // Source keeps every decoded cell charged, including unasked cells.
         let extra = key.as_bytes().len() as u64;
-        reservation.grow(extra)?;
+        lease.grow(extra)?;
         // A cell that was taken is left as NULL, and its value is the cell.
         let cells = values.into_iter().zip(left).map(|pair| match pair {
             (value, Cell::Here(Value::Null)) => Cell::Here(value),
             (_, left) => left,
         });
-        each((key, cells.collect(), bytes + extra), reservation)
+        each((key, cells.collect(), bytes + extra), lease)
     };
-    source.cells(&path, place, reservation, &mut keep).map(drop)
+    source
+        .cells(&path, (place, &|| usize::MAX), lease, &mut keep)
+        .map(drop)
 }
 
 /// The keys the filter's path reaches, in key order, when it reaches only named keys; the
@@ -112,9 +114,9 @@ pub(crate) fn named_keys(
     asked: &Asked,
     catalog: &Catalog,
     read: &dyn Read,
-    reservation: &mut Reservation,
+    lease: &mut Lease,
 ) -> Result<Option<Vec<Key>>> {
-    let visible = Visible::new(asked.table, catalog, asked.reader, reservation)?;
+    let visible = Visible::new(asked.table, catalog, asked.reader, lease)?;
     let source = Source::new(asked.table, asked.filter, &asked.ctx, read, visible);
     let path = source.choose(&[], &[])?;
     Ok(match path.reach {

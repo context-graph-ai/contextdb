@@ -1,5 +1,5 @@
 //! reader: bounded sessions over the newest committed view, from a file or a live writer.
-//! Sessions own their memory budget and their store's views, and never write to the store.
+//! Sessions own their memory quota and their store's views, and never write to the store.
 
 use crate::settings::StatementStatisticsLimit;
 use std::collections::{BTreeSet, HashMap};
@@ -22,12 +22,12 @@ pub(crate) use channel::{
 };
 pub use cursor::Cursor;
 
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::query::{self, QueryResult};
 pub use crate::query::{ReadLimits, ReadPhase, ReadProgress, ReadProgressObserver};
 use crate::schema::Catalog;
 use crate::sql::{Effect, Plan};
-use crate::store::{Cell, Health, Key, Read, ReadStore, View, Viewing, WrapStorage, maps};
+use crate::store::{Cell, Health, Key, Read, ReadStore, View, Viewing, WrapStorage};
 use crate::system::{self, Clock};
 use crate::types::{
     ContextId, Error, Principal, Result, ScopeLabel, TableMeta, TxId, Value, typed,
@@ -95,7 +95,7 @@ pub(crate) fn row_versions(
     view: &View,
     catalog: &Catalog,
     reader: &query::Reader,
-    budget: &Budget,
+    quota: &Quota,
     (name, key, limit): (&str, &[Value], usize),
 ) -> Result<RowVersions> {
     let table = catalog
@@ -111,10 +111,10 @@ pub(crate) fn row_versions(
         .zip(key)
         .map(|(column, value)| typed(name, column, value.clone()));
     let key = Key::from_values(&key.collect::<Result<Vec<_>>>()?, &[])?;
-    let mut held = budget.reserve(0, "versions")?;
-    let mut seeing = budget.reserve(0, "visibility")?;
+    let mut held = quota.lease(0, "versions")?;
+    let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = query::Visible::new(table, catalog, reader, &mut seeing)?;
-    let (mut cover, mut rows, mut more) = (budget.passing("versions")?, Vec::new(), false);
+    let (mut cover, mut rows, mut more) = (quota.peak_lease("versions")?, Vec::new(), false);
     for row in view.versions(table.id, &key, &mut cover)? {
         let ((commit, row), width) = (row?, table.meta.columns.len());
         held.grow(row.bytes + ((width + 1) * size_of::<Value>()) as u64)?;
@@ -141,7 +141,7 @@ pub(crate) fn row_versions(
 }
 
 /// A bounded reader. Each statement acquires the newest commit and releases its view
-/// before returning; retained results stay charged to this session's own memory budget.
+/// before returning; retained results stay charged to this session's own memory quota.
 pub struct ReadSession {
     plans: KeptPlans,
     /// Its own record when opened by path; the writer's when opened through it.
@@ -153,7 +153,7 @@ pub struct ReadSession {
     /// Through a writer, whether its store can still be read: a session opened through a
     /// handle refuses as the handle does until it is reopened.
     writer: Option<Health>,
-    budget: Budget,
+    quota: Quota,
     clock: Arc<dyn Clock>,
     catalog: Mutex<Option<(TxId, Arc<Catalog>)>>,
     reader: query::Reader,
@@ -172,7 +172,7 @@ impl ReadSession {
     /// # Errors
     ///
     /// `StoreMissing` if absent; `StoreCorrupted` on damaged records; `StoreIo` on file
-    /// failures; `MemoryBudgetExceeded` when the separate opening caches cannot fit.
+    /// failures; `MemoryLimitExceeded` when the separate opening caches cannot fit.
     pub fn open(path: impl AsRef<Path>, limits: ReadLimits) -> Result<Self> {
         Self::open_with_options(
             path,
@@ -183,7 +183,7 @@ impl ReadSession {
         )
     }
     /// Opens a file reader with declared limits, clock and storage wrapper.
-    /// Refuses a missing/damaged store or a memory cap below the opening reservation.
+    /// Refuses a missing/damaged store or a memory cap below the opening lease.
     ///
     /// Use `open_with_options` to declare contexts, labels and principal, or
     /// `Database::read_session` on a narrowed database handle.
@@ -191,7 +191,7 @@ impl ReadSession {
     /// # Errors
     ///
     /// `StoreMissing` if absent; `StoreCorrupted` on damaged records; `StoreIo` on file
-    /// failures; `MemoryBudgetExceeded` when the separate opening caches cannot fit.
+    /// failures; `MemoryLimitExceeded` when the separate opening caches cannot fit.
     pub fn open_with_options(
         path: impl AsRef<Path>,
         mut options: ReadSessionOptions,
@@ -201,30 +201,28 @@ impl ReadSession {
             options.limits.cache_share.unwrap_or(0),
             Some(100),
         )?;
-        let limit = options.limits.memory_limit();
-        crate::settings::sized(limit)?;
-        options.limits.memory = limit;
-        let cache = crate::memory::reader_page_cache_bytes(limit, options.limits.cache_share);
-        let ceiling = match limit {
-            crate::types::MemoryLimit::Bytes(b) => Some(b),
-            crate::types::MemoryLimit::Unlimited => None,
-            crate::types::MemoryLimit::Default => {
-                unreachable!("reader memory limit is resolved before admission")
-            }
-        };
-        crate::memory::admit(ceiling, crate::memory::account(ceiling, cache, maps(None)))?;
-        let budget = Budget::new(ceiling)?;
+        crate::settings::sized(options.limits.memory)?;
+        let ceiling = crate::memory::reader_ceiling(options.limits.memory);
+        options.limits.memory = ceiling.into();
+        let cache = crate::memory::reader_page_cache_bytes(ceiling, options.limits.cache_share);
+        let baseline = crate::memory::StartupBaseline::new(
+            crate::memory::statement_plan_cache_bytes(ceiling.bytes()),
+            cache,
+            crate::store::reader_commit_check_bytes(),
+        );
+        crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
+        let quota = Quota::new(ceiling)?;
         let store = ReadStore::open(
             path.as_ref(),
-            &budget,
+            &quota,
             options.limits.cache_share,
             options.storage.as_ref(),
         )?;
         Ok(Self {
-            plans: KeptPlans::new(&budget, budget.limit())?,
-            statements: Arc::new(Statements::new(&budget, None)),
+            plans: KeptPlans::new(&quota, quota.ceiling().bytes())?,
+            statements: Arc::new(Statements::new(&quota, None)),
             store: Arc::new(store),
-            budget,
+            quota,
             limits: options.limits,
             clock: options.clock.unwrap_or_else(system::machine_clock),
             // A path open has no handle to inherit from: unrestricted, it is the store's
@@ -274,10 +272,9 @@ impl ReadSession {
     /// SQL parse/plan, name, visibility and vector refusals as for `Database::execute`;
     /// `ReadOnlySession` for a statement that is not read-only (execute only);
     /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`;
-    /// `MemoryBudgetExceeded`; `QueryCanceled` for active time or cancellation;
+    /// `MemoryLimitExceeded`; `QueryCanceled` for active time or cancellation;
     /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let _statistics = self.budget.pay_for_statistics();
         let mut work = query::Work::new(
             &self.limits,
             &*self.clock,
@@ -289,13 +286,13 @@ impl ReadSession {
         let (mut seen, mut form) = (None, None);
         let result = (|| {
             work.checkpoint(false)?;
-            let (plan, mut parsing, formed) = self.plans.planned(sql, &self.budget)?;
+            let (plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
             form = formed;
             let parse_bytes = parsing.bytes();
             parsing.grow(crate::sql::planning(sql))?;
             self.admit(&plan, None)?;
             let mut core = self.newest()?;
-            let (view, catalog) = core.newest(&*self.store, &self.budget)?;
+            let (view, catalog) = core.newest(&*self.store, &self.quota)?;
             let view = &*seen.insert(view);
             self.admit(&plan, Some(&catalog))?;
             let now = system::now_millis(&*self.clock);
@@ -305,7 +302,7 @@ impl ReadSession {
                 &catalog,
                 view,
                 &self.reader,
-                &self.budget,
+                &self.quota,
                 (now, Some(&work), None, (parsing.bytes(), parse_bytes)),
             )
         })();
@@ -316,7 +313,7 @@ impl ReadSession {
     /// Copies the newest committed view through the existing purge-fenced exporter.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         admin(&self.reader, Some("export_snapshot"))?;
-        crate::maintenance::export(&self.store.view()?, dest.as_ref(), &self.budget)
+        crate::maintenance::export(&self.store.view()?, dest.as_ref(), &self.quota)
     }
     /// The store format its data file's lines name, read now.
     pub fn store_format(&self) -> Result<crate::StoreFormat> {
@@ -339,18 +336,17 @@ impl ReadSession {
     /// Stored event declarations and queue counts; the owner's live counters when it is running.
     pub fn event_bus_status(&self) -> Result<crate::Owned<crate::events::EventBusStatus>> {
         admin(&self.reader, Some("event_bus_status"))?;
-        let (view, catalog) = self.newest()?.newest(&*self.store, &self.budget)?;
+        let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
         let live = self.live.as_ref();
         let live = live.and_then(|(deliveries, bare)| Some((deliveries.upgrade()?, (true, *bare))));
         let (deliveries, live) = live.unwrap_or_default();
-        let all = deliveries.status(&view, &catalog, &self.budget, live)?;
+        let all = deliveries.status(&view, &catalog, &self.quota, live)?;
         self.fits(all.text_bytes())?;
         Ok(all)
     }
     /// Opens a cursor at one commit; its first fetch returns the first page.
     pub fn open_cursor(&self, sql: &str, params: &HashMap<String, Value>) -> Result<Cursor> {
-        let _statistics = self.budget.pay_for_statistics();
         Cursor::open(self, sql, params)
     }
     /// Cancels statements currently executing through this session; later statements can run.
@@ -364,7 +360,7 @@ impl ReadSession {
     /// SQL parse/plan, name, visibility and vector refusals as for `Database::execute`;
     /// `ReadOnlySession` for a statement that is not read-only (execute only);
     /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`;
-    /// `MemoryBudgetExceeded`; `QueryCanceled` for active time or cancellation;
+    /// `MemoryLimitExceeded`; `QueryCanceled` for active time or cancellation;
     /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
         let result = self.execute(&format!("EXPLAIN {sql}"), &HashMap::new())?;
@@ -375,7 +371,7 @@ impl ReadSession {
             .map(crate::types::heap_bytes)
             .sum::<u64>()
             + (result.rows().len() * (3 * size_of::<&str>() + 1)) as u64;
-        let mut held = self.budget.reserve(bytes, "explanation")?;
+        let mut held = self.quota.lease(bytes, "explanation")?;
         let text = result
             .rows()
             .iter()
@@ -393,11 +389,10 @@ impl ReadSession {
     /// # Errors
     ///
     /// `StoreIo` or `StoreCorrupted` when loading the newest view/catalog;
-    /// reader budget/limit refusals. `declaration` also returns `TableNotFound`.
+    /// reader memory and limit refusals. `declaration` also returns `TableNotFound`.
     /// Metadata reads are charged and bounded under the session's reader contract.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
-        let all =
-            (self.newest()?.catalog).table_names(&self.budget, self.limits.tables.as_ref())?;
+        let all = (self.newest()?.catalog).table_names(&self.quota, self.limits.tables.as_ref())?;
         self.fits(all.iter().map(String::len).sum())?;
         Ok(all)
     }
@@ -409,7 +404,7 @@ impl ReadSession {
     /// The newest stored table metadata, including typed scope rules, within table admission.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
         self.check_tables(std::iter::once(name))?;
-        self.newest()?.catalog.meta_answer(name, &self.budget)
+        self.newest()?.catalog.meta_answer(name, &self.quota)
     }
     /// The older versions of one row, newest first: each the row as it stood before a commit
     /// replaced or removed it, at most `n`, with `more` when there are others. `key` is
@@ -417,8 +412,8 @@ impl ReadSession {
     /// with its row rule's refusal.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
-        let (view, catalog) = self.newest()?.newest(&*self.store, &self.budget)?;
-        let versions = row_versions(&view, &catalog, &self.reader, &self.budget, (table, key, n));
+        let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let versions = row_versions(&view, &catalog, &self.reader, &self.quota, (table, key, n));
         handoff((&self.store, self.writer.as_ref()), Some(&view), versions)
     }
     /// The newest declaration, as executable SQL.
@@ -426,19 +421,19 @@ impl ReadSession {
     /// # Errors
     ///
     /// `StoreIo` or `StoreCorrupted` when loading the newest view/catalog;
-    /// reader budget/limit refusals. `declaration` also returns `TableNotFound`.
+    /// reader memory and limit refusals. `declaration` also returns `TableNotFound`.
     /// Metadata reads are charged and bounded under the session's reader contract.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         self.check_tables(std::iter::once(table))?;
-        let ddl = self.newest()?.declaration(table, &self.budget)?;
+        let ddl = self.newest()?.declaration(table, &self.quota)?;
         self.fits(ddl.len())?;
         Ok(ddl)
     }
     /// Sorted stored tables read by the statement, including declared rank joins.
     pub fn tables_read(&self, sql: &str) -> Result<crate::Owned<Vec<String>>> {
-        let (plan, ..) = self.plans.planned(sql, &self.budget)?;
+        let (plan, ..) = self.plans.planned(sql, &self.quota)?;
         let core = self.newest()?;
-        let held = core.catalog.answering(&self.budget, 2)?;
+        let held = core.catalog.answering(&self.quota, 2)?;
         let read = query::tables_read(&plan, Some(&core.catalog), self.limits.tables.as_ref())?;
         Ok(crate::Owned::charged(read.into_iter().collect(), held))
     }
@@ -466,10 +461,10 @@ impl ReadSession {
             return Ok(core.clone());
         }
         self.writer.as_ref().map_or(Ok(()), Health::valid)?;
-        let view = self.store.view_on(self.budget.standing(), false)?;
+        let view = self.store.view_on(self.quota.standing(), false)?;
         if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
             self.statements.set_limit(limit);
         }
-        Core::load(view, &mut locked(&self.catalog), &self.budget)
+        Core::load(view, &mut locked(&self.catalog), &self.quota)
     }
 }

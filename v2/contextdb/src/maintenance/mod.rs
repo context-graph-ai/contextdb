@@ -113,16 +113,17 @@ fn stages(
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
     changed |= expire::audit(open, state)? > 0;
     let (view, catalog) = open.newest()?;
-    let mut listed = open.budget.reserve(0, "maintenance")?;
+    let mut listed = open.quota.lease(0, "maintenance")?;
     let totals = locked(&open.live).clone();
     let work = vector::unindexed_work(&view, &catalog, &mut listed, &totals)?;
     drop((view, catalog));
     let (mut done, mut remaining, mut partitions, mut stalled) = (0, 0, 0, 0);
     // Partitions whose step was refused for disk room, each stamped in a writer turn at the
-    // committed state the refused attempt began from, and not if a commit came between; the
-    // cycle goes on to the others.
+    // committed state the refused attempt began from, and not if a commit came between, with
+    // whether the disk was full; the cycle goes on to the others.
     let mut full = Vec::new();
-    let mut stamp = |base, work: &vector::Work| {
+    let mut stamp = |base, work: &vector::Work, refused: &Error| {
+        let disk = matches!(refused, Error::DiskFull { .. });
         let _turn = open.turn()?;
         let (view, catalog) = open.newest()?;
         let work = (work.vector, work.number, Some(&work.tuple));
@@ -130,14 +131,14 @@ fn stages(
             true => vector::stamp(&view, &catalog, work, &mut listed)?,
             false => None,
         };
-        Ok::<_, Error>(at.map(|at| (work.0, work.1, at)))
+        Ok::<_, Error>(at.map(|at| (work.0, work.1, at, disk)))
     };
     if recovery.is_none() {
         for item in work.iter() {
             check()?;
             let (view, catalog) = open.newest()?;
             let vectors = locked(&open.live).live(item.vector);
-            let step = vector::prepare(item, &view, &catalog, &open.budget, vectors);
+            let step = vector::prepare(item, &view, &catalog, &open.quota, vectors);
             drop((view, catalog));
             let mut staged = open.turn()?.begin()?;
             let step = step.and_then(|step| match step {
@@ -148,9 +149,9 @@ fn stages(
                 }
                 None => Ok(0),
             });
-            match step {
-                Ok(rows) => done += rows,
-                Err(Error::MemoryBudgetExceeded {
+            let staged_rows = match step {
+                Ok(rows) => rows,
+                Err(Error::MemoryLimitExceeded {
                     requested_bytes, ..
                 }) => {
                     staged.again()?;
@@ -160,15 +161,22 @@ fn stages(
                         requested_bytes,
                         s.changes,
                         s.catalog,
-                        &mut open.budget.reserve(0, "maintenance")?,
+                        &mut open.quota.lease(0, "maintenance")?,
                     )?;
+                    0
                 }
                 Err(other) => return Err(other),
-            }
+            };
             let (staging, base) = (!staged.changes.is_empty(), staged.changes.first().commit());
             match staged.commit() {
-                Err(Error::DiskLimitExceeded { .. }) => full.extend(stamp(base, item)?),
-                result => changed |= result.map(|_| staging)?,
+                Err(e @ (Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })) => {
+                    full.extend(stamp(base, item, &e)?)
+                }
+                result => {
+                    result?;
+                    done += staged_rows;
+                    changed |= staging;
+                }
             }
         }
     }
@@ -181,24 +189,25 @@ fn stages(
             let mut alone = false;
             loop {
                 let mut staged = open.turn()?.begin()?;
-                let (budget, rows, s) = (&open.budget, SEAL_ROWS, staged.work());
+                let (quota, rows, s) = (&open.quota, SEAL_ROWS, staged.work());
                 let (sealed, first) = match alone {
-                    true => vector::sealing(s.changes, s.catalog, budget, rows, true)?,
-                    false => (vector::seal(s.changes, s.catalog, budget, rows)?, None),
+                    true => vector::sealing(s.changes, s.catalog, quota, rows, true)?,
+                    false => (vector::seal(s.changes, s.catalog, quota, rows)?, None),
                 };
                 let staging = !staged.changes.is_empty();
                 let base = staged.changes.first().commit();
                 match staged.commit() {
-                    Err(Error::DiskLimitExceeded { .. }) if !alone => {
+                    Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) if !alone => {
                         alone = true;
                         continue;
                     }
-                    Err(Error::DiskLimitExceeded { .. }) => full.extend(
-                        first
-                            .map(|first| stamp(base, &first))
-                            .transpose()?
-                            .flatten(),
-                    ),
+                    Err(e @ (Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })) => full
+                        .extend(
+                            first
+                                .map(|first| stamp(base, &first, &e))
+                                .transpose()?
+                                .flatten(),
+                        ),
                     result => {
                         result?;
                         done += sealed;
@@ -246,20 +255,21 @@ fn stages(
 /// its committed state when it was refused, and drops those whose state has changed since.
 fn stalls(
     open: &Open,
-    full: Vec<(crate::store::VectorId, u32, u64)>,
-    held: &mut crate::memory::Reservation,
+    full: Vec<(crate::store::VectorId, u32, u64, bool)>,
+    held: &mut crate::memory::Lease,
 ) -> Result<()> {
     let kept = open.store.space().full;
     if kept.is_empty() && full.is_empty() {
+        open.store.remember(|_| {});
         return Ok(());
     }
     let (view, catalog) = open.newest()?;
     let mut stamped = Vec::new();
     let again = |v, n| full.iter().any(|w| w.0 == v && w.1 == n);
-    for (vector, number, at) in kept {
+    for (vector, number, at, disk) in kept {
         let now = vector::stamp(&view, &catalog, (vector, number, None), held)?;
         if now == Some(at) && !again(vector, number) {
-            stamped.push((vector, number, at));
+            stamped.push((vector, number, at, disk));
         }
     }
     stamped.extend(full);
@@ -343,8 +353,8 @@ pub(crate) fn compact(
     }
     report.compaction_free_ratio = Some(free as f64 / total.max(1) as f64);
     let _room = open
-        .budget
-        .reserve(crate::store::COMPACTION_ROOM, "transaction")
+        .quota
+        .lease(crate::store::COMPACTION_ROOM, "transaction")
         .inspect_err(|_| report.memory_refused = Some(true))?;
     let stop = if running {
         (total as f64 * ratio(CompactionStop)).ceil() as u64
@@ -356,7 +366,7 @@ pub(crate) fn compact(
     locked(&open.newest).view = None;
     drop(held);
     let step = match step {
-        Err(Error::DiskLimitExceeded { .. }) => {
+        Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
             let readers = open.store.readers_hold();
             refused(report, readers);
             let terminal = !selected || unlimited && !readers;
@@ -397,12 +407,12 @@ pub struct ExportReport {
 pub(crate) fn export(
     view: &crate::store::View,
     dest: &std::path::Path,
-    budget: &crate::memory::Budget,
+    quota: &crate::memory::Quota,
 ) -> Result<ExportReport> {
-    let budget = budget.statement();
-    let catalog = crate::schema::Catalog::load(view, &budget)?;
-    verify(view, &catalog, &budget)?;
-    let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &budget)?;
+    let quota = quota.for_statement();
+    let catalog = crate::schema::Catalog::load(view, &quota)?;
+    verify(view, &catalog, &quota)?;
+    let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &quota)?;
     Ok(ExportReport {
         snapshot_tx: view.commit(),
         records,
@@ -486,10 +496,10 @@ fn pass(
         view.deliveries(
             (Excluded(cursor.as_slice()), Included(upper.as_slice())),
             &mut |k, bytes| {
-                let mut held = open.budget.reserve(0, "delivery attempt")?;
+                let mut held = open.quota.lease(0, "delivery attempt")?;
                 let mut delivery = identity(&view, k, bytes, &mut held)?;
                 let (sink, action) = (&delivery.sink, delivery.event.action_id);
-                open.deliveries.examine(&open.budget, sink, action)?;
+                open.deliveries.examine(&open.quota, sink, action)?;
                 let registration = locked(&open.deliveries.callbacks)
                     .get(&delivery.sink)
                     .cloned();
@@ -502,7 +512,7 @@ fn pass(
                     Ok(())
                 };
                 let admitted = match (table, &registration, loaded) {
-                    (_, _, Err(Error::MemoryBudgetExceeded { .. })) => {
+                    (_, _, Err(Error::MemoryLimitExceeded { .. })) => {
                         let mut counters = locked(&open.deliveries.counters);
                         let window = &mut counters.get_mut(&delivery.sink).expect("examined").0;
                         (window.window_refusals, window.window_refused) =
@@ -589,8 +599,8 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             }
             let mut staged = guard.stage(false, &crate::query::Reader::admin())?;
             let mut held = open
-                .budget
-                .reserve((name.len() * 2 + 160) as u64, "schedule dispatch")?;
+                .quota
+                .lease((name.len() * 2 + 160) as u64, "schedule dispatch")?;
             let Some((EventDeclaration::Schedule(schedule), _)) =
                 staged.catalog.event(&(Kind::Schedule, name.clone()))
             else {
@@ -610,7 +620,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let next = due.saturating_add(every.saturating_mul(advance));
             let missed = schedule.missed_tick_policy == FailLoud && ticks > 1;
             let callback = open.triggers.schedule(schedule)?;
-            let mut catalog = staged.catalog.next(&staged.budget)?;
+            let mut catalog = staged.catalog.next(&staged.quota)?;
             catalog.advance_schedule(name, next, staged.work().changes)?;
             *staged.work().catalog = Arc::new(catalog);
             let (staged, result) = staged.bound(|save| {
@@ -631,7 +641,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             if let Err(error) = result {
                 let mut settlement = open.turn()?.begin()?;
                 if settlement.catalog.schedules.get(name) == Some(&due) {
-                    let mut catalog = settlement.catalog.next(&settlement.budget)?;
+                    let mut catalog = settlement.catalog.next(&settlement.quota)?;
                     catalog.advance_schedule(name, next, settlement.work().changes)?;
                     *settlement.work().catalog = Arc::new(catalog);
                     settlement.commit()?;

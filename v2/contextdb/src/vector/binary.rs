@@ -144,8 +144,8 @@ impl Estimate {
     /// (`std::arch::is_x86_feature_detected!("popcnt")`, asked once a call) the body compiled for
     /// that instruction runs; otherwise, and on every other kind of processor, the body as the
     /// compiler builds it for the target. Calling the first arm, sound because the processor was
-    /// asked first, is one of the library's eleven `unsafe` blocks; the other ten call `libc` in
-    /// `system`. Both arms give the same ranges to the bit, and nothing outside this function knows
+    /// asked first, is the library's one `unsafe` block outside `system`, which holds the rest:
+    /// its calls of `libc` and the mapping of the store folder's shared page. Both arms give the same ranges to the bit, and nothing outside this function knows
     /// which ran. `out` never grows past the slots of one block: the search has reserved eight
     /// bytes for each slot of the largest block before its first binary code.
     pub(super) fn ranges(

@@ -41,8 +41,9 @@ fn a_fresh_store_is_one_folder_and_works_with_no_configuration() {
     assert_eq!(support::listing(&around), ["notes"]);
     assert_eq!(
         support::listing(&folder),
-        ["data", "lock", "readers", "writer"],
-        "the store is its data, the writer's lock, the readers' files and the writer's mark"
+        ["data", "lock", "readers", "room", "writer"],
+        "the store is its data, the writer's lock, the readers' files, the folder's two numbers \
+         and the writer's mark"
     );
     support::close(db);
 }
@@ -139,6 +140,12 @@ fn a_creation_cut_anywhere_leaves_no_store_or_the_old_one_whole() {
                 support::insert(&db, 1..=3);
             }
             support::assert_rows_are(&db, 1..=3);
+            let used = support::rows(&db, "SHOW DISK_LIMIT")[0][1].clone();
+            let data = Value::Int64(support::data_file(&folder) as i64);
+            assert_eq!(
+                used, data,
+                "{what}: room counts the data the open ended with"
+            );
             support::close(db);
             support::assert_rows_are(&support::open(&folder), 1..=3);
         }
@@ -255,6 +262,14 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     db.export_snapshot(&dest).expect("export every record kind");
     assert_eq!(support::watermark(&db), before);
     assert!(!dest.join("identity.key").exists());
+    // A reader that moves rows to `work/` may be the first to open the copy.
+    let spilling = "SELECT d.id FROM docs d JOIN payloads p ON p.id = 1 \
+                    ORDER BY p.body, d.id DESC LIMIT 1 OFFSET 2000";
+    let first = support::open_reader(&dest, Some(16 << 20));
+    let first = first
+        .execute(spilling, &params! {})
+        .map(|answer| answer.rows().to_vec());
+    assert_eq!(first.unwrap(), rows(&db, spilling));
     now.store(109, SeqCst);
     let copy = support::open_with(&dest, options).unwrap();
     assert_eq!(*copy.verify().unwrap(), *checked);
@@ -325,7 +340,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     support::close(db);
     let db = support::open_limited(&folder, support::opening::opening_charge(&folder, None));
     match db.export_snapshot(around.join("no-room")).map(drop) {
-        Err(error @ Error::MemoryBudgetExceeded { .. }) => {
+        Err(error @ Error::MemoryLimitExceeded { .. }) => {
             assert!(error.to_string().contains("MEMORY_LIMIT"), "{error}");
         }
         other => panic!("export with no spare memory gave {other:?}"),
@@ -708,11 +723,18 @@ fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_caus
 
 /// A growth happens whole or leaves nothing (section 7, C4). A lengthening that fails part way
 /// through writing zeros is cut back to the file's old length, and the store stays usable; when
-/// the cut-back fails too, the length is not known and the handle refuses every later call.
+/// the cut-back fails too, the length is not known and the handle refuses every later call,
+/// a full disk included, which is then not told as one to try again.
 #[test]
 fn a_growth_that_fails_part_way_is_cut_back_or_fails_the_handle() {
-    for cut_back_fails in [false, true] {
-        let folder = support::folder(&format!("growth-part-way-{cut_back_fails}"));
+    for case in [
+        "cut back",
+        "cut-back fails",
+        "disk full",
+        "disk full, cut-back fails",
+    ] {
+        let cut_back_fails = case.ends_with("cut-back fails");
+        let folder = support::folder(&format!("growth-part-way-{}", case.replace(' ', "-")));
         let (armed, file) = (Arc::new(AtomicBool::new(false)), folder.join("data"));
         let growing = armed.clone();
         let mut options = DatabaseOpenOptions::default();
@@ -722,7 +744,10 @@ fn a_growth_that_fails_part_way_is_cut_back_or_fails_the_handle() {
                 if len > now {
                     let zeros = std::fs::OpenOptions::new().write(true).open(&file)?;
                     zeros.set_len(now + (len - now) / 2)?; // the zeros reach half way
-                    Err(std::io::Error::other("the drive gave out writing zeros"))
+                    Err(match case.starts_with("disk full") {
+                        true => std::io::ErrorKind::StorageFull.into(),
+                        false => std::io::Error::other("the drive gave out writing zeros"),
+                    })
                 } else if cut_back_fails {
                     Err(std::io::Error::other("the drive refused the cut-back"))
                 } else {
@@ -741,7 +766,15 @@ fn a_growth_that_fails_part_way_is_cut_back_or_fails_the_handle() {
         let grown = db.execute("INSERT INTO t VALUES(2,$body,0)", &body);
         armed.store(false, SeqCst);
         assert!(grown.is_err(), "the growth was refused");
+        if case == "disk full" {
+            let said = "a full disk is told as one";
+            assert!(
+                matches!(grown, Err(Error::DiskFull { .. })),
+                "{said}: {grown:?}"
+            );
+        }
         if cut_back_fails {
+            assert!(!matches!(grown, Err(Error::DiskFull { .. })), "{grown:?}");
             let later = (
                 db.execute("SELECT 1", &params! {}).is_err(),
                 db.table_names().is_err(),

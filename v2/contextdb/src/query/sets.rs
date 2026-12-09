@@ -1,221 +1,160 @@
-//! Membership lists share the removal transaction's temporary records.
+//! The values of a SELECT inside an expression: a list in memory while it is small, and once
+//! the session is short of memory a table on disk, of each value under itself when the SELECT
+//! gives one type, and in the order they came otherwise.
 use super::expression::{EvalContext, among};
-use crate::memory::{Budget, Reservation};
+use super::held::{opened, short};
+use crate::memory::Lease;
 use crate::sql::Expr;
-use crate::store::{ChangeSet, Key, PART_BYTES, SET, put_value, read_value, value_len};
+use crate::store::{Perishable, Working, form};
 use crate::types::{Error, Result, Value, heap_bytes};
 use std::borrow::Cow;
-use std::cell::{RefCell, RefMut};
-use std::ops::Bound::{Excluded, Included};
-
-// Planning can keep collect's value copy, search's key tuples and encoded keys beside
-// the retained list (table::collect and search::Scope::keys): three more representations.
-const PLANNING_COPIES: u64 = 3;
-
-#[derive(Clone, Copy)]
-pub(crate) struct SetContext<'a> {
-    pub(crate) changes: &'a dyn SetSlot,
-    pub(crate) budget: &'a Budget,
-}
-
-pub(crate) trait SetSlot {
-    fn loan(&self) -> RefMut<'_, ChangeSet>;
-}
-impl SetSlot for RefCell<&mut ChangeSet> {
-    fn loan(&self) -> RefMut<'_, ChangeSet> {
-        RefMut::map(self.borrow_mut(), |changes| &mut **changes)
-    }
-}
+use std::ops::Bound::Unbounded;
 
 pub(crate) enum List {
-    Memory(Vec<Value>, u64),
-    Stored(Stored),
+    Memory(Vec<Value>),
+    /// The values on disk, and how they are found there.
+    Held(Box<Perishable>, Found),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Stored {
-    at: usize,
-    kinds: u16,
-    count: u64,
+pub(crate) enum Found {
+    /// By value, those of a SELECT proven to give one type, with the forms among them as bits,
+    /// NULL's the first.
+    Keyed(u16),
+    /// In the order they came, any other SELECT's, and how many.
+    Came(i64),
 }
+
+/// Conservative planning allowance for streaming writes: accounts for three additional planning
+/// representations beside the original `IN` list (collected values, key tuples, encoded keys).
+/// Not a hard bound on live copies; preserves strict `>` against `PART_BYTES`.
+const PLANNING_COPIES: u64 = 3;
 
 impl List {
     pub(super) fn small(&self) -> Result<&[Value]> {
         match self {
-            Self::Memory(values, _) => Ok(values),
-            Self::Stored(_) => Err(Error::PlanError("stored list needs a reader".into())),
+            Self::Memory(values) => Ok(values),
+            Self::Held(..) => Err(Error::PlanError("a held list is read by membership".into())),
         }
     }
 
+    /// Writes what was put on disk and not yet written, once the last value is in.
+    pub(super) fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::Held(list, _) => list.flush(),
+            Self::Memory(_) => Ok(()),
+        }
+    }
+
+    /// Adds `value`, charged to `held`. A list goes to `disk` the first time the session is
+    /// short of memory (or, when `capped` for a streaming write, once planning copies would pass
+    /// `PART_BYTES`), found by value there when its values are of `one` type; tried, `disk`
+    /// is taken, and a move refused for the disk kept beside it.
     pub(super) fn push(
         &mut self,
         value: Value,
-        at: usize,
-        ctx: Option<SetContext<'_>>,
-        held: &mut Reservation,
+        ((disk, refused), one, capped): (&mut (Option<&Working>, Option<Error>), bool, &mut bool),
+        held: &mut Lease,
     ) -> Result<()> {
-        if let Self::Memory(values, bytes) = self {
-            let incoming = heap_bytes(&value);
-            let over = held.bytes().saturating_mul(1 + PLANNING_COPIES) > PART_BYTES;
-            if let Some(ctx) = ctx.filter(|_| over) {
-                let mut stored = Stored {
-                    at,
-                    kinds: 0,
-                    count: 0,
-                };
-                for old in values.iter() {
-                    stored.put(old, ctx)?;
+        let values = match self {
+            Self::Held(list, found) => return put((list, found), value, held),
+            Self::Memory(values) => values,
+        };
+        // Check the cheap byte threshold first; if disk headroom is tight, clear `capped` once
+        // so we do not sweep the folder on every subsequent value.
+        let early =
+            *capped && held.bytes().saturating_mul(1 + PLANNING_COPIES) > crate::store::PART_BYTES;
+        let list = match disk.take_if(|disk| {
+            let spill_early = if early {
+                let ample = disk.ample_room();
+                if !ample {
+                    *capped = false;
                 }
-                let freed = *bytes + (values.capacity() * size_of::<Value>()) as u64;
-                *self = Self::Stored(stored);
-                held.shrink(freed);
+                ample
             } else {
-                held.room(values, usize::MAX)?;
-                values.push(value);
-                *bytes += incoming;
-                return Ok(());
-            }
+                false
+            };
+            spill_early || short(held, disk, heap_bytes(&value))
+        }) {
+            Some(disk) => opened(disk.table(held, (&[], "in_list")), refused)?,
+            None => None,
+        };
+        let Some(mut list) = list else {
+            held.room(values, usize::MAX)?;
+            values.push(value);
+            return Ok(());
+        };
+        // The list's memory is given back once its values have all moved out of it.
+        let old = std::mem::take(values);
+        let capacity = (old.capacity() * size_of::<Value>()) as u64;
+        let mut found = if one { Found::Keyed(0) } else { Found::Came(0) };
+        for old in old.into_iter().chain([value]) {
+            put((&mut list, &mut found), old, held)?;
         }
-        if let Self::Stored(stored) = self {
-            stored.put(&value, ctx.expect("stored list context"))?;
-            held.shrink(heap_bytes(&value));
-        }
+        held.shrink(capacity);
+        *self = Self::Held(Box::new(list), found);
         Ok(())
     }
 }
 
-fn canonical_key(value: &Value) -> Result<Key> {
-    match value {
-        Value::Float64(n)
-            if n.fract() == 0.0
-                && (*n as i128) >= i128::from(i64::MIN)
-                && (*n as i128) <= i128::from(i64::MAX) =>
-        {
-            Key::from_values(&[Value::Int64(*n as i64)], &[])
+/// Puts a value whose heap bytes `held` holds into the list on disk, under itself or after the
+/// values before it, and gives them back.
+fn put((list, found): (&mut Perishable, &mut Found), value: Value, held: &mut Lease) -> Result<()> {
+    let heap = heap_bytes(&value);
+    let bytes = 2 * (heap + super::row_overhead(1)) + 64;
+    let row = std::slice::from_ref(&value);
+    match found {
+        Found::Keyed(forms) => {
+            *forms |= 1 << form(&value);
+            list.put_new(row, row, bytes)?;
         }
-        _ => Key::from_values(std::slice::from_ref(value), &[]),
+        Found::Came(n) => {
+            *n += 1;
+            list.put(&[Value::Int64(*n)], row, bytes)?;
+        }
     }
+    held.shrink(heap);
+    Ok(())
 }
 
-impl Stored {
-    fn put(&mut self, value: &Value, ctx: SetContext<'_>) -> Result<()> {
-        let _room = ctx
-            .budget
-            .reserve((value_len(value) * 4 + 64) as u64, "stored set")?;
-        let mut key = self.at.to_be_bytes().to_vec();
-        match value {
-            Value::Null => key.push(0),
-            Value::Json(_) | Value::Vector(_) => {
-                key.push(if matches!(value, Value::Json(_)) {
-                    8
-                } else {
-                    9
-                });
-                key.extend(self.count.to_be_bytes());
-            }
-            _ => key.extend(canonical_key(value)?.as_bytes()),
+/// Whether `left` is among the held values, as `among` answers over them in the order they
+/// came: NULL at once for NULL; found with one lookup when the values are of one type and of
+/// its form, as only equal values of one form compare equal and none refuses; else compared
+/// with each. Values of one type are all compared alike, so their order changes no answer.
+pub(super) fn member(
+    (list, found): (&Perishable, &Found),
+    left: Cow<'_, Value>,
+    negated: bool,
+    expr: &[Expr],
+    ctx: &EvalContext<'_>,
+) -> Result<Value> {
+    if *left == Value::Null {
+        return Ok(Value::Null);
+    }
+    let (own, mut lease) = (1 << form(&left), ctx.kept.lease());
+    let (mut hit, mut unknown) = (false, false);
+    match found {
+        Found::Keyed(forms) if forms & !(own | 1) == 0 => {
+            (hit, unknown) = (list.has([&*left], &mut lease)?, forms & 1 != 0);
         }
-        self.kinds |= 1 << key[size_of::<usize>()];
-        self.count += 1;
-        let mut bytes = Vec::with_capacity(value_len(value));
-        put_value(&mut bytes, value);
-        ctx.changes.loan().put_temp(SET, &key, &bytes)
+        _ => list.scan(
+            (Unbounded, Unbounded),
+            &mut lease,
+            &mut |entry, bytes, lease| {
+                let item = std::iter::once(Ok((None, [Cow::Borrowed(&entry[0])])));
+                let found = among(std::slice::from_ref(&left), item, false, expr, ctx);
+                lease.shrink(bytes);
+                match found? {
+                    Value::Bool(true) => hit = true,
+                    Value::Null => unknown = true,
+                    _ => {}
+                }
+                Ok(!hit)
+            },
+        )?,
     }
-
-    pub(super) fn values<'a>(
-        &self,
-        tag: u8,
-        ctx: SetContext<'a>,
-    ) -> impl Iterator<Item = Result<Element<'a>>> + 'a {
-        let prefix = [self.at.to_be_bytes().as_slice(), &[tag]].concat();
-        let end = Key::from_bytes(&prefix)
-            .prefix_end()
-            .expect("set prefix end");
-        let mut after: Option<(Vec<u8>, Reservation)> = None;
-        std::iter::from_fn(move || {
-            let from = after
-                .as_ref()
-                .map_or(Included(prefix.as_slice()), |(key, _)| {
-                    Excluded(key.as_slice())
-                });
-            let record =
-                ctx.changes
-                    .loan()
-                    .next_temp(SET, (from, Excluded(end.as_bytes())), ctx.budget);
-            let next = (|| {
-                let Some(((key, bytes), mut held)) = record? else {
-                    return Ok(None);
-                };
-                let value = read_value(&mut bytes.as_slice(), &mut held)?
-                    .ok_or_else(|| Error::PlanError("invalid temporary membership value".into()))?;
-                let key_room = ctx.budget.reserve(key.len() as u64, "membership place")?;
-                after = Some((key, key_room));
-                Ok(Some(Element {
-                    value: [Cow::Owned(value)],
-                    _held: held,
-                }))
-            })();
-            next.transpose()
-        })
-    }
-
-    pub(super) fn tags(&self) -> impl Iterator<Item = u8> {
-        let kinds = self.kinds;
-        (0..=9).filter(move |tag| kinds & (1 << tag) != 0)
-    }
-
-    pub(super) fn member(
-        &self,
-        left: Cow<'_, Value>,
-        negated: bool,
-        expr: &[Expr],
-        eval: &EvalContext<'_>,
-    ) -> Result<Value> {
-        let ctx = eval.sets.expect("set context");
-        if *left == Value::Null {
-            return Ok(Value::Null);
-        }
-        let keyed = !matches!(*left, Value::Json(_) | Value::Vector(_));
-        let bytes = if keyed { value_len(&left) * 4 + 64 } else { 0 };
-        let _room = ctx.budget.reserve(bytes as u64, "set key")?;
-        let own = keyed.then(|| canonical_key(&left)).transpose()?;
-        if let Some(own) = &own {
-            let mut key = self.at.to_be_bytes().to_vec();
-            key.extend(own.as_bytes());
-            if ctx
-                .changes
-                .loan()
-                .next_temp(SET, (Included(&key), Included(&key)), ctx.budget)?
-                .is_some()
-            {
-                return Ok(Value::Bool(!negated));
-            }
-        }
-        let skip = match own.as_ref().map(|key| key.as_bytes()[0]) {
-            Some(2 | 3) => 12,
-            Some(tag) => 1 << tag,
-            None => 0,
-        };
-        let items = self
-            .tags()
-            .filter(|tag| skip & (1 << tag) == 0)
-            .flat_map(|tag| self.values(tag, ctx));
-        among(
-            &[left],
-            items.map(|e| e.map(|e| (None, e))),
-            negated,
-            expr,
-            eval,
-        )
-    }
-}
-
-pub(super) struct Element<'a> {
-    pub(super) value: [Cow<'a, Value>; 1],
-    _held: Reservation,
-}
-impl<'a> AsRef<[Cow<'a, Value>]> for Element<'a> {
-    fn as_ref(&self) -> &[Cow<'a, Value>] {
-        &self.value
-    }
+    Ok(match (hit, unknown) {
+        (true, _) => Value::Bool(!negated),
+        (false, true) => Value::Null,
+        (false, false) => Value::Bool(negated),
+    })
 }

@@ -19,8 +19,8 @@ use super::{
     TableId, VectorId, VectorRecord, keys, record,
 };
 use crate::DatabaseOpenOptions;
-use crate::memory::{Budget, Passing};
-use crate::types::{ColumnType, Error, Result, SortDirection, TxId, Uuid, Value};
+use crate::memory::{PeakLease, Quota};
+use crate::types::{Ceiling, ColumnType, Error, Result, SortDirection, TxId, Uuid, Value};
 
 fn key(values: &[Value]) -> Key {
     Key::from_values(values, &[]).expect("these values can be part of a key")
@@ -154,8 +154,8 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
         Value::Vector(vec![0.25; 384]),
     ];
 
-    let budget = Budget::new(None).expect("a budget");
-    let mut cover = budget.passing("encode fixture").expect("a cover");
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut cover = quota.peak_lease("encode fixture").expect("a cover");
     let mut kept = Vec::new();
     let row = record::encode_row(&values, &[], (None, &[]), &mut cover, |large| {
         kept.push(large.to_vec());
@@ -238,8 +238,8 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
         let Cell::Beside(at) = cell else {
             panic!("the large text is kept beside its row")
         };
-        let budget = Budget::new(None).expect("a budget");
-        let loaded = read.load(at, &mut budget.reserve(0, "query").expect("a reservation"));
+        let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+        let loaded = read.load(at, &mut quota.lease(0, "query").expect("a lease"));
         assert_eq!(loaded.expect("load"), text(&long), "the large text");
     };
     let before = on_the_newest_moment(&folder, |read, cover| {
@@ -381,19 +381,19 @@ fn entries(read: &dyn Read, index: IndexId) -> Result<Vec<(Key, Key, Option<usiz
         .and_then(|entries| entries.collect())
 }
 
-/// The store in this folder, opened for writing under no memory limit, with its budget.
-fn opened(folder: &Path) -> (Store, Budget) {
-    let budget = Budget::new(None).expect("a budget");
-    let store = Store::open_for_writing(folder, &budget, &DatabaseOpenOptions::default())
+/// The store in this folder, opened for writing under no memory limit, with its quota.
+fn opened(folder: &Path) -> (Store, Quota) {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
         .expect("open the store");
-    (store, budget)
+    (store, quota)
 }
 
 /// Opens the store in this folder under no memory limit and runs `read` on its newest moment.
-fn on_the_newest_moment<T>(folder: &Path, read: impl FnOnce(&dyn Read, &mut Passing) -> T) -> T {
-    let (store, budget) = opened(folder);
+fn on_the_newest_moment<T>(folder: &Path, read: impl FnOnce(&dyn Read, &mut PeakLease) -> T) -> T {
+    let (store, quota) = opened(folder);
     let view = store.view().expect("a view");
-    let mut cover = budget.passing("query").expect("a cover");
+    let mut cover = quota.peak_lease("query").expect("a cover");
     read(&view, &mut cover)
 }
 
@@ -402,8 +402,8 @@ fn try_commit(
     folder: &Path,
     stage: impl FnOnce(&mut ChangeSet) -> Result<()>,
 ) -> Result<crate::types::TxId> {
-    let (store, budget) = opened(folder);
-    let mut changes = ChangeSet::new(store.view().expect("a view"), &budget).expect("begin");
+    let (store, quota) = opened(folder);
+    let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
     stage(&mut changes)?;
     store.commit(changes)
 }
@@ -1066,11 +1066,13 @@ fn read(folder: &Path, sound: Sound, room: Option<u64>) -> Result<()> {
         let db = crate::Database::open(folder)?;
         return db.verify().map(drop);
     }
-    let (store, budget) = opened(folder);
-    budget.set_limit(room.map(|room| budget.used() + room))?;
+    let (store, quota) = opened(folder);
+    quota.set_ceiling(room.map_or(Ceiling::Unlimited, |room| {
+        Ceiling::Bytes(quota.used() + room)
+    }))?;
     let view = store.view().expect("a view");
     let (table, row_key) = the_row();
-    let mut cover = budget.passing("query")?;
+    let mut cover = quota.peak_lease("query")?;
     match sound {
         Sound::Packed | Sound::InRow | Sound::JsonInRow => {
             view.row(table, &row_key, &mut cover).map(drop)
@@ -1085,12 +1087,12 @@ fn read(folder: &Path, sound: Sound, room: Option<u64>) -> Result<()> {
             let Some(Cell::Beside(beside)) = row.cells.last() else {
                 panic!("the value was kept in its row");
             };
-            let before = budget.used();
-            let mut held = budget.reserve(0, "query").expect("a reservation");
+            let before = quota.used();
+            let mut held = quota.lease(0, "query").expect("a lease");
             let loaded = view.load(beside, &mut held).map(drop);
             assert!(loaded.is_ok() || held.bytes() == 0, "held after {loaded:?}");
             drop(held);
-            assert_eq!(budget.used(), before, "counted after the load");
+            assert_eq!(quota.used(), before, "counted after the load");
             loaded
         }
     }
@@ -1248,7 +1250,7 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     damage(&folder, Repeated, Length(|_, block| 255 * block));
     // Room for the value and its record, and for no more than that.
     match read(&folder, Repeated, Some(17 << 10)) {
-        Err(Error::MemoryBudgetExceeded { operation, .. }) => assert_eq!(operation, "query"),
+        Err(Error::MemoryLimitExceeded { operation, .. }) => assert_eq!(operation, "query"),
         other => panic!("a length of 255 times the block gave {other:?}"),
     }
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
@@ -1264,11 +1266,11 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
     const LEN: usize = 300_000;
     const PINS: usize = 3;
     let folder = fresh_folder("pin-charge");
-    let (store, budget) = opened(&folder);
+    let (store, quota) = opened(&folder);
     let (table, row_key) = the_row();
     let put = |n: i64| {
         let view = store.view().expect("a view");
-        let mut changes = ChangeSet::new(view, &budget).expect("begin");
+        let mut changes = ChangeSet::new(view, &quota).expect("begin");
         let cells = vec![
             Cell::Here(Value::Int64(n)),
             Cell::Here(text(&scattered(LEN))),
@@ -1294,14 +1296,14 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
     );
     // The rows table's root is one page of the store, and a pin retains at least that page.
     let root = 4096;
-    let dropped = budget.used();
+    let dropped = quota.used();
     let mut pins = Vec::new();
     let mut charges = Vec::new();
     for n in 1..=PINS as i64 {
         put(n);
-        let before = budget.used();
+        let before = quota.used();
         pins.push(store.view().expect("a pin"));
-        charges.push(budget.used() - before);
+        charges.push(quota.used() - before);
     }
     assert!(
         charges[0] >= root,
@@ -1314,34 +1316,36 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
         "pins of one shape were charged {charges:?}"
     );
     assert_eq!(
-        budget.used() - dropped,
+        quota.used() - dropped,
         charges.iter().sum::<u64>(),
         "the pins' charges were not all held while the pins were"
     );
     // A pin that does not fit is refused before it opens anything, and charges nothing.
     put(PINS as i64 + 1);
-    let used = budget.used();
-    budget
-        .set_limit(Some(used + charges[0] - 1))
+    let used = quota.used();
+    quota
+        .set_ceiling(Ceiling::Bytes(used + charges[0] - 1))
         .expect("a limit above what is in use");
     assert!(
-        matches!(store.view(), Err(Error::MemoryBudgetExceeded { .. })),
-        "a pin one byte over the budget was admitted"
+        matches!(store.view(), Err(Error::MemoryLimitExceeded { .. })),
+        "a pin one byte over the quota was admitted"
     );
-    assert_eq!(budget.used(), used, "a refused pin left memory charged");
-    budget.set_limit(None).expect("lift the limit");
+    assert_eq!(quota.used(), used, "a refused pin left memory charged");
+    quota
+        .set_ceiling(Ceiling::Unlimited)
+        .expect("lift the limit");
     // Dropped pins are paid back, and what is left over is pruned when the next pin goes in.
     drop(pins);
     assert_eq!(
-        budget.used(),
+        quota.used(),
         dropped,
         "dropping the pins did not give back their charge"
     );
     put(PINS as i64 + 2);
-    let before = budget.used();
+    let before = quota.used();
     let _pin = store.view().expect("a pin");
     assert_eq!(
-        budget.used() - before,
+        quota.used() - before,
         charges[0],
         "the new pin was charged another amount"
     );
@@ -1376,7 +1380,7 @@ fn a_range_read_from_the_far_end_is_the_forward_read_reversed_on_the_file_and_in
         (Bound::Included(at(101)), Bound::Excluded(at(699))),
         (Bound::Included(at(900)), Bound::Excluded(at(901))),
     ];
-    let check = |read: &dyn Read, cover: &mut Passing, what: &str, sizes: [usize; 3]| {
+    let check = |read: &dyn Read, cover: &mut PeakLease, what: &str, sizes: [usize; 3]| {
         for ((from, to), size) in ends.iter().zip(sizes) {
             let mut scan = |back| {
                 let rows = read.rows(TableId(1), from.as_ref(), to.as_ref(), back, cover);
@@ -1396,10 +1400,10 @@ fn a_range_read_from_the_far_end_is_the_forward_read_reversed_on_the_file_and_in
         check(read, cover, "file", [400, 299, 0])
     });
     // The transaction's own rows lie between the file's.
-    let (store, budget) = opened(&folder);
-    let mut changes = ChangeSet::new(store.view().unwrap(), &budget).unwrap();
+    let (store, quota) = opened(&folder);
+    let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     (1..800).step_by(2).for_each(|n| put(&mut changes, n));
-    let mut cover = budget.passing("query").unwrap();
+    let mut cover = quota.peak_lease("query").unwrap();
     check(&changes, &mut cover, "transaction", [800, 598, 0]);
 }
 
@@ -1450,16 +1454,31 @@ impl super::StorageBackend for Unclosable {
 }
 
 #[test]
+fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
+    let folder = fresh_folder("space-written-again");
+    let (store, _quota) = opened(&folder);
+    let read = || super::Space::read(&std::fs::File::open(&folder).unwrap()).full;
+    // A folder where the replacement goes refuses the write, and the file stays as it was.
+    std::fs::create_dir(folder.join("space.tmp")).unwrap();
+    store.remember(|space| space.full = vec![(VectorId(1), 2, 3, true)]);
+    assert!(read().is_empty());
+    std::fs::remove_dir(folder.join("space.tmp")).unwrap();
+    store.remember(|_| {});
+    assert_eq!(read(), [(VectorId(1), 2, 3, true)]);
+}
+
+#[test]
 fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_folder_made_meanwhile()
  {
     let folder = fresh_folder("space-past-a-mebibyte");
-    // 2^20 refused partitions of 16 bytes each pass 1 MiB, and the file's limit too.
+    // 2^20 refused partitions of 17 bytes each pass 1 MiB, and the file's limit too; each
+    // keeps whether the disk was full.
     let full: Vec<_> = (0..1 << 20)
-        .map(|n| (VectorId(n), n, u64::from(n)))
+        .map(|n| (VectorId(n), n, u64::from(n), n % 2 == 1))
         .collect();
-    let (store, _budget) = opened(&folder);
+    let (store, _quota) = opened(&folder);
     store.remember(|space| (space.retry, space.full) = (((1, 2), 3, true), full.clone()));
-    let read = super::Space::read(&folder);
+    let read = super::Space::read(&std::fs::File::open(&folder).unwrap());
     assert_eq!(read.retry, ((1, 2), 3, true), "the retry is never dropped");
     assert!(read.full.len() > 1 << 16 && full.starts_with(&read.full));
     assert!(
@@ -1469,14 +1488,14 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     let around = fresh_folder("export-publish");
     std::fs::create_dir_all(&around).unwrap();
     let dest = around.join("copy");
-    let budget = Budget::new(None).unwrap();
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
     let staged = |storage: Option<&super::WrapStorage>, dest: &std::path::Path| {
         let temp = super::Export::beside(dest).unwrap();
         let options = super::WriteOpenOptions {
             storage,
             ..Default::default()
         };
-        (temp.writer(&budget, &options).unwrap(), temp)
+        (temp.writer(&quota, &options).unwrap(), temp)
     };
     let names = |at: &std::path::Path| {
         let names = std::fs::read_dir(at)
@@ -1585,14 +1604,19 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     std::fs::rename(&home, &moved).unwrap();
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("data"), b"x").unwrap();
-    let store = temp.writer(&budget, &Default::default()).unwrap();
+    let store = temp.writer(&quota, &Default::default()).unwrap();
     store.remember(|space| space.retry.1 = 1);
-    let changes = ChangeSet::new(store.view().unwrap(), &budget).unwrap();
+    let changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     store.commit(changes).unwrap();
     let bytes = store.publish(temp, &home.join("copy")).unwrap();
     let copy = moved.join("copy");
     assert_eq!(bytes, std::fs::metadata(copy.join("data")).unwrap().len());
-    assert_eq!(super::Space::read(&copy).retry.1, 1);
+    assert_eq!(
+        super::Space::read(&std::fs::File::open(&copy).unwrap())
+            .retry
+            .1,
+        1
+    );
     assert_eq!(
         (names(&other), std::fs::read(other.join("data")).unwrap()),
         (vec!["data".into()], b"x".to_vec())
@@ -1609,9 +1633,9 @@ fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
     // A store whose data file is a link to another folder is written there, as it always was.
     std::fs::File::create(elsewhere.join("data")).unwrap();
     symlink(elsewhere.join("data"), home.join("data")).unwrap();
-    let (store, budget) = opened(&home);
+    let (store, quota) = opened(&home);
     store
-        .commit(ChangeSet::new(store.view().unwrap(), &budget).unwrap())
+        .commit(ChangeSet::new(store.view().unwrap(), &quota).unwrap())
         .unwrap();
     store.close().unwrap();
     assert!(std::fs::metadata(elsewhere.join("data")).unwrap().len() > 0);
@@ -1628,6 +1652,35 @@ fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
         around.join(made.unwrap()).join("data"),
     )
     .unwrap();
-    assert!(temp.writer(&budget, &Default::default()).is_err());
+    assert!(temp.writer(&quota, &Default::default()).is_err());
     assert_eq!(std::fs::metadata(around.join("target")).unwrap().len(), 0);
+}
+
+#[test]
+fn a_damaged_row_in_work_is_refused_and_never_read_on() {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut lease = quota.lease(0, "query").expect("a lease");
+    let mut good = 7_u64.to_be_bytes().to_vec();
+    let values = [Value::Int64(1), Value::Text("two".into())];
+    values
+        .iter()
+        .for_each(|value| super::record::put_value(&mut good, value));
+    let read = super::perishable::row(&good, 2, &mut lease).unwrap();
+    assert_eq!(read, Some((values.to_vec(), 7)));
+    // A header cut short, a row cut between its cells or inside one, and a cell of no kind,
+    // are no row.
+    let mut first = 7_u64.to_be_bytes().to_vec();
+    super::record::put_value(&mut first, &values[0]);
+    let cut = &good[..good.len() - 1];
+    for damaged in [
+        &good[..5],
+        &first,
+        cut,
+        &[good.as_slice(), &[0xff]].concat(),
+    ] {
+        assert_eq!(
+            super::perishable::row(damaged, 2, &mut lease).unwrap(),
+            None
+        );
+    }
 }

@@ -153,7 +153,7 @@ fn an_update_of_another_column_leaves_a_large_value_where_it_is() {
 fn fits(outcome: contextdb::Result<contextdb::QueryResult>, what: &str) -> contextdb::QueryResult {
     match outcome {
         Ok(result) => result,
-        Err(Error::MemoryBudgetExceeded {
+        Err(Error::MemoryLimitExceeded {
             operation,
             requested_bytes,
             available_bytes,
@@ -226,7 +226,7 @@ fn an_update_and_a_delete_hold_one_batch_beside_what_they_stage() {
         .unwrap();
     assert!(matches!(
         db.execute("UPDATE small SET n = n + 1", &params! {}),
-        Err(contextdb::Error::MemoryBudgetExceeded { .. })
+        Err(contextdb::Error::MemoryLimitExceeded { .. })
     ));
     db.set_memory_limit(ROOMY as u64).unwrap();
     assert_eq!(support::rows(&db, "SELECT * FROM small ORDER BY id"), saved);

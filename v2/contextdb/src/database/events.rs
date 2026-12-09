@@ -25,7 +25,7 @@ impl<A> Database<A> {
     {
         let open = self.opened()?;
         let (_, catalog) = open.newest()?;
-        let given = (&*catalog, &open.budget);
+        let given = (&*catalog, &open.quota);
         let generation =
             (open.deliveries).register(given, name, &self.inner.reader, principal, deliver)?;
         open.signal.wake();
@@ -108,7 +108,7 @@ fn audit(
     from: u64,
     keep: &dyn Fn(i64, &crate::TriggerAuditEntry) -> bool,
 ) -> Result<crate::Owned<Vec<crate::TriggerAuditEntry>>> {
-    let mut held = open.budget.reserve(0, "trigger audit answer")?;
+    let mut held = open.quota.lease(0, "trigger audit answer")?;
     let mut answer = Vec::new();
     let from = [&[AUDIT][..], &from.to_be_bytes()].concat();
     let span = (Included(&from[..]), Excluded(&[AUDIT + 1][..]));

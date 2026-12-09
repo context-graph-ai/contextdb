@@ -420,11 +420,11 @@ fn each_way_a_request_fails_has_its_kind() {
         };
         let error = request_owner(&folder, NAMESPACE, bytes, &limits).unwrap_err();
         assert!(
-            matches!(error, contextdb::Error::MemoryBudgetExceeded { requested_bytes, available_bytes: 0, budget_limit_bytes, .. } if requested_bytes > 0 && budget_limit_bytes > 0),
+            matches!(error, contextdb::Error::MemoryLimitExceeded { requested_bytes, available_bytes: 0, limit_bytes, .. } if requested_bytes > 0 && limit_bytes > 0),
             "{error:?}"
         );
     }
-    // Registering a cancellation listener is refused by the channel's budget, by name, before the
+    // Registering a cancellation listener is refused by the channel's quota, by name, before the
     // listener is stored; dropping listeners gives their storage back.
     writer.ask("snug", "ready");
     assert_eq!(request(&folder, b"answer").unwrap(), vec![255; 64]);

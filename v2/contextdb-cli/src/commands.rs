@@ -94,7 +94,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
             let mut options = DatabaseOpenOptions::default();
             options.maintenance = Maintenance::Caller;
             options.memory_limit = args.memory_limit;
-            options.disk_limit = args.disk_limit.map(|n| n as u64);
+            options.disk_limit = args.disk_limit;
             options.create = if matches!(command, Command::Reset { .. }) {
                 Create::Fresh
             } else {

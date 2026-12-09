@@ -23,10 +23,10 @@ use super::seal::seal;
 use super::slot::{Screen, distance, slot_len, write_slot};
 use super::train::{Mean, Round, first_centroids, groups_for, nearest, product, sampled};
 use super::unindexed::track_unindexed;
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::store::{Cell, ChangeSet, Key, Read, Store, VectorId, VectorRecord, View};
-use crate::types::{Error, Value};
+use crate::types::{Ceiling, Error, Value};
 use crate::{Database, DatabaseOpenOptions, Maintenance, StorageBackend, WrapStorage};
 
 /// A fixed scatter of numbers: a xorshift that starts from a seed.
@@ -238,17 +238,17 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
 const COLUMN: VectorId = VectorId(3);
 
 /// An empty store in a folder of its own.
-fn a_store(test: &str) -> (PathBuf, Store, Budget) {
+fn a_store(test: &str) -> (PathBuf, Store, Quota) {
     let folder = fresh(test);
-    let budget = Budget::new(None).expect("a budget");
-    let store = Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default())
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
         .expect("open a fresh store");
-    (folder, store, budget)
+    (folder, store, quota)
 }
 
 /// Commits one record of the vector part and returns the store as of that commit.
-fn put(store: &Store, budget: &Budget, record: VectorRecord<'_>, value: Vec<u8>) -> View {
-    let mut changes = ChangeSet::new(store.view().expect("a view"), budget).expect("begin");
+fn put(store: &Store, quota: &Quota, record: VectorRecord<'_>, value: Vec<u8>) -> View {
+    let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
     changes.put_vector(record, value).expect("stage");
     store.commit(changes).expect("commit");
     store.view().expect("the newest commit")
@@ -363,8 +363,8 @@ fn centroids_read_back_in_records_of_a_block() {
     let all: Vec<f32> = (0..u64::from(GROUPS))
         .flat_map(|group| unit(&vector(group, DIMENSION)))
         .collect();
-    let (folder, store, budget) = a_store("centroids");
-    let mut changes = ChangeSet::new(store.view().expect("a view"), &budget).expect("begin");
+    let (folder, store, quota) = a_store("centroids");
+    let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
     put_centroids(&mut changes, COLUMN, 9, DIMENSION, &all).expect("stage the centroids");
     store.commit(changes).expect("commit");
 
@@ -382,7 +382,7 @@ fn centroids_read_back_in_records_of_a_block() {
     .expect("read the records");
     assert_eq!(records, [(0, 4095 * 64), (1, 905 * 64)]);
 
-    let mut held = budget.reserve(0, "query").expect("a reservation");
+    let mut held = quota.lease(0, "query").expect("a lease");
     let read = centroids(&view, COLUMN, 9, GROUPS, DIMENSION, &mut held).expect("read centroids");
     assert!(read == all, "the centroids read back");
     assert_eq!(held.bytes(), 4 * DIMENSION as u64 * u64::from(GROUPS));
@@ -447,8 +447,8 @@ fn the_first_centroids_are_the_same_for_the_same_numbers() {
 #[test]
 fn a_round_moves_each_centroid_to_its_slots() {
     const DIMENSION: usize = 4;
-    let budget = Budget::new(None).expect("a budget");
-    let mut held = budget.reserve(0, "maintenance").expect("a reservation");
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut held = quota.lease(0, "maintenance").expect("a lease");
     let mut found = vec![
         1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0_f32,
     ];
@@ -741,9 +741,9 @@ fn vectors_for_damage(test: &str, count: u64) -> (PathBuf, Database) {
 fn advance_to(folder: &Path, mut db: Database, reached: Reached) -> Database {
     for cycle in 1..=40 {
         db.run_maintenance_cycle().expect("a maintenance cycle");
-        let (store, budget, column, entry) = beneath(folder, db);
+        let (store, quota, column, entry) = beneath(folder, db);
         let view = store.view().expect("the newest commit");
-        let held = &mut budget.reserve(0, "query").expect("a reservation");
+        let held = &mut quota.lease(0, "query").expect("a lease");
         let build = Build::read(&view, column, entry.number, BUILT, held).expect("read the build");
         let now = reached(&entry, build.map(|build| build.phase));
         drop((view, store));
@@ -765,11 +765,11 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
         for _ in 0..20 {
             db.run_maintenance_cycle().expect("finish the build");
         }
-        let (store, budget, column, entry) = beneath(&folder, db);
+        let (store, quota, column, entry) = beneath(&folder, db);
         let view = store.view().expect("a view");
         let g = entry.ivf.expect("an IVF");
         assert_eq!((g.blocks, g.slots), (1, last));
-        let held = &mut budget.reserve(0, "query").expect("a reservation");
+        let held = &mut quota.lease(0, "query").expect("a lease");
         let centroids =
             centroids(&view, column, g.number, g.groups, BUILT, held).expect("centroids");
         let shape = Ivf::read(&view, column, g, held).expect("group boundaries");
@@ -841,12 +841,12 @@ fn damaged(
 ) -> Database {
     // So that the check's word on the damaged store is the damage's, not a store it never passes.
     db.verify().expect("the check passes the sound built store");
-    let (store, budget, column, _) = beneath(folder, db);
+    let (store, quota, column, _) = beneath(folder, db);
     let view = store.view().expect("the newest commit");
     let (record, mut value) = first_record(&view, from(column));
     damage(&mut value);
     drop(view);
-    put(&store, &budget, record, value);
+    put(&store, &quota, record, value);
     drop(store);
     opened(folder)
 }
@@ -860,30 +860,25 @@ fn ten(db: &Database, mode: &str) -> crate::types::Result<Vec<Value>> {
     Ok(result.rows().iter().map(|row| row[0].clone()).collect())
 }
 
-/// Closes the store and opens it as these tests write to it: the store, its budget, the
+/// Closes the store and opens it as these tests write to it: the store, its quota, the
 /// column of `docs.v` and the entry of its one partition.
-fn beneath(folder: &Path, db: Database) -> (Store, Budget, VectorId, Partition) {
+fn beneath(folder: &Path, db: Database) -> (Store, Quota, VectorId, Partition) {
     db.close().expect("close");
-    let budget = Budget::new(None).expect("a budget");
-    let store = Store::open_for_writing(folder, &budget, &DatabaseOpenOptions::default())
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
         .expect("open the store");
     let view = store.view().expect("the newest commit");
-    let catalog = Catalog::load(&view, &budget).expect("the tables");
+    let catalog = Catalog::load(&view, &quota).expect("the tables");
     let declared = &catalog.table("docs").expect("the table").vectors[0];
     let column = declared.id;
     let none = Key::from_values(&[], &[]).expect("the key of no values");
     let entry = partition(&view, declared, &none).expect("read the partition");
     drop(view);
-    (store, budget, column, entry.expect("the one partition"))
+    (store, quota, column, entry.expect("the one partition"))
 }
 
 /// The build the one partition of a store is making, read as [`beneath`] opens the store.
-fn build_under_way(
-    store: &Store,
-    column: VectorId,
-    entry: &Partition,
-    held: &mut Reservation,
-) -> Build {
+fn build_under_way(store: &Store, column: VectorId, entry: &Partition, held: &mut Lease) -> Build {
     let view = store.view().expect("the newest commit");
     let build = Build::read(&view, column, entry.number, BUILT, held).expect("read the build");
     build.expect("a build under way")
@@ -960,11 +955,11 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         }
         // Every kind of record the column may keep, and how many of each it keeps at a moment.
         let counts = |folder: &Path| -> Vec<usize> {
-            let budget = Budget::new(None).expect("a budget");
-            let store = Store::open_for_writing(folder, &budget, &DatabaseOpenOptions::default())
+            let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+            let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
                 .expect("open the store");
             let view = store.view().expect("the newest commit");
-            let catalog = Catalog::load(&view, &budget).expect("the tables");
+            let catalog = Catalog::load(&view, &quota).expect("the tables");
             let column = catalog.table("docs").expect("the table").vectors[0].id;
             let none = Key::from_values(&[], &[]).expect("the key of no values");
             let kinds = [
@@ -1099,10 +1094,10 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
         "durable ids"
     );
     insert_gathered(&db, 2001..=2400);
-    let (store, budget, column, entry) = beneath(&folder, db);
+    let (store, quota, column, entry) = beneath(&folder, db);
     let ivf = entry.ivf.unwrap();
     assert!(ivf.groups > 1);
-    let held = &mut budget.reserve(0, "query").expect("a reservation");
+    let held = &mut quota.lease(0, "query").expect("a lease");
     Ivf::read(&store.view().unwrap(), column, ivf, held).unwrap();
     assert_eq!(
         ivf.slots + entry.slots + u64::from(entry.unindexed),
@@ -1124,10 +1119,10 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
         std::fs::write(folder.join("data"), &saved).unwrap();
         if !io_failure {
             let store =
-                Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default()).unwrap();
+                Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default()).unwrap();
             let mut bad = centroids.clone();
             bad[..4].copy_from_slice(&f32::NAN.to_le_bytes());
-            put(&store, &budget, record, bad);
+            put(&store, &quota, record, bad);
         }
         let mut db = Database::open_with_options(&folder, options()).unwrap();
         let answer = ten(&db, "EXACT").unwrap();
@@ -1141,8 +1136,8 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
             db.run_maintenance_cycle().unwrap();
         } else {
             db.run_maintenance_cycle().unwrap();
-            let (store, budget, column, entry) = beneath(&folder, db);
-            let held = &mut budget.reserve(0, "query").expect("a reservation");
+            let (store, quota, column, entry) = beneath(&folder, db);
+            let held = &mut quota.lease(0, "query").expect("a lease");
             let build = build_under_way(&store, column, &entry, held);
             assert!(matches!(build.phase, Phase::Train { round: 0 }) && !build.reusing);
             drop(store);
@@ -1244,33 +1239,33 @@ fn damage_stores() -> HashMap<&'static str, Vec<u8>> {
 }
 
 /// Runs a step, checking that a refusal leaves no staged records or memory charge.
-fn staged(store: &Store, budget: &Budget, stage: StageWith) -> crate::types::Result<()> {
+fn staged(store: &Store, quota: &Quota, stage: StageWith) -> crate::types::Result<()> {
     let view = store.view().expect("the newest commit");
-    let mut changes = ChangeSet::new(view.clone(), budget).expect("a change set");
-    let counted = budget.used();
+    let mut changes = ChangeSet::new(view.clone(), quota).expect("a change set");
+    let counted = quota.used();
     let given =
-        Catalog::load(&view, budget).and_then(|catalog| stage(&mut changes, &catalog, budget));
+        Catalog::load(&view, quota).and_then(|catalog| stage(&mut changes, &catalog, quota));
     assert!(
         given.is_ok() || changes.is_empty(),
         "the refusal left records staged"
     );
     // A refusal before any write holds nothing; after its first write this transaction
     // retains exactly the drain workspace, including when its staged records rewind.
-    let held = budget.used() - counted;
+    let held = quota.used() - counted;
     assert!(
         given.is_ok() || [0, crate::store::DRAIN_BYTES as u64].contains(&held),
         "memory counted after the refusal beyond the transaction's drain workspace"
     );
     drop(changes);
     assert_eq!(
-        budget.used(),
+        quota.used(),
         counted,
         "abort releases the transaction's workspace"
     );
     given
 }
 
-type StageWith<'a> = &'a dyn Fn(&mut ChangeSet, &Catalog, &Budget) -> crate::types::Result<()>;
+type StageWith<'a> = &'a dyn Fn(&mut ChangeSet, &Catalog, &Quota) -> crate::types::Result<()>;
 
 type Paths = Vec<(&'static str, crate::types::Result<()>)>;
 
@@ -1291,13 +1286,12 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
         std::fs::create_dir(&folder).expect("a case's folder");
         std::fs::write(folder.join("data"), &saved[state]).expect("copy the sound state");
     }
-    let budget = Budget::new(None).expect("a budget");
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store =
-        Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default()).expect("open");
+        Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default()).expect("open");
     let view = store.view().expect("the newest commit");
-    let catalog = Catalog::load(&view, &budget).expect("tables");
-    let cycle: StageWith =
-        &|changes, catalog, budget| seal(changes, catalog, budget, 4096).map(drop);
+    let catalog = Catalog::load(&view, &quota).expect("tables");
+    let cycle: StageWith = &|changes, catalog, quota| seal(changes, catalog, quota, 4096).map(drop);
     let given = match damage {
         Damage::Tuple => {
             let declared = &catalog.table("docs").unwrap().vectors[0];
@@ -1305,7 +1299,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
             let extra = key(1);
             let p = partition(&view, declared, &empty).unwrap().unwrap();
             let record = VectorRecord::Partition(declared.id, &extra);
-            put(&store, &budget, record, p.encode());
+            put(&store, &quota, record, p.encode());
             vec![]
         }
         Damage::Alone(kind, bytes) => {
@@ -1318,10 +1312,10 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                 Kind::Build => VectorRecord::Build(COLUMN, number),
             };
             if !bytes.is_empty() {
-                put(&store, &budget, record, bytes);
+                put(&store, &quota, record, bytes);
             }
             let view = store.view().expect("the newest commit");
-            let held = &mut budget.reserve(0, "query").expect("a reservation");
+            let held = &mut quota.lease(0, "query").expect("a lease");
             let declared = crate::schema::VectorColumn {
                 id: COLUMN,
                 column: "v".into(),
@@ -1346,7 +1340,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
         }
         Damage::NoVector(id) => {
             let table = catalog.table("docs").expect("docs").id;
-            let mut changes = ChangeSet::new(view, &budget).expect("begin");
+            let mut changes = ChangeSet::new(view, &quota).expect("begin");
             let key = Key::from_values(&[Value::Int64(id)], &[]).expect("a key");
             let row = [Value::Int64(id), Value::Null, Value::Null]
                 .map(Cell::Here)
@@ -1377,20 +1371,20 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                 panic!("one VECTOR entry for `v`")
             };
             record[at + 4] = column;
-            let mut changes = ChangeSet::new(view, &budget).expect("a change set");
+            let mut changes = ChangeSet::new(view, &quota).expect("a change set");
             changes.put_schema("docs", record).expect("stage");
             store.commit(changes).expect("commit the damage");
-            let write: StageWith = &|changes, catalog, budget| {
+            let write: StageWith = &|changes, catalog, quota| {
                 let key = Key::from_values(&[Value::Int64(2)], &[]).expect("a key");
                 let (id, n) = (Value::Int64(2), Value::Int64(20));
                 let row = [id, n, Value::Vector(gathered(2))];
                 changes.put_row(table, key, row.map(Cell::Here).to_vec(), Vec::new(), true)?;
                 let totals = super::Totals::load(changes.base(), catalog)?;
-                track_unindexed(changes, catalog, budget, &totals).map(drop)
+                track_unindexed(changes, catalog, quota, &totals).map(drop)
             };
             vec![
-                ("a write", staged(&store, &budget, write)),
-                ("a cycle", staged(&store, &budget, cycle)),
+                ("a write", staged(&store, &quota, write)),
+                ("a cycle", staged(&store, &quota, cycle)),
             ]
         }
         damage => {
@@ -1408,11 +1402,11 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                     let (record, mut value) = first_record(&view, from(column));
                     check_only |= matches!(record, VectorRecord::Mean(..));
                     change(&mut value);
-                    put(&store, &budget, record, value);
+                    put(&store, &quota, record, value);
                 }
                 Damage::Place(_, from, place) => {
                     let (record, value) = first_record(&view, from(column));
-                    let mut changes = ChangeSet::new(store.view().unwrap(), &budget).unwrap();
+                    let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
                     changes.delete_vector(record).unwrap();
                     if let VectorRecord::Block(v, n, at) = record {
                         changes
@@ -1432,7 +1426,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                     store.commit(changes).unwrap();
                 }
                 Damage::Building(_, change) => {
-                    let held = &mut budget.reserve(0, "query").expect("a reservation");
+                    let held = &mut quota.lease(0, "query").expect("a lease");
                     let original = if state == Some("built") {
                         a_build(Phase::Train { round: 0 })
                     } else {
@@ -1442,7 +1436,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                     check_only |= Some(build.number) != entry.building.map(|(number, _)| number);
                     put(
                         &store,
-                        &budget,
+                        &quota,
                         VectorRecord::Build(column, entry.number),
                         build.encode(),
                     );
@@ -1450,7 +1444,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                 Damage::Left(_, bytes) => {
                     let key = Key::from_values(&[Value::Int64(1)], &[]).expect("the stale row");
                     let record = VectorRecord::Left(column, entry.number, &key);
-                    put(&store, &budget, record, vec![0; bytes]);
+                    put(&store, &quota, record, vec![0; bytes]);
                 }
                 _ => unreachable!(),
             };
@@ -1705,12 +1699,12 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     assert!(failures.is_empty(), "{failures:#?}");
 
     // A mean as it is put reads back.
-    let (folder, store, budget) = a_store("mean");
-    let mut changes = ChangeSet::new(store.view().expect("a view"), &budget).expect("begin");
+    let (folder, store, quota) = a_store("mean");
+    let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
     let sum = vector(77, 16).iter().map(|n| 2.0 * f64::from(*n)).collect();
     put_mean(&mut changes, COLUMN, 7, &(2, sum)).expect("stage the mean");
     store.commit(changes).expect("commit");
-    let held = &mut budget.reserve(0, "query").expect("a reservation");
+    let held = &mut quota.lease(0, "query").expect("a lease");
     let read = mean(&store.view().expect("a view"), COLUMN, 7, 16, held);
     assert_eq!(read.expect("read the mean"), vector(77, 16));
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
@@ -1749,7 +1743,7 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
     run(&db, "DELETE FROM docs WHERE id = $id", 7, 0);
     run(&db, "INSERT INTO docs (id, v) VALUES ($id, $v)", 7, 9_999);
     db.run_maintenance_cycle().expect("seal row 7 again");
-    let (store, budget, column, entry) = beneath(&folder, db);
+    let (store, quota, column, entry) = beneath(&folder, db);
     let g = entry.ivf.expect("an IVF");
     assert!(
         g.groups > 1 && g.blocks >= 7 && entry.blocks > entry.first,
@@ -1767,8 +1761,8 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
     }
     db.verify()
         .expect("every slot noted and no erased row kept");
-    let (store, budget2, column2, entry) = beneath(&folder, db);
-    let (view, held) = (store.view().unwrap(), &mut budget2.reserve(0, "q").unwrap());
+    let (store, quota2, column2, entry) = beneath(&folder, db);
+    let (view, held) = (store.view().unwrap(), &mut quota2.lease(0, "q").unwrap());
     let mut sum = Mean::new(WIDE, held).expect("a sum");
     let mut count = 0;
     for at in 0..g.blocks {
@@ -1789,13 +1783,13 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
     let found = mean(&view, column2, g.number, WIDE, held).expect("the mean");
     let wanted = sum.finish();
     assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6));
-    drop((view, store, budget, column));
+    drop((view, store, quota, column));
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
 }
 
 #[test]
 fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
-    let (f, b) = (fresh("work-order"), Budget::new(None).unwrap());
+    let (f, b) = (fresh("work-order"), Quota::new(Ceiling::Unlimited).unwrap());
     let (db, p) = (opened(&f), crate::params! { "v" => gathered(1) });
     let run = |s| drop(db.execute(s, &p).unwrap());
     run("CREATE TABLE d (id INT PRIMARY KEY, c INT NOT NULL, \
@@ -1805,7 +1799,7 @@ fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
     run("INSERT INTO d VALUES (5,1,$v),(6,2,$v),(7,4,$v)");
     db.close().unwrap();
     let s = Store::open_for_writing(&f, &b, &Default::default()).unwrap();
-    let (v, h) = (s.view().unwrap(), &mut b.reserve(0, "q").unwrap());
+    let (v, h) = (s.view().unwrap(), &mut b.lease(0, "q").unwrap());
     let w = unindexed_work(&v, &Catalog::load(&v, &b).unwrap(), h, &Default::default()).unwrap();
     let got: Vec<_> = w.iter().map(|w| &w.tuple).collect();
     assert_eq!(got, [&key(4), &key(1), &key(2)]);

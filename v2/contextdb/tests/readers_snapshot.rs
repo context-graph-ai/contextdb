@@ -39,7 +39,7 @@ fn a_pinned_moment_survives_changes_and_reopen_under_the_handles_memory_cap() {
         before,
         "a refused read allocates nothing"
     );
-    assert!(matches!(refused, Err(Error::MemoryBudgetExceeded { .. })));
+    assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));
     assert_eq!(support::ids(&db, "SELECT id FROM t ORDER BY id"), [4]);
     // One moment, by file or through the writer: a later commit is not seen.
     let seen = |s: &contextdb::ReadSession| {

@@ -503,7 +503,7 @@ fn a_text_longer_than_one_mebibyte_and_a_vector_are_stored_as_they_are() {
     assert_eq!(support::ids(&tight, "SELECT id FROM wide"), [1]);
     let refused = support::refusal(&tight, "SELECT v FROM wide");
     assert!(
-        matches!(refused, Error::MemoryBudgetExceeded { .. }),
+        matches!(refused, Error::MemoryLimitExceeded { .. }),
         "{refused:?}"
     );
 
@@ -590,15 +590,15 @@ fn a_compressed_value_too_large_for_the_limit_is_refused() {
         let mut refusals = Vec::new();
         for _ in 0..3 {
             match answered(&on, "SELECT body FROM notes WHERE id = $id", 1) {
-                Err(Error::MemoryBudgetExceeded {
+                Err(Error::MemoryLimitExceeded {
                     operation,
                     requested_bytes,
                     available_bytes,
-                    budget_limit_bytes,
+                    limit_bytes,
                     ..
                 }) => {
                     assert_eq!(operation, "materialize_answer", "{door}");
-                    assert_eq!(budget_limit_bytes, limit as u64, "{door}");
+                    assert_eq!(limit_bytes, limit as u64, "{door}");
                     refusals.push((requested_bytes, available_bytes));
                 }
                 Err(other) => panic!("{door}: the select was refused as {other:?}"),
@@ -668,7 +668,7 @@ fn a_compressed_value_too_large_for_the_limit_is_refused() {
 fn a_commit_with_no_room_to_compress_is_written_plain() {
     const LEN: usize = LONGEST_COMPRESSED;
     // What the compressor works in for a value of LEN bytes: 20 bytes more than 1.1 times
-    // the value. The commit asks the budget for it and, refused, writes the value as it is.
+    // the value. The commit asks the memory limit for room and, refused, writes the value as it is.
     const BUFFER: usize = LEN + LEN / 10 + 20;
     // One encoded copy fits beside the freed-page workspace, but the compressor's second
     // buffer does not. The encoded row has its count, scalar id and text header.
@@ -705,7 +705,7 @@ fn a_commit_with_no_room_to_compress_is_written_plain() {
     assert!(
         length > LEN as u64,
         "the data file is {length} bytes long: too short to hold a text of {LEN} bytes as it \
-         is, so it was compressed in a buffer the budget had no room for"
+         is, so it was compressed in a buffer the limit had no room for"
     );
     // Read under 512 MiB; the store remembers its declared limit for the next writer.
     let reader = support::open_reader(&folder, None);

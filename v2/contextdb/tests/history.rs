@@ -350,7 +350,7 @@ fn row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_ve
     assert!(
         matches!(
             reader.row_versions("plain", &[Value::Int64(1)], 1001),
-            Err(contextdb::Error::MemoryBudgetExceeded { .. })
+            Err(contextdb::Error::MemoryLimitExceeded { .. })
         ),
         "versions past the reader's memory are refused"
     );

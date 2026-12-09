@@ -195,7 +195,7 @@ fn statement_work_totals_include_hidden_reads_and_vector_distances() {
     assert_eq!(write, (3, 3), "a write counts its subquery's vectors");
 }
 
-// A cold 8 MiB cache at both sizes; raising the statement budget leaves that cache unchanged.
+// A cold 8 MiB cache at both sizes; raising the statement's work limit leaves that cache unchanged.
 fn read_fixture(
     name: &str,
     rows: i64,
@@ -398,7 +398,8 @@ fn removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind() {
 
 #[test]
 fn membership_preserves_truth_and_in_memory_index_work() {
-    let db = support::open(&support::folder("stored-membership-index"));
+    let folder = support::folder("stored-membership-index");
+    let db = support::open(&folder);
     let run = |sql: &str| support::run(&db, sql);
     run("CREATE TABLE source(id INTEGER PRIMARY KEY, u UUID, spelling TEXT)");
     run("CREATE TABLE target(id INTEGER PRIMARY KEY, k INTEGER, label TEXT, u UUID)");
@@ -410,8 +411,9 @@ fn membership_preserves_truth_and_in_memory_index_work() {
         run(ddl);
     }
     let spelling = "550e8400-e29b-41d4-a716-446655440001";
-    // A list of 32-byte values leaves memory for the store past 8,192 of them (a quarter of the
-    // 1 MiB part, kept beside three planning copies): 10,000 ids are a stored list.
+    // A list of 32-byte values goes to a store in `work/` once it and its three planning copies
+    // hold 768 KiB, 6,144 of them, and memory runs short: 10,000 ids under 3 MiB of room are a
+    // stored list, and `data` does not grow for it.
     assert_eq!(
         size_of::<contextdb::Value>(),
         32,
@@ -437,6 +439,8 @@ fn membership_preserves_truth_and_in_memory_index_work() {
             .collect::<Vec<_>>()
             .join(",");
         run(&format!("INSERT INTO target VALUES {rows}"));
+        let room = support::used(&db) + (3 << 20);
+        db.set_memory_limit(room as u64).unwrap();
         for (condition, oracle) in [
             ("id IN(SELECT id FROM source)", "id>0 AND id<3"),
             ("k IN(SELECT id FROM source LIMIT 2) AND id>0", "id=1"),
@@ -454,6 +458,10 @@ fn membership_preserves_truth_and_in_memory_index_work() {
             );
             let selected = format!("SELECT id FROM target WHERE {oracle}");
             let expected = query(&selected).rows().len();
+            let data = support::data_file(&folder);
+            let read = query(&format!("SELECT id FROM target WHERE {condition}"));
+            assert_eq!(read.rows().len(), expected, "{condition}");
+            assert_eq!(support::data_file(&folder), data, "{condition}");
             let result = query(&format!("DELETE FROM target WHERE {condition}"));
             assert_eq!(result.rows_affected(), expected as u64, "{condition}");
             if condition.contains("LIMIT 2") {
@@ -463,6 +471,8 @@ fn membership_preserves_truth_and_in_memory_index_work() {
             }
             run("DELETE FROM target WHERE id<3");
         }
+        db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
+            .unwrap();
     }
 }
 

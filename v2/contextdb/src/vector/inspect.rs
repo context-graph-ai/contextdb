@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::build::{self, Build, Phase};
 use super::directory::Partition;
 use super::ivf::{Ivf, LEVELS};
-use crate::memory::Reservation as Held;
+use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
 use crate::types::{Error, Result, Value};
@@ -25,8 +25,9 @@ pub(crate) enum State {
     /// A build is under way and its last step was refused for memory.
     Stalled,
     /// Its last seal or build step was refused for disk room, as the store folder's `space`
-    /// file says while the partition stays as it was then.
-    Full,
+    /// file says while the partition stays as it was then: true when the disk was full, false
+    /// when the folder was at its limit.
+    Full(bool),
 }
 
 /// One partition as its records describe it.
@@ -76,7 +77,7 @@ pub(crate) fn partitions(
     most: Option<u64>,
     held: &mut Held,
 ) -> Result<Vec<Inspected>> {
-    let full = crate::store::Space::read(read.committed().folder()).full;
+    let full = read.committed().space().full;
     let full: Vec<_> = full.into_iter().filter(|f| f.0 == column.id).collect();
     let mut entries = Vec::new();
     build::entries(read, column, None, &mut |tuple, partition| {
@@ -114,7 +115,7 @@ fn inspected(
     tuple: Key,
     p: &Partition,
     held: &mut Held,
-    full: &[(crate::store::VectorId, u32, u64)],
+    full: &[(crate::store::VectorId, u32, u64, bool)],
 ) -> Result<Inspected> {
     let pending = u64::from(p.unindexed);
     let grouped = p.ivf.map_or(0, |ivf| ivf.slots);
@@ -137,9 +138,9 @@ fn inspected(
     }
     let build = Build::read(read, column.id, p.number, n as usize, held)?;
     let stamp = stamped(p, build.as_ref());
-    let refused = full.iter().any(|f| f.1 == p.number && f.2 == stamp);
+    let refused = full.iter().find(|f| f.1 == p.number && f.2 == stamp);
     let (state, total, done, needing) = match build {
-        _ if refused => (State::Full, slots, 0, 0),
+        _ if refused.is_some() => (State::Full(refused.is_some_and(|f| f.3)), slots, 0, 0),
         Some(build) => {
             let state = if build.needing > 0 {
                 State::Stalled
@@ -291,7 +292,7 @@ pub(crate) fn verify_record(
     owners: &Owners,
     record: VectorRecord<'_>,
     bytes: &[u8],
-    cover: &mut crate::memory::Passing,
+    cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
     use super::{directory, directory::kept, pack};
     use VectorRecord::*;

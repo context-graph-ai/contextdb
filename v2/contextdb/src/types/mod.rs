@@ -225,8 +225,9 @@ pub use error::Error;
 mod format;
 pub(crate) use format::RELEASE;
 pub use format::{FormatRefusal, StoreFormat};
-mod memory;
-pub use memory::MemoryLimit;
+mod limit;
+pub(crate) use limit::{Ceiling, GIB, KIB, MIB};
+pub use limit::{DiskLimit, MemoryLimit};
 
 #[cfg(test)]
 mod tests;

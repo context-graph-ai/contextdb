@@ -451,3 +451,151 @@ impl EntryShape {
         Ok(Entry { key: Key(key), cut })
     }
 }
+
+/// Writes `values` to `out` in bytes that compare as `sort_order` compares them, each turned
+/// where `descending` says so; false for a vector holding NaN, whose order no bytes give. Each is
+/// a kind byte, in the order `sort_order` gives values that do not compare (BOOL, numbers, JSON,
+/// TEXT, TIMESTAMP, TXID, UUID, VECTOR, NULL), then a form no other form begins with; 1 and 1.0
+/// are the same bytes. A text read as a UUID, TIMESTAMP or VECTOR has no bytes that agree.
+pub(crate) fn working<'v>(
+    out: &mut Vec<u8>,
+    values: impl IntoIterator<Item = &'v Value>,
+    descending: &[bool],
+) -> bool {
+    for (at, value) in values.into_iter().enumerate() {
+        let start = out.len();
+        match value {
+            Value::Null => out.push(0xFE),
+            Value::Bool(flag) => out.extend([1, u8::from(*flag)]),
+            Value::Int64(whole) => number(out, i128::from(*whole), *whole as f64),
+            Value::Float64(real) => number(out, 0, *real),
+            Value::Json(json) => (out.push(3), json_form(out, json)).1,
+            Value::Text(text) => (out.push(4), text_form(out, text)).1,
+            Value::Timestamp(millis) => out.extend([5].into_iter().chain(signed(*millis))),
+            Value::TxId(id) => out.extend([6].into_iter().chain(id.0.to_be_bytes())),
+            Value::Uuid(id) => out.extend([7].into_iter().chain(*id.as_bytes())),
+            Value::Vector(numbers) if numbers.iter().any(|n| n.is_nan()) => return false,
+            Value::Vector(numbers) => {
+                out.push(8);
+                for n in numbers {
+                    // As `real` orders reals; adding zero makes the two zeros one.
+                    let bits = (n + 0.0).to_bits();
+                    let bits = if bits >> 31 == 1 {
+                        !bits
+                    } else {
+                        bits ^ 1 << 31
+                    };
+                    out.extend([1].into_iter().chain(bits.to_be_bytes()));
+                }
+                out.push(0);
+            }
+        }
+        if descending.get(at) == Some(&true) {
+            out[start..].iter_mut().for_each(|byte| *byte = !*byte);
+        }
+    }
+    true
+}
+
+/// The bytes [`working`] writes for `values`, and those of the lists it puts the pairs of JSON
+/// objects in order in while it writes them, freed once it has: what a caller charges first.
+pub(crate) fn working_len<'v>(values: impl IntoIterator<Item = &'v Value>) -> [usize; 2] {
+    let mut pairs = 0;
+    let mut len = |value: &Value| match value {
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::Int64(_) | Value::Float64(_) => 11,
+        Value::Json(json) => 1 + json_len(json, &mut pairs),
+        Value::Text(text) => 1 + text_len(text),
+        Value::Timestamp(_) | Value::TxId(_) => 9,
+        Value::Uuid(_) => 17,
+        Value::Vector(numbers) => 2 + 5 * numbers.len(),
+    };
+    let form = values.into_iter().map(&mut len).sum();
+    [form, pairs * size_of::<(&String, &serde_json::Value)>()]
+}
+
+fn text_len(text: &str) -> usize {
+    text.len() + text.bytes().filter(|b| *b == 0).count() + 2
+}
+
+fn json_len(json: &serde_json::Value, pairs: &mut usize) -> usize {
+    use serde_json::Value as Json;
+    match json {
+        Json::Null => 1,
+        Json::String(text) => 1 + text_len(text),
+        Json::Number(_) => 28,
+        Json::Bool(_) => 2,
+        Json::Array(items) => 9 + items.iter().map(|i| json_len(i, pairs)).sum::<usize>(),
+        Json::Object(map) => {
+            *pairs += map.len();
+            9 + map
+                .iter()
+                .map(|p| text_len(p.0) + json_len(p.1, pairs))
+                .sum::<usize>()
+        }
+    }
+}
+
+/// A number: the nearest real not above it, then what is left over, under 1,024 for a whole
+/// number of 64 bits. `whole` is the number when it is whole and not 0, and 0 otherwise.
+fn number(out: &mut Vec<u8>, whole: i128, real: f64) {
+    let below = match whole != 0 && real as i128 > whole {
+        true => real.next_down(),
+        false => real,
+    };
+    let left = if whole == 0 { 0 } else { whole - below as i128 };
+    out.push(2);
+    out.extend(
+        self::real(below)
+            .into_iter()
+            .chain((left as u16).to_be_bytes()),
+    );
+}
+
+/// A text whole, as an index key writes one that is not cut.
+fn text_form(out: &mut Vec<u8>, text: &str) {
+    for (n, part) in text.as_bytes().split(|b| *b == 0).enumerate() {
+        out.extend_from_slice(if n == 0 { &[] } else { &[0, 0xFF] });
+        out.extend_from_slice(part);
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+/// A JSON value as Postgres orders `jsonb`: null, string, number, boolean, array, object. An
+/// array is its count, then item by item; an object its count, then its pairs ordered by the
+/// key's length and then the key, so the order they were written in never shows; a number its
+/// value and then its exact value, which tells apart whole numbers one real cannot.
+fn json_form(out: &mut Vec<u8>, json: &serde_json::Value) {
+    use serde_json::Value as Json;
+    match json {
+        Json::Null => out.push(0),
+        Json::String(text) => (out.push(1), text_form(out, text)).1,
+        Json::Number(n) => {
+            let real = n.as_f64().unwrap_or_default();
+            out.push(2);
+            let whole = n.as_i64();
+            number(
+                out,
+                whole.map_or(0, i128::from),
+                whole.map_or(real, |w| w as f64),
+            );
+            let exact = n.as_i128().unwrap_or(real as i128);
+            out.extend((exact.cast_unsigned() ^ 1 << 127).to_be_bytes());
+        }
+        Json::Bool(flag) => out.extend([3, u8::from(*flag)]),
+        Json::Array(items) => {
+            out.extend([4].into_iter().chain((items.len() as u64).to_be_bytes()));
+            items.iter().for_each(|item| json_form(out, item));
+        }
+        Json::Object(pairs) => {
+            out.extend([5].into_iter().chain((pairs.len() as u64).to_be_bytes()));
+            let mut pairs: Vec<_> = pairs.iter().collect();
+            pairs.sort_unstable_by_key(|(key, _)| (key.len(), *key));
+            for (key, value) in pairs {
+                text_form(out, key);
+                json_form(out, value);
+            }
+        }
+    }
+}

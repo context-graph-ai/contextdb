@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 
 use super::{Given, Rules, pick};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::query::{self, Reader, equal};
 use crate::schema::{Catalog, Reference, Table};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, RowGuard, StagedValues, TableId, View};
@@ -17,10 +17,10 @@ pub(crate) fn stage_retention(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     now: u32,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<()> {
-    let mut held = budget.reserve(0, "retention entries")?;
-    let mut cover = held.passing();
+    let mut held = quota.lease(0, "retention entries")?;
+    let mut cover = held.peak_lease();
     let changed = changes
         .changed_tables()
         .filter_map(|(id, _)| catalog.by_id(id));
@@ -79,16 +79,16 @@ pub(crate) fn check_at_commit(
     changes: &ChangeSet,
     catalog: &Catalog,
     before: Option<&View>,
-    budget: &Budget,
+    quota: &Quota,
     visit: impl FnOnce(
         &mut dyn FnMut((TableId, &Key, Option<StagedValues<'_>>, bool)) -> Result<()>,
     ) -> Result<()>,
 ) -> Result<()> {
     let (params, reader) = (HashMap::new(), Reader::admin());
-    let kept = query::Kept::new(budget.passing("expression evaluation")?);
-    let given = Given::admin(&params, catalog, budget, &reader, &kept);
+    let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
+    let given = Given::admin(&params, catalog, quota, &reader, &kept);
     let base = changes.first();
-    let mut cover = budget.passing("commit row")?;
+    let mut cover = quota.peak_lease("commit row")?;
     // The table the staged rows now walked are of, with the references that name it as their
     // parent, each with its own table.
     let mut of: Option<(Rules, Vec<(&Table, _)>)> = None;
@@ -120,7 +120,7 @@ pub(crate) fn check_at_commit(
         // The values this row was named by until now: when it no longer holds them, no row
         // may name them, unless another row of the table holds them now.
         if let (true, Some(was)) = (named, &there) {
-            let mut loaded = budget.reserve(0, "query_decode")?;
+            let mut loaded = quota.lease(0, "query_decode")?;
             for &(child, reference) in children {
                 let at = reference.parent_columns.iter();
                 let at: Vec<usize> = at.map(|name| table.column(name)).collect::<Result<_>>()?;
@@ -150,7 +150,7 @@ pub(crate) fn check_at_commit(
         let Some((row, left)) = row else {
             return Ok(());
         };
-        let mut loaded = budget.reserve(0, "query")?;
+        let mut loaded = quota.lease(0, "query")?;
         for reference in &table.rules.references {
             let value = |&at: &usize| match left.iter().find(|(slot, _)| *slot == at) {
                 Some((_, beside)) => changes.load(beside, &mut loaded),
@@ -190,7 +190,7 @@ pub(crate) fn check_at_commit(
 pub(crate) fn written(
     changes: &ChangeSet,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     mut each: impl FnMut((TableId, &Key, Option<StagedValues<'_>>, bool)) -> Result<()>,
 ) -> Result<()> {
     let checked = |id| {
@@ -198,9 +198,9 @@ pub(crate) fn written(
         table
             .is_some_and(|t| !t.rules.references.is_empty() || catalog.children(t).next().is_some())
     };
-    let (mut after, mut cover) = (vec![b'N'], budget.passing("commit row")?);
+    let (mut after, mut cover) = (vec![b'N'], quota.peak_lease("commit row")?);
     while let Some((id, key, row)) =
-        changes.next_written(changes, &mut after, &checked, (budget, &mut cover))?
+        changes.next_written(changes, &mut after, &checked, (quota, &mut cover))?
     {
         let row = row.map(|row| super::split(row.cells));
         each((id, &key, row.as_ref().map(|(v, l)| (&v[..], &l[..])), false))?;
@@ -214,16 +214,16 @@ fn same(a: &Value, b: &Value) -> bool {
 }
 
 /// Rejects overtaken inputs before callbacks load their large cells.
-pub(crate) fn check_provenance(changes: &ChangeSet, before: &View, budget: &Budget) -> Result<()> {
+pub(crate) fn check_provenance(changes: &ChangeSet, before: &View, quota: &Quota) -> Result<()> {
     let base = changes.base();
     let mut overtaken = 0;
     for (id, key, row, new_key) in changes.rows_changed() {
-        if !(new_key && row.is_some() || before.same_row(base, id, key, budget, same)?) {
+        if !(new_key && row.is_some() || before.same_row(base, id, key, quota, same)?) {
             overtaken += 1;
         }
     }
     for guard in changes.guards() {
-        overtaken += u64::from(lost(guard, before, base, budget)?);
+        overtaken += u64::from(lost(guard, before, base, quota)?);
     }
     if overtaken > 0 {
         return Err(Error::ConditionalUpdateConflict { count: overtaken });
@@ -235,15 +235,15 @@ pub(crate) fn check_provenance(changes: &ChangeSet, before: &View, budget: &Budg
 /// a value the guard holds. `before` is the moment the guard was asked over and `now` the one
 /// the commit is laid over. A row that is at both moments what it was, whatever its
 /// transaction itself has done to it since, is as its guard found it.
-fn lost(guard: &RowGuard, before: &View, now: &View, budget: &Budget) -> Result<bool> {
-    let mut cover = budget.passing("guard row")?;
-    if before.same_row(now, guard.table, &guard.key, budget, same)? {
+fn lost(guard: &RowGuard, before: &View, now: &View, quota: &Quota) -> Result<bool> {
+    let mut cover = quota.peak_lease("guard row")?;
+    if before.same_row(now, guard.table, &guard.key, quota, same)? {
         return Ok(false);
     }
     let Some(row) = now.row(guard.table, &guard.key, &mut cover)? else {
         return Ok(true);
     };
-    let mut loaded = budget.reserve(0, "query_decode")?;
+    let mut loaded = quota.lease(0, "query_decode")?;
     for (cell, value) in &guard.columns {
         // A position the row has no cell at is a column added after the row was written: the
         // row reads there what it read when the guard was asked.
@@ -266,7 +266,7 @@ fn held(
     row: &Row,
     column: usize,
     read: &dyn Read,
-    loaded: &mut Reservation,
+    loaded: &mut Lease,
 ) -> Result<Value> {
     match table.cell(row, column).into_owned() {
         Cell::Here(value) => Ok(value),
@@ -335,7 +335,7 @@ fn holds(
         examined: None,
         ctx: query::EvalContext::new(&bound, given.now, given.kept),
     };
-    let found = query::rows_for_write(&asked, None, given.catalog, read, given.budget)?;
+    let found = query::rows_for_write(&asked, None, given.catalog, read, given.quota)?;
     Ok(found.is_some())
 }
 

@@ -11,3 +11,7 @@ unnameable_types = "deny"
 # A hash map is walked in a different order in every process, so nothing is built by walking one.
 [workspace.lints.clippy]
 iter_over_hash_type = "deny"
+
+# Keeps redb B-tree work fast in debug tests; contextdb itself stays unoptimized, release is untouched.
+[profile.dev.package.contextdb-redb]
+opt-level = 3

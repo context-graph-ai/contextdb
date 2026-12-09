@@ -1361,15 +1361,9 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
     )
     .ok();
 
-    // A read shell answers the same statement without --write, with all five columns and with
-    // the ceiling of its own session.
-    let columns = [
-        "limit",
-        "used",
-        "available",
-        "startup_ceiling",
-        "ceiling_refresh_failures",
-    ];
+    // A read shell answers the same statement without --write, with all three columns and with
+    // the limit of its own session.
+    let columns = ["limit", "used", "available"];
     let run = run_json(&dir, &store, "SHOW MEMORY_LIMIT;\n").ok();
     assert_eq!(
         documents(&run.stdout)[0]["result"]["columns"],
@@ -1425,7 +1419,7 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
         let error = &refusals[0]["error"];
         assert_eq!(error["class"], "io", "{mode:?}: {error}");
         assert_eq!(
-            error["detail"]["kind"], "memory_budget_exceeded",
+            error["detail"]["kind"], "memory_limit_exceeded",
             "{mode:?}: {error}"
         );
         let said = error["message"].as_str().unwrap();
@@ -1433,7 +1427,7 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
             said.ends_with("; raise it with --memory-limit"),
             "{mode:?}: {said}"
         );
-        for number in ["requested_bytes", "available_bytes", "budget_limit_bytes"] {
+        for number in ["requested_bytes", "available_bytes", "limit_bytes"] {
             assert!(
                 error["detail"][number].is_u64(),
                 "{mode:?}: no {number} in {error}"
@@ -1483,7 +1477,7 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
     let run = shell(&dir, &[arg(&big), "--json", "--write"], statements);
     assert!(
         run.code == Some(1)
-            && run.stderr.contains("memory_budget_exceeded")
+            && run.stderr.contains("memory_limit_exceeded")
             && run.stderr.contains("16777216"),
         "a write shell has the default limits: stdout {} stderr {}",
         run.stdout,
@@ -2018,7 +2012,7 @@ fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
     let said = tight.stderr;
     assert_ne!(tight.code, Some(0), "{said}");
     assert!(
-        said.contains("memory_budget") || said.contains("memory"),
+        said.contains("memory_limit") || said.contains("memory"),
         "{said}"
     );
     assert!(
@@ -2507,10 +2501,37 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
         json!(64 << 20),
         "SHOW reads what SET set"
     );
-    let (before, after) = (&results[0][0]["used"], &results[2][0]["used"]);
+    // The read session shares the writer's statement record, whose lines the writer pays for.
+    let line = 144 + "WITH n AS (SELECT id FROM notes) SELECT id FROM n".len() as u64;
+    let used = |at: usize| {
+        results[at][0]["used"]
+            .as_u64()
+            .expect("SHOW gives used bytes")
+    };
     assert_eq!(
-        after, before,
-        "a WITH is the reader's, not charged to the writer"
+        used(2),
+        used(0) + line,
+        "a WITH leaves only its statement line charged to the writer"
+    );
+    // The WITH is the read session's: under a one-row read limit its two rows are refused,
+    // where the writer would give both.
+    let (dir, store) = folder_with_store("which-session-rows");
+    let input = format!(
+        "{CREATE_NOTES}INSERT INTO notes (id, body) VALUES (1, 'a'), (2, 'b');\n\
+         WITH n AS (SELECT id FROM notes) SELECT id FROM n;\n"
+    );
+    let args = [arg(&store), "--write", "--json", "--read-result-rows", "1"];
+    let run = shell(&dir, &args, input);
+    let refusal = documents(&run.stderr)
+        .into_iter()
+        .find_map(|document| document.get("error").cloned())
+        .unwrap_or_else(|| panic!("the WITH was not refused: {}", run.stdout));
+    let with = "WITH n AS (SELECT id FROM notes) SELECT id FROM n";
+    assert_eq!(
+        (&refusal["detail"]["kind"], &refusal["detail"]["statement"]),
+        (&json!("read_limit_exceeded"), &json!(with)),
+        "the WITH ran on the read session: {}",
+        run.stderr
     );
     assert_eq!(
         results[3].as_array().map(Vec::len),
@@ -2582,8 +2603,9 @@ fn a_statement_with_a_parameter_is_refused_and_a_literal_is_required() {
     );
 }
 
-/// Limits: SET is a write and SHOW a read; a disk limit is shown; SET MEMORY_LIMIT recovers a
-/// session after a memory refusal without erasing the earlier error.
+/// Limits: SET is a write and SHOW a read; a disk limit given at open is the store's and is
+/// remembered, and a limit below the file's size is told as one the file is over; SET
+/// MEMORY_LIMIT recovers a session after a memory refusal without erasing the earlier error.
 #[test]
 fn the_limits_are_set_by_a_writer_shown_by_a_reader_and_recover_a_refused_session() {
     let (dir, store) = folder_with_store("limit-statements");
@@ -2605,17 +2627,41 @@ fn the_limits_are_set_by_a_writer_shown_by_a_reader_and_recover_a_refused_sessio
         "SHOW DISK_LIMIT reads: {}",
         run.stdout
     );
-    let run = shell(
+    let shown = |flags: &[&str]| {
+        let args = [&[arg(&store), "--write", "--json"], flags].concat();
+        let run = shell(&dir, &args, "SHOW DISK_LIMIT;\n").ok();
+        documents(&run.stdout)[0]["result"]["rows"][0]["limit"].clone()
+    };
+    for (flag, limit) in [
+        ("1G", json!(1_073_741_824_u64)),
+        ("unlimited", json!("unlimited")),
+    ] {
+        assert_eq!(
+            shown(&["--disk-limit", flag]),
+            limit,
+            "--disk-limit sets the store's"
+        );
+        assert_eq!(shown(&[]), limit, "the store remembers --disk-limit {flag}");
+    }
+    for set in [
+        "SET DISK_LIMIT '1K';\n",
+        "SHOW /* the limit */ DISK_LIMIT;\n",
+    ] {
+        let run = run_write(&dir, &store, set).ok();
+        assert!(
+            run.stderr.contains("the file is already over this limit"),
+            "{set}: {}",
+            run.stderr
+        );
+    }
+    // A SELECT whose columns are named as a limit's row is no limit: nothing is noted after it.
+    let run = run_read(
         &dir,
-        &[arg(&store), "--write", "--json", "--disk-limit", "1G"],
-        "SHOW DISK_LIMIT;\n",
+        &store,
+        "SELECT 1 AS limit, 2 AS used, 0 AS available;\n",
     )
     .ok();
-    assert_eq!(
-        documents(&run.stdout)[0]["result"]["rows"][0]["limit"],
-        json!(1_073_741_824_u64),
-        "--disk-limit is the session's ceiling"
-    );
+    assert!(!run.stderr.contains("limit"), "{}", run.stderr);
 }
 
 /// A last statement without `;` still runs; an unclosed `/*` fails loudly rather than being dropped.
