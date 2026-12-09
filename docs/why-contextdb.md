@@ -141,8 +141,8 @@ contextdb is designed for agentic memory, not data warehousing:
 - 10K-1M rows per database
 - Sparse graphs with bounded traversal (depth <= 10)
 - Append-heavy writes, small transactions
-- Configurable memory budget via `SET MEMORY_LIMIT` (no hard-coded ceiling)
-- Configurable disk budget for file-backed databases via `SET DISK_LIMIT` / `SHOW DISK_LIMIT` or `--disk-limit`
+- Configurable memory limit via `SET MEMORY_LIMIT` (queries and cursors exceeding session memory spill working rows automatically to `work/` under `DISK_LIMIT`)
+- Configurable disk limit for file-backed stores via `SET DISK_LIMIT` / `SHOW DISK_LIMIT` or `--disk-limit` (covers `data` plus active `work/` spill stores together)
 - See [Architecture](architecture.md#memory-limit-on-edge-devices) for memory-limit behavior on edge devices.
 - Laptops, ARM64 devices (browser and mobile via Rust's WASM target are future directions)
 

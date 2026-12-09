@@ -248,6 +248,10 @@ successful statements do not turn its exit status back into success.
 1. Read the error on stderr; an empty successful result is not a refusal.
 2. After a resource refusal, inspect `SHOW MEMORY_LIMIT` or `SHOW DISK_LIMIT`, then raise that
    limit with `SET MEMORY_LIMIT '10M'` or `SET DISK_LIMIT '1G'` if appropriate for your workload.
+   Note: queries and cursors whose working rows exceed `MEMORY_LIMIT` automatically spill to
+   temporary stores in `<store>/work/`, and `SHOW DISK_LIMIT`'s `used` counts `data` plus active
+   `work/` stores together — so even a spilling read query or cursor can hit `DiskLimitExceeded`
+   and recover once `DISK_LIMIT` is raised.
 3. Retry the refused statement. Independent statements can run before recovery too. The script
    still exits `1` because an earlier statement failed.
 <!-- enforced by: read_cli_journeys_script_continuation::a_refusal_is_distinguishable_from_a_successful_empty_result, read_cli_journeys_script_continuation::a_memory_refusal_is_followed_by_independent_work_and_recovery, read_cli_journeys_script_continuation::a_disk_refusal_is_followed_by_independent_work_and_recovery -->
@@ -316,17 +320,24 @@ from an interactive session, because nobody can act on it once the process is go
   comment text, not a command, and end of input fails loudly rather than silently dropping it.
 - **A meta-command is only a meta-command when no statement is open.** A line starting with `.`
   inside an unfinished statement is that statement's text.
-- **Budgets are SQL, not just flags.** `SET MEMORY_LIMIT '512M'` / `SET DISK_LIMIT '1G'` and their
-  `SHOW` forms. `SET DISK_LIMIT` persists and survives reopen,
-  including on temporary-file stores.
+- **Limits are SQL, not just flags.** `SET MEMORY_LIMIT '512M'` / `SET DISK_LIMIT '1G'` and their
+  `SHOW` forms. `SET DISK_LIMIT` persists and survives reopen, and covers `data` plus active
+  temporary spill stores in `work/` together; spills never take the last tenth of the limit (at
+  most 16 MiB), which is kept for writes. Queries and cursors whose working rows exceed
+  `MEMORY_LIMIT` spill to `work/` and remove those temporary folders automatically on completion;
+  an idle or expired cursor frees its `work/` folder at its next `FETCH`, at `CLOSE`, or when
+  dropped. A `PURGE` empties an open cursor's `work/` data file to 0 bytes at once, and the
+  folder goes at the next `FETCH`, `CLOSE` or drop.
 - **`LIMIT` is required on vector search.** Unbounded `ORDER BY <=>` is rejected. See the
   `vector-search` skill.
-- **Not supported, by design:** `HAVING`, `UNION`/`INTERSECT`/`EXCEPT`, `INSERT ... SELECT`,
-  `WITH RECURSIVE`, subqueries outside `IN`, and aggregates other than `COUNT` and `SUM` (`AVG`,
-  `MIN` and `MAX` each refuse with `plan error: unknown function`). `GROUP BY` works in one form
-  only — `COUNT(*)` grouped by a column list the table declares under `MAINTAIN COUNT` — and every
-  other grouped form is refused. The one window function is `ROW_NUMBER() OVER ([PARTITION BY
-  cols] ORDER BY cols)`; other window forms are refused by name. Full list:
+- **Not supported in v1 (`crates/`), by design:** `HAVING`, `UNION`/`INTERSECT`/`EXCEPT`,
+  `INSERT ... SELECT`, `WITH RECURSIVE`, subqueries outside `IN`, and aggregates other than `COUNT`
+  and `SUM` (`AVG`, `MIN` and `MAX` each refuse with `plan error: unknown function`). In v1,
+  `GROUP BY` works only as `COUNT(*)` over a `MAINTAIN COUNT` list. *(In v2, `GROUP BY`, `HAVING`,
+  `DISTINCT`, `UNION`, and `AVG`/`MIN`/`MAX` are supported and spill automatically under
+  `MEMORY_LIMIT`; `INTERSECT`, `EXCEPT`, and `WITH RECURSIVE` remain unsupported.)* The one window
+  function is `ROW_NUMBER() OVER ([PARTITION BY cols] ORDER BY cols)`; other window forms are
+  refused by name. Full list:
   [`docs/query-language.md`](../../docs/query-language.md#unsupported-features).
 - **Logs go to stderr** at level `ERROR` by default; raise with `RUST_LOG=debug`.
 

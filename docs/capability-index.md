@@ -78,8 +78,10 @@ of truth.
   `SYNC OFF` then refuses loudly at its first push rather than silently failing to replicate. See
   [Query Language](query-language.md).
 - **Memory and disk are configurable, not unbounded**: `SET MEMORY_LIMIT` and `SET DISK_LIMIT`
-  (or the process-start bootstrap functions) are how a caller sets a ceiling; there is no
-  hard-coded default cap.
+  (or the process-start bootstrap flags) control session memory and store disk room (writers
+  default to a quarter of machine memory, read sessions default to 16 MiB). Queries and cursors
+  whose working rows exceed `MEMORY_LIMIT` spill automatically to temporary stores in `work/`,
+  counted alongside `data` against `DISK_LIMIT` (`DiskLimitExceeded`).
 - **A CLI read is bounded, and a bounded read is complete or refused**: one `SELECT` succeeds only
   within the declared ceilings — 500 rows and 4 MiB by default — and crossing either publishes no
   rows and refuses with `owner_limit_exceeded`. <!-- enforced by: read_cli_journeys_ordinary_results::a_result_at_the_shipped_row_ceiling_succeeds_complete, read_cli_journeys_ordinary_results::one_row_past_the_ceiling_publishes_nothing_and_names_the_ceiling, read_cli_journeys_ordinary_results::a_result_over_the_byte_ceiling_is_refused_naming_result_bytes --> Nothing is ever silently truncated, there is no

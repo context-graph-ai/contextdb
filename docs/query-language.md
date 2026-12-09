@@ -396,7 +396,7 @@ SET MEMORY_LIMIT 512M;
 SHOW MEMORY_LIMIT;
 SET MEMORY_LIMIT UNLIMITED;
 SET DISK_LIMIT 1G;
-SET DISK_LIMIT NONE;
+SET DISK_LIMIT UNLIMITED;
 SHOW DISK_LIMIT;
 SET MAINTENANCE_POLL_INTERVAL 250 MILLISECONDS;
 SET MAINTENANCE_POLL_INTERVAL '5 SECONDS';
@@ -405,13 +405,18 @@ SHOW MAINTENANCE_POLL_INTERVAL;
 
 `SHOW SYNC_CONFLICT_POLICY` returns one `policy` column: a first row giving the bare deployment default (`keep_first`), then one `{table}={word}` row per table that declares a conflict policy, plus one such row for each built-in work-ledger table (and `peer_directory`) currently present in the store, suffixed `(engine-owned)` to distinguish it from an operator-declared row.
 
-`SHOW MEMORY_LIMIT` returns `limit`, `used`, `available`, `startup_ceiling`, and
-`ceiling_refresh_failures`: how many times this process could not read its inherited memory
-ceiling (its cgroup limit). Each such failure keeps the last ceiling it did read; a process
-that has never read one refuses writer admissions, typed, until it can.
-Size suffixes are binary. Both settings accept optional `=` and an unquoted or quoted size. `SET MEMORY_LIMIT 2G` and `SET MEMORY_LIMIT '2G'` are the same; `SET MEMORY_LIMIT UNLIMITED` removes the ceiling. `SET DISK_LIMIT 2G` and `SET DISK_LIMIT NONE` use the same size forms. `2G` resolves to
+`SHOW MEMORY_LIMIT` and `SHOW DISK_LIMIT` each return `limit`, `used`, and `available`.
+`SET MEMORY_LIMIT DEFAULT` goes back to the default (for a writer a quarter of machine memory);
+a disk limit has no default, so `SET DISK_LIMIT DEFAULT` is refused and `SET DISK_LIMIT
+UNLIMITED` removes the limit.
+Size suffixes are binary. Both settings accept optional `=` and an unquoted or quoted size. `SET MEMORY_LIMIT 2G` and `SET MEMORY_LIMIT '2G'` are the same; `SET MEMORY_LIMIT UNLIMITED` removes the limit. `SET DISK_LIMIT 2G` uses the same size forms, and `SET DISK_LIMIT UNLIMITED` removes the limit. `2G` resolves to
 **2147483648 bytes**. CLI `--memory-limit 2G` uses the same value. The limit controls the
-memory the database allocates for caching and query execution. Total process memory reported
+memory the database allocates for caching and query execution. When a statement's working rows
+(`ORDER BY`, `GROUP BY`, `DISTINCT`, `UNION`, an unindexed right-hand `JOIN`, a `WITH` name read
+more than once, a long `IN (SELECT ...)`, a `GRAPH_TABLE` walk, or a materialized cursor) exceed
+what `MEMORY_LIMIT` leaves room for, they automatically spill to a temporary un-fsynced store in
+`<store>/work/` (shared across overlapping operators in that statement, removed on completion, and
+counted against `DISK_LIMIT`). Total process memory reported
 by system tools like `top` includes operating-system baseline overhead (such as program binary
 code and thread stacks), which is a different number and is not bounded by this limit.
 
@@ -431,21 +436,18 @@ SET READ_CACHE_SHARE = DEFAULT;
 -- refused
 ```
 
-Range refusals use `Error::InvalidSetting { name, value, allowed }`; for this setting `name` is
-`READ_CACHE_SHARE` and `allowed` is `0..=100, an integer percent`. Non-integers such as `40%` or `4.5`
-use this typed refusal and keep the previous declaration. `SET MEMORY_LIMIT` above its startup ceiling (or
-`UNLIMITED` under a finite startup ceiling) uses the same typed variant. A valid cache percentage still
-has to pass total memory admission: on an opened file reader, 100 consumes the entire remainder
-and leaves no room for the prepaid index and decoded state, so it returns the typed
-`MemoryBudgetExceeded` refusal. Either refusal keeps the previous declaration and capacity.
+`SET READ_CACHE_SHARE` is refused with a `PlanError` naming `ReadLimits::cache_share`, in any
+form. `SET MEMORY_LIMIT` above the limit a session was opened with (or `UNLIMITED` under a sized
+one) is refused with a `PlanError` and keeps the previous limit. A share the session's limit
+cannot hold beside its other fixed memory refuses the open with `MemoryLimitExceeded`.
 
 `SHOW READ_CACHE_SHARE` returns one row with five columns: `declared` (an integer percent, or Null when
 using the default), `default_percent` (Int64 percent, or Null when uncapped), `effective_percent` (Int64
-percent, or Null when uncapped), `effective_bytes` (Int64 bytes allocated to the page cache), and `budget_bytes`
+percent, or Null when uncapped), `effective_bytes` (Int64 bytes allocated to the page cache), and `limit_bytes`
 (Int64 bytes of session memory, or text `unlimited`). On a writer session, physical cache fields are Null because
 the session does not own a reader's tuned share.
 
-`SHOW DISK_LIMIT` returns the same columns for file-backed storage.
+`SHOW DISK_LIMIT` returns one row with three columns — `limit`, `used`, and `available` — where `used` counts `data` plus any active temporary spill stores in `work/` tracked in `room`.
 
 `SHOW MAINTENANCE_POLL_INTERVAL` returns one `milliseconds` column. The default is 60,000 ms.
 `SET MAINTENANCE_POLL_INTERVAL` accepts a positive integer followed by `MILLISECONDS` or `SECONDS`,
