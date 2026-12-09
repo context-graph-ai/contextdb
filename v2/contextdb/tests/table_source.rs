@@ -179,7 +179,7 @@ fn a_large_value_no_statement_selects_is_not_loaded() {
         "the row read without its text, under the limit"
     );
     match support::refusal(&db, "SELECT body FROM big WHERE id = 1") {
-        Error::MemoryBudgetExceeded { .. } => {}
+        Error::MemoryLimitExceeded { .. } => {}
         other => panic!("selecting the text under the limit was refused with {other:?}"),
     }
     assert_eq!(

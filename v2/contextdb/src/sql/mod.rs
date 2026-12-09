@@ -18,21 +18,21 @@ pub(crate) use parser::{MAX_EXPR_NESTING, depth_error};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{AGGREGATES, inside, inside_mut};
 
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::types::Result;
 
 /// Reads one SQL statement. Refuses with `ParseError`, or with `PlanError` when the text begins
 /// a statement or a clause that a later version of the library reads. Costs time in proportion
 /// to the text. Gives the statement's form too: its text with each constant as `?`.
-pub(crate) fn parse(text: &str, budget: &Budget) -> Result<(Statement, Reservation, String)> {
-    let held = charge(text, budget)?;
+pub(crate) fn parse(text: &str, quota: &Quota) -> Result<(Statement, Lease, String)> {
+    let held = charge(text, quota)?;
     let (statement, form) = parser::parse(text)?;
     Ok((statement, held, form))
 }
 
 /// Admission shared by parser entry and cache hits.
-pub(crate) fn charge(text: &str, budget: &Budget) -> Result<Reservation> {
-    budget.reserve(parser::charge(text), "SQL parsing")
+pub(crate) fn charge(text: &str, quota: &Quota) -> Result<Lease> {
+    quota.lease(parser::charge(text), "SQL parsing")
 }
 
 /// Planning makes one copy of the parsed statement, the one the plan cache keeps or gives.
@@ -43,8 +43,8 @@ pub(crate) fn planning(text: &str) -> u64 {
 /// Reads the formula of a rank policy: numbers and `{column}`s joined by `+` and `*`, in
 /// parentheses or in `coalesce(<formula>, <number>)`, as the tree any expression is. Refuses
 /// with `ParseError`.
-pub(crate) fn formula(text: &str, budget: &Budget) -> Result<(Expr, Reservation)> {
-    let held = charge(text, budget)?;
+pub(crate) fn formula(text: &str, quota: &Quota) -> Result<(Expr, Lease)> {
+    let held = charge(text, quota)?;
     Ok((parser::formula(text)?, held))
 }
 

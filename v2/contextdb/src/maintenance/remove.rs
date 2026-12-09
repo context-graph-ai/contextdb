@@ -70,11 +70,11 @@ pub(super) fn run(
             };
             // A refusal is this source's alone; the cycle goes on.
             let (committed, more) = match batch {
-                Err(Error::MemoryBudgetExceeded { .. }) => {
+                Err(Error::MemoryLimitExceeded { .. }) => {
                     report.memory_refused = Some(true);
                     (false, false)
                 }
-                Err(Error::DiskLimitExceeded { .. }) => (false, false),
+                Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => (false, false),
                 other => other?,
             };
             (busy[at], batches) = (more, batches + usize::from(committed));
@@ -111,7 +111,7 @@ fn expire(
     };
     let cost = 1 + table.index_ids.len() as u64 + table.vectors.len() as u64;
     let after = locked(&state.expiry).get(&id).cloned();
-    let mut room = open.budget.reserve(0, "expiry keys")?;
+    let mut room = open.quota.lease(0, "expiry keys")?;
     let (mut keys, mut place, mut more) = (Vec::new(), None, false);
     let (start, to) = query::resumed((Unbounded, Included(&to)), after.as_ref(), false);
     for entry in staged.changes.index(id, start, to, false)? {
@@ -132,7 +132,7 @@ fn expire(
     keys.sort();
     let s = staged.work();
     let (done, deferred) =
-        stage::expire_keys(name, &keys, s.catalog, s.budget, s.changes, s.partitions)?;
+        stage::expire_keys(name, &keys, s.catalog, s.quota, s.changes, s.partitions)?;
     staged.commit()?;
     // The walk goes on from a batch only once it has committed; a failed one is walked again.
     match place.filter(|_| more) {

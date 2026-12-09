@@ -100,13 +100,75 @@ fn a_cursor_page_reads_its_own_rows() {
         let mut memory = support::reader_options(Some(16 << 20)).limits;
         memory.cursor_page_rows = 1;
         let bounded = support::read_session(&db, &folder, file, memory).unwrap();
-        // The whole answer is built by the first fetch, which is where it is refused: 40 rows of
-        // 512 KiB, past the 16 MiB limit.
+        // The whole answer is built by the first fetch: 40 rows of 512 KiB, past the 16 MiB
+        // limit, kept in a store in `work/` and handed out a page at a time until the cursor
+        // ends by its last page or is dropped.
         let big = params! {"big" => support::letters(1, 512 << 10)};
-        let whole = bounded
-            .open_cursor("SELECT DISTINCT id, $big FROM t", &big)
-            .and_then(|mut cursor| cursor.fetch(None));
-        assert!(matches!(whole, Err(Error::MemoryBudgetExceeded { .. })));
+        let (work, ids) = (folder.join("work"), (1..=41).filter(|id| *id != 30));
+        let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
+            Value::Int64(n) => n as u64,
+            ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
+        };
+        for end in ["last page", "drop", "purge"] {
+            let cursor = bounded.open_cursor("SELECT DISTINCT id, $big FROM t", &big);
+            let mut cursor = cursor.unwrap();
+            let mut read = cursor.fetch(None).unwrap().rows().to_vec();
+            let listed = support::listing(&work);
+            assert_eq!(listed.len(), 1, "the answer is in work/");
+            // What a statement moves to disk is its owner's alone.
+            let mode = |path: std::path::PathBuf| {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata().unwrap().permissions().mode() & 0o777
+            };
+            let held = work.join(&listed[0]);
+            let modes = [&work, &held].map(|folder| mode(folder.to_path_buf()));
+            assert_eq!(modes, [0o700; 2]);
+            assert_eq!(
+                ["data", "lock"].map(|file| mode(held.join(file))),
+                [0o600; 2]
+            );
+            // DISTINCT's entries and the answer are both on disk in one store of the statement,
+            // the one folder in this store's `work/`.
+            // The open cursor's answer counts against the disk limit: under a limit 8 MiB above
+            // `data`, a write of 2 MiB is refused while it is open and fits once it ends.
+            let data = support::data_file(&folder);
+            assert!(used(&db) > data, "an open cursor's answer is not counted");
+            // A purge cuts the open cursor's answer to no bytes without waiting for it, and its
+            // next page is refused.
+            if end == "purge" {
+                support::run(&db, "PURGE FROM s WHERE i = 1");
+                assert_eq!(
+                    used(&db),
+                    support::data_file(&folder),
+                    "the answer was not cut"
+                );
+                let cut = cursor.fetch(None).unwrap_err();
+                assert!(matches!(cut, Error::AuthoritativeErasure), "{cut:?}");
+            }
+            db.set_disk_limit(data + (8 << 20)).unwrap();
+            let body = params! {"b" => support::letters(2, 2 << 20)};
+            let write =
+                |db: &contextdb::Database| db.execute("UPDATE t SET name = $b WHERE id = 1", &body);
+            if end == "drop" {
+                assert!(matches!(write(&db), Err(Error::DiskLimitExceeded { .. })));
+            }
+            while end == "last page" && cursor.has_more() {
+                read.extend(cursor.fetch(None).unwrap().rows().iter().cloned());
+            }
+            if end == "last page" {
+                let read: Vec<_> = read.iter().map(|row| row[0].clone()).collect();
+                assert_eq!(read, ids.clone().map(Value::Int64).collect::<Vec<_>>());
+                assert!(cursor.fetch(None).unwrap().rows().is_empty());
+            }
+            drop(cursor);
+            assert!(
+                support::listing(&work).is_empty(),
+                "a cursor left its answer in work/"
+            );
+            assert_eq!(used(&db), support::data_file(&folder));
+            write(&db).unwrap();
+            db.set_disk_limit(u64::MAX).unwrap();
+        }
         assert!(support::listing(&folder.join("readers")).is_empty());
         for table in ["a", "b", "c"] {
             support::run(&db, &format!("CREATE TABLE {table} (v VECTOR(2))"));
@@ -387,5 +449,55 @@ fn a_default_cursor_gives_a_hundred_rows_a_page_and_leaves_nothing() {
         support::memory_used(&s),
         idle,
         "a finished cursor gave back"
+    );
+}
+
+#[test]
+fn a_cursor_over_an_index_that_gives_part_of_its_order_pages_a_group_past_memory() {
+    // An index on g gives ORDER BY g, v its groups, and each group is put in order of v: one
+    // group of 40 rows of 512 KiB is past a 16 MiB reader's memory, and every page that reader
+    // fetches is the page an unrestricted reader fetches.
+    let folder = support::folder("cursor-tied-run");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER, pad TEXT)",
+    );
+    support::run(&db, "CREATE INDEX t_g ON t (g)");
+    for id in 1..=44_i64 {
+        let (g, v) = (if id > 40 { id } else { 1 }, id * 7 % 41);
+        let row =
+            params! {"id" => id, "g" => g, "v" => v, "pad" => support::letters(id, 512 << 10)};
+        db.execute("INSERT INTO t VALUES ($id, $g, $v, $pad)", &row)
+            .unwrap();
+    }
+    // Each page also says how many rows it examined: a cursor reads on only as far as a page
+    // needs, the whole group for its first page and nothing more until the group is handed out.
+    let pages = |sql: &str, limit| {
+        let mut limits = support::reader_options(limit).limits;
+        limits.cursor_page_rows = 3;
+        let session = support::read_session(&db, &folder, false, limits).unwrap();
+        let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+        let mut pages = Vec::new();
+        while cursor.has_more() {
+            let page = cursor.fetch(None).unwrap();
+            pages.push((page.rows().to_vec(), page.rows_examined()));
+        }
+        pages
+    };
+    let sql = "SELECT id, v, pad FROM t ORDER BY g, v";
+    let whole = pages(sql, None);
+    assert_eq!(whole.iter().map(|page| page.0.len()).sum::<usize>(), 44);
+    assert!(
+        whole[0].1 <= 41 && whole[1].1 == 0,
+        "{:?}",
+        whole.iter().map(|p| p.1).collect::<Vec<_>>()
+    );
+    assert_eq!(pages(sql, Some(16 << 20)), whole);
+    let by_key = pages("SELECT id FROM t ORDER BY id", Some(16 << 20));
+    assert!(
+        by_key[0].1 <= 4,
+        "a page by the table's key reads its rows: {}",
+        by_key[0].1
     );
 }

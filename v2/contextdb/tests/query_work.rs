@@ -98,10 +98,212 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
         "SELECT id FROM big ORDER BY body DESC LIMIT 2 OFFSET 3",
     );
     assert_eq!(page, [[Value::Int64(45)], [Value::Int64(44)]]);
-    // Forty-five bodies are 22.5 MiB, which the limit cannot hold.
-    assert_refused_by_the_memory_limit(
+    // Forty-five bodies are 22.5 MiB, which the limit cannot hold: the sort moves its rows to a
+    // store in `work/`, answers in order, and leaves no store behind, whatever its keys are.
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rows-pass-through/work");
+    let long = "SELECT id FROM big ORDER BY body DESC LIMIT 40 OFFSET 5";
+    assert_eq!(support::ids(&db, long), (4..=43).rev().collect::<Vec<_>>());
+    assert!(
+        support::listing(&work).is_empty(),
+        "a sort left a store in work/"
+    );
+    let by_sum = "SELECT body FROM big ORDER BY id + 1 DESC LIMIT 3 OFFSET 40";
+    let heads = |db: &Database| -> Vec<String> {
+        let rows = support::rows(db, by_sum);
+        let head = |row: &Vec<Value>| match &row[0] {
+            Value::Text(text) => text[..6].to_owned(),
+            other => panic!("{other:?}, not a text"),
+        };
+        rows.iter().map(head).collect()
+    };
+    assert_eq!(heads(&db), ["big-08", "big-07", "big-06"]);
+    assert!(
+        support::listing(&work).is_empty(),
+        "a sort left a store in work/"
+    );
+    // With no room on the disk for the store the sort is refused for the disk, keeping nothing
+    // there; once the limit is raised the same sort answers.
+    db.set_disk_limit(support::data_file(work.parent().unwrap()))
+        .unwrap();
+    let refused = db.execute(by_sum, &params! {}).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::DiskLimitExceeded {
+                operation: "sort",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        support::listing(&work).is_empty(),
+        "a refused sort left a store in work/"
+    );
+    db.set_disk_limit(u64::MAX).unwrap();
+    assert_eq!(heads(&db), ["big-08", "big-07", "big-06"]);
+    // Writes come before spills: the last tenth of a disk limit (at most 16 MiB) is kept for
+    // `data`. A read whose spill fits under the limit but not under that reserve is refused for
+    // the disk, and a write still commits into the reserve.
+    let folder = work.parent().unwrap();
+    let used = |db: &Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
+        Value::Int64(used) => used as u64,
+        ref other => panic!("{other:?}"),
+    };
+    let reader = support::open_reader(folder, Some(16 << 20));
+    // A cursor's answer is built, and held in `work/`, by its first fetch.
+    let all = "SELECT body FROM big ORDER BY id + 1 DESC";
+    let fetched = || -> contextdb::Result<_> {
+        let mut cursor = reader.open_cursor(all, &params! {})?;
+        cursor.fetch(None)?;
+        Ok(cursor)
+    };
+    let before = used(&db);
+    let spilled = fetched().unwrap();
+    let with_spill = used(&db);
+    let limit = with_spill + (1 << 20);
+    assert!(
+        limit > before + (2 << 20),
+        "the cursor holds a store in work/: {before}, {limit}"
+    );
+    // A writer commit refused while a spilled cursor is live reports data + work/ in current_bytes.
+    db.set_disk_limit(with_spill).unwrap();
+    let mut raw = Vec::with_capacity(250_000);
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    for _ in 0..250_000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        raw.push(b'a' + ((seed >> 56) as u8 % 26));
+    }
+    let write_refused = db
+        .execute(
+            "INSERT INTO big (id, body) VALUES (999, $body)",
+            &params! { "body" => Value::Text(String::from_utf8(raw).unwrap()) },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            write_refused,
+            Error::DiskLimitExceeded {
+                current_bytes,
+                limit_bytes,
+                ..
+            } if current_bytes >= with_spill && limit_bytes == with_spill
+        ),
+        "{write_refused:?}"
+    );
+    drop(spilled);
+    db.set_disk_limit(limit).unwrap();
+    let refused = fetched().map(drop).unwrap_err();
+    assert!(
+        matches!(refused, Error::DiskLimitExceeded { limit_bytes, .. } if limit_bytes == limit),
+        "{refused:?}"
+    );
+    // Even if the store folder is renamed and another store takes its old path with a different
+    // disk limit, a spill refusal still reports the open store's own limit and usage.
+    let moved = folder.with_file_name("moved_store");
+    std::fs::rename(folder, &moved).unwrap();
+    let other = support::open(folder);
+    other.set_disk_limit(1 << 30).unwrap();
+    let reused = fetched().map(drop).unwrap_err();
+    assert!(
+        matches!(
+            reused,
+            Error::DiskLimitExceeded {
+                current_bytes,
+                limit_bytes,
+                ..
+            } if limit_bytes == limit && current_bytes >= before
+        ),
+        "{reused:?}"
+    );
+    support::close(other);
+    std::fs::remove_dir_all(folder).unwrap();
+    std::fs::rename(&moved, folder).unwrap();
+    // Data writes can still grow past `limit - reserve` into the write reserve.
+    let spill_cap = limit - (limit / 10).min(16 << 20);
+    let mut extra = 1000_i64;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    while used(&db) <= spill_cap {
+        let mut raw = Vec::with_capacity(250_000);
+        for _ in 0..250_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            raw.push(b'a' + ((state >> 56) as u8 % 26));
+        }
+        let payload = Value::Text(String::from_utf8(raw).unwrap());
+        db.execute(
+            "INSERT INTO big (id, body) VALUES ($id, $body)",
+            &params! { "id" => extra, "body" => payload },
+        )
+        .unwrap();
+        extra += 1;
+    }
+    assert!(used(&db) > spill_cap && used(&db) <= limit);
+    support::run(&db, "DELETE FROM big WHERE id >= 1000");
+    drop(reader);
+    db.set_disk_limit(u64::MAX).unwrap();
+    // A COALESCE that gives text in the first rows and UUIDs in the later ones, the UUIDs through
+    // a COALESCE of a number, has no order on disk: the sort stays in memory and is refused for
+    // it, never part way through on disk.
+    support::run(
         &db,
-        "SELECT id FROM big ORDER BY body DESC LIMIT 40 OFFSET 5",
+        "CREATE TABLE mix (id INTEGER PRIMARY KEY, t TEXT, u UUID, x INTEGER, b TEXT)",
+    );
+    for n in 1..=48_i64 {
+        let t = if n <= 24 {
+            Value::Text(format!("{n:02}"))
+        } else {
+            Value::Null
+        };
+        let u = if n > 24 {
+            Value::Uuid(support::context(n as u128))
+        } else {
+            Value::Null
+        };
+        let b = "x".repeat(MIB / 2);
+        let insert = "INSERT INTO mix (id, t, u, b) VALUES ($n, $t, $u, $b)";
+        db.execute(insert, &params! { "n" => n, "t" => t, "u" => u, "b" => b })
+            .unwrap();
+    }
+    for key in ["COALESCE(t, u)", "COALESCE(COALESCE(x, u), t)"] {
+        let sql = format!("SELECT id FROM mix ORDER BY {key}, b LIMIT 40");
+        assert_refused_by_the_memory_limit(&db, &sql);
+    }
+    // The 24 MiB of `more` are the right side of a join no index serves, held on disk under
+    // the values ON says equal, so each left row reads only the rows its value meets.
+    let joined = "SELECT COUNT(*) AS c FROM big a JOIN more b ON a.id + 0 = b.id + 0 \
+                  WHERE a.id <= 16";
+    assert_eq!(
+        support::int(&db, joined),
+        16,
+        "each row of big meets its row of more"
+    );
+    // Sixteen bodies are 8 MiB: a name read twice and the right side of a join over it are on
+    // disk together, each moved as memory runs short. A name, or a side of the equality that
+    // reads both sides, leaves the join to ON whole.
+    let mixed = "WITH w AS (SELECT id, body FROM big WHERE id <= 16) SELECT COUNT(*) AS c \
+                 FROM (SELECT id FROM w WHERE id <= 2) a JOIN w b ON a.id = b.id + 0 * a.id";
+    assert_eq!(
+        support::int(&db, mixed),
+        2,
+        "each of two rows of w meets itself"
+    );
+    // A name read twice and a GROUP BY of its 48 bodies, or the right side of a join and a
+    // GROUP BY of 16 of the left side's bodies, are on disk together in the statement's one
+    // store, which opens once within the 7 MiB.
+    let grouped = [
+        "WITH w AS (SELECT id, body FROM big) SELECT COUNT(*) AS n, MAX(id) AS last \
+         FROM (SELECT id, body FROM w UNION ALL SELECT id, body FROM w) \
+         GROUP BY body ORDER BY last LIMIT 2",
+        "SELECT COUNT(*) AS n, MAX(big.id) AS last FROM big JOIN more ON big.id + 0 = more.id + 0 \
+         WHERE big.id <= 16 GROUP BY big.body ORDER BY last LIMIT 2",
+    ];
+    for (sql, n) in grouped.into_iter().zip([2, 1]) {
+        let rows = [[n, 1], [n, 2]].map(|row| row.map(Value::Int64).to_vec());
+        assert_eq!(support::rows(&db, sql), rows, "{sql}");
+    }
+    assert!(
+        support::listing(&work).is_empty(),
+        "a statement left a store in work/"
     );
 }
 
@@ -179,7 +381,7 @@ fn padded(number: i64, len: usize) -> String {
 fn assert_refused_by_the_memory_limit(db: &Database, sql: &str) {
     let refusal = support::refusal(db, sql);
     assert!(
-        matches!(refusal, Error::MemoryBudgetExceeded { .. }),
+        matches!(refusal, Error::MemoryLimitExceeded { .. }),
         "{sql}\nwas refused by {refusal:?}, not by the memory limit"
     );
 }
@@ -211,9 +413,32 @@ fn distinct_holds_one_entry_for_each_different_value() {
     let all = loaded("distinct-of-every-value", 16 * MIB, "c", ROWS, |n| {
         padded(n, LEN)
     });
+    // The whole answer is 24 MiB, handed back whole by `execute`.
     assert_refused_by_the_memory_limit(&all, "SELECT DISTINCT c FROM t");
-    // The offset skips rows of the answer and not the entries the dedup has to hold.
-    assert_refused_by_the_memory_limit(&all, "SELECT DISTINCT c FROM t OFFSET 383");
+    // The offset skips rows of the answer; the entries the dedup holds go to disk, through a
+    // DISTINCT, a UNION, and a DISTINCT over groups.
+    for sql in [
+        "SELECT DISTINCT c FROM t OFFSET 383",
+        "SELECT c FROM t UNION SELECT c FROM t OFFSET 383",
+        "SELECT DISTINCT MAX(c) AS c FROM t GROUP BY id OFFSET 383",
+    ] {
+        let last = support::rows(&all, sql);
+        assert!(
+            matches!(&last[..], [row] if matches!(&row[..], [Value::Text(c)] if c.starts_with("000384"))),
+            "{sql}"
+        );
+    }
+    // 384 groups of 64 KiB, each group's entry read back and written again for its second row.
+    let grouped = "WITH twice AS (SELECT id, c FROM t UNION ALL SELECT id + 1000 AS id, c FROM t) \
+                   SELECT COUNT(*) AS n, MAX(id) AS last FROM twice GROUP BY c \
+                   ORDER BY last LIMIT 2";
+    let pairs = [1001, 1002].map(|last| vec![Value::Int64(2), Value::Int64(last)]);
+    assert_eq!(support::rows(&all, grouped), pairs);
+    let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("distinct-of-every-value");
+    assert!(
+        support::listing(&work.join("work")).is_empty(),
+        "a statement left a store in work/"
+    );
 }
 
 #[test]
@@ -450,4 +675,501 @@ fn union_arms_and_with_names_in_a_long_statement_are_read_or_refused_on_a_small_
         }));
         told
     });
+}
+
+#[test]
+fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_equal() {
+    // One reader holds every row in memory, the other moves them to `work/`. TEXT that reads as
+    // a UUID or a VECTOR equals it in SQL but is written apart on disk: the reader on disk gives
+    // the answer the reader in memory gives, or refuses, and never another answer.
+    let folder = support::folder("equal-across-types");
+    let db = support::open(&folder);
+    let pad = |n: i64| support::letters(n, MIB / 2);
+    let id = "8e3a1c52-4f7b-4d2e-9a61-0b5c7d9e2f10";
+    support::run(
+        &db,
+        "CREATE TABLE l (id INTEGER PRIMARY KEY, n INTEGER, t TEXT)",
+    );
+    support::run(
+        &db,
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, n INTEGER, u UUID, pad TEXT)",
+    );
+    db.execute(
+        "INSERT INTO l (id, t) VALUES (1, $t)",
+        &params! { "t" => id },
+    )
+    .unwrap();
+    let uuid = contextdb::Uuid::parse_str(id).unwrap();
+    for n in 1..=64_i64 {
+        let row = params! { "id" => n, "u" => uuid, "pad" => pad(n) };
+        db.execute("INSERT INTO r (id, u, pad) VALUES ($id, $u, $pad)", &row)
+            .unwrap();
+    }
+    // A WITH name's column takes its first value's type, INTEGER, and holds TEXT and a VECTOR.
+    support::run(
+        &db,
+        "CREATE TABLE g (id INTEGER PRIMARY KEY, n INTEGER, t TEXT, v VECTOR(1))",
+    );
+    support::run(&db, "INSERT INTO g (id, t) VALUES (1, '[1]')");
+    for n in 2..=41_i64 {
+        let row = params! { "id" => n, "t" => pad(n) };
+        db.execute("INSERT INTO g (id, t) VALUES ($id, $t)", &row)
+            .unwrap();
+    }
+    support::run(&db, "INSERT INTO g (id, v) VALUES (99, [1.0])");
+    // TEXT and JSON, which SQL refuses to compare unless the TEXT is written in the statement.
+    support::run(
+        &db,
+        "CREATE TABLE j (id INTEGER PRIMARY KEY, n INTEGER, d JSON, pad TEXT)",
+    );
+    for n in 1..=64_i64 {
+        let row = params! { "id" => n, "pad" => pad(n) };
+        db.execute("INSERT INTO j (id, d, pad) VALUES ($id, '1', $pad)", &row)
+            .unwrap();
+    }
+    // Two lists of JSON values and TEXT, one of them the TEXT of `l`: in `k` the JSON comes
+    // first and that TEXT last, in `m` that TEXT first and then the JSON.
+    for (list, first) in [("k", false), ("m", true)] {
+        let create = format!("CREATE TABLE {list} (id INTEGER PRIMARY KEY, t TEXT, d JSON)");
+        support::run(&db, &create);
+        let json = format!("INSERT INTO {list} (id, d) VALUES (2, '1'), (3, '2')");
+        support::run(&db, &json);
+        for n in [1].into_iter().chain(4..=41_i64) {
+            let t = if n == if first { 1 } else { 41 } {
+                id.to_owned()
+            } else {
+                pad(n)
+            };
+            let text = format!("INSERT INTO {list} (id, t) VALUES ($id, $t)");
+            db.execute(&text, &params! { "id" => n, "t" => t }).unwrap();
+        }
+    }
+    // Two rows whose keys differ only after a NaN, which come once the groups are on disk.
+    support::run(
+        &db,
+        "CREATE TABLE h (id INTEGER PRIMARY KEY, n INTEGER, t TEXT)",
+    );
+    for n in 1..=42_i64 {
+        let row = params! { "id" => n, "n" => if n < 41 { Value::Int64(n) } else { Value::Null }, "t" => pad(n) };
+        db.execute("INSERT INTO h (id, n, t) VALUES ($id, $n, $t)", &row)
+            .unwrap();
+    }
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    let on = "ON COALESCE(l.n, l.t) = COALESCE(r.n, r.u) AND r.pad <> ''";
+    // What each reader gives: two numbers, or a refusal that says this. A reader on disk refuses
+    // a key whose values the bytes there do not find as SQL does.
+    let (both, refused) = (|n| [Ok(n), Ok(n)], |n| [Ok(n), Err("is not supported")]);
+    let cases = [
+        (
+            format!("SELECT COUNT(*), MAX(r.id) FROM l JOIN r {on}"),
+            both([64, 64]),
+        ),
+        (
+            format!("SELECT COUNT(*), MAX(r.id) FROM l LEFT JOIN r {on}"),
+            both([64, 64]),
+        ),
+        (
+            "SELECT COUNT(*), MAX(j.id) FROM l JOIN j ON COALESCE(l.n, l.t) = COALESCE(j.n, j.d) \
+             AND j.pad <> ''"
+                .to_owned(),
+            [Err("cannot compare TEXT with JSON"); 2],
+        ),
+        (
+            "WITH w AS (SELECT COALESCE(n, t, v) AS k, id FROM g) \
+             SELECT COUNT(*) AS c, MIN(id) AS m FROM w GROUP BY k ORDER BY c DESC, m LIMIT 1"
+                .to_owned(),
+            refused([1, 1]),
+        ),
+        (
+            "SELECT COUNT(*), MAX(id) FROM l WHERE t IN (SELECT COALESCE(t, d) FROM k)".to_owned(),
+            [Err("cannot compare TEXT with JSON"); 2],
+        ),
+        // A UNION whose first SELECT gives one type and whose second may give two: held in the
+        // order they came, so the equal TEXT of `k` is found before the JSON of `m`.
+        (
+            "SELECT COUNT(*), MAX(id) FROM l WHERE t IN \
+             (SELECT t FROM k UNION ALL SELECT COALESCE(t, d) FROM m)"
+                .to_owned(),
+            both([1, 1]),
+        ),
+        // The equal TEXT before any JSON: found before a comparison is refused, on disk too.
+        (
+            "SELECT COUNT(*), MAX(id) FROM l WHERE t IN (SELECT COALESCE(t, d) FROM m)".to_owned(),
+            both([1, 1]),
+        ),
+        // A vector with NaN has no order on disk: the reader there refuses to group by it.
+        (
+            "WITH w AS (SELECT COALESCE(n, $nan) AS k, t, id FROM h) \
+             SELECT COUNT(*) AS c, MIN(id) AS m FROM w GROUP BY k, t ORDER BY c DESC, m LIMIT 1"
+                .to_owned(),
+            refused([1, 1]),
+        ),
+    ];
+    let nan = params! { "nan" => Value::Vector(vec![f32::NAN]) };
+    for (sql, expected) in cases {
+        for (reader, expected) in readers.iter().zip(expected) {
+            let answer = reader.execute(&sql, &nan);
+            let answer = answer.map(|answer| answer.rows().to_vec());
+            match (answer, expected) {
+                (Ok(rows), Ok(n)) => assert_eq!(rows, [n.map(Value::Int64)], "{sql}"),
+                (Err(e), Err(why)) => assert!(e.to_string().contains(why), "{sql}: {e}"),
+                (answer, expected) => panic!("{sql}: {answer:?}, not {expected:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn an_in_list_on_disk_holds_its_last_values() {
+    // 42 large texts, then the one looked for and a NULL, the last values put: a list held on
+    // disk, by value or in the order they came, finds them as a list in memory does.
+    let folder = support::folder("in-list-last-values");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE x (id INTEGER PRIMARY KEY, t TEXT)");
+    for n in 1..=42_i64 {
+        let row = params! { "id" => n, "t" => support::letters(n, MIB / 2) };
+        db.execute("INSERT INTO x (id, t) VALUES ($id, $t)", &row)
+            .unwrap();
+    }
+    support::run(
+        &db,
+        "INSERT INTO x (id, t) VALUES (43, 'needle'), (44, NULL)",
+    );
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    let asked = [
+        ("'needle' IN", Value::Bool(true)),
+        ("'absent' IN", Value::Null),
+        ("'needle' NOT IN", Value::Bool(false)),
+        ("'absent' NOT IN", Value::Null),
+    ];
+    // By value from the table, and in the order they came through a COALESCE of two types.
+    for list in ["SELECT t FROM x", "SELECT COALESCE(t, id) FROM x"] {
+        for (test, told) in &asked {
+            let sql = format!("SELECT {test} ({list})");
+            for reader in &readers {
+                let rows = reader.execute(&sql, &params! {}).unwrap().rows().to_vec();
+                assert_eq!(rows, [[told.clone()]], "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_in_list_keeps_the_rows_and_the_refusals_of_its_order_by() {
+    // A list needs no order, but an ORDER BY can leave a row out, as a NULL distance does, or
+    // fail, as a division by zero does: the list is what the SELECT gives on its own.
+    let folder = support::folder("in-list-order");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE a (id INTEGER PRIMARY KEY)");
+    support::run(&db, "INSERT INTO a (id) VALUES (1)");
+    let reader = support::open_reader(&folder, Some(16 << 20));
+    let ids = |sql: &str| {
+        let answers = [
+            db.execute(sql, &params! {}),
+            reader.execute(sql, &params! {}),
+        ];
+        answers.map(|answer| answer.map(|answer| answer.rows().len()))
+    };
+    let cut = "SELECT id FROM a ORDER BY NULL <=> [1.0]";
+    assert!(matches!(ids(cut), [Ok(0), Ok(0)]), "{:?}", ids(cut));
+    let within = format!("SELECT id FROM a WHERE id IN ({cut})");
+    assert!(matches!(ids(&within), [Ok(0), Ok(0)]), "{:?}", ids(&within));
+    let outside = format!("SELECT id FROM a WHERE id NOT IN ({cut})");
+    assert!(
+        matches!(ids(&outside), [Ok(1), Ok(1)]),
+        "{:?}",
+        ids(&outside)
+    );
+    // DISTINCT before an OFFSET decides which values are left: the list keeps it.
+    support::run(&db, "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER)");
+    support::run(&db, "INSERT INTO b VALUES (1, 1), (2, 1), (3, 2)");
+    let offset = "SELECT id FROM b WHERE v IN (SELECT DISTINCT v FROM b ORDER BY v OFFSET 1)";
+    assert!(matches!(ids(offset), [Ok(1), Ok(1)]), "{:?}", ids(offset));
+    let failing = "SELECT id FROM a ORDER BY 1 / 0";
+    for sql in [
+        failing.to_owned(),
+        format!("SELECT id FROM a WHERE id IN ({failing})"),
+        format!("SELECT id FROM a WHERE id NOT IN ({failing})"),
+    ] {
+        let both = ids(&sql);
+        assert!(
+            both.iter().all(|answer| matches!(answer, Err(Error::PlanError(why)) if why.contains("division by zero"))),
+            "{sql}: {both:?}"
+        );
+    }
+}
+
+#[test]
+fn an_in_subquery_preserves_order_and_distinct_across_ram_and_spill() {
+    let folder = support::folder("in-order-distinct-spill");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE mixed (id INTEGER PRIMARY KEY, t TEXT, j JSON)",
+    );
+    // Row 1 is JSON; rows 2..=41 are large non-matching TEXT (to force spill at 16 MiB);
+    // row 42 is matching TEXT. Under ORDER BY id DESC, row 42 is visited first so IN/NOT IN
+    // short-circuit before ever touching row 1's JSON.
+    support::run(
+        &db,
+        "INSERT INTO mixed (id, t, j) VALUES (1, NULL, '{\"a\":1}')",
+    );
+    for id in 2..=41_i64 {
+        let row = params! { "id" => id, "t" => support::letters(id, MIB / 2) };
+        db.execute("INSERT INTO mixed (id, t, j) VALUES ($id, $t, NULL)", &row)
+            .unwrap();
+    }
+    support::run(
+        &db,
+        "INSERT INTO mixed (id, t, j) VALUES (42, 'match', NULL)",
+    );
+
+    // DISTINCT COALESCE(t, v) holding text '[1]' then vector [1.0]: SQL treats them as equal,
+    // so DISTINCT keeps only text '[1]'. Probing text '[1.0]' against '[1]' is FALSE (NOT IN TRUE).
+    support::run(
+        &db,
+        "CREATE TABLE tv (id INTEGER PRIMARY KEY, t TEXT, v VECTOR(1))",
+    );
+    support::run(&db, "INSERT INTO tv (id, t, v) VALUES (1, '[1]', NULL)");
+    support::run(&db, "INSERT INTO tv (id, t, v) VALUES (2, NULL, [1.0])");
+
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    let cases = [
+        (
+            "SELECT 'match' IN (SELECT COALESCE(t, j) FROM mixed ORDER BY id DESC)",
+            Value::Bool(true),
+        ),
+        (
+            "SELECT 'match' NOT IN (SELECT COALESCE(t, j) FROM mixed ORDER BY id DESC)",
+            Value::Bool(false),
+        ),
+        (
+            "SELECT '[1.0]' IN (SELECT DISTINCT COALESCE(t, v) FROM tv)",
+            Value::Bool(false),
+        ),
+        (
+            "SELECT '[1.0]' NOT IN (SELECT DISTINCT COALESCE(t, v) FROM tv)",
+            Value::Bool(true),
+        ),
+        // Same DISTINCT COALESCE(t, v) combined with large padding rows so the IN list itself
+        // spills to work/ under the 16 MiB reader.
+        (
+            "SELECT '[1.0]' IN (SELECT DISTINCT COALESCE(t, v) FROM tv \
+             UNION ALL SELECT t FROM mixed WHERE id BETWEEN 2 AND 41)",
+            Value::Bool(false),
+        ),
+        (
+            "SELECT '[1.0]' NOT IN (SELECT DISTINCT COALESCE(t, v) FROM tv \
+             UNION ALL SELECT t FROM mixed WHERE id BETWEEN 2 AND 41)",
+            Value::Bool(true),
+        ),
+    ];
+    for (sql, expected) in cases {
+        for reader in &readers {
+            let direct = reader.execute(sql, &params! {}).unwrap().rows().to_vec();
+            assert_eq!(direct, [[expected.clone()]], "direct: {sql}");
+            let mut cursor = reader.open_cursor(sql, &params! {}).unwrap();
+            let page = cursor
+                .fetch(std::num::NonZeroUsize::new(10))
+                .unwrap()
+                .rows()
+                .to_vec();
+            assert_eq!(page, [[expected.clone()]], "cursor: {sql}");
+        }
+    }
+    // A fallible projected expression makes ORDER BY observable even when the result type is
+    // single and the sort key is infallible: row 2 (division by zero) must fail before row 1
+    // (integer overflow).
+    support::run(
+        &db,
+        "CREATE TABLE r_err (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+    );
+    support::run(&db, "INSERT INTO r_err VALUES (1, 1, 1), (2, 0, 0)");
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    for sql in [
+        "SELECT (9223372036854775807 + x) / y FROM r_err ORDER BY id DESC",
+        "SELECT 0 IN (SELECT (9223372036854775807 + x) / y FROM r_err ORDER BY id DESC)",
+        "SELECT 0 NOT IN (SELECT (9223372036854775807 + x) / y FROM r_err ORDER BY id DESC)",
+        "SELECT id FROM r_err WHERE (9223372036854775807 + x) / y > 0 ORDER BY id DESC",
+        "SELECT 0 IN (SELECT id FROM r_err WHERE (9223372036854775807 + x) / y > 0 ORDER BY id DESC)",
+        "SELECT 0 NOT IN (SELECT id FROM r_err WHERE (9223372036854775807 + x) / y > 0 ORDER BY id DESC)",
+    ] {
+        for reader in &readers {
+            let err = reader.execute(sql, &params! {}).unwrap_err();
+            assert!(
+                err.to_string().contains("division by zero"),
+                "{sql}: expected division by zero, got {err}"
+            );
+        }
+    }
+    // Streaming DELETE ... IN under an ample finite disk limit (1 TiB) must still spill early
+    // and keep peak memory flat between 100 rows and 10,000 rows rather than growing linearly.
+    let delete_peak = |rows: i64| -> u64 {
+        let mut opts = contextdb::DatabaseOpenOptions::default();
+        opts.memory_limit = contextdb::MemoryLimit::Bytes(64 << 20);
+        opts.disk_limit = Some(contextdb::DiskLimit::Bytes(1 << 40));
+        let stream_dir = support::folder(&format!("delete-in-finite-1tb-{rows}"));
+        let sdb = support::open_with(&stream_dir, opts).unwrap();
+        support::run(&sdb, "CREATE TABLE dt (id INTEGER PRIMARY KEY, body TEXT)");
+        support::run(&sdb, "CREATE TABLE dp (id INTEGER PRIMARY KEY)");
+        let tx = sdb.transaction().unwrap();
+        for id in 0..=rows {
+            tx.execute(
+                "INSERT INTO dt VALUES ($id, 'row')",
+                &params! { "id" => id },
+            )
+            .unwrap();
+            tx.execute("INSERT INTO dp VALUES ($id)", &params! { "id" => id })
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let res = sdb
+            .execute(
+                "DELETE FROM dt WHERE id > 0 AND id IN (SELECT id FROM dp)",
+                &params! {},
+            )
+            .unwrap();
+        assert_eq!(res.rows_affected(), rows as u64);
+        let peak = res.peak_bytes().unwrap_or(0);
+        support::close(sdb);
+        peak
+    };
+    let (p100, p10k) = (delete_peak(100), delete_peak(10_000));
+    assert!(
+        p10k.saturating_sub(p100) <= (4 << 20),
+        "DELETE IN under 1 TiB disk limit must stay bounded as rows grow 100x (100={p100}, 10k={p10k})"
+    );
+}
+
+#[test]
+fn a_join_does_not_evaluate_fallible_keys_before_on() {
+    let folder = support::folder("join-fallible-key");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE l (id INTEGER PRIMARY KEY)");
+    support::run(&db, "CREATE TABLE l_empty (id INTEGER PRIMARY KEY)");
+    support::run(&db, "CREATE TABLE r (id INTEGER PRIMARY KEY, pad TEXT)");
+    support::run(&db, "INSERT INTO l VALUES (1)");
+    // Row id=1 would divide by zero in 1 / (r.id - 1); large padding forces right-side spill
+    // under the 16 MiB reader.
+    for id in 1..=40_i64 {
+        let row = params! { "id" => id, "pad" => support::letters(id, MIB / 2) };
+        db.execute("INSERT INTO r (id, pad) VALUES ($id, $pad)", &row)
+            .unwrap();
+    }
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    for sql in [
+        "SELECT l.id, r.id FROM l JOIN r ON r.id <> 1 AND l.id = 1 / (r.id - 1)",
+        "SELECT l.id, r.id FROM l LEFT JOIN r ON r.id <> 1 AND l.id = 1 / (r.id - 1)",
+    ] {
+        for reader in &readers {
+            let rows = reader.execute(sql, &params! {}).unwrap().rows().to_vec();
+            assert_eq!(rows, [[Value::Int64(1), Value::Int64(2)]], "{sql}");
+        }
+    }
+    // Empty left side: ON never runs, so an unguarded fallible expression on r must not raise.
+    let empty_sql = "SELECT l_empty.id, r.id FROM l_empty JOIN r ON l_empty.id = 1 / (r.id - 1)";
+    for reader in &readers {
+        let rows = reader
+            .execute(empty_sql, &params! {})
+            .unwrap()
+            .rows()
+            .to_vec();
+        assert!(rows.is_empty(), "{empty_sql}: {rows:?}");
+    }
+    // An infallible equality later in ON must not skip a pair before an earlier fallible
+    // predicate runs; reversing the predicates lets the equality short-circuit the fallible arm.
+    support::run(&db, "CREATE TABLE lg (id INTEGER PRIMARY KEY, g INTEGER)");
+    support::run(
+        &db,
+        "CREATE TABLE rg (id INTEGER PRIMARY KEY, g INTEGER, pad TEXT)",
+    );
+    support::run(&db, "INSERT INTO lg VALUES (1, 7)");
+    for id in 1..=40_i64 {
+        let row = params! { "id" => id, "g" => id + 8, "pad" => support::letters(id, MIB / 2) };
+        db.execute("INSERT INTO rg (id, g, pad) VALUES ($id, $g, $pad)", &row)
+            .unwrap();
+    }
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    for sql in [
+        "SELECT lg.id FROM lg JOIN rg ON 1 / (rg.id - 1) > 0 AND lg.g = rg.g",
+        "SELECT lg.id FROM lg LEFT JOIN rg ON 1 / (rg.id - 1) > 0 AND lg.g = rg.g",
+    ] {
+        for reader in &readers {
+            let err = reader.execute(sql, &params! {}).unwrap_err();
+            assert!(
+                err.to_string().contains("division by zero"),
+                "{sql}: expected division by zero, got {err}"
+            );
+        }
+    }
+    for (sql, expected) in [
+        (
+            "SELECT lg.id FROM lg JOIN rg ON lg.g = rg.g AND 1 / (rg.id - 1) > 0",
+            vec![],
+        ),
+        (
+            "SELECT lg.id FROM lg LEFT JOIN rg ON lg.g = rg.g AND 1 / (rg.id - 1) > 0",
+            vec![vec![Value::Int64(1)]],
+        ),
+    ] {
+        for reader in &readers {
+            let rows = reader.execute(sql, &params! {}).unwrap().rows().to_vec();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+    // Three-valued logic: when rg.g is NULL, lg.g = rg.g is UNKNOWN, so SQL AND must still
+    // evaluate 1 / (rg.id - 1) > 0 and raise division by zero (for both JOIN and LEFT JOIN,
+    // whether rg.g is indexed or unindexed).
+    support::run(
+        &db,
+        "CREATE TABLE rg_null (id INTEGER PRIMARY KEY, g INTEGER, pad TEXT)",
+    );
+    support::run(&db, "CREATE INDEX idx_rg_null_g ON rg_null (g)");
+    db.execute(
+        "INSERT INTO rg_null (id, g, pad) VALUES (1, NULL, $pad)",
+        &params! { "pad" => support::letters(1, MIB / 2) },
+    )
+    .unwrap();
+    for id in 2..=40_i64 {
+        let row = params! { "id" => id, "g" => id + 8, "pad" => support::letters(id, MIB / 2) };
+        db.execute(
+            "INSERT INTO rg_null (id, g, pad) VALUES ($id, $g, $pad)",
+            &row,
+        )
+        .unwrap();
+    }
+    let readers = [
+        support::open_reader(&folder, Some(256 << 20)),
+        support::open_reader(&folder, Some(16 << 20)),
+    ];
+    for sql in [
+        "SELECT lg.id FROM lg JOIN rg_null ON lg.g = rg_null.g AND 1 / (rg_null.id - 1) > 0",
+        "SELECT lg.id FROM lg LEFT JOIN rg_null ON lg.g = rg_null.g AND 1 / (rg_null.id - 1) > 0",
+    ] {
+        for reader in &readers {
+            let err = reader.execute(sql, &params! {}).unwrap_err();
+            assert!(
+                err.to_string().contains("division by zero"),
+                "{sql}: expected division by zero under NULL, got {err}"
+            );
+        }
+    }
 }

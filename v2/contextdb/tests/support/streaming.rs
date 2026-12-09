@@ -176,7 +176,7 @@ fn check(folder: &Path, case: usize, before: &str, after: &str, success: bool, r
             after
         );
     }
-    db.set_disk_limit(None).unwrap();
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     support::run(&db, "INSERT INTO t(id,name,tag) VALUES(999999,'next',0)");
 }
 fn worker(role: support::Role) {
@@ -238,8 +238,11 @@ fn worker(role: support::Role) {
     // Every faulted run commits its disk limit before it begins, none for the control, so the
     // control's growth is the growth a limited run meets.
     if mode != 0 {
-        db.set_disk_limit((mode == 3).then(|| role.number("limit")))
-            .unwrap();
+        let limit = (mode == 3).then(|| role.number("limit"));
+        db.set_disk_limit(
+            limit.map_or(contextdb::DiskLimit::Unlimited, contextdb::DiskLimit::Bytes),
+        )
+        .unwrap();
     }
     support::say(format!("begins {}", calls.load(Ordering::SeqCst)));
     let success = std::cell::Cell::new(false);
@@ -674,7 +677,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let tx = db.transaction().unwrap();
     let held = tx.execute("UPDATE u SET body = $body", &params! {"body" => body});
     assert!(
-        matches!(held, Err(Error::MemoryBudgetExceeded { .. })),
+        matches!(held, Err(Error::MemoryLimitExceeded { .. })),
         "{held:?}"
     );
 }

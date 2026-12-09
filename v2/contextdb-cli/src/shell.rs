@@ -394,11 +394,20 @@ impl<'a> Shell<'a> {
                 if self.trace {
                     self.output.trace(&result);
                 }
-                Ok(if result.is_report() {
+                let printed = if result.is_report() {
                     self.output.fields(&result)
                 } else {
                     self.output.result(&result)
-                })
+                };
+                // Read past comments, as the statement is.
+                let mut words = Words(sql).map_while(Result::ok);
+                let disk = matches!((words.next(), words.next()), (Some(verb), Some(name))
+                    if ["set", "show"].contains(&verb.as_str()) && name.starts_with("disk_limit"));
+                Ok(printed.inspect(|()| {
+                    if disk {
+                        self.output.limit_notes(&result)
+                    }
+                }))
             }
         })();
         self.answered(result, sql)
@@ -492,7 +501,7 @@ impl Iterator for Words<'_> {
         let s = loop {
             let s = self.0.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if let Some(line) = s.strip_prefix("--") {
-                self.0 = line.find(['\n', '\r']).map_or("", |at| &line[at..]);
+                self.0 = line.find('\n').map_or("", |at| &line[at..]);
             } else if s.starts_with("/*") {
                 let Some(end) = comment_end(s) else {
                     return Some(Err(Error::ParseError("unterminated /* comment".into())));

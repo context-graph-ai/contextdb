@@ -1,7 +1,8 @@
 //! Extends events.rs's commit outcomes; the absent plug-in/subscriber API is isolated here.
 mod support;
 use contextdb::{
-    ChangeSet, CommitEvent, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, Result,
+    ChangeSet, CommitEvent, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, MemoryLimit,
+    Result,
 };
 use std::sync::{
     Arc, Mutex,
@@ -10,7 +11,7 @@ use std::sync::{
 };
 use support::*;
 struct Probe(
-    &'static str,
+    Mutex<&'static str>,
     Mutex<Vec<Receiver<CommitEvent>>>,
     AtomicU64,
     Mutex<Vec<String>>,
@@ -18,8 +19,10 @@ struct Probe(
 impl DatabasePlugin for Probe {
     fn pre_commit(&self, changes: &ChangeSet, _: CommitSource) -> Result<()> {
         assert!(!changes.is_empty());
-        if self.0 == "veto" {
-            return Err(Error::PlanError("host veto".into()));
+        match *self.0.lock().unwrap() {
+            "veto" => return Err(Error::PlanError("host veto".into())),
+            "panic" => panic!("host panic"),
+            _ => {}
         }
         Ok(())
     }
@@ -38,7 +41,7 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
         run(&db, "CREATE TABLE notes (id INT PRIMARY KEY)");
         close(db);
         let probe = Arc::new(Probe(
-            outcome,
+            Mutex::new(outcome),
             Mutex::default(),
             AtomicU64::new(0),
             Mutex::default(),
@@ -91,8 +94,26 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
         if outcome != "commit" {
             assert_eq!(watermark(&db), before);
         }
+        // A memory limit whose commit is refused or panics is not in force, nor remembered.
+        let gib = MemoryLimit::from_gib;
+        if outcome == "veto" {
+            *probe.0.lock().unwrap() = "commit";
+            db.set_memory_limit(gib(1)).unwrap();
+            *probe.0.lock().unwrap() = "veto";
+            for limit in [gib(2), MemoryLimit::from_mib(512)] {
+                assert!(db.set_memory_limit(limit).is_err());
+                assert_eq!(db.memory_limit().unwrap(), gib(1));
+            }
+            *probe.0.lock().unwrap() = "panic";
+            let set = std::panic::AssertUnwindSafe(|| db.set_memory_limit(gib(2)));
+            assert!(std::panic::catch_unwind(set).is_err());
+            assert_eq!(db.memory_limit().unwrap(), gib(1));
+        }
         probe.1.lock().unwrap().clear();
         let db = reopen(db, &folder);
+        if outcome == "veto" {
+            assert_eq!(db.memory_limit().unwrap(), gib(1));
+        }
         assert_eq!(
             int(&db, "SELECT COUNT(*) FROM notes"),
             if outcome == "commit" { 2 } else { 0 }

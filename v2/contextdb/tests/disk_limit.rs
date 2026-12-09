@@ -1,5 +1,6 @@
 mod support;
-use contextdb::{DatabaseOpenOptions, Error, Value, params};
+use contextdb::{DatabaseOpenOptions, DiskLimit, Error, Value, params};
+use std::sync::atomic::{AtomicBool, Ordering};
 use support::Child;
 #[test]
 fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
@@ -10,11 +11,22 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     support::declare_docs(&db, 2048, "");
     let bytes = std::fs::metadata(folder.join("data")).unwrap().len();
     let limit = bytes / 2;
-    db.set_disk_limit(Some(limit)).unwrap();
+    // With no limit, what the store can still grow is a number: the disk's free space.
+    let shown = support::rows(&db, "SHOW DISK_LIMIT");
+    assert!(
+        matches!(shown[0][2], Value::Int64(free) if free > 0),
+        "{shown:?}"
+    );
+    db.set_disk_limit(limit).unwrap();
     let bytes = std::fs::metadata(folder.join("data")).unwrap().len();
-    assert_eq!(db.disk_limit().unwrap(), Some(limit));
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(limit));
     let shown = support::rows(&db, "SHOW DISK_LIMIT");
     assert_eq!(shown[0][0], Value::Int64(limit as i64));
+    assert_eq!(
+        shown[0][2],
+        Value::Int64(0),
+        "a file over its limit can grow by nothing"
+    );
     let body = support::letters(7, 2 << 20);
     let insert = "INSERT INTO t (id, name, tag) VALUES (4, $body, 0)";
     let args = params! {"body" => body};
@@ -36,19 +48,40 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     support::run(&db, "UPDATE t SET tag = 9 WHERE id = 1");
     assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 1"), 9);
     assert_eq!(std::fs::metadata(folder.join("data")).unwrap().len(), bytes);
-    support::run(&db, "SET DISK_LIMIT 16M");
+    // A SET answers with the row a SHOW then gives: the limit and the bytes its commit left.
+    let set = support::rows(&db, "SET DISK_LIMIT 16M");
+    assert_eq!(set[0][..2], support::rows(&db, "SHOW DISK_LIMIT")[0][..2]);
     db.execute(insert, &args).unwrap();
     assert!(std::fs::metadata(folder.join("data")).unwrap().len() <= 16 << 20);
     support::close(db);
     let db = contextdb::Database::open(&folder).unwrap();
-    assert_eq!(db.disk_limit().unwrap(), Some(16 << 20));
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(16 << 20));
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 4);
-    // The statement's door persisted its limit; the method's door persists too.
-    db.set_disk_limit(Some(48 << 20)).unwrap();
+    // The statement's door persisted its limit; the method's door persists too. The two numbers
+    // the store saves "never set" and no limit as are refused as sizes, and change nothing.
+    let mib_48 = DiskLimit::from_mib(48);
+    db.set_disk_limit(mib_48).unwrap();
+    for refused in [u64::MAX - 1, u64::MAX] {
+        assert!(db.set_disk_limit(DiskLimit::Bytes(refused)).is_err());
+        assert_eq!(db.disk_limit().unwrap(), mib_48);
+    }
+    // Given to an open that would recreate the store, they are refused before it is touched.
+    support::close(db);
+    for refused in [u64::MAX - 1, u64::MAX] {
+        let mut options = DatabaseOpenOptions::default();
+        options.create = contextdb::Create::Fresh;
+        options.disk_limit = Some(DiskLimit::Bytes(refused));
+        assert!(support::open_with(&folder, options).is_err());
+    }
+    let db = contextdb::Database::open(&folder).unwrap();
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 4);
     let db = support::reopen(db, &folder);
-    assert_eq!(db.disk_limit().unwrap(), Some(48 << 20));
-    db.set_disk_limit(None).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), mib_48);
+    db.set_disk_limit(u64::MAX).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::Unlimited);
     db.set_memory_limit(64 << 20).unwrap();
+    // Each copy below remembers the open store's limit, its file's length.
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
     for mode in [
         contextdb::Maintenance::Caller,
         contextdb::Maintenance::Engine,
@@ -58,14 +91,14 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         let bytes = std::fs::metadata(stopped.join("data")).unwrap().len();
         let mut options = DatabaseOpenOptions::default();
         options.maintenance = mode;
-        options.disk_limit = Some(bytes);
+        options.disk_limit = Some(DiskLimit::Bytes(bytes));
         let recovered = contextdb::Database::open_with_options(&stopped, options).unwrap();
         let sql = "UPDATE t SET tag = 27 WHERE id = 1";
         if mode == contextdb::Maintenance::Caller {
             let error = recovered.execute(sql, &params! {}).unwrap_err();
             assert!(matches!(error, Error::DiskLimitExceeded {
-                operation: "write", current_bytes, budget_limit_bytes, hint,
-            } if current_bytes == bytes && budget_limit_bytes == bytes
+                operation: "write", current_bytes, limit_bytes, hint,
+            } if current_bytes == bytes && limit_bytes == bytes
                 && hint.contains("free space is being found") && hint.contains("run maintenance")));
             // The rebuild's own step says it advanced even when the count still to class does
             // not move, which is what a waiting writer reads (design 4, S2 rule 3).
@@ -94,7 +127,7 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         // the room of one update, so only the store the test's own cycles left is taken.
         if mode == contextdb::Maintenance::Caller {
             let mut options = DatabaseOpenOptions::default();
-            options.disk_limit = Some(std::fs::metadata(stopped.join("data")).unwrap().len());
+            options.disk_limit = Some(DiskLimit::Bytes(support::data_file(&stopped)));
             let reopened = support::open_with(&stopped, options).unwrap();
             for _ in 0..6 {
                 support::run(&reopened, sql);
@@ -102,6 +135,7 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
             support::close(reopened);
         }
     }
+    db.set_disk_limit(DiskLimit::Unlimited).unwrap();
     for id in 5..=8 {
         db.execute(
             "INSERT INTO t VALUES ($id, $body, 0)",
@@ -128,19 +162,23 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         );
     }
     support::close(db);
-    let mut options = DatabaseOpenOptions::default();
-    options.disk_limit = Some(32 << 20);
-    let db = support::open_with(&folder, options).unwrap();
-    assert_eq!(db.disk_limit().unwrap(), Some(32 << 20));
-    let db = support::reopen(db, &folder);
-    assert_eq!(db.disk_limit().unwrap(), None);
+    // A limit given at open is the store's, remembered as SET remembers it.
+    for given in [DiskLimit::from_mib(32), DiskLimit::Unlimited] {
+        let mut options = DatabaseOpenOptions::default();
+        options.disk_limit = Some(given);
+        let db = support::open_with(&folder, options).unwrap();
+        assert_eq!(db.disk_limit().unwrap(), given);
+        let db = support::reopen(db, &folder);
+        assert_eq!(db.disk_limit().unwrap(), given);
+        support::close(db);
+    }
 }
 
 #[test]
 fn a_refused_vector_write_changes_no_row_watermark_or_search() {
     let (folder, db) = support::built("disk-limit-vectors", 2, "", 50);
     let size = support::data_file(&folder);
-    db.set_disk_limit(Some(size)).unwrap();
+    db.set_disk_limit(size).unwrap();
     let search = "SELECT id FROM docs ORDER BY v <=> [0.5, 0.5] USE VECTOR EXACT LIMIT 5";
     let before = (support::watermark(&db), support::rows(&db, search));
     let sql = "UPDATE docs SET ctx = $big, v = [9.0, 9.0]";
@@ -160,7 +198,7 @@ fn an_index_build_under_the_disk_limit_is_refused_and_the_old_answers_serve_unti
     let wanted = support::stored(&db, support::DOCS).nearest(|_| true, &query, 10);
     let size = || std::fs::metadata(folder.join("data")).unwrap().len();
     let limit = size();
-    db.set_disk_limit(Some(limit)).unwrap();
+    db.set_disk_limit(limit).unwrap();
     for _ in 0..20 {
         let outcome = db.run_maintenance_cycle();
         assert!(outcome.is_ok() || matches!(outcome, Err(Error::DiskLimitExceeded { .. })));
@@ -170,7 +208,7 @@ fn an_index_build_under_the_disk_limit_is_refused_and_the_old_answers_serve_unti
         );
         support::assert_nearest(&db, &sql, &query, &wanted, "the old state serves");
     }
-    db.set_disk_limit(None).unwrap();
+    db.set_disk_limit(DiskLimit::Unlimited).unwrap();
     support::maintenance(&db);
     support::assert_nearest(&db, &sql, &query, &wanted, "built once room returned");
 }
@@ -231,6 +269,50 @@ fn shown_partitions(role: &support::Role) {
 }
 
 #[test]
+fn a_partition_a_full_disk_stalled_is_told_apart_from_one_at_the_disk_limit() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    // No disk limit: a seal refused because the disk is full says so, and what frees it.
+    let folder = support::folder("full-disk-not-limit");
+    let armed = std::sync::Arc::new(AtomicBool::new(false));
+    let (growing, file) = (armed.clone(), folder.join("data"));
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.storage = Some(support::failing_storage(move |call| match call {
+        support::Call::Resize(len)
+            if growing.load(SeqCst) && len > std::fs::metadata(&file)?.len() =>
+        {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        _ => Ok(()),
+    }));
+    let db = support::open_with(&folder, options).unwrap();
+    support::declare_docs(&db, 64, "PARTITION_KEY (ctx) INDEXING_THRESHOLD 100000");
+    support::load_docs(&db, 1..=5000, "a", |n| support::vector(n, 64));
+    armed.store(true, SeqCst);
+    db.run_maintenance_cycle()
+        .expect("a seal refused for room is recorded, and the cycle goes on");
+    armed.store(false, SeqCst);
+    // Told the same once the open store's folder is moved, as its `space` file is read
+    // through the folder the store holds open.
+    let moved = support::folder("full-disk-not-limit-moved");
+    for at in [&folder, &moved] {
+        if at == &moved {
+            std::fs::rename(&folder, &moved).unwrap();
+        }
+        let shown = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR docs.v");
+        let words = ["maintenance_state", "maintenance_reason", "recovery_action"];
+        let told: Vec<_> = shown
+            .iter()
+            .map(|row| words.map(|name| support::word(row, name)))
+            .collect();
+        assert_eq!(
+            told,
+            [["stalled", "disk_full", "free space on this disk"]],
+            "{at:?}"
+        );
+    }
+}
+
+#[test]
 fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() {
     if let Some(role) = support::role() {
         return shown_partitions(&role);
@@ -261,7 +343,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         // At the file's length as the limit, rows of a few pages each fill the free pages until
         // one is refused: a few pages stay free, far fewer than one partition's seal writes.
         let limit = support::data_file(&folder);
-        db.set_disk_limit(Some(limit)).unwrap();
+        db.set_disk_limit(limit).unwrap();
         support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
         for id in 0.. {
             let row = params! { "id" => id, "body" => support::letters(id, 12_000) };
@@ -302,7 +384,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         support::run(&db, "UPDATE other SET n = 1 WHERE id = 1");
         told("after an unrelated commit");
         // A PURGE of the stalled partition's rows leaves its key value nowhere in the space file.
-        db.set_disk_limit(None).unwrap();
+        db.set_disk_limit(DiskLimit::Unlimited).unwrap();
         support::run(&db, &format!("PURGE FROM docs WHERE ctx = '{first}'"));
         support::close(db);
         let space = std::fs::read(folder.join("space")).unwrap();
@@ -321,51 +403,6 @@ fn retry(folder: &std::path::Path) -> Option<(Vec<u8>, u32, u8)> {
     let space = std::fs::read(folder.join("space")).ok()?;
     let k = u32::from_le_bytes(space.get(17..21)?.try_into().unwrap());
     Some((space.get(1..17)?.to_vec(), k, *space.get(21)?))
-}
-
-#[test]
-fn a_disk_limit_set_at_a_packed_store_s_length_never_grows_the_file_past_it() {
-    // A declared limit refuses growth past it, and the commit that records a lower limit is no
-    // exception: setting it never leaves the file past it, open or once closed. With no page
-    // free, that commit itself has no room and is refused as any other would be.
-    let folder = support::folder("limit-at-packed-length");
-    let db = support::open(&folder);
-    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
-    let put = |id: i64, n: usize| {
-        let row = params! { "id" => id, "body" => support::letters(id + 1000, n) };
-        db.execute("INSERT INTO t VALUES ($id, $body)", &row)
-            .unwrap();
-    };
-    put(-1, 60_000);
-    (1..=40).for_each(|id| put(id, 3000));
-    put(0, 60_000);
-    (41..=60).for_each(|id| put(id, 3000));
-    for pass in 0.. {
-        assert!(pass < 64, "a tidy-up pass of a small store ends");
-        if db.compact_now().unwrap().work_remaining == Some(false) {
-            break;
-        }
-    }
-    let limit = support::data_file(&folder);
-    let set = db.set_disk_limit(Some(limit));
-    assert!(
-        matches!(set, Ok(()) | Err(Error::DiskLimitExceeded { .. })),
-        "setting a limit is recorded or refused for room: {set:?}"
-    );
-    assert_eq!(
-        db.disk_limit().unwrap(),
-        set.is_ok().then_some(limit),
-        "a refused setting leaves the prior limit, none here, in force"
-    );
-    assert!(
-        support::data_file(&folder) <= limit,
-        "setting the limit grew the file past it"
-    );
-    support::close(db);
-    assert!(
-        support::data_file(&folder) <= limit,
-        "the close after setting the limit grew the file past it"
-    );
 }
 
 #[test]
@@ -396,7 +433,7 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
     }
     support::run(&db, "DELETE FROM t WHERE id = -1");
     let limit = support::data_file(&folder);
-    db.set_disk_limit(Some(limit)).unwrap();
+    db.set_disk_limit(limit).unwrap();
     assert_eq!(
         support::data_file(&folder),
         limit,
@@ -466,10 +503,13 @@ fn under_a_disk_limit_above_the_file_the_store_fills_to_within_a_page_of_it() {
     // it: with room left, rows go in until the file ends within one 4096-byte page (the smallest
     // growth the store makes) of the limit, and only the write that does not fit is refused.
     let folder = support::folder("fills-to-the-limit");
-    let db = support::open(&folder);
+    let refusing = std::sync::Arc::new(AtomicBool::new(false));
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(std::sync::Arc::new(Refusing(refusing.clone())));
+    let db = support::open_with(&folder, options).unwrap();
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
     let limit = support::data_file(&folder) + (1 << 20) + 1234;
-    db.set_disk_limit(Some(limit)).unwrap();
+    db.set_disk_limit(limit).unwrap();
     let put = |id: i64| {
         let row = params! { "id" => id, "body" => support::letters(id, 3000) };
         db.execute("INSERT INTO t VALUES ($id, $body)", &row)
@@ -496,5 +536,84 @@ fn under_a_disk_limit_above_the_file_the_store_fills_to_within_a_page_of_it() {
         (length, kept),
         "the refused write kept no row and no byte of the file"
     );
+    // At a limit of the file's own length, with a reader keeping every page freed after it
+    // opened and the rest filled, no commit fits: not even the one that saves a setting.
+    let full_bytes = support::data_file(&folder);
+    db.set_disk_limit(full_bytes).unwrap();
+    let reader = support::open_reader(&folder, None);
+    let pinned = reader.open_cursor("SELECT id FROM t", &params! {}).unwrap();
+    let tiny = |id: i64| db.execute("INSERT INTO t VALUES ($id, 'x')", &params! { "id" => id });
+    while put(kept).is_ok() || tiny(kept).is_ok() {
+        kept += 1;
+    }
+    let full = DiskLimit::Bytes(full_bytes);
+    // A raise a plug-in refuses leaves the old limit in force: the write is still refused.
+    refusing.store(true, Ordering::SeqCst);
+    assert!(db.set_disk_limit(DiskLimit::Unlimited).is_err());
+    refusing.store(false, Ordering::SeqCst);
+    assert_eq!(db.disk_limit().unwrap(), full);
+    let still = put(kept).unwrap_err();
+    assert!(
+        matches!(still, Error::DiskLimitExceeded { .. }),
+        "{still:?}"
+    );
+    // A finite raise too small for one new page reports the proposed limit and keeps the old one.
+    let small = db
+        .set_disk_limit(DiskLimit::Bytes(full_bytes + 1))
+        .unwrap_err();
+    assert!(
+        matches!(small, Error::DiskLimitExceeded { limit_bytes, .. } if limit_bytes == full_bytes + 1),
+        "{small:?}"
+    );
+    assert_eq!(db.disk_limit().unwrap(), full);
+    // The full store takes a higher limit, then none, with nothing deleted; the write then fits.
+    db.set_disk_limit(limit + (1 << 20)).unwrap();
+    support::run(&db, "SET DISK_LIMIT UNLIMITED");
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), kept);
+    drop((pinned, reader));
+    put(kept).unwrap();
     support::close(db);
+}
+
+#[test]
+fn set_disk_limit_charges_its_returned_row_until_dropped() {
+    let folder = support::folder("disk-limit-reply-lease");
+    let db = support::open(&folder);
+    let used = || match &support::rows(&db, "SHOW MEMORY_LIMIT")[0][1] {
+        Value::Int64(n) => *n as u64,
+        other => panic!("expected integer used bytes, got {other:?}"),
+    };
+    let baseline = used();
+    let reply = db.execute("SET DISK_LIMIT '64M'", &params! {}).unwrap();
+    assert_eq!(reply.rows().len(), 1);
+    let while_held = used();
+    assert!(
+        while_held > baseline,
+        "returned SET DISK_LIMIT row must hold a non-zero memory lease: baseline={baseline}, while_held={while_held}"
+    );
+    drop(reply);
+    let after_drop = used();
+    assert!(
+        after_drop < while_held,
+        "dropping SET DISK_LIMIT reply must release its lease: while_held={while_held}, after_drop={after_drop}"
+    );
+    // API setter still works without constructing a reply row.
+    db.set_disk_limit(DiskLimit::Unlimited).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::Unlimited);
+    support::close(db);
+}
+
+/// Refuses every commit while its switch is on.
+struct Refusing(std::sync::Arc<AtomicBool>);
+impl contextdb::DatabasePlugin for Refusing {
+    fn pre_commit(
+        &self,
+        _: &contextdb::ChangeSet,
+        _: contextdb::CommitSource,
+    ) -> contextdb::Result<()> {
+        match self.0.load(Ordering::SeqCst) {
+            true => Err(Error::PlanError("refused".into())),
+            false => Ok(()),
+        }
+    }
 }

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use super::{Given, Rules, split};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::query::Reader;
 use crate::schema::{Catalog, Table};
 use crate::store::{ChangeSet, CountId};
@@ -74,11 +74,11 @@ pub(crate) fn fill_kept_count(
     table: &Table,
     catalog: &Catalog,
     changes: &mut ChangeSet,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<()> {
     let (params, reader) = (HashMap::new(), Reader::admin());
-    let kept = crate::query::Kept::new(budget.passing("expression evaluation")?);
-    let given = Given::admin(&params, catalog, budget, &reader, &kept);
+    let kept = crate::query::Kept::new(quota.peak_lease("expression evaluation")?);
+    let given = Given::admin(&params, catalog, quota, &reader, &kept);
     let kept = table.rules.counts.iter().enumerate();
     let made = kept.filter(|(_, count)| counts.contains(&count.id));
     let made: Vec<usize> = made.map(|(at, _)| at).collect();

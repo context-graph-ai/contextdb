@@ -306,6 +306,25 @@ pub(crate) fn reserve(
     }
 }
 
+/// The bytes free to an unprivileged user on the disk the open `file` is on.
+pub(crate) fn free_bytes(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor is open for the call, which fills `stats` on success.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `stats` is filled.
+    let stats = unsafe { stats.assume_init() };
+    // The two counts are narrower than `u64` on some systems.
+    let bytes = |blocks: u64, size: u64| blocks.saturating_mul(size);
+    Ok(bytes(widen(stats.f_bavail), widen(stats.f_frsize)))
+}
+
+fn widen(n: impl Into<u64>) -> u64 {
+    n.into()
+}
+
 /// Removes `name` from the open `directory`, wherever that directory has since been moved.
 pub(crate) fn unlink_in(directory: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -339,25 +358,29 @@ pub(crate) fn remove_dir_all_in(
 pub(crate) fn create_dir_in(
     directory: &std::fs::File,
     name: &std::ffi::OsStr,
+    mode: libc::mode_t,
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let name = c_name(name)?;
     // SAFETY: `name` is a NUL-terminated string alive for the call, the descriptor is open.
-    if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+    if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), mode) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 /// How [`open_in`] opens a file: a folder, to read, to read and write, to read and write made
-/// when missing, or to write made empty.
+/// when missing, the same made for its owner alone, to write made empty, or to read and write
+/// made new, refused when there.
 #[derive(Clone, Copy)]
 pub(crate) enum Opening {
     Folder,
     Read,
     Write,
     Kept,
+    Private,
     Replaced,
+    New,
 }
 
 /// Opens `name` in the open `directory` as `how` says, wherever that directory has since been
@@ -393,18 +416,24 @@ fn opened_at(
     own: bool,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{FromRawFd, OwnedFd};
+    let mode = if matches!(how, Opening::Private) {
+        0o600
+    } else {
+        0o666
+    };
     let how = match how {
         Opening::Folder => libc::O_RDONLY | libc::O_DIRECTORY,
         Opening::Read => libc::O_RDONLY,
         Opening::Write => libc::O_RDWR,
-        Opening::Kept => libc::O_RDWR | libc::O_CREAT,
+        Opening::Kept | Opening::Private => libc::O_RDWR | libc::O_CREAT,
         Opening::Replaced => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        Opening::New => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
     };
     let flags = how | libc::O_CLOEXEC | if own { libc::O_NOFOLLOW } else { 0 };
     // SAFETY: `name` is a NUL-terminated string alive for the call, `at` is open, and a
     // descriptor the call opens is owned by nothing else.
     let opened = unsafe {
-        let fd = libc::openat(at, name.as_ptr(), flags, 0o666 as libc::c_uint);
+        let fd = libc::openat(at, name.as_ptr(), flags, mode as libc::c_uint);
         (fd >= 0).then(|| OwnedFd::from_raw_fd(fd))
     };
     opened.ok_or_else(std::io::Error::last_os_error)
@@ -570,8 +599,8 @@ pub(crate) fn machine_memory() -> Option<u64> {
 }
 
 /// The writer's undeclared limit.
-pub(crate) fn default_memory_limit(floor: u64) -> u64 {
-    crate::memory::default_limit(machine_memory(), floor)
+pub(crate) fn default_memory_limit(minimum: u64) -> u64 {
+    crate::memory::default_writer_memory_limit_bytes(machine_memory(), minimum)
 }
 
 /// Takes a lock. None of this part's locks is held across a step that can leave what the lock
@@ -586,5 +615,49 @@ pub(crate) fn try_locked<T>(lock: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
         Ok(held) => Some(held),
         Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
         Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The first page of a file mapped shared, so every program that maps it reads and changes one
+/// set of numbers; the page is unmapped when this is dropped. The file is never made shorter
+/// while it is mapped: a page that is not there would end the program that touched it.
+pub(crate) struct SharedPage(std::ptr::NonNull<std::sync::atomic::AtomicU64>);
+
+// SAFETY: the page is only ever reached through its atomic numbers.
+unsafe impl Send for SharedPage {}
+// SAFETY: as above.
+unsafe impl Sync for SharedPage {}
+
+impl SharedPage {
+    /// The bytes mapped, and the numbers they hold.
+    pub(crate) const BYTES: u64 = 4096;
+    const NUMBERS: usize = Self::BYTES as usize / 8;
+
+    /// Maps the first page of `file`, open to read and write, which the caller has made at
+    /// least a page long.
+    pub(crate) fn map(file: &std::fs::File) -> std::io::Result<SharedPage> {
+        use std::os::fd::AsRawFd;
+        let (both, shared) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
+        let null = std::ptr::null_mut();
+        // SAFETY: a new mapping of a page the file holds; nothing else is mapped at its address.
+        let at = unsafe { libc::mmap(null, Self::NUMBERS * 8, both, shared, file.as_raw_fd(), 0) };
+        match std::ptr::NonNull::new(at.cast()) {
+            Some(at) if at.as_ptr() != libc::MAP_FAILED.cast() => Ok(SharedPage(at)),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// The number at `n`, of the 512 the page holds.
+    pub(crate) fn number(&self, n: usize) -> &std::sync::atomic::AtomicU64 {
+        assert!(n < Self::NUMBERS, "a number on the page");
+        // SAFETY: the page is mapped while `self` lives, aligned, and `n` is inside it.
+        unsafe { &*self.0.as_ptr().add(n) }
+    }
+}
+
+impl Drop for SharedPage {
+    fn drop(&mut self) {
+        // SAFETY: the page was mapped by `map` and no reference to it outlives `self`.
+        unsafe { libc::munmap(self.0.as_ptr().cast(), Self::NUMBERS * 8) };
     }
 }

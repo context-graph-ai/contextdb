@@ -1,5 +1,5 @@
 //! Declared settings: one slot, reader and check for every policy.
-use crate::types::MemoryLimit;
+use crate::types::{Ceiling, MemoryLimit};
 use crate::{Error, Result};
 
 pub(crate) type Values = [Declared; 8];
@@ -8,7 +8,7 @@ pub(crate) type Values = [Declared; 8];
 pub(crate) enum Declared {
     /// Nothing declared, or `DEFAULT`: the setting's default is in force.
     Default,
-    /// `NONE`: a byte limit with no ceiling.
+    /// `UNLIMITED`: a byte limit with no ceiling.
     Unlimited,
     Value(u64),
 }
@@ -63,7 +63,7 @@ use Kind::*;
 const START: u64 = 0.05f64.to_bits();
 const STOP: u64 = 0.02f64.to_bits();
 /// Each setting's statement, kind and default number. The byte limits have no default number:
-/// [`applied`] gives memory a share of the machine and the disk no ceiling.
+/// memory's default is a share of the machine, and the disk's is no ceiling.
 pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET MEMORY_LIMIT", Bytes, 0),
     ("SET DISK_LIMIT", Bytes, 0),
@@ -82,26 +82,27 @@ pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET STATEMENT_STATISTICS_LIMIT", Many, 1024),
     ("SET MAINTENANCE_POLL_INTERVAL", Seconds, 60_000),
 ];
-/// The value in force for `declared` at `at`, `None` for no ceiling; a default memory limit is
-/// the one above `floor`.
-pub(crate) fn applied(at: Setting, declared: Declared, floor: u64) -> Option<u64> {
-    match declared {
-        Declared::Value(n) => Some(n),
-        Declared::Unlimited => None,
-        Declared::Default => match at {
-            MemoryLimit => Some(crate::system::default_memory_limit(floor)),
-            DiskLimit => None,
-            _ => Some(at.default()),
-        },
-    }
-}
-
 impl From<Declared> for MemoryLimit {
     fn from(declared: Declared) -> Self {
         match declared {
             Declared::Default => MemoryLimit::Default,
             Declared::Unlimited => MemoryLimit::Unlimited,
             Declared::Value(bytes) => MemoryLimit::Bytes(bytes),
+        }
+    }
+}
+
+/// The ceiling a declared disk limit puts in force: its number, and none for `DEFAULT` or
+/// no limit.
+pub(crate) fn disk_ceiling(declared: Declared) -> Ceiling {
+    declared.number().map_or(Ceiling::Unlimited, Ceiling::Bytes)
+}
+
+impl From<crate::types::DiskLimit> for Declared {
+    fn from(limit: crate::types::DiskLimit) -> Self {
+        match limit {
+            crate::types::DiskLimit::Unlimited => Declared::Unlimited,
+            crate::types::DiskLimit::Bytes(bytes) => Declared::Value(bytes),
         }
     }
 }
@@ -114,16 +115,6 @@ impl From<MemoryLimit> for Declared {
             MemoryLimit::Bytes(bytes) => Declared::Value(bytes),
         }
     }
-}
-
-/// Decodes the stored persistent representation of a memory limit into a domain [`MemoryLimit`].
-pub(crate) fn decode_memory_limit(declared: Declared) -> MemoryLimit {
-    declared.into()
-}
-
-/// Encodes a domain [`MemoryLimit`] into its stored persistent representation.
-pub(crate) fn encode_memory_limit(limit: MemoryLimit) -> Declared {
-    limit.into()
 }
 pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
     Setting::ALL
@@ -148,9 +139,9 @@ pub fn parse_size(text: &str) -> Result<usize> {
         .unwrap_or(text.len());
     let factor = match text[end..].to_ascii_uppercase().as_str() {
         "" => 1,
-        "K" => 1 << 10,
-        "M" => 1 << 20,
-        "G" => 1 << 30,
+        "K" => crate::types::KIB as usize,
+        "M" => crate::types::MIB as usize,
+        "G" => crate::types::GIB as usize,
         _ => 0,
     };
     text[..end]
@@ -179,7 +170,26 @@ impl std::str::FromStr for MemoryLimit {
         }
     }
 }
-/// Refuses `Bytes(u64::MAX)`, which a budget would read as no ceiling while sizing caches from it.
+impl std::str::FromStr for crate::types::DiskLimit {
+    type Err = Error;
+    /// A size as [`parse_size`] reads it, or `unlimited`, in any letter case.
+    fn from_str(text: &str) -> Result<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "unlimited" => Ok(Self::Unlimited),
+            _ => parse_size(text)
+                .ok()
+                .map(|n| n as u64)
+                .filter(|n| *n < u64::MAX - 1)
+                .map(Self::Bytes)
+                .ok_or_else(|| {
+                    Error::ParseError(format!(
+                        "'{text}' is not a size in bytes, K, M or G, or unlimited"
+                    ))
+                }),
+        }
+    }
+}
+/// Refuses `Bytes(u64::MAX)`, which a quota would read as no ceiling while sizing caches from it.
 /// `u64::MAX - 1` is a valid ceiling for a session; only a stored declaration refuses it (`check`).
 pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
     if limit == MemoryLimit::Bytes(u64::MAX) {
@@ -192,13 +202,11 @@ pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
 pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     let row = &SETTINGS[at as usize];
     let text = text.trim().trim_matches('\'');
-    if text.eq_ignore_ascii_case("DEFAULT") {
+    // A disk limit is a size or no limit: it has no default to go back to.
+    if at != DiskLimit && text.eq_ignore_ascii_case("DEFAULT") {
         return Ok(Declared::Default);
     }
-    if at == MemoryLimit && text.eq_ignore_ascii_case("UNLIMITED") {
-        return Ok(Declared::Unlimited);
-    }
-    if at != MemoryLimit && matches!(row.1, Bytes) && text.eq_ignore_ascii_case("NONE") {
+    if matches!(row.1, Bytes) && text.eq_ignore_ascii_case("UNLIMITED") {
         return Ok(Declared::Unlimited);
     }
     let bad = || Error::PlanError(format!("{} has an invalid value", row.0));
@@ -234,7 +242,8 @@ pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<
         return Ok(());
     };
     let valid = match SETTINGS[at as usize].1 {
-        Bytes => at != MemoryLimit || next < u64::MAX - 1,
+        // The two largest numbers are how the store saves "never set" and no limit.
+        Bytes => next < u64::MAX - 1,
         Ratio(other) => {
             let n = f64::from_bits(next);
             let peer = values[other as usize].number().unwrap_or(other.default());

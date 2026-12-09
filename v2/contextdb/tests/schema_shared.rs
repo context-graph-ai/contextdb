@@ -19,7 +19,7 @@ fn a_declaration_whose_storage_commit_is_refused_leaves_the_schema_as_it_was() {
     let meta = db.table_meta("t").unwrap().columns.len();
     // Under a limit below the file's size, a declaration of two megabytes of text is refused.
     let bytes = std::fs::metadata(folder.join("data")).unwrap().len();
-    db.set_disk_limit(Some(bytes / 2)).unwrap();
+    db.set_disk_limit(bytes / 2).unwrap();
     let text = support::letters(3, 2 << 20);
     let create = format!("CREATE TABLE big (id INTEGER PRIMARY KEY, note TEXT DEFAULT '{text}')");
     let alter = format!("ALTER TABLE t ADD COLUMN note TEXT DEFAULT '{text}'");
@@ -48,7 +48,7 @@ fn a_declaration_whose_storage_commit_is_refused_leaves_the_schema_as_it_was() {
         ),
         "a table whose declaration was refused does not exist"
     );
-    db.set_disk_limit(None).unwrap();
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     support::run(&db, "CREATE TABLE big (id INTEGER PRIMARY KEY, note TEXT)");
     support::run(&db, "ALTER TABLE t ADD COLUMN note TEXT");
     support::insert(&db, 4..=4);

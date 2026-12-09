@@ -289,10 +289,34 @@ fn a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_say
     writer.kill();
     assert_eq!(support::format_lines(&folder), lines, "kept through a kill");
     let sql = "SELECT id FROM t ORDER BY id";
-    let alone = support::ids(&support::open_reader(&folder, None), sql);
+    let reader = support::open_reader(&folder, None);
+    let alone = support::ids(&reader, sql);
+    let data = Value::Int64(support::data_file(&folder) as i64);
+    let said = "with its writer killed, a reader measures data, never a dead writer's count";
+    assert_eq!(
+        support::rows(&reader, "SHOW DISK_LIMIT")[0][1],
+        data,
+        "{said}"
+    );
+    drop(reader);
     fs::write(folder.join("lock"), std::process::id().to_string()).unwrap();
-    let named_here = support::ids(&support::open_reader(&folder, None), sql);
+    // A `room` cut shorter than a page is never mapped: the reader counts `data` alone, and the
+    // next writer makes it a page again.
+    fs::write(folder.join("room"), b"cut").unwrap();
+    let reader = support::open_reader(&folder, None);
+    let named_here = support::ids(&reader, sql);
+    assert_eq!(
+        support::rows(&reader, "SHOW DISK_LIMIT")[0][1],
+        data,
+        "a short room is not read"
+    );
+    drop(reader);
     let db = support::open(&folder);
+    assert_eq!(
+        fs::metadata(folder.join("room")).unwrap().len(),
+        4096,
+        "room is a page again"
+    );
     let next = support::ids(&db, sql);
     support::close(db);
     assert!(
@@ -1563,8 +1587,7 @@ fn store_to_tidy(name: &str) -> PathBuf {
     }
     while db.compact_now().unwrap().work_remaining != Some(false) {}
     support::run(&db, "DELETE FROM t WHERE id = -1");
-    db.set_disk_limit(Some(support::data_file(&folder)))
-        .unwrap();
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
     support::close(db);
     folder
 }

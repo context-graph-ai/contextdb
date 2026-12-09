@@ -778,7 +778,7 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     let (_clock, calls, options) = faulty(|_, _| true, 0);
     let db = Database::open_with_options(&folder, options).unwrap();
     assert_eq!(calls.recv().unwrap(), (1, true));
-    db.set_disk_limit(None).unwrap();
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     assert_eq!(calls.recv().unwrap(), (2, true));
     assert!(clock_fails(failure(&db)));
     support::close(db);
@@ -847,7 +847,7 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     kept(&db, 10);
     clock.at.fetch_add(10, Ordering::SeqCst);
     plugin.0.store(1, Ordering::SeqCst);
-    db.set_disk_limit(None).unwrap();
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     failed.recv().unwrap();
     while failure(&db) != Some(None) || support::int(&db, "SELECT COUNT(*) FROM kept") > 0 {
         calls.recv().unwrap();
@@ -860,7 +860,7 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     let db = Database::open_with_options(support::folder("worker-sealing-clock"), options).unwrap();
     *clock.watched.lock().unwrap() = Some(db.clone());
     while !calls.recv().unwrap().1 {}
-    db.set_disk_limit(None).unwrap();
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     while failure(&db) != Some(None) {
         calls.recv().unwrap();
     }
@@ -2078,4 +2078,52 @@ fn concurrent_storage_compaction_declarations_keep_each_others_clauses() {
         live,
         "the live setting equals the persisted one"
     );
+}
+
+#[test]
+fn refused_vector_step_reports_zero_completed_rows() {
+    const DIMENSION: usize = 16;
+    let folder = support::folder("vector-step-disk-refusal-count");
+    let db = support::open(&folder);
+    support::declare_docs(&db, DIMENSION, "INDEXING_THRESHOLD 100");
+    support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
+    let tx = db.transaction().expect("begin");
+    support::insert_docs(&tx, 1..=200, DIMENSION, |_| String::from("a"));
+    tx.commit().expect("commit");
+    // Pack the store right up to its disk limit and pin a reader so no page can be reused;
+    // the vector build step's commit must then be refused for disk space.
+    let limit = support::data_file(&folder);
+    db.set_disk_limit(limit).unwrap();
+    let reader = support::open_reader(&folder, None);
+    let _pinned = reader
+        .open_cursor("SELECT id FROM docs", &params! {})
+        .unwrap();
+    let mut id = 1_i64;
+    while db
+        .execute(
+            "INSERT INTO fill VALUES ($id, $body)",
+            &params! { "id" => id, "body" => support::letters(id, 3000) },
+        )
+        .is_ok()
+        || db
+            .execute(
+                "INSERT INTO fill VALUES ($id, 'x')",
+                &params! { "id" => id },
+            )
+            .is_ok()
+    {
+        id += 1;
+    }
+    let (done, remaining) = cycle(&db);
+    assert_eq!(
+        done, 0,
+        "a vector step whose commit was refused for disk space must not report staged rows as completed (done={done}, remaining={remaining})"
+    );
+    assert!(
+        remaining > 0,
+        "uncommitted vector work must remain pending (remaining={remaining})"
+    );
+    assert_eq!(state(&db).1, "disk_limit");
+    drop((_pinned, reader));
+    support::close(db);
 }

@@ -1,7 +1,7 @@
 //! The one writer turn, commit and publication.
 use super::*;
 use crate::events::AuditQueue;
-use crate::settings::{DiskLimit, MemoryLimit};
+use crate::settings::DiskLimit;
 
 pub(crate) struct Turn(pub(crate) Mutex<bool>, pub(crate) std::sync::Condvar);
 /// The turn of one open store. Work is committed only as a [`Stage`] made from the turn, which
@@ -30,7 +30,7 @@ impl Draft {
             .upgrade()
             .expect("a transaction's handle holds its store");
         let held = open.writing_turn()?;
-        open.commit(held, staged)
+        open.commit(held, staged, false).map(|_| ())
     }
 
     /// The parts a statement changes.
@@ -55,7 +55,7 @@ impl Draft {
     }
 }
 /// A statement's text, the memory its parsing holds, and its normal form.
-type Text<'t> = (&'t str, Reservation, Option<Arc<str>>);
+type Text<'t> = (&'t str, Lease, Option<Arc<str>>);
 type Params = HashMap<String, Value>;
 impl<'a> Held<'a> {
     /// Work begun under the turn, numbered at its commit.
@@ -112,7 +112,14 @@ impl Stage<'_> {
     /// Commits the work through the one commit function of the store whose turn it holds.
     pub(crate) fn commit(self) -> Result<()> {
         let Stage(held, staged) = self;
-        held.0.commit(held, staged)
+        held.0.commit(held, staged, false).map(|_| ())
+    }
+
+    /// Commits the work and returns the folder bytes used and disk bytes free as the commit left
+    /// them, measured under the exclusive reader gate.
+    pub(crate) fn commit_measured(self) -> Result<Option<(u64, u64)>> {
+        let Stage(held, staged) = self;
+        held.0.commit(held, staged, true)
     }
 }
 impl std::ops::Deref for Stage<'_> {
@@ -176,7 +183,7 @@ impl Open {
             return Ok(cutoff.commit());
         }
         self.store.cut_off(Some(&cutoff))?;
-        let mut empty = ChangeSet::new(cutoff, &self.budget)?;
+        let mut empty = ChangeSet::new(cutoff, &self.quota)?;
         empty.mark_publication(false)?;
         let after = self.store.commit(&mut empty)?;
         self.adopt(after, catalog, vector::Totals::default());
@@ -189,13 +196,18 @@ impl Open {
         Ok(held)
     }
 
-    fn commit(&self, held: Held<'_>, mut staged: Staged) -> Result<()> {
+    fn commit(
+        &self,
+        held: Held<'_>,
+        mut staged: Staged,
+        measure_disk: bool,
+    ) -> Result<Option<(u64, u64)>> {
         let source = staged.source;
         // A set written through ends its part before its triggers read its notes, and again
         // after, so that the rows the callbacks wrote leave theirs before the rules are checked.
         let part = |staged: &mut Staged| {
             let (changes, passes) = (&mut staged.changes, &mut staged.passes);
-            self.part(changes, &staged.catalog, &staged.budget, passes)
+            self.part(changes, &staged.catalog, &staged.quota, passes)
         };
         let overtaken = self
             .rebase(&mut staged)
@@ -210,7 +222,7 @@ impl Open {
         }
         let Staged {
             audit,
-            budget,
+            quota,
             mut changes,
             mut catalog,
             declared,
@@ -219,9 +231,9 @@ impl Open {
             erasing,
             mut passes,
             counted,
+            memory_limit,
             ..
         } = staged;
-        let before = (self.budget.limit(), *locked(&self.disk));
         let result = (|| {
             // A PURGE that matches no row still takes what is owed.
             let purge = erasing == Erasure::Purge;
@@ -229,9 +241,9 @@ impl Open {
                 return Ok(None);
             }
             self.host(|plugin| plugin.pre_commit(&changes, source))?;
-            stage::check_at_commit(&changes, &catalog, overtaken.as_ref(), &budget, |each| {
+            stage::check_at_commit(&changes, &catalog, overtaken.as_ref(), &quota, |each| {
                 if changes.streaming() {
-                    stage::written(&changes, &catalog, &budget, each)
+                    stage::written(&changes, &catalog, &quota, each)
                 } else {
                     changes.rows_changed().try_for_each(each)
                 }
@@ -240,55 +252,75 @@ impl Open {
                 (system::now_millis(&*self.clock) / 1000).clamp(0, i64::from(u32::MAX)) as u32;
             if kind == Staging::Schema {
                 if Arc::get_mut(&mut catalog).is_none() {
-                    catalog = Arc::new(catalog.next(&budget)?);
+                    catalog = Arc::new(catalog.next(&quota)?);
                 }
                 let own = Arc::get_mut(&mut catalog).expect("the transaction's own catalog");
                 let plans = declared.iter().map(|(plan, ..)| plan);
-                own.stamp_retention(plans, &mut changes, now, &budget)?;
+                own.stamp_retention(plans, &mut changes, now, &quota)?;
             }
             changes.set_number(number);
-            self.passes(&mut changes, &catalog, &budget, &mut passes)?;
+            self.passes(&mut changes, &catalog, &quota, &mut passes)?;
             let vectors = passes.take().unwrap();
             let deliveries = erasing != Erasure::Purge
-                && crate::events::prepare(&mut changes, &catalog, &budget)?;
+                && crate::events::prepare(&mut changes, &catalog, &quota)?;
             if erasing == Erasure::Purge {
                 changes.purging = true;
                 self.store.cut_off(None)?;
-                vector::erase(&mut changes, &catalog, &budget)?;
-                crate::events::erase(&mut changes, &budget)?;
+                vector::erase(&mut changes, &catalog, &quota)?;
+                crate::events::erase(&mut changes, &quota)?;
                 changes.mark_publication(true)?;
             }
             let mut event = self.summary(&mut changes, &catalog, source);
-            let limits = Limits(self, before);
-            if let Some(n) = changes.changed_setting(MemoryLimit as usize) {
-                self.budget
-                    .set_limit(crate::settings::applied(MemoryLimit, n, memory_floor()))?;
-            }
-            // A lower disk limit holds for the commit that records it: setting it never grows the
-            // file past it
-            let lower = changes
-                .changed_setting(DiskLimit as usize)
-                .and_then(|n| crate::settings::applied(DiskLimit, n, 0));
-            if let Some(n) = lower.filter(|n| before.1.is_none_or(|b| *n < b)) {
-                self.store.disk_limit(Some(n));
-            }
             crate::events::write_audit(
                 &mut changes,
                 &audit,
                 crate::system::now_millis(&*self.clock),
             )?;
+            // A higher disk limit is in force for this writer during its own commit, so a store
+            // full at the saved limit can still save it; other programs see it only once saved.
+            let disk_limit = changes
+                .changed_setting(DiskLimit as usize)
+                .map(crate::settings::disk_ceiling);
+            let _raised = disk_limit
+                .filter(|next| {
+                    locked(&self.disk)
+                        .bytes()
+                        .is_some_and(|now| next.bytes().is_none_or(|next| next > now))
+                })
+                .map(|next| Raised::new(&self.store, next));
+            // A lower memory limit holds leases while it commits, and a disk limit that answers
+            // is measured around its commit, both under the turn.
+            let _lowering = memory_limit
+                .map(|next| self.quota.lowering(next))
+                .transpose()?;
+            let base = changes.base();
+            let measured = match measure_disk {
+                true => {
+                    let (used, gate) = match self.store.reconcile_room()? {
+                        Some((used, gate)) => (used, Some(gate)),
+                        None => (base.folder_bytes()?, None),
+                    };
+                    Some((used, base.free_bytes()?, gate))
+                }
+                false => None,
+            };
             let commit = self.store.commit(&mut changes)?;
-            std::mem::forget(limits);
-            if let Some(n) = changes.changed_setting(DiskLimit as usize) {
-                self.store
-                    .disk_limit(crate::settings::applied(DiskLimit, n, 0));
-                *locked(&self.disk) = crate::settings::applied(DiskLimit, n, 0);
+            let reply = measured.map(|(before, free, gate)| {
+                let used = self.store.room_atomic().unwrap_or(before);
+                drop(gate);
+                (used, free.saturating_sub(used.saturating_sub(before)))
+            });
+            if let Some(next) = memory_limit {
+                self.memory_limit_after_commit(next);
+            }
+            if let Some(next) = disk_limit {
+                self.disk_limit_after_commit(next);
             }
             self.adopt(commit, catalog, vectors.totals);
             if let Some(event) = &mut event {
                 event.lsn = commit;
             }
-            Ok(Some((event, vectors.wake || deliveries)))
+            Ok(Some((event, vectors.wake || deliveries, reply)))
         })();
         locked(&self.work).rows_read += changes.rows_read.get() - counted;
         let event = match result {
@@ -305,13 +337,14 @@ impl Open {
             Ok(())
         };
         drop(held);
-        if let Some((event, wake)) = event {
+        let reply = event.as_ref().and_then(|(_, _, reply)| *reply);
+        if let Some((event, wake, _)) = event {
             self.confirmed(&changes, source, event);
             if wake {
                 self.signal.wake();
             }
         }
-        tail
+        tail.map(|()| reply)
     }
 
     /// Stores a refused write's firings, rolled back, in a commit of their own under the turn
@@ -320,7 +353,7 @@ impl Open {
         if !audit.0.0.is_empty() {
             crate::events::rolled_back(&mut audit, &error)?;
             let (view, catalog) = self.newest()?;
-            let mut changes = ChangeSet::new(view, &self.budget)?;
+            let mut changes = ChangeSet::new(view, &self.quota)?;
             // Written through, a long write's firings leave in parts as the set fills.
             self.store.through(&mut changes);
             changes.set_number(self.number());
@@ -341,13 +374,13 @@ impl Open {
         &self,
         changes: &mut ChangeSet,
         catalog: &Catalog,
-        budget: &Budget,
+        quota: &Quota,
         passes: &mut Option<vector::Committed>,
     ) -> Result<()> {
         if !changes.streaming() || changes.rows_changed().next().is_none() {
             return Ok(());
         }
-        self.passes(changes, catalog, budget, passes)?;
+        self.passes(changes, catalog, quota, passes)?;
         changes.put_part(true)
     }
 
@@ -356,11 +389,11 @@ impl Open {
         &self,
         changes: &mut ChangeSet,
         catalog: &Catalog,
-        budget: &Budget,
+        quota: &Quota,
         state: &mut Option<vector::Committed>,
     ) -> Result<()> {
         let now = (system::now_millis(&*self.clock) / 1000).clamp(0, i64::from(u32::MAX)) as u32;
-        stage::stage_retention(changes, catalog, now, budget)?;
+        stage::stage_retention(changes, catalog, now, quota)?;
         let live = locked(&self.live);
         // A later part of the transaction counts on from the totals of its earlier parts.
         let (earlier, wake) = state.take().map_or((None, false), |v| {
@@ -369,7 +402,7 @@ impl Open {
             (Some(totals), v.wake)
         });
         let mut vectors =
-            vector::track_unindexed(changes, catalog, budget, earlier.as_ref().unwrap_or(&live))?;
+            vector::track_unindexed(changes, catalog, quota, earlier.as_ref().unwrap_or(&live))?;
         if let Some(mut earlier) = earlier {
             earlier.merge(std::mem::take(&mut vectors.totals), None);
             vectors.totals = earlier;
@@ -380,15 +413,19 @@ impl Open {
     }
 }
 
-/// The memory and disk limits a commit began with, put back when it ends, by a panic too,
-/// before its storage commit has stored the ones it records.
-struct Limits<'a>(&'a Open, (Option<u64>, Option<u64>));
+/// A disk limit raised for this writer alone while the commit that saves it runs, under the
+/// writer's turn; dropped, whether the commit succeeded or not, it is taken away.
+struct Raised<'s>(&'s Store);
 
-impl Drop for Limits<'_> {
+impl<'s> Raised<'s> {
+    fn new(store: &'s Store, next: Ceiling) -> Self {
+        store.raise_disk_ceiling_for_commit(Some(next));
+        Raised(store)
+    }
+}
+
+impl Drop for Raised<'_> {
     fn drop(&mut self) {
-        let (open, (memory, disk)) = (self.0, self.1);
-        open.budget.restore_limit(memory);
-        open.store.disk_limit(disk);
-        *locked(&open.disk) = disk;
+        self.0.raise_disk_ceiling_for_commit(None);
     }
 }

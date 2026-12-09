@@ -1,6 +1,6 @@
 //! One standalone removal, choosing from its first view and writing bounded parts.
 use crate::commit::{Erasure, Open, Work};
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::query::{self, Visible};
 use crate::schema::{Catalog, Reference, Table};
 use crate::sql::{Expr, Plan, ast::Delete};
@@ -24,18 +24,18 @@ pub(crate) fn stage(
     let purge = mode == Erasure::Purge;
     staged.changes.erasing = purge;
     let first = staged.changes.first().clone();
-    let kept = crate::query::Kept::new(staged.budget.passing("purge expression")?);
+    let kept = crate::query::Kept::new(staged.quota.peak_lease("purge expression")?);
     let passes = RefCell::new(&mut *staged.passes);
     let part = |changes: &mut ChangeSet| {
         let passes = &mut passes.borrow_mut();
-        open.part(changes, staged.catalog, staged.budget, passes)
+        open.part(changes, staged.catalog, staged.quota, passes)
     };
     let admit = |catalog: &Catalog, table: &str| open.triggers.admit(catalog, table);
     let given = Given {
         part: Some(&part),
         params,
         catalog: staged.catalog,
-        budget: staged.budget,
+        quota: staged.quota,
         kept: &kept,
         reader: staged.reader,
         now,
@@ -75,11 +75,11 @@ pub(crate) fn stage(
             .iter()
             .try_for_each(|table| absent(given.catalog, &table.name))?;
     }
-    let mut held = given.budget.reserve(0, "removal predicate")?;
+    let mut held = given.quota.lease(0, "removal predicate")?;
     let mut rules = BTreeMap::new();
-    held.grow((tables.len() * size_of::<crate::memory::Reservation>()) as u64)?;
+    held.grow((tables.len() * size_of::<crate::memory::Lease>()) as u64)?;
     let mut seeing = (0..tables.len())
-        .map(|_| given.budget.reserve(0, "visibility"))
+        .map(|_| given.quota.lease(0, "visibility"))
         .collect::<Result<Vec<_>>>()?;
     for (table, seeing) in tables.iter().zip(&mut seeing) {
         let children = given.catalog.children(table);
@@ -90,7 +90,7 @@ pub(crate) fn stage(
         rules.insert(table.id, (Rules::of(table, &given)?, visible, named));
     }
     let count = std::cell::Cell::new(0);
-    let mut rows = given.budget.passing("removal row")?;
+    let mut rows = given.quota.peak_lease("removal row")?;
     // The rows a condition selects; under a PURGE each is taken as any key is.
     let mut walk = |table: &Table,
                     filter: Option<&Expr>,
@@ -106,7 +106,7 @@ pub(crate) fn stage(
             if purge && changes.row(table.id, &key, &mut rows)?.is_none() {
                 return Ok(());
             }
-            let mut loading = given.budget.reserve(0, "removal row")?;
+            let mut loading = given.quota.lease(0, "removal row")?;
             let row = loaded(&first, &named, |at| cells[at].clone(), &mut loading)?;
             changes.operation = None;
             rules.remove(changes, None, &mut visible, &key, cells)?;
@@ -125,12 +125,7 @@ pub(crate) fn stage(
     for (selection, &table) in selections.iter().zip(&tables) {
         let entry = rules.get_mut(&table.id).unwrap();
         let plan = Plan::Delete(selection.clone());
-        let slot = RefCell::new(&mut *staged.changes);
-        let sets = query::SetContext {
-            changes: &slot,
-            budget: given.budget,
-        };
-        entry.0.values = query::written(&plan, given.writing(), &first, &mut held, Some(sets))?;
+        entry.0.values = query::written(&plan, given.writing(), &first, &mut held)?;
         if !purge {
             entry.0.changeable(&plan)?;
         }
@@ -148,7 +143,7 @@ pub(crate) fn stage(
     let mut after = vec![b'F'];
     loop {
         while let Some((id, named, _held)) =
-            staged.changes.next_note(b'F', &mut after, given.budget)?
+            staged.changes.next_note(b'F', &mut after, given.quota)?
         {
             let at = tables
                 .iter()
@@ -169,14 +164,15 @@ pub(crate) fn stage(
             break;
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());
-        let slot = RefCell::new(&mut *staged.changes);
         let (rules, table) = (&rules[&tables[at].id].0, tables[at]);
-        count.set(count.get() + rowless(&slot, &given, &first, table, rules, filter)?);
+        let slot = RefCell::new(&mut *staged.changes);
+        let taken = rowless(&slot, &given, &first, table, rules, filter)?;
+        count.set(count.get() + taken);
     }
     // A search code holds no value to test, so a reader who sees every row clears, in each
     // table reached, every one whose row is gone.
     for &table in tables.iter().filter(|t| purge && !t.vectors.is_empty()) {
-        let mut seeing = given.budget.reserve(0, "visibility")?;
+        let mut seeing = given.quota.lease(0, "visibility")?;
         let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
         let mut limited = vec![false; table.meta.columns.len()];
         visible.reads(&mut limited);
@@ -208,17 +204,9 @@ fn rowless(
     rules: &Rules,
     filter: Option<Option<&Expr>>,
 ) -> Result<u64> {
-    let (budget, width) = (given.budget, table.meta.columns.len());
+    let (quota, width) = (given.quota, table.meta.columns.len());
     let asked = rules.asked(filter.flatten(), given.params, &[], &[], given.reader);
-    let sets = query::SetContext {
-        changes: slot,
-        budget,
-    };
-    let asked = query::Asked {
-        ctx: asked.ctx.with_sets(Some(sets)),
-        ..asked
-    };
-    let mut seeing = budget.reserve(0, "visibility")?;
+    let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
     let mut wanted = vec![false; width];
     visible.reads(&mut wanted);
@@ -234,7 +222,7 @@ fn rowless(
         .references
         .iter()
         .any(|r| r.follows_parent_purge)
-        && slot.borrow().has_note(b'M', table.id, budget)?;
+        && slot.borrow().has_note(b'M', table.id, quota)?;
     let mut passes = |row: &[Value]| {
         if visible.hidden(row, first)?.is_some() {
             return Ok(false);
@@ -252,14 +240,14 @@ fn rowless(
             let named = follower(at, &values)?;
             chosen = chosen
                 || !values.contains(&Value::Null)
-                    && slot.borrow().noted(b'M', table.id, &named, budget)?;
+                    && slot.borrow().noted(b'M', table.id, &named, quota)?;
         }
         if chosen {
             visible.may_write(row, first)?;
         }
         Ok(chosen)
     };
-    let mut held = budget.reserve(0, "purge versions")?;
+    let mut held = quota.lease(0, "purge versions")?;
     let named = match filter.flatten() {
         Some(_) if !follows => query::named_keys(&asked, given.catalog, first, &mut held)?,
         _ => None,
@@ -268,7 +256,7 @@ fn rowless(
         Some(keys) => Box::new(keys.iter().cloned().map(Ok)),
         None => Box::new(first.versioned(table.id)?),
     };
-    let (mut cover, mut last, mut taken) = (budget.passing("purge version")?, None, 0);
+    let (mut cover, mut last, mut taken) = (quota.peak_lease("purge version")?, None, 0);
     for key in keys {
         let key = key?;
         if last.as_ref() == Some(&key) || first.row(table.id, &key, &mut cover)?.is_some() {
@@ -282,7 +270,7 @@ fn rowless(
         let (Some((_, row)), Some(key)) = (newest, &last) else {
             continue;
         };
-        let mut decoded = budget.reserve(row.bytes, "purge version")?;
+        let mut decoded = quota.lease(row.bytes, "purge version")?;
         let values = loaded(
             first,
             &wanted,
@@ -302,7 +290,7 @@ fn rowless(
     crate::events::erase_gone(
         slot,
         (table, named.as_deref()),
-        budget,
+        quota,
         &mut passes,
         &mut |changes, key, row| {
             taken += u64::from(take(changes, given, table, key, row, b'V')?);
@@ -326,14 +314,14 @@ fn take(
     row: &[Value],
     kind: u8,
 ) -> Result<bool> {
-    let budget = given.budget;
-    let first = !changes.noted(b'N', table.id, key, budget)?
-        && !changes.noted(b'V', table.id, key, budget)?;
+    let quota = given.quota;
+    let first = !changes.noted(b'N', table.id, key, quota)?
+        && !changes.noted(b'V', table.id, key, quota)?;
     if first {
         changes.note(kind, table.id, key)?;
     }
     let everyone = query::Reader::admin();
-    let whole = Given::admin(given.params, given.catalog, budget, &everyone, given.kept);
+    let whole = Given::admin(given.params, given.catalog, quota, &everyone, given.kept);
     for (child, at, r) in followers(given.catalog, table) {
         let column = |name: &String| Ok(row[table.column(name)?].clone());
         let values = r
@@ -343,7 +331,7 @@ fn take(
             .collect::<Result<Vec<_>>>()?;
         let named = follower(at, &values)?;
         if values.contains(&Value::Null)
-            || changes.noted(b'M', child.id, &named, budget)?
+            || changes.noted(b'M', child.id, &named, quota)?
             || stage::parent(table, &r.parent_columns, &values, &*changes, &whole)?
         {
             continue;
@@ -388,7 +376,7 @@ fn loaded(
     first: &View,
     wanted: &[bool],
     cell: impl Fn(usize) -> Cell,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Vec<Value>> {
     held.grow((wanted.len() * size_of::<Value>()) as u64)?;
     let each = wanted.iter().enumerate().map(|(at, &wanted)| match wanted {

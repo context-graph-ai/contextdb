@@ -23,7 +23,7 @@ const TEXT: usize = 120;
 // The line's text is 44 bytes, the number's digits and the release: ten digits still fit.
 const _: () = assert!(RELEASE.len() <= 66);
 
-/// Writes line 0, naming this release, and syncs it.
+/// Writes line 0, naming this format and release, and flushes it to disk (fsync).
 pub(super) fn mark(file: &dyn StorageBackend) -> io::Result<()> {
     let mut line = [0; LINE];
     let text = StoreFormat::this().to_string();

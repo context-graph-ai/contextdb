@@ -52,7 +52,7 @@ impl Rules<'_> {
             return Ok(());
         }
         let mut step = |follower: &Table, via: u8, place: usize, columns: &[usize]| -> Result<()> {
-            let mut held = self.given.budget.reserve(0, "query_decode")?;
+            let mut held = self.given.quota.lease(0, "query_decode")?;
             let mut note = [&[via][..], &(place as u32).to_be_bytes()].concat();
             for &at in columns {
                 let unread = left.iter().find(|unread| unread.0 == at);
@@ -126,7 +126,7 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
     // The last step of the level being followed: those queued after it are one step further.
     let mut after = [&[STEP][..], &rules.from.to_be_bytes()].concat();
     let mut last = changes.queued;
-    while let Some((id, step, _held)) = changes.next_note(STEP, &mut after, given.budget)? {
+    while let Some((id, step, _held)) = changes.next_note(STEP, &mut after, given.quota)? {
         if u64::from_be_bytes(after[1..9].try_into().unwrap()) > last {
             (walk.depth, last) = (walk.depth + 1, changes.queued);
         }
@@ -134,7 +134,7 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
         let table = table.expect("a step names a table of the statement's catalog");
         let (via, mut rest) = step.as_bytes().split_at(5);
         let place = u32::from_be_bytes(via[1..].try_into().unwrap()) as usize;
-        let (mut held, mut values) = (given.budget.reserve(0, "query")?, Vec::new());
+        let (mut held, mut values) = (given.quota.lease(0, "query")?, Vec::new());
         while !rest.is_empty() {
             values.push(read_value(&mut rest, &mut held)?.expect("a step's value"));
         }
@@ -173,7 +173,7 @@ impl Walk<'_> {
             return Ok(());
         }
         // Each step's filter is kept for that step alone, so a long walk holds one at a time.
-        let kept = Kept::new(self.given.budget.passing("expression evaluation")?);
+        let kept = Kept::new(self.given.quota.peak_lease("expression evaluation")?);
         let given = &Given {
             kept: &kept,
             ..*self.given
@@ -222,13 +222,13 @@ impl Walk<'_> {
         if state.is_none() && !rule.abort_on_failure {
             return Ok(());
         }
-        let kept = Kept::new(self.given.budget.passing("expression evaluation")?);
+        let kept = Kept::new(self.given.quota.peak_lease("expression evaluation")?);
         let given = &Given {
             kept: &kept,
             ..*self.given
         };
         let rules = Rules::of(table, given)?;
-        let mut seeing = given.budget.reserve(0, "query")?;
+        let mut seeing = given.quota.lease(0, "query")?;
         let mut visible = Visible::new(table, given.catalog, self.writer, &mut seeing)?;
         // What the write of a row reads when its state is all that changes.
         let mut needed = vec![false; table.meta.columns.len()];
@@ -240,7 +240,7 @@ impl Walk<'_> {
         let (filter, bound) = equal(table, columns, values);
         let assigned = state.as_slice();
         let asked = rules.asked(Some(&filter), &bound, assigned, &needed, given.reader);
-        let mut cover = given.budget.passing("propagated row")?;
+        let mut cover = given.quota.peak_lease("propagated row")?;
         let to = Value::Text(rule.set.clone());
         rules.paged(&asked, changes, self.part, |changes, key, cells| {
             let (old, left) = split(cells);

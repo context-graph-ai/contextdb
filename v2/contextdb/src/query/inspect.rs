@@ -11,7 +11,7 @@ use super::plan::{self, Given};
 use super::search::{self, Scope, Search};
 use super::{QueryResult, Reader, Visible};
 use super::{filter, subquery, table};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Quantization, Table, VectorColumn};
 use crate::sql::ast::Show;
 use crate::sql::plan::REPORTS;
@@ -76,19 +76,25 @@ const PART_FIELDS: [&str; 18] = [
     "recovery_action",
 ];
 
-const MEMORY_FIELDS: [&str; 5] = [
-    "limit",
-    "used",
-    "available",
-    "startup_ceiling",
-    "ceiling_refresh_failures",
-];
+pub(crate) const MEMORY_FIELDS: [&str; 3] = ["limit", "used", "available"];
+
+/// The row `SHOW DISK_LIMIT` gives under the disk limit `limit`, with `used` bytes in the folder
+/// and `free` on its disk: what the store can still grow is the room under the limit and on the
+/// disk, whichever is less.
+pub(crate) fn disk_row(limit: Option<u64>, (used, free): (u64, u64)) -> Vec<Value> {
+    let room = limit.map_or(free, |n| n.saturating_sub(used).min(free));
+    vec![
+        limit.map_or(text("unlimited"), exact),
+        exact(used),
+        exact(room),
+    ]
+}
 const SHARE_FIELDS: [&str; 5] = [
     "declared",
     "default_percent",
     "effective_percent",
     "effective_bytes",
-    "budget_bytes",
+    "limit_bytes",
 ];
 const RUN_FIELDS: [&str; 9] = [
     "statement",
@@ -117,8 +123,8 @@ pub(crate) struct Source<'a> {
     statements: Option<&'a super::Statements>,
     read: &'a dyn Read,
     allowed: Option<&'a BTreeSet<String>>,
-    budget: &'a Budget,
-    held: &'a mut Reservation,
+    quota: &'a Quota,
+    held: &'a mut Lease,
     wait: &'a str,
     limits: Option<&'a super::ReadLimits>,
     verify: Option<super::Verify>,
@@ -138,8 +144,8 @@ pub(super) fn show(
     plan: &Plan,
     catalog: &Catalog,
     read: &dyn Read,
-    (budget, work, figures, parsing): (
-        &Budget,
+    (quota, work, figures, parsing): (
+        &Quota,
         Option<&super::Work<'_>>,
         Option<&super::Figures<'_>>,
         u64,
@@ -148,8 +154,8 @@ pub(super) fn show(
     verify: Option<super::Verify>,
 ) -> Result<Option<QueryResult>> {
     // The partitions read are held until their rows are made.
-    let held = &mut budget.reserve(0, "query")?;
-    let mut assembled = budget.reserve(0, "materialize_answer")?;
+    let held = &mut quota.lease(0, "query")?;
+    let mut assembled = quota.lease(0, "materialize_answer")?;
     let setting = matches!(plan, Plan::ShowSetting(_));
     let mut push = |row: Vec<Value>, rows: &mut Vec<Vec<Value>>| -> Result<()> {
         super::result_row(&row, (!setting).then_some(&mut assembled), work)?;
@@ -169,47 +175,34 @@ pub(super) fn show(
                 Some((view, figures)) => (view as &dyn Read, Some(*figures)),
                 None => (read, None),
             };
-            use crate::settings::{Declared, DiskLimit, Kind, SETTINGS, applied};
+            use crate::settings::{Declared, Kind, SETTINGS};
             let (at, mut rows) = (selected.start, Vec::new());
             let stored = read.setting(at)?;
             let value = stored.number().unwrap_or(SETTINGS[at].2);
             let fields = match SETTINGS[at].1 {
                 Kind::Bytes => {
-                    let handle = budget.handle();
+                    let handle = quota.session();
                     let memory = at == MemoryLimit as usize;
-                    let bytes = |n: Option<u64>| {
-                        n.map_or(text(if memory { "unlimited" } else { "none" }), exact)
-                    };
-                    let (limit, used, startup) = if memory {
-                        (
-                            handle.limit(),
-                            handle.used().saturating_sub(parsing),
-                            figures.map_or(handle.limit(), |f| f[0]),
-                        )
+                    let row = if memory {
+                        let limit = handle.ceiling().bytes();
+                        let used = handle.used().saturating_sub(parsing);
+                        let bytes = |n: Option<u64>| n.map_or(text("unlimited"), exact);
+                        vec![
+                            bytes(limit),
+                            exact(used),
+                            bytes(limit.map(|n| n - n.min(used))),
+                        ]
                     } else {
-                        let disk = figures.map_or(applied(DiskLimit, stored, 0), |f| f[2]);
-                        (
-                            disk,
-                            read.committed().file_bytes()?,
-                            figures.map_or(disk, |f| f[1]),
+                        // A writer's live disk limit, else the stored setting.
+                        let disk = figures.unwrap_or_else(|| crate::settings::disk_ceiling(stored));
+                        let committed = read.committed();
+                        disk_row(
+                            disk.bytes(),
+                            (committed.folder_bytes()?, committed.free_bytes()?),
                         )
                     };
-                    let available = if !memory && limit.is_none() {
-                        Value::Null
-                    } else {
-                        bytes(limit.map(|n| n.saturating_sub(used)))
-                    };
-                    // A session opened with no option has no starting ceiling
-                    let startup = match startup {
-                        None if memory => Value::Null,
-                        startup => bytes(startup),
-                    };
-                    let mut row = vec![bytes(limit), exact(used), available, startup];
-                    if memory {
-                        row.push(whole(0));
-                    }
                     push(row, &mut rows)?;
-                    &MEMORY_FIELDS[..if memory { 5 } else { 4 }]
+                    &MEMORY_FIELDS
                 }
                 Kind::Ratio(_) => {
                     for i in selected.clone() {
@@ -264,7 +257,7 @@ pub(super) fn show(
                 statements: work.and_then(|work| work.statements),
                 read,
                 allowed,
-                budget,
+                quota,
                 held,
                 limits: work
                     .filter(|work| work.pages.is_some())
@@ -315,19 +308,17 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let Some(l) = from.limits else {
         return push(vec![Value::Null; 5]);
     };
-    use crate::types::MemoryLimit;
-    let limit = l.memory_limit();
+    use crate::types::Ceiling;
+    let limit = crate::memory::reader_ceiling(l.memory);
     let share = l.cache_share;
     let cache = |share| crate::memory::reader_page_cache_bytes(limit, share);
     let percent = |bytes: u64| match limit {
-        MemoryLimit::Bytes(b) => whole((u128::from(bytes) * 100 / u128::from(b.max(1))) as u64),
-        MemoryLimit::Unlimited => Value::Null,
-        MemoryLimit::Default => unreachable!("reader memory limit is resolved before inspection"),
+        Ceiling::Bytes(b) => whole((u128::from(bytes) * 100 / u128::from(b.max(1))) as u64),
+        Ceiling::Unlimited => Value::Null,
     };
     let session_memory = match limit {
-        MemoryLimit::Bytes(b) => exact(b),
-        MemoryLimit::Unlimited => text("unlimited"),
-        MemoryLimit::Default => unreachable!("reader memory limit is resolved before inspection"),
+        Ceiling::Bytes(b) => exact(b),
+        Ceiling::Unlimited => text("unlimited"),
     };
     push(vec![
         share.map_or(Value::Null, whole),
@@ -346,7 +337,7 @@ fn content(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         return Ok(());
     };
     let view = from.read.committed();
-    let report = verify(view, &Catalog::load(view, from.budget)?, from.budget)?;
+    let report = verify(view, &Catalog::load(view, from.quota)?, from.quota)?;
     for t in &report.tables {
         let values = [
             t.rows,
@@ -426,7 +417,7 @@ fn state_name(state: State) -> &'static str {
         State::Idle => "idle",
         State::Pending => "pending",
         State::Building => "building",
-        State::Stalled | State::Full => "stalled",
+        State::Stalled | State::Full(_) => "stalled",
     }
 }
 
@@ -436,7 +427,8 @@ fn recovery(state: State, wait: &str) -> &str {
         State::Idle => "none",
         State::Pending | State::Building => wait,
         State::Stalled => "raise the memory limit",
-        State::Full => "raise the disk limit or free space",
+        State::Full(false) => "raise the disk limit or free space",
+        State::Full(true) => "free space on this disk",
     }
 }
 
@@ -531,7 +523,8 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected, wait: &
         _ if part.damage => "damaged",
         State::Idle => "none",
         State::Stalled => "memory_limit",
-        State::Full => "disk_limit",
+        State::Full(false) => "disk_limit",
+        State::Full(true) => "disk_full",
         _ if part.groups == 0 => "unindexed",
         _ if part.left_behind => "tombstones",
         _ => "changes",
@@ -576,7 +569,7 @@ pub(crate) fn explain(
     catalog: &Catalog,
     read: &dyn Read,
     reader: &Reader,
-    budget: &Budget,
+    quota: &Quota,
     (now, work, parsing): (i64, Option<&super::Work<'_>>, u64),
 ) -> Result<crate::Owned<String>> {
     let named = subquery::tables_read(plan, Some(catalog), None)?;
@@ -585,9 +578,9 @@ pub(crate) fn explain(
         .filter_map(|n| catalog.table(n))
         .map(|t| t.heap)
         .sum();
-    let held = RefCell::new(budget.reserve(3 * (parsing + bytes), "explanation")?);
+    let held = RefCell::new(quota.lease(3 * (parsing + bytes), "explanation")?);
     let said = RefCell::new(Vec::new());
-    let kept = super::Kept::new(budget.passing("expression evaluation")?);
+    let kept = super::Kept::new(quota.peak_lease("expression evaluation")?);
     let mut ctx = EvalContext::new(params, now, &kept);
     (ctx.said, ctx.explained, ctx.held) = (Some(&said), Some(plan), Some(&held));
     let given = Given {
@@ -596,14 +589,14 @@ pub(crate) fn explain(
         catalog,
         read,
         reader,
-        budget,
+        quota,
         ctx,
         evaluations: &Cell::default(),
         examined: None,
         named: None,
         bound: None,
     };
-    let mut seeing = budget.reserve(0, "query")?;
+    let mut seeing = quota.lease(0, "query")?;
     match plan {
         Plan::Select(select) => {
             drop(plan::select(select, &given, &mut seeing)?);
@@ -640,7 +633,7 @@ fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]
     let table = given.catalog.table(name);
     let table = table.ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
     let set = table.targets(set.iter().map(|(name, _)| name))?;
-    let mut seeing = given.budget.reserve(0, "query")?;
+    let mut seeing = given.quota.lease(0, "query")?;
     let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
     let source = table::Source::new(table, filter, &given.ctx, given.read, visible);
     source.say(&[], &[], &set)
@@ -673,7 +666,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let matching = |tuple: &Key| scope.matches(tuple);
     let every = scope.unbound.take().pop();
     // The list is let go with the text made from it; a reader with no partition plans none.
-    let mut reservation = given.budget.reserve(0, "query")?;
+    let mut lease = given.quota.lease(0, "query")?;
     let planned = match &keys {
         Some(scope) if !narrowed => {
             let nearest = Nearest {
@@ -690,7 +683,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
                 bound: None,
                 filtered: on_rows,
             };
-            vector::plan(&nearest, given.read, &mut reservation)?
+            vector::plan(&nearest, given.read, &mut lease)?
         }
         _ => Vec::new(),
     };
@@ -701,7 +694,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         .iter()
         .map(|p| 3 * (6 * (p.tuple.as_bytes().len() + names) + fixed) as u64)
         .sum();
-    let held = given.ctx.held.expect("explanation reservation");
+    let held = given.ctx.held.expect("explanation lease");
     held.borrow_mut().grow(bytes)?;
     let allowed: u64 = planned.iter().map(|partition| partition.live).sum();
     // AUTO over fewer vectors than the column's size is EXACT, as the search settles it.
@@ -718,7 +711,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             Some(name) => format!("partitions: every partition (${name} is not bound)"),
         });
     }
-    let mut seeing = given.budget.reserve(0, "query")?;
+    let mut seeing = given.quota.lease(0, "query")?;
     let visible = Visible::new(table, given.catalog, reader, &mut seeing)?;
     let source = table::Source::new(table, filter.as_ref(), &given.ctx, given.read, visible);
     let rest = filter.as_ref().filter(|_| on_rows);

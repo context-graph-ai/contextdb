@@ -188,6 +188,7 @@ SELECT column, ... | * FROM table [WHERE condition]
                                                            -- USE RANK needs a LIMIT
 EXPLAIN select | insert | update | delete;
 SET MEMORY_LIMIT 512M;   SET MEMORY_LIMIT UNLIMITED;   SHOW MEMORY_LIMIT;
+SET DISK_LIMIT 1G;       SET DISK_LIMIT UNLIMITED;     SHOW DISK_LIMIT;
 SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
@@ -623,7 +624,7 @@ and `plugin_describe()` return the host's health and description.
 `db.subscribe_with_capacity(n)?` chooses its capacity (zero means one). Each event has `source`
 (`CommitSource::User` for a transaction or `AutoCommit` for an implicit commit), `lsn` (the
 confirmed lean `TxId`), sorted `tables_changed` and `row_count`. Delivery is best-effort: a full
-channel or exhausted notification budget drops the notification and never blocks the commit.
+channel or exhausted notification allowance drops the notification and never blocks the commit.
 Receivers should use it to wake and re-query, rather than as a durable event log. A queued
 event retains its memory charge until dropped; disconnected channels are removed on publication.
 
@@ -846,7 +847,7 @@ and compaction clauses, plain references, rank policies, delivery manifests, Con
 rules remain in the text `declaration` returns. `scope_label` is a column name and
 `ScopeLabels { read, write }`: when `write` is `None`, the list stored in `read` is the
 single-list, write-only rule and hides no rows. With `write: Some(...)`, `read` is the read
-allowlist and `write` is the write allowlist. Metadata and audit reads use the reader budget
+allowlist and `write` is the write allowlist. Metadata and audit reads use the reader memory limit
 and its bounds, as statement reads do.
 <!-- enforced by: table_meta_gives_each_tables_rules -->
 
@@ -979,10 +980,10 @@ force. A partition is grouped again when the vectors written, removed or changed
 `TOMBSTONE_PERCENT` (10); `COMPACTION NONE` never groups it again. A regroup reuses its
 centres and group count until the partition doubles or its changed slots reach a turnover;
 then it trains again. Each build renews the partition mean and each centre from its packed
-members. `UNINDEXED_VECTOR_LIMIT` is a persisted, per-partition ceiling on vectors
+members. `UNINDEXED_VECTOR_LIMIT` is a persisted, per-partition limit on vectors
 not yet in blocks, inspected with `SHOW UNINDEXED_VECTOR_LIMIT` and changed with
 `SET UNINDEXED_VECTOR_LIMIT`. Its default is one block of the column. A commit reaching the
-ceiling seals whole blocks of the partitions it touched in that commit; index building stays
+limit seals whole blocks of the partitions it touched in that commit; index building stays
 with maintenance.
 <!-- enforced by: a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share, every_build_renews_the_mean_and_each_centroid_from_its_members -->
 
@@ -1311,8 +1312,10 @@ while the index was measured (`probes`); it does not print the measured distance
 column with no `PARTITION_KEY` has one row in `SHOW VECTOR_PARTITIONS`, with `partition_key`
 `{}`, and a partitioned column with no vector has none. A partition's `maintenance_state` is `idle`, `pending` (an IVF is due and not begun),
 `building` or `stalled`, and its `maintenance_reason` says why maintenance has work: `unindexed`,
-`changes`, `tombstones`, `damaged` or `memory_limit`. For `pending` and `building` the
-`recovery_action` is `run a maintenance cycle`, and for `stalled` it is `raise the memory limit`.
+`changes`, `tombstones`, `damaged`, `memory_limit`, `disk_limit` or `disk_full`. For `pending`
+and `building` the `recovery_action` is `run a maintenance cycle`; for `stalled` it is
+`raise the memory limit`, `raise the disk limit or free space` at the disk limit, or
+`free space on this disk` when the disk itself is full.
 The action is computed from state alone: `maintenance_reason = damaged` can accompany
 `idle` and `recovery_action = none`. In that case drive maintenance anyway: its work list
 checks the damaged IVF and queues a rebuild. Use the writing worker or an embedded
@@ -1366,17 +1369,17 @@ The signatures of `Database::memory_limit`, `memory_used`, `table_names` and
 `memory_limit() -> Result<MemoryLimit>`, `memory_used() -> Result<u64>`,
 `table_names() -> Result<Owned<Vec<String>>>` and `committed_watermark() -> Result<TxId>`;
 use `?` before inspecting the answer. An `Owned` answer keeps its memory charged until it is
-dropped and reads as the value it holds. `memory_limit()?` gives `MemoryLimit::Bytes(resolved_ceiling)`
-on an undeclared store and `MemoryLimit::Unlimited` for no ceiling, including explicit
+dropped and reads as the value it holds. `memory_limit()?` gives `MemoryLimit::Bytes(resolved_limit)`
+on an undeclared store and `MemoryLimit::Unlimited` for no limit, including explicit
 `UNLIMITED`; it never gives `MemoryLimit::Default`.
 Maintenance commits can advance the watermark without
-a host write. `memory_used` includes plan-cache, trigger and request-buffer reservations.
+a host write. `memory_used` includes plan-cache, trigger and request-buffer memory.
 Database control and inspection calls also return `CallbackReentry` on the firing thread
 during dispatch. `plugin_health` and `plugin_describe` are infallible.
 
 `Error` is `#[non_exhaustive]`: include a wildcard arm when matching it. A program
 matches on the kind (`Error::UniqueViolation { table, column, key }`, `Error::ColumnNotNullable`,
-`Error::TableNotFound`, `Error::DatabaseLocked`, `Error::MemoryBudgetExceeded`, and the rest
+`Error::TableNotFound`, `Error::DatabaseLocked`, `Error::MemoryLimitExceeded`, and the rest
 listed on the `Error` type); a person reads the sentence it prints:
 
 ```text
@@ -1411,13 +1414,13 @@ reader-wait status. A second writer waiting for ownership does not block readers
 The writer-open deadline and cancellation also bound its reader-gate wait.
 
 Read sessions default to 500 result rows, 4 MiB of result bytes, 5,000 active milliseconds and
-16 MiB of memory. Work (rows read plus distance evaluations) has no ceiling unless a caller
+16 MiB of memory. Work (rows read plus distance evaluations) has no limit unless a caller
 declares one.
-Equality is accepted; exceeding a result or work ceiling gives `ReadLimitExceeded` with its
-name, exceeding memory gives `MemoryBudgetExceeded`, and time or cancellation gives
+Equality is accepted; exceeding a result or work limit gives `ReadLimitExceeded` with its
+name, exceeding memory gives `MemoryLimitExceeded`, and time or cancellation gives
 `QueryCanceled` (SQLSTATE 57014). The session remains usable. `ReadSession::cancel()` ends
 statements already running through it; later statements can run. The shell lifts the result-row
-and result-byte ceilings, while retaining the time and memory defaults.
+and result-byte limits, while retaining the time and memory defaults.
 <!-- enforced by: each_read_limit_refuses_by_name, progress_reports_the_read_and_time_or_cancel_ends_only_its_statement -->
 
 An embedded reader is opened with `db.read_session(limits)`; use
@@ -1434,7 +1437,7 @@ can declare contexts, scope labels and a principal.
 and assign fields before `ReadSession::open_with_options(path, options)`. The enforced
 `ReadLimits` fields include `result_rows`, `result_bytes`, `work`, `active`, `memory`,
 the cursor page sizes, `cursor_idle`, `cursor_lifetime` and `tables`; the times are a
-`Duration`, and `None` lifts a ceiling. `ReadLimitExceeded.field` names the exceeded ceiling,
+`Duration`, and `None` lifts a limit. `ReadLimitExceeded.field` names the exceeded limit,
 including table admission and cursor page limits; a cursor time is named `cursor_idle_ms` or
 `cursor_lifetime_ms` and its limit given in milliseconds. A finite memory limit sizes a page
 cache from a quarter of the limit, so a huge value can fail to open.
@@ -1460,7 +1463,7 @@ it keeps its starting view and staged changes until then.
 
 A host may connect `db.serve_requests(namespace, handler)` to receive opaque requests on four
 listeners. Another process calls `request_owner(path, namespace, bytes, &limits)` with its own
-`ReadLimits`; request and answer buffers obey its memory ceiling, and `result_bytes` caps the
+`ReadLimits`; request and answer buffers obey its memory limit, and `result_bytes` caps the
 answer. Handlers implement `OwnerRequestHandler` and return when `OwnerReadCancellation` fires.
 One handler is connected at a time. `serve_requests` returns a `RequestConnection`, whose
 `disconnect()`, from any thread, the handler's own included, removes the endpoint at once, so
@@ -1498,7 +1501,7 @@ memory the process may use is the smallest of the machine's physical memory (`Me
 size) and every cgroup v2 `memory.max` from the process's own group up to the root. Where none of
 these can be read (Windows, a sandbox), the default is 2 GiB, and nothing caps a larger
 declared limit.
-`SET MEMORY_LIMIT UNLIMITED` explicitly declares no ceiling and survives reopen; it is distinct
+`SET MEMORY_LIMIT UNLIMITED` explicitly declares no limit and survives reopen; it is distinct
 from never declaring a limit.
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set -->
 
@@ -1519,25 +1522,26 @@ fn main() -> contextdb::Result<()> {
 ```
 
 A reader has its own limits, given through `ReadLimits` when it opens. Its default memory
-ceiling is 16 MiB; it never takes the limit the store remembers.
+limit is 16 MiB; it never takes the limit the store remembers.
 
 Every open counts 1 MiB for small fixed things, a page cache and a statement-plan cache as
 used from the start. Both caches keep their opening size. The page cache takes a quarter of an
 explicit opening or remembered limit, at least 8 MiB; the plan cache takes a thirty-second,
 between 1 and 8 MiB. With no declaration both take their minima, even when the writer's
-machine default supplies its ceiling. So 10 MiB is the smallest limit that opens a store,
+machine default supplies its limit. So 10 MiB is the smallest limit that opens a store,
 and a statement needs room above what is set aside. Repeated row-write and SELECT text reuses
 an unbound plan within the reserved cache; bound values are supplied on every call.
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set, each_read_limit_refuses_by_name -->
 
 A limit declared in an open session has to hold with the cache that session already has: the
-smallest one it takes includes the 1 MiB allowance, both caches, and what its open transactions
-and results hold. In a store opened with neither an opening nor remembered limit, that is
-10 MiB plus what is held, so
-`SET MEMORY_LIMIT 64M` is accepted at once. A smaller limit is refused with
-`Error::MemoryBudgetExceeded`, changes nothing and is not remembered; the bytes the refusal
-says were needed are the smallest limit that session takes. Any other limit holds at once for
-what statements take, and the next open sizes its cache from it.
+smallest one it takes includes the 1 MiB allowance, both caches, what its open transactions
+and results hold, and about 350 KB of room to commit one setting, so that the session can
+always commit another. In a store opened with neither an opening nor remembered limit, that is
+10 MiB plus what is held plus that room, so `SET MEMORY_LIMIT 64M` is accepted. A smaller
+limit is refused with `Error::MemoryLimitExceeded`, changes nothing and is not remembered; the
+bytes the refusal says were needed are the smallest limit that session takes. Any other limit
+holds for what statements take once its commit has succeeded, never before, and a commit that
+fails leaves the limit that was in force; the next open sizes its cache from it.
 
 Only a limit below the cache of a session opened under a larger limit needs two steps: open the
 store with the smaller limit, which sizes the cache from it, and declare it in that session,
@@ -1549,15 +1553,14 @@ echo "SET MEMORY_LIMIT 64M;" | contextdb ./notes --write --memory-limit 64M
 
 `SHOW MEMORY_LIMIT` returns one row about the session that asks, a writer's or a reader's:
 `limit` (its limit in bytes, or `unlimited`), `used` (bytes in use now, the 1 MiB and the page cache
-included), `available` (what is left under the limit), `startup_ceiling` (the limit the session
-was opened under) and `ceiling_refresh_failures` (always 0 in this version). In a session with
+included) and `available` (what is left under the limit). In a session with
 no limit it reports `unlimited` as the limit and includes both caches in `used`: at least
 10 MiB, plus live allocations. A narrowed handle receives the same columns for its own limit,
 with `QueryResult::peak_bytes()` withheld as `None`.
 <!-- enforced by: a_declared_limit_survives_reopen_however_it_was_set, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
 
 `QueryResult::peak_bytes()` reports the highest charged memory while a statement ran. Reads
-measure their statement reservations; writes include the handle's other charges and commit
+measure the memory their statement holds; writes include the handle's other charges and commit
 work. It is `None` on narrowed handles. `rows_examined()` counts the visible rows a statement
 read, and, for a `COUNT(*)` answered from the keys or index entries its path reaches with no row
 read, each key or entry counted, so that such a count is charged against the statement's work
@@ -1583,7 +1586,8 @@ with the reason, or is NULL. A cursor is one call, and each fetch adds its count
 record is full, and keeps the first 2,048 bytes of a form's text. The record is held in memory,
 charged to the memory limit, and never written to the store, so a reopened store starts empty;
 the limit is a setting and persists. A narrowed handle is refused the statements with
-`AdminRequired`; a read session made from an open handle shares that handle's record.
+`AdminRequired`; a read session made from an open handle shares that handle's record, and its
+lines are charged to that handle's memory limit.
 
 ```sql
 CREATE TABLE statement_demo (id INTEGER PRIMARY KEY, tag TEXT);
@@ -1623,15 +1627,43 @@ notes/
   writer     short writer-startup admission marker
   writer.sock  optional request-channel socket on Linux, while registered
   space      what maintenance must remember past a commit the disk limit refused
+  room       one page: the bytes the store's files hold, and the disk limit in force
   readers/   one small file per reader, while a statement of its runs
+  work/      one folder per statement holding rows larger than memory, while it or its cursor runs
 ```
+
+A statement that holds more rows than the session's memory limit leaves room for moves them to a
+store of its own in `work/` and removes the store when the last active holder drops (at the latest
+when the statement ends, whether it answered or failed). Overlapping parts of the statement share
+that one open store, each in its own table — a sort, a `GROUP BY`, a `DISTINCT` or `UNION`, the right side of a join no index
+serves, a `WITH` name read more than once, a long `IN (SELECT ...)` list, a graph walk, and the
+whole answer of a cursor over a statement that must finish before its first row, kept until the
+cursor ends or is dropped; an idle or expired cursor frees its store at its next `FETCH`, at
+`CLOSE`, or when dropped. The answer, and the order an `ORDER BY` gives, are those the same
+statement gives in memory; a statement that fits makes no file. Nothing there is flushed to disk (fsync): it is
+working data, never part of a commit. Its bytes count against the disk limit with `data`, so a
+statement the disk limit leaves no room for is refused with `DiskLimitExceeded` naming what
+held the rows (`sort`, `group`, `distinct`, `join`, `with`, `in_list`, `graph` or `cursor`) and
+changes nothing; raise the limit and it answers. Writes come before these stores: the last tenth
+of a disk limit, at most 16 MiB, is kept for `data`, so a statement refused for the disk still
+leaves a commit room. A process killed in the middle of
+such a statement leaves its folder behind; the next writer to open the store removes it, and
+`PURGE` cuts the stores of statements and cursors that began before it, whose next read is then
+refused with `AuthoritativeErasure`. Leave `room` and `work/` alone while the store is open.
+
+A store folder must be on a local filesystem of one machine — a local disk, a pod's own volume,
+or `tmpfs` — never on NFS or SMB shared between machines: `room` is a page of memory every
+process that opens the store maps and changes atomically, and the locks on `lock` and in
+`readers/` and the socket `writer.sock` work only within one operating system. Machines share a
+store's data by sync or snapshots, never by mounting one folder.
+<!-- enforced by: rows_that_pass_through_a_statement_are_not_held_by_it, a_cursor_page_reads_its_own_rows, a_killed_reader_leaves_one_file_that_the_next_open_clears -->
 
 `space` is written only by the writer, replaced whole, and read by any process: it holds the
 next move the tidy-up owes after a refused step, and the vector partitions whose seal or build
 step was refused for disk room, which `SHOW VECTOR_PARTITIONS` reports as `stalled` with the
-reason `disk_limit`. Each entry is believed only while the committed state it was decided at
-holds, so a missing or stale file says nothing. It is not counted against the disk limit, and
-`export_snapshot` does not copy it.
+reason `disk_limit`, or `disk_full` when the disk itself had no room. Each entry is believed
+only while the committed state it was decided at holds, so a missing or stale file says nothing.
+It is not counted against the disk limit, and `export_snapshot` does not copy it.
 
 A file under `readers/` contains the decimal commit id its live view holds. Its lock marks
 the reader as alive; it is removed when the view is released. The oldest live commit keeps
@@ -1719,21 +1751,20 @@ backup or the source data if they matter. A cleanly closed store is not checked 
 there is `StoreCorrupted` when read, and a damaged header slot there refuses the open.
 <!-- enforced by: a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status, an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause, a_two_phase_commit_is_not_read_at_open, a_damaged_two_phase_slot_refuses_the_open -->
 
-A store's `data` carries its store format number, written and synced when the store is
-created; `ReadSession::store_format()` returns it as a `StoreFormat`, the number and the
-contextdb release that wrote it. An open for writing or for reading refuses with `StoreFormat`,
-and changes no byte, a store a later release marked with a format this release cannot read, and
-a file contextdb did not make: one the storage library made on its own, or one too short to hold
-the number. Neither refusal is damage. The number is kept in two copies, each with its own
-check: a store with one copy damaged opens on the other, and a store with no copy that passes
-its check is refused with `StoreCorrupted`, naming bytes 3840 to 4095 of `data`, and is left
-unchanged. For a later format the message names the release that
-marked the store, says `The store is not damaged and nothing was changed.` and ends
-`Install contextdb <release> or newer.`; for a file contextdb did not make it says that no
-contextdb release made it. A read session already open when a later release raises the number
-meets the same refusal at its next read. A request on the channel from a process of another
-store format is refused with `OwnerRefused`, naming the release and the format the writer runs;
-nothing is changed.
+A store's `data` carries its store format number, written and flushed to disk (fsync) when the
+store is created; `ReadSession::store_format()` returns it as a `StoreFormat`, the number and the
+contextdb release that wrote it. An open for writing or for reading refuses with `StoreFormat`, and
+changes no byte, a store a later release marked with a format this release cannot read, and a file
+contextdb did not make: one the storage library made on its own, or one too short to hold the
+number. Neither refusal is damage. The number is kept in two copies, each with its own check: a
+store with one copy damaged opens on the other, and a store with no copy that passes its check is
+refused with `StoreCorrupted`, naming bytes 3840 to 4095 of `data`, and is left unchanged. For a
+later format the message names the release that marked the store, says `The store is not damaged
+and nothing was changed.` and ends `Install contextdb <release> or newer.`; for a file contextdb
+did not make it says that no contextdb release made it. A read session already open when a later
+release raises the number meets the same refusal at its next read. A request on the channel from a
+process of another store format is refused with `OwnerRefused`, naming the release and the format
+the writer runs; nothing is changed.
 <!-- enforced by: every_new_store_carries_its_line_synced_before_redbs_magic, a_damaged_format_line_is_refused_as_damage_unless_the_other_line_is_sound, a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged, a_store_raised_under_a_running_reader_is_refused_at_its_next_read_never_as_damage, a_writer_refuses_a_request_that_names_another_store_format, each_way_a_request_fails_has_its_kind -->
 
 If the store reports `StoreCorrupted`, stop its writers and preserve the folder before
@@ -1809,9 +1840,28 @@ is a commit of its own; to write a row, its edges and its vector together, run t
 one `Database::transaction` and call `commit`, and a transaction dropped or rolled back writes
 none of them.
 
-`SET DISK_LIMIT 512M` and `db.set_disk_limit(Some(bytes))` persist the same ceiling;
-`SHOW DISK_LIMIT` and `db.disk_limit()` inspect it. NONE clears it. A lower ceiling governs the
-commit that records it, so a setting with no room in the file is refused and the prior ceiling
-stays; a raised or cleared one commits under the prior ceiling. A growth refusal is
-`DiskLimitExceeded` and leaves the handle usable. `DatabaseOpenOptions::disk_limit` applies
-only to that open. `parse_size` reads byte counts for CLI options through the shared reader.
+A store has one disk limit, the most its files may hold together: a size, or no limit. A new store has
+none. `SET DISK_LIMIT 512M`, `db.set_disk_limit(DiskLimit::from_mib(512))`, the shell's
+`--disk-limit 512M` and `DatabaseOpenOptions::disk_limit` all set it, and the store remembers it
+for every later open; `SET DISK_LIMIT UNLIMITED` and `DiskLimit::Unlimited` remove it. A limit
+given at open is saved by a commit once the store is open, and nothing is written when it is the
+limit the store remembers. Only a session that writes can set it; a read session shows the
+store's. A raised limit is in force for the commit that saves it, so a store full at its limit
+takes a higher one with nothing deleted, and a commit that fails leaves the old limit in force. A
+lowered limit takes effect once the commit that saves it has succeeded, so that commit is held to
+the limit before it: on a file with no free page it makes the file a little longer, and a store
+full at its limit cannot commit it until something is freed.
+
+`SHOW DISK_LIMIT`, and `SET DISK_LIMIT` in its place of `ok`, answer `limit | used | available`:
+the limit, the bytes of the folder (`data` and the stores of statements and cursors in `work/`), and how much the store can still grow, which is the smaller of the
+room under the limit and the free space on the disk the file is on (the disk's free space when
+there is no limit). A limit below the file's length is taken: the file is then over its limit,
+`used` is above `limit`, `available` is 0, and the file does not grow. The shell says so after the
+row, and says when the disk has less free than the limit allows. `db.disk_limit()` returns
+`DiskLimit::Bytes(n)` or `DiskLimit::Unlimited`.
+
+A write that would grow the file past its limit is refused with `DiskLimitExceeded`; a write
+that fits in free pages inside the file still succeeds. A write that would grow the file when the
+disk has no room is refused with `DiskFull`, the file keeps its old length, and the handle stays
+usable; free space on the disk and run the statement again. Both leave committed work intact.
+`parse_size` reads byte counts for CLI options through the shared reader.

@@ -10,7 +10,7 @@ pub(crate) use delivery::{
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::ast::EventDeclaration;
 use crate::store::{AUDIT, ChangeSet, Key, LAST_AUDIT, Length, Read, TableId};
@@ -105,7 +105,7 @@ pub enum TriggerAuditStatus {
 /// the write's transaction; and one status for them all, holding a refusal's text once.
 pub(crate) type Firings = (Vec<(u32, u32, u32)>, Vec<String>, TxId, TriggerAuditStatus);
 /// A running write's firings, held with it under one charge of its own.
-pub(crate) type AuditQueue = (Firings, Reservation);
+pub(crate) type AuditQueue = (Firings, Lease);
 
 /// Keeps every firing of the write, its entry and a name new to the write reserved before
 /// they are made.

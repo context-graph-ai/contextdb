@@ -69,7 +69,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
     for turn in [
         "",
         "PURGE FROM t",
-        "SET DISK_LIMIT NONE",
+        "SET DISK_LIMIT UNLIMITED",
         "commit",
         "CREATE TABLE other(id INT)",
         "maintenance",
@@ -374,8 +374,7 @@ fn pages_a_stopped_reader_retains_count_against_the_disk_limit_until_it_ends() {
     support::insert_together(&db, 1..=ROWS);
     let flip = |n: u32| format!("UPDATE t SET tag = tag {} 1", ["+", "-"][(n % 2) as usize]);
     (0..2).for_each(|n| drop(support::run(&db, &flip(n))));
-    db.set_disk_limit(Some(support::data_file(&folder)))
-        .unwrap();
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
     (0..8).for_each(|n| drop(support::run(&db, &flip(n))));
     let mut reader = scanner_stopped_inside_its_scan(test, &folder, ROWS);
     let refused = (0..8).find_map(|n| db.execute(&flip(n), &params! {}).err());
@@ -599,6 +598,73 @@ fn a_killed_reader_leaves_one_file_that_the_next_open_clears() {
     std::fs::remove_file(&readers).unwrap();
     std::fs::create_dir(&readers).unwrap();
     support::close(support::open(&folder));
+
+    // A reader killed while its sort is in `work/` leaves that store, which the disk limit
+    // counts while its owner lives, and the next writer open removes once it is dead.
+    let folder = support::folder("killed-sorter");
+    let (work, db) = (folder.join("work"), support::open(&folder));
+    support::run(&db, "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)");
+    for n in 1..=48_i64 {
+        let body = format!("{n:02}-{}", "x".repeat(1 << 19));
+        let insert = "INSERT INTO big (id, body) VALUES ($id, $body)";
+        db.execute(insert, &params! { "id" => n, "body" => body })
+            .unwrap();
+    }
+    support::close(db);
+    let lines = Child::start(test, "sorter pause_at=0", &folder).end();
+    let reads = support::last_number(&lines, "reads").expect("the sorter announces its reads");
+    let halfway = format!("sorter pause_at={}", reads.div_ceil(2));
+    let mut sorter = Child::start(test, &halfway, &folder);
+    sorter.expect("reading");
+    assert_eq!(
+        support::listing(&work).len(),
+        1,
+        "one store for the sort in work/"
+    );
+    let used = |db: &contextdb::Database| match support::rows(db, "SHOW DISK_LIMIT")[0][1] {
+        Value::Int64(n) => n as u64,
+        ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
+    };
+    let db = support::open(&folder);
+    let (data, held) = (support::data_file(&folder), used(&db));
+    assert!(
+        held > data,
+        "the sort's store counts against the disk limit"
+    );
+    // Under a limit 2 MiB above what the folder holds, a purge cuts the store of the sort that
+    // began before it to no bytes, and the writer has the bytes it gave back at once: a write
+    // larger than the room left before the purge succeeds.
+    db.set_disk_limit(held + (2 << 20)).unwrap();
+    support::run(&db, "PURGE FROM big WHERE id = 48");
+    assert_eq!(
+        used(&db),
+        support::data_file(&folder),
+        "a purge left a sort's bytes"
+    );
+    let body = "x".repeat(((held - data) / 2) as usize);
+    let insert = "INSERT INTO big (id, body) VALUES (49, $body)";
+    db.execute(insert, &params! { "body" => body }).unwrap();
+    db.set_disk_limit(u64::MAX).unwrap();
+    // A sort killed holding its store leaves it. The live writer's next write removes it and
+    // counts the folder again; so does the next writer open.
+    sorter.kill();
+    let mut sorter = Child::start(test, &halfway, &folder);
+    sorter.expect("reading");
+    sorter.kill();
+    support::run(&db, "DELETE FROM big WHERE id = 49");
+    assert!(
+        support::listing(&work).is_empty(),
+        "the live writer left a dead sort's store"
+    );
+    assert_eq!(used(&db), support::data_file(&folder));
+    support::close(db);
+    let db = support::open(&folder);
+    assert!(
+        support::listing(&work).is_empty(),
+        "the dead sorter's store stays"
+    );
+    assert_eq!(used(&db), support::data_file(&folder));
+    support::close(db);
 }
 
 #[test]
@@ -620,8 +686,8 @@ fn a_killed_writer_leaves_its_lock_files_and_the_next_writer_starts_at_once() {
     let held = support::listing(&folder);
     assert_eq!(
         held,
-        ["data", "lock", "readers", "writer"],
-        "a writer holds the store through its lock and its mark beside the data"
+        ["data", "lock", "readers", "room", "writer"],
+        "a writer holds the store through its lock and its mark beside the data and its room"
     );
     writer.kill();
     assert_eq!(
@@ -647,6 +713,7 @@ fn child(role: support::Role) {
         "reader" => reader(&role),
         "writer" => writer(&role),
         "scanner" => scanner(&role),
+        "sorter" => sorter(&role),
         other => panic!("no role {other:?} in this file"),
     }
 }
@@ -699,6 +766,21 @@ fn scanner(role: &support::Role) {
         "now {}",
         support::int(&reader, "SELECT COUNT(*) FROM t")
     ));
+}
+
+/// Opens the store for reading under 16 MiB and sorts the 48 half-mebibyte bodies of `big`,
+/// which moves them to a store in `work/`; at read number `pause_at` of `data` it announces
+/// `reading` and waits. The sort must answer in order; then it announces `reads <n>`.
+fn sorter(role: &support::Role) {
+    let (door, counting, reads) = support::pausing_at_read(role.number("pause_at"));
+    let mut options = support::reader_options(Some(16 << 20));
+    options.storage = Some(door);
+    let reader = ReadSession::open_with_options(&role.folder, options).unwrap();
+    counting.store(true, Ordering::SeqCst);
+    let ids = support::ids(&reader, "SELECT id FROM big ORDER BY body DESC");
+    counting.store(false, Ordering::SeqCst);
+    assert_eq!(ids, (1..=48).rev().collect::<Vec<i64>>());
+    support::say(format!("reads {}", reads.load(Ordering::SeqCst)));
 }
 
 /// A scanner of `rows` rows stopped halfway through the storage reads of its scan.

@@ -11,7 +11,7 @@ pub(super) type Stored<T> = std::result::Result<T, Failed>;
 #[derive(Debug)]
 pub(super) enum Failed {
     Storage(redb::Error),
-    Budget(Error),
+    Quota(Error),
 }
 macro_rules! storage_errors {
     ($($error:ty),*) => {$(impl From<$error> for Failed {
@@ -30,9 +30,13 @@ storage_errors!(
 );
 impl From<Error> for Failed {
     fn from(error: Error) -> Self {
-        Self::Budget(error)
+        Self::Quota(error)
     }
 }
+
+/// The limit a growth refused by a full disk carries, told apart from a declared limit, which
+/// can be neither this nor `u64::MAX`, the storage library's own when no limit is in force.
+pub(super) const DISK_FULL: u64 = u64::MAX - 1;
 
 /// Tells a failure of the storage library or of a file as the engine tells it: as damage when
 /// stored data failed its check, and otherwise as a failure of `operation`, which is what the
@@ -40,21 +44,28 @@ impl From<Error> for Failed {
 pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Failed>) -> Error {
     let path = folder.to_path_buf();
     match error.into() {
-        Failed::Budget(error) => error,
+        Failed::Quota(error) => error,
         Failed::Storage(redb::Error::Io(error))
             if error
                 .get_ref()
                 .is_some_and(|e| e.is::<redb::FileSizeLimit>()) =>
         {
-            let redb::FileSizeLimit(current_bytes, budget_limit_bytes) = *error
+            let redb::FileSizeLimit(current_bytes, limit_bytes) = *error
                 .get_ref()
                 .unwrap()
                 .downcast_ref::<redb::FileSizeLimit>()
                 .unwrap();
+            if limit_bytes == DISK_FULL {
+                return Error::DiskFull {
+                    operation,
+                    current_bytes,
+                    hint: "free space on this disk, then run the statement again",
+                };
+            }
             Error::DiskLimitExceeded {
                 operation,
                 current_bytes,
-                budget_limit_bytes,
+                limit_bytes,
                 hint: "raise or clear DISK_LIMIT, or let maintenance free pages",
             }
         }
@@ -62,7 +73,7 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
         Failed::Storage(redb::Error::Io(error))
             if matches!(
                 error.get_ref().and_then(|e| e.downcast_ref::<Error>()),
-                Some(Error::MemoryBudgetExceeded { .. })
+                Some(Error::MemoryLimitExceeded { .. })
             ) =>
         {
             *error.into_inner().unwrap().downcast::<Error>().unwrap()

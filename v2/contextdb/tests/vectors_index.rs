@@ -497,7 +497,7 @@ fn auto_answers_exactly_where_a_ivf_is_behind_or_damaged() {
 
 #[test]
 fn auto_over_a_partition_behind_its_writes_is_held_to_the_exact_work_and_refused_below_it() {
-    let (_, db) = support::built("auto-budget", DIMENSION, GROUPED, 2000);
+    let (_, db) = support::built("auto-work-limit", DIMENSION, GROUPED, 2000);
     support::load_docs(&db, 2001..=2800, "a", gathered);
     let query = question(4);
     for filter in [None, Some("tag < 3")] {
@@ -1286,12 +1286,12 @@ fn a_search_with_no_room_for_its_codes_is_refused_by_the_memory_limit() {
     let db = support::open_with(&folder, options).expect("open under the smallest limit");
     let before = (support::used(&db), support::watermark(&db));
     match support::search(&db, &sql, &query) {
-        Err(Error::MemoryBudgetExceeded {
-            budget_limit_bytes,
+        Err(Error::MemoryLimitExceeded {
+            limit_bytes,
             requested_bytes,
             ..
         }) => {
-            assert_eq!(budget_limit_bytes, limit as u64);
+            assert_eq!(limit_bytes, limit as u64);
             assert_eq!(
                 requested_bytes, codes as u64,
                 "the binary-code range workspace"

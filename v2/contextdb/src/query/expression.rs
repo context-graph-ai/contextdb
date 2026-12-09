@@ -10,7 +10,7 @@ use std::io::{Cursor, Write};
 use serde_json::{Number, Value as Json};
 
 use super::bind::bind;
-use crate::memory::{Passing, Reservation, node};
+use crate::memory::{Lease, PeakLease, node};
 use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, not_supported};
@@ -121,16 +121,20 @@ pub(crate) struct Kept {
     values: RefCell<Vec<(String, Json)>>,
     bytes: Cell<u64>,
     live: Cell<u64>,
-    cover: RefCell<Passing>,
+    cover: RefCell<PeakLease>,
 }
 impl Kept {
-    pub(crate) fn new(cover: Passing) -> Self {
+    pub(crate) fn new(cover: PeakLease) -> Self {
         Self {
             values: RefCell::default(),
             bytes: Cell::new(0),
             live: Cell::new(0),
             cover: RefCell::new(cover),
         }
+    }
+    /// A lease of no bytes on the statement's memory, for what an evaluation holds briefly.
+    pub(super) fn lease(&self) -> Lease {
+        self.cover.borrow_mut().lease()
     }
     fn cover(&self, bytes: u64) -> Result<()> {
         self.cover
@@ -185,10 +189,13 @@ pub(crate) struct EvalContext<'a> {
     now: i64,
     subqueries: &'a [(usize, List)],
     pub(super) said: Option<&'a RefCell<Vec<String>>>,
-    pub(super) held: Option<&'a RefCell<Reservation>>,
+    pub(super) held: Option<&'a RefCell<Lease>>,
     pub(super) explained: Option<&'a Plan>,
-    pub(super) sets: Option<super::SetContext<'a>>,
-    pub(super) membership: Option<usize>,
+    /// The IN subquery being worked out, by where its text begins, and whether it is proven
+    /// to give values of one type: unknown until the SELECT, each of a UNION's, says.
+    pub(super) membership: Option<(usize, &'a std::cell::Cell<Option<bool>>)>,
+    /// The room in `work/` a statement's holders may move their rows to.
+    pub(super) disk: Option<&'a crate::store::Working<'a>>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -201,13 +208,9 @@ impl<'a> EvalContext<'a> {
             said: None,
             held: None,
             explained: None,
-            sets: None,
             membership: None,
+            disk: None,
         }
-    }
-
-    pub(crate) fn with_sets(self, sets: Option<super::SetContext<'a>>) -> Self {
-        Self { sets, ..self }
     }
 
     /// The context of a statement whose subqueries gave these values, each under the place its
@@ -371,10 +374,12 @@ fn worked<'a>(
             query,
             negated,
         } => match ctx.subquery(query)? {
-            List::Stored(s) => s.member(value(expr)?, *negated, expr.sides(), ctx)?,
-            List::Memory(items, _) => {
+            List::Memory(items) => {
                 let items = items.iter().map(|v| Ok((None, [Cow::Borrowed(v)])));
                 among(&[value(expr)?], items, *negated, expr.sides(), ctx)?
+            }
+            List::Held(list, found) => {
+                super::sets::member((list, found), value(expr)?, *negated, expr.sides(), ctx)?
             }
         },
         // A subquery that found no row is NULL.

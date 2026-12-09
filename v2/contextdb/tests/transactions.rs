@@ -596,7 +596,7 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
 }
 
 #[test]
-fn a_delete_of_thousands_of_rows_fits_the_default_budget() {
+fn a_delete_of_thousands_of_rows_fits_the_default_limit() {
     let db = support::open(&support::folder("big-delete"));
     support::declare(&db);
     support::insert_together(&db, 1..=4096);

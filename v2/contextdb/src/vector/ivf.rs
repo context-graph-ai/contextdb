@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use super::block::BLOCK_BYTES;
 use super::directory::{Grouped, kept};
 use super::slot::summed;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::store::{ChangeSet, Read, VectorId, VectorRecord};
 use crate::types::Result;
 
@@ -100,7 +100,7 @@ impl Ivf {
         read: &dyn Read,
         vector: VectorId,
         grouped: Grouped,
-        held: &mut Reservation,
+        held: &mut Lease,
     ) -> Result<Ivf> {
         let end = Place {
             block: grouped.blocks,
@@ -229,7 +229,7 @@ pub(super) fn centroids(
     number: u32,
     groups: u32,
     dimension: usize,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Vec<f32>> {
     centroid_range(read, (vector, number, groups, dimension), 0..groups, held)
 }
@@ -238,7 +238,7 @@ pub(super) fn centroid_range(
     read: &dyn Read,
     ivf: (VectorId, u32, u32, usize),
     range: std::ops::Range<u32>,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Vec<f32>> {
     let (count, dimension) = (range.len(), ivf.3);
     held.grow((4 * dimension * count) as u64)?;
@@ -273,7 +273,7 @@ pub(super) fn nearest(
     vector: VectorId,
     grouped: Grouped,
     unit: &[f32],
-    held: &mut Reservation,
+    held: &mut Lease,
     count: Option<&dyn Fn(u64) -> Result<()>>,
 ) -> Result<Vec<(u32, f32)>> {
     held.grow(8 * u64::from(grouped.groups))?;
@@ -326,7 +326,7 @@ pub(super) fn total(
     vector: VectorId,
     ivf: u32,
     dimension: usize,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Total> {
     held.grow(8 * dimension as u64)?;
     let found = kept(read, VectorRecord::Mean(vector, ivf), |value| {
@@ -348,7 +348,7 @@ pub(super) fn mean(
     vector: VectorId,
     ivf: u32,
     dimension: usize,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Vec<f32>> {
     let (count, sum) = total(read, vector, ivf, dimension, held)?;
     held.shrink(4 * dimension as u64);

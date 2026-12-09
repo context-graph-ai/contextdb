@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::{Database, DatabaseOpenOptions, Transaction};
-use crate::types::{Error, Value};
+use crate::types::{Ceiling, Error, Value};
 
 fn shared<T: Send + Sync>() {}
 fn sent<T: Send>() {}
@@ -25,7 +25,7 @@ fn a_handle_is_shared_between_threads_and_a_transaction_moves_to_one() {
 /// the store's own write, as a commit of a store that was damaged would have left it.
 #[test]
 fn an_index_entry_with_no_row_is_refused_as_damage_by_a_lookup_through_it() {
-    use crate::memory::Budget;
+    use crate::memory::Quota;
     use crate::schema::Catalog;
     use crate::store::{ChangeSet, Key, Store};
 
@@ -41,11 +41,11 @@ fn an_index_entry_with_no_row_is_refused_as_damage_by_a_lookup_through_it() {
     drop(db);
 
     {
-        let budget = Budget::new(None).expect("a budget");
-        let store = Store::open_for_writing(&folder, &budget, &DatabaseOpenOptions::default())
+        let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+        let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
             .expect("open the store");
         let view = store.view().expect("a view");
-        let catalog = Catalog::load(&view, &budget).expect("the tables");
+        let catalog = Catalog::load(&view, &quota).expect("the tables");
         let table = catalog.table("t").expect("table t");
         // Place 0 is the index behind the primary key; `t_tag` is place 1, the one `tag = 9` walks.
         let entry = table
@@ -53,7 +53,7 @@ fn an_index_entry_with_no_row_is_refused_as_damage_by_a_lookup_through_it() {
             .entry(&[Value::Int64(9)])
             .expect("an entry for tag 9");
         let absent = Key::from_values(&[Value::Int64(99)], &[]).expect("a key");
-        let mut changes = ChangeSet::new(view, &budget).expect("begin");
+        let mut changes = ChangeSet::new(view, &quota).expect("begin");
         changes
             .put_index(table.index_ids[1], entry, absent)
             .expect("stage the entry");
@@ -376,30 +376,33 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
 }
 #[test]
 fn a_kept_plan_is_returned_without_parsing_its_text_again() {
-    let budget = crate::memory::Budget::new(None).unwrap();
-    let plans = super::KeptPlans::new(&budget, None).unwrap();
-    plans.planned("SELECT 1", &budget).unwrap();
+    let quota = crate::memory::Quota::new(Ceiling::Unlimited).unwrap();
+    let plans = super::KeptPlans::new(&quota, None).unwrap();
+    plans.planned("SELECT 1", &quota).unwrap();
     // A sentinel key cannot parse: only the existing hit can return the stored SELECT.
     super::locked(&plans.0).0[0].0 = "this cannot parse".into();
     assert!(matches!(
-        plans.planned("this cannot parse", &budget).unwrap().0,
+        plans.planned("this cannot parse", &quota).unwrap().0,
         crate::sql::Plan::Select(_)
     ));
 }
 #[test]
 fn a_declaration_whose_answer_is_refused_keeps_nothing() {
-    use crate::{commit::Staging, memory::Budget};
+    use crate::{commit::Staging, memory::Quota};
     let db = Database::open(crate::vector::tests::fresh("late-declaration")).unwrap();
-    let (open, free) = (db.opened().unwrap(), Budget::new(None).unwrap());
+    let (open, free) = (
+        db.opened().unwrap(),
+        Quota::new(Ceiling::Unlimited).unwrap(),
+    );
     let mut staged = open.begin().unwrap();
     let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
     let plan = crate::sql::plan(crate::sql::parse(sql, &free).unwrap().0).unwrap();
     let (before, catalog) = (staged.catalog.clone(), staged.catalog.next(&free).unwrap());
-    // A budget whose open allowance is all of it refuses the answer's first row.
-    staged.budget = Budget::new(Some(1 << 20)).unwrap().statement();
-    let kept = (plan, sql.into(), free.reserve(0, "parse").unwrap(), 0);
+    // A quota whose open cushion is all of it refuses the answer's first row.
+    staged.quota = Quota::new(Ceiling::Bytes(1 << 20)).unwrap().for_statement();
+    let kept = (plan, sql.into(), free.lease(0, "parse").unwrap(), 0);
     let refused = staged.keep_declaration(catalog, vec!["t_tag".into()], kept);
-    assert!(matches!(refused, Err(Error::MemoryBudgetExceeded { .. })));
+    assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));
     assert!(staged.kind == Staging::Empty && std::sync::Arc::ptr_eq(&staged.catalog, &before));
     assert!(staged.declared.is_empty());
 }

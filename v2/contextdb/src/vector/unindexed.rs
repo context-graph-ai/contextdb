@@ -10,7 +10,7 @@ use super::directory::{self, Partition};
 use super::slot::{slot_len, write_slot};
 use super::tally::{position, tuples};
 use super::{pack, seal};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::sql::not_supported;
 use crate::store::{Cell, ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -104,14 +104,14 @@ struct Count {
 pub(crate) fn track_unindexed(
     changes: &mut ChangeSet,
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     before: &Totals,
 ) -> Result<Committed> {
     let mut result = Committed {
         totals: Totals::default(),
         wake: false,
     };
-    let mut held = budget.reserve(0, "transaction")?;
+    let mut held = quota.lease(0, "transaction")?;
     let moves = moves(changes, catalog, &mut held)?;
     let move_bytes = held.bytes();
     if moves.is_empty() {
@@ -195,7 +195,7 @@ pub(crate) fn track_unindexed(
                 )?;
                 changes.put_vector_number(VectorNumber::Pending, *pending)?;
                 let bytes = (super::block::BLOCK_BYTES as u64).max(more + 4);
-                let mut sealing = budget.reserve(bytes, "maintenance")?;
+                let mut sealing = quota.lease(bytes, "maintenance")?;
                 let (done, ..) = seal::seal_partition(
                     changes,
                     catalog,
@@ -239,7 +239,7 @@ pub(crate) fn track_unindexed(
     // Cleanup follows arrivals, after the row part and its owned moves have left memory.
     for ((vector, _), Touched { now: emptied, .. }) in &mut touched {
         if emptied.live == 0 {
-            empty(changes, catalog, *vector, emptied, budget)?;
+            empty(changes, catalog, *vector, emptied, quota)?;
             counts.entry(*vector).or_default().change -= 1;
             *emptied = Partition::default();
         }
@@ -309,7 +309,7 @@ fn empty(
     catalog: &Catalog,
     vector: VectorId,
     emptied: &Partition,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<()> {
     let number = emptied.number;
     for block in emptied.first..emptied.blocks {
@@ -323,19 +323,19 @@ fn empty(
             changes.delete_vector(record)?;
         }
     }
-    let mut held = budget.reserve(0, "empty partition")?;
+    let mut held = quota.lease(0, "empty partition")?;
     abandon(changes, vector, emptied, dimension, &mut held)?;
-    departed(changes, (vector, number), None, budget, None)?;
+    departed(changes, (vector, number), None, quota, None)?;
     Ok(())
 }
 
 /// The staged rows whose vector leaves a key tuple or arrives under one, in the order of
 /// table and row key. A row with a vector before and after moves when its key tuple or its
 /// vector changed: the vector it had is loaded to tell, and given back.
-fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Reservation) -> Result<Vec<Move>> {
+fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec<Move>> {
     let base = changes.base();
     let mut moves = Vec::new();
-    let mut cover = held.passing();
+    let mut cover = held.peak_lease();
     for (id, _) in changes.changed_tables() {
         let Some(table) = catalog.by_id(id).filter(|t| !t.vectors.is_empty()) else {
             continue;
@@ -397,7 +397,7 @@ fn slot_of(
     values: &[Value],
     left: &[(usize, crate::store::Beside)],
     base: &dyn Read,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<Vec<u8>> {
     let at = position(table, &column.column, base)?;
     let taken = held.bytes();
@@ -421,7 +421,7 @@ fn touch<'a>(
     read: &dyn Read,
     column: &VectorColumn,
     tuple: &Key,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<&'a mut Touched> {
     // The tuple is copied to look it up: its bytes are taken first, and kept with a new entry.
     let bytes = tuple.as_bytes().len() as u64
@@ -447,7 +447,7 @@ fn abandon(
     vector: VectorId,
     partition: &Partition,
     dimension: usize,
-    held: &mut Reservation,
+    held: &mut Lease,
 ) -> Result<()> {
     let number = partition.number;
     if partition.building.is_some()
@@ -469,10 +469,10 @@ fn departed(
     changes: &mut ChangeSet,
     (id, partition): (VectorId, u32),
     table: Option<crate::store::TableId>,
-    budget: &Budget,
-    mut into: Option<(&mut Vec<Key>, &mut Reservation)>,
+    quota: &Quota,
+    mut into: Option<(&mut Vec<Key>, &mut Lease)>,
 ) -> Result<bool> {
-    let _keys = budget.reserve(3 * crate::store::KEY_LIMIT as u64, "departed keys")?;
+    let _keys = quota.lease(3 * crate::store::KEY_LIMIT as u64, "departed keys")?;
     let mut cursor = Key::from_bytes(&[]);
     loop {
         let (mut next, from) = (None, VectorRecord::Left(id, partition, &cursor));
@@ -485,7 +485,7 @@ fn departed(
         })?;
         let Some(key) = next else { return Ok(false) };
         let chosen = match table {
-            Some(table) => erased_from(changes, table, &key, budget)?,
+            Some(table) => erased_from(changes, table, &key, quota)?,
             None => Some(key.clone()),
         };
         let Some(chosen) = chosen else {
@@ -515,10 +515,10 @@ fn erased_from(
     changes: &ChangeSet,
     table: crate::store::TableId,
     from: &Key,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<Option<Key>> {
-    let taken = changes.noted_from(b'N', table, from, budget)?;
-    let left = changes.noted_from(b'V', table, from, budget)?;
+    let taken = changes.noted_from(b'N', table, from, quota)?;
+    let left = changes.noted_from(b'V', table, from, quota)?;
     Ok(match (taken, left) {
         (Some((a, _)), Some((b, _))) => Some(a.min(b)),
         (a, b) => a.or(b).map(|(key, _)| key),
@@ -564,20 +564,20 @@ pub(crate) fn left_behind(
 /// Erasure repairs vector-derived records before the commit, including in Caller mode: each
 /// erased row's slots are found through its `Slot` record and blanked, and only what they
 /// touched is worked out again.
-pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, budget: &Budget) -> Result<()> {
+pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -> Result<()> {
     let changed = changes
         .changed_tables()
         .filter_map(|(id, _)| catalog.by_id(id));
     let tables: Vec<_> = changed.filter(|t| !t.vectors.is_empty()).collect();
     for table in tables {
-        if erased_from(changes, table.id, &Key::from_bytes(&[]), budget)?.is_none() {
+        if erased_from(changes, table.id, &Key::from_bytes(&[]), quota)?.is_none() {
             continue;
         }
         for column in &table.vectors {
             let (id, dim) = (column.id, table.dimension(column));
             let mut after = None;
             loop {
-                let mut held = budget.reserve(0, "purge vectors")?;
+                let mut held = quota.lease(0, "purge vectors")?;
                 let mut partitions = Vec::new();
                 build::entries(&*changes, column, after.as_ref(), &mut |tuple, p| {
                     held.room(&mut partitions, 128)?;
@@ -590,11 +590,11 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, budget: &Budget)
                 }
                 after = partitions.last().map(|(key, _)| key.clone());
                 for (tuple, mut p) in partitions {
-                    let mut room = budget.reserve(0, "purge partition")?;
+                    let mut room = quota.lease(0, "purge partition")?;
                     let (mut keys, mut more) = (Vec::new(), true);
                     while more {
                         let into = Some((&mut keys, &mut room));
-                        more = departed(changes, (id, p.number), Some(table.id), budget, into)?;
+                        more = departed(changes, (id, p.number), Some(table.id), quota, into)?;
                         if keys.is_empty() {
                             break;
                         }
@@ -623,7 +623,7 @@ fn repair(
     changes: &mut ChangeSet,
     (id, p, dim): (VectorId, &Partition, usize),
     keys: &[Key],
-    room: &mut Reservation,
+    room: &mut Lease,
 ) -> Result<()> {
     use super::block::{BLOCK_BYTES, BlockWriter};
     use super::ivf::{self, Ivf, Place};
@@ -741,7 +741,7 @@ fn regroup(
     (id, g, dim): (VectorId, super::directory::Grouped, usize),
     ivf: &mut super::ivf::Ivf,
     changed: &[bool],
-    room: &mut Reservation,
+    room: &mut Lease,
 ) -> Result<()> {
     use super::binary::{code_len, write_code};
     use super::ivf::{self, Place};
@@ -752,7 +752,7 @@ fn regroup(
     let (mut sum, mut hand) = (vec![0.0; dim], (usize::MAX, Vec::new()));
     let (mut empty, mut spanned) = (vec![false; groups], std::collections::BTreeSet::new());
     room.grow((9 * dim + groups) as u64)?;
-    let flush = |changes: &mut ChangeSet, room: &mut Reservation, hand: &mut (usize, Vec<f32>)| {
+    let flush = |changes: &mut ChangeSet, room: &mut Lease, hand: &mut (usize, Vec<f32>)| {
         if !hand.1.is_empty() {
             room.grow(4 * hand.1.len() as u64)?;
             ivf::put_centroids_at(changes, (id, g.number, hand.0 as u32), &hand.1)?;

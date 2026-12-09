@@ -34,7 +34,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::maintenance::{self, Maintenance, MaintenanceReport};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::query::{self, QueryResult};
 use crate::reader::{Channel, Draining, OwnerRequestHandler, Retirements, Unstarted};
 use crate::reader::{ReadLimits, ReadProgressObserver, ReadSession, ReadSessionOptions};
@@ -275,7 +275,7 @@ impl Database {
     /// [`crate::Error::StoreIo`] when
     /// the folder or a file in it cannot be created, read or written, and
     /// [`crate::Error::StoreCorrupted`] when stored data fails its check.
-    /// [`crate::Error::MemoryBudgetExceeded`] when the memory limit is too small to open a
+    /// [`crate::Error::MemoryLimitExceeded`] when the memory limit is too small to open a
     /// store under.
     pub fn open(path: impl AsRef<Path>) -> Result<Database> {
         Database::open_with_options(path, DatabaseOpenOptions::default())
@@ -297,7 +297,7 @@ impl Database {
         path: impl AsRef<Path>,
         mut options: DatabaseOpenOptions,
     ) -> Result<Database> {
-        let channel_dir = options.channel_dir.take();
+        let (channel_dir, given) = (options.channel_dir.take(), options.disk_limit);
         let open = Open::start(path.as_ref(), options, maintenance::verify)?;
         let failed = |e: Error| e.past_damage(open.store.past_damage(), path.as_ref());
         let folder = crate::store::canonical(path.as_ref()).map_err(failed)?;
@@ -342,7 +342,7 @@ impl Database {
         };
         let channel_dir = channel_dir.unwrap_or_else(|| folder.clone());
         open.store.admitted();
-        Ok(Database::of(Handle {
+        let db = Database::of(Handle {
             writer: Arc::new(Writer {
                 state,
                 open,
@@ -356,7 +356,15 @@ impl Database {
                 next: AtomicU64::new(0),
             }),
             reader: query::Reader::admin(),
-        }))
+        });
+        // A limit given is saved as `SET` saves it, once the worker is there to answer a commit
+        // that waits for room; one the store already remembers writes nothing.
+        if let Some(limit) = given
+            && limit != db.disk_limit()?
+        {
+            db.set_disk_limit(limit)?;
+        }
+        Ok(db)
     }
 
     /// Connects an opaque request handler on four listeners, and returns the connection that
@@ -379,14 +387,14 @@ impl Database {
                 "a request handler is already connected: disconnect it first".into(),
             ));
         }
-        let (folder, budget) = (&writer.folder, &writer.open.budget);
+        let (folder, quota) = (&writer.folder, &writer.open.quota);
         let handed = Arc::clone(&handler);
         match Channel::start(
             folder,
             &writer.channel_dir,
             namespace,
             handed,
-            budget,
+            quota,
             &requests.retirements,
         ) {
             Ok(channel) => {
@@ -409,7 +417,7 @@ impl Database {
 
     /// Returns the normalized name and metadata of CREATE TABLE text without opening a store.
     pub fn declared_table(text: &str) -> Result<(String, TableMeta)> {
-        let (plan, ..) = sql::parse(text, &Budget::new(Some(2 << 20))?)?;
+        let (plan, ..) = sql::parse(text, &Quota::new(crate::types::Ceiling::Bytes(2 << 20))?)?;
         match plan {
             Plan::CreateTable(table) => schema::Catalog::declared_table(&table),
             _ => Err(Error::PlanError("expected CREATE TABLE text".into())),
@@ -420,36 +428,46 @@ impl Database {
     /// [`crate::MemoryLimit::Default`], which forgets the declaration exactly as
     /// `SET MEMORY_LIMIT DEFAULT` does. A `u64` is a size in bytes.
     ///
-    /// The limit takes hold at once and is committed, so the store remembers it for every
-    /// later open whose options name no limit, exactly as `SET MEMORY_LIMIT` does. The page
+    /// The limit is committed and takes hold once its commit has succeeded, so the store
+    /// remembers it for every later open whose options name no limit, exactly as
+    /// `SET MEMORY_LIMIT` does. The page
     /// and plan caches keep the sizes this open gave them; the next open sizes them from the limit.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::MemoryBudgetExceeded`] when the limit is below the smallest this open
-    /// can take: 1 MiB, its page and plan caches, and what open transactions and live results
-    /// hold. That is never less than the open's floor, and is more for a store opened
+    /// [`crate::Error::MemoryLimitExceeded`] when the limit is below the smallest this open
+    /// can take: 1 MiB, its page and plan caches, what open transactions and live results
+    /// hold, and the room to commit one setting. That is never less than the open's floor, and is more for a store opened
     /// with no limit in force. The refusal names it; a limit below the caches of a store opened
     /// under a larger limit is given as [`DatabaseOpenOptions::memory_limit`] when the store is
-    /// opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both cases the
-    /// limit stays what it was.
+    /// opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both cases, and
+    /// when a plug-in refuses or panics in its commit, the limit stays what it was.
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
-        self.opened()?.set(
-            MemoryLimit,
-            crate::settings::encode_memory_limit(limit.into()),
-        )
+        self.opened()?
+            .set(MemoryLimit, Declared::from(limit.into()), false)
+            .map(drop)
     }
 
-    /// Declares a disk ceiling after committing under the prior ceiling; growth refusals leave the handle usable.
-    pub fn set_disk_limit(&self, limit: Option<u64>) -> Result<()> {
-        self.opened()?.set(
-            DiskLimit,
-            limit.map_or(Declared::Unlimited, Declared::Value),
-        )
+    /// Changes the store's disk limit, the most its files may hold together: `data` and the
+    /// working files of statements and cursors in `work/`. Exactly as `SET DISK_LIMIT` does.
+    ///
+    /// Pass a size in bytes (a `u64`), a [`crate::DiskLimit::Bytes`], or
+    /// [`crate::DiskLimit::Unlimited`]. The new limit is saved inside the store by a commit, and
+    /// every later open of the store uses it. A higher limit is in force for that commit, so
+    /// raising the limit of a store full at the old one succeeds without deleting anything; if
+    /// the commit fails, the old limit stays in force. A lower limit takes effect only once
+    /// its commit, made under the limit in force, succeeds. A limit smaller than the file's current size is
+    /// accepted: the file keeps its size and does not grow. A growth refused at the limit leaves
+    /// the handle usable. `Bytes(u64::MAX)` and `Bytes(u64::MAX - 1)` are refused, and the limit
+    /// stays what it was.
+    pub fn set_disk_limit(&self, limit: impl Into<crate::types::DiskLimit>) -> Result<()> {
+        self.opened()?
+            .set(DiskLimit, Declared::from(limit.into()), false)
+            .map(drop)
     }
 
     /// Checks one committed store without changing it, returning content bytes by table.
@@ -460,12 +478,12 @@ impl Database {
     /// # Errors
     ///
     /// `StoreCorrupted` on damaged content or
-    /// inconsistent indexes/counts; `StoreIo` on storage failures; `MemoryBudgetExceeded`
+    /// inconsistent indexes/counts; `StoreIo` on storage failures; `MemoryLimitExceeded`
     /// when verification cannot reserve its working memory, plus the control refusals above.
     pub fn verify(&self) -> Result<crate::Owned<crate::VerifyReport>> {
         let open = self.opened()?;
         let (view, catalog) = open.newest()?;
-        maintenance::verify(&view, &catalog, &open.budget)
+        maintenance::verify(&view, &catalog, &open.quota)
     }
 
     /// Exports one committed moment to a new store folder, retaining every record kind.
@@ -474,7 +492,7 @@ impl Database {
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.opened()?;
         let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.budget)
+        maintenance::export(&view, dest.as_ref(), &open.quota)
     }
 
     /// Runs one cycle of maintenance and returns what it did.
@@ -507,7 +525,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::MemoryBudgetExceeded`] when the memory limit has no room to seal the
+    /// [`crate::Error::MemoryLimitExceeded`] when the memory limit has no room to seal the
     /// pending vectors of one partition, list build work, or expire rows. Sealing holds
     /// one block's bytes (256 KiB less 64) for its
     /// whole run, the keys of the pending vectors it collected (at most 4,096, each key's bytes
@@ -611,7 +629,7 @@ impl<A> Database<A> {
 
     fn planned(&self, text: &str) -> Result<(Planned, &Arc<Open>)> {
         let open = self.opened()?;
-        Ok((open.plans().planned(text, &open.budget)?, open))
+        Ok((open.plans().planned(text, &open.quota)?, open))
     }
 
     /// Opens a bounded reader with its own memory and the narrowing of this handle.
@@ -623,7 +641,7 @@ impl<A> Database<A> {
     ///
     /// # Errors
     ///
-    /// `MemoryBudgetExceeded` for the opening reservations, `StoreMissing`, `StoreIo`
+    /// `MemoryLimitExceeded` for the opening leases, `StoreMissing`, `StoreIo`
     /// or `StoreCorrupted` when files cannot be opened/read, plus the control refusals above.
     pub fn read_session(&self, limits: ReadLimits) -> Result<ReadSession> {
         self.session(limits, None)
@@ -637,7 +655,7 @@ impl<A> Database<A> {
     ///
     /// # Errors
     ///
-    /// `MemoryBudgetExceeded` for the opening reservations, `StoreMissing`, `StoreIo`
+    /// `MemoryLimitExceeded` for the opening leases, `StoreMissing`, `StoreIo`
     /// or `StoreCorrupted` when files cannot be opened/read, plus the control refusals above.
     pub fn read_session_with_progress(
         &self,
@@ -673,33 +691,33 @@ impl<A> Database<A> {
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     ///
-    /// Metadata reads use the reader budget and bounds, as statement reads do.
+    /// Metadata reads use the reader quota and bounds, as statement reads do.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
         let open = self.opened()?;
-        locked(&open.newest).catalog.meta_answer(name, &open.budget)
+        locked(&open.newest).catalog.meta_answer(name, &open.quota)
     }
 
     /// The older versions of one row, as [`crate::ReadSession::row_versions`] lists them.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         let (open, reader) = (self.opened()?, &self.inner.reader);
         let (view, catalog) = open.newest()?;
-        row_versions(&view, &catalog, reader, &open.budget, (table, key, n))
+        row_versions(&view, &catalog, reader, &open.quota, (table, key, n))
     }
 
     /// Lists committed declarations without reading row or change history.
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     ///
-    /// Metadata and audit reads use the reader budget and bounds.
+    /// Metadata and audit reads use the reader quota and bounds.
     ///
     /// # Errors
     ///
-    /// Reader budget/limit refusals, and the control refusals above.
+    /// Reader memory and limit refusals, and the control refusals above.
     pub fn declared_events(&self) -> Result<crate::Owned<crate::types::DeclaredEvents>> {
         use sql::ast::EventDeclaration::*;
         let open = self.opened()?;
         let newest = locked(&open.newest);
-        let held = newest.catalog.answering(&open.budget, 1)?;
+        let held = newest.catalog.answering(&open.quota, 1)?;
         let mut answer = crate::types::DeclaredEvents::default();
         for (event, _) in newest.catalog.event_values() {
             match event {
@@ -743,7 +761,7 @@ impl<A> Database<A> {
         let generation = open.cancelled.load(Relaxed);
         let mut seen = None;
         let result = open.observed(sql, || {
-            let (plan, mut parse, form) = open.plans().planned(sql, &open.budget)?;
+            let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
             if matches!(plan.effect(), Effect::Declares) {
                 open.host(|plugin| plugin.on_ddl(sql))?;
             }
@@ -759,7 +777,7 @@ impl<A> Database<A> {
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
-                let budget = &staged.budget;
+                let quota = &staged.quota;
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
                     Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
@@ -767,7 +785,7 @@ impl<A> Database<A> {
                 };
                 let result = if let Some((selections, mode)) = selection {
                     parse.grow(sql::planning(sql))?;
-                    budget.reset_peak(open.budget.used().saturating_sub(budget.used()));
+                    quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                     let now = system::now_millis(&*open.clock);
                     open.recorded(form.as_deref(), generation, |counted| {
                         let examined =
@@ -786,13 +804,15 @@ impl<A> Database<A> {
                 } else {
                     staged.run(plan, (sql, parse, form), params, generation)?
                 };
-                let budget = staged.budget.clone();
+                let quota = staged.quota.clone();
                 staged.commit()?;
-                Ok(result.measured(&budget, &self.inner.reader))
+                Ok(result.measured(&quota, &self.inner.reader))
             } else {
-                // A statement that stages nothing has nothing to commit.
+                // A statement that stages nothing has nothing to commit. A read is checked
+                // against the view it read; a setting has committed its own change by then.
                 let mut staged = open.begin()?;
-                seen = Some(staged.changes.base().clone());
+                let reads = plan.effect() == Effect::Reads;
+                seen = reads.then(|| staged.changes.base().clone());
                 open.run(
                     plan,
                     (sql, parse, form),
@@ -830,12 +850,14 @@ impl<A> Database<A> {
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     pub fn memory_limit(&self) -> Result<crate::types::MemoryLimit> {
-        Ok(self.opened()?.budget.memory_limit())
+        Ok(self.opened()?.quota.ceiling().into())
     }
 
-    /// The live disk ceiling, in bytes; None means unlimited. Refuses the firing thread during trigger dispatch.
-    pub fn disk_limit(&self) -> Result<Option<u64>> {
-        Ok(*locked(self.opened()?.disk()))
+    /// The store's disk limit in force now: [`crate::DiskLimit::Bytes`], or
+    /// [`crate::DiskLimit::Unlimited`] when none is set. Refuses the firing thread during
+    /// trigger dispatch.
+    pub fn disk_limit(&self) -> Result<crate::types::DiskLimit> {
+        Ok((*locked(self.opened()?.disk())).into())
     }
 
     /// The bytes counted against the memory limit at this moment: what every open sets aside,
@@ -844,7 +866,7 @@ impl<A> Database<A> {
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     pub fn memory_used(&self) -> Result<u64> {
-        Ok(self.opened()?.budget.used())
+        Ok(self.opened()?.quota.used())
     }
 
     /// The names of the store's tables as of the newest commit, in name order. A new store has
@@ -853,7 +875,7 @@ impl<A> Database<A> {
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
         let open = self.opened()?;
-        locked(&open.newest).catalog.table_names(&open.budget, None)
+        locked(&open.newest).catalog.table_names(&open.quota, None)
     }
 
     /// A table's declaration as SQL text, as of the newest commit: the `CREATE TABLE` statement
@@ -864,11 +886,11 @@ impl<A> Database<A> {
     /// # Errors
     ///
     /// [`crate::Error::TableNotFound`] when the store has no table of this name. The answer is not read
-    /// from the disk. Metadata reads are charged and bounded by the reader budget.
+    /// from the disk. Metadata reads are charged and bounded by the reader quota.
     /// `CallbackReentry` is also returned during trigger callback dispatch.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         let open = self.opened()?;
-        locked(&open.newest).declaration(table, &open.budget)
+        locked(&open.newest).declaration(table, &open.quota)
     }
 
     /// The number of the newest commit on disk: 0 for a store nothing was ever committed to,
@@ -905,12 +927,12 @@ impl<A> Database<A> {
         let ((plan, parsing, _), open) = self.planned(sql)?;
         let (view, catalog) = open.newest()?;
         let now = system::now_millis(&*open.clock);
-        let (reader, budget, at) = (
+        let (reader, quota, at) = (
             &self.inner.reader,
-            &open.budget,
+            &open.quota,
             (now, None, parsing.bytes()),
         );
-        query::explain(&plan, &HashMap::new(), &catalog, &view, reader, budget, at)
+        query::explain(&plan, &HashMap::new(), &catalog, &view, reader, quota, at)
     }
 
     /// Lets go of the store, so that the next writer can open it. Every commit that returned is
@@ -986,7 +1008,7 @@ impl Transaction<'_> {
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let (open, mut reads) = (self.db.opened()?, false);
         let result = open.observed(sql, || {
-            let (plan, parsing, form) = open.plans().planned(sql, &open.budget)?;
+            let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
             reads = plan.effect() == Effect::Reads;
             if matches!(plan.effect(), Effect::Declares) {
                 open.host(|plugin| plugin.on_ddl(sql))?;
@@ -1029,7 +1051,7 @@ impl Transaction<'_> {
     /// Also [`crate::Error::StoreIo`] when the commit cannot be written.
     ///
     /// Final validation can also return `ForeignKeyViolation` (references are deferred),
-    /// `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryBudgetExceeded` or
+    /// `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryLimitExceeded` or
     /// `StoreCorrupted`. Trigger dispatch can return
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
     /// or `CallbackReentry` or `CallbackActive`.
@@ -1092,7 +1114,7 @@ impl Transaction<'_> {
             right: Box::new(Expr::Parameter("key".to_owned())),
         };
         let params = HashMap::from([("key".to_owned(), key_value.clone())]);
-        let kept = query::Kept::new(open.budget.passing("expression evaluation")?);
+        let kept = query::Kept::new(open.quota.peak_lease("expression evaluation")?);
         let asked = query::Asked {
             keys: None,
             table: found,
@@ -1103,7 +1125,7 @@ impl Transaction<'_> {
             examined: None,
             ctx: query::EvalContext::new(&params, 0, &kept),
         };
-        let rows = query::rows_for_write(&asked, None, &catalog, &staged.changes, &open.budget)?;
+        let rows = query::rows_for_write(&asked, None, &catalog, &staged.changes, &open.quota)?;
         locked(&open.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         *staged.work().counted = staged.changes.rows_read.get();
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
@@ -1142,8 +1164,8 @@ impl Database {
         let open = self.opened()?;
         let bytes = (capacity as u64).saturating_mul((size_of::<CommitEvent>() + 64) as u64);
         let held = open
-            .budget
-            .reserve(bytes.saturating_add(128), "commit subscription")?;
+            .quota
+            .lease(bytes.saturating_add(128), "commit subscription")?;
         let (tx, rx) = mpsc::sync_channel(capacity);
         locked(open.subscribers()).0.push((tx, held));
         Ok(rx)
@@ -1164,12 +1186,12 @@ impl Database {
         let (view, catalog) = open.newest()?;
         let paused = open.triggers.without_code;
         open.deliveries
-            .status(&view, &catalog, &open.budget, (true, paused))
+            .status(&view, &catalog, &open.quota, (true, paused))
     }
     /// Confirmed outcomes and committed pending depth.
     pub fn sink_metrics(&self, sink: &str) -> Result<SinkMetrics> {
         let open = self.opened()?;
         let (view, _) = open.newest()?;
-        open.deliveries.metrics(&open.budget, &view, sink)
+        open.deliveries.metrics(&open.quota, &view, sink)
     }
 }

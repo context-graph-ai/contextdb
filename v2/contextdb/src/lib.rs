@@ -41,10 +41,10 @@ pub use sql::read_session_answers;
 pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::{
-    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, Error,
-    EventTypeDecl, EventTypeTrigger, FormatRefusal, History, IndexDecl, KeptCounts, MemoryLimit,
-    Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn, ScopeLabel,
-    SinkDecl, SinkError, SinkEvent, SinkType, SortDirection, StateMachine, StoreFormat,
+    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
+    Error, EventTypeDecl, EventTypeTrigger, FormatRefusal, History, IndexDecl, KeptCounts,
+    MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn,
+    ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkType, SortDirection, StateMachine, StoreFormat,
     SyncDirection, TableMeta, TriggerContext, TriggerDecl, TriggerEvent, TxId, Uuid, Value,
     VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue,
     VectorSearchMode,

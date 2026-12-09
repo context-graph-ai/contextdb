@@ -3,9 +3,7 @@
 //! of its input.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::btree_map::Entry;
 use std::ops::Bound;
 
 use super::bind::{bind, kind};
@@ -14,11 +12,12 @@ use super::expression::{
     Arithmetic, EvalContext, Scope, arithmetic, compare, eval, most_bytes, reads,
 };
 use super::filter::{self, Columns};
-use super::plan::{Each, Filter, Source, hand_on, listed};
+use super::held::Keyed;
+use super::plan::{Each, Filter, Source, listed};
 use super::row_overhead;
-use super::sort::Key;
+use super::sort::{Key, on_disk};
 use super::visible::Reader;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
@@ -382,7 +381,7 @@ pub(super) struct Grouped<'a> {
 }
 
 impl Source for Grouped<'_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let groups = &self.groups;
         let (scope, ctx) = (Scope::of("", &groups.columns), self.ctx);
         let mut rows: Box<dyn Source + '_> = Box::new(Entries(self));
@@ -396,7 +395,7 @@ impl Source for Grouped<'_> {
             });
         }
         let written = (groups.order.as_slice(), groups.list.as_slice());
-        listed(rows, scope, written, ctx, self.most).rows(reservation, each)
+        listed(rows, scope, written, ctx, self.most).rows(lease, each)
     }
 }
 
@@ -405,7 +404,7 @@ impl Source for Grouped<'_> {
 struct Entries<'s, 'a>(&'s Grouped<'a>);
 
 impl Source for Entries<'_, '_> {
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let Grouped {
             input,
             scope,
@@ -415,153 +414,130 @@ impl Source for Entries<'_, '_> {
             kept,
             ..
         } = self.0;
-        let fresh = |seen| -> Vec<Running> {
-            let calls = groups.calls.iter();
-            calls.map(|_| Running::seen(seen)).collect()
+        // A group's entry: the grouping values as its first row had them, then for each
+        // aggregate the rows that took part and the answer so far. What it holds before any
+        // answer: its key and its entry, and their place.
+        let (width, calls) = (groups.keys.len(), groups.calls.len());
+        let place = row_overhead(width) + row_overhead(width + 2 * calls) + 64;
+        let fresh = |seen: i64| {
+            move |key: &Key<'_, ()>, lease: &mut Lease| -> Result<(Vec<Value>, u64)> {
+                let bytes = place + 2 * key.0.iter().map(heap_bytes).sum::<u64>();
+                lease.grow(bytes)?;
+                let mut entry = Vec::with_capacity(width + 2 * calls);
+                entry.extend(key.0.iter().cloned());
+                entry.extend((0..calls).flat_map(|_| [Value::Int64(seen), Value::Null]));
+                Ok((entry, bytes))
+            }
         };
-        // What a group holds before any least or greatest value: its row and its entry here.
-        let entry =
-            row_overhead(groups.columns.len()) + crate::memory::node::<(Key<'_, ()>, Held)>();
-        let mut held: BTreeMap<Key<'_, ()>, Held> = BTreeMap::new();
-        reservation.grow(3 * crate::memory::node::<(Key<'_, ()>, Held)>())?;
-        if let Some(kept) = kept {
-            let damaged = || {
-                kept.read
-                    .damaged("a kept count's record does not hold its values")
-            };
-            let end = kept.given.prefix_end();
-            let end = end.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-            for record in kept
-                .read
-                .kept(kept.count, Bound::Included(&kept.given), end)?
-            {
-                let (key, rows) = record?;
-                let values = key.values().ok_or_else(damaged)?;
-                let places = kept.places.iter();
-                let values: Option<Vec<Value>> =
-                    places.map(|at| values.get(*at).cloned()).collect();
-                let values = values.ok_or_else(damaged)?;
-                let beside = entry + values.iter().map(heap_bytes).sum::<u64>();
-                reservation.grow(beside)?;
-                held.insert(
-                    Key(values, &groups.descending, ()),
-                    (fresh(rows as i64), beside),
-                );
-            }
-        } else if counted.is_none() {
-            input.rows(reservation, &mut |row, bytes, reservation| {
-                let keys = groups.keys.iter();
-                let most = keys.map(|key| most_bytes(key, scope, &row, ctx));
-                let beside = entry + most.sum::<u64>();
-                reservation.grow(beside)?;
-                let keys = groups.keys.iter();
-                let values = keys
-                    .map(|key| eval(key, scope, &row, ctx).map(std::borrow::Cow::into_owned))
-                    .collect::<Result<Vec<_>>>()?;
-                let (running, _) = match held.entry(Key(values, &groups.descending, ())) {
-                    Entry::Vacant(new) => new.insert((fresh(0), beside)),
-                    Entry::Occupied(found) => {
-                        reservation.shrink(beside);
-                        found.into_mut()
-                    }
+        let disk = ctx.disk.filter(|_| on_disk(groups.keys.iter(), scope, ctx));
+        let mut held = Keyed::new(lease, disk, (&groups.descending, "group"));
+        let as_is = |_: &mut Vec<Value>, bytes, _: &mut Lease| Ok(bytes);
+        let done = (|| {
+            if let Some(kept) = kept {
+                let damaged = || {
+                    kept.read
+                        .damaged("a kept count's record does not hold its values")
                 };
-                for (call, running) in groups.calls.iter().zip(running) {
-                    running.add(call, scope, &row, ctx, reservation)?;
+                let end = kept.given.prefix_end();
+                let end = end.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
+                for record in kept
+                    .read
+                    .kept(kept.count, Bound::Included(&kept.given), end)?
+                {
+                    let (key, rows) = record?;
+                    let values = key.values().ok_or_else(damaged)?;
+                    let places = kept.places.iter();
+                    let values: Option<Vec<Value>> =
+                        places.map(|at| values.get(*at).cloned()).collect();
+                    let key = Key(values.ok_or_else(damaged)?, &groups.descending, ());
+                    held.change(lease, key, fresh(rows as i64), as_is)?;
                 }
-                reservation.shrink(bytes);
-                Ok(true)
-            })?;
-        }
-        // Without GROUP BY every row is in the one group, which is there with no row too.
-        if groups.keys.is_empty() && held.is_empty() {
-            reservation.grow(entry)?;
-            let seen = counted.unwrap_or(0) as i64;
-            held.insert(Key(Vec::new(), &[], ()), (fresh(seen), entry));
-        }
-        let rows = held
-            .into_iter()
-            .map(|(Key(mut row, _, ()), (running, beside))| {
-                let values = running.iter().map(|running| running.held);
-                let bytes = beside + values.sum::<u64>();
-                row.extend(groups.calls.iter().zip(running).map(Running::answer));
-                (row, bytes, 0)
-            });
-        hand_on(rows, reservation, each)?;
-        Ok(())
+            } else if counted.is_none() {
+                input.rows(lease, &mut |row, bytes, lease| {
+                    let keys = groups.keys.iter();
+                    let most = keys
+                        .map(|key| most_bytes(key, scope, &row, ctx))
+                        .sum::<u64>();
+                    lease.grow(most)?;
+                    let keys = groups.keys.iter();
+                    let values = keys
+                        .map(|key| eval(key, scope, &row, ctx).map(std::borrow::Cow::into_owned))
+                        .collect::<Result<Vec<_>>>()?;
+                    let key = Key(values, &groups.descending, ());
+                    held.change(lease, key, fresh(0), |entry, held, lease| {
+                        let running = entry[width..].chunks_exact_mut(2);
+                        // What one answer gave back pays for what another grew by.
+                        let (mut grew, mut shrank) = (0, 0);
+                        for (call, running) in groups.calls.iter().zip(running) {
+                            let (more, less) = add(call, (scope, &row, ctx), running, lease)?;
+                            (grew, shrank) = (grew + more, shrank + less);
+                        }
+                        lease.shrink(grew.min(shrank));
+                        Ok(held + grew - shrank)
+                    })?;
+                    lease.shrink(most + bytes);
+                    Ok(true)
+                })?;
+            }
+            // Without GROUP BY every row is in the one group, which is there with no row too.
+            if groups.keys.is_empty() && held.len() == 0 {
+                let key = Key(Vec::new(), &[], ());
+                held.change(lease, key, fresh(counted.unwrap_or(0) as i64), as_is)?;
+            }
+            Ok(())
+        })();
+        held.drain(done, lease, &mut |mut entry, bytes, lease| {
+            let mut running = entry.split_off(width).into_iter();
+            for call in &groups.calls {
+                let (seen, answer) = (running.next(), running.next());
+                let count = matches!(call.function, Function::Count);
+                entry.extend(if count { seen } else { answer });
+            }
+            each(entry, bytes, lease)
+        })
     }
 }
 
-/// What is held for one group beside its grouping values: each aggregate's answer so far, and
-/// the bytes of the statement's reservation that the group's entry holds.
-type Held = (Vec<Running>, u64);
-
-/// The answer of one aggregate over the rows of one group seen so far.
-struct Running {
-    /// How many rows took part: every row for `COUNT(*)`, otherwise those where the value is
-    /// not NULL.
-    seen: i64,
-    /// The sum, the least or the greatest so far; NULL until a row takes part.
-    value: Value,
-    /// The bytes of the statement's reservation that `value` holds.
-    held: u64,
-}
-
-impl Running {
-    fn seen(seen: i64) -> Running {
-        Running {
-            seen,
-            value: Value::Null,
-            held: 0,
-        }
+/// Takes one row into an aggregate's rows that took part and its answer so far, `running`,
+/// and answers the bytes the answer grew by, charged to `lease`, and the bytes it shrank by. A NULL takes no part in any
+/// aggregate but `COUNT(*)`. A count of nothing is zero, every other aggregate of nothing NULL.
+fn add(
+    call: &Call,
+    (scope, row, ctx): (&Scope, &[Value], &EvalContext),
+    running: &mut [Value],
+    lease: &mut Lease,
+) -> Result<(u64, u64)> {
+    let [Value::Int64(seen), so_far] = running else {
+        unreachable!("a group's entry holds a count and an answer for each aggregate")
+    };
+    let Some(of) = &call.of else {
+        *seen += 1;
+        return Ok((0, 0));
+    };
+    let most = most_bytes(of, scope, row, ctx);
+    lease.grow(most)?;
+    let value = eval(of, scope, row, ctx)?.into_owned();
+    lease.shrink(most);
+    if value == Value::Null {
+        return Ok((0, 0));
     }
-
-    /// Takes one row into the answer. A NULL takes no part in any aggregate but `COUNT(*)`.
-    /// The memory of the value is asked for before it is made, and given back unless the value
-    /// is kept as the least or the greatest so far.
-    fn add(
-        &mut self,
-        call: &Call,
-        scope: &Scope,
-        row: &[Value],
-        ctx: &EvalContext,
-        reservation: &mut Reservation,
-    ) -> Result<()> {
-        if let Some(of) = &call.of {
-            let most = most_bytes(of, scope, row, ctx);
-            reservation.grow(most)?;
-            let value = eval(of, scope, row, ctx)?.into_owned();
-            if value == Value::Null {
-                reservation.shrink(most);
-                return Ok(());
-            }
-            let first = self.value == Value::Null;
-            let better = match call.function {
-                Function::Count | Function::Avg => None,
-                Function::Sum => {
-                    let so_far = if first { &Value::Int64(0) } else { &self.value };
-                    self.value = arithmetic(Arithmetic::Add, so_far, &value)?;
-                    None
-                }
-                Function::Min => Some(Ordering::Less),
-                Function::Max => Some(Ordering::Greater),
-            };
-            if better.is_some_and(|better| first || compare(&value, &self.value) == Some(better)) {
-                reservation.shrink(self.held);
-                (self.value, self.held) = (value, most);
-            } else {
-                reservation.shrink(most);
-            }
+    *seen += 1;
+    let first = *so_far == Value::Null;
+    let better = match call.function {
+        Function::Count | Function::Avg => None,
+        Function::Sum => {
+            let before = if first { &Value::Int64(0) } else { &*so_far };
+            Some(arithmetic(Arithmetic::Add, before, &value)?)
         }
-        self.seen += 1;
-        Ok(())
-    }
-
-    /// The answer over the rows taken: a count of nothing is zero, and every other aggregate of
-    /// nothing is NULL.
-    fn answer((call, running): (&Call, Running)) -> Value {
-        match call.function {
-            Function::Count => Value::Int64(running.seen),
-            _ => running.value,
-        }
-    }
+        Function::Min | Function::Max if first => Some(value),
+        Function::Min => (compare(&value, so_far) == Some(Ordering::Less)).then_some(value),
+        Function::Max => (compare(&value, so_far) == Some(Ordering::Greater)).then_some(value),
+    };
+    let Some(better) = better else {
+        return Ok((0, 0));
+    };
+    let (after, before) = (heap_bytes(&better), heap_bytes(so_far));
+    lease.grow(after.saturating_sub(before))?;
+    *so_far = better;
+    Ok((after.saturating_sub(before), before.saturating_sub(after)))
 }

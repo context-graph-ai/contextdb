@@ -207,7 +207,7 @@ fn said(
             query,
             negated: false,
         } if ctx.said.is_none() => match (typed(of, columns), ctx.subquery(query).ok()) {
-            (Some((at, kind)), Some(List::Memory(values, _))) => values
+            (Some((at, kind)), Some(List::Memory(values))) => values
                 .iter()
                 .map(|value| vec![fact(at, kind, value.clone(), BinOp::Eq)])
                 .collect(),

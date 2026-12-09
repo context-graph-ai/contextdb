@@ -27,11 +27,10 @@ pub(crate) use self::commit::{
 };
 pub(crate) use self::counts::fill_kept_count;
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::query::{self, Reader, Visible, equal, most_bytes};
 use crate::schema::{Catalog, Quantization, Table};
 use crate::sql::plan::InsertPlan;
@@ -47,7 +46,7 @@ use crate::vector::{Reduced, Tally};
 pub(crate) struct Given<'a> {
     pub params: &'a HashMap<String, Value>,
     pub catalog: &'a Catalog,
-    pub budget: &'a Budget,
+    pub quota: &'a Quota,
     pub kept: &'a query::Kept,
     /// Who writes: a row this reader may not see is not matched, and a new or changed row it
     /// may not write is refused.
@@ -81,7 +80,7 @@ impl<'a> Given<'a> {
         query::Writing {
             params: self.params,
             catalog: self.catalog,
-            budget: self.budget,
+            quota: self.quota,
             kept: self.kept,
             reader: self.reader,
             now: self.now,
@@ -92,14 +91,14 @@ impl<'a> Given<'a> {
     pub(crate) fn admin(
         params: &'a HashMap<String, Value>,
         catalog: &'a Catalog,
-        budget: &'a Budget,
+        quota: &'a Quota,
         reader: &'a Reader,
         kept: &'a query::Kept,
     ) -> Self {
         Self {
             params,
             catalog,
-            budget,
+            quota,
             kept,
             reader,
             now: 0,
@@ -146,18 +145,11 @@ pub(crate) fn apply(
     rules.changeable(plan)?;
     rules.from = changes.queued;
     // What the reader's filter and the statement's SELECTs hold is given back with it.
-    let mut seeing = given.budget.reserve(0, "query")?;
-    // Written through, a long list is kept in the set's own records, as a DELETE's is.
-    rules.values = if rules.part(changes).is_some() {
-        let first = changes.first().clone();
-        let slot = RefCell::new(&mut *changes);
-        let sets = query::SetContext {
-            changes: &slot,
-            budget: given.budget,
-        };
-        query::written(plan, given.writing(), &first, &mut seeing, Some(sets))?
-    } else {
-        query::written(plan, given.writing(), &*changes, &mut seeing, None)?
+    let mut seeing = given.quota.lease(0, "query")?;
+    // Written through, the values are read from before the write, as a DELETE's are.
+    rules.values = match rules.part(changes) {
+        Some(_) => query::written(plan, given.writing(), &changes.first().clone(), &mut seeing)?,
+        None => query::written(plan, given.writing(), &*changes, &mut seeing)?,
     };
     let mut visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
     let rows = match plan {
@@ -188,11 +180,11 @@ pub(crate) fn fill_index(
     index: IndexId,
     catalog: &Catalog,
     changes: &mut ChangeSet,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<()> {
     let (params, reader) = (HashMap::new(), Reader::admin());
-    let kept = query::Kept::new(budget.passing("expression evaluation")?);
-    let given = Given::admin(&params, catalog, budget, &reader, &kept);
+    let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
+    let given = Given::admin(&params, catalog, quota, &reader, &kept);
     let rules = Rules::of(table, &given)?;
     let id = index;
     let index = rules.indexes.iter().find(|known| known.id == id);
@@ -204,7 +196,7 @@ pub(crate) fn fill_index(
         needed[at] = true;
     }
     let asked = rules.asked(None, &params, &[], &needed, &reader);
-    let mut cover = budget.passing("index row")?;
+    let mut cover = quota.peak_lease("index row")?;
     rules.each(&asked, changes, |changes, key, cells| {
         let row = split(cells).0;
         let entry = match index {
@@ -226,17 +218,17 @@ pub(crate) fn expire_keys(
     name: &str,
     keys: &[Key],
     catalog: &Catalog,
-    budget: &Budget,
+    quota: &Quota,
     changes: &mut ChangeSet,
     partitions: &mut Tally,
 ) -> Result<(u64, u64)> {
     let (params, reader) = (HashMap::new(), Reader::admin());
     let table = catalog.table(name).unwrap();
-    let kept = query::Kept::new(budget.passing("expression evaluation")?);
-    let given = Given::admin(&params, catalog, budget, &reader, &kept);
+    let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
+    let given = Given::admin(&params, catalog, quota, &reader, &kept);
     let rules = Rules::of(table, &given)?;
     changes.erasing = true;
-    let mut seeing = budget.reserve(0, "expiry")?;
+    let mut seeing = quota.lease(0, "expiry")?;
     let mut visible = Visible::new(table, catalog, &reader, &mut seeing)?;
     rules.delete(None, Some((keys, true)), changes, partitions, &mut visible)
 }
@@ -351,32 +343,21 @@ impl<'a> Rules<'a> {
         if let Some(part) = self.part(changes) {
             let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let first = changes.first().counting(&read);
-            let slot = RefCell::new(changes);
-            let sets = query::SetContext {
-                changes: &slot,
-                budget: self.given.budget,
-            };
-            let asked = query::Asked {
-                ctx: asked.ctx.with_sets(Some(sets)),
-                ..*asked
-            };
-            let mut held = self.given.budget.reserve(0, "query_decode")?;
+            let mut held = self.given.quota.lease(0, "query_decode")?;
             let walked = query::walk_for_write(
-                &asked,
+                asked,
                 None,
                 self.given.catalog,
                 &first,
                 &mut held,
                 &mut |(key, cells, bytes), held| {
-                    let mut changes = slot.borrow_mut();
-                    each(&mut changes, key, cells)?;
+                    each(changes, key, cells)?;
                     changes.part_full(Some(part))?;
                     held.shrink(bytes);
                     Ok(true)
                 },
             );
             let fetched = read.load(std::sync::atomic::Ordering::Relaxed);
-            let changes = slot.borrow();
             changes.rows_read.set(changes.rows_read.get() + fetched);
             return walked;
         }
@@ -392,10 +373,10 @@ impl<'a> Rules<'a> {
         part: Option<Part<'_>>,
         mut each: impl FnMut(&mut ChangeSet, Key, Vec<Cell>) -> Result<()>,
     ) -> Result<()> {
-        let (catalog, budget) = (self.given.catalog, self.given.budget);
+        let (catalog, quota) = (self.given.catalog, self.given.quota);
         let mut after = None;
         while let Some((batch, _held)) =
-            query::rows_for_write(asked, Some(&mut after), catalog, &*changes, budget)?
+            query::rows_for_write(asked, Some(&mut after), catalog, &*changes, quota)?
         {
             for (key, cells) in batch {
                 each(changes, key, cells)?;
@@ -420,8 +401,8 @@ impl<'a> Rules<'a> {
         let (named, conflict) = table.insert(plan)?;
         // A column the statement leaves out starts at its default, or at NULL.
         let blank_bytes = table.heap + (columns.len() * size_of::<Value>()) as u64;
-        let _blank = given.budget.reserve(blank_bytes, "write row")?;
-        let mut cover = given.budget.reserve(0, "write row")?;
+        let _blank = given.quota.lease(blank_bytes, "write row")?;
+        let mut cover = given.quota.lease(0, "write row")?;
         let mut blank = vec![Value::Null; columns.len()];
         for (at, column) in columns.iter().enumerate() {
             if named.contains(&at) {
@@ -515,7 +496,7 @@ impl<'a> Rules<'a> {
         // The keys this statement has moved rows to: a row met at one of them has been
         // changed already and is passed by.
         let mut reached = BTreeSet::new();
-        let mut reserved = given.budget.reserve(0, "query")?;
+        let mut reserved = given.quota.lease(0, "query")?;
         // The rows taken out, as they are to be: a rule is held to what the statement leaves,
         // so a row that meets one the statement has yet to change is no refusal yet.
         let mut lifted = Vec::new();
@@ -523,16 +504,10 @@ impl<'a> Rules<'a> {
             let held = row.iter().map(types::heap_bytes).sum::<u64>();
             held + size_of_val(row) as u64
         };
-        // New values are worked out from the row as it was; the set is lent for memberships.
+        // New values are worked out from the row as it was.
         let ctx = query::EvalContext::new(given.params, given.now, given.kept).over(&self.values);
         // The row a value is worked out for is held until the next: it is staged or lifted.
-        let assign = |old: &[Value], cover: &mut Reservation, changes: &mut ChangeSet| {
-            let slot = RefCell::new(changes);
-            let sets = query::SetContext {
-                changes: &slot,
-                budget: given.budget,
-            };
-            let ctx = ctx.with_sets(Some(sets));
+        let assign = |old: &[Value], cover: &mut Lease| {
             let most = set.iter().map(|(_, v)| most_bytes(v, &scope, old, &ctx));
             cover.shrink(cover.bytes());
             cover.grow(bytes(old) + most.sum::<u64>())?;
@@ -543,7 +518,7 @@ impl<'a> Rules<'a> {
             }
             Ok::<_, Error>(row)
         };
-        let mut cover = given.budget.reserve(0, "write row")?;
+        let mut cover = given.quota.lease(0, "write row")?;
         let mut count = 0;
         self.each(&asked, changes, |changes, key, cells| {
             if reached.contains(&key) {
@@ -554,7 +529,7 @@ impl<'a> Rules<'a> {
             // Checked before anything else, so a row this reader may not write is refused even
             // where the statement would leave it as it is.
             visible.may_write(&old, &*changes)?;
-            let row = assign(&old, &mut cover, changes)?;
+            let row = assign(&old, &mut cover)?;
             self.transition(state, &old, &row)?;
             left.retain(|(at, _)| !assigned.contains(at));
             self.moved(&old, &row, &left, changes)?;
@@ -569,7 +544,7 @@ impl<'a> Rules<'a> {
                 Err(Error::UniqueViolation { .. }) => {
                     changes.rewind(mark);
                     let streaming = self.part(changes).is_some();
-                    let row = (!streaming).then(|| assign(&old, &mut cover, changes));
+                    let row = (!streaming).then(|| assign(&old, &mut cover));
                     let cells = old.into_iter().map(Cell::Here).collect();
                     self.remove(changes, Some(partitions), visible, &key, cells)?;
                     // Written through, only the key is queued and the row worked out after.
@@ -594,8 +569,8 @@ impl<'a> Rules<'a> {
         // Only the statement's own lifted keys: a callback's UPDATE finds none after its start.
         let first = changes.first().clone();
         let mut after = [&[b'L'][..], &self.from.to_be_bytes()].concat();
-        let mut read = given.budget.passing("lifted row")?;
-        while let Some((_, key, _held)) = changes.next_note(b'L', &mut after, given.budget)? {
+        let mut read = given.quota.peak_lease("lifted row")?;
+        while let Some((_, key, _held)) = changes.next_note(b'L', &mut after, given.quota)? {
             let row = first.row(table.id, &key, &mut read)?.expect("a lifted row");
             let width = 0..table.meta.columns.len();
             let (mut old, left) =
@@ -603,7 +578,7 @@ impl<'a> Rules<'a> {
             for (at, beside) in left {
                 old[at] = first.load(&beside, &mut cover)?;
             }
-            let (row, at) = (assign(&old, &mut cover, changes)?, (None, Some(&key)));
+            let (row, at) = (assign(&old, &mut cover)?, (None, Some(&key)));
             self.put(changes, partitions, visible, at, row, Vec::new())?;
             changes.part_full(self.part(changes))?;
         }
@@ -670,7 +645,7 @@ impl<'a> Rules<'a> {
             self.remove(changes, Some(partitions), visible, &key, cells)?;
             if parent
                 && let Err(err) =
-                    check_at_commit(changes, given.catalog, None, given.budget, |each| {
+                    check_at_commit(changes, given.catalog, None, given.quota, |each| {
                         each((table.id, &key, None, false))
                     })
             {
@@ -713,7 +688,7 @@ impl<'a> Rules<'a> {
         }
         // The values move out of their cells, already counted, into a list of their own.
         let slots = size_of_val(before.cells.as_slice()) as u64;
-        let _row = self.given.budget.reserve(slots, "deleted row")?;
+        let _row = self.given.quota.lease(slots, "deleted row")?;
         let (row, _) = split(before.cells);
         visible.may_write(
             &row,
@@ -755,7 +730,7 @@ impl<'a> Rules<'a> {
     /// Brings a value written into a column to the column's type, and refuses NULL where the
     /// column needs a value, a NOT NULL column and the primary key, and a transaction number
     /// above the transaction's own.
-    fn settle(&self, at: usize, value: Value, cover: &mut Reservation) -> Result<Value> {
+    fn settle(&self, at: usize, value: Value, cover: &mut Lease) -> Result<Value> {
         let column = &self.table.meta.columns[at];
         // A text becomes a JSON tree only once the most the tree can take is counted, and the
         // tree stays counted with its row.
@@ -801,7 +776,7 @@ impl<'a> Rules<'a> {
         // A vector in a column that keeps one byte a number is replaced by its reduced form,
         // whose scale and codes go to the store with the row; held until the row is staged.
         let mut compact = Vec::new();
-        let mut held = self.given.budget.reserve(0, "query")?;
+        let mut held = self.given.quota.lease(0, "query")?;
         for &at in &self.reduced {
             let Value::Vector(vector) = &row[at] else {
                 continue;
@@ -933,7 +908,7 @@ impl<'a> Rules<'a> {
         let (needed, reader) = (vec![false; row.len()], Reader::admin());
         let asked = self.asked(Some(&filter), &bound, &[], &needed, &reader);
         let given = self.given;
-        let found = query::rows_for_write(&asked, None, given.catalog, read, given.budget)?;
+        let found = query::rows_for_write(&asked, None, given.catalog, read, given.quota)?;
         Ok(found.is_some_and(|(rows, _)| rows.iter().any(|(key, _)| key != own)))
     }
 

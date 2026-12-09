@@ -22,11 +22,11 @@ pub fn opening_charge(folder: &Path, limit: Option<usize>) -> usize {
     let reader = ReadSession::open_with_options(folder, options).unwrap();
     // A text as long as the limit is refused at its parse (M5), before the catalog is loaded.
     let before = match reader.execute(&" ".repeat(32 << 20), &params! {}) {
-        Err(Error::MemoryBudgetExceeded {
-            budget_limit_bytes,
+        Err(Error::MemoryLimitExceeded {
+            limit_bytes,
             available_bytes,
             ..
-        }) => budget_limit_bytes - available_bytes,
+        }) => limit_bytes - available_bytes,
         other => panic!("pre-catalog parse admission: {other:?}"),
     };
     drop(reader.table_names().unwrap());
@@ -62,7 +62,7 @@ pub fn reader_ready_limit(folder: &Path, spare: usize) -> usize {
         });
         match ready {
             Ok(_) => return limit,
-            Err(contextdb::Error::MemoryBudgetExceeded {
+            Err(contextdb::Error::MemoryLimitExceeded {
                 requested_bytes,
                 available_bytes,
                 ..

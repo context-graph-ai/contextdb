@@ -10,7 +10,7 @@ mod tests;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use contextdb::{
-    Database, DatabaseOpenOptions, Maintenance, MemoryLimit, ReadLimits, ReadSession,
+    Database, DatabaseOpenOptions, DiskLimit, Maintenance, MemoryLimit, ReadLimits, ReadSession,
     ReadSessionOptions,
 };
 use output::Output;
@@ -46,8 +46,9 @@ struct Args {
     json: bool,
     #[arg(long, default_value = "default")]
     memory_limit: MemoryLimit,
-    #[arg(long, value_parser=contextdb::parse_size, requires="write")]
-    disk_limit: Option<usize>,
+    /// The store's disk limit, a size or unlimited, saved as SET DISK_LIMIT saves it.
+    #[arg(long, requires = "write")]
+    disk_limit: Option<DiskLimit>,
     /// engine or caller; requires --write.
     #[arg(long, value_parser=maintenance, requires="write")]
     maintenance: Option<Maintenance>,
@@ -222,9 +223,12 @@ fn run(path: &Path, args: &Args, output: Output) -> contextdb::Result<u8> {
     let writer = if args.write {
         let mut options = DatabaseOpenOptions::default();
         options.memory_limit = args.memory_limit;
-        options.disk_limit = args.disk_limit.map(|n| n as u64);
+        options.disk_limit = args.disk_limit;
         options.maintenance = mode;
         let db = open(path, options, output)?;
+        if args.disk_limit.is_some() {
+            output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
+        }
         if db.created()? {
             output.notice(
                 "created",

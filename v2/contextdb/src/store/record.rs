@@ -24,7 +24,7 @@ use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 
 use super::failure::{Stored, unsound};
 use super::{Beside, Cell, Compact, Row};
-use crate::memory::{Passing, Reservation};
+use crate::memory::{Lease, PeakLease};
 use crate::types::{self, TxId, Uuid, Value};
 
 /// A text, JSON or vector value that takes more bytes than this is kept beside its row.
@@ -69,7 +69,7 @@ pub(super) fn encode_row<E: From<types::Error>>(
     values: &[Value],
     compact: &[Compact],
     (written, left): (Option<u32>, &[(usize, Beside)]),
-    cover: &mut Passing,
+    cover: &mut PeakLease,
     mut beside: impl FnMut(&mut Vec<u8>) -> Result<u64, E>,
 ) -> Result<Vec<u8>, E> {
     let width = |at, value: &Value| {
@@ -169,31 +169,31 @@ pub(super) fn keep_delivery(
 
 /// Puts the compressed form of a large value's plain record in its place, when the value is
 /// one that is compressed and that saves an eighth of its bytes.
-pub(super) fn compress(record: &mut Vec<u8>, reservation: &mut Reservation) -> u64 {
+pub(super) fn compress(record: &mut Vec<u8>, lease: &mut Lease) -> u64 {
     if matches!(record[0], VECTOR | REDUCED) {
         return 0;
     }
     let front = [&[record[0] | COMPRESSED][..], &record[1..FRONT]].concat();
-    squeeze(record, FRONT, &front, reservation)
+    squeeze(record, FRONT, &front, lease)
 }
 
 /// Puts a row's record of 256 bytes or more in its stored form, when that saves an eighth.
-pub(super) fn pack(row: &mut Vec<u8>, reservation: &mut Reservation) -> u64 {
+pub(super) fn pack(row: &mut Vec<u8>, lease: &mut Lease) -> u64 {
     if row.len() < 256 {
         return 0;
     }
     let front = [&[PACKED][..], &(row.len() as u32).to_le_bytes()].concat();
-    squeeze(row, 0, &front, reservation)
+    squeeze(row, 0, &front, lease)
 }
 
 /// Puts `front` and one LZ4 block of the record's bytes from `from` on in its place, when they
 /// are at most 1 MiB and that saves an eighth of them. The compressor's buffer (1.1 times them
-/// and 20 bytes) is asked of `reservation` first and returned, to give back once the record is
+/// and 20 bytes) is asked of `lease` first and returned, to give back once the record is
 /// written; without room for it the record stays plain: compression never refuses a commit.
-fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], reservation: &mut Reservation) -> u64 {
+fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], lease: &mut Lease) -> u64 {
     let len = record.len() - from;
     let room = get_maximum_output_size(len);
-    if len > COMPRESS_TO || reservation.grow(room as u64).is_err() {
+    if len > COMPRESS_TO || lease.grow(room as u64).is_err() {
         return 0;
     }
     let mut block = vec![0; room];
@@ -283,7 +283,10 @@ fn put_long(out: &mut impl Write, tag: u8, bytes: &[u8]) {
 
 /// A stored row's record as it was written, the one way a stored row is read; a block that does
 /// not decode to its length is damage. Its buffer is admitted before expansion.
-pub(super) fn plain<'a>(row: &'a [u8], cover: &mut Passing) -> Stored<std::borrow::Cow<'a, [u8]>> {
+pub(super) fn plain<'a>(
+    row: &'a [u8],
+    cover: &mut PeakLease,
+) -> Stored<std::borrow::Cow<'a, [u8]>> {
     let Some(([PACKED, len @ ..], block)) = row.split_first_chunk::<5>() else {
         return Ok(row.into());
     };
@@ -297,7 +300,7 @@ pub(super) fn plain<'a>(row: &'a [u8], cover: &mut Passing) -> Stored<std::borro
 }
 
 /// Reads cells only after their lengths, tags and payloads have been checked.
-pub(super) fn decode_record(row: &[u8], cover: &mut Passing) -> Stored<Row> {
+pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
     let row = plain(row, cover)?;
     let (written, cells) = match row.split_first_chunk::<5>() {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
@@ -397,21 +400,21 @@ pub(super) fn without_cell(row: &[u8], slot: usize) -> Stored<Option<(Vec<u8>, O
     Ok(Some(([&row[..start], rest].concat(), kept)))
 }
 
-/// Makes a large value from its stored record, in either form. `reservation` already holds
+/// Makes a large value from its stored record, in either form. `lease` already holds
 /// the record's bytes, and holds the bytes of the value's plain record when the value is made.
 ///
-/// A compressed record is decoded first. The reservation is grown by the bytes of the plain
+/// A compressed record is decoded first. The lease is grown by the bytes of the plain
 /// record before one of them exists, so a value that does not fit under the memory limit is
 /// refused and never produced; the stored bytes are given back once it is decoded. A text
 /// keeps the plain record's buffer as its own. A JSON tree is counted, before it is made, as
 /// the most its text can make. While a vector is made, the record and the vector both exist,
-/// and the reservation holds the bytes twice for that moment.
+/// and the lease holds the bytes twice for that moment.
 ///
 /// The inner error is the reason a record's own bytes do not support the length it gives:
 /// the store is damaged. Nothing is allocated from such a length.
 pub(super) fn load(
     mut stored: Vec<u8>,
-    reservation: &mut Reservation,
+    lease: &mut Lease,
 ) -> types::Result<Result<Value, &'static str>> {
     let Some(front) = stored.first_chunk::<FRONT>() else {
         return Ok(Err("a large value is shorter than its tag and length"));
@@ -422,21 +425,21 @@ pub(super) fn load(
             return Ok(Err("a reduced vector gives a length its bytes are not"));
         }
         // The numbers are four bytes each where the record has one.
-        reservation.grow(4 * count)?;
+        lease.grow(4 * count)?;
         let value = decode_value(&stored);
-        reservation.shrink(REDUCED_FRONT - FRONT as u64 + count);
+        lease.shrink(REDUCED_FRONT - FRONT as u64 + count);
         return Ok(value.ok_or("a reduced vector is not a value"));
     }
     if front[0] & COMPRESSED != 0 {
         let len = u64::from_le_bytes(front[1..].try_into().expect("a checked front"));
-        let grow = |bytes| reservation.grow(bytes);
+        let grow = |bytes| lease.grow(bytes);
         let Some(mut plain) = unpack(front, &stored[FRONT..], len, grow)? else {
             return Ok(Err(
                 "a compressed large value does not decode to the length it gives",
             ));
         };
         plain[0] &= !COMPRESSED;
-        reservation.shrink(stored.len() as u64);
+        lease.shrink(stored.len() as u64);
         stored = plain;
     }
     let len = u64::from_le_bytes(stored[1..FRONT].try_into().expect("a checked front"));
@@ -450,12 +453,12 @@ pub(super) fn load(
     }
     let bytes = stored.len() as u64;
     let value = if matches!(stored[0], JSON | VECTOR) {
-        read_value(&mut stored.as_slice(), reservation)?
+        read_value(&mut stored.as_slice(), lease)?
     } else {
         None
     };
     drop(stored);
-    reservation.shrink(bytes);
+    lease.shrink(bytes);
     Ok(value.ok_or("a large value is not text, JSON or a vector"))
 }
 
@@ -483,10 +486,7 @@ pub(super) fn decode_value(mut bytes: &[u8]) -> Option<Value> {
     take_value(tag, &mut bytes).filter(|_| bytes.is_empty())
 }
 
-pub(crate) fn read_value(
-    bytes: &mut &[u8],
-    held: &mut Reservation,
-) -> types::Result<Option<Value>> {
+pub(crate) fn read_value(bytes: &mut &[u8], held: &mut Lease) -> types::Result<Option<Value>> {
     if bytes.first() == Some(&REDUCED) {
         return Ok(None);
     }
@@ -506,7 +506,10 @@ pub(crate) fn read_value(
 }
 
 /// The shared value codec used by rows and stored declarations.
-pub(crate) fn value_prefix(bytes: &mut &[u8], cover: &mut Passing) -> types::Result<Option<Value>> {
+pub(crate) fn value_prefix(
+    bytes: &mut &[u8],
+    cover: &mut PeakLease,
+) -> types::Result<Option<Value>> {
     read_cell(bytes, |_, bound| cover.cover(bound))
 }
 

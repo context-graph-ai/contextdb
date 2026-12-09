@@ -7,7 +7,6 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
 
 use super::{Store, Stored, VectorId, failure, locked};
 use crate::system::{self, Folder, Opening};
@@ -32,14 +31,16 @@ pub(crate) struct Space {
     /// the refused attempt had chosen nothing, so no smaller move is owed.
     pub retry: ((u64, u64), u32, bool),
     /// Partitions whose seal or build step was refused for room, by column and number, with the
-    /// stamp of the partition's committed state then; never a partition's key values.
-    pub full: Vec<(VectorId, u32, u64)>,
+    /// stamp of the partition's committed state then, and whether the disk was full rather than
+    /// at its limit; never a partition's key values.
+    pub full: Vec<(VectorId, u32, u64, bool)>,
 }
 
 const VERSION: u8 = 1;
 
-/// The most bytes the file holds, and so the most a reader reads of it.
-const LIMIT: usize = 16 << 20;
+/// The most bytes the advisory `space` file holds, and so the most a reader reads of it.
+/// Unrelated to the disk write reserve.
+const LIMIT: usize = (16 * crate::types::MIB) as usize;
 
 /// FNV-1a, 64 bits: the file's checksum and a partition's stamp.
 pub(crate) fn fnv(bytes: &[u8]) -> u64 {
@@ -58,9 +59,10 @@ fn int<const N: usize>(at: &mut &[u8]) -> Option<[u8; N]> {
 }
 
 impl Space {
-    /// The file in `folder`; a missing or damaged one, or one of another version, is empty.
-    pub(crate) fn read(folder: &Path) -> Space {
-        Space::read_from(File::open(folder.join("space")))
+    /// The file in the open folder `dir`, wherever it has since been moved; a missing or
+    /// damaged one, or one of another version, is empty.
+    pub(crate) fn read(dir: &File) -> Space {
+        Space::read_from(system::open_in(dir, "space".as_ref(), Opening::Read, true))
     }
 
     fn read_from(file: std::io::Result<File>) -> Space {
@@ -72,11 +74,11 @@ impl Space {
     }
 
     /// The writer's copy at open, from its folder open as `dir`, after removing a replacement a
-    /// kill left half written.
-    pub(super) fn opened(dir: &Folder) -> std::sync::Mutex<Space> {
+    /// kill left half written, and that the file holds it.
+    pub(super) fn opened(dir: &Folder) -> std::sync::Mutex<(Space, bool)> {
         drop(system::unlink_in(&dir.0, "space.tmp".as_ref()));
         let file = dir.open("space".as_ref(), Opening::Read);
-        std::sync::Mutex::new(Space::read_from(file))
+        std::sync::Mutex::new((Space::read_from(file), true))
     }
 
     fn decode(bytes: &[u8]) -> Option<Space> {
@@ -94,7 +96,8 @@ impl Space {
         for _ in 0..u32::from_le_bytes(int(&mut at)?) {
             let vector = VectorId(u32::from_le_bytes(int(&mut at)?));
             let number = u32::from_le_bytes(int(&mut at)?);
-            full.push((vector, number, u64::from_le_bytes(int(&mut at)?)));
+            let stamp = u64::from_le_bytes(int(&mut at)?);
+            full.push((vector, number, stamp, take(&mut at, 1)? == [1]));
         }
         Some(Space { retry, full })
     }
@@ -111,12 +114,13 @@ impl Space {
         }
         out.push(u8::from(terminal));
         // The retry always, and the partitions in order while they fit with the count and sum.
-        let full = &self.full[..self.full.len().min((LIMIT - out.len() - 12) / 16)];
+        let full = &self.full[..self.full.len().min((LIMIT - out.len() - 12) / 17)];
         out.extend((full.len() as u32).to_le_bytes());
-        for (vector, number, stamp) in full {
+        for (vector, number, stamp, disk) in full {
             out.extend(vector.0.to_le_bytes());
             out.extend(number.to_le_bytes());
             out.extend(stamp.to_le_bytes());
+            out.push(u8::from(*disk));
         }
         out.extend(fnv(&out).to_le_bytes());
         out
@@ -139,17 +143,18 @@ impl Space {
 impl Store {
     /// The writer's copy of the folder's `space` file.
     pub(crate) fn space(&self) -> Space {
-        locked(&self.space).clone()
+        locked(&self.space).0.clone()
     }
 
-    /// Changes the writer's copy and writes the file when it changed. A failure to write, a
-    /// full file system included, leaves the old file, and the writer goes on from its copy.
+    /// Changes the writer's copy and writes the file when it changed or an earlier write
+    /// failed. A failure to write, a full file system included, leaves the old file, and the
+    /// writer goes on from its copy and writes it again at the next change.
     pub(crate) fn remember(&self, change: impl FnOnce(&mut Space)) {
-        let mut space = locked(&self.space);
+        let (space, written) = &mut *locked(&self.space);
         let before = space.clone();
-        change(&mut space);
-        if *space != before {
-            drop(space.write(&self.dir));
+        change(space);
+        if *space != before || !*written {
+            *written = space.write(&self.dir).is_ok();
         }
     }
 
@@ -168,8 +173,8 @@ impl Store {
     /// has failed, and the pass keeps its last stored place. Also says whether the step had
     /// chosen a page to move, and the pages a refused step read.
     pub(crate) fn compaction_step(&self, stop: u64, k: u32) -> (Result<Compacted>, bool, u64) {
-        let data = &self.data;
-        let (mut selected, mut read) = (false, 0);
+        let (data, mut selected, mut read) = (&self.data, false, 0);
+        self.fit();
         let mut step = || -> Stored<_> {
             let mut write = data.begin_write()?;
             let from = write.compaction_position(false)?.0;
@@ -210,6 +215,7 @@ impl Store {
         &self,
         f: impl FnOnce(&redb::WriteTransaction) -> Stored<T>,
     ) -> Result<T> {
+        self.fit();
         let space = || -> Stored<_> { f(&self.data.begin_write()?) };
         space().map_err(|e| failure::failed(&self.held.folder, "compaction", e))
     }

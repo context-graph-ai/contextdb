@@ -8,18 +8,18 @@
 //! carries a node is read through the one table source, with the reader's filter in it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use super::bind::bind;
-use super::expression::{EvalContext, Scope, eval, mark, reads};
+use super::expression::{EvalContext, Kept, Scope, eval, mark, reads};
 use super::filter::{Columns, Fact, read};
+use super::held::{Keyed, Rows as Frontier};
 use super::plan::{self, Each, Given};
 use super::row_overhead;
 use super::table::{Source, equal};
 use super::visible::Visible;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
@@ -56,24 +56,24 @@ static REACHED: LazyLock<[ColumnDef; 2]> = LazyLock::new(|| {
 /// What takes the matches of a pattern: the nodes of one match in the order the pattern names
 /// them, and how many edges lead from the first to the last. Answers false when it wants no
 /// more.
-type Match<'e> = dyn FnMut(&[Uuid], u32, &mut Reservation) -> Result<bool> + 'e;
+type Match<'e> = dyn FnMut(&[Uuid], u32, &mut Lease) -> Result<bool> + 'e;
 
 /// What takes the nodes one step reaches: the start, the node reached and its depth.
-type Reached<'e> = dyn FnMut(Uuid, Uuid, u32, &mut Reservation) -> Result<bool> + 'e;
+type Reached<'e> = dyn FnMut(Uuid, Uuid, u32, &mut Lease) -> Result<bool> + 'e;
 
 /// What takes the edges at a node: the near end of one, then its far end.
-type Ends<'e> = dyn FnMut(Uuid, Uuid, &mut Reservation) -> Result<bool> + 'e;
+type Ends<'e> = dyn FnMut(Uuid, Uuid, &mut Lease) -> Result<bool> + 'e;
 
 /// A table searched for a node's property: the places of its `id` and of the property.
 type Carried<'a> = (&'a Table, usize, usize);
 
 /// What takes the rows of one read.
-type Rows<'e> = dyn FnMut(&[Value], &mut Reservation) -> Result<bool> + 'e;
+type Rows<'e> = dyn FnMut(&[Value], &mut Lease) -> Result<bool> + 'e;
 
 /// One pattern over one table of edges, for one reader.
 pub(super) struct Graph<'a> {
     given: &'a Given<'a>,
-    _held: Reservation,
+    _held: Lease,
     edges: &'a Table,
     /// Where the columns of `ENDS` are in a row of `edges`, and where its `edge_type` is.
     ends: [usize; 2],
@@ -120,7 +120,7 @@ impl<'a> Graph<'a> {
         pattern: &'a GraphTable,
         given: &'a Given<'a>,
     ) -> Result<(Graph<'a>, Scope<'a>)> {
-        let (catalog, reader, budget) = (given.catalog, given.reader, given.budget);
+        let (catalog, reader, quota) = (given.catalog, given.reader, given.quota);
         let name = &pattern.edge_table;
         let edges = catalog
             .table(name)
@@ -149,8 +149,8 @@ impl<'a> Graph<'a> {
             }
         }
         let bytes = catalog.table_count() * (size_of::<&Table>() + size_of::<Visible>());
-        let mut held = budget.reserve(bytes as u64, "graph planning")?;
-        let mut seeing = budget.reserve(0, "query")?;
+        let mut held = quota.lease(bytes as u64, "graph planning")?;
+        let mut seeing = quota.lease(0, "query")?;
         Visible::new(edges, catalog, reader, &mut seeing)?;
 
         let (mut nodes, mut closed, mut searched) = (Vec::new(), Vec::new(), Vec::new());
@@ -159,7 +159,7 @@ impl<'a> Graph<'a> {
                 continue;
             };
             let mut asked = vec![false; table.meta.columns.len()];
-            let mut seeing = budget.reserve(0, "query")?;
+            let mut seeing = quota.lease(0, "query")?;
             let needs_principal = match Visible::new(table, catalog, reader, &mut seeing) {
                 Ok(visible) => {
                     visible.reads(&mut asked);
@@ -317,21 +317,26 @@ impl<'a> Graph<'a> {
         starts: Option<&[Uuid]>,
         path: &mut Vec<Uuid>,
         depth: u32,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
         each: &mut Match<'_>,
     ) -> Result<bool> {
         let step = &self.steps[at];
-        let reached: &mut Reached<'_> = &mut |start, far, deep, reservation| {
+        let reached: &mut Reached<'_> = &mut |start, far, deep, lease| {
             path.truncate(at);
             path.extend([start, far]);
             match self.steps.len() - at {
-                1 => each(path, depth + deep, reservation),
-                _ => self.walk(at + 1, Some(&[far]), path, depth + deep, reservation, each),
+                1 => each(path, depth + deep, lease),
+                _ => self.walk(at + 1, Some(&[far]), path, depth + deep, lease, each),
             }
         };
         match starts {
-            Some(starts) => self.from(step, starts, reservation, reached),
-            None => self.every_node(step, reservation, reached),
+            Some(starts) => {
+                let starts = |lease: &mut Lease, start: &mut Ends<'_>| {
+                    (starts.iter()).try_for_each(|&near| start(near, near, lease).map(drop))
+                };
+                self.from(step, starts, lease, reached)
+            }
+            None => self.every_node(step, lease, reached),
         }
     }
 
@@ -339,113 +344,115 @@ impl<'a> Graph<'a> {
     /// the step's range, once, at the least such depth and with that start, the starts taking
     /// turns in their order. Each start walks on its own, so a node one start reaches too soon
     /// is still reached from another. A start is reached when an edge comes back to it.
-    /// Remembers every node met from each start, asked of `reservation` before it is remembered.
+    /// Remembers every node met from each start, asked of `lease` before it is remembered, in
+    /// memory or, when the session is short, on disk.
     fn from(
         &self,
         step: &EdgeStep,
-        starts: &[Uuid],
-        reservation: &mut Reservation,
+        starts: impl FnOnce(&mut Lease, &mut Ends<'_>) -> Result<()>,
+        lease: &mut Lease,
         each: &mut Reached<'_>,
     ) -> Result<bool> {
         // Every node met from each start at each depth up to the lower bound, and every node handed
         // on. Met at the bound a level after the start met it, a node is not followed again.
-        let (mut met, mut told) = (BTreeSet::new(), BTreeSet::new());
-        let mut frontier = Vec::new();
-        for start in starts {
-            reservation.grow(NODE)?;
-            met.insert((*start, *start, 0));
-            reservation.room(&mut frontier, usize::MAX)?;
-            frontier.push((*start, *start));
-        }
-        let mut more = true;
-        for depth in 1..=step.max {
-            let mut next = Vec::new();
-            for (node, start) in frontier {
-                let reached: &mut Ends<'_> = &mut |_, far, reservation| {
-                    let key = (start, far, depth.min(step.min));
-                    if met.contains(&key) {
-                        return Ok(true);
-                    }
-                    reservation.grow(NODE)?;
-                    met.insert(key);
-                    if depth != step.min || !met.contains(&(start, far, step.min - 1)) {
-                        reservation.room(&mut next, usize::MAX)?;
-                        next.push((far, start));
-                    }
-                    match depth < step.min || told.contains(&far) {
-                        true => Ok(true),
-                        false => {
-                            let passed = self.passed.get();
-                            let more = each(start, far, depth, reservation)?;
-                            if self.passed.get() > passed {
-                                reservation.grow(NODE)?;
-                                told.insert(far);
-                            }
-                            Ok(more)
+        let disk = self.given.ctx.disk;
+        let (mut met, mut told) = (
+            Keyed::new(lease, disk, (&[], "graph")),
+            Keyed::new(lease, disk, (&[], "graph")),
+        );
+        let mut frontier: Frontier<_> = Frontier::new(lease, disk, (&[], "graph"));
+        // A refusal for memory after the nodes met could not go to disk is told as that refusal.
+        let walked = (|| {
+            starts(lease, &mut |start, _, lease| {
+                met.insert(lease, (start, start, 0), (), NODE)?;
+                frontier.push(lease, (start, start), 0).map(|()| true)
+            })?;
+            let mut more = true;
+            for depth in 1..=step.max {
+                let mut next: Frontier<_> = Frontier::new(lease, disk, (&[], "graph"));
+                frontier.flush()?;
+                frontier.scan(0, lease, &mut |&(node, start), _, lease| {
+                    let reached: &mut Ends<'_> = &mut |_, far, lease| {
+                        if met
+                            .insert(lease, (start, far, depth.min(step.min)), (), NODE)?
+                            .is_none()
+                        {
+                            return Ok(true);
                         }
-                    }
-                };
-                more = more && self.edges(step, Some(node), reservation, reached)?;
+                        if depth != step.min || !met.contains(&(start, far, step.min - 1), lease)? {
+                            next.push(lease, (far, start), 0)?;
+                        }
+                        if depth < step.min || told.contains(&far, lease)? {
+                            return Ok(true);
+                        }
+                        let passed = self.passed.get();
+                        let more = each(start, far, depth, lease)?;
+                        if self.passed.get() > passed {
+                            told.insert(lease, far, (), NODE)?;
+                        }
+                        Ok(more)
+                    };
+                    more = self.edges(step, Some(node), lease, reached)?;
+                    Ok(more)
+                })?;
+                if !more {
+                    break;
+                }
+                frontier = next;
             }
-            if !more {
-                break;
-            }
-            frontier = next;
-        }
-        reservation.shrink(NODE * (met.len() + told.len()) as u64);
-        Ok(more)
+            Ok(more)
+        })();
+        met.told(told.told(walked))
     }
 
     /// One step from every node. Each node with an edge is a start, so whatever the step
     /// reaches is one edge from a start, and of the starts as near the smallest id wins: hands
     /// `each` the far end of every edge once, with the smallest near end. Reads each edge
-    /// once and remembers each far end, asked of `reservation` before it is remembered. A step
+    /// once and remembers each far end, asked of `lease` before it is remembered. A step
     /// of more than one edge is walked from each node with an edge, in the order of their ids.
     fn every_node(
         &self,
         step: &EdgeStep,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
         each: &mut Reached<'_>,
     ) -> Result<bool> {
         // A filter that reads the first node or a depth past one may refuse the nearest start.
         let mut read = vec![false; REACHED.len() + self.named.len()];
         (self.filter).inspect(|filter| mark(filter, &self.scope, &mut read));
         let first = self.named.first() == Some(&0) && read[REACHED.len()];
+        let disk = self.given.ctx.disk;
         if step.min > 1 || first || read[1] && step.max > 1 {
-            let mut starts = BTreeSet::new();
-            self.edges(step, None, reservation, &mut |near, _, reservation| {
-                if !starts.contains(&near) {
-                    reservation.grow(NODE * if starts.is_empty() { 4 } else { 1 })?;
-                    starts.insert(near);
-                }
-                Ok(true)
+            let mut starts = Keyed::new(lease, disk, (&[], "graph"));
+            self.edges(step, None, lease, &mut |near, _, lease| {
+                let bytes = NODE * if starts.len() == 0 { 4 } else { 1 };
+                starts
+                    .insert(lease, near, (near, near), bytes)
+                    .map(|_| true)
             })?;
-            let starts: Vec<Uuid> = starts.into_iter().collect();
-            let more = self.from(step, &starts, reservation, each);
-            reservation.shrink(NODE * starts.len() as u64);
-            return more;
+            let starts = |lease: &mut Lease, start: &mut Ends<'_>| {
+                starts.drain(Ok(()), lease, &mut |(near, _), bytes, lease| {
+                    lease.shrink(bytes);
+                    start(near, near, lease)
+                })
+            };
+            return self.from(step, starts, lease, each);
         }
-        let mut nearest = BTreeMap::new();
-        self.edges(step, None, reservation, &mut |near, far, reservation| {
-            match nearest.entry(far) {
-                Entry::Vacant(new) => {
-                    reservation.grow(NODE)?;
-                    new.insert(near);
-                }
-                Entry::Occupied(mut held) => {
-                    if near < *held.get() {
-                        held.insert(near);
-                    }
-                }
-            }
+        let mut nearest = Keyed::new(lease, disk, (&[], "graph"));
+        self.edges(step, None, lease, &mut |near, far, lease| {
+            let fresh =
+                |_: &Uuid, lease: &mut Lease| lease.grow(NODE).map(|()| ((far, near), NODE));
+            let nearer = |held: &mut (Uuid, Uuid), bytes, _: &mut Lease| {
+                held.1 = held.1.min(near);
+                Ok(bytes)
+            };
+            nearest.change(lease, far, fresh, nearer).map(|()| true)
+        })?;
+        let mut more = true;
+        nearest.drain(Ok(()), lease, &mut |(far, near), bytes, lease| {
+            lease.shrink(bytes);
+            more = more && each(near, far, 1, lease)?;
             Ok(true)
         })?;
-        let held = NODE * nearest.len() as u64;
-        let mut more = true;
-        for (far, near) in nearest {
-            more = more && each(near, far, 1, reservation)?;
-        }
-        reservation.shrink(held);
         Ok(more)
     }
 
@@ -458,7 +465,7 @@ impl<'a> Graph<'a> {
         &self,
         step: &EdgeStep,
         near: Option<Uuid>,
-        reservation: &mut Reservation,
+        lease: &mut Lease,
         each: &mut Ends<'_>,
     ) -> Result<bool> {
         // Which end is the near one: the first of `ENDS`, the second, or each in turn.
@@ -467,36 +474,35 @@ impl<'a> Graph<'a> {
             (EdgeDirection::Outgoing, false) | (EdgeDirection::Incoming, true) => &[0],
             _ => &[1],
         };
-        let mut give = |row: &[Value], way: usize, reservation: &mut Reservation| -> Result<bool> {
+        let mut give = |row: &[Value], way: usize, lease: &mut Lease| -> Result<bool> {
             let ends = (&row[self.ends[way]], &row[self.ends[1 - way]]);
             let (Value::Uuid(near), Value::Uuid(far)) = ends else {
                 return Ok(true);
             };
-            let seen =
-                self.sees(*near, false, reservation)? && self.sees(*far, false, reservation)?;
-            Ok(!seen || each(*near, *far, reservation)?)
+            let seen = self.sees(*near, false, lease)? && self.sees(*far, false, lease)?;
+            Ok(!seen || each(*near, *far, lease)?)
         };
         let Some(node) = near else {
-            let either: &mut Rows<'_> = &mut |row, reservation| {
+            let either: &mut Rows<'_> = &mut |row, lease| {
                 let own = row[self.ends[0]] == row[self.ends[1]];
                 for way in ways.iter().take(if own { 1 } else { 2 }) {
-                    if !give(row, *way, reservation)? {
+                    if !give(row, *way, lease)? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             };
             let every = at_end(self.edges, [self.ends[0], self.typed], None, step);
-            return self.read(self.edges, every.as_ref(), &self.ends, reservation, either);
+            return self.read(self.edges, every.as_ref(), &self.ends, lease, either);
         };
         for (turn, way) in ways.iter().enumerate() {
             let at = at_end(self.edges, [self.ends[*way], self.typed], Some(node), step);
             // The second way round, an edge from the node to itself has been followed.
-            let row: &mut Rows<'_> = &mut |row, reservation| {
+            let row: &mut Rows<'_> = &mut |row, lease| {
                 let own = row[self.ends[0]] == row[self.ends[1]];
-                Ok((turn == 1 && own) || give(row, *way, reservation)?)
+                Ok((turn == 1 && own) || give(row, *way, lease)?)
             };
-            if !self.read(self.edges, at.as_ref(), &self.ends, reservation, row)? {
+            if !self.read(self.edges, at.as_ref(), &self.ends, lease, row)? {
                 return Ok(false);
             }
         }
@@ -504,17 +510,17 @@ impl<'a> Graph<'a> {
     }
 
     /// Whether the reader may see a node, looked up when the node is first met and remembered
-    /// from then on, asked of `reservation` before it is. A node that is hidden and `named` by
+    /// from then on, asked of `lease` before it is. A node that is hidden and `named` by
     /// the pattern's filter is the refusal of the rule that hides it.
-    fn sees(&self, node: Uuid, named: bool, reservation: &mut Reservation) -> Result<bool> {
+    fn sees(&self, node: Uuid, named: bool, lease: &mut Lease) -> Result<bool> {
         if self.nodes.is_empty() && self.closed.is_empty() {
             return Ok(true);
         }
         if let Some(seen) = self.seen.borrow().get(&node) {
             return Ok(*seen);
         }
-        reservation.grow(NODE)?;
-        match self.hidden(node, reservation)? {
+        lease.grow(NODE)?;
+        match self.hidden(node, lease)? {
             Some(refusal) if named && disclosed(self.given.allowed, &refusal) => Err(refusal),
             hidden => {
                 self.seen.borrow_mut().insert(node, hidden.is_none());
@@ -526,7 +532,7 @@ impl<'a> Graph<'a> {
     /// The refusal of the rule that hides a node from the reader: some table that can hide a
     /// node has a row with the node's id that the reader may not see. `None` for a node the
     /// reader may see, as one that no row carries is.
-    fn hidden(&self, node: Uuid, reservation: &mut Reservation) -> Result<Option<Error>> {
+    fn hidden(&self, node: Uuid, lease: &mut Lease) -> Result<Option<Error>> {
         let open = self.nodes.iter().map(|table| (*table, false));
         for (table, closed) in open.chain(self.closed.iter().map(|table| (table, true))) {
             let id = table
@@ -540,7 +546,7 @@ impl<'a> Graph<'a> {
                 carried = true;
                 Ok(true)
             };
-            match self.read(table, Some(&carries), &[], reservation, row) {
+            match self.read(table, Some(&carries), &[], lease, row) {
                 Err(
                     refusal @ (Error::ContextScopeViolation { .. }
                     | Error::ScopeLabelViolation { .. }
@@ -573,7 +579,7 @@ impl<'a> Graph<'a> {
         table: &Table,
         filter: Option<&(Expr, HashMap<String, Value>)>,
         wanted: &[usize],
-        reservation: &mut Reservation,
+        lease: &mut Lease,
         each: &mut Rows<'_>,
     ) -> Result<bool> {
         let none = HashMap::new();
@@ -588,8 +594,10 @@ impl<'a> Graph<'a> {
             taken[*column] = true;
         }
         // What the reader's filter holds for this read is given back with it.
-        let (given, ctx) = (self.given, EvalContext::new(params, 0, self.given.ctx.kept));
-        let mut seeing = given.budget.reserve(0, "query")?;
+        // What evaluating its filter keeps is let go once the read is done.
+        let kept = Kept::new(self.given.quota.peak_lease("expression evaluation")?);
+        let (given, ctx) = (self.given, EvalContext::new(params, 0, &kept));
+        let mut seeing = given.quota.lease(0, "query")?;
         let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
         let count = listed(given.allowed, &table.name);
         let source = Source::new(table, filter, &ctx, given.read, visible)
@@ -598,9 +606,9 @@ impl<'a> Graph<'a> {
         let mut path = source.choose(&[], &[])?;
         path.one = wanted.is_empty();
         let mut more = true;
-        source.walk(&path, reservation, |_, row, bytes, reservation| {
-            more = each(&row, reservation)?;
-            reservation.shrink(bytes);
+        source.walk(&path, lease, |_, row, bytes, lease| {
+            more = each(&row, lease)?;
+            lease.shrink(bytes);
             Ok(more)
         })?;
         Ok(more)
@@ -650,13 +658,13 @@ fn disclosed(allowed: Option<&BTreeSet<String>>, error: &Error) -> bool {
 impl plan::Source for Graph<'_> {
     /// A row for every match the pattern's filter passes: what COLUMNS names. The one start an
     /// `=` names, when the reader may not see it, is the refusal of the rule that hides it.
-    fn rows(&self, reservation: &mut Reservation, each: &mut Each<'_>) -> Result<()> {
+    fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
         let starts = self.starts.iter().flatten();
         for start in starts.clone() {
-            reservation.grow(NODE)?;
-            self.sees(*start, self.one, reservation)?;
+            lease.grow(NODE)?;
+            self.sees(*start, self.one, lease)?;
         }
-        let matched: &mut Match<'_> = &mut |path, depth, reservation| {
+        let matched: &mut Match<'_> = &mut |path, depth, lease| {
             let mut row = vec![
                 Value::Uuid(path[path.len() - 1]),
                 Value::Int64(depth.into()),
@@ -676,7 +684,7 @@ impl plan::Source for Graph<'_> {
                         value = found[at].clone();
                         Ok(false)
                     };
-                    if !self.read(table, Some(&carries), &[at], reservation, found)? {
+                    if !self.read(table, Some(&carries), &[at], lease, found)? {
                         break;
                     }
                 }
@@ -684,22 +692,22 @@ impl plan::Source for Graph<'_> {
             }
             row = self.picks.iter().map(|at| row[*at].clone()).collect();
             let bytes = row_overhead(row.len()) + row.iter().map(heap_bytes).sum::<u64>();
-            reservation.grow(bytes)?;
-            each(row, bytes, reservation)
+            lease.grow(bytes)?;
+            each(row, bytes, lease)
         };
         match self.steps {
             [hop] if hop.max == 1 => {
-                let give: &mut Ends<'_> = &mut |near, far, reservation| match self.reversed {
-                    true => matched(&[far, near], 1, reservation),
-                    false => matched(&[near, far], 1, reservation),
+                let give: &mut Ends<'_> = &mut |near, far, lease| match self.reversed {
+                    true => matched(&[far, near], 1, lease),
+                    false => matched(&[near, far], 1, lease),
                 };
                 match &self.starts {
                     None => {
-                        self.edges(hop, None, reservation, give)?;
+                        self.edges(hop, None, lease, give)?;
                     }
                     Some(starts) => {
                         for start in starts {
-                            if !self.edges(hop, Some(*start), reservation, give)? {
+                            if !self.edges(hop, Some(*start), lease, give)? {
                                 break;
                             }
                         }
@@ -708,11 +716,11 @@ impl plan::Source for Graph<'_> {
             }
             _ => {
                 let starts = self.starts.as_deref();
-                self.walk(0, starts, &mut Vec::new(), 0, reservation, matched)?;
+                self.walk(0, starts, &mut Vec::new(), 0, lease, matched)?;
             }
         }
         let seen = std::mem::take(&mut *self.seen.borrow_mut());
-        reservation.shrink(NODE * (seen.len() + starts.count()) as u64);
+        lease.shrink(NODE * (seen.len() + starts.count()) as u64);
         Ok(())
     }
 }

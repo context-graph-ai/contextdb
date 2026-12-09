@@ -11,16 +11,89 @@
 //! parent had open when it was started, until it replaces itself with its program. So every
 //! lock is let go by unlocking the file before it is closed: a copy a child still has then
 //! holds nothing.
+//!
+//! # The disk limit
+//!
+//! Disk is counted the way memory is (`crate::memory` explains memory), with one difference: a
+//! memory limit belongs to a session, each session with its own quota, while the disk limit
+//! belongs to the store, and every process that opens the store counts against the same one. The
+//! parts match one for one:
+//!
+//! - **What the user sets.** `MemoryLimit` for memory; `DiskLimit` for disk, set by `SET
+//!   DISK_LIMIT`, `Database::set_disk_limit` or the open's `disk_limit` (the command line's
+//!   `--disk-limit`), and saved inside the store.
+//! - **The limit as a number.** Both become a `Ceiling`: a number of bytes, or unlimited. The
+//!   disk's is put in force by `Store::set_disk_ceiling`.
+//! - **The count against it.** Memory has `memory::Quota`, one session's bytes in use. Disk has
+//!   [`Room`]: `used`, the bytes `data` and the stores in `work/` hold together, and `limit`, the
+//!   limit in force, on the one page of the `room` file. Every process that opens the store maps
+//!   that page and changes the numbers atomically, so all of them see one count.
+//! - **Taking before using.** Memory grows a `Lease` before a container grows. Disk asks `Room`
+//!   in `DataFile::set_len`: a growth of `data` or of a `work/` store is added to `used` before
+//!   the file is made longer, and a file made shorter, or a `work/` store removed when its
+//!   statement ends, gives its bytes back.
+//!
+//! Picture the files as one bar that grows to the right. A line is drawn at the limit, and further
+//! out is a wall where the disk runs out of free space. `used` is the bar's length and `limit` the
+//! line.
+//!
+//! - **Growing.** The storage library never writes past the end of a file: when it needs more
+//!   room, it asks for the file to be made longer first. That growth is added to `used` and
+//!   checked against the limit, and a growth past the line is refused with `DiskLimitExceeded`.
+//!   If the limit allows it but the disk itself has no room, the operating system refuses, the
+//!   file is cut back to its old length, and the refusal is `DiskFull`. Either way the commit
+//!   that needed the room fails, committed data is intact, and the handle stays usable.
+//! - **Reusing.** Pages freed by deletes and updates are reused inside the file, once no reader
+//!   still needs them, before the file grows; so a store at its limit still takes writes that
+//!   fit in freed pages.
+//! - **Looking.** `SHOW DISK_LIMIT` reports three numbers: the limit (or `unlimited`), `used`
+//!   (the sizes of `data` and the stores in `work/`, measured, so a dead program's count never
+//!   shows), and the room left:
+//!   the smaller of `limit - used` and the free space on the disk the file is on; with no
+//!   limit, the disk's free space.
+//! - **Writes before spills.** The last tenth of a limit, at most 16 MiB ([`write_reserve`]), is
+//!   kept for `data`: a store in `work/` maps `room` marked as one, and its growth is refused
+//!   with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit itself.
+//!   So a statement refused for the disk still leaves a commit room. With no limit there is no
+//!   reserve.
+//! - **Raising the limit.** The new limit is saved by a commit, under the writer's turn, which no
+//!   other commit shares. Once plug-ins have accepted that commit, a higher limit is put in force
+//!   for the writer's own growth of `data` alone, never on the page of `room`, so a store full at
+//!   the old limit can still write the row that saves the new one, with nothing deleted. Only a
+//!   commit that succeeds puts the new limit on the page; the writer's own raise is taken away
+//!   before its turn ends, whether the commit succeeded or not. Readers and stores in `work/`
+//!   never use room the saved limit does not give, and a writer that dies mid-commit leaves the
+//!   saved limit on the page.
+//! - **Lowering the limit.** A lower limit is saved by a commit made under the old one and drawn
+//!   only once that commit has succeeded. A line below the file's current size is allowed: the
+//!   file keeps its size and stops growing.
+//!
+//! `SET DISK_LIMIT` answers with the same row `SHOW DISK_LIMIT` gives.
+//!
+//! # Which files last, and where the folder may live
+//!
+//! `data` is the store: everything committed, and the one file a snapshot copies. `space` is a
+//! note maintenance keeps across restarts; losing it says nothing wrong, and a snapshot does not
+//! copy it. Every other file is local to the processes running now and is made again on a fresh
+//! machine: `lock`, `writer`, `writer.sock`, `readers/`, `room` and `work/`.
+//!
+//! A live store folder must be on a filesystem of the one machine whose processes open it: a
+//! local disk, a pod's own volume, or `tmpfs`. Never put it on a network filesystem (NFS, SMB)
+//! that several machines mount: the locks on `lock` and in `readers/`, the socket `writer.sock`,
+//! and the numbers on the mapped page of `room` work only between processes of one operating
+//! system. Several machines share a store's data by sync or by snapshots in an object store,
+//! never by mounting one folder.
 
 use std::borrow::Borrow;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::memory::Budget;
+use super::perishable::{Sweep, sweep};
+use crate::memory::Quota;
 use crate::system::{self, Clock, Folder, Opening};
 use crate::types::{Error, Result};
 
@@ -28,7 +101,7 @@ use super::failure::{self, Stored};
 use super::{Held, MapCover, Pins, StorageBackend, Store, WrapStorage, disk, locked};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 /// The store folder's link to the directory that holds the writer's channel.
@@ -74,10 +147,6 @@ pub(super) struct Export {
 }
 
 impl Removed {
-    pub(super) fn file(path: PathBuf) -> Removed {
-        Removed(Some(path), None)
-    }
-
     /// `name` in the open folder `dir`, a folder when `folder` says so. `dir` is a copy taken
     /// before `name` was made, so nothing made is left behind by a failure to take one.
     pub(super) fn within(dir: File, name: &OsStr, folder: bool) -> Removed {
@@ -90,6 +159,11 @@ impl Removed {
 
     pub(super) fn keep(mut self) {
         self.0 = None;
+    }
+
+    /// The open folder of a name in one.
+    fn folder(&self) -> &File {
+        &self.1.as_ref().expect("a name in an open folder").0
     }
 }
 
@@ -126,7 +200,7 @@ impl Export {
             if temp.eq_ignore_ascii_case(&name.to_string_lossy()) {
                 continue;
             }
-            match system::create_dir_in(&beside, temp.as_ref()) {
+            match system::create_dir_in(&beside, temp.as_ref(), 0o777) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 made => made?,
             }
@@ -145,10 +219,10 @@ impl Export {
     }
 
     /// The store written in the export's folder, every file of it opened in that folder.
-    pub(super) fn writer(&self, budget: &Budget, options: &WriteOpenOptions) -> Result<Store> {
+    pub(super) fn writer(&self, quota: &Quota, options: &WriteOpenOptions) -> Result<Store> {
         let dir = self.made.0.try_clone().map(|made| Folder(made, true));
         let dir = dir.map_err(|e| failure::failed(&self.path, "export", e))?;
-        writing_in(&self.path, dir, budget, options, 0)
+        writing_in(&self.path, dir, quota, options, 0)
     }
 
     /// The bytes of the data file in the export's folder, wherever that has moved.
@@ -223,7 +297,11 @@ pub(crate) struct WriteOpenOptions<'a> {
 /// The data file as the storage library reads and writes it: through the host's wrapper when
 /// it gave one, plainly otherwise.
 #[derive(Clone)]
-pub(super) struct DataFile(Arc<dyn StorageBackend>, super::MapCover);
+pub(super) struct DataFile(
+    pub(super) Arc<dyn StorageBackend>,
+    pub(super) super::MapCover,
+    pub(super) Arc<OnceLock<Room>>,
+);
 impl std::fmt::Debug for DataFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -242,9 +320,13 @@ impl DataFile {
         }
         let backend: Box<dyn StorageBackend> = match storage {
             Some(wrap) => wrap(file)?,
-            None => Box::new(Plain(file)),
+            None => Box::new(Plain(file, true)),
         };
-        Ok(DataFile(Arc::from(backend), maps.clone()))
+        Ok(DataFile(
+            Arc::from(backend),
+            maps.clone(),
+            Default::default(),
+        ))
     }
 
     fn sound(&self) -> io::Result<&dyn StorageBackend> {
@@ -279,7 +361,7 @@ impl redb::StorageBackend for DataFile {
             .0
             .lock()
             .unwrap()
-            .cover(super::maps(Some(len)))
+            .cover(super::writer_file_index_bytes(len))
             .map_err(io::Error::other)?;
         Ok(sound(&self.1)?)
     }
@@ -293,17 +375,44 @@ impl redb::StorageBackend for DataFile {
     /// memory set aside for the larger file (at most 768 KiB, used by the next growth) and the
     /// page cache emptied.
     fn set_len(&self, len: u64) -> Backed<()> {
-        let file = self.sound()?;
+        let (file, room) = (self.sound()?, self.2.get());
         let old = file.len()?;
-        // A new store's file carries its format line, synced, before any page of the storage library
+        if let Some(room) = room.filter(|_| old < len) {
+            room.take(len - old)?;
+        }
+        // A new store's file carries its format line, flushed to disk (fsync), before any page of
+        // the storage library
         let done = file.set_len(len).and_then(|()| match old {
             0 => super::format::mark(file),
             _ => Ok(()),
         });
+        // Only bytes the file no longer has come off `used`: an uncut growth is measured.
         let done = done.inspect_err(|_| {
             let cut = old < len && file.set_len(old).is_err();
             self.1.1.fetch_or(cut, Ordering::Release);
+            if let Some(room) = room.filter(|_| old < len) {
+                room.give(len.saturating_sub(if cut { file.len().unwrap_or(len) } else { old }));
+            }
         });
+        if let Some(room) = room.filter(|_| len < old && done.is_ok()) {
+            room.give(old - len);
+        }
+        // A growth the disk has no room for is refused for room, as a declared limit refuses it.
+        let full = |e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        };
+        // A growth that could not be cut back fails the handle, a full disk included.
+        if old < len && done.is_err() {
+            sound(&self.1)?;
+        }
+        if old < len && done.as_ref().is_err_and(full) {
+            let used = room.map_or(old, |r| r.numbers().0);
+            let full = redb::FileSizeLimit(used, super::failure::DISK_FULL);
+            return Err(redb::BackendError::Io(io::Error::other(full)));
+        }
         Ok(if len < old { self.failing(done) } else { done }?)
     }
 
@@ -327,9 +436,9 @@ impl redb::StorageBackend for DataFile {
 /// What the storage library is told of a call to the data file.
 type Backed<T> = std::result::Result<T, redb::BackendError>;
 
-/// The file as it is.
+/// The file as it is, flushed to disk (fsync) when asked unless it is a file in `work/`.
 #[derive(Debug)]
-struct Plain(File);
+pub(super) struct Plain(pub(super) File, pub(super) bool);
 
 impl StorageBackend for Plain {
     fn len(&self) -> io::Result<u64> {
@@ -342,7 +451,7 @@ impl StorageBackend for Plain {
 
     /// A lengthening reserves its disk blocks first, natively where the system can and
     /// otherwise by writing zeros, so a later write into it does not find the disk full; a
-    /// failed reservation leaves the contents as they were.
+    /// failed lease leaves the contents as they were.
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut from = self.0.metadata()?.len();
         if len > from {
@@ -367,7 +476,7 @@ impl StorageBackend for Plain {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        self.0.sync_data()
+        if self.1 { self.0.sync_data() } else { Ok(()) }
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -398,6 +507,12 @@ impl<F: Borrow<File>> Locked<F> {
         Locked(Some(file))
     }
 
+    /// Lets the lock go and hands the file back, still open.
+    fn unlocked(mut self) -> io::Result<F> {
+        let file = self.0.take().expect("held until released");
+        file.borrow().unlock().map(|()| file)
+    }
+
     pub(super) fn release(mut self) -> io::Result<()> {
         self.0.take().map_or(Ok(()), |file| file.borrow().unlock())
     }
@@ -418,14 +533,132 @@ impl<F: Borrow<File>> Drop for Locked<F> {
     }
 }
 
-/// Opens a store file, keeping its contents when it already exists.
-pub(super) fn kept(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+/// The folder's two numbers on the one page of `room`, which every program that opens the store
+/// maps: `used`, the bytes `data` and the temporary files in `work/` hold together, and `limit`,
+/// the disk limit in force. Every growth of a file in the folder is asked of them first. `room`
+/// is opened in the store's folder and never through a link, and it is never made shorter. The
+/// writer's own mapping also holds a higher limit for its growth alone, never on the page, while
+/// the commit that saves that limit runs; 0 for none. A mapping for a store in `work/` is marked,
+/// and grows short of the write reserve.
+pub(super) struct Room(system::SharedPage, AtomicU64, bool);
+
+/// Cap on the disk headroom reserved exclusively for `data` commits (16 MiB) and share of a
+/// finite disk limit reserved (one tenth). Guesstimate: temporary `work/` spills stop below this
+/// reserve so ordinary commits have a cushion (not a guarantee that any given next commit fits).
+/// Also referenced by `perishable::Working::ample_room` for early streaming-write spills.
+/// TODO:user-knobs a write-heavy store may want to keep more space available for commits while
+/// queries spill (e.g. single commits larger than 16 MiB under a tight disk limit).
+pub(super) const WRITE_RESERVE_CAP: u64 = 16 * crate::types::MIB;
+const WRITE_RESERVE_DIVISOR: u64 = 10;
+
+/// The part of a disk limit only `data` grows into, so a commit still has room when stores in
+/// `work/` have taken the rest: a tenth of the limit, at most 16 MiB; none with no limit.
+pub(super) fn write_reserve(limit: u64) -> u64 {
+    match limit {
+        u64::MAX => 0,
+        limit => (limit / WRITE_RESERVE_DIVISOR).min(WRITE_RESERVE_CAP),
+    }
+}
+
+/// Where each number is on the page: a mark, written last, that says the numbers were counted;
+/// the limit, `u64::MAX` for none; and the bytes used.
+const COUNTED: usize = 0;
+const LIMIT: usize = 1;
+const USED: usize = 2;
+const MARK: u64 = u64::from_le_bytes(*b"counted1");
+
+impl Room {
+    /// Clears the mark of a `room` there is, as a writer takes the store, so nothing trusts a
+    /// dead writer's count while the open runs; answers whether it was marked.
+    fn unmark(dir: &Folder) -> io::Result<bool> {
+        let file = match system::open_in(&dir.0, "room".as_ref(), Opening::Write, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            file => file?,
+        };
+        let mut mark = [0; 8];
+        let marked = file.read_exact_at(&mut mark, 0).is_ok() && u64::from_ne_bytes(mark) == MARK;
+        file.write_all_at(&[0; 8], 0).map(|()| marked)
+    }
+
+    /// The page a writer counts at open, holding the readers gate alone, mapped and unmarked
+    /// until [`Room::counted`]. It is made a page long by writing it, so a full disk is an error
+    /// and never a fault on the mapped page.
+    fn uncounted(dir: &Folder) -> io::Result<Room> {
+        let file = system::open_in(&dir.0, "room".as_ref(), Opening::Kept, true)?;
+        // A new page has no limit; one there keeps its limit in force until the store's own is.
+        if file.metadata()?.len() < system::SharedPage::BYTES {
+            let mut page = [0; system::SharedPage::BYTES as usize];
+            page[LIMIT * 8..][..8].copy_from_slice(&u64::MAX.to_ne_bytes());
+            file.write_all_at(&page, 0)?;
+        }
+        Ok(Room(
+            system::SharedPage::map(&file)?,
+            AtomicU64::new(0),
+            false,
+        ))
+    }
+
+    /// Sets `used` to a count made while nothing grows the folder. Only stores, so it cannot fail.
+    pub(super) fn counted(&self, bytes: u64) {
+        self.0.number(USED).store(bytes, Ordering::Release);
+    }
+
+    /// The counted page of the store folder open as `dir`, mapped for a store in `work/`; refused
+    /// while no writer has counted it.
+    pub(super) fn shared(dir: &File) -> io::Result<Room> {
+        let file = system::open_in(dir, "room".as_ref(), Opening::Write, true)?;
+        let page = file.metadata()?.len() >= system::SharedPage::BYTES;
+        let page = page.then(|| system::SharedPage::map(&file)).transpose()?;
+        let page = page.filter(|page| page.number(COUNTED).load(Ordering::Acquire) == MARK);
+        let page = page.ok_or_else(|| io::Error::other("the room is not counted"))?;
+        Ok(Room(page, AtomicU64::new(0), true))
+    }
+
+    /// Adds `n` to `used`, refused for room as the storage library's own limit refuses it when
+    /// that would pass the limit; a store in `work/` is refused short of the write reserve.
+    pub(super) fn take(&self, n: u64) -> io::Result<()> {
+        let limit = self.in_force();
+        let cap = limit - if self.2 { write_reserve(limit) } else { 0 };
+        let fits = |used: u64| used.checked_add(n).filter(|total| *total <= cap);
+        let used = self.0.number(USED);
+        used.fetch_update(Ordering::AcqRel, Ordering::Acquire, fits)
+            .map(drop)
+            .map_err(|used| io::Error::other(redb::FileSizeLimit(used, limit)))
+    }
+
+    /// `used` and the limit this mapping grows under, `u64::MAX` for none.
+    pub(super) fn numbers(&self) -> (u64, u64) {
+        (self.0.number(USED).load(Ordering::Acquire), self.in_force())
+    }
+
+    /// The page's limit, or this mapping's own higher one while it has one.
+    fn in_force(&self) -> u64 {
+        let page = self.0.number(LIMIT).load(Ordering::Acquire);
+        page.max(self.1.load(Ordering::Acquire))
+    }
+
+    /// Sets this mapping's own limit, never the page's; `None` takes it away.
+    pub(super) fn raise(&self, limit: Option<u64>) {
+        self.1
+            .store(limit.map_or(0, |limit| limit.max(1)), Ordering::Release);
+    }
+
+    pub(super) fn give(&self, n: u64) {
+        let used = self.0.number(USED);
+        let _ = used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+            Some(u.saturating_sub(n))
+        });
+    }
+
+    /// Puts `limit` in force for every program that grows the folder, then the mark, so no
+    /// other program grows it before the store's own limit is on the page; answers `used`.
+    pub(super) fn limit(&self, limit: Option<u64>) -> u64 {
+        self.0
+            .number(LIMIT)
+            .store(limit.unwrap_or(u64::MAX), Ordering::Release);
+        self.0.number(COUNTED).store(MARK, Ordering::Release);
+        self.0.number(USED).load(Ordering::Acquire)
+    }
 }
 
 /// The stores this process holds or is taking for writing, by the device and file number of
@@ -552,15 +785,15 @@ fn holder(file: &File, path: PathBuf) -> Error {
     Error::HeldByReaders { path }
 }
 
-/// Waits for ownership, then marks the writer until it passes the readers gate. Every wait ends
-/// at the open's deadline or cancel, and every lock taken is held by a guard, so no refusal
-/// leaves one held.
+/// Waits for ownership, then marks the writer until it passes the readers gate, and hands back
+/// that gate unlocked and open. Every wait ends at the open's deadline or cancel, and every lock
+/// taken is held by a guard, so no refusal leaves one held.
 fn take_lock(
     dir: &Folder,
     folder: &Path,
     options: &WriteOpenOptions,
     clock: &dyn Clock,
-) -> io::Result<Result<(Locked, Locked, Here)>> {
+) -> io::Result<Result<(Locked, Locked, Here, File)>> {
     let lock = dir.open("lock".as_ref(), Opening::Kept)?;
     let here = match here(&lock, folder, options, clock)? {
         Ok(here) => here,
@@ -568,7 +801,7 @@ fn take_lock(
     };
     let mut held = Vec::new();
     let mut waiting = None;
-    match system::create_dir_in(&dir.0, "readers".as_ref()) {
+    match system::create_dir_in(&dir.0, "readers".as_ref(), 0o777) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         made => made?,
     }
@@ -611,11 +844,19 @@ fn take_lock(
             };
         }
     }
-    let gate = held.last().expect("the readers gate");
-    look_through(gate, dir.1, system::now_millis(clock))?;
-    held.pop(); // Release the reader gate after cleanup.
+    look_through(
+        held.last().expect("the readers gate"),
+        dir.1,
+        system::now_millis(clock),
+    )?;
+    let gate = held.pop().expect("the readers gate").unlocked()?;
     let lock = held.pop().expect("ownership");
-    Ok(Ok((lock, waiting.expect("writer admission mark"), here)))
+    Ok(Ok((
+        lock,
+        waiting.expect("writer admission mark"),
+        here,
+        gate,
+    )))
 }
 
 /// Admission at a reader's open, under the writer's mark held alone, which waits for a writer's
@@ -623,8 +864,8 @@ fn take_lock(
 /// across the open so that no writer starts; one past its open holds `data` alone and is read
 /// beside; one between `lock` and its mark is let take the mark first. The thread inside this
 /// process's own writer open is refused, as its second writer open is.
-pub(super) fn admit(folder: &Path, mark: File) -> Stored<Option<Locked>> {
-    let lock = File::open(folder.join("lock"))?;
+pub(super) fn admit(folder: &Path, dir: &File, mark: File) -> Stored<Option<Locked>> {
+    let lock = system::open_in(dir, "lock".as_ref(), Opening::Read, false)?;
     let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
     let me = Some(std::thread::current().id());
     if matches!(locked(&HERE).get(&id), Some(Local::Holding { admitting }) if *admitting == me) {
@@ -642,7 +883,7 @@ pub(super) fn admit(folder: &Path, mark: File) -> Stored<Option<Locked>> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        let running = writer_running(folder)?;
+        let running = writer_running(dir)?;
         held.release()?;
         if running {
             return Ok(None);
@@ -675,15 +916,17 @@ impl Hold {
 
     /// Leaves a file naming `commit` under a name no other file has, an earlier process's
     /// under the same number included. The caller holds the short lock.
-    pub(super) fn leave(readers: &Path, commit: u64) -> io::Result<Hold> {
+    pub(super) fn leave(readers: &File, commit: u64) -> io::Result<Hold> {
         // Two stores read in one process leave two files.
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Open `"."` on `readers` for a fresh open file description so concurrent holds never
+        // share one `flock` description and unlock each other in `Hold::stamp`.
+        let copy = system::open_in(readers, ".".as_ref(), Opening::Folder, false)?;
         let (path, file) = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = readers.join(format!("{}-{n}", std::process::id()));
-            let mut open = OpenOptions::new();
-            match open.read(true).write(true).create_new(true).open(&path) {
-                Ok(file) => break (Removed::file(path), file),
+            let name = format!("{}-{n}", std::process::id());
+            match system::open_in(readers, name.as_ref(), Opening::New, true) {
+                Ok(file) => break (Removed::within(copy, name.as_ref(), false), file),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -700,7 +943,7 @@ impl Hold {
     /// Reads the body under the readers gate by this file's own descriptor and rewrites it as
     /// `stamp` says. False when the writer let it go; `AuthoritativeErasure` when a purge did.
     pub(super) fn stamp(&self, stamp: Stamp) -> Stored<bool> {
-        let _gate = Locked::shared(File::open(self.path.path().parent().expect("readers"))?)?;
+        let _gate = Locked::shared(self.path.folder())?;
         let (file, mut body, commit) = (&*self.locked, [0; 48], self.commit);
         let len = file.read_at(&mut body, 0)?;
         let new = match (&body[..len], stamp) {
@@ -824,8 +1067,8 @@ fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Option<Remove
 }
 /// Asks for `data` shared without waiting: a writer holds it alone from owning `lock` to its
 /// close. Writers never race for it, so the probe's instant never refuses one.
-pub(super) fn writer_running(folder: &Path) -> io::Result<bool> {
-    let file = match File::open(folder.join("data")) {
+pub(super) fn writer_running(dir: &File) -> io::Result<bool> {
+    let file = match system::open_in(dir, "data".as_ref(), Opening::Read, false) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -843,7 +1086,7 @@ pub(super) fn writer_running(folder: &Path) -> io::Result<bool> {
 /// Opens `folder` for writing, making it when the open may create the store.
 pub(super) fn writing(
     folder: &Path,
-    budget: &Budget,
+    quota: &Quota,
     options: &WriteOpenOptions,
     bytes: u64,
 ) -> Result<Store> {
@@ -855,7 +1098,7 @@ pub(super) fn writing(
     }
     let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
     let dir = dir.map(|dir| Folder(dir, false));
-    writing_in(folder, dir.map_err(failed)?, budget, options, bytes)
+    writing_in(folder, dir.map_err(failed)?, quota, options, bytes)
 }
 
 /// Takes writer ownership of the folder open as `dir`, named `folder`, within the caller's
@@ -864,35 +1107,42 @@ pub(super) fn writing(
 fn writing_in(
     folder: &Path,
     dir: Folder,
-    budget: &Budget,
+    quota: &Quota,
     options: &WriteOpenOptions,
     mut bytes: u64,
 ) -> Result<Store> {
     let failed = |e| failure::failed(folder, "open", e);
-    let mut cache = budget.reserve(bytes, super::CACHE_NEEDED)?;
+    let mut cache = quota.lease(bytes, super::CACHE_NEEDED)?;
     let maps: MapCover = Arc::new((
-        Mutex::new(cache.passing()),
+        Mutex::new(cache.peak_lease()),
         Default::default(),
         Default::default(),
     ));
     let clock = options.clock.cloned().unwrap_or_else(system::machine_clock);
-    let (lock, waiting, here) = take_lock(&dir, folder, options, &*clock).map_err(failed)??;
+    let (lock, waiting, here, gate) =
+        take_lock(&dir, folder, options, &*clock).map_err(failed)??;
+    let gate = Arc::new(gate);
+    let mut marked = false;
     let (open, own) = (|name: &str, how| dir.open(name.as_ref(), how), dir.1);
     let opened = (|| -> Stored<_> {
         let (created, creating) = prepare_open(&dir, options.create)?;
         let name = if creating.is_some() { CREATING } else { "data" };
         let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &maps)?;
+        // A newer-format refusal never modifies `room`.
         super::format::opened(&backend, folder)?;
+        marked = Room::unmark(&dir)?;
         // Only a writer holds the page maps of its file.
-        locked(&maps.0).cover(super::maps(Some(redb::StorageBackend::len(&backend)?)))?;
+        locked(&maps.0).cover(super::writer_file_index_bytes(redb::StorageBackend::len(
+            &backend,
+        )?))?;
         // Waits at most for a probe's instant.
         let running = Locked::exclusive(open(name, Opening::Read)?)?;
+        let file = backend.clone();
         if options.memory_limit.is_default() && bytes != 0 {
             bytes = remembered_cache(backend.clone())?;
         }
         cache.grow(bytes.saturating_sub(cache.bytes()))?;
-        let pins = Pins::default();
-        let gate = open("readers", Opening::Folder)?;
+        let (pins, gate, clock) = (Pins::default(), gate.clone(), clock.clone());
         let data = redb::Builder::new()
             .set_incremental_recovery(true)
             .set_verify_on_read(true)
@@ -911,10 +1161,20 @@ fn writing_in(
                 }
             })
             .create_with_backend(backend)?;
-        Ok((Arc::new(data), pins, [running, lock], (created, creating)))
+        Ok((
+            Arc::new(data),
+            pins,
+            [running, lock],
+            (created, creating),
+            file,
+        ))
     })();
-    let (data, pins, _locks, (created, creating)) =
+    let (data, pins, _locks, (created, creating), file) =
         opened.map_err(|e| failure::failed(folder, "open", e))?;
+    let held = dir
+        .0
+        .try_clone()
+        .map_err(|e| failure::failed(folder, "open", e))?;
     let store = Store {
         data,
         pins,
@@ -925,22 +1185,45 @@ fn writing_in(
         surplus: Default::default(),
         space: super::space::Space::opened(&dir),
         dir,
+        room: file.2.clone(),
         held: Held {
             maps,
             folder: folder.into(),
-            budget: budget.clone(),
+            dir: Arc::new(held),
+            backend: Arc::downgrade(&file.0),
+            quota: quota.clone(),
             _cache: cache,
         },
     };
     let failed = |e| failure::failed(folder, "open", e).past_damage(store.past_damage(), folder);
     disk::prepare(&store.data).map_err(failed)?;
-    // The commits synced the whole store; the folder is synced once it is named `data`
+    // The folder is counted under the readers gate held alone. Everything that can fail is done
+    // with `room` unmarked, so a failure or a kill leaves readers counting `data` itself; a page
+    // that was not marked waits for `data` on disk.
+    if let Err(cancelled) = within(options, &*clock, || gate.try_lock(), || gate.lock())
+        .map_err(|e| failed(e.into()))?
+    {
+        let path = folder.to_path_buf();
+        return Err(match cancelled {
+            true => Error::OpenCancelled { path },
+            false => Error::HeldByReaders { path },
+        });
+    }
+    let held = Locked::taken(&*gate);
+    let room = Room::uncounted(&store.dir).map_err(|e| failed(e.into()))?;
+    let flushed = if marked { Ok(()) } else { file.0.sync_data() };
+    let len = flushed
+        .and_then(|()| Ok(file.0.len()? + sweep(&store.dir.0, None, Sweep::Dead(None))?))
+        .map_err(|e| failed(e.into()))?;
+    // The commits flushed the whole store to disk; the folder is flushed once it is named `data`
     if let Some(creating) = creating {
         system::rename_in(&store.dir.0, CREATING.as_ref(), "data".as_ref())
             .map(|()| creating.keep())
             .and_then(|()| store.dir.0.sync_all())
             .map_err(|e| failed(e.into()))?;
     }
+    room.counted(len);
+    drop((held, file.2.set(room)));
     drop(waiting);
     Ok(store)
 }

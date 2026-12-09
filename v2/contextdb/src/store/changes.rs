@@ -1,0 +1,629 @@
+//! The change set: what one transaction means to change, staged in memory until commit.
+use super::*;
+
+/// The change set to write with: everything one transaction means to change, held in memory
+/// until it is committed or dropped.
+///
+/// Its memory is charged to the quota it was made with, and every `put` refuses with
+/// `MemoryLimitExceeded` rather than grow past the limit. Dropping it discards the changes.
+/// `write` decides which index entries and count changes go with a row; this type records them
+/// and nothing more.
+pub struct ChangeSet {
+    pub(crate) rows_read: Counter<u64>,
+    pub(super) base: View,
+    /// State retained across the parts of one private storage transaction.
+    pub(super) data: Option<Arc<redb::Database>>,
+    pub(super) first: Option<View>,
+    pub(super) write: Option<WriteTransaction>,
+    pub(super) written: bool,
+    pub(super) derived: u64,
+    pub(super) tally: BTreeMap<TableId, u64>,
+    pub(super) held: Lease,
+    /// The number of the last note queued: a statement's own are those queued after its start.
+    pub(crate) queued: u64,
+    /// Staged rows by table and key.
+    pub(super) rows: Staged<StagedRow>,
+    /// Staged index entries by index, each entry joined to the key of its row: the length of
+    /// the entry and where its first cut value's kept bytes end, or `None` for a removal.
+    pub(super) index: Staged<Option<Joined>>,
+    /// The change to each table's kept row count.
+    pub(super) counts: BTreeMap<u32, i64>,
+    /// The change to each record of a kept count, by count and key.
+    pub(super) kept: Staged<i64>,
+    /// Staged schema records by name: the record, or `None` for a removal.
+    pub(super) schema: BTreeMap<String, Option<Vec<u8>>>,
+    /// What is to be dropped whole, in the order it was staged.
+    pub(super) dropped: Vec<Dropped>,
+    /// Tables whose replaced rows are versions, true when a removed row's is too (no RETAIN).
+    pub(super) keeps: BTreeMap<u32, bool>,
+    /// A PURGE or an expiry: a removed row's versions go with it.
+    pub(crate) erasing: bool,
+    /// A PURGE: every owed range goes in its commit too.
+    pub(crate) purging: bool,
+    /// The row guards, in the order they were staged.
+    pub(super) guards: Vec<RowGuard>,
+    /// The number the transaction took when it began; zero when it took none.
+    pub(super) number: TxId,
+    /// A batch of the removal loop to run in this commit, and what it did.
+    pub(crate) reclaim: Option<Arc<Mutex<Reclaim>>>,
+    /// Staged records of the vector part by their stored key: the value, or `None` for a
+    /// removal.
+    pub(super) vectors: BTreeMap<Key, Option<Vec<u8>>>,
+    /// Staged numbers of the vector part, by their place among the store's numbers.
+    pub(super) numbers: BTreeMap<u64, u64>,
+    /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
+    pub(super) copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
+    /// How many rows of tables that declare no primary key the change set has made.
+    pub(super) made: u64,
+    /// The staging operation, or None when the row leaves its key.
+    pub(crate) operation: Option<TriggerEvent>,
+    /// Every staging call of a statement in order, each with what it put aside and the bytes it
+    /// was counted as, so that the calls after a mark can be undone.
+    pub(super) calls: Vec<(Undo, u64)>,
+    pub(super) undo: Lease,
+    pub(super) reserved: Lease,
+    pub(super) drain: bool,
+}
+
+/// Staged records of several tables, indexes or counts, by number and then by key.
+pub(super) type Staged<C> = BTreeMap<u32, BTreeMap<Key, C>>;
+
+/// The length of an index entry inside the key that joins it to its row, and where the
+/// entry's first cut value's kept bytes end, when it holds one.
+pub(super) type Joined = (usize, Option<usize>);
+
+/// The values a row must still hold when its transaction is committed: the row's table and
+/// key, and each guarded cell by its position.
+pub(crate) struct RowGuard {
+    pub table: TableId,
+    pub key: Key,
+    pub columns: Vec<(usize, Value)>,
+}
+
+pub(super) struct StagedRow {
+    pub(super) bytes: u64,
+    pub(super) written: Option<u32>,
+    /// The new values, or `None` for a removal.
+    pub(super) values: Option<Vec<Value>>,
+    /// The large values that stay where they are, each by its cell's position; NULL stands at
+    /// that position in `values`.
+    pub(super) left: Vec<(usize, Beside)>,
+    /// The vector cells to write as a scale and codes.
+    pub(super) compact: Vec<Compact>,
+    /// What the transaction said when it first staged this key: it found no row there.
+    pub(super) new_key: bool,
+}
+
+/// What one staging call put aside: the record it changed and what was staged there before,
+/// `None` when nothing was.
+pub(super) enum Undo {
+    Row(u32, Key, Option<StagedRow>, Option<TriggerEvent>),
+    Entry(u32, Key, Option<Option<Joined>>),
+    Count(u32, Option<i64>),
+    Kept(u32, Key, Option<i64>),
+    Schema(String, Option<Option<Vec<u8>>>),
+    Vector(Key, Option<Option<Vec<u8>>>),
+    Number(u64, Option<u64>),
+    Dropped,
+}
+
+/// One staged map entry besides its key and payload; undo capacity is charged separately.
+pub(super) const STAGED_BYTES: u64 = 320;
+const _: () = assert!(size_of::<(Key, StagedRow)>() * 2 + 64 <= STAGED_BYTES as usize);
+/// A commit notice's share for one table, the longest name (63 bytes) and its slot; the first
+/// table also holds the notice's head (128 bytes).
+pub(super) const TABLE_SUMMARY: u64 = 143;
+pub(super) fn staged_bytes(key: &Key, held: u64) -> u64 {
+    STAGED_BYTES + 2 * key.0.len() as u64 + held
+}
+
+impl ChangeSet {
+    /// An empty change set over the moment its transaction began.
+    pub(crate) fn new(base: View, quota: &Quota) -> Result<ChangeSet> {
+        Ok(ChangeSet {
+            rows_read: Counter::default(),
+            base,
+            data: None,
+            first: None,
+            write: None,
+            written: false,
+            derived: 0,
+            tally: BTreeMap::new(),
+            held: quota.lease(0, "transaction summary")?,
+            queued: 0,
+            rows: BTreeMap::new(),
+            index: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            schema: BTreeMap::new(),
+            dropped: Vec::new(),
+            keeps: BTreeMap::new(),
+            erasing: false,
+            purging: false,
+            guards: Vec::new(),
+            number: TxId(0),
+            reclaim: None,
+            vectors: BTreeMap::new(),
+            numbers: BTreeMap::new(),
+            copied: Vec::new(),
+            made: 0,
+            operation: None,
+            calls: Vec::new(),
+            undo: quota.lease(0, "transaction undo")?,
+            reserved: quota.lease(0, "transaction")?,
+            drain: false,
+        })
+    }
+
+    pub(super) fn write_room(&mut self, bytes: u64) -> Result<()> {
+        self.undo.room(&mut self.calls, usize::MAX)?;
+        let drain = u64::from(!self.drain) * DRAIN_BYTES as u64;
+        self.reserved.grow(bytes + drain)?;
+        self.drain = true;
+        Ok(())
+    }
+
+    /// The committed moment the staged changes are laid over.
+    pub(crate) fn base(&self) -> &View {
+        &self.base
+    }
+
+    /// Lays the same staged changes over a newer moment and returns the moment they were laid
+    /// over before. The commit function does this, under its lock, when another transaction
+    /// committed first, and then asks `write` to check the rules again.
+    pub(crate) fn rebase(&mut self, newest: View) -> View {
+        std::mem::replace(&mut self.base, newest)
+    }
+
+    /// A point between two staging calls, to [`ChangeSet::rewind`] to.
+    pub(crate) fn mark(&self) -> usize {
+        self.calls.len()
+    }
+
+    /// Undoes every staging call made after the mark and gives back the memory they held.
+    /// `database` takes a mark before each statement and rewinds when the statement is refused.
+    pub(crate) fn rewind(&mut self, mark: usize) {
+        for (undo, bytes) in self.calls.drain(mark..).rev() {
+            match undo {
+                Undo::Row(table, key, before, _) => {
+                    put_back(self.rows.entry(table).or_default(), key, before);
+                }
+                Undo::Entry(index, joined, before) => {
+                    put_back(self.index.entry(index).or_default(), joined, before);
+                }
+                Undo::Count(table, before) => put_back(&mut self.counts, table, before),
+                Undo::Kept(count, key, before) => {
+                    put_back(self.kept.entry(count).or_default(), key, before);
+                }
+                Undo::Schema(name, before) => put_back(&mut self.schema, name, before),
+                Undo::Vector(key, before) => put_back(&mut self.vectors, key, before),
+                Undo::Number(at, before) => put_back(&mut self.numbers, at, before),
+                Undo::Dropped => drop(self.dropped.pop()),
+            }
+            self.reserved.shrink(bytes);
+        }
+        let capacity = self.calls.capacity();
+        self.calls.shrink_to_fit();
+        self.undo
+            .shrink(((capacity - self.calls.capacity()) * size_of::<(Undo, u64)>()) as u64);
+    }
+
+    /// Stages a row, new or replacing the row with this key. Large text, JSON and vector values
+    /// are kept beside the row when it is written; the caller does not split them. A
+    /// [`Cell::Beside`] is a value this row holds already, handed back as it was read: it is
+    /// written as the same place and none of its bytes is read or written.
+    ///
+    /// `compact` names the vector cells to keep in one byte a number, each with its scale and
+    /// codes: such a cell is written as the tag `0x88`, its count of numbers, the scale and one
+    /// signed byte a number, and every other vector as its numbers.
+    ///
+    /// `new_key` says the transaction found no row at this key. The answer given the first
+    /// time a key is staged is the one kept, and [`ChangeSet::rows_changed`] hands it back.
+    pub(crate) fn put_row(
+        &mut self,
+        table: TableId,
+        key: Key,
+        cells: Vec<Cell>,
+        compact: Vec<Compact>,
+        new_key: bool,
+    ) -> Result<()> {
+        let mut left = Vec::new();
+        let values = cells
+            .into_iter()
+            .enumerate()
+            .map(|(slot, cell)| match cell {
+                Cell::Here(value) => value,
+                Cell::Beside(kept) => {
+                    left.push((slot, kept));
+                    Value::Null
+                }
+            });
+        let values = Some(values.collect());
+        self.stage_row(table, key, values, left, compact, new_key)
+    }
+
+    /// Stages the removal of a row and of the values kept beside it. A key first staged here
+    /// is one a row was at.
+    pub(crate) fn delete_row(&mut self, table: TableId, key: &Key) -> Result<()> {
+        self.stage_row(table, key.clone(), None, Vec::new(), Vec::new(), false)
+    }
+
+    pub(super) fn stage_row(
+        &mut self,
+        table: TableId,
+        key: Key,
+        values: Option<Vec<Value>>,
+        left: Vec<(usize, Beside)>,
+        compact: Vec<Compact>,
+        new_key: bool,
+    ) -> Result<()> {
+        let held: u64 = values.iter().flatten().map(held).sum();
+        let codes: usize = compact.iter().map(|cell| cell.codes.len()).sum();
+        let bytes = self.counted(&key, held + codes as u64)?;
+        if self.data.is_none() && !self.rows.contains_key(&table.0) {
+            self.held
+                .grow(TABLE_SUMMARY + 128 * u64::from(self.rows.is_empty()))?;
+        }
+        let rows = self.rows.entry(table.0).or_default();
+        let new_key = rows.get(&key).map_or(new_key, |before| before.new_key);
+        let row = StagedRow {
+            bytes: size_of::<Row>() as u64
+                + held
+                + values.as_ref().map_or(0, |v| v.len()) as u64
+                    * (size_of::<Cell>() - size_of::<Value>()) as u64,
+            written: None,
+            values,
+            left,
+            compact,
+            new_key,
+        };
+        let before = rows.insert(key.clone(), row);
+        self.remember((Undo::Row(table.0, key, before, self.operation), bytes))?;
+        Ok(())
+    }
+
+    /// Stages an index entry pointing at a row.
+    pub(crate) fn put_index(&mut self, index: IndexId, entry: Entry, row: Key) -> Result<()> {
+        let joined = (entry.key.0.len(), entry.cut);
+        self.stage_entry(index, entry.key.joined(&row), Some(joined))
+    }
+
+    /// Stages the removal of an index entry.
+    pub(crate) fn delete_index(&mut self, index: IndexId, entry: &Key, row: &Key) -> Result<()> {
+        self.stage_entry(index, entry.joined(row), None)
+    }
+
+    pub(super) fn stage_entry(
+        &mut self,
+        index: IndexId,
+        joined: Key,
+        entry: Option<Joined>,
+    ) -> Result<()> {
+        let bytes = self.counted(&joined, 0)?;
+        let entries = self.index.entry(index.0).or_default();
+        let before = entries.insert(joined.clone(), entry);
+        self.remember((Undo::Entry(index.0, joined, before), bytes))?;
+        Ok(())
+    }
+
+    /// Stages a change to a table's kept row count.
+    pub(crate) fn add_count(&mut self, table: TableId, delta: i64) -> Result<()> {
+        self.write_room(STAGED_BYTES)?;
+        let before = self.counts.get(&table.0).copied();
+        *self.counts.entry(table.0).or_default() += delta;
+        self.remember((Undo::Count(table.0, before), STAGED_BYTES))?;
+        Ok(())
+    }
+
+    /// Stages a schema record under a name, new or in place of the record with that name.
+    pub(crate) fn put_schema(&mut self, name: &str, record: Vec<u8>) -> Result<()> {
+        self.stage_schema(name, Some(record))
+    }
+
+    /// Stages the removal of the schema record under a name.
+    pub(crate) fn delete_schema(&mut self, name: &str) -> Result<()> {
+        self.stage_schema(name, None)
+    }
+
+    pub(super) fn stage_schema(&mut self, name: &str, record: Option<Vec<u8>>) -> Result<()> {
+        let held = record.as_ref().map_or(0, Vec::len);
+        let bytes = STAGED_BYTES + 2 * name.len() as u64 + held as u64;
+        self.write_room(bytes)?;
+        let before = self.schema.insert(name.to_owned(), record);
+        self.remember((Undo::Schema(name.to_owned(), before), bytes))?;
+        Ok(())
+    }
+
+    /// How many rows of tables that declare no primary key this change set has made, the one
+    /// just made among them: with the transaction's number, the key such a row is kept under.
+    pub(crate) fn next_row_number(&mut self) -> u64 {
+        self.made += 1;
+        self.made
+    }
+
+    /// Stages a row guard: the values the cells at these positions of a row, as this
+    /// transaction shows it, must still hold when the transaction is committed. Each position
+    /// is turned into the cell's position in the stored row, undoing, last first, the drops of
+    /// cells this transaction has staged for the table before the guard. It writes nothing,
+    /// so it is no staging call and no rewind takes it back; [`ChangeSet::guards`] hands it to
+    /// the rule check at commit.
+    pub(crate) fn guard_row(
+        &mut self,
+        table: TableId,
+        key: Key,
+        mut columns: Vec<(usize, Value)>,
+    ) -> Result<()> {
+        for (at, _) in &mut columns {
+            for dropped in self.dropped.iter().rev() {
+                if let Dropped::Cell(of, slot) = *dropped
+                    && of == table
+                    && slot <= *at
+                {
+                    *at += 1;
+                }
+            }
+        }
+        let held = columns.iter().map(|(_, value)| held(value)).sum();
+        self.reserved.grow(staged_bytes(&key, held))?;
+        self.guards.push(RowGuard {
+            table,
+            key,
+            columns,
+        });
+        Ok(())
+    }
+
+    /// Marks a table whose replaced rows `write` keeps as versions; see `keeps`.
+    pub(crate) fn keep_versions(&mut self, table: TableId, removed: bool) -> Result<()> {
+        if self.keeps.insert(table.0, removed).is_none() {
+            self.held.grow(64)?;
+        }
+        Ok(())
+    }
+
+    /// Every staged row guard, for the rule check at commit.
+    pub(crate) fn guards(&self) -> &[RowGuard] {
+        &self.guards
+    }
+
+    /// Records the number the transaction took when it began. Its commit is written under
+    /// that number when no commit has taken it or a higher one since, and under the next
+    /// number after the newest commit otherwise.
+    pub(crate) fn set_number(&mut self, number: TxId) {
+        self.number = number;
+    }
+
+    pub(crate) fn changed_setting(&self, at: usize) -> Option<Declared> {
+        (self.numbers.get(&(at as u64 + 3)).copied()).map(|n| disk::declared(Some(n)))
+    }
+    pub(crate) fn put_setting(&mut self, at: usize, value: Declared) -> Result<()> {
+        self.put_number(at as u64 + 3, disk::stored_setting(value))
+    }
+
+    /// Stages a record of the vector part, new or in place of the record with that key. The
+    /// value's bytes are charged to the change set's lease until it is committed or
+    /// dropped.
+    pub(crate) fn put_vector(&mut self, record: VectorRecord<'_>, value: Vec<u8>) -> Result<()> {
+        self.stage_vector(record, Some(value))
+    }
+
+    /// Stages the removal of a record of the vector part. Removing a record that is not there
+    /// changes nothing.
+    pub(crate) fn delete_vector(&mut self, record: VectorRecord<'_>) -> Result<()> {
+        self.stage_vector(record, None)
+    }
+
+    pub(super) fn stage_vector(
+        &mut self,
+        record: VectorRecord<'_>,
+        value: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let key = Key(keys::vector(record));
+        let held = value.as_ref().map_or(0, Vec::len);
+        let bytes = self.counted(&key, held as u64)?;
+        self.stage_record(key, value, bytes)?;
+        Ok(())
+    }
+
+    pub(super) fn stage_record(
+        &mut self,
+        key: Key,
+        value: Option<Vec<u8>>,
+        bytes: u64,
+    ) -> Result<()> {
+        let before = self.vectors.insert(key.clone(), value);
+        self.remember((Undo::Vector(key, before), bytes))
+    }
+
+    /// A named runtime cursor uses the same charged record journal as delivery.
+    pub(crate) fn put_schedule(&mut self, name: &str, due: Option<u64>) -> Result<()> {
+        let bytes = STAGED_BYTES + 2 * (name.len() + 1) as u64 + 8;
+        self.write_room(bytes)?;
+        let key = Key([&[SCHEDULE][..], name.as_bytes()].concat());
+        self.stage_record(key, due.map(|n| n.to_le_bytes().to_vec()), bytes)?;
+        Ok(())
+    }
+
+    /// Stages the record under `key`: the `length` bytes that `fill` writes, charged before
+    /// they are made, or no record when `value` is `None`.
+    pub(crate) fn put_audit_record(
+        &mut self,
+        key: Vec<u8>,
+        value: Option<(usize, impl FnOnce(&mut Vec<u8>))>,
+    ) -> Result<()> {
+        let key = Key(key);
+        let bytes = self.counted(&key, value.as_ref().map_or(0, |(length, _)| *length) as u64)?;
+        let value = value.map(|(length, fill)| {
+            let mut value = Vec::with_capacity(length);
+            fill(&mut value);
+            value
+        });
+        self.stage_record(key, value, bytes)
+    }
+
+    /// Stages the number of the last audit record.
+    pub(crate) fn put_last_audit(&mut self, value: u64) -> Result<()> {
+        self.put_number(disk::LAST_AUDIT, value)
+    }
+
+    /// Builds pending bytes under the journal's charge. Outer None skips; inner None removes.
+    /// A new action takes its identity only after the route matched.
+    pub(crate) fn put_delivery(
+        &mut self,
+        action: Option<u64>,
+        row: Option<(TableId, &Key)>,
+        build: impl FnOnce(
+            &View,
+            Option<StagedValues<'_>>,
+            &mut Lease,
+        ) -> Result<Option<Option<Vec<u8>>>>,
+    ) -> Result<bool> {
+        let mark = self.reserved.bytes();
+        self.write_room(STAGED_BYTES + 18)?;
+        let staged = row
+            .and_then(|(table, key)| self.rows.get(&table.0)?.get(key))
+            .and_then(|row| Some((row.values.as_deref()?, row.left.as_slice())));
+        let result = build(&self.base, staged, &mut self.reserved);
+        match result {
+            Ok(Some(value)) => {
+                let bytes = self.reserved.bytes() - mark;
+                let action = match action {
+                    Some(action) => action,
+                    None => {
+                        let at = disk::LAST_ACTION;
+                        let base = self.base.last_action()?;
+                        let next = self.numbers.get(&at).copied().unwrap_or(base) + 1;
+                        self.put_number(at, next)?;
+                        next
+                    }
+                };
+                let key = Key([&[DELIVERY][..], &action.to_be_bytes()].concat());
+                self.stage_record(key, value, bytes)?;
+                Ok(true)
+            }
+            other => {
+                self.reserved.shrink(self.reserved.bytes() - mark);
+                other.map(|_| false)
+            }
+        }
+    }
+
+    /// Exactly the number disk::write stores, after set_number and rebase.
+    pub(crate) fn commit_number(&self) -> TxId {
+        TxId(self.number.0.max(self.base.commit().0 + 1))
+    }
+
+    /// Stages one of the numbers kept for the vector part.
+    pub(crate) fn put_vector_number(&mut self, number: VectorNumber, value: u64) -> Result<()> {
+        self.put_number(disk::vector_number_at(number), value)
+    }
+
+    /// Stages a number at its physical key, also used to preserve export metadata.
+    pub(super) fn put_number(&mut self, at: u64, value: u64) -> Result<()> {
+        // The fixed setting inventory fits in the opening cushion, as MEMORY_LIMIT did.
+        let bytes = if (3..3 + crate::settings::SETTINGS.len() as u64).contains(&at) {
+            0
+        } else {
+            STAGED_BYTES
+        };
+        self.write_room(bytes)?;
+        let before = self.numbers.insert(at, value);
+        self.remember((Undo::Number(at, before), bytes))
+    }
+
+    /// Counts one staging call against the quota before anything is kept: its key twice, once
+    /// in the map and once in the list of calls, and what its values hold. Returns the bytes.
+    pub(super) fn counted(&mut self, key: &Key, held: u64) -> Result<u64> {
+        let bytes = staged_bytes(key, held);
+        self.write_room(bytes)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn stamp_table(&mut self, table: TableId, written: u32) {
+        let rows = self.rows.get_mut(&table.0).into_iter().flatten();
+        for (_, row) in rows {
+            row.written = row.values.is_some().then_some(written);
+        }
+    }
+
+    /// Every staged row, for the rule check at commit. A large value the row left where it is
+    /// was not read: it is NULL among the values and its cell is handed over beside them.
+    pub(crate) fn rows_changed(&self) -> StagedRows<'_> {
+        Box::new(self.rows.iter().flat_map(|(table, staged)| {
+            staged.iter().map(|(key, row)| {
+                let staged = row.values.as_deref().map(|values| (values, &*row.left));
+                (TableId(*table), key, staged, row.new_key)
+            })
+        }))
+    }
+
+    /// Rows written or removed since a mark, each with its staging operation (`None` for a
+    /// row leaving its key); a write whose row leaves its key later is told by that removal.
+    pub(super) fn touched_since(
+        &self,
+        mark: usize,
+    ) -> impl Iterator<Item = (&u32, &Key, Option<TriggerEvent>)> {
+        (mark..self.calls.len()).filter_map(move |i| match &self.calls[i].0 {
+            Undo::Row(t, k, _, op) => (op.is_none()
+                || self.calls[i + 1..]
+                    .iter()
+                    .all(|(u, _)| !matches!(u, Undo::Row(a, b, _, None) if a == t && b == k)))
+            .then_some((t, k, *op)),
+            _ => None,
+        })
+    }
+
+    /// Rows touched since a mark, with their current values and staging operation.
+    pub(crate) fn rows_changed_since(
+        &self,
+        mark: usize,
+    ) -> impl Iterator<Item = (TableId, &Key, StagedValues<'_>, TriggerEvent)> {
+        self.touched_since(mark).filter_map(|(t, k, op)| {
+            let (r, op) = (self.rows.get(t)?.get(k)?, op?);
+            Some((TableId(*t), k, (r.values.as_deref()?, &*r.left), op))
+        })
+    }
+
+    /// How many rows were written or removed since a mark.
+    pub(crate) fn rows_written_since(&self, mark: usize) -> usize {
+        self.touched_since(mark).count()
+    }
+
+    /// The charge of a commit notice naming `tables` tables, taken from what the write holds.
+    pub(crate) fn summary_charge(&mut self, tables: u64) -> Option<Lease> {
+        (tables > 0).then(|| self.held.split(128 + TABLE_SUMMARY * tables))
+    }
+    /// True when nothing is staged to be written; a row guard writes nothing. The commit
+    /// function asks before it commits, so that a transaction that changed nothing writes
+    /// nothing and spends no commit number.
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && !self.written && self.reclaim.is_none()
+    }
+
+    /// A stored row of `table` as it is once the cells this change set drops are gone, so that
+    /// a row is read by the same places inside the transaction as after its commit.
+    pub(super) fn shaped(&self, table: TableId, mut row: Row) -> Row {
+        for dropped in &self.dropped {
+            if let Dropped::Cell(of, slot) = *dropped
+                && of == table
+                && slot < row.cells.len()
+            {
+                row.cells.remove(slot);
+            }
+        }
+        row
+    }
+}
+
+/// Puts a staged record back as it was before one staging call.
+pub(super) fn put_back<K: Ord, C>(records: &mut BTreeMap<K, C>, key: K, before: Option<C>) {
+    match before {
+        Some(before) => drop(records.insert(key, before)),
+        None => drop(records.remove(&key)),
+    }
+}
+
+/// What a value is counted as while a transaction holds it: its cell and what it takes outside.
+pub(super) fn held(value: &Value) -> u64 {
+    size_of::<Value>() as u64 + heap_bytes(value)
+}

@@ -13,7 +13,7 @@ use super::seal::put_block;
 use super::search::{BINARY_CODES, gap_needed, kept_by_width};
 use super::slot::slot_len;
 use super::train;
-use crate::memory::Reservation;
+use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};
 use crate::types::Result;
 
@@ -261,7 +261,7 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
             step.puts.push((record, value));
             Ok(())
         };
-        let held = (&mut step.held, |_: &mut Reservation, _| {});
+        let held = (&mut step.held, |_: &mut Lease, _| {});
         let reference = (dimension, reference);
         put_block((vector, build.number, block), writer, held, reference, sink)
     };

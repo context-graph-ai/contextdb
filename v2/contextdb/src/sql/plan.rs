@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Plan;
 use super::ast::{Expr, Statement};
-use crate::memory::{Budget, Reservation};
+use crate::memory::{Lease, Quota};
 use crate::system::locked;
 use crate::types::Result;
 
@@ -113,23 +113,23 @@ impl Statement {
 pub(crate) const HELD_PER_TEXT_BYTE: u64 = 128;
 type Kept = (Vec<(Box<str>, Plan, Option<Arc<str>>)>, u64);
 /// A statement planned, its parse's charge, and its form when the record of statements keeps it.
-pub(crate) type Planned = (Plan, Reservation, Option<Arc<str>>);
-pub(crate) struct KeptPlans(pub(crate) Mutex<Kept>, Reservation);
+pub(crate) type Planned = (Plan, Lease, Option<Arc<str>>);
+pub(crate) struct KeptPlans(pub(crate) Mutex<Kept>, Lease);
 impl KeptPlans {
-    pub(crate) fn new(budget: &Budget, limit: Option<u64>) -> Result<Self> {
-        let cap = crate::memory::account(limit, 0, 0).plans;
-        let held = budget.reserve(cap, "statement plan cache needed to open the store")?;
+    pub(crate) fn new(quota: &Quota, limit: Option<u64>) -> Result<Self> {
+        let cap = crate::memory::statement_plan_cache_bytes(limit);
+        let held = quota.lease(cap, "statement plan cache needed to open the store")?;
         Ok(Self(Mutex::new((Vec::with_capacity(1024), 0)), held))
     }
 
-    pub(crate) fn planned(&self, text: &str, budget: &Budget) -> Result<Planned> {
+    pub(crate) fn planned(&self, text: &str, quota: &Quota) -> Result<Planned> {
         let mut guard = locked(&self.0);
         let (kept, used) = &mut *guard;
         if let Some((_, plan, form)) = kept.iter().find(|(key, ..)| &**key == text) {
-            let held = super::charge(text, budget)?;
+            let held = super::charge(text, quota)?;
             return Ok((plan.clone(), held, form.clone()));
         }
-        let (statement, held, form) = super::parse(text, budget)?;
+        let (statement, held, form) = super::parse(text, quota)?;
         let plan = super::plan(statement)?;
         let kind = matches!(plan, Plan::Select(_) | Plan::Insert(_) | Plan::Update(_));
         let form = (kind || matches!(plan, Plan::Delete(_))).then(|| Arc::from(form));

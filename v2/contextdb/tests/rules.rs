@@ -639,7 +639,7 @@ fn a_cycle_check_too_large_for_the_memory_limit_is_refused_by_the_limit_and_writ
     // The limit has room for an edge whose check goes nowhere.
     insert_edge(&db, 1, 500, 501, "DEPENDS_ON").expect("an edge between two new nodes");
     match insert_edge(&db, 2, 1, 2, "DEPENDS_ON") {
-        Err(Error::MemoryBudgetExceeded { .. }) => {}
+        Err(Error::MemoryLimitExceeded { .. }) => {}
         other => panic!(
             "an edge whose check goes over {FAN} nodes with {ROOM} bytes of room gave {other:?}"
         ),

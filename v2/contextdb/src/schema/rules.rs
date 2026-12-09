@@ -3,7 +3,7 @@
 
 use super::Catalog;
 use super::check::{engine_index, invalid};
-use crate::memory::Budget;
+use crate::memory::Quota;
 use crate::sql::ast;
 use crate::sql::plan::CreateTablePlan;
 use crate::store::CountId;
@@ -89,7 +89,7 @@ pub(super) fn of(
     create: &CreateTablePlan,
     meta: &mut TableMeta,
     catalog: Option<&Catalog>,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<Rules> {
     let table = &create.name;
     let options = &create.options;
@@ -283,7 +283,7 @@ pub(super) fn of(
             rules.acl = Some((at, grants.clone(), grant.clone()));
         }
         if let Some(policy) = &column.rank_policy {
-            let anchor = rank_policy(table, &column.name, policy, meta, catalog, budget)?;
+            let anchor = rank_policy(table, &column.name, policy, meta, catalog, quota)?;
             rules.rank_policies.push(RankPolicy {
                 column: at,
                 anchor,
@@ -291,12 +291,7 @@ pub(super) fn of(
             });
         }
     }
-    rules.counts = counts(
-        table,
-        meta,
-        &[],
-        catalog.unwrap_or(&Catalog::empty(budget)?),
-    )?;
+    rules.counts = counts(table, meta, &[], catalog.unwrap_or(&Catalog::empty(quota)?))?;
     Ok(rules)
 }
 
@@ -395,7 +390,7 @@ fn rank_policy(
     policy: &ast::RankPolicy,
     meta: &TableMeta,
     catalog: Option<&Catalog>,
-    budget: &Budget,
+    quota: &Quota,
 ) -> Result<usize> {
     let refuse = |reason: String| Error::RankPolicyInvalid {
         index: VectorIndexRef {
@@ -448,8 +443,8 @@ fn rank_policy(
         )));
     };
 
-    let read = formula_reads(&policy.formula, budget).map_err(|error| match error {
-        Error::MemoryBudgetExceeded { .. } => error,
+    let read = formula_reads(&policy.formula, quota).map_err(|error| match error {
+        Error::MemoryLimitExceeded { .. } => error,
         _ => refuse(format!("its FORMULA is not a formula: {error}")),
     })?;
     for name in read.iter().filter(|name| *name != "vector_score") {
@@ -476,7 +471,7 @@ fn rank_policy(
 
 /// The names a rank formula reads as `{name}`, `vector_score` among them, or the parser's
 /// refusal of a text that is not one.
-pub(super) fn formula_reads(formula: &str, budget: &Budget) -> Result<Vec<String>> {
+pub(super) fn formula_reads(formula: &str, quota: &Quota) -> Result<Vec<String>> {
     fn reads(expr: &ast::Expr, names: &mut Vec<String>) {
         match expr {
             ast::Expr::Column(column) => names.push(column.column.clone()),
@@ -485,7 +480,7 @@ pub(super) fn formula_reads(formula: &str, budget: &Budget) -> Result<Vec<String
         }
     }
     let mut names = Vec::new();
-    let (formula, _held) = crate::sql::formula(formula, budget)?;
+    let (formula, _held) = crate::sql::formula(formula, quota)?;
     reads(&formula, &mut names);
     Ok(names)
 }
