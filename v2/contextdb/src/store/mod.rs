@@ -15,6 +15,7 @@
 mod changes;
 mod counts;
 mod disk;
+mod events;
 mod layers;
 mod perishable;
 mod through;
@@ -79,6 +80,9 @@ use changes::*;
 pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
 use disk::{Moment, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
+pub(crate) use events::{
+    EVENT_KEY_BYTES, EVENT_LOG_MAX, Field, Fields, RETIRE_BATCH_KEYS, decode as decode_event,
+};
 use failure::Stored;
 pub use folder::Create;
 use folder::{Export, Hold, Locked, Removed};
@@ -139,10 +143,17 @@ impl Pages {
 /// The room a write transaction sets aside for the storage library's buffered changes.
 pub(crate) const DRAIN_BYTES: usize = WriteTransaction::DRAIN_BYTES;
 
-/// The memory the commit of one setting needs: the storage library's, and the first room of
-/// the commit's undo list.
-pub(crate) const SETTING_COMMIT_BYTES: u64 =
-    DRAIN_BYTES as u64 + 4 * size_of::<(Undo, u64)>() as u64;
+/// The memory the commit of one setting needs: the storage library's; the first room of the
+/// commit's undo list, four entries, and its next, eight, taken while the first is held, for
+/// the setting and the two events the commit saves, its own and the setting's; each event, a
+/// kept number and a record of 9 bytes of key, kept twice, and the event's bytes, at most 256
+/// for these two (the longest setting's name, `storage_compaction_min_interval`, is 31
+/// bytes); and the retirement of one batch of older events, in the commit or in one of its own
+/// before it, which takes no more.
+pub(crate) const SETTING_COMMIT_BYTES: u64 = DRAIN_BYTES as u64
+    + 12 * size_of::<(Undo, u64)>() as u64
+    + 2 * (2 * STAGED_BYTES + 18 + 256)
+    + events::retire_bill(RETIRE_BATCH_KEYS);
 
 /// What a refusal names when the memory limit cannot hold the page cache.
 const CACHE_NEEDED: &str = "page cache needed to open the store";
@@ -858,22 +869,18 @@ impl Store {
         match written {
             Ok(commit) => Ok(TxId(commit)),
             Err(error) => {
-                let mut error = failure::failed(&self.held.folder, "commit", error);
+                let error = failure::failed(&self.held.folder, "commit", error);
+                let mut error = changes.borrow_mut().refused(&self.data, error);
                 if let Error::DiskLimitExceeded {
                     current_bytes,
                     limit_bytes,
-                    hint,
                     ..
                 } = &mut error
+                    && let Some((used, limit)) = self.room.get().map(folder::Room::numbers)
                 {
-                    if let Some((used, limit)) = self.room.get().map(folder::Room::numbers) {
-                        *current_bytes = used;
-                        if limit != u64::MAX {
-                            *limit_bytes = limit;
-                        }
-                    }
-                    if self.readers_hold() {
-                        *hint = READERS;
+                    *current_bytes = used;
+                    if limit != u64::MAX {
+                        *limit_bytes = limit;
                     }
                 }
                 Err(error)

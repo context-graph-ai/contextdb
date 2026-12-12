@@ -41,13 +41,13 @@ pub use sql::read_session_answers;
 pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::{
-    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
-    Error, EventTypeDecl, EventTypeTrigger, FormatRefusal, History, IndexDecl, KeptCounts,
-    MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn,
-    ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkType, SortDirection, StateMachine, StoreFormat,
-    SyncDirection, TableMeta, TriggerContext, TriggerDecl, TriggerEvent, TxId, Uuid, Value,
-    VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue,
-    VectorSearchMode,
+    Actor, ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents,
+    DiskLimit, Error, Event, EventKind, EventTypeDecl, EventTypeTrigger, FormatRefusal, History,
+    IndexDecl, KeptCounts, MemoryLimit, Moment, Principal, Quantization, Result, Retain,
+    RetainUnit, RouteDecl, RouteWhereIn, ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkType,
+    SortDirection, StateMachine, StoreFormat, SyncDirection, TableMeta, TriggerContext,
+    TriggerDecl, TriggerEvent, TxId, Uuid, Value, VectorIndexRef, VectorOptions,
+    VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue, VectorSearchMode,
 };
 
 /// The JSON package whose `Value` a [`Value::Json`] holds, so a host needs no copy of its own.

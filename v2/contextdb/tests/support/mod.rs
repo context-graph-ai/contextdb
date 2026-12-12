@@ -87,9 +87,13 @@ pub mod opening;
 pub mod raw;
 
 /// The memory the commit of one setting needs: the storage library's bounded freed-page
-/// workspace and the first room of the commit's undo list, four entries of 136 bytes.
+/// workspace, the first room of the commit's undo list, four entries of 136 bytes, and its next,
+/// eight, and the commit's two events, each a kept number and a record staged at 320 bytes, its
+/// key of 9 bytes twice and at most 256 bytes of event; and the retirement of 64 older events,
+/// a page number of 12 bytes for each page a range removal frees, at most two for each key and
+/// two paths of 128, three times over while its list doubles.
 pub fn limit_commit_bytes() -> usize {
-    raw::DRAIN_BYTES + 4 * 136
+    raw::DRAIN_BYTES + 12 * 136 + 2 * (2 * 320 + 18 + 256) + 12 * 3 * (2 * 64 + 2 * 128)
 }
 
 /// Spare for changing a limit and observing it, beside the data room a test specifies.
@@ -404,6 +408,17 @@ pub fn data_file(folder: &Path) -> u64 {
         .len()
 }
 
+/// The numbers of the oldest and the newest event the store's commits saved, as `SHOW EVENTS`
+/// lists them, newest first, its ids as text.
+pub fn saved_range(on: &impl Run) -> (u64, u64) {
+    let rows = rows(on, "SHOW EVENTS LIMIT 1000000");
+    let id = |row: &Vec<Value>| match &row[0] {
+        Value::Text(id) => id.parse::<u64>().expect("an event's id is a number"),
+        other => panic!("SHOW EVENTS gave the id {other:?}"),
+    };
+    (id(rows.last().expect("a saved event")), id(&rows[0]))
+}
+
 /// A store format line as contextdb keeps it at the end of page 0 of `data`: its text, zeros to
 /// byte 120, then the FNV-1a 64 of those 120 bytes, low byte first.
 pub fn format_line(number: u32, release: &str) -> Vec<u8> {
@@ -450,8 +465,9 @@ pub fn assert_format_refusal(error: &Error, says: &[&str]) {
 }
 
 /// Brings an empty store to its disk limit with every free page held: 400 rows deleted under
-/// a reader on the commit before, then a row that takes the free pages left, and the file's
-/// length as the limit. While the returned reader lives, a writer starts at zero free pages,
+/// a reader on the commit before, then a row that takes the free pages left but those the
+/// commit of the limit takes for its setting and its two events, and the file's length as the
+/// limit. While the returned reader lives, a writer starts at zero free pages,
 /// so its admission itself waits for maintenance, and a cycle can give back nothing.
 pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
     run(db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
@@ -466,7 +482,7 @@ pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
     let held = db.read_session(Default::default()).unwrap();
     let held = held.into_one_moment().unwrap();
     run(db, "DELETE FROM t");
-    let row = params! { "id" => 2, "body" => letters(2, 5000) };
+    let row = params! { "id" => 2, "body" => letters(2, 750) };
     db.execute("INSERT INTO t VALUES ($id, $body)", &row)
         .expect("the free pages left hold one row");
     db.set_disk_limit(data_file(folder)).unwrap();

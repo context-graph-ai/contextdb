@@ -1041,8 +1041,11 @@ fn a_renamed_vector_column_keeps_its_declaration_and_its_vectors() {
         "nothing is rewritten"
     );
     // An ALTER of only a vector column's declaration writes no vector record: the pages of a
-    // text column's rename, the table's own record (design 8.3).
-    assert_eq!([renamed, mode], [of_text; 2], "pages written");
+    // text column's rename, the table's own record (design 8.3). Each ALTER also saves its
+    // commit's two events, and at this point of the store the text rename's are the ones that
+    // take one page more for them (measured: 12 pages for the text rename against 11 for each
+    // vector ALTER, and 9 for each of the three when no event is saved).
+    assert_eq!([renamed, mode], [of_text - 1, of_text - 1], "pages written");
     // The same answers under the new name, from the blocks and from the unindexed vectors, and
     // none under the old one.
     assert_eq!(nearest(&db, "embedding", "").expect("a search"), whole);

@@ -51,6 +51,12 @@ pub struct ChangeSet {
     pub(super) vectors: BTreeMap<Key, Option<Vec<u8>>>,
     /// Staged numbers of the vector part, by their place among the store's numbers.
     pub(super) numbers: BTreeMap<u64, u64>,
+    /// The saved events the commit retires, oldest first, and their bytes.
+    pub(super) retiring: Option<(std::ops::Range<u64>, u64)>,
+    /// The bytes of the large value a refused write left unwritten.
+    pub(super) unwritten: u64,
+    /// The pages a write the store refused for room missed, as `refused` reckons them.
+    pub(crate) short: u64,
     /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
     pub(super) copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
@@ -145,6 +151,9 @@ impl ChangeSet {
             reclaim: None,
             vectors: BTreeMap::new(),
             numbers: BTreeMap::new(),
+            retiring: None,
+            unwritten: 0,
+            short: 0,
             copied: Vec::new(),
             made: 0,
             operation: None,
@@ -442,6 +451,25 @@ impl ChangeSet {
         let key = Key([&[SCHEDULE][..], name.as_bytes()].concat());
         self.stage_record(key, due.map(|n| n.to_le_bytes().to_vec()), bytes)?;
         Ok(())
+    }
+
+    /// Saves `event` as an `EVENT` record in the commit's write to `data`, numbered from
+    /// `LAST_EVENT`, and answers its number. Both are charged as staged records, the event's
+    /// bytes before they are made; they are packed when that saves room.
+    pub(crate) fn put_event(&mut self, event: &super::Fields<'_>) -> Result<u64> {
+        let len = super::events::encoded_len(event);
+        let base = self.base.number(disk::LAST_EVENT)?;
+        let number = self.numbers.get(&disk::LAST_EVENT).copied().unwrap_or(base) + 1;
+        self.put_number(disk::LAST_EVENT, number)?;
+        let key = Key([&[disk::EVENT][..], &number.to_be_bytes()].concat());
+        let charge = STAGED_BYTES + 2 * key.0.len() as u64 + len as u64;
+        self.write_room(charge)?;
+        let mut bytes = Vec::with_capacity(len);
+        super::events::encode(event, &mut bytes).expect("it is charged");
+        let room = super::events::pack(&mut bytes, &mut self.reserved);
+        let staged = self.stage_record(key, Some(bytes), charge);
+        self.reserved.shrink(room);
+        staged.map(|()| number)
     }
 
     /// Stages the record under `key`: the `length` bytes that `fill` writes, charged before

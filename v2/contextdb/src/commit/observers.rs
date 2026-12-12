@@ -16,42 +16,6 @@ impl Drop for Host {
     }
 }
 
-/// A durable commit's summary. Receivers retain its memory charge until the event is dropped.
-/// Its private lease keeps queued bytes charged; instances come from subscriptions.
-#[derive(Clone)]
-pub struct CommitEvent {
-    pub source: CommitSource,
-    pub lsn: TxId,
-    pub row_count: usize,
-    tables_changed: Option<Arc<(Box<[String]>, Lease)>>,
-}
-impl CommitEvent {
-    /// The names of the tables the commit changed, in name order.
-    pub fn tables_changed(&self) -> &[String] {
-        self.tables_changed.as_ref().map_or(&[][..], |t| &*t.0)
-    }
-}
-impl std::fmt::Debug for CommitEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CommitEvent")
-            .field("source", &self.source)
-            .field("lsn", &self.lsn)
-            .field("tables_changed", &self.tables_changed())
-            .field("row_count", &self.row_count)
-            .finish()
-    }
-}
-impl PartialEq for CommitEvent {
-    fn eq(&self, other: &Self) -> bool {
-        (self.source, self.lsn, self.tables_changed(), self.row_count)
-            == (
-                other.source,
-                other.lsn,
-                other.tables_changed(),
-                other.row_count,
-            )
-    }
-}
 /// The open subscriptions, and how many notices were sent to them and dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionMetrics {
@@ -105,49 +69,16 @@ impl Open {
         }));
         result
     }
-    pub(crate) fn confirmed(
-        &self,
-        changes: &ChangeSet,
-        source: CommitSource,
-        event: Option<CommitEvent>,
-    ) {
+    pub(crate) fn confirmed(&self, changes: &ChangeSet, source: CommitSource, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.host(|plugin| plugin.post_commit(changes, source))
         }));
-        if let Some(event) = event {
-            let (subscribers, sent, dropped) = &mut *locked(&self.subscribers.0);
-            subscribers.retain(|(tx, _)| {
-                let result = tx.try_send(event.clone());
-                *sent += u64::from(result.is_ok());
-                *dropped += u64::from(matches!(result, Err(TrySendError::Full(_))));
-                !matches!(result, Err(TrySendError::Disconnected(_)))
-            });
-        }
-    }
-    pub(crate) fn summary(
-        &self,
-        changes: &mut ChangeSet,
-        catalog: &Catalog,
-        source: CommitSource,
-    ) -> Option<CommitEvent> {
-        if locked(&self.subscribers.0).0.is_empty() {
-            return None;
-        }
-        let mut tables_changed = std::collections::BTreeSet::new();
-        let mut row_count = 0;
-        for (id, count) in changes.changed_tables() {
-            row_count += count as usize;
-            if let Some(table) = catalog.by_id(id) {
-                tables_changed.insert(table.name.clone());
-            }
-        }
-        let names: Box<[String]> = tables_changed.into_iter().collect();
-        let held = changes.summary_charge(names.len() as u64);
-        Some(CommitEvent {
-            source,
-            lsn: TxId(0),
-            row_count,
-            tables_changed: held.map(|held| Arc::new((names, held))),
-        })
+        let (subscribers, sent, dropped) = &mut *locked(&self.subscribers.0);
+        subscribers.retain(|(tx, _)| {
+            let result = tx.try_send(event.clone());
+            *sent += u64::from(result.is_ok());
+            *dropped += u64::from(matches!(result, Err(TrySendError::Full(_))));
+            !matches!(result, Err(TrySendError::Disconnected(_)))
+        });
     }
 }

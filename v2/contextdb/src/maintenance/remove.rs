@@ -133,7 +133,7 @@ fn expire(
     let s = staged.work();
     let (done, deferred) =
         stage::expire_keys(name, &keys, s.catalog, s.quota, s.changes, s.partitions)?;
-    staged.commit()?;
+    staged.commit(crate::commit::CommitKind::Bookkeeping)?;
     // The walk goes on from a batch only once it has committed; a failed one is walked again.
     match place.filter(|_| more) {
         Some(place) => locked(&state.expiry).insert(id, place),
@@ -154,7 +154,7 @@ fn owed(open: &Open, report: &mut MaintenanceReport) -> Result<(bool, bool)> {
     }
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Reclaim::default()));
     staged.work().changes.reclaim = Some(asked.clone());
-    staged.commit()?;
+    staged.commit(crate::commit::CommitKind::Bookkeeping)?;
     let asked = std::mem::take(&mut *locked(&asked));
     add(&mut report.removed_records, asked.removed);
     add(&mut report.versions_removed, asked.versions);

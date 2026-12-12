@@ -1684,3 +1684,301 @@ fn a_damaged_row_in_work_is_refused_and_never_read_on() {
         );
     }
 }
+
+/// An event with every field a commit's event can carry, and each kind of value its detail holds.
+fn every_field() -> crate::types::Event {
+    use crate::types::{Actor, Event, EventKind, Moment};
+    Event {
+        id: "9".into(),
+        at: -5,
+        moment: Some(Moment::BeforeCommit),
+        kind: EventKind::Commit,
+        action: "commit".into(),
+        name: Some("orders".into()),
+        actor: Actor::Sync,
+        source: None,
+        origin: None,
+        commit: Some(TxId(u64::MAX)),
+        ok: false,
+        error: Some("ForeignKeyViolation".into()),
+        cause: None,
+        depth: 0,
+        detail: vec![
+            ("rows".into(), Value::Int64(-1)),
+            ("statement".into(), text("SELECT ? FROM orders")),
+            (
+                "tables".into(),
+                Value::Json(serde_json::json!(["orders", {"a": [1]}])),
+            ),
+        ],
+    }
+}
+
+/// Writes `event` from the fields it lends, and answers the length `encoded_len` gave for it.
+fn encode(event: &crate::types::Event, out: &mut Vec<u8>) -> usize {
+    use super::events::{Field, Fields};
+    let json = event.detail.iter().map(|(_, value)| match value {
+        Value::Json(json) => json.to_string(),
+        _ => String::new(),
+    });
+    let json = json.collect::<Vec<_>>();
+    let detail = event.detail.iter().zip(&json).map(|((key, value), json)| {
+        let field = match value {
+            Value::Int64(n) => Field::Int(*n),
+            Value::Text(text) => Field::Text(text),
+            _ => Field::Json(json),
+        };
+        (key.as_str(), field)
+    });
+    let detail = detail.collect::<Vec<_>>();
+    let fields = Fields {
+        kind: event.kind,
+        action: &event.action,
+        name: event.name.as_deref(),
+        at: event.at,
+        moment: event.moment,
+        actor: event.actor,
+        commit: event.commit,
+        error: event.error.as_deref(),
+        detail: &detail,
+    };
+    super::events::encode(&fields, out).expect("written");
+    super::events::encoded_len(&fields)
+}
+
+#[test]
+fn an_event_is_read_back_by_its_number_as_it_was_written_packed_or_not() {
+    use crate::types::{Actor, EventKind, Moment};
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut lease = quota.lease(0, "event").expect("a lease");
+    let mut event = every_field();
+    let mut bytes = Vec::new();
+    assert_eq!(encode(&event, &mut bytes), bytes.len());
+    let read = super::events::decode(9, &bytes, &mut lease).unwrap();
+    assert_eq!(read.as_ref(), Some(&event));
+    // Every kind, actor and moment reads back as written, and so does an event with none of
+    // the fields it may leave out.
+    (event.name, event.commit, event.error, event.ok) = (None, None, None, true);
+    for (kind, actor) in EventKind::ALL
+        .into_iter()
+        .zip(Actor::ALL.into_iter().cycle())
+    {
+        for moment in [None, Some(Moment::BeforeCommit), Some(Moment::AfterCommit)] {
+            (event.kind, event.actor, event.moment) = (kind, actor, moment);
+            bytes.clear();
+            encode(&event, &mut bytes);
+            let read = super::events::decode(9, &bytes, &mut lease).unwrap();
+            assert_eq!(read.as_ref(), Some(&event));
+        }
+    }
+    // An event's bytes after its head are packed when that saves room, and read the same.
+    let statement = text(&"SELECT ? FROM orders WHERE id = ? ".repeat(40));
+    event.detail.push(("statement".into(), statement));
+    bytes.clear();
+    encode(&event, &mut bytes);
+    let mut packed = bytes.clone();
+    let room = super::events::pack(&mut packed, &mut lease);
+    lease.shrink(room);
+    assert!(
+        packed.len() < bytes.len() / 2,
+        "{} of {}",
+        packed.len(),
+        bytes.len()
+    );
+    let held = lease.bytes();
+    let read = super::events::decode(9, &packed, &mut lease).unwrap();
+    assert_eq!(read, Some(event));
+    assert!(lease.bytes() > held, "what it reads back stays charged");
+}
+
+#[test]
+fn bytes_no_event_was_are_none_and_memory_refused_is_a_refusal() {
+    let event = every_field();
+    let mut bytes = Vec::new();
+    encode(&event, &mut bytes);
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut lease = quota.lease(0, "event").expect("a lease");
+    let mut versioned = bytes.clone();
+    versioned[0] = 3;
+    let mut kind = bytes.clone();
+    kind[1] = 9;
+    let longer = [bytes.as_slice(), &[0]].concat();
+    for damaged in [
+        &bytes[..10],
+        &bytes[..bytes.len() - 1],
+        &versioned,
+        &kind,
+        &longer,
+    ] {
+        let read = super::events::decode(1, damaged, &mut lease);
+        assert_eq!(read.unwrap(), None, "bytes no event was written as");
+    }
+    // A detail larger than the memory left is refused for memory, before it is made.
+    let mut large = every_field();
+    large.detail = vec![("statement".into(), text(&"x".repeat(4 << 20)))];
+    bytes.clear();
+    encode(&large, &mut bytes);
+    // Room for 1 MiB above the quota's own cushion: the detail's 4 MiB do not fit.
+    let small = Quota::new(Ceiling::Bytes(2 << 20)).expect("a quota");
+    let mut lease = small.lease(0, "event").expect("a lease");
+    let refused = super::events::decode(1, &bytes, &mut lease);
+    assert!(
+        matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    // A packed event that unpacks past the memory left is refused before it is unpacked, and
+    // packed bytes whose block is damaged are none.
+    large.detail = vec![("statement".into(), text(&"x".repeat(1 << 19)))];
+    bytes.clear();
+    encode(&large, &mut bytes);
+    let mut free = quota.lease(0, "pack").expect("a lease");
+    let room = super::events::pack(&mut bytes, &mut free);
+    free.shrink(room);
+    let tight = Quota::new(Ceiling::Bytes(1 << 20)).expect("a quota");
+    let mut lease = tight.lease(0, "event").expect("a lease");
+    let refused = super::events::decode(1, &bytes, &mut lease);
+    assert!(
+        matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(lease.bytes(), 0, "nothing was unpacked");
+    let mut lease = quota.lease(0, "event").expect("a lease");
+    let cut = &bytes[..bytes.len() - 1];
+    assert_eq!(super::events::decode(1, cut, &mut lease).unwrap(), None);
+}
+
+#[test]
+fn a_cut_event_whose_detail_count_says_more_than_its_bytes_hold_is_none_under_a_tight_lease() {
+    // A record cut after its detail count holds no entry, whatever the count says: its bytes are
+    // damage, read as none, never a refusal for the memory of entries that are not there.
+    let mut event = every_field();
+    event.detail.clear();
+    let mut bytes = Vec::new();
+    encode(&event, &mut bytes);
+    let at = bytes.len() - 2;
+    assert_eq!(
+        bytes[at..],
+        [0, 0],
+        "an event with no detail ends in its count"
+    );
+    bytes[at..].copy_from_slice(&u16::MAX.to_le_bytes());
+    // Room for 1 MiB above the quota's own cushion: 65,535 entries' room would not fit.
+    let tight = Quota::new(Ceiling::Bytes(2 << 20)).expect("a quota");
+    let mut lease = tight.lease(0, "event").expect("a lease");
+    let read = super::events::decode(1, &bytes, &mut lease);
+    assert!(
+        matches!(read, Ok(None)),
+        "a count past the bytes left is damage: {read:?}"
+    );
+}
+
+// ---- saved events: the run kept, its bill, and what gives way ----
+
+/// Commits `count` saved events of `len` scattered letters each, and with them retires the
+/// oldest from before them until those kept take `keep` bytes or `keys` have gone; answers the
+/// oldest kept, the newest and their bytes after the commit. `through` writes it through its
+/// own open storage transaction, as a long write is.
+fn save_and_retire(
+    (store, quota): &(Store, Quota),
+    (count, len): (usize, usize),
+    (keep, keys): (u64, u64),
+    through: bool,
+) -> (u64, u64, u64) {
+    use super::events::{Field, Fields};
+    use crate::types::{Actor, EventKind};
+    let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
+    if through {
+        store.through(&mut changes);
+    }
+    let body = scattered(len);
+    let detail = [("body", Field::Text(&body))];
+    let event = Fields {
+        kind: EventKind::Commit,
+        action: "commit",
+        name: None,
+        at: 0,
+        moment: None,
+        actor: Actor::User,
+        commit: None,
+        error: None,
+        detail: &detail,
+    };
+    for _ in 0..count {
+        changes.put_event(&event).expect("stage an event");
+    }
+    changes
+        .stage_event_retirement(keep, keys, u64::MAX)
+        .expect("retire");
+    store.commit(changes).expect("commit");
+    store
+        .view()
+        .expect("a view")
+        .saved_events()
+        .expect("the counts")
+}
+
+/// The numbers of the saved events the newest moment keeps, in order, and the bytes they are
+/// counted as: 9 for each key and the stored value.
+fn kept_events(store: &Store) -> (Vec<u64>, u64) {
+    let (mut ids, mut bytes) = (Vec::new(), 0);
+    let view = store.view().expect("a view");
+    let mut each = |id, value: &[u8]| {
+        ids.push(id);
+        bytes += 9 + value.len() as u64;
+        Ok(true)
+    };
+    view.events(.., false, &mut each).expect("the saved events");
+    (ids, bytes)
+}
+
+#[test]
+fn saved_events_give_way_oldest_first_to_their_cap_never_a_commits_own_and_with_no_drift() {
+    let held = opened(&fresh_folder("event-retention"));
+    let cap = 16 * 1024;
+    // Commits of 65 events each cross the cap again and again; after each, the events kept are
+    // one run up to the newest, counted to the byte, and under the cap.
+    for round in 1..=12 {
+        let (oldest, newest, bytes) = save_and_retire(&held, (65, 40), (cap, u64::MAX), false);
+        assert_eq!(
+            newest,
+            65 * round,
+            "the newest number counts every event saved"
+        );
+        let (ids, counted) = kept_events(&held.0);
+        assert_eq!(ids, (oldest..=newest).collect::<Vec<_>>(), "round {round}");
+        assert_eq!(counted, bytes, "round {round}: the bill is the bytes kept");
+        assert!(bytes <= cap, "round {round}: {bytes} bytes kept");
+    }
+    assert!(held.0.view().unwrap().saved_events().unwrap().0 > 65 * 9);
+    // An event larger than the cap is kept whole, every older one retired, and the next commit
+    // retires it.
+    let (oldest, big, bytes) = save_and_retire(&held, (1, 20_000), (cap, u64::MAX), false);
+    assert!(oldest == big && bytes > cap, "{oldest} {big} {bytes}");
+    let (oldest, _, bytes) = save_and_retire(&held, (1, 40), (cap, u64::MAX), false);
+    assert!(oldest > big && bytes <= cap, "{oldest} {bytes}");
+    // A batch retires at most its keys.
+    let (before, _) = kept_events(&held.0);
+    let (oldest, ..) = save_and_retire(&held, (0, 0), (0, 1), false);
+    assert_eq!(
+        oldest,
+        before[0] + 1,
+        "one batch of one key retires the oldest alone"
+    );
+    // With every event retired the newest number stays, the oldest is one past it and nothing is
+    // counted; the next event begins the run again under the next number.
+    let (oldest, newest, bytes) = save_and_retire(&held, (0, 0), (0, u64::MAX), false);
+    assert_eq!((oldest, bytes), (newest + 1, 0));
+    assert_eq!(kept_events(&held.0), (Vec::new(), 0));
+    let (oldest, again, _) = save_and_retire(&held, (1, 40), (0, u64::MAX), false);
+    assert_eq!((oldest, again), (newest + 1, newest + 1));
+}
+
+#[test]
+fn a_write_through_retires_more_than_one_batch_inside_its_own_storage_transaction() {
+    let held = opened(&fresh_folder("event-retention-through"));
+    let (_, newest, _) = save_and_retire(&held, (200, 40), (u64::MAX, u64::MAX), false);
+    // Its one event is larger than the cap, so all 200 older ones give way in its commit.
+    let (oldest, last, bytes) = save_and_retire(&held, (1, 30_000), (16 * 1024, u64::MAX), true);
+    assert_eq!((oldest, last), (newest + 1, newest + 1));
+    assert_eq!(kept_events(&held.0), (vec![last], bytes));
+}

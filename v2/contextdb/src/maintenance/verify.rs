@@ -43,6 +43,8 @@ pub(crate) fn verify(
         }
     }
     let mut rows = vec![0u64; tables.len()];
+    // The saved events met, in key order: the first and the last, and their bytes.
+    let mut events: (Option<u64>, Option<u64>, u64) = (None, None, 0);
     let mut cover = quota.peak_lease("verify row")?;
     view.records(quota, |record, bytes| {
         let missing = || view.damaged("a record has no declared owner");
@@ -125,6 +127,18 @@ pub(crate) fn verify(
                 crate::events::read_audit(value)
                     .ok_or_else(|| view.damaged("an invalid audit record"))?;
             }
+            Record::Event(number, value) => {
+                let event = crate::store::decode_event(number, value, &mut loaded);
+                event?.ok_or_else(|| view.damaged("an invalid event record"))?;
+                if events.1.is_some_and(|last| number != last + 1) {
+                    return Err(view.damaged("a saved event is missing"));
+                }
+                events.0.get_or_insert(number);
+                (events.1, events.2) = (
+                    Some(number),
+                    events.2 + crate::store::EVENT_KEY_BYTES + value.len() as u64,
+                );
+            }
             Record::Schedule(name, _) => {
                 if !catalog.events.contains_key(&(Kind::Schedule, name.into())) {
                     return Err(view.damaged(&format!("undeclared schedule cursor '{name}'")));
@@ -147,6 +161,16 @@ pub(crate) fn verify(
         }
         Ok(())
     })?;
+    // Kept events run from the oldest to the newest, their bytes the bill; none kept, either
+    // none was ever saved or every one is retired.
+    let (oldest, last, bytes) = view.saved_events()?;
+    let sound = match events {
+        (Some(first), Some(newest), met) => (first, newest, met) == (oldest, last, bytes),
+        _ => bytes == 0 && ((oldest, last) == (0, 0) || last > 0 && oldest == last + 1),
+    };
+    if !sound {
+        return Err(view.damaged("the saved events disagree with their counts"));
+    }
     for (at, table) in tables.iter().enumerate() {
         if rows[at] != view.count(table.id)? {
             let name = &table.name;

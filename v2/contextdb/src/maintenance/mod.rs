@@ -15,8 +15,10 @@ pub(crate) use verify::verify;
 use crate::settings::{CompactionInterval, CompactionStart, CompactionStop, Setting};
 use std::ops::Bound::{Excluded, Included};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use crate::commit::CommitKind::{Bookkeeping, User};
 use crate::commit::{Open, running};
 use crate::events::{during_sink_call, identity, key, load_body};
 use crate::query::Visible;
@@ -39,6 +41,9 @@ pub(crate) struct State {
     pub(crate) expiry: Mutex<Expiry>,
     /// The number the trigger history's prune goes on from.
     pub(crate) audit_swept: Mutex<u64>,
+    /// Whether, with no disk limit, a commit of nothing was made for a refused step and no step
+    /// has moved a page since: one per pass end, and one more after each open.
+    pub(crate) released: AtomicBool,
 }
 
 /// The most vectors one cycle seals.
@@ -168,7 +173,7 @@ fn stages(
                 Err(other) => return Err(other),
             };
             let (staging, base) = (!staged.changes.is_empty(), staged.changes.first().commit());
-            match staged.commit() {
+            match staged.commit(Bookkeeping) {
                 Err(e @ (Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })) => {
                     full.extend(stamp(base, item, &e)?)
                 }
@@ -196,7 +201,7 @@ fn stages(
                 };
                 let staging = !staged.changes.is_empty();
                 let base = staged.changes.first().commit();
-                match staged.commit() {
+                match staged.commit(Bookkeeping) {
                     Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) if !alone => {
                         alone = true;
                         continue;
@@ -285,7 +290,9 @@ fn stalls(
 /// commit releases a page that can open a lower place, as the store records across a reopen.
 /// A step refused for room that had chosen a page owes the next poll's attempt the next page
 /// alone, kept in the folder's `space` file under the release mark; one that had chosen none is
-/// not tried again unasked while the mark stands.
+/// not tried again unasked while the mark stands. With no disk limit, a step refused while the
+/// pages the last commit freed wait is followed by one commit of nothing, so the pass goes on
+/// into them, once until a step moves a page.
 pub(crate) fn compact(
     open: &Open,
     state: &State,
@@ -307,7 +314,7 @@ pub(crate) fn compact(
     let (_, bytes, limit) = open.store.recovery_state()?;
     let forced = asked || limit.saturating_sub(bytes) < 4096;
     // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
-    // the file: nothing is left to move, which is no disk refusal and owes no smaller move.
+    // the file, which is no disk refusal and owes no smaller move.
     let unlimited = limit == u64::MAX;
     let refused = |report: &mut MaintenanceReport, readers: bool| match readers {
         true => report.compaction_waiting_on = Some(WaitingOn::Readers),
@@ -364,6 +371,20 @@ pub(crate) fn compact(
     let (step, selected, read) = open.store.compaction_step(stop, k);
     // The newest view is read again, so it holds no page the step let go.
     locked(&open.newest).view = None;
+    // With no disk limit the pages the last commit freed come back only after another commit:
+    // a step refused while some wait gets one commit of nothing and runs again, once until a
+    // step moves a page. Refused again before one does, nothing is left to move.
+    let room = matches!(
+        step,
+        Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })
+    );
+    let released = state.released.load(Relaxed);
+    if room && unlimited && selected && freed > 0 && !released && !open.store.readers_hold() {
+        open.store.release()?;
+        state.released.store(true, Relaxed);
+        (report.compaction_advanced, report.compaction_pages_read) = (Some(true), Some(read));
+        return Ok(true);
+    }
     drop(held);
     let step = match step {
         Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
@@ -380,6 +401,9 @@ pub(crate) fn compact(
     };
     open.store
         .remember(|space| space.retry = Default::default());
+    if step.moved > 0 {
+        state.released.store(false, Relaxed);
+    }
     let readers = open.store.readers_hold();
     report.compaction_waiting_on = readers.then_some(WaitingOn::Readers);
     report.compacted_pages = Some(step.moved);
@@ -456,7 +480,7 @@ fn settle(
                 Ok(replacement)
             })?;
     }
-    staged.commit()?;
+    staged.commit(Bookkeeping)?;
     let Some((_, (sink, success, terminal, retried, fresh))) = previous else {
         return Ok(false);
     };
@@ -637,14 +661,18 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 catch_unwind(AssertUnwindSafe(|| callback(save)))
                     .unwrap_or_else(|_| Err(Error::PlanError("schedule callback panicked".into())))
             });
-            let result = result.and_then(|()| staged.commit());
+            // A callback that wrote rows makes its commit a user's; one that only moved the
+            // schedule's due time is the engine's own.
+            let wrote = staged.changes.changed_tables().next().is_some();
+            let kind = if wrote { User } else { Bookkeeping };
+            let result = result.and_then(|()| staged.commit(kind));
             if let Err(error) = result {
                 let mut settlement = open.turn()?.begin()?;
                 if settlement.catalog.schedules.get(name) == Some(&due) {
                     let mut catalog = settlement.catalog.next(&settlement.quota)?;
                     catalog.advance_schedule(name, next, settlement.work().changes)?;
                     *settlement.work().catalog = Arc::new(catalog);
-                    settlement.commit()?;
+                    settlement.commit(Bookkeeping)?;
                 }
                 failure.get_or_insert(error);
             }

@@ -40,6 +40,8 @@ const COMPRESSED: u8 = 0x80;
 /// stored bytes and its real bytes together for a moment, so this keeps that extra under 1 MiB
 /// and a longer value reads holding no more than its own bytes.
 const COMPRESS_TO: usize = 1 << 20;
+/// The fewest bytes a record, or a saved event after its head, is compressed from.
+pub(super) const PACK_FROM: usize = 256;
 
 const NULL: u8 = 0;
 const BOOL: u8 = 1;
@@ -179,7 +181,7 @@ pub(super) fn compress(record: &mut Vec<u8>, lease: &mut Lease) -> u64 {
 
 /// Puts a row's record of 256 bytes or more in its stored form, when that saves an eighth.
 pub(super) fn pack(row: &mut Vec<u8>, lease: &mut Lease) -> u64 {
-    if row.len() < 256 {
+    if row.len() < PACK_FROM {
         return 0;
     }
     let front = [&[PACKED][..], &(row.len() as u32).to_le_bytes()].concat();
@@ -190,7 +192,7 @@ pub(super) fn pack(row: &mut Vec<u8>, lease: &mut Lease) -> u64 {
 /// are at most 1 MiB and that saves an eighth of them. The compressor's buffer (1.1 times them
 /// and 20 bytes) is asked of `lease` first and returned, to give back once the record is
 /// written; without room for it the record stays plain: compression never refuses a commit.
-fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], lease: &mut Lease) -> u64 {
+pub(super) fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], lease: &mut Lease) -> u64 {
     let len = record.len() - from;
     let room = get_maximum_output_size(len);
     if len > COMPRESS_TO || lease.grow(room as u64).is_err() {
@@ -267,8 +269,12 @@ pub(crate) fn value_len(value: &Value) -> usize {
     put_value(&mut count, value);
     count.0
 }
-pub(crate) fn put_text(out: &mut Vec<u8>, text: &str) {
+pub(crate) fn put_text(out: &mut impl Write, text: &str) {
     put_long(out, TEXT, text.as_bytes());
+}
+/// Writes JSON `text` as [`put_value`] writes the JSON value it is.
+pub(crate) fn put_json(out: &mut impl Write, text: &str) {
+    put_long(out, JSON, text.as_bytes());
 }
 
 fn put(out: &mut impl Write, tag: u8, bytes: &[u8]) {
@@ -291,12 +297,22 @@ pub(super) fn plain<'a>(
         return Ok(row.into());
     };
     let len = u64::from(u32::from_le_bytes(*len));
-    if !(256..=COMPRESS_TO as u64).contains(&len) {
-        return Err(unsound());
-    }
-    Ok(unpack(&[], block, len, |bytes| cover.cover(bytes))?
+    Ok(unsqueeze(block, len, |bytes| cover.cover(bytes))?
         .ok_or_else(unsound)?
         .into())
+}
+
+/// The `len` bytes, 256 to 1 MiB, that one block [`squeeze`] wrote decodes to, or `None`; `grow`
+/// is asked for them before they are made.
+pub(super) fn unsqueeze(
+    block: &[u8],
+    len: u64,
+    grow: impl FnOnce(u64) -> types::Result<()>,
+) -> types::Result<Option<Vec<u8>>> {
+    if !(PACK_FROM as u64..=COMPRESS_TO as u64).contains(&len) {
+        return Ok(None);
+    }
+    unpack(&[], block, len, grow)
 }
 
 /// Reads cells only after their lengths, tags and payloads have been checked.

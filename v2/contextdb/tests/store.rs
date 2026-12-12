@@ -932,3 +932,60 @@ fn a_damaged_format_line_is_refused_as_damage_unless_the_other_line_is_sound() {
         assert!(after == data, "{name}: data is left as it was");
     }
 }
+
+#[test]
+fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is_the_next() {
+    // The commit number a user sees counts commits of work. With no disk limit, a compaction
+    // step refused while the pages the last commit freed wait is followed by one commit of
+    // nothing so the pass goes on into them; that commit is the tidy-up's, so the number stays
+    // where it was, through a reopen, and the user's next commit is the next number.
+    let folder = support::folder("compaction-keeps-the-number");
+    let db = support::open(&folder);
+    run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let tx = db.transaction().unwrap();
+    for id in 1..=2000 {
+        let row = params! { "id" => id, "body" => "x".repeat(6000) };
+        tx.execute("INSERT INTO notes VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    // A clean close gives back the free pages at the end of the file, so the pages the delete
+    // frees are the only room below the end, and they wait for the next commit.
+    support::close(db);
+    let db = support::open(&folder);
+    run(&db, "DELETE FROM notes WHERE id < 3");
+    let before = support::watermark(&db);
+    for step in 0.. {
+        assert!(step < 64, "the pass ends");
+        let report = db.compact_now().unwrap();
+        assert_eq!(
+            support::watermark(&db),
+            before,
+            "compaction step {step} moved the commit number: {report:?}"
+        );
+        if report.work_remaining == Some(false) {
+            break;
+        }
+    }
+    support::close(db);
+    let db = support::open(&folder);
+    assert_eq!(
+        support::watermark(&db),
+        before,
+        "the reopened store has the commit number of its last commit of work"
+    );
+    run(&db, "INSERT INTO notes VALUES (1, 'again')");
+    let next = support::watermark(&db);
+    assert_eq!(
+        next.get(),
+        before.get() + 1,
+        "the user's next commit is the next number"
+    );
+    support::close(db);
+    let db = support::open(&folder);
+    assert_eq!(support::watermark(&db), next, "and is kept");
+    support::close(db);
+}

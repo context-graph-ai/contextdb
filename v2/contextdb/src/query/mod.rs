@@ -17,6 +17,7 @@ mod for_write;
 mod graph;
 mod inspect;
 pub(crate) use inspect::Push;
+mod events;
 mod held;
 mod join;
 mod plan;
@@ -473,6 +474,7 @@ pub(crate) fn run(
         (quota, work, figures, parsing),
         work.and_then(|work| work.limits.tables.as_ref()),
         work.map(|work| work.verify),
+        (reader, params, now),
     )? {
         return Ok(shown.measured(quota, reader));
     }

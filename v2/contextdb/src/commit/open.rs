@@ -29,6 +29,17 @@ impl Staged {
 
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
 const MAX_U64_DECIMAL_DIGITS: u64 = 20;
+/// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
+/// event, which take 5 pages typically and 8 at the most.
+const ROOM_PAGES: u64 = 8;
+const GAVE_WAY: &str = "the oldest saved events gave way for the room it missed; run it again";
+
+/// What reclaiming saved events' pages for a write found: the bytes used and the limit when the
+/// write must wait for room, and whether any event was retired.
+struct Reclaimed {
+    room: Option<(u64, u64)>,
+    retired: bool,
+}
 
 impl Open {
     pub(crate) fn cancels(&self, add: u64) -> u64 {
@@ -59,6 +70,7 @@ impl Open {
             counted: 0,
             reader: query::Reader::admin(),
             memory_limit: None,
+            raise: None,
         })
     }
 
@@ -69,7 +81,8 @@ impl Open {
         let mut waited = false;
         loop {
             let held = self.turn()?;
-            let Some((current_bytes, limit_bytes)) = self.store.recovery_wait()? else {
+            let Some((current_bytes, limit_bytes)) = self.reclaim_event_pages(&held)?.room else {
+                self.drain_events_to_cap(&held, u64::MAX)?;
                 return Ok(held);
             };
             let refused = |hint| Error::DiskLimitExceeded {
@@ -120,6 +133,78 @@ impl Open {
             staged,
             self.transactions.clone(),
         ))
+    }
+
+    /// Keeps the saved events within `EVENT_LOG_MAX` before a write under the turn: retires the
+    /// oldest in commits of their own, `RETIRE_BATCH_KEYS` at a time, none newer than `last`.
+    pub(crate) fn drain_events_to_cap(&self, held: &turn::Held<'_>, last: u64) -> Result<()> {
+        while self.retire_batch(held, crate::store::EVENT_LOG_MAX, last)? {}
+        Ok(())
+    }
+
+    /// Commits the retirement of the oldest saved events, `RETIRE_BATCH_KEYS` at most, until
+    /// those kept take `keep` bytes, in a commit of its own synced so the next write takes the
+    /// pages it freed; false when they take no more than `keep` or none up to `last` is left. At
+    /// the disk limit a write may leave fewer pages free than a whole batch's commit needs, so a
+    /// batch refused for room is tried again at half its keys, down to one.
+    fn retire_batch(&self, _held: &turn::Held<'_>, keep: u64, last: u64) -> Result<bool> {
+        let (view, catalog) = self.newest()?;
+        if view.saved_events()?.2 <= keep {
+            return Ok(false);
+        }
+        let mut keys = crate::store::RETIRE_BATCH_KEYS;
+        let commit = loop {
+            let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
+            if !changes.stage_event_retirement(keep, keys, last)? {
+                return Ok(false);
+            }
+            match self.store.commit(&mut changes) {
+                Err(Error::DiskLimitExceeded { .. }) if keys > 1 => keys /= 2,
+                done => break done?,
+            }
+        };
+        self.adopt(commit, catalog, Default::default());
+        Ok(true)
+    }
+
+    /// Keeps room for a write at a disk limit, under the turn: while fewer pages are free than
+    /// `ROOM_PAGES` or what the store's own refusal showed is owed, retires the oldest saved
+    /// events a batch at a time, until no event is left or a reader holds what they free. What
+    /// was owed is paid once that room is reached or no event is left.
+    fn reclaim_event_pages(&self, held: &turn::Held<'_>) -> Result<Reclaimed> {
+        let (need, mut retired) = (self.owed.load(Relaxed).max(ROOM_PAGES), false);
+        loop {
+            let (room, short) = self.store.recovery_wait(need)?;
+            if short && self.store.readers_hold() {
+                return Ok(Reclaimed { room, retired });
+            }
+            if !short || !self.retire_batch(held, 0, u64::MAX)? {
+                self.owed.store(0, Relaxed);
+                return Ok(Reclaimed { room, retired });
+            }
+            retired = true;
+        }
+    }
+
+    /// Gives a write the store refused for room the pages it missed, once its set is gone: they
+    /// are owed, and the oldest saved events give way for them at once. A hook's, a reader's, a
+    /// raise's or a never-fitting refusal owes nothing.
+    pub(crate) fn reclaim_after_refusal(
+        &self,
+        held: &turn::Held<'_>,
+        short: u64,
+        mut error: Error,
+    ) -> Result<Error> {
+        if let Error::DiskLimitExceeded { hint, .. } = &mut error
+            && short > 0
+            && ![crate::store::READERS, turn::RAISE_REFUSED].contains(hint)
+        {
+            self.owed.fetch_max(ROOM_PAGES + short, Relaxed);
+            if self.reclaim_event_pages(held)?.retired {
+                *hint = GAVE_WAY;
+            }
+        }
+        Ok(error)
     }
 
     /// The next transaction's number: one past every number given out and every commit.
@@ -417,7 +502,17 @@ impl Open {
         n: Declared,
         answers: bool,
     ) -> Result<Option<(u64, u64)>> {
-        let mut staged = self.turn()?.begin()?;
+        let held = self.turn()?;
+        // A raise, which may be what gives a full store room, drains a backlog once saved; any
+        // other setting, a lower disk limit too, drains it before it commits.
+        let raise = (at == DiskLimit)
+            .then(|| crate::settings::disk_ceiling(n))
+            .filter(|next| *next > *locked(&self.disk));
+        if raise.is_none() {
+            self.drain_events_to_cap(&held, u64::MAX)?;
+            self.reclaim_event_pages(&held)?;
+        }
+        let mut staged = held.begin()?;
         crate::settings::check(
             at,
             n,
@@ -429,10 +524,11 @@ impl Open {
             staged.1.memory_limit = Some(next);
         }
         staged.1.changes.put_setting(at as usize, n)?;
+        staged.1.raise = raise;
         let reply = if at == DiskLimit && answers {
             staged.commit_measured()?
         } else {
-            staged.commit()?;
+            staged.commit(CommitKind::User)?;
             None
         };
         if at == StatementStatisticsLimit {
@@ -447,8 +543,7 @@ impl Open {
     }
 
     /// Before the commit of a changed memory limit: refuses a limit this session cannot run
-    /// under. It changes nothing. The event pass moves this to a system adapter that runs
-    /// before commit.
+    /// under. It changes nothing.
     fn memory_limit_before_commit(&self, next: Ceiling) -> Result<()> {
         let over = |c: &u64| next.bytes().is_none_or(|l| l > *c);
         if let Some(ceiling) = self.started_under.filter(over) {
@@ -461,13 +556,11 @@ impl Open {
     }
 
     /// After the commit of a changed memory limit: puts the committed limit in force.
-    /// The event pass moves this to a system adapter that runs after commit.
     pub(super) fn memory_limit_after_commit(&self, next: Ceiling) {
         self.quota.commit_ceiling(next);
     }
 
     /// After the commit of a changed disk limit: puts the committed limit in force.
-    /// The event pass moves this to a system adapter that runs after commit.
     pub(super) fn disk_limit_after_commit(&self, next: Ceiling) {
         self.store.set_disk_ceiling(next);
         *locked(&self.disk) = next;

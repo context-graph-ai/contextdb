@@ -22,10 +22,12 @@ impl Store {
         (self.data.recovery_state()).map_err(|e| failure::failed(&self.held.folder, "recovery", e))
     }
 
-    /// Whether a write must wait for room, asked under the writer's turn, so nothing else of
-    /// this process grows `data`: the folder is counted again first when its count is not the
-    /// length of `data`, and the storage library's limit taken from it.
-    pub(crate) fn recovery_wait(&self) -> Result<Option<(u64, u64)>> {
+    /// Whether a write must wait for room, and whether it has fewer than `pages` pages to take,
+    /// asked under the writer's turn, so nothing else of this process grows `data`: the folder
+    /// is counted again first when its count is not the length of `data`, and the storage
+    /// library's limit taken from it. Its pages are the growth left under the limit, the free
+    /// pages and those earlier commits freed that no reader holds; none is short in recovery.
+    pub(crate) fn recovery_wait(&self, pages: u64) -> Result<(Option<(u64, u64)>, bool)> {
         self.recount();
         self.fit();
         let (finding, bytes, limit) = self.recovery_state()?;
@@ -35,13 +37,16 @@ impl Store {
         } else {
             0
         };
-        if limit.saturating_sub(reserve).saturating_sub(bytes) >= RECOVERY_FREE_MIN {
-            return Ok(None);
+        let room = limit.saturating_sub(reserve).saturating_sub(bytes);
+        if room >= RECOVERY_FREE_MIN.max(pages * super::PAGE_BYTES) {
+            return Ok((None, false));
         }
         // A write first releases freed pages no reader holds, probing up to 16 pages for them.
         let (free, _, waiting, ..) =
             self.compaction(|t| Ok(t.compaction_space(&mut { RECOVERY_PROBE_PAGES })?))?;
-        Ok((finding.is_some() || free + waiting == 0).then_some((bytes, limit)))
+        let wait = room < RECOVERY_FREE_MIN && (finding.is_some() || free + waiting == 0);
+        let short = finding.is_none() && room / super::PAGE_BYTES + free + waiting < pages;
+        Ok((wait.then_some((bytes, limit)), short))
     }
 
     /// Puts a disk limit in force: on the folder's page, for every program that grows the

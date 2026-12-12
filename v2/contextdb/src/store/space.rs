@@ -16,6 +16,12 @@ use crate::types::Result;
 /// for each page address the release before it stages.
 pub(crate) const COMPACTION_ROOM: u64 = 256 * 256 + redb::RELEASE_PAGES as u64 * 8;
 
+/// Whether one look at `data` finds a live reader holding back freed pages; false when it cannot.
+pub(super) fn readers_hold(data: &redb::Database) -> bool {
+    let look = || -> Stored<bool> { Ok(data.begin_write()?.readers_hold_freed_pages()?) };
+    look().unwrap_or(false)
+}
+
 /// What one compaction step did: pages read, moved and written, and whether the pass ended.
 pub(crate) struct Compacted {
     pub(crate) read: u64,
@@ -203,8 +209,16 @@ impl Store {
 
     /// Whether one look finds a live reader holding back freed pages; false when it cannot.
     pub(crate) fn readers_hold(&self) -> bool {
-        self.compaction(|t| Ok(t.readers_hold_freed_pages()?))
-            .unwrap_or(false)
+        self.fit();
+        readers_hold(&self.data)
+    }
+
+    /// With no disk limit, a commit of nothing under the turn, so a later transaction takes the
+    /// pages the last commit freed; the commit number stays.
+    pub(crate) fn release(&self) -> Result<()> {
+        self.fit();
+        let release = super::disk::release_freed(&self.data);
+        release.map_err(|e| failure::failed(&self.held.folder, "release", e))
     }
 
     pub(crate) fn compaction_state(&self) -> Result<(u64, u64, u64, bool)> {

@@ -178,10 +178,18 @@ fn a_plug_in_hears_statements_and_commit_sources_while_a_full_subscriber_only_lo
     run(&db, "INSERT INTO notes VALUES (1)");
     let tx = db.transaction().unwrap();
     run(&tx, "INSERT INTO notes VALUES (2)");
+    // The commit also stages its own event: a kept number and a record, each staged at 320
+    // bytes, the record's key of 9 bytes twice and at most 256 bytes of event.
     let (free, slot) = (limit_bytes(&db) - used(&db), size_of::<CommitEvent>() + 64);
-    let first = db.subscribe_with_capacity((free - 128) / slot).unwrap();
+    let event = 2 * 320 + 18 + 256;
+    let first = db
+        .subscribe_with_capacity((free - 128 - event) / slot)
+        .unwrap();
     let left = limit_bytes(&db) - used(&db);
-    assert!(left < 128 + 143, "under one table's summary: {left}");
+    assert!(
+        left < 128 + 143 + event,
+        "under one table's summary and the commit's event: {left}"
+    );
     tx.commit().expect("a notice never refuses its commit");
     let notice = first.try_recv().expect("the last commit is heard");
     assert_eq!(notice.tables_changed(), ["notes"]);
@@ -202,4 +210,61 @@ fn a_plug_in_hears_statements_and_commit_sources_while_a_full_subscriber_only_lo
     run(&db, "CREATE TABLE more (id INT PRIMARY KEY)");
     let empty = hear.try_recv().map(|e| (e.lsn, e.tables_changed().len()));
     assert_eq!(empty, Ok((watermark(&db), 0)), "no row, no table named");
+}
+#[test]
+fn a_commit_summary_is_charged_before_it_is_made_and_until_its_last_copy_drops() {
+    // A table whose name JSON writes six bytes for each of its 63, more than the share the write
+    // set aside for the summary as it staged the table.
+    let name = "\u{1}".repeat(63);
+    let folder = folder("observers-summary-charged");
+    let db = open_limited(&folder, 16 << 20);
+    run(
+        &db,
+        &format!("CREATE TABLE \"{name}\" (id INT PRIMARY KEY)"),
+    );
+    let insert = |n: i64| format!("INSERT INTO \"{name}\" VALUES ({n})");
+    let tx = db.transaction().unwrap();
+    run(&tx, &insert(1));
+    let (free, slot) = (limit_bytes(&db) - used(&db), size_of::<CommitEvent>() + 64);
+    let filler = db.subscribe_with_capacity((free - 128) / slot).unwrap();
+    match tx.commit() {
+        Err(Error::MemoryLimitExceeded { operation, .. }) => assert_eq!(
+            operation, "transaction summary",
+            "the summary's memory is asked for before it is made"
+        ),
+        other => panic!("a summary that does not fit refuses its commit: {other:?}"),
+    }
+    assert_eq!(int(&db, &format!("SELECT COUNT(*) FROM \"{name}\"")), 0);
+    // The subscription above holds nearly the whole limit. Reopen so the notice has room.
+    drop(filler);
+    close(db);
+    let db = open_limited(&folder, 16 << 20);
+    let hear = db.subscribe_with_capacity(1).unwrap();
+    run(&db, &insert(2));
+    let notice = hear.try_recv().expect("the commit is heard");
+    assert_eq!(notice.tables_changed(), std::slice::from_ref(&name));
+    let json = contextdb::serde_json::to_string(&[&name]).unwrap();
+    let saved = rows(&db, "SHOW EVENTS WHERE kind = 'commit' LIMIT 1");
+    let tables = match saved[0].iter().find_map(|value| match value {
+        contextdb::Value::Json(detail) => Some(detail["tables"].clone()),
+        _ => None,
+    }) {
+        Some(tables) => tables,
+        None => panic!("the commit event has its detail: {saved:?}"),
+    };
+    assert_eq!(
+        tables.to_string(),
+        json,
+        "the event saves the notice's names"
+    );
+    let (kept, held) = (notice.clone(), used(&db));
+    drop(notice);
+    assert_eq!(used(&db), held, "a copy keeps the charge");
+    drop(kept);
+    let given = held - used(&db);
+    let made = 2 * size_of::<usize>() + size_of::<String>() + name.len() + json.len();
+    assert!(
+        given >= made,
+        "the last copy gives back the whole charge, {given} bytes, of what was made, {made}"
+    );
 }

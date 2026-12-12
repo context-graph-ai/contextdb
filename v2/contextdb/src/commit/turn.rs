@@ -2,8 +2,16 @@
 use super::*;
 use crate::events::AuditQueue;
 use crate::settings::DiskLimit;
+use crate::store::{EVENT_LOG_MAX, RETIRE_BATCH_KEYS};
 
 pub(crate) struct Turn(pub(crate) Mutex<bool>, pub(crate) std::sync::Condvar);
+/// Whether a commit is one a user's statement, transaction or callback made, which saves its
+/// events, or the engine's own bookkeeping, which saves none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitKind {
+    User,
+    Bookkeeping,
+}
 /// The turn of one open store. Work is committed only as a [`Stage`] made from the turn, which
 /// carries it: a turn of one store never commits the work of another.
 pub(crate) struct Held<'a>(&'a Open);
@@ -29,8 +37,10 @@ impl Draft {
         let open = open
             .upgrade()
             .expect("a transaction's handle holds its store");
+        // Its own view holds what events free, so they give way as it is refused; its retry fits.
         let held = open.writing_turn()?;
-        open.commit(held, staged, false).map(|_| ())
+        open.commit(held, staged, false, CommitKind::User)
+            .map(|_| ())
     }
 
     /// The parts a statement changes.
@@ -110,16 +120,16 @@ impl Stage<'_> {
     }
 
     /// Commits the work through the one commit function of the store whose turn it holds.
-    pub(crate) fn commit(self) -> Result<()> {
+    pub(crate) fn commit(self, kind: CommitKind) -> Result<()> {
         let Stage(held, staged) = self;
-        held.0.commit(held, staged, false).map(|_| ())
+        held.0.commit(held, staged, false, kind).map(|_| ())
     }
 
     /// Commits the work and returns the folder bytes used and disk bytes free as the commit left
     /// them, measured under the exclusive reader gate.
     pub(crate) fn commit_measured(self) -> Result<Option<(u64, u64)>> {
         let Stage(held, staged) = self;
-        held.0.commit(held, staged, true)
+        held.0.commit(held, staged, true, CommitKind::User)
     }
 }
 impl std::ops::Deref for Stage<'_> {
@@ -201,6 +211,7 @@ impl Open {
         held: Held<'_>,
         mut staged: Staged,
         measure_disk: bool,
+        commit_kind: CommitKind,
     ) -> Result<Option<(u64, u64)>> {
         let source = staged.source;
         // A set written through ends its part before its triggers read its notes, and again
@@ -211,13 +222,22 @@ impl Open {
         };
         let overtaken = self
             .rebase(&mut staged)
-            .and_then(|overtaken| part(&mut staged).map(|()| overtaken))
-            .inspect_err(|error| self.failed(&staged.changes, source, error))?;
+            .and_then(|overtaken| part(&mut staged).map(|()| overtaken));
+        let overtaken = match overtaken {
+            Ok(overtaken) => overtaken,
+            Err(error) => {
+                self.failed(&staged.changes, source, &error);
+                let short = { staged }.changes.short;
+                return Err(self.reclaim_after_refusal(&held, short, error)?);
+            }
+        };
         let (mut staged, fired) = super::fire(self, staged);
         if let Err(error) = fired.and_then(|()| part(&mut staged)) {
             self.failed(&staged.changes, source, &error);
             // The rest of the write goes first, its storage transaction and memory with it.
+            let short = staged.changes.short;
             let audit = { staged }.audit;
+            let error = self.reclaim_after_refusal(&held, short, error)?;
             return Err(self.rolled_back(&held, audit, error)?);
         }
         let Staged {
@@ -232,6 +252,7 @@ impl Open {
             mut passes,
             counted,
             memory_limit,
+            raise,
             ..
         } = staged;
         let result = (|| {
@@ -270,24 +291,26 @@ impl Open {
                 crate::events::erase(&mut changes, &quota)?;
                 changes.mark_publication(true)?;
             }
-            let mut event = self.summary(&mut changes, &catalog, source);
-            crate::events::write_audit(
-                &mut changes,
-                &audit,
-                crate::system::now_millis(&*self.clock),
-            )?;
+            // One summary of what the commit changed serves its own event and its notice.
+            let mut event = crate::events::summary(&mut changes, &catalog, source)?;
+            let at = crate::system::now_millis(&*self.clock);
+            crate::events::write_audit(&mut changes, &audit, at)?;
+            // A user's commit saves its own events in its write, numbered as it is.
+            if commit_kind == CommitKind::User {
+                crate::events::save(&mut changes, at, &event, &declared)?;
+                // Older events give way to the commit's own; a setting's commit, held to the
+                // memory of one setting, retires one batch at most.
+                let setting = (0..crate::settings::SETTINGS.len())
+                    .any(|at| changes.changed_setting(at).is_some());
+                let keys = if setting { RETIRE_BATCH_KEYS } else { u64::MAX };
+                changes.stage_event_retirement(EVENT_LOG_MAX, keys, u64::MAX)?;
+            }
             // A higher disk limit is in force for this writer during its own commit, so a store
             // full at the saved limit can still save it; other programs see it only once saved.
             let disk_limit = changes
                 .changed_setting(DiskLimit as usize)
                 .map(crate::settings::disk_ceiling);
-            let _raised = disk_limit
-                .filter(|next| {
-                    locked(&self.disk)
-                        .bytes()
-                        .is_some_and(|now| next.bytes().is_none_or(|next| next > now))
-                })
-                .map(|next| Raised::new(&self.store, next));
+            let raised = raise.map(|next| Raised::new(&self.store, next));
             // A lower memory limit holds leases while it commits, and a disk limit that answers
             // is measured around its commit, both under the turn.
             let _lowering = memory_limit
@@ -304,7 +327,14 @@ impl Open {
                 }
                 false => None,
             };
-            let commit = self.store.commit(&mut changes)?;
+            // A raise refused for room is told so, and nothing gives way to it: no saved event is
+            // retired just to raise the limit.
+            let commit = self.store.commit(&mut changes).map_err(|mut error| {
+                if let (Some(_), Error::DiskLimitExceeded { hint, .. }) = (&raised, &mut error) {
+                    *hint = RAISE_REFUSED;
+                }
+                error
+            })?;
             let reply = measured.map(|(before, free, gate)| {
                 let used = self.store.room_atomic().unwrap_or(before);
                 drop(gate);
@@ -317,9 +347,7 @@ impl Open {
                 self.disk_limit_after_commit(next);
             }
             self.adopt(commit, catalog, vectors.totals);
-            if let Some(event) = &mut event {
-                event.lsn = commit;
-            }
+            event.lsn = commit;
             Ok(Some((event, vectors.wake || deliveries, reply)))
         })();
         locked(&self.work).rows_read += changes.rows_read.get() - counted;
@@ -327,7 +355,9 @@ impl Open {
             Ok(event) => event,
             Err(error) => {
                 self.failed(&changes, source, &error);
-                drop((changes, passes, declared));
+                let short = changes.short;
+                drop((changes, passes, declared, overtaken));
+                let error = self.reclaim_after_refusal(&held, short, error)?;
                 return Err(self.rolled_back(&held, audit, error)?);
             }
         };
@@ -338,13 +368,26 @@ impl Open {
         };
         drop(held);
         let reply = event.as_ref().and_then(|(_, _, reply)| *reply);
+        // A raise drains only the backlog saved before it, never a later commit's events.
+        let drain = (event.is_some() && raise.is_some()).then(|| changes.first().saved_events());
         if let Some((event, wake, _)) = event {
             self.confirmed(&changes, source, event);
             if wake {
                 self.signal.wake();
             }
         }
-        tail.map(|()| reply)
+        // A saved raise retires the rest of a backlog of saved events under it, once the
+        // commit's own memory is given back. The raise is saved whatever the drain meets; a
+        // drain refused here is answered, and, like one a kill cut short, finished by the next
+        // write's own drain before it writes (`writing_turn` and `set`).
+        drop((changes, passes, declared));
+        let drained = match drain {
+            Some(saved) => {
+                saved.and_then(|(_, last, _)| self.drain_events_to_cap(&self.turn()?, last))
+            }
+            None => Ok(()),
+        };
+        tail.and(drained).map(|()| reply)
     }
 
     /// Stores a refused write's firings, rolled back, in a commit of their own under the turn
@@ -412,6 +455,11 @@ impl Open {
         Ok(())
     }
 }
+
+/// The hint of a disk limit raise refused for room: the commit that saves it does not fit even
+/// under the higher limit, and no saved event is retired to make it fit.
+pub(crate) const RAISE_REFUSED: &str =
+    "saving the higher disk limit needs more room than it gives; raise it further or remove data";
 
 /// A disk limit raised for this writer alone while the commit that saves it runs, under the
 /// writer's turn; dropped, whether the commit succeeded or not, it is taken away.

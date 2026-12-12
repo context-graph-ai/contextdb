@@ -20,6 +20,27 @@ impl Declared {
             Declared::Default | Declared::Unlimited => None,
         }
     }
+    /// The word reports and events give a declaration: `default`, `unlimited`, or `declared`
+    /// for a number.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Declared::Default => "default",
+            Declared::Unlimited => "unlimited",
+            Declared::Value(_) => "declared",
+        }
+    }
+}
+/// The number the setting at `at` stores, as users read it: a ratio as its fraction, any other
+/// as the whole number.
+pub(crate) fn value(at: usize, number: u64) -> crate::types::Value {
+    match SETTINGS[at].1 {
+        Ratio(_) => crate::types::Value::Float64(f64::from_bits(number)),
+        _ => exact(number),
+    }
+}
+/// A whole number as a number, or as its digits in text above `i64::MAX`.
+pub(crate) fn exact(n: u64) -> crate::types::Value {
+    i64::try_from(n).map_or_else(|_| crate::types::Value::Text(n.to_string()), Into::into)
 }
 /// Each setting's slot: its row of [`SETTINGS`], and with 3 added the number it is stored at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

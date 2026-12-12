@@ -56,7 +56,7 @@ vector_options = { "(" }
 setting_known = _{ ^"MEMORY_LIMIT" | ^"DISK_LIMIT" | ^"MAINTENANCE_POLL_INTERVAL" | ^"UNINDEXED_VECTOR_LIMIT" | ^"STATEMENT_STATISTICS_LIMIT" }
 reset_stmt = { ^"RESET" ~ ^"STATEMENT_STATISTICS" ~ &(";" | EOI) }
 set_setting = { ^"SET" ~ setting_name ~ "="? ~ setting_value }
-show_setting = { ^"SHOW" ~ setting_name ~ (^"FOR" ~ identifier ~ "." ~ identifier)? ~ (limit_clause ~ offset_clause?)? ~ &(";" | EOI) }
+show_setting = { ^"SHOW" ~ setting_name ~ (^"FOR" ~ identifier ~ "." ~ identifier)? ~ where_clause? ~ (limit_clause ~ offset_clause?)? ~ &(";" | EOI) }
 setting_name = @{ ^"STORAGE_COMPACTION" ~ (SPACE+ ~ identifier)? | identifier }
 setting_value = { setting_quoted | setting_word+ }
 setting_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }

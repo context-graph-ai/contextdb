@@ -80,6 +80,12 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     db.set_disk_limit(u64::MAX).unwrap();
     assert_eq!(db.disk_limit().unwrap(), DiskLimit::Unlimited);
     db.set_memory_limit(64 << 20).unwrap();
+    // A store in use has saved events over several pages, and at a full disk the oldest give way
+    // to a write that needs their room. 300 updates save such a history; a history of
+    // one page has no room to give, and its write is refused.
+    for n in 0..300 {
+        support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+    }
     // Each copy below remembers the open store's limit, its file's length.
     db.set_disk_limit(support::data_file(&folder)).unwrap();
     for mode in [
@@ -135,6 +141,42 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
             support::close(reopened);
         }
     }
+    // At the exact limit, updates all go in. Each saves an event, so once the free
+    // pages are spent the oldest saved events give way, a batch of 64 (RETIRE_BATCH_KEYS) when a
+    // write is refused for room, never before every write: over 500 updates past
+    // that point at most 20 batches go (the design's 8 in 200; measured 3 in 200), and far more
+    // than a batch stays saved.
+    let limit = support::data_file(&folder);
+    let n = spend_the_free_pages(&db, 0);
+    let (oldest, _) = support::saved_range(&db);
+    for n in n..n + 500 {
+        support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+    }
+    let (after, newest) = support::saved_range(&db);
+    assert!(
+        after > oldest && after - oldest <= 20 * 64 && after < newest - 64,
+        "the oldest gave way in at most 20 batches: from {oldest} to {after}, newest {newest}"
+    );
+    assert!(support::data_file(&folder) <= limit);
+    // A reader on an older commit holds every page the writes after it free: once they run out,
+    // a write is refused with that cause, and no event gives way for it.
+    let held = db.read_session(Default::default()).unwrap();
+    let held = held.into_one_moment().unwrap();
+    let refused = (n + 500..n + 2500).find_map(|n| {
+        let sql = format!("UPDATE t SET tag = {n} WHERE id = 2");
+        db.execute(&sql, &params! {}).err().map(|error| (n, error))
+    });
+    let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
+                  disk limit";
+    let Some((n, Error::DiskLimitExceeded { hint, .. })) = &refused else {
+        panic!("a held reader refuses a write in the end: {refused:?}")
+    };
+    assert_eq!(
+        *hint, reader,
+        "the refusal names the reader that holds the room"
+    );
+    assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 2"), n - 1);
+    drop(held);
     db.set_disk_limit(DiskLimit::Unlimited).unwrap();
     for id in 5..=8 {
         db.execute(
@@ -174,6 +216,287 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     }
 }
 
+/// Updates row 2 of `t`, `n` on, until the oldest saved events give way: every
+/// update saves an event, so at a disk limit the file cannot pass, the free pages are spent in
+/// the end. Answers the next `n`.
+fn spend_the_free_pages(db: &contextdb::Database, mut n: i64) -> i64 {
+    let (first, _) = support::saved_range(db);
+    while support::saved_range(db).0 == first {
+        assert!(
+            n < 5000,
+            "a store that cannot grow gives its oldest events way in the end"
+        );
+        support::run(db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+        n += 1;
+    }
+    n
+}
+
+/// A store at its file's length as its disk limit whose free pages updates of `t` spent, its 300
+/// earlier updates' events saved over several pages; `setup` runs first. Answers the next `n`.
+fn spent(
+    name: &str,
+    options: DatabaseOpenOptions,
+    setup: &[&str],
+) -> (std::path::PathBuf, contextdb::Database, i64) {
+    let folder = support::folder(name);
+    let db = support::open_with(&folder, options).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    for sql in setup {
+        support::run(&db, sql);
+    }
+    for n in 0..300 {
+        support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+    }
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    let n = spend_the_free_pages(&db, 300);
+    (folder, db, n)
+}
+
+#[test]
+fn a_transaction_refused_for_room_gives_one_batch_of_the_oldest_events_way_and_its_retry_goes_in() {
+    // A transaction's staged work goes with a refusal, so it is refused once; the oldest saved
+    // events give way first, one batch of 64 (RETIRE_BATCH_KEYS), and the same transaction run
+    // again takes the room they freed.
+    let (folder, db, mut n) = spent("draft-gives-way", DatabaseOpenOptions::default(), &[]);
+    let limit = support::data_file(&folder);
+    let update = |n: i64| {
+        let tx = db.transaction().unwrap();
+        support::run(&tx, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
+        tx.commit()
+    };
+    let (before, refused) = loop {
+        assert!(
+            n < 5000,
+            "a transaction at a spent disk limit is refused for room in the end"
+        );
+        let (before, _) = support::saved_range(&db);
+        match update(n) {
+            Ok(()) => n += 1,
+            Err(error) => break (before, error),
+        }
+    };
+    assert!(
+        matches!(refused, Error::DiskLimitExceeded { .. }),
+        "{refused:?}"
+    );
+    let (after, newest) = support::saved_range(&db);
+    assert_eq!(
+        after,
+        before + 64,
+        "one batch of the oldest gave way, and stays given way though the write was refused"
+    );
+    assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 2"), n - 1);
+    update(n).expect("the same transaction again takes the room the batch freed");
+    assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 2"), n);
+    assert!(support::saved_range(&db).1 > newest);
+    assert!(support::data_file(&folder) <= limit);
+    support::close(db);
+}
+
+#[test]
+fn growing_writes_at_a_spent_disk_limit_are_refused_only_once_every_saved_event_gave_way() {
+    // Rows added at a full disk take the room of the oldest saved events, batch by batch, and a
+    // write is refused for room only when none is left to give.
+    let (_folder, db, _) = spent("growing-gives-way", DatabaseOpenOptions::default(), &[]);
+    support::run(&db, "CREATE TABLE g (id INTEGER PRIMARY KEY, body TEXT)");
+    let refused = (0..100_000).find_map(|id| {
+        let row = params! { "id" => id, "body" => support::letters(id, 200) };
+        db.execute("INSERT INTO g VALUES ($id, $body)", &row).err()
+    });
+    assert!(
+        matches!(refused, Some(Error::DiskLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        support::rows(&db, "SHOW EVENTS LIMIT 1"),
+        Vec::<Vec<Value>>::new(),
+        "the first refusal comes once every saved event gave way"
+    );
+    support::close(db);
+}
+
+/// Counts what a plug-in is told: statements begun, statements ended, commits checked, commits
+/// failed and commits made; and the calls of a trigger's callback.
+#[derive(Default)]
+struct Told([std::sync::atomic::AtomicU64; 6]);
+impl contextdb::DatabasePlugin for Told {
+    fn on_query(&self, _: &str) -> contextdb::Result<()> {
+        self.0[0].fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn post_query(&self, _: &str, _: std::time::Duration, _: &contextdb::QueryOutcome) {
+        self.0[1].fetch_add(1, Ordering::SeqCst);
+    }
+    fn pre_commit(
+        &self,
+        _: &contextdb::ChangeSet,
+        _: contextdb::CommitSource,
+    ) -> contextdb::Result<()> {
+        self.0[2].fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn commit_failed(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource, _: &Error) {
+        self.0[3].fetch_add(1, Ordering::SeqCst);
+    }
+    fn post_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        self.0[4].fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl Told {
+    fn counts(&self) -> [u64; 6] {
+        self.0.each_ref().map(|n| n.load(Ordering::SeqCst))
+    }
+}
+
+#[test]
+fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when_run_again() {
+    // Nothing of an update runs twice: each run is told to the plug-in once, its commit checked
+    // once and its trigger's callback run once. One that commits is heard once and saves one
+    // commit event, at the number it committed at. One whose commit takes more pages than the
+    // room kept for a write (8) is refused once, its failed commit heard and nothing committed;
+    // the oldest saved events give way for what it missed, and the same update run again goes
+    // in (README: `on_query` and `post_query` observe submitted statements, and `commit_failed`
+    // hears a refusal that is returned).
+    let told = std::sync::Arc::new(Told::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(told.clone());
+    let fired = told.clone();
+    options.trigger("heard", move |_, _| {
+        fired.0[5].fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let (_folder, db, mut n) = spent("statement-gives-way", options, &[]);
+    support::run(&db, "CREATE TRIGGER heard ON t WHEN UPDATE");
+    let heard = db.subscribe().unwrap();
+    let (first, _) = support::saved_range(&db);
+    let mut refused = false;
+    while support::saved_range(&db).0 == first || refused {
+        assert!(
+            n < 5000,
+            "a statement at a spent disk limit makes the oldest give way in the end"
+        );
+        let counts = told.counts();
+        let run = db.execute(&format!("UPDATE t SET tag = {n} WHERE id = 2"), &params! {});
+        let after = told.counts();
+        let told_of = std::array::from_fn::<u64, 6, _>(|i| after[i] - counts[i]);
+        if let Err(error) = run {
+            assert!(
+                matches!(error, Error::DiskLimitExceeded { .. }),
+                "{error:?}"
+            );
+            assert!(
+                !refused,
+                "update {n}: refused once, and run again it goes in"
+            );
+            assert_eq!(
+                told_of,
+                [1, 1, 1, 1, 0, 1],
+                "update {n}: begun, ended, checked and failed once, never committed"
+            );
+            assert!(heard.try_recv().is_err(), "update {n}: no commit is heard");
+            refused = true;
+            continue;
+        }
+        assert_eq!(
+            told_of,
+            [1, 1, 1, 0, 1, 1],
+            "update {n}: begun, ended, checked and committed once, never failed, its trigger once"
+        );
+        assert!(heard.try_recv().is_ok(), "update {n}: its commit is heard");
+        assert!(heard.try_recv().is_err(), "update {n}: and heard once");
+        let at = params! {"at" => support::watermark(&db).get() as i64};
+        let own = db.execute("SHOW EVENTS WHERE kind = 'commit' AND commit = $at", &at);
+        assert_eq!(
+            own.unwrap().rows().len(),
+            1,
+            "update {n}: one commit event, saved at the number the update committed at"
+        );
+        (n, refused) = (n + 1, false);
+    }
+    assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 2"), n - 1);
+    support::close(db);
+}
+
+/// Refuses each declaration for room while its switch is on, as a plug-in that keeps a disk
+/// budget of its own may, and counts the declarations it is told of.
+#[derive(Default)]
+struct OwnBudget(AtomicBool, std::sync::atomic::AtomicU64);
+/// What `OwnBudget` says when it refuses.
+const OWN_BUDGET: &str = "the plug-in's own disk budget is spent";
+impl contextdb::DatabasePlugin for OwnBudget {
+    fn on_ddl(&self, _: &str) -> contextdb::Result<()> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        match self.0.load(Ordering::SeqCst) {
+            true => Err(Error::DiskLimitExceeded {
+                operation: "plug-in",
+                current_bytes: 1,
+                limit_bytes: 0,
+                hint: OWN_BUDGET,
+            }),
+            false => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
+    // A refusal for room that a plug-in returns is the plug-in's answer, not the store's: on a
+    // store with no disk limit it comes back as given, the hook is asked once, and no saved
+    // event gives way for it (README: `on_ddl` observes submitted statements; only the
+    // store's own write refused for room makes events give way).
+    let budget = std::sync::Arc::new(OwnBudget::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(budget.clone());
+    let db = support::open_with(&support::folder("plugin-own-refusal"), options).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let saved = support::rows(&db, "SHOW EVENTS LIMIT 1000000");
+    assert!(
+        !saved.is_empty(),
+        "the declaration and inserts saved events"
+    );
+    budget.0.store(true, Ordering::SeqCst);
+    let asked = budget.1.load(Ordering::SeqCst);
+    let refused = db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", &params! {});
+    assert!(
+        matches!(&refused, Err(Error::DiskLimitExceeded { hint, .. }) if *hint == OWN_BUDGET),
+        "the plug-in's refusal comes back as it gave it: {refused:?}"
+    );
+    assert_eq!(
+        budget.1.load(Ordering::SeqCst) - asked,
+        1,
+        "the hook is asked once: the statement is not run again"
+    );
+    budget.0.store(false, Ordering::SeqCst);
+    assert_eq!(
+        support::rows(&db, "SHOW EVENTS LIMIT 1000000"),
+        saved,
+        "every saved event is kept"
+    );
+    support::close(db);
+}
+
+#[test]
+fn a_disk_limit_past_i64_max_reads_the_same_in_show_disk_limit_and_its_event() {
+    // One number, read the same wherever it is shown: past i64::MAX both `SHOW DISK_LIMIT` and
+    // the setting's saved event give its exact digits, never a clamped value.
+    let db = support::open(&support::folder("disk-limit-past-i64"));
+    let limit = (1_u64 << 63) + 5;
+    db.set_disk_limit(limit).unwrap();
+    let digits = limit.to_string();
+    let shown = support::rows(&db, "SHOW DISK_LIMIT");
+    assert_eq!(shown[0][0], Value::Text(digits.clone()), "SHOW DISK_LIMIT");
+    let event = &support::shown(&db, "SHOW EVENTS WHERE kind = 'setting' LIMIT 1")[0];
+    assert_eq!(
+        support::json(event, "detail")["to"],
+        contextdb::serde_json::Value::String(digits),
+        "the setting's event gives the limit it saved as SHOW DISK_LIMIT does: {event:?}"
+    );
+    support::close(db);
+}
+
 #[test]
 fn a_refused_vector_write_changes_no_row_watermark_or_search() {
     let (folder, db) = support::built("disk-limit-vectors", 2, "", 50);
@@ -181,10 +504,17 @@ fn a_refused_vector_write_changes_no_row_watermark_or_search() {
     db.set_disk_limit(size).unwrap();
     let search = "SELECT id FROM docs ORDER BY v <=> [0.5, 0.5] USE VECTOR EXACT LIMIT 5";
     let before = (support::watermark(&db), support::rows(&db, search));
+    let saved = support::saved_range(&db);
     let sql = "UPDATE docs SET ctx = $big, v = [9.0, 9.0]";
     let refused = db.execute(sql, &params! {"big" => support::letters(3, 2 << 20)});
     assert!(matches!(refused, Err(Error::DiskLimitExceeded { .. })));
     assert!(before == (support::watermark(&db), support::rows(&db, search)));
+    // 2 MiB needs more pages than retiring every saved event frees, so none gives way for it.
+    assert_eq!(
+        support::saved_range(&db),
+        saved,
+        "a write that can never fit retires no saved event"
+    );
 }
 
 #[test]
@@ -356,10 +686,11 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         db.run_maintenance_cycle()
             .expect("a seal refused for room is recorded, and the cycle goes on");
         let told = |when: &str| {
-            assert_eq!(
-                support::data_file(&folder),
-                limit,
-                "the data file stays at its limit"
+            // With saved events the fill ends with 2 free pages, not 0, which the forced cycle
+            // moves and trims: the file stays inside its limit rather than at it.
+            assert!(
+                support::data_file(&folder) <= limit,
+                "the data file stays inside its limit"
             );
             let lines = Child::start(test, "partitions", &folder).end();
             let line = |ctx: &str| {
@@ -413,83 +744,87 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
     let folder = support::folder("retry-across-opens");
     let db = support::open(&folder);
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
-    let put = |id: i64, n: usize| {
-        let row = params! { "id" => id, "body" => support::letters(id + 1000, n) };
+    let body = |id: i64| support::letters(id + 1000, 2000);
+    // Rows of half a page, packed, then held at the packed length while the lowest ten are
+    // deleted: the room left below is a few pages, which a whole step moving into it fills,
+    // leaving none for its own commit. 150 rows is measured: a whole step is refused, while 145
+    // or 155 rows pack with no refusal.
+    for id in 1..=150 {
+        let row = params! { "id" => id, "body" => body(id) };
         db.execute("INSERT INTO t VALUES ($id, $body)", &row)
             .unwrap();
-    };
-    // A large value low in the file and another above rows of one page each: once packed and
-    // the low one deleted, its block is the only room below, and a whole step moving into it
-    // needs more pages than the file has free.
-    put(-1, 140_000);
-    (1..=40).for_each(|id| put(id, 2000));
-    put(0, 60_000);
-    (41..=60).for_each(|id| put(id, 2000));
+    }
     for pass in 0.. {
         assert!(pass < 64, "a tidy-up pass of a small store ends");
         if db.compact_now().unwrap().work_remaining == Some(false) {
             break;
         }
     }
-    support::run(&db, "DELETE FROM t WHERE id = -1");
-    let limit = support::data_file(&folder);
-    db.set_disk_limit(limit).unwrap();
-    assert_eq!(
-        support::data_file(&folder),
-        limit,
-        "the store starts at its limit"
-    );
     support::close(db);
-    // Each open runs one cycle: what its step did, and the retry and file length it left.
+    let db = support::open(&folder);
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    support::run(&db, "DELETE FROM t WHERE id <= 10");
+    support::close(db);
+    // A clean close gives back the free pages at the end of the file, so the limit is the
+    // length the close left, given at the first open: no open has a page to grow into.
+    let limit = support::data_file(&folder);
     let stale = retry(&folder);
+    // Each open runs one cycle: what its step did, and the retry and file length it left.
     let mut opens = Vec::new();
-    for _ in 0..2 {
-        let db = support::open(&folder);
+    for open in 0..4 {
+        let mut options = DatabaseOpenOptions::default();
+        options.disk_limit = (open == 0).then_some(DiskLimit::Bytes(limit));
+        let db = support::open_with(&folder, options).unwrap();
+        assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(limit));
         let report = db.run_maintenance_cycle().unwrap();
         let did = (
             report.compaction_disk_refused == Some(true),
             report.compacted_pages,
         );
         support::close(db);
-        let left = retry(&folder).expect("a refused step leaves its retry in the file");
+        // The file is written only once a step is refused: none means no retry is owed.
+        let left = retry(&folder).unwrap_or_default();
         opens.push((did, left, support::data_file(&folder)));
     }
-    let [
-        (refused, (mark, owed, rest), len0),
-        (moved, (_, spent, _), len1),
-    ] = &opens[..]
-    else {
-        unreachable!()
+    let Some(first) = opens.iter().position(|(did, ..)| did.0) else {
+        panic!("a whole step is refused for room at commit: {opens:?}")
     };
+    let ((_, (mark, owed, rest), _), after) = (&opens[first], &opens[first + 1..]);
     // What the packing pass left was decided under an older mark, which the delete moved on,
-    // so it is not believed: the first open starts the retry from nothing.
+    // so it is not believed: the refused open starts the retry from nothing.
     assert!(
         stale.is_none_or(|(at, ..)| at != *mark),
         "the delete moved the release mark"
     );
     assert_eq!(
-        (*refused, *owed, *rest),
+        (opens[first].0, *owed, *rest),
         ((true, Some(0)), 1, 0),
         "the whole step is refused at commit, and the next page alone is owed: {opens:?}"
     );
+    // Each open after it tries the page owed alone: one refused owes the next, and the first
+    // that moves commits and spends the retry.
+    let Some(moved) = after.iter().position(|(did, ..)| !did.0) else {
+        panic!("an open after the refusal moves a page alone: {opens:?}")
+    };
+    for (n, (did, (_, k, _), _)) in after[..moved].iter().enumerate() {
+        assert_eq!(
+            (*did, *k),
+            ((true, Some(0)), n as u32 + 2),
+            "a page alone refused owes the next one: {opens:?}"
+        );
+    }
     assert_eq!(
-        (*moved, *spent),
+        (after[moved].0, after[moved].1.1),
         ((false, Some(1)), 0),
-        "the next open moves that page alone, which commits, and the retry is spent: {opens:?}"
+        "a page moved alone commits and spends the retry: {opens:?}"
     );
     assert!(
-        *len0 <= limit && *len1 <= limit,
-        "no open lengthens the file past its limit"
+        opens.iter().all(|(.., len)| *len <= limit),
+        "no open lengthens the file past its limit: {opens:?}"
     );
     let db = support::open(&folder);
     let bodies = support::rows(&db, "SELECT id, body FROM t ORDER BY id");
-    let wanted = (0..=60).map(|id: i64| {
-        let n = if id == 0 { 60_000 } else { 2000 };
-        vec![
-            Value::Int64(id),
-            Value::Text(support::letters(id + 1000, n)),
-        ]
-    });
+    let wanted = (11..=150).map(|id| vec![Value::Int64(id), Value::Text(body(id))]);
     assert!(
         bodies.into_iter().eq(wanted),
         "every row reads back as written after the moves"

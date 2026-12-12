@@ -1,15 +1,8 @@
 //! The carried host hooks, with the lean transaction's own change set.
+use crate::types::CommitSource;
 use crate::{ChangeSet, Error, Result};
 use std::time::Duration;
 
-/// Who submitted a commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum CommitSource {
-    User,
-    AutoCommit,
-    SyncPull,
-}
 /// The result of executing a submitted statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryOutcome {

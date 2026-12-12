@@ -162,9 +162,16 @@ pub(crate) fn shown(values: &[Value]) -> String {
 // twice its members, and about 21 bytes of table a member. Each member has two marks to count.
 const PAIR: u64 = size_of::<(String, serde_json::Value)>() as u64;
 const NODE: u64 = 11 * PAIR + 112;
-const JSON_OBJECT: u64 = if NODE > 768 { NODE } else { 768 };
-const JSON_MEMBER: u64 = if NODE > 1280 { NODE / 5 } else { 256 };
+pub(crate) const JSON_OBJECT: u64 = if NODE > 768 { NODE } else { 768 };
+pub(crate) const JSON_MEMBER: u64 = if NODE > 1280 { NODE / 5 } else { 256 };
 const _: () = assert!(2 * JSON_MEMBER >= 2 * (PAIR + 8) + 21);
+// An array's first item makes room for four cells.
+const CELL: u64 = size_of::<serde_json::Value>() as u64;
+const JSON_ARRAY: u64 = if 4 * CELL > JSON_MEMBER {
+    4 * CELL
+} else {
+    JSON_MEMBER
+};
 
 /// Text read as JSON, as every part reads it; `None` when it is no JSON.
 pub(crate) fn parse_json(text: &str) -> Option<serde_json::Value> {
@@ -201,8 +208,9 @@ pub(crate) fn heap_bytes(value: &Value) -> u64 {
 
 /// The most memory the JSON tree made from this text takes, worked out from the text alone,
 /// so that it is counted before the tree is made. Outside strings, an object takes a table
-/// node of its own and a share of the nodes its members fill, and every member and array
-/// item takes a cell with the room its array may grow into; every string is its own bytes.
+/// node of its own and a share of the nodes its members fill, an array at least the four cells
+/// its first item makes room for, and every member and array item takes a cell with the room its
+/// array may grow into; every string is its own bytes.
 pub(crate) fn json_bytes(text: &[u8]) -> u64 {
     let (mut bytes, mut quoted, mut escaped) = (2 * text.len() as u64, false, false);
     for &byte in text {
@@ -212,7 +220,8 @@ pub(crate) fn json_bytes(text: &[u8]) -> u64 {
             b'"' => quoted = !quoted,
             _ if quoted => {}
             b'{' => bytes += JSON_OBJECT,
-            b'[' | b',' | b':' => bytes += JSON_MEMBER,
+            b'[' => bytes += JSON_ARRAY,
+            b',' | b':' => bytes += JSON_MEMBER,
             _ => {}
         }
     }
@@ -221,6 +230,8 @@ pub(crate) fn json_bytes(text: &[u8]) -> u64 {
 
 mod error;
 pub use error::Error;
+mod event;
+pub use event::{Actor, CommitSource, Event, EventKind, Moment};
 
 mod format;
 pub(crate) use format::RELEASE;

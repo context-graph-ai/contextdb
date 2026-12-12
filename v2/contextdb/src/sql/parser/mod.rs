@@ -158,6 +158,7 @@ fn statement(pair: Pair) -> Result<Statement> {
                 return Ok(Statement::ShowReport(Show {
                     report,
                     column: names.next().zip(names.next()),
+                    filter: where_clause(pair.clone())?,
                     limit: count(Rule::limit_clause, "LIMIT")?,
                     offset: count(Rule::offset_clause, "OFFSET")?.unwrap_or(0),
                 }));

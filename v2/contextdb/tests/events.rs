@@ -975,8 +975,13 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         let empty = delivery_queue(&path.join("empty"), 0, 0);
         let before = empty.export_snapshot(path.join("empty-export")).unwrap();
         let after = db.export_snapshot(path.join("clean-export")).unwrap();
+        // Each store's export also copies the events its commits saved, one record each.
+        let saved = |db: &contextdb::Database| {
+            let sql = "SHOW EVENTS WHERE moment = 'after_commit' LIMIT 100000";
+            support::rows(db, sql).len() as u64
+        };
         assert!(
-            after.records <= before.records + 4,
+            after.records - saved(&db) <= before.records - saved(&empty) + 4,
             "removed delivery left slices"
         );
         open(&path.join("clean-export")).verify().unwrap();

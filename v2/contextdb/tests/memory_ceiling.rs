@@ -1124,3 +1124,66 @@ fn a_run_held_across_pages_is_charged_by_what_it_holds() {
         over.join("\n")
     );
 }
+
+// ---- a saved event past the limit ----
+
+/// A CREATE TABLE whose statement, 1 MiB long, its saved event keeps, under a reader whose
+/// limit leaves 64 KiB beyond what the open sets aside: `SHOW EVENTS` is refused by the limit,
+/// for the event's row, run whole and through a cursor, and the row is made in neither case.
+#[test]
+fn a_saved_event_past_the_limit_is_refused_before_its_row_is_made() {
+    if let Some(role) = support::role() {
+        return refused_event(&role);
+    }
+    let folder = support::folder("refused-event");
+    let db = support::open(&folder);
+    let note = "x".repeat(VALUE);
+    let create = format!("CREATE TABLE big (id INTEGER PRIMARY KEY, note TEXT DEFAULT '{note}')");
+    support::run(&db, &create);
+    // The table is dropped, so that the open is not charged for its declaration.
+    support::run(&db, "DROP TABLE big");
+    support::close(db);
+    let lines = support::Child::start(
+        "a_saved_event_past_the_limit_is_refused_before_its_row_is_made",
+        "event",
+        &folder,
+    )
+    .end();
+    for prefix in ["direct_", "cursor_"] {
+        assert_eq!(
+            support::last_number(&lines, &format!("{prefix}refused")),
+            Some(1),
+            "{prefix}: the event's row of {VALUE} bytes was not refused"
+        );
+        let rise = support::last_number(&lines, &format!("{prefix}rise")).expect("announced");
+        assert!(
+            rise < VALUE as u64,
+            "{prefix}: while the event's row of {VALUE} bytes was refused, the process \
+             allocated {rise} bytes more than it had before the statement"
+        );
+    }
+}
+
+/// Reads the CREATE TABLE's saved event, behind the DROP TABLE's, under [`value_limit`]: once to see that
+/// the limit refuses that event's row, then run whole and through a cursor as [`measured`]
+/// announces them, with the prefixes `direct_` and `cursor_`.
+fn refused_event(role: &support::Role) {
+    let options = support::reader_options(Some(value_limit(&role.folder)));
+    let reader = ReadSession::open_with_options(&role.folder, options)
+        .expect("open the store for reading under the limit");
+    let sql = "SHOW EVENTS WHERE action = 'create' LIMIT 1";
+    match reader.execute(sql, &params! {}) {
+        Err(Error::MemoryLimitExceeded {
+            requested_bytes, ..
+        }) => assert!(
+            requested_bytes >= VALUE as u64,
+            "the refusal asked for {requested_bytes} bytes, not the event's row"
+        ),
+        other => panic!("the event's row was not refused: {:?}", other.map(|_| ())),
+    }
+    measured("direct_", || reader.execute(sql, &params! {}));
+    measured("cursor_", || {
+        let mut cursor = reader.open_cursor(sql, &params! {})?;
+        cursor.fetch(None)
+    });
+}

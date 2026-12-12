@@ -20,13 +20,20 @@ use crate::system::locked;
 use crate::types::Result;
 
 /// The reports `SHOW` names: each one's statement, whether only an unnarrowed handle may run
-/// it, and whether it takes options. `query` fills each by its place here.
-pub(crate) const REPORTS: [(&str, bool, bool); 5] = [
-    ("SHOW VECTOR_INDEXES", true, false),
-    ("SHOW VECTOR_PARTITIONS", true, true),
-    ("SHOW CONTENT_SIZE", true, false),
-    ("SHOW STATEMENT_STATISTICS", true, true),
-    ("SHOW READ_CACHE_SHARE", false, false),
+/// it, and which clauses it takes: `FOR table.column`, `WHERE`, and `LIMIT` with `OFFSET`.
+/// `query` fills each by its place here.
+pub(crate) const REPORTS: [(&str, bool, [bool; 3]); 6] = [
+    ("SHOW VECTOR_INDEXES", true, [false; 3]),
+    ("SHOW VECTOR_PARTITIONS", true, [true, false, true]),
+    ("SHOW CONTENT_SIZE", true, [false; 3]),
+    ("SHOW STATEMENT_STATISTICS", true, [true, false, true]),
+    ("SHOW READ_CACHE_SHARE", false, [false; 3]),
+    ("SHOW EVENTS", true, [false, true, true]),
+];
+/// The fields of `SHOW EVENTS`, the columns its `WHERE` may name.
+pub(crate) const EVENT_FIELDS: [&str; 15] = [
+    "id", "at", "moment", "kind", "action", "name", "actor", "source", "origin", "commit", "ok",
+    "error", "cause", "depth", "detail",
 ];
 
 /// What a planned statement does to the store.

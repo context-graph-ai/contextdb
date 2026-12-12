@@ -447,9 +447,8 @@ impl Database {
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
-        self.opened()?
-            .set(MemoryLimit, Declared::from(limit.into()), false)
-            .map(drop)
+        let (open, limit) = (self.opened()?, Declared::from(limit.into()));
+        open.set(MemoryLimit, limit, false).map(drop)
     }
 
     /// Changes the store's disk limit, the most its files may hold together: `data` and the
@@ -465,9 +464,8 @@ impl Database {
     /// the handle usable. `Bytes(u64::MAX)` and `Bytes(u64::MAX - 1)` are refused, and the limit
     /// stays what it was.
     pub fn set_disk_limit(&self, limit: impl Into<crate::types::DiskLimit>) -> Result<()> {
-        self.opened()?
-            .set(DiskLimit, Declared::from(limit.into()), false)
-            .map(drop)
+        let (open, limit) = (self.opened()?, Declared::from(limit.into()));
+        open.set(DiskLimit, limit, false).map(drop)
     }
 
     /// Checks one committed store without changing it, returning content bytes by table.
@@ -760,7 +758,7 @@ impl<A> Database<A> {
         let open = self.opened()?;
         let generation = open.cancelled.load(Relaxed);
         let mut seen = None;
-        let result = open.observed(sql, || {
+        let attempt = || {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
             if matches!(plan.effect(), Effect::Declares) {
                 open.host(|plugin| plugin.on_ddl(sql))?;
@@ -783,7 +781,7 @@ impl<A> Database<A> {
                     Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
                     _ => None,
                 };
-                let result = if let Some((selections, mode)) = selection {
+                let staging = if let Some((selections, mode)) = selection {
                     parse.grow(sql::planning(sql))?;
                     quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                     let now = system::now_millis(&*open.clock);
@@ -800,12 +798,21 @@ impl<A> Database<A> {
                         let read = staged.changes.rows_read.get();
                         *staged.work().counted = read;
                         (result, read)
-                    })?
+                    })
                 } else {
-                    staged.run(plan, (sql, parse, form), params, generation)?
+                    staged.run(plan, (sql, parse, form), params, generation)
+                };
+                // A part refused for room owes its room once the set and its turn are gone.
+                let result = match staging {
+                    Err(error) if staged.changes.short > 0 => {
+                        let short = staged.changes.short;
+                        drop(staged);
+                        return Err(open.reclaim_after_refusal(&open.turn()?, short, error)?);
+                    }
+                    staging => staging?,
                 };
                 let quota = staged.quota.clone();
-                staged.commit()?;
+                staged.commit(crate::commit::CommitKind::User)?;
                 Ok(result.measured(&quota, &self.inner.reader))
             } else {
                 // A statement that stages nothing has nothing to commit. A read is checked
@@ -822,7 +829,8 @@ impl<A> Database<A> {
                     generation,
                 )
             }
-        });
+        };
+        let result = open.observed(sql, attempt);
         query::handed(result, seen.as_ref())
     }
 

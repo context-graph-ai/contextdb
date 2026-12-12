@@ -131,9 +131,10 @@ fn a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_leng
         );
     }
     support::close(db);
+    // Each commit's saved event is in it: 6,070,272 bytes more than the 439,062,528 without.
     assert_eq!(
         support::data_file(&folder),
-        439_062_528,
+        445_132_800,
         "the data file's length"
     );
 }
@@ -147,9 +148,10 @@ fn a_million_sightings_are_found_with_the_recorded_work_recall_and_length() {
     support::close(db);
     // The length was measured at e1e2fcc37, the same in two runs: 1.41 times the data (bar 1).
     // +1.1% at a7c3cd8ae is the slot reverse index PURGE reads (PR 5B); work and recall unchanged.
+    // Each commit's saved event is in it: 3,145,728 bytes more than the 4,378,333,184 without.
     assert_eq!(
         support::data_file(&folder),
-        4_378_333_184,
+        4_381_478_912,
         "the data file's length"
     );
 }

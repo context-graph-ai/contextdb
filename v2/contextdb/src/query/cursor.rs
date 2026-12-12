@@ -21,6 +21,8 @@ pub(crate) struct CursorRows {
     answer: Option<(Vec<String>, Rows<'static>, usize)>,
     pending: Option<(Vec<Value>, u64)>,
     held: Lease,
+    /// Where a `SHOW EVENTS` stands between its pages.
+    events: Option<events::Scan>,
 }
 impl CursorRows {
     pub(crate) fn open(
@@ -50,12 +52,17 @@ impl CursorRows {
                 (&quota, None, None, parsing.bytes()),
                 None,
                 None,
+                (&reader, params, now),
             )?
         } else {
             None
         };
         let quota = quota.for_statement();
         let held = quota.lease(bytes, "cursor")?;
+        let events = match &plan {
+            Plan::ShowReport(show) => events::Scan::of(show),
+            _ => None,
+        };
         Ok(Self {
             plan,
             _parsing: parsing,
@@ -74,21 +81,21 @@ impl CursorRows {
             answer: None,
             pending: None,
             held,
+            events,
         })
     }
     pub(crate) fn has_more(&self) -> bool {
         self.pending.is_some()
             || (self.answer.as_ref()).is_some_and(|(_, answer, next)| *next < answer.len())
-            || self
-                .whole
-                .as_ref()
-                .map_or(self.walk.left.get() > 0 && self.walk.more.get(), |whole| {
-                    !whole.rows.is_empty()
-                })
+            || match (&self.whole, &self.events) {
+                (Some(whole), _) => !whole.rows.is_empty(),
+                (None, Some(events)) => events.more(),
+                (None, None) => self.walk.left.get() > 0 && self.walk.more.get(),
+            }
     }
     pub(crate) fn page(&mut self, rows: u64, bytes: u64, work: &Work<'_>) -> Result<QueryResult> {
         self.view.valid()?;
-        if self.whole.is_none() && !matches!(self.plan, Plan::Select(_)) {
+        if self.whole.is_none() && self.events.is_none() && !matches!(self.plan, Plan::Select(_)) {
             self.whole = inspect::show(
                 &self.plan,
                 &self.catalog,
@@ -96,6 +103,7 @@ impl CursorRows {
                 (&self.quota, None, None, self._parsing.bytes()),
                 work.limits.tables.as_ref(),
                 Some(work.verify),
+                (&self.reader, &self.params, self.now),
             )?;
         }
         if let Some(whole) = &mut self.whole {
@@ -132,9 +140,6 @@ impl CursorRows {
             page.distance_evaluations = work.evaluations.get();
             return Ok(page.measured(&self.quota, &self.reader));
         }
-        let Plan::Select(select) = &self.plan else {
-            unreachable!()
-        };
         let kept = Kept::new(self.quota.peak_lease("cursor expression")?);
         // The room in `work/` the statement's holders and its answer share.
         let room = crate::store::Working::new(&self.view);
@@ -154,11 +159,18 @@ impl CursorRows {
             bound: None,
         };
         let mut seeing = self.quota.lease(0, "query")?;
-        let (columns, source) = plan::select(select, &given, &mut seeing)?;
-        if !source.streaming() {
+        let (columns, source) = match &self.plan {
+            Plan::Select(select) => plan::select(select, &given, &mut seeing)
+                .map(|(columns, source)| (columns, Some(source)))?,
+            _ => (
+                crate::sql::plan::EVENT_FIELDS.map(str::to_owned).into(),
+                None,
+            ),
+        };
+        if let Some(whole) = source.as_ref().filter(|source| !source.streaming()) {
             let mut lease = self.quota.lease(0, "materialize_answer")?;
             let mut answer = Rows::new(&mut lease, Some(&room), (&[], "cursor"));
-            let done = source.rows(&mut lease, &mut |row, bytes, lease| {
+            let done = whole.rows(&mut lease, &mut |row, bytes, lease| {
                 answer.push(lease, row, bytes).map(|()| true)
             });
             answer.told(done)?;
@@ -187,8 +199,12 @@ impl CursorRows {
             Some((row, charge)) => take(row, charge, &mut self.held)?,
             None => true,
         };
-        if more {
-            source.page(&self.walk, &mut self.held, &mut take)?;
+        match (more, &source, &mut self.events, &self.plan) {
+            (true, Some(source), ..) => source.page(&self.walk, &mut self.held, &mut take)?,
+            (true, None, Some(scan), Plan::ShowReport(show)) => {
+                scan.rows(show.filter.as_ref(), &given, &mut self.held, &mut take)?;
+            }
+            _ => {}
         }
         let moved = published + columns_bytes + (page.capacity() * size_of::<Vec<Value>>()) as u64;
         let mut page = QueryResult::answer(columns, page, self.held.split(moved));

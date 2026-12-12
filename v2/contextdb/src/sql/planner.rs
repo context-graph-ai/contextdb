@@ -31,8 +31,44 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
             .try_for_each(in_a_write),
         Statement::Select(select) => select_stands(select),
         Statement::Explain(statement) => stands(statement),
+        Statement::ShowReport(show) => {
+            let [column, filter, limit] = super::plan::REPORTS[show.report].2;
+            let refused = |clause| Error::ParseError(format!("this report accepts no {clause}"));
+            if !column && show.column.is_some() {
+                return Err(refused("FOR"));
+            }
+            if !filter && show.filter.is_some() {
+                return Err(refused("WHERE"));
+            }
+            if !limit && (show.limit.is_some() || show.offset != 0) {
+                return Err(refused("LIMIT or OFFSET"));
+            }
+            show.filter.iter().try_for_each(|filter| {
+                calls_stand(filter, false)?;
+                event_columns(filter)?;
+                forms_stand(filter)
+            })
+        }
         _ => Ok(()),
     }
+}
+
+/// Refuses a column `SHOW EVENTS` does not have, named in its `WHERE` outside a SELECT, as a
+/// SELECT refuses one, before any event is read.
+fn event_columns(expr: &Expr) -> Result<()> {
+    if let Expr::Column(column) = expr
+        && (column
+            .table
+            .as_deref()
+            .is_some_and(|table| table != "events")
+            || !super::plan::EVENT_FIELDS.contains(&column.column.as_str()))
+    {
+        return Err(Error::ColumnNotFound {
+            table: column.table.as_deref().unwrap_or("events").to_owned(),
+            column: column.column.clone(),
+        });
+    }
+    inside(expr).try_for_each(event_columns)
 }
 
 /// Refuses a form of the SELECT, or of a SELECT inside it, that is refused whatever the tables

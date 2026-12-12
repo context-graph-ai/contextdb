@@ -1,12 +1,12 @@
 //! One dispatcher for declared settings and table-driven reports.
 
-use crate::settings::MemoryLimit;
+use crate::settings::{MemoryLimit, exact};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::json;
 
-use super::expression::EvalContext;
+use super::expression::{EvalContext, Kept};
 use super::plan::{self, Given};
 use super::search::{self, Scope, Search};
 use super::{QueryResult, Reader, Visible};
@@ -121,6 +121,11 @@ const SIZE_FIELDS: [&str; 8] = [
 pub(crate) struct Source<'a> {
     catalog: &'a Catalog,
     statements: Option<&'a super::Statements>,
+    /// The statement's work, its reader, its parameters and the time it reads as now.
+    scan: Option<&'a super::Work<'a>>,
+    reader: &'a Reader,
+    params: &'a HashMap<String, Value>,
+    now: i64,
     read: &'a dyn Read,
     allowed: Option<&'a BTreeSet<String>>,
     quota: &'a Quota,
@@ -132,12 +137,13 @@ pub(crate) struct Source<'a> {
 pub(crate) type Push<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
 type Fill = fn(&Show, &mut Source<'_>, &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()>;
 /// The fields and the filling of each report, in the order of [`REPORTS`].
-const FILLS: [(&[&str], Fill); 5] = [
+const FILLS: [(&[&str], Fill); 6] = [
     (&INDEX_FIELDS, indexes),
     (&PART_FIELDS, parts),
     (&SIZE_FIELDS, content),
     (&RUN_FIELDS, runs),
     (&SHARE_FIELDS, share),
+    (&crate::sql::plan::EVENT_FIELDS, events),
 ];
 
 pub(super) fn show(
@@ -152,6 +158,7 @@ pub(super) fn show(
     ),
     allowed: Option<&BTreeSet<String>>,
     verify: Option<super::Verify>,
+    (reader, params, now): (&Reader, &HashMap<String, Value>, i64),
 ) -> Result<Option<QueryResult>> {
     // The partitions read are held until their rows are made.
     let held = &mut quota.lease(0, "query")?;
@@ -212,16 +219,8 @@ pub(super) fn show(
                         push(
                             vec![
                                 text(&label.to_ascii_lowercase()),
-                                if matches!(SETTINGS[i].1, Kind::Seconds) {
-                                    whole(value)
-                                } else {
-                                    Value::Float64(f64::from_bits(value))
-                                },
-                                text(if n == Declared::Default {
-                                    "default"
-                                } else {
-                                    "declared"
-                                }),
+                                crate::settings::value(i, value),
+                                text(n.word()),
                             ],
                             &mut rows,
                         )?;
@@ -233,7 +232,7 @@ pub(super) fn show(
                         if matches!(SETTINGS[at].1, Kind::Count) && stored == Declared::Default {
                             text("block")
                         } else {
-                            whole(value)
+                            crate::settings::value(at, value)
                         };
                     push(vec![value], &mut rows)?;
                     if matches!(SETTINGS[at].1, Kind::Seconds) {
@@ -247,14 +246,14 @@ pub(super) fn show(
         }
 
         Plan::ShowReport(show) => {
-            let row = &REPORTS[show.report];
-            if !row.2 && (show.column.is_some() || show.limit.is_some() || show.offset != 0) {
-                return Err(Error::ParseError("this report accepts no options".into()));
-            }
             let mut rows = Vec::new();
             let from = &mut Source {
                 catalog,
                 statements: work.and_then(|work| work.statements),
+                scan: work,
+                reader,
+                params,
+                now,
                 read,
                 allowed,
                 quota,
@@ -282,6 +281,41 @@ pub(super) fn show(
     Ok(Some(result))
 }
 
+fn events(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+    let (kept, evaluated) = (
+        Kept::new(from.quota.peak_lease("expression evaluation")?),
+        Cell::new(0),
+    );
+    let room = crate::store::Working::new(from.read.committed());
+    let mut ctx = EvalContext::new(from.params, from.now, &kept);
+    ctx.disk = Some(&room);
+    let given = Given {
+        allowed: from.allowed,
+        params: from.params,
+        catalog: from.catalog,
+        read: from.read,
+        reader: from.reader,
+        quota: from.quota,
+        ctx,
+        evaluations: from.scan.map_or(&evaluated, |work| &work.evaluations),
+        examined: from.scan.map(|work| (&work.examined, Some(work))),
+        named: None,
+        bound: None,
+    };
+    let mut scan = super::events::Scan::of(show).expect("SHOW EVENTS");
+    // Each row is handed on with its charge, which the answer takes again as it keeps the row.
+    let each = &mut |row, charge, held: &mut Lease| {
+        push(row)?;
+        held.shrink(charge);
+        Ok(true)
+    };
+    scan.rows(
+        show.filter.as_ref(),
+        &given,
+        &mut from.quota.lease(0, "SHOW EVENTS")?,
+        each,
+    )
+}
 fn indexes(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     for (table, column) in columns(from.catalog, None, from.allowed)? {
@@ -393,11 +427,6 @@ fn columns<'a>(
 
 fn whole(number: u64) -> Value {
     Value::Int64(i64::try_from(number).unwrap_or(i64::MAX))
-}
-
-/// A byte count as a number, or as its digits in text above `i64::MAX`.
-fn exact(n: u64) -> Value {
-    i64::try_from(n).map_or_else(|_| text(&n.to_string()), Value::Int64)
 }
 
 fn text(word: &str) -> Value {

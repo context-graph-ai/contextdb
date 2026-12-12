@@ -148,6 +148,8 @@ fn one_large_commit(role: support::Role, last: i64) {
     support::say(format!("committing {}", calls.load(Ordering::SeqCst)));
     tx.commit().expect("commit");
     support::say("committed");
+    // Maintenance runs only when called, so the newest commit is this one.
+    support::say(format!("commit {}", support::watermark(&db).get()));
     support::close(db);
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
 }
@@ -1240,16 +1242,39 @@ fn a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together() {
         folder
     };
     let counted = routed("kill-events-count");
-    let (begins, calls, _) = learned(test, "writer", &counted, Some("committing"));
+    let (begins, calls, lines) = learned(test, "writer", &counted, Some("committing"));
     assert!(calls > begins, "the commit made no write and no sync");
+    // Both stores are made by the same commits, so the commit under test has one number in both.
+    let number = support::last_number(&lines, "commit").expect("the writer announces its commit");
     for_each_stop(
         test,
         "writer",
         begins + 1..=calls,
         routed("kill-events-source"),
-        |k, folder, _| {
+        |k, folder, before| {
+            if let Some(announced) = support::last_number(before, "commit") {
+                assert_eq!(
+                    announced, number,
+                    "killed at call {k}: the same commit number"
+                );
+            }
             let db = support::open(folder);
             let rows = support::int(&db, "SELECT COUNT(*) FROM t");
+            // A commit's own event is saved in the commit's write: the rows and the `commit`
+            // event of that commit are there together or not at all.
+            let saved = db
+                .execute(
+                    "SHOW EVENTS WHERE kind = 'commit' AND commit = $number",
+                    &params! { "number" => number as i64 },
+                )
+                .expect("read the saved events")
+                .rows()
+                .len();
+            assert_eq!(
+                (rows, saved),
+                if rows == 0 { (0, 0) } else { (300, 1) },
+                "killed at call {k}: the commit's rows and its one commit event go together"
+            );
             let heard = Arc::new(AtomicU64::new(0));
             let sink = heard.clone();
             let _connected = db
@@ -1566,7 +1591,10 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
 /// the rest.
 fn tidied(id: i64) -> String {
     let len = match id {
-        -1 => 140_000,
+        // The page each commit's saved event adds moves where the packed rows end. With rows up
+        // to 60, at 240,000 a step of the tidy-up is refused for room, at 200,000 or 280,000
+        // none is (measured).
+        -1 => 240_000,
         0 => 60_000,
         _ => 2000,
     };
@@ -1580,7 +1608,7 @@ fn store_to_tidy(name: &str) -> PathBuf {
     let folder = support::folder(name);
     let db = support::open(&folder);
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
-    for id in [-1].into_iter().chain(1..=40).chain([0]).chain(41..=55) {
+    for id in [-1].into_iter().chain(1..=40).chain([0]).chain(41..=60) {
         let row = params! { "id" => id, "body" => tidied(id) };
         db.execute("INSERT INTO t VALUES ($id, $body)", &row)
             .unwrap();
@@ -1622,7 +1650,7 @@ fn a_kill_at_any_storage_call_of_the_tidy_up_keeps_every_row_and_ends_at_the_sam
         "a_kill_at_any_storage_call_of_the_tidy_up_keeps_every_row_and_ends_at_the_same_size";
     let rows: Vec<Vec<Value>> = [0]
         .into_iter()
-        .chain(1..=55)
+        .chain(1..=60)
         .map(|id| vec![Value::Int64(id), Value::Text(tidied(id))])
         .collect();
     let all = "SELECT id, body FROM t ORDER BY id";

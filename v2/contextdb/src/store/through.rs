@@ -89,7 +89,9 @@ impl ChangeSet {
             }
             Ok(write)
         })();
-        let write = put.map_err(|e| failure::failed(self.first().folder(), "put", e))?;
+        let data = self.data.clone().expect("a write-through change set");
+        let write =
+            put.map_err(|e| self.refused(&data, failure::failed(self.first().folder(), "put", e)))?;
         self.reserved.shrink(self.derived);
         self.derived = 0;
         self.vectors.clear();

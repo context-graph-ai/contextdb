@@ -80,12 +80,21 @@ use Walked::*;
 pub(crate) const DELIVERY: u8 = keys::LEFT + 1;
 pub(crate) const SCHEDULE: u8 = DELIVERY + 1;
 pub(crate) const AUDIT: u8 = SCHEDULE + 1;
+/// The first byte of a saved event, then its number in eight bytes: written as 13, not as
+/// `AUDIT + 1`, so it keeps its byte when `AUDIT` goes.
+pub(crate) const EVENT: u8 = 13;
 /// The first byte of the mark of an owed range: what `drop::VECTOR` and the kinds after it
 /// name, then the number of what owes, to the commit or the end place that bounds it in eight
-/// bytes and the key the next batch goes on after. Kinds 13 to 35 are taken by other records.
+/// bytes and the key the next batch goes on after. Kinds 14 to 35 are free.
 pub(crate) const OWED: u8 = 36;
 pub(super) const LAST_ACTION: u64 = 5 << 32;
 pub(crate) const LAST_AUDIT: u64 = 8 << 32;
+/// The number of the newest saved event, which never goes back; the oldest one kept, one past
+/// the newest once every event is retired; and the bytes of those kept, 9 for each key and the
+/// stored value.
+pub(super) const LAST_EVENT: u64 = 9 << 32;
+pub(super) const OLDEST_EVENT: u64 = 10 << 32;
+pub(super) const EVENT_BYTES: u64 = 11 << 32;
 const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 
 /// The bytes of one slice of a large value; the last slice of a value may be shorter. A leaf
@@ -212,7 +221,7 @@ pub(super) type ByteTable<'a> = redb::Table<'a, &'static [u8], &'static [u8]>;
 pub(crate) const READERS: &str =
     "a reader on an older commit holds the freed space; end that reader or raise the disk limit";
 
-fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
+pub(super) fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
     Ok(numbers.get(key)?.map_or(0, |number| number.value()))
 }
 
@@ -280,7 +289,7 @@ pub(crate) struct Moment {
     schema: ReadOnlyTable<&'static str, &'static [u8]>,
     numbers: ReadOnlyTable<u64, u64>,
     blocks: ReadOnlyTable<&'static [u8], &'static [u8]>,
-    vectors: ReadOnlyTable<&'static [u8], &'static [u8]>,
+    pub(super) vectors: ReadOnlyTable<&'static [u8], &'static [u8]>,
     versions: ReadOnlyTable<&'static [u8], &'static [u8]>,
     commit: TxId,
     pub(super) folder: Arc<Path>,
@@ -668,6 +677,7 @@ pub(crate) enum Record<'a> {
     Delivery(&'a [u8], &'a [u8]),
     Schedule(&'a str, u64),
     Audit(&'a [u8]),
+    Event(u64, &'a [u8]),
     Vector(VectorId, bool, VectorRecord<'a>, &'a [u8]),
 }
 
@@ -700,7 +710,7 @@ impl View {
 
     /// `read`, once this view's moment and its own protection still hold: every read of a
     /// view is checked this way, so none bypasses the protection.
-    fn told<T, E: Into<Failed>>(&self, read: std::result::Result<T, E>) -> Result<T> {
+    pub(super) fn told<T, E: Into<Failed>>(&self, read: std::result::Result<T, E>) -> Result<T> {
         self.valid()?;
         read.map_err(|error| failed(self.folder(), "read", error))
     }
@@ -962,7 +972,7 @@ impl View {
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&OWED)) => Owed,
-                    (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT))) => Events,
+                    (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT | EVENT))) => Events,
                     _ => kind,
                 };
                 each(kind, key, value)?;
@@ -1067,6 +1077,11 @@ impl View {
         }
         if key.first() == Some(&AUDIT) {
             return Ok(Record::Audit(value));
+        }
+        if let [EVENT, number @ ..] = key {
+            let number = number.try_into().map(u64::from_be_bytes);
+            let number = number.map_err(|_| self.damaged("an invalid event key"))?;
+            return Ok(Record::Event(number, value));
         }
         let bad = || self.damaged("an invalid schedule cursor");
         let name = key
@@ -1206,6 +1221,17 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
     Ok(write)
 }
 
+/// A commit that rewrites the commit number with its own value: the storage library takes the
+/// pages the last commit freed, and the number a user sees stays.
+pub(super) fn release_freed(data: &redb::Database) -> Stored<()> {
+    let mut write = data.begin_write()?;
+    write.release_freed()?;
+    let mut numbers = write.open_table(NUMBERS)?;
+    numbers.insert_discard(COMMIT, number(&numbers, COMMIT)?)?;
+    drop(numbers);
+    Ok(write.commit()?)
+}
+
 pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> Stored<()> {
     put_derived(write, changes)?;
     let mut cover = changes.reserved.peak_lease();
@@ -1293,8 +1319,10 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                                 // The compressor's buffer is counted until the value is written.
                                 let room = record::compress(large, &mut changes.reserved);
                                 let first = free;
-                                for slice in large.chunks(SLICE) {
-                                    beside.insert_discard(free, slice)?;
+                                for (n, slice) in large.chunks(SLICE).enumerate() {
+                                    let rest = (large.len() - n * SLICE) as u64;
+                                    let unwritten = |_: &_| changes.unwritten = rest;
+                                    beside.insert_discard(free, slice).inspect_err(unwritten)?;
                                     checkpoint(write)?;
                                     free += 1;
                                 }
@@ -1445,6 +1473,8 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
         }
         checkpoint(write)?;
     }
+    super::events::settle(&mut vectors, &mut numbers, changes)?;
+    checkpoint(write)?;
     for (at, number) in &changes.numbers {
         numbers.insert_discard(*at, *number)?;
         checkpoint(write)?;
