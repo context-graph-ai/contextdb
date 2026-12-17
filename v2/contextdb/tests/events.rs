@@ -22,6 +22,16 @@ fn reopen(db: contextdb::Database, folder: &std::path::Path) -> contextdb::Datab
     open(folder)
 }
 
+/// The ids of the saved `row.insert` events, oldest first.
+fn inserted_event_ids(on: &impl Run) -> Vec<contextdb::event::EventId> {
+    let saved = rows(on, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000");
+    let id = |row: &Vec<Value>| match (&row[0], &row[1]) {
+        (Value::Int64(commit), Value::Int64(index)) => format!("{commit}.{index}").parse().unwrap(),
+        other => panic!("SHOW EVENTS places an event: {other:?}"),
+    };
+    saved.iter().rev().map(id).collect()
+}
+
 /// Registers `sink` on `on` to take every event it is given and keep it.
 fn kept_events<A>(on: &contextdb::Database<A>, sink: &str) -> Arc<Mutex<Vec<SinkEvent>>> {
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -632,7 +642,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
                     if event.row_values["id"] != Value::Int64(1) {
                         return Err(SinkError::Permanent("bad".into()));
                     }
-                    sent.send(event.action_id).unwrap();
+                    sent.send(event.event_id).unwrap();
                     Ok(())
                 })
                 .unwrap();
@@ -641,8 +651,9 @@ fn a_sink_is_delivered_to_once_for_each_event() {
                 &db,
                 &format!("INSERT INTO notices (id) VALUES {refused}(1)"),
             );
-            let action = received.recv().expect("worker continues");
-            assert_eq!(action, 257);
+            // Row 1 is the commit's last row event, after the 256 the sink refused.
+            let event = received.recv().expect("worker continues");
+            assert_eq!(event.index(), 256);
             continue;
         }
         if case == "replacement" {
@@ -756,7 +767,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         let calls = attempts.lock().unwrap();
         assert_eq!(calls.len(), attempted + usize::from(retry || count > 256));
         for (index, event) in calls.iter().enumerate() {
-            assert_ne!(event.action_id, 0);
+            assert_eq!(event.route, "notify");
             assert_eq!(event.event_type, "added");
             assert_eq!(event.table, "notices");
             let default = Value::Text("open".into());
@@ -766,9 +777,9 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             assert_eq!(event.row_values["id"], Value::Int64(row));
             assert_eq!(event.at_lsn, commits[row as usize - 1]);
             if retry {
-                assert_eq!(event.action_id, calls[0].action_id, "stable retry identity");
+                assert_eq!(event.event_id, calls[0].event_id, "stable retry identity");
             } else if index > 0 {
-                assert!(calls[index - 1].action_id < event.action_id);
+                assert!(calls[index - 1].event_id < event.event_id);
             }
         }
     }
@@ -824,7 +835,7 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
     let _connected = db
         .connect_sink("outgoing", None, move |event| {
             enter(&running, &high);
-            seen.lock().unwrap().push(event.action_id);
+            seen.lock().unwrap().push(event.event_id);
             started.send(()).unwrap();
             resume.lock().unwrap().recv().unwrap();
             running.fetch_sub(1, SeqCst);
@@ -839,7 +850,7 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
         let _connected = db
             .connect_sink("outgoing", None, move |event| {
                 enter(&running, &high);
-                seen.lock().unwrap().push(event.action_id);
+                seen.lock().unwrap().push(event.event_id);
                 running.fetch_sub(1, SeqCst);
                 Ok(())
             })
@@ -874,7 +885,8 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
             let id = event.row_values["id"].clone();
             let body = "x".repeat(if id == Value::Int64(1) { 2 << 20 } else { 8 });
             assert_eq!(event.row_values["body"], text(&body));
-            calls.lock().unwrap().push((id, event.action_id));
+            let delivery = (id, event.event_id, event.route.clone());
+            calls.lock().unwrap().push(delivery);
             Ok(())
         })
         .unwrap();
@@ -883,6 +895,8 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
         "CREATE TABLE points(id INTEGER PRIMARY KEY,v VECTOR(2))",
     );
     run(&db, "INSERT INTO points VALUES(1,[1,0])");
+    // Read before the limit is lowered: listing an event reads its 2 MiB body.
+    let saved = inserted_event_ids(&db);
     db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
         .unwrap();
     let first = db.run_maintenance_cycle().unwrap();
@@ -893,10 +907,12 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     let m = || db.sink_metrics("outgoing").unwrap();
     assert_eq!((m().window_refusals, m().window_refused), (2, true));
     assert_eq!(m().examined, 2, "each event is counted once");
-    assert_eq!(&*seen.lock().unwrap(), &[(Value::Int64(2), 2)]);
+    // Each row comes with its own saved event's id, though the second is handed over first.
+    let delivery = |row, at: usize| (Value::Int64(row), saved[at], "notify".to_owned());
+    assert_eq!(&*seen.lock().unwrap(), &[delivery(2, 1)]);
     db.set_memory_limit(128 << 20).unwrap();
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(seen.lock().unwrap()[1], (Value::Int64(1), 1));
+    assert_eq!(seen.lock().unwrap()[1], delivery(1, 0));
     assert_eq!((m().window_refusals, m().window_refused), (2, false));
 }
 #[test]
@@ -915,21 +931,17 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             }
         }));
         let db = open_with(&path, options).unwrap();
-        let tried = Arc::new(AtomicU64::new(0));
+        let tried = Arc::new(Mutex::new(None));
         let first = tried.clone();
         let _connected = db
             .connect_sink("outgoing", None, move |event| {
-                first.store(event.action_id, SeqCst);
+                *first.lock().unwrap() = Some(event.event_id);
                 Err(SinkError::OutcomeUncertain("retry".into()))
             })
             .unwrap();
         bytes.store(0, SeqCst);
         assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
-        assert_eq!(
-            tried.load(SeqCst),
-            1,
-            "the retry keeps the action id the later attempts see"
-        );
+        let tried = tried.lock().unwrap().expect("the sink was called");
         assert!(bytes.load(SeqCst) < 256 << 10, "retry rewrote the body");
         let db = reopen(db, &path);
         assert_eq!(db.sink_metrics("outgoing").unwrap().uncertain, 1);
@@ -959,7 +971,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             run(&db, "DELETE FROM queued");
             let _connected = db
                 .connect_sink("outgoing", None, move |event| {
-                    assert_eq!(event.action_id, 1);
+                    assert_eq!(event.event_id, tried, "the retry keeps the event's id");
                     assert_eq!(event.row_values["body"], text(&"x".repeat(1 << 20)));
                     if terminal == "success" {
                         Ok(())
@@ -980,9 +992,17 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             let sql = "SHOW EVENTS LIMIT 100000";
             support::rows(db, sql).len() as u64
         };
+        // A kept event keeps its large body in 243-byte slices beside the log. An erased one
+        // leaves no slice, only its id: row 1's first event and its 128 later ones, which SHOW
+        // EVENTS does not list. A delivery that finished leaves nothing of its own.
+        let apart = match terminal {
+            "purge" => 129,
+            _ => (1_u64 << 20).div_ceil(243),
+        };
+        let extra = (after.records - saved(&db)) - (before.records - saved(&empty));
         assert!(
-            after.records - saved(&db) <= before.records - saved(&empty) + 4,
-            "removed delivery left slices"
+            (apart..=apart + 4).contains(&extra),
+            "{terminal}: {extra} records besides the events listed, {apart} expected"
         );
         open(&path.join("clean-export")).verify().unwrap();
     }
@@ -1129,19 +1149,23 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     let db = reopen(db, &path);
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 600);
     assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
+    let saved = inserted_event_ids(&db);
     let limit = support::opening::open_floor() + (2 << 20);
     db.set_memory_limit(limit as u64).unwrap();
     let kept = kept_events(&db, "outgoing");
     let batches = [0; 3].map(|_| db.run_maintenance_cycle().unwrap().delivered);
     assert_eq!(batches[..2], [Some(256); 2], "a cycle delivers one batch");
     assert_eq!(batches[2], Some(88));
-    let ids = kept
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|e| e.action_id)
-        .collect::<Vec<_>>();
-    assert_eq!(ids, (1..=600).collect::<Vec<u64>>());
+    let kept = kept.lock().unwrap();
+    let ids = kept.iter().map(|e| e.row_values["id"].clone());
+    assert_eq!(
+        ids.collect::<Vec<_>>(),
+        (1..=600).map(Value::Int64).collect::<Vec<_>>()
+    );
+    // Across the batches, each row comes with its own saved event's id, by the one route.
+    let event_ids = kept.iter().map(|e| e.event_id).collect::<Vec<_>>();
+    assert_eq!(event_ids, saved);
+    assert!(kept.iter().all(|e| e.route == "notify"));
 }
 
 struct Veto;

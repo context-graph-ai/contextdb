@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use contextdb::event::EventId;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 /// The storage library's bounded freed-page workspace, which every write transaction holds.
@@ -10,9 +11,12 @@ pub const DRAIN_BYTES: usize = redb::WriteTransaction::DRAIN_BYTES;
 
 /// The first byte of a saved event's key, in the table that also holds the vector records.
 const SAVED_EVENT: u8 = 13;
+/// The first two bytes of a sink's position key, in that table too.
+const SINK_POSITION: [u8; 2] = [14, b'P'];
 
-/// The documented vector records of a closed store, by key; saved events, which share their
-/// table, are left out.
+/// The documented vector records of a closed store, by key. Saved events and sink positions,
+/// which share their table, are left out; a sink's pending deliveries are kept, so a delivery
+/// left behind by an erased event still shows.
 pub fn vector_records(folder: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let db = redb::Builder::new()
         .open_read_only(folder.join("data"))
@@ -25,8 +29,9 @@ pub fn vector_records(folder: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
             .unwrap();
         for entry in table.iter().unwrap() {
             let (key, value) = entry.unwrap();
-            if key.value()[0] != SAVED_EVENT {
-                records.insert(key.value().to_vec(), value.value().to_vec());
+            let key = key.value();
+            if key[0] != SAVED_EVENT && !key.starts_with(&SINK_POSITION) {
+                records.insert(key.to_vec(), value.value().to_vec());
             }
         }
     }
@@ -114,7 +119,7 @@ pub fn change_saved_event(
 const SAVED_EVENT_NUMBERS: [u64; 3] = [9 << 32, 10 << 32, 11 << 32];
 
 /// The oldest-event mark and the bytes counted of the saved events of a closed store.
-pub fn saved_event_numbers(folder: &Path) -> (super::EventAt, u64) {
+pub fn saved_event_numbers(folder: &Path) -> (EventId, u64) {
     let db = redb::Builder::new()
         .open_read_only(folder.join("data"))
         .unwrap();
@@ -124,11 +129,11 @@ pub fn saved_event_numbers(folder: &Path) -> (super::EventAt, u64) {
         .unwrap();
     let [commit, index, bytes] =
         SAVED_EVENT_NUMBERS.map(|at| numbers.get(at).unwrap().map_or(0, |n| n.value()));
-    ((commit, index), bytes)
+    (super::event_id(commit, index), bytes)
 }
 
 /// Where each saved event of a closed store sits, oldest first, read from their keys alone.
-pub fn saved_event_ids(folder: &Path) -> Vec<super::EventAt> {
+pub fn saved_event_ids(folder: &Path) -> Vec<EventId> {
     let db = redb::Builder::new()
         .open_read_only(folder.join("data"))
         .unwrap();
@@ -137,38 +142,76 @@ pub fn saved_event_ids(folder: &Path) -> Vec<super::EventAt> {
         .open_table(TableDefinition::<&[u8], &[u8]>::new("vectors"))
         .unwrap();
     let saved = records.range([SAVED_EVENT].as_slice()..[SAVED_EVENT + 1].as_slice());
-    let at = |key: &[u8]| {
-        let commit = u64::from_be_bytes(key[1..9].try_into().unwrap());
-        (
-            commit,
-            u64::from(u32::from_be_bytes(key[9..13].try_into().unwrap())),
-        )
-    };
     saved
         .unwrap()
-        .map(|entry| at(entry.unwrap().0.value()))
+        .map(|entry| saved_event_id(entry.unwrap().0.value()))
         .collect()
 }
 
-/// The key a store keeps the saved event `at` under: its tag, then the commit's number and the
+/// The record of each saved event of a closed store, by where it sits.
+pub fn saved_event_records(folder: &Path) -> BTreeMap<EventId, Vec<u8>> {
+    let db = redb::Builder::new()
+        .open_read_only(folder.join("data"))
+        .unwrap();
+    let read = db.begin_read().unwrap();
+    let records = read
+        .open_table(TableDefinition::<&[u8], &[u8]>::new("vectors"))
+        .unwrap();
+    let saved = records.range([SAVED_EVENT].as_slice()..[SAVED_EVENT + 1].as_slice());
+    let entries = saved.unwrap().map(Result::unwrap);
+    entries
+        .map(|(key, value)| (saved_event_id(key.value()), value.value().to_vec()))
+        .collect()
+}
+
+/// The id a saved event's key names: the commit's number and the index after the tag, both
+/// big-endian.
+fn saved_event_id(key: &[u8]) -> EventId {
+    let commit = u64::from_be_bytes(key[1..9].try_into().unwrap());
+    let index = u32::from_be_bytes(key[9..13].try_into().unwrap());
+    super::event_id(commit, u64::from(index))
+}
+
+/// The key a store keeps the saved event `id` under: its tag, then the commit's number and the
 /// index, both big-endian.
-fn saved_event_key((commit, index): super::EventAt) -> Vec<u8> {
-    let index = u32::try_from(index).expect("an index takes four bytes");
+fn saved_event_key(id: EventId) -> Vec<u8> {
     [
         &[SAVED_EVENT][..],
-        &commit.to_be_bytes(),
-        &index.to_be_bytes(),
+        &id.commit().get().to_be_bytes(),
+        &id.index().to_be_bytes(),
     ]
     .concat()
+}
+
+/// The oldest-event mark and the bytes counted to write in place of a store's own, by their
+/// keys in `SAVED_EVENT_NUMBERS`: a number `numbers` gives, and without bytes given, the count
+/// `counted` less the `removed` bytes.
+fn event_number_updates(
+    counted: u64,
+    removed: u64,
+    (oldest, bytes): (Option<EventId>, Option<u64>),
+) -> [(u64, Option<u64>); 3] {
+    let bytes = bytes.or(Some(counted - removed));
+    let changed = [
+        oldest.map(|id| id.commit().get()),
+        oldest.map(|id| u64::from(id.index())),
+        bytes,
+    ];
+    let [commit, index, count] = SAVED_EVENT_NUMBERS;
+    [
+        (commit, changed[0]),
+        (index, changed[1]),
+        (count, changed[2]),
+    ]
 }
 
 /// Removes from a closed store the saved events `gone`, and puts the oldest-event mark and the
 /// bytes counted that `numbers` gives in place of its own. Without bytes given, the count
 /// follows the removal.
-pub fn change_saved_events(
+pub fn remove_events_and_update_retention_metadata(
     folder: &Path,
-    gone: &[super::EventAt],
-    numbers: (Option<super::EventAt>, Option<u64>),
+    gone: &[EventId],
+    numbers: (Option<EventId>, Option<u64>),
 ) {
     let file = redb::Database::open(folder.join("data")).unwrap();
     let write = file.begin_write().unwrap();
@@ -190,9 +233,7 @@ pub fn change_saved_events(
             .get(SAVED_EVENT_NUMBERS[2])
             .unwrap()
             .map_or(0, |n| n.value());
-        let (oldest, bytes) = (numbers.0, numbers.1.or(Some(counted - removed)));
-        let changed = [oldest.map(|at| at.0), oldest.map(|at| at.1), bytes];
-        for (at, number) in SAVED_EVENT_NUMBERS.into_iter().zip(changed) {
+        for (at, number) in event_number_updates(counted, removed, numbers) {
             if let Some(number) = number {
                 kept.insert(at, number).unwrap();
             }

@@ -4,8 +4,8 @@
 //! # Before a write
 //!
 //! Eight pages free is the target before every write. That is enough for a
-//! commit and its event. If an earlier write was refused for room, the pages
-//! it missed are owed as well.
+//! commit and its event. If an earlier write was refused for room, the target
+//! also covers the pages it missed.
 //!
 //! When too few pages are free, we remove the oldest events in batches. Each
 //! batch removes the events that fill the pages needed. We check the free
@@ -32,8 +32,8 @@
 //!
 //! A write can run out of space after it starts. The store then refuses it
 //! and names the pages it missed. We remove, in one batch, the oldest events
-//! that fill those pages and the eight kept for any write, and owe the pages
-//! until they are free. If any event was removed, the refusal tells the
+//! that fill those pages and the eight kept for any write, and keep them as
+//! the target until they are free. If any event was removed, the refusal tells the
 //! caller to run the write again. We never retry the write ourselves.
 //!
 //! # The size limit of the log
@@ -43,53 +43,54 @@
 //! limit, we save the new limit first, so the removal can use the new space.
 
 use super::*;
+use std::num::NonZeroU64;
 
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
 /// event, which take 5 pages typically and 8 at the most.
 const ROOM_PAGES: u64 = 8;
-const GAVE_WAY: &str = "the oldest saved events gave way for the room it missed; run it again";
+const EVENTS_DELETED: &str =
+    "the oldest saved events were deleted to free the room it missed; run it again";
 
-/// What reclaiming saved events' pages for a write found: the bytes used and the limit when the
-/// write must wait for room, and whether any event was retired.
+/// What reclaiming saved events' pages for a write found: the disk usage when the write must
+/// wait for room, and whether any event was retired.
 pub(super) struct Reclaimed {
-    wait_bounds: Option<(u64, u64)>,
+    wait_usage: Option<crate::store::DiskUsage>,
     retired: bool,
 }
 
 impl Open {
-    /// Starts every host-write transaction through the same number allocator. A writer at the
-    /// disk limit wakes maintenance and, after each cycle, retakes the turn and looks for room
-    /// again; it waits for another cycle only when that one moved what frees room.
-    pub(crate) fn writing_turn(&self) -> Result<turn::Held<'_>> {
+    /// Takes the writer's turn for a host write. Before handing it over, it deletes the oldest
+    /// saved events, in commits of their own, while the disk is short of room or the log is
+    /// past `EVENT_LOG_MAX`. If there is still no room, the writer gives up the turn, wakes
+    /// maintenance and waits for it to finish a cycle, then takes the turn and looks again. If
+    /// that cycle freed nothing, the write is refused.
+    pub(crate) fn take_writing_turn_and_delete_old_events(&self) -> Result<turn::Held<'_>> {
         let mut waited = false;
         loop {
             let held = self.turn()?;
-            let Some((current_bytes, limit_bytes)) = self.reclaim_event_pages(&held)?.wait_bounds
-            else {
-                self.drain_events_to_cap(&held, None)?;
+            let Some(usage) = self.reclaim_event_pages(&held)?.wait_usage else {
+                self.delete_old_events_over_cap(&held, None)?;
                 return Ok(held);
             };
             let refused = |hint| Error::DiskLimitExceeded {
                 operation: "write",
-                current_bytes,
-                limit_bytes,
+                current_bytes: usage.used_bytes,
+                limit_bytes: usage.limit_bytes,
                 hint,
             };
             let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
-            let stuck = || {
-                // The write has already failed; a failed look only means the hint does not
-                // mention readers.
-                refused(if self.store.readers_hold().unwrap_or(false) {
+            let stuck = || -> Result<Error> {
+                Ok(refused(if self.store.readers_hold()? {
                     crate::store::READERS
                 } else if last_cycle.memory_refused == Some(true) {
                     "maintenance was refused memory and could free no space; raise the memory limit"
                 } else {
-                    "nothing is left to give back; raise the disk limit or remove data"
-                })
+                    "nothing is left to free; raise the disk limit or remove data"
+                }))
             };
             if self.maintenance == Maintenance::Caller {
-                let finding = |_| refused("free space is being found; run maintenance");
-                return Err(self.store.recovery_state()?.0.map_or_else(stuck, finding));
+                let finding = |_| Ok(refused("free space is being found; run maintenance"));
+                return Err(self.store.recovery_state()?.0.map_or_else(stuck, finding)?);
             }
             let removed = last_cycle.removed_records.unwrap_or(0);
             let expired = last_cycle.expired_rows.unwrap_or(0);
@@ -99,62 +100,59 @@ impl Open {
                 && last_cycle.compaction_advanced != Some(true)
                 && removed + expired == 0
             {
-                return Err(stuck());
+                return Err(stuck()?);
             }
             let generation = self.signal.generation();
             drop(held);
             self.signal.wake();
             if !self.signal.wait_progress(generation) {
-                return Err(stuck());
+                return Err(stuck()?);
             }
             waited = true;
         }
     }
 
     /// Makes room for a write at the disk limit, under the turn. The pages needed are
-    /// `ROOM_PAGES`, or the owed pages when an earlier refusal owes more.
+    /// `ROOM_PAGES`, or the extra free-space target an earlier refusal set when that is more.
     ///
-    /// While fewer pages are free than that, it retires batches of the oldest saved events.
-    /// Each batch retires the events whose bytes fill the pages needed. It stops when:
+    /// While fewer pages are free than that, it deletes batches of the oldest saved events.
+    /// Each batch deletes the events whose bytes fill the pages needed. It stops when:
     ///
     /// - the pages are free;
-    /// - no event is left to retire;
-    /// - a reader holds the freed pages, and no event is retired yet. A batch now would free
+    /// - no event is left to delete;
+    /// - a reader holds the freed pages, and no event is deleted yet. A batch now would free
     ///   pages the write cannot use until that reader ends;
-    /// - a reader holds the freed pages, and the retired bytes already fill the pages needed.
-    ///   The pages exist; the reader, often the write's own transaction, gives them back when
-    ///   it ends.
+    /// - a reader holds the freed pages, and the deleted bytes already fill the pages needed.
+    ///   The pages exist; the reader, often the write's own transaction, frees them when it
+    ///   ends.
     ///
-    /// The owed pages are paid once the pages are free, once the retired bytes fill them, or
-    /// once no event is left.
+    /// The extra free-space target is cleared once enough pages are free, a reader holds enough
+    /// pages freed by deleting events, or no saved events remain.
     pub(super) fn reclaim_event_pages(&self, held: &turn::Held<'_>) -> Result<Reclaimed> {
-        let need = self.owed.load(Relaxed).max(ROOM_PAGES);
+        let need = self.extra_room_target.load(Relaxed).max(ROOM_PAGES);
         let filling = crate::store::events_filling(need);
         let mut retired_bytes = 0;
         loop {
-            let room = self.store.recovery_wait(need)?;
-            let (below_target, wait_bounds) = (room.below_target_pages, room.wait_bounds);
-            let (retired, filled) = (retired_bytes > 0, retired_bytes >= filling);
-            let reader_stops = below_target && (!retired || filled) && self.store.readers_hold()?;
-            if reader_stops {
-                if filled {
-                    self.owed.store(0, Relaxed);
+            let room = self.store.measure_write_room(need)?;
+            let readers_hold = || self.store.readers_hold();
+            let step = reclaim_step(room.below_target, retired_bytes, filling, readers_hold)?;
+            let batch = match step {
+                ReclaimStep::DeleteBatch => self.delete_oldest_events(held, filling)?,
+                ReclaimStep::Stop { clear_target } => {
+                    if clear_target {
+                        self.extra_room_target.store(0, Relaxed);
+                    }
+                    0
                 }
-                return Ok(Reclaimed {
-                    wait_bounds,
-                    retired,
-                });
-            }
-            let batch = if below_target {
-                self.retire_oldest(held, filling)?
-            } else {
-                0
             };
             if batch == 0 {
-                self.owed.store(0, Relaxed);
+                if step == ReclaimStep::DeleteBatch {
+                    // Nothing was left to delete.
+                    self.extra_room_target.store(0, Relaxed);
+                }
                 return Ok(Reclaimed {
-                    wait_bounds,
-                    retired,
+                    wait_usage: room.wait_usage,
+                    retired: retired_bytes > 0,
                 });
             }
             retired_bytes += batch;
@@ -165,31 +163,30 @@ impl Open {
     ///
     /// The store may count some pages as free that the write could not use. So the free count
     /// is not trusted here: the write's missing pages, plus the `ROOM_PAGES` kept for any
-    /// write, become the target. One batch retires the oldest events whose bytes fill that
-    /// target, and the target stays owed until its pages are free, so the next write's own
-    /// reclaim keeps retiring toward it.
+    /// write, become the extra free-space target. One batch deletes the oldest events whose
+    /// bytes fill that target, and the target stays set until its pages are free, so the next
+    /// write's own reclaim keeps deleting toward it.
     ///
-    /// Some refusals owe nothing: one from a hook, one caused by a reader, a refused raise of
-    /// the disk limit, and a write that would not fit even with every event retired.
+    /// Only a refusal with missing pages sets a target. The store leaves them unset for a
+    /// refusal caused by a reader and for a write that would not fit even with every event
+    /// deleted, and a refused raise of the disk limit clears them; a hook's refusal has none.
     ///
-    /// `missing_pages` is what `ChangeSet::refused` (`store/events.rs`) reckoned. The callers
-    /// are a refused commit (`commit/turn.rs`) and a statement refused while it stages a part
-    /// (`Database::execute` in `database/mod.rs`).
-    pub(crate) fn reclaim_after_refusal(
+    /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/retire.rs`) counted.
+    /// The callers are a refused commit (`commit/turn.rs`) and a statement refused while it
+    /// stages a part (`Database::execute` in `database/mod.rs`).
+    pub(crate) fn delete_old_events_after_refusal(
         &self,
         held: &turn::Held<'_>,
-        missing_pages: u64,
+        missing_pages: Option<NonZeroU64>,
         mut error: Error,
     ) -> Result<Error> {
-        if let Error::DiskLimitExceeded { hint, .. } = &mut error
-            && missing_pages > 0
-            && ![crate::store::READERS, turn::RAISE_REFUSED].contains(hint)
-        {
-            let owed = ROOM_PAGES + missing_pages;
-            let retired_bytes = self.retire_oldest(held, crate::store::events_filling(owed))?;
-            self.owed.fetch_max(owed, Relaxed);
-            if self.reclaim_event_pages(held)?.retired || retired_bytes > 0 {
-                *hint = GAVE_WAY;
+        if let Some(target) = reclaim_target(&error, missing_pages) {
+            let retired_bytes =
+                self.delete_oldest_events(held, crate::store::events_filling(target))?;
+            self.extra_room_target.fetch_max(target, Relaxed);
+            let retired = self.reclaim_event_pages(held)?.retired || retired_bytes > 0;
+            if let (true, Error::DiskLimitExceeded { hint, .. }) = (retired, &mut error) {
+                *hint = EVENTS_DELETED;
             }
         }
         Ok(error)
@@ -198,13 +195,13 @@ impl Open {
     /// Retires the oldest saved events in one commit, until `bytes` of them are gone or
     /// `RETIRE_ROOM_KEYS` events have gone. Answers the bytes removed, zero when no event is
     /// left.
-    fn retire_oldest(&self, held: &turn::Held<'_>, bytes: u64) -> Result<u64> {
+    fn delete_oldest_events(&self, held: &turn::Held<'_>, bytes: u64) -> Result<u64> {
         let retained = self.newest()?.0.saved_event_bytes()?;
         let (keep, keys) = (
             retained.saturating_sub(bytes),
             crate::store::RETIRE_ROOM_KEYS,
         );
-        if !self.retire_batch(held, keep, keys, None)? {
+        if !self.delete_oldest_batch(held, keep, keys, None)? {
             return Ok(0);
         }
         Ok(retained - self.newest()?.0.saved_event_bytes()?)
@@ -218,7 +215,7 @@ impl Open {
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
     /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
     /// memory is tried again with half as many events, down to one.
-    fn retire_batch(
+    fn delete_oldest_batch(
         &self,
         _held: &turn::Held<'_>,
         keep: u64,
@@ -231,7 +228,8 @@ impl Open {
         }
         let commit = loop {
             let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
-            let done = match changes.stage_event_retirement(keep, keys, last) {
+            let cap = crate::store::RetireCap::Events(keys);
+            let done = match changes.stage_event_retirement(keep, cap, last) {
                 Ok(false) => return Ok(false),
                 Ok(true) => self.store.commit(&mut changes),
                 Err(refused) => Err(refused),
@@ -252,13 +250,53 @@ impl Open {
     /// Keeps the saved events within `EVENT_LOG_MAX` before a write under the turn: retires the
     /// oldest in commits of their own, `RETIRE_BATCH_KEYS` at a time, none of a commit after
     /// `last` when it is given.
-    pub(crate) fn drain_events_to_cap(
+    pub(crate) fn delete_old_events_over_cap(
         &self,
         held: &turn::Held<'_>,
         last: Option<TxId>,
     ) -> Result<()> {
         let (keep, keys) = (crate::store::EVENT_LOG_MAX, crate::store::RETIRE_BATCH_KEYS);
-        while self.retire_batch(held, keep, keys, last)? {}
+        while self.delete_oldest_batch(held, keep, keys, last)? {}
         Ok(())
     }
+}
+
+/// The free pages a write refused for room should leave behind: `None` when deleting events
+/// cannot help, which the store says by leaving `missing_pages` unset.
+fn reclaim_target(error: &Error, missing_pages: Option<NonZeroU64>) -> Option<u64> {
+    let for_room = matches!(error, Error::DiskLimitExceeded { .. });
+    missing_pages
+        .filter(|_| for_room)
+        .map(|pages| ROOM_PAGES + pages.get())
+}
+
+/// What `reclaim_event_pages` does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReclaimStep {
+    /// Delete another batch of the oldest events.
+    DeleteBatch,
+    /// Stop; `clear_target` clears the extra free-space target.
+    Stop { clear_target: bool },
+}
+
+/// Chooses the next step from whether the store is below its free-page target, the bytes
+/// deleted so far and the bytes that fill the pages needed. A reader holding the freed pages
+/// stops the deletion before the first batch, and once the deleted bytes fill the pages; only
+/// then is `readers_hold` asked.
+fn reclaim_step(
+    below_target: bool,
+    retired_bytes: u64,
+    filling: u64,
+    readers_hold: impl FnOnce() -> Result<bool>,
+) -> Result<ReclaimStep> {
+    if !below_target {
+        return Ok(ReclaimStep::Stop { clear_target: true });
+    }
+    let filled = retired_bytes >= filling;
+    if (retired_bytes == 0 || filled) && readers_hold()? {
+        return Ok(ReclaimStep::Stop {
+            clear_target: filled,
+        });
+    }
+    Ok(ReclaimStep::DeleteBatch)
 }

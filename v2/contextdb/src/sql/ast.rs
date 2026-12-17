@@ -36,9 +36,21 @@ pub enum Statement {
     ResetStatements,
 }
 
+/// A report `SHOW` names. Each is its row of `REPORTS` in `sql/plan.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    VectorIndexes,
+    VectorPartitions,
+    ContentSize,
+    StatementStatistics,
+    ReadCacheShare,
+    Events,
+    Sinks,
+}
+
 #[derive(Debug, Clone)]
 pub struct Show {
-    pub report: usize,
+    pub report: Report,
     pub column: Option<(String, String)>,
     /// The condition of `WHERE`, over the report's fields.
     pub filter: Option<Expr>,

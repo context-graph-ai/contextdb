@@ -20,6 +20,8 @@ pub struct Cursor {
     touched: i64,
     /// Through a writer, whether its store can still be read.
     writer: Option<Health>,
+    /// Through a writer, its connected sinks, for `SHOW SINKS`.
+    live: Option<Weak<crate::events::Deliveries>>,
 }
 /// A reading cursor holds its rows, their view with its own protection, and the store that
 /// view is of; a finished one holds nothing, and every later fetch is an empty page.
@@ -36,12 +38,15 @@ impl Cursor {
         sql: &str,
         params: &HashMap<String, Value>,
     ) -> Result<Self> {
-        let work = query::Work::new(
+        let mut work = query::Work::new(
             &session.limits,
             &*session.clock,
             &session.stop,
             (session.observer.as_deref(), crate::maintenance::verify),
         );
+        let sinks = WriterSinks::new(session.live.as_ref().map(|(deliveries, _)| deliveries));
+        let connected = sinks.connected();
+        work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
         let now = system::now_millis(&*session.clock);
         let mut form = None;
         let (store, quota) = (&session.store, &session.quota);
@@ -87,6 +92,10 @@ impl Cursor {
                 store: store.clone(),
             },
             writer: writer.cloned(),
+            live: session
+                .live
+                .as_ref()
+                .map(|(deliveries, _)| deliveries.clone()),
             counted: (session.statements.clone(), form, work.counts()),
             quota: quota.for_statement(),
             reader: session.reader.clone(),
@@ -122,13 +131,16 @@ impl Cursor {
         let rows = rows.map_or(self.limits.cursor_page_rows, |rows| rows.get() as u64);
         query::limit("result_rows", rows, self.limits.result_rows)?;
         let now = system::now_millis(&*self.clock);
-        let work = query::Work::new(
+        let mut work = query::Work::new(
             &self.limits,
             &*self.clock,
             &self.stop,
             (self.observer.as_deref(), crate::maintenance::verify),
         )
         .paged(Some(store.pages()));
+        let sinks = WriterSinks::new(self.live.as_ref());
+        let connected = sinks.connected();
+        work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
         let result = (|| {
             published((store, writer), &at.view)?;
             query::limit(

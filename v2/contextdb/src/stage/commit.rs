@@ -23,7 +23,7 @@ pub(crate) fn stage_retention(
     let mut cover = held.peak_lease();
     let changed = changes
         .changed_tables()
-        .filter_map(|(id, _)| catalog.by_id(id));
+        .filter_map(|changed| catalog.by_id(changed.id));
     let retained: Vec<&Table> = changed.filter(|t| t.meta.retain.is_some()).collect();
     for table in retained {
         changes.stamp_table(table.id, now);

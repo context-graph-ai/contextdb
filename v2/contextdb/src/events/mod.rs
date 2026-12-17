@@ -1,14 +1,18 @@
 //! Transactional callbacks prepare related rows before the one commit's final validation.
-//! Routed actions commit with those rows and are delivered afterwards by maintenance.
+//! A commit saves the rows its routes select as events in its own write; maintenance delivers
+//! them afterwards.
 
 mod delivery;
+mod erase;
 mod notes;
+mod rows;
+mod select;
 mod summary;
-pub(crate) use delivery::{
-    Deliveries, during_sink_call, erase, erase_gone, identity, in_sink_call, key, load_body,
-    prepare, validate,
-};
-pub(crate) use notes::save;
+pub(crate) use delivery::{ConnectedSink, Deliveries, during_sink_call, in_sink_call};
+pub(crate) use erase::{erase_gone, erase_table, erase_taken};
+pub(crate) use notes::{save_statements, save_summary};
+pub(crate) use rows::{SavedRows, save_rows};
+pub(crate) use select::triggers_on;
 pub use summary::CommitEvent;
 pub(crate) use summary::summary;
 
@@ -18,20 +22,23 @@ use std::sync::{Arc, Mutex};
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::ast::EventDeclaration;
-use crate::store::{AUDIT, ChangeSet, Key, LAST_AUDIT, Length, Read, TableId};
+use crate::store::{AUDIT, ChangeSet, LAST_AUDIT, Length};
 use crate::system::locked;
 use crate::types::{Error, Result, TxId};
 
 pub(crate) const CASCADE_DEPTH_CAP: u32 = 16;
 
-/// Delivery counters for this open, with queue depth read from the committed store.
+/// Delivery counters for this open, with what the sink is owed read from the committed store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SinkMetrics {
     pub delivered: u64,
+    /// The deliveries the sink is still owed, one for each saved event and route: its
+    /// `waiting`, which `SHOW SINKS` prints too.
     pub queued: u64,
     pub retried: u64,
     pub uncertain: u64,
     pub permanent_failures: u64,
+    /// The deliveries this open's passes looked at for the sink while its code was connected.
     pub examined: u64,
     pub window_refusals: u64,
     pub window_refused: bool,

@@ -247,6 +247,13 @@ fn a_handle_with_a_context_and_a_principal_sees_only_granted_rows_of_its_context
     }
 }
 
+/// A principal of the issuer `iroh`: grants recognize only `agent` and `human` issuers, so no
+/// grant row can name it.
+fn from_iroh() -> Principal {
+    let subject = Subject::id("iroh".to_owned(), "node-1".to_owned());
+    Principal::of(subject.expect("a named subject"))
+}
+
 #[test]
 fn a_narrowed_handle_with_no_principal_that_holds_grants_is_refused_an_access_controlled_table() {
     let db = notes("visibility-principal-required");
@@ -1828,10 +1835,4 @@ fn an_empty_name_is_refused_before_any_handle_can_be_given_it() {
     ] {
         assert!(matches!(refused, Err(Error::PrincipalEmpty)), "{refused:?}");
     }
-}
-
-/// A principal whose issuer is neither `agent` nor `human`, which no grant row can name.
-fn from_iroh() -> Principal {
-    let subject = Subject::id("iroh".to_owned(), "node-1".to_owned());
-    Principal::of(subject.expect("a named subject"))
 }

@@ -193,10 +193,11 @@ SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
 SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
+SHOW SINKS;
 SET STATEMENT_STATISTICS_LIMIT count;
 CREATE TRIGGER name ON table WHEN INSERT | UPDATE [INCLUDING SYNC];
 CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table;
-CREATE SINK name TYPE callback | TYPE webhook URL 'url';
+CREATE SINK name [TYPE callback | TYPE webhook URL 'url'];
 CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
 CREATE SCHEDULE name EVERY 'n seconds' TX (callback)
   [MISSED_TICK_POLICY 'skip-and-audit' | 'catch-up' | 'fail-loud' [WITHIN n SECONDS]];
@@ -565,13 +566,35 @@ cannot also write rows.
 
 Event types, sinks, routes and schedules are persisted declarations.
 `Database::declared_events()` lists triggers, event types, sinks and routes after reopen;
-it does not return schedules in this version. Routes queue durable actions with the row
-transaction; maintenance delivers them after commit through the code connected with
-`connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
-returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the
-connection leaves it connected. An action without connected code stays pending. Callback and
-webhook sinks both use the connected host code; the host handles HTTP for a webhook URL.
-The maintenance report counts confirmed deliveries. The shell registers no host callbacks.
+it does not return schedules in this version. `CREATE SINK name` with no `TYPE` is a callback
+sink. A commit saves one event for each row a route selects, `row.insert`, `row.update` or
+`row.delete`, in the commit's own write; it names every route that selected the row, and a row
+no route selects saves nothing. Each sink keeps its own place in that one log, so a row is
+stored once however many sinks it goes to. Maintenance delivers after commit through the code
+connected with `connect_sink(name, principal, deliver)`, which replaces any code connected to
+that sink. It returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping
+the connection leaves it connected. A sink without connected code keeps its place, and a pass
+does not read what it is owed. Callback and webhook sinks both use the connected host code; the
+host handles HTTP for a webhook URL. The maintenance report counts confirmed deliveries. The
+shell registers no host callbacks.
+
+Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
+`SinkEvent::route` together, and one event comes twice when two routes lead to the same sink.
+A delivered event stays in the log until it is removed for room or erased; `PURGE` and
+`DROP TABLE` erase the row events of the rows they remove and keep each commit's own events.
+The log keeps its newest 64 MiB and gives its oldest events way at the disk limit, so a sink
+whose code is away can lose events; `SHOW SINKS` then shows where its loss ends in
+`missed_before`. `seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
+events from that one on, and `seek_sink(name, None)` from the oldest kept; a place before the
+oldest event kept is refused with `HistoryTrimmed`, one past the newest with `EventNotSaved`.
+`SHOW SINKS` prints, for each declared sink, whether code is connected, its next event, the
+deliveries it is still owed, when it last delivered, the attempts of its oldest pending delivery,
+its last failure and `missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
+own events under, `commit` and those beginning `setting.`, `schema.`, `row.` and `schedule.`,
+with `SchemaInvalid`.
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under -->
+
+
 `DROP TRIGGER`, `DROP ROUTE` and `DROP SCHEDULE` accept `IF EXISTS`;
 `DROP TRIGGER ... ON table` checks that the trigger belongs to that table. A schedule declared
 again under the same name replaces its declaration and resets its first due time.
@@ -594,8 +617,8 @@ external notifications must wait for durable commit.
 For `CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)`, name its code at open with
 `DatabaseOpenOptions::schedule("advance", code)`, where the code is
 `Fn(&InSave) -> Result<()> + Send + Sync + 'static`. It writes through the `InSave` it is
-handed. Declaring schedules requires a full handle. Each successful run's rows, pending route
-actions and next due time commit together. A failed run discards its writes, consumes the tick
+handed. Declaring schedules requires a full handle. Each successful run's rows, the row events
+its routes select and next due time commit together. A failed run discards its writes, consumes the tick
 and returns an error through the maintenance cycle. Due-time progress survives reopen and does
 not invalidate an unrelated open row transaction.
 
@@ -633,8 +656,8 @@ event retains its memory charge until dropped; disconnected channels are removed
 connected code (`callback_registered`), and its counters. Its `live` is true when the counts are the running
 writer's: on a writer handle, or on a session opened through a writer that is still open; it is
 false when they are read from the store. `sink_metrics(name)?` returns that sink's confirmed
-outcome counters for this open and its committed pending depth; pending actions remain visible
-after reopen. The two reports and the two subscription calls are the full handle's; a
+outcome counters for this open and, in `queued`, the deliveries it is still owed, read from its
+saved place, so they remain visible after reopen. The two reports and the two subscription calls are the full handle's; a
 `ScopedDatabase` has none of them. Each schedule's status says whether it is `paused`.
 <!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
 
@@ -646,9 +669,10 @@ those three allow; `None` declares nothing for that rule; labels are built with
 `ScopeLabel::new("a")`. A principal is who the handle acts as, such as `Principal::agent("ann")`
 or `Principal::human("bob")`, each returning `Err(Error::PrincipalEmpty)` for an empty name; a
 handle with no declared principal (`None`) acts as `Principal::HOST`, and each commit's saved
-events name the principal that made it. Such a handle is a `ScopedDatabase`, which is never
+events name the principal that made it. The engine's own commits name `system`, which no handle
+may act as: `Principal::try_from` refuses such a saved principal with `Error::PrincipalSystem`. Such a handle is a `ScopedDatabase`, which is never
 administrative: only the full handle `Database::open` gives may run `CREATE`, `ALTER`, `DROP`,
-`SET MEMORY_LIMIT`, `SHOW EVENTS`, and the two `SHOW VECTOR_*` statements, and only it has the
+`SET MEMORY_LIMIT`, `SHOW EVENTS`, `SHOW SINKS`, and the two `SHOW VECTOR_*` statements, and only it has the
 store's control calls, such as `set_memory_limit` and `run_maintenance_cycle`. `SHOW EVENTS`
 prints each saved commit's events newest first (default `LIMIT 100`, capped at 64 MiB and
 retiring oldest-first under `DISK_LIMIT`). `scoped_with_constraints(None,

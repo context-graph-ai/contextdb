@@ -591,7 +591,7 @@ fn a_pattern_that_meets_a_row_needing_a_grant_is_refused_unless_another_rule_hid
         edge(&db, id as i64 + 1, a, b, 1);
     }
     let narrowed = in_contexts(&db, &[1]);
-    let system = db.scoped_with_constraints(None, None, Some(Principal::HOST));
+    let host = db.scoped_with_constraints(None, None, Some(Principal::HOST));
     let required = |table: &str| Error::PrincipalRequired {
         table: table.to_owned(),
     };
@@ -626,7 +626,7 @@ fn a_pattern_that_meets_a_row_needing_a_grant_is_refused_unless_another_rule_hid
             "a document of the reader's Context at depth 2",
         ),
         (
-            &system,
+            &host,
             20,
             step,
             required("files"),

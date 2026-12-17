@@ -160,6 +160,8 @@ pub(crate) struct Work<'a> {
     observer: Option<&'a dyn ReadProgressObserver>,
     /// The whole-store check `SHOW CONTENT_SIZE` reports from.
     pub(crate) verify: Verify,
+    /// Whether a sink has code connected, for `SHOW SINKS`; `None` where no writer is known.
+    pub(crate) connected: Option<Connected<'a>>,
 }
 impl<'a> Work<'a> {
     pub(crate) fn new(
@@ -181,6 +183,7 @@ impl<'a> Work<'a> {
             stop,
             observer,
             verify,
+            connected: None,
             generation: stop.load(Ordering::Relaxed),
             started: system::now_millis(clock),
         }
@@ -473,7 +476,10 @@ pub(crate) fn run(
         read,
         (quota, work, figures, parsing),
         work.and_then(|work| work.limits.tables.as_ref()),
-        work.map(|work| work.verify),
+        (
+            work.map(|work| work.verify),
+            work.and_then(|work| work.connected),
+        ),
         (reader, params, now),
     )? {
         return Ok(shown.measured(quota, reader));
@@ -573,6 +579,10 @@ pub(crate) struct Figures<'a> {
 
 /// The whole-store check `SHOW CONTENT_SIZE` reports from.
 pub(crate) type Verify = fn(&View, &Catalog, &Quota) -> Result<Owned<VerifyReport>>;
+
+/// Whether a sink has code connected, asked by name. A session that knows of no running writer
+/// gives none, and the report prints NULL.
+pub(crate) type Connected<'a> = &'a dyn Fn(&str) -> bool;
 
 /// What a write reads the SELECTs inside its statement with.
 #[derive(Clone, Copy)]

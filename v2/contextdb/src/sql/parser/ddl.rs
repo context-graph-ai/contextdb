@@ -449,13 +449,10 @@ pub(super) fn event_declaration(pair: Pair<'_>) -> Result<Statement> {
         }),
         Rule::create_sink_stmt => Sink(SinkDecl {
             name,
-            sink_type: if get(Rule::sink_type)
-                .as_str()
-                .eq_ignore_ascii_case("callback")
-            {
-                SinkType::Callback
-            } else {
-                SinkType::Webhook
+            // With no TYPE, the sink is a callback.
+            sink_type: match child(pair.clone(), Rule::sink_type) {
+                Some(kind) if kind.as_str().eq_ignore_ascii_case("webhook") => SinkType::Webhook,
+                _ => SinkType::Callback,
             },
             url: child(pair.clone(), Rule::sink_url_clause).map(|p| string(&first(p))),
         }),

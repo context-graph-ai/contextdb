@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use super::{Open, Staged};
-use crate::events::{CASCADE_DEPTH_CAP, audit_fired};
+use crate::events::{CASCADE_DEPTH_CAP, audit_fired, triggers_on};
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
 use crate::schema::Catalog;
@@ -19,7 +19,7 @@ use crate::sql::ast::EventDeclaration;
 use crate::store::{Key, Read, StagedValues, TableId};
 use crate::system::locked;
 use crate::types::{
-    Error, Kind, Result, ScheduleDecl, TriggerContext, TriggerEvent, Value, heap_bytes,
+    Error, EventTypeTrigger, Result, ScheduleDecl, TriggerContext, TriggerEvent, Value, heap_bytes,
 };
 
 pub(crate) type TriggerCode = dyn Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync;
@@ -212,20 +212,45 @@ struct Dispatch {
     through: Option<TriggerEvent>,
 }
 
-/// Dispatches each trigger/table/key once; only new staging calls are examined after a callback.
-/// The caller still owns the commit lock and performs the sole durable commit afterwards.
-/// Written through, the statement's rows are read one at a time from their notes, as it left them.
-pub(crate) fn fire(open: &Open, staged: Staged) -> (Staged, Result<()>) {
-    if staged.changes.is_empty() || staged.catalog.events.is_empty() {
-        return (staged, Ok(()));
+/// A write after host code ran on it. The write comes back even when the code failed, so that
+/// the caller can undo it and let go of its storage transaction.
+pub(crate) struct HostRun<W> {
+    pub(crate) write: W,
+    pub(crate) result: Result<()>,
+}
+
+/// Fires every trigger that listens to what `staged` changed.
+///
+/// When no changed table has a trigger for its kinds of change, the write comes back at once:
+/// no row is read and no memory is taken.
+///
+/// A trigger fires once for each table and key, however often the row was staged. A row written
+/// by a trigger's code is looked at after that code returns, one level deeper. Past 16 levels the
+/// whole write is refused with `TriggerCascadeDepthExceeded`. Written through, the statement's
+/// rows are read one at a time from their notes, as it left them.
+pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
+    let (changes, catalog) = (&staged.changes, &staged.catalog);
+    let fires = |op: TriggerEvent| {
+        let op = EventTypeTrigger::from(op);
+        move |table: &crate::store::ChangedTable| {
+            table.ops.may_include(op) && triggers_on(catalog, table.id, op).next().is_some()
+        }
+    };
+    let any = [TriggerEvent::Insert, TriggerEvent::Update];
+    if !any
+        .into_iter()
+        .any(|op| changes.changed_tables().any(|t| fires(op)(&t)))
+    {
+        return HostRun {
+            write: staged,
+            result: Ok(()),
+        };
     }
     let quota = staged.quota.clone();
     let begun = open.cancels(0);
-    let (changes, catalog) = (&staged.changes, &staged.catalog);
-    let fires = |(table, _): (TableId, u64)| catalog.on(table, Kind::Trigger).next().is_some();
     let through = changes
         .operation
-        .filter(|_| changes.streaming() && changes.changed_tables().any(fires));
+        .filter(|&op| changes.streaming() && changes.changed_tables().any(|t| fires(op)(&t)));
     with_bound(open, staged, |save| {
         let mut dispatch = Dispatch {
             initial: VecDeque::new(),
@@ -288,13 +313,12 @@ pub(crate) fn running(open: &Open, name: Option<String>, schedule: bool) {
     open.committing.1.notify_all();
 }
 
-/// Lends `staged` to host code, `run`, through the one [`InSave`] it is handed, and takes it
-/// back when the code returns.
+/// Lends the write to `run`, host code, and takes it back when the code returns or panics.
 pub(crate) fn with_bound(
     open: &Open,
     mut staged: Staged,
     run: impl FnOnce(&InSave<'_>) -> Result<()>,
-) -> (Staged, Result<()>) {
+) -> HostRun<Staged> {
     // To its callbacks, what was staged before they run is rows, as a statement's rows are.
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
@@ -308,7 +332,10 @@ pub(crate) fn with_bound(
         reader: &reader,
         _here: PhantomData,
     });
-    (staged.into_inner(), result)
+    HostRun {
+        write: staged.into_inner(),
+        result,
+    }
 }
 
 impl Dispatch {
@@ -333,13 +360,7 @@ impl Dispatch {
             {
                 continue;
             }
-            for (declaration, _) in staged.catalog.on(table_id, Kind::Trigger) {
-                let EventDeclaration::Trigger(trigger) = declaration else {
-                    continue;
-                };
-                if trigger.event != event {
-                    continue;
-                }
+            for trigger in triggers_on(&staged.catalog, table_id, event.into()) {
                 // Charge the identity, temporary lookup key and queue slot before allocating.
                 if !noted {
                     let bytes = (trigger.name.len() + key.as_bytes().len() + 512) as u64;
@@ -401,7 +422,11 @@ impl Dispatch {
             return Ok(());
         };
         let (changes, quota) = (&staged.changes, &staged.quota);
-        let fires = |id| staged.catalog.on(id, Kind::Trigger).next().is_some();
+        let fires = |id| {
+            triggers_on(&staged.catalog, id, event.into())
+                .next()
+                .is_some()
+        };
         let mut cover = quota.peak_lease("trigger row")?;
         while self.initial.is_empty() && !after.is_empty() {
             let view = changes.committed();

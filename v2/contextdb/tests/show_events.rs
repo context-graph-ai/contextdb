@@ -8,25 +8,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
+use contextdb::event::EventId;
 use contextdb::{Error, ReadLimits, ReadSession, Value, params};
 use support::{Run, Shown};
 
-/// Where an event a row of `SHOW EVENTS` prints sits: its commit and its index.
-fn at(row: &[Value]) -> (Value, Value) {
-    (row[0].clone(), row[1].clone())
-}
-
-/// The whole number a commit or an index is printed as.
-fn number(value: &Value) -> i64 {
-    match value {
-        Value::Int64(n) => *n,
-        other => panic!("SHOW EVENTS printed {other:?} for a whole number"),
-    }
-}
-
-/// Where each event a statement prints sits, in its order.
-fn ats(rows: &[Vec<Value>]) -> Vec<(Value, Value)> {
-    rows.iter().map(|row| at(row)).collect()
+/// The ids of the events a statement prints, in its order.
+fn event_ids(rows: &[Vec<Value>]) -> Vec<EventId> {
+    rows.iter()
+        .map(|row| support::listed_event_id(row))
+        .collect()
 }
 
 /// Every event a statement's condition keeps, newest first.
@@ -56,18 +46,16 @@ fn without_limit_the_newest_hundred_and_limit_one_stops_before_an_older_failing_
     let shown = support::rows(&db, "SHOW EVENTS");
     assert_eq!(shown.len(), 100, "without LIMIT, the newest 100");
     assert_eq!(shown[..], all[..100], "the newest 100 in the one order");
-    let mut oldest_first = ats(&all);
+    let mut oldest_first = event_ids(&all);
     oldest_first.reverse();
     let mut sorted = oldest_first.clone();
-    sorted.sort_by_key(|(commit, index)| (number(commit), number(index)));
+    sorted.sort();
     sorted.dedup();
     assert_eq!(oldest_first, sorted, "each event once, newest first");
+    let create = oldest_first[0].commit().get();
     assert_eq!(
         oldest_first[..2],
-        [
-            (all[121][0].clone(), Value::Int64(0)),
-            (all[121][0].clone(), Value::Int64(1))
-        ],
+        [support::event_id(create, 0), support::event_id(create, 1)],
         "the CREATE TABLE's commit saved its schema event, then its summary"
     );
 
@@ -77,8 +65,10 @@ fn without_limit_the_newest_hundred_and_limit_one_stops_before_an_older_failing_
     support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 777");
     let condition = "type = 'commit' OR 1 / index = 1";
     let first = support::rows(&db, &format!("SHOW EVENTS WHERE {condition} LIMIT 1"));
-    assert_eq!(first.len(), 1, "the newest row qualifies");
-    assert_eq!(first[0][3], support::text("commit"));
+    let [row] = first.as_slice() else {
+        panic!("the newest row qualifies: {first:?}")
+    };
+    assert_eq!(row[3], support::text("commit"));
     let whole = db.execute(
         &format!("SHOW EVENTS WHERE {condition} LIMIT 2"),
         &params! {},
@@ -110,24 +100,24 @@ fn where_is_the_condition_a_select_takes() {
         "type = $a AND index = 0",
         &params! {"a" => "schema.create"},
     );
-    assert_eq!(bound.len(), 1, "one CREATE TABLE");
-    assert_eq!(support::word(&bound[0], "subject"), "t");
+    let [row] = bound.as_slice() else {
+        panic!("one CREATE TABLE: {bound:?}")
+    };
+    assert_eq!(support::word(row, "subject"), "t");
+    assert_eq!(support::word(row, "principal"), "host", "the full handle's");
     assert_eq!(
-        support::word(&bound[0], "principal"),
-        "host",
-        "the full handle's"
-    );
-    assert_eq!(
-        support::json(&bound[0], "body"),
+        support::json(row, "body"),
         contextdb::serde_json::json!({
             "object": "table",
             "statement": "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         })
     );
     let tables = events(&db, "type = 'commit' AND body->>'rows' = '1'", &params! {});
-    assert_eq!(tables.len(), 1, "one commit of one row");
+    let [row] = tables.as_slice() else {
+        panic!("one commit of one row: {tables:?}")
+    };
     assert_eq!(
-        support::json(&tables[0], "body"),
+        support::json(row, "body"),
         contextdb::serde_json::json!({"rows": 1, "tables": ["t"]})
     );
     // A `$name` nothing is bound to is refused under `LIMIT 0` too, and before a subquery runs:
@@ -215,7 +205,7 @@ fn a_cancel_stops_a_show_events_that_matches_nothing() {
 }
 
 /// Where each event a cursor over `sql` gives sits, fetched `page` rows at a time to its end.
-fn paged(session: &contextdb::ReadSession, sql: &str, page: usize) -> Vec<(Value, Value)> {
+fn paged(session: &contextdb::ReadSession, sql: &str, page: usize) -> Vec<EventId> {
     let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
     let mut ids = Vec::new();
     while cursor.has_more() {
@@ -224,7 +214,7 @@ fn paged(session: &contextdb::ReadSession, sql: &str, page: usize) -> Vec<(Value
             fetched.rows().len() <= page,
             "a page holds at most what it asked"
         );
-        ids.extend(fetched.rows().iter().map(|row| at(row)));
+        ids.extend(event_ids(fetched.rows()));
     }
     ids
 }
@@ -238,9 +228,9 @@ fn a_cursor_gives_the_rows_a_statement_gives_and_runs_the_conditions_subqueries(
     }
     let session = db.read_session(ReadLimits::default()).unwrap();
     // 102 events are saved; without LIMIT both give the newest 100, in the one order.
-    let all = ats(&support::rows(&session, "SHOW EVENTS LIMIT 1000"));
+    let all = event_ids(&support::rows(&session, "SHOW EVENTS LIMIT 1000"));
     assert_eq!(all.len(), 102);
-    let ids = ats(&support::rows(&session, "SHOW EVENTS"));
+    let ids = event_ids(&support::rows(&session, "SHOW EVENTS"));
     assert_eq!(ids, all[..100]);
     assert_eq!(
         paged(&session, "SHOW EVENTS", 7),
@@ -252,9 +242,9 @@ fn a_cursor_gives_the_rows_a_statement_gives_and_runs_the_conditions_subqueries(
 
     // The condition's subqueries are worked out once, before the first event, with the
     // statement's parameters, directly and in a cursor.
-    let (create, summary) = (all[101].clone(), all[100].clone());
+    let (create, summary) = (all[101], all[100]);
     for (condition, wanted) in [
-        ("1 IN (SELECT 1)", vec![all[0].clone()]),
+        ("1 IN (SELECT 1)", vec![all[0]]),
         ("subject IN (SELECT n FROM t WHERE id = $id)", vec![]),
         (
             "type = (SELECT 'schema.create') AND subject IN (SELECT 't')",
@@ -266,10 +256,10 @@ fn a_cursor_gives_the_rows_a_statement_gives_and_runs_the_conditions_subqueries(
         let sql = format!("SHOW EVENTS WHERE {condition} LIMIT 1");
         let bound = params! {"id" => 1_i64};
         let direct = session.execute(&sql, &bound).unwrap();
-        assert_eq!(ats(direct.rows()), wanted, "{sql}");
+        assert_eq!(event_ids(direct.rows()), wanted, "{sql}");
         let mut cursor = session.open_cursor(&sql, &bound).unwrap();
         let fetched = cursor.fetch(None).unwrap();
-        assert_eq!(ats(fetched.rows()), wanted, "{sql} in a cursor");
+        assert_eq!(event_ids(fetched.rows()), wanted, "{sql} in a cursor");
     }
 }
 
@@ -301,11 +291,15 @@ fn a_cursor_pages_through_events_whose_whole_answer_is_past_memory() {
     let pages = paged(&session, sql, 4);
     assert_eq!(pages.len(), 64);
     for (n, pair) in pages.chunks(2).enumerate() {
-        let (commit, index) = (&pair[0].0, [&pair[0].1, &pair[1].1]);
-        assert_eq!(pair[1].0, *commit, "commit {n}: its two events together");
-        assert_eq!(index, [&Value::Int64(1), &Value::Int64(0)], "commit {n}");
+        let commit = pair[0].commit();
+        assert_eq!(
+            pair[1].commit(),
+            commit,
+            "commit {n}: its two events together"
+        );
+        assert_eq!([pair[0].index(), pair[1].index()], [1, 0], "commit {n}");
     }
-    let commits: Vec<_> = pages.iter().step_by(2).map(|at| number(&at.0)).collect();
+    let commits: Vec<_> = pages.iter().step_by(2).map(|id| id.commit()).collect();
     assert!(
         commits.windows(2).all(|two| two[0] > two[1]),
         "newest first: {commits:?}"
@@ -366,9 +360,9 @@ fn a_condition_naming_no_event_column_is_refused_as_a_select_refuses_it_on_any_l
 
 #[test]
 fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_and_in_a_cursor() {
-    // A subquery in the condition reads its table as a SELECT's does: `tables_read` names it,
-    // a reader limited to other tables is refused it, and a list past a reader's memory moves
-    // to work, as a SELECT's does, directly and in a cursor.
+    // Directly and in a cursor, a subquery in the condition reads its table as a SELECT's does:
+    // `tables_read` names it, a reader limited to other tables is refused it, and an IN list past
+    // the reader's memory spills to the `work/` folder on disk.
     let db = support::open(&support::folder("show-events-subquery-tables"));
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
     support::run(&db, "CREATE TABLE u (id INTEGER PRIMARY KEY)");
@@ -389,8 +383,7 @@ fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_an
             .unwrap();
     }
     let sql = "SHOW EVENTS WHERE subject IN (SELECT note FROM secret)";
-    let ids = ats;
-    let wanted = ids(&support::rows(
+    let wanted = event_ids(&support::rows(
         &db,
         "SHOW EVENTS WHERE subject IN ('t', 'u') LIMIT 100000",
     ));
@@ -423,7 +416,7 @@ fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_an
     let direct = small
         .execute(sql, &params! {})
         .unwrap_or_else(|error| panic!("directly, the list moves to work: {error:?}"));
-    assert_eq!(ids(direct.rows()), wanted, "directly");
+    assert_eq!(event_ids(direct.rows()), wanted, "directly");
     drop(direct);
     assert_eq!(
         paged(&small, sql, 1),
@@ -457,7 +450,7 @@ fn a_name_that_poses_as_another_principal_prints_escaped_and_a_condition_on_the_
 }
 
 #[test]
-fn each_commit_names_who_made_it_and_a_declaration_that_changed_nothing_saves_no_event() {
+fn each_commit_names_its_principal_and_unchanged_declarations_save_no_schema_event() {
     // The full handle's commits are the host's; a handle that names a principal names it; a
     // schedule's callback is the system's. Every commit names someone. A CREATE ... IF NOT EXISTS or DROP ... IF EXISTS that
     // changed nothing saves only its commit's summary.

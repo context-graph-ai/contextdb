@@ -8,16 +8,19 @@
 //! - A version of a row belongs to a declared table and has no undeclared cells either.
 //! - An index entry points at a row that exists, and that row gives back the same entry. A
 //!   kept count over the index checks each of its groups as the index's entries go by.
-//! - A delivery and an audit record read as they should, and a schedule's cursor belongs to a
-//!   declared schedule.
+//! - An audit record reads as it should, and a schedule's cursor belongs to a declared schedule.
+//! - A sink's pending delivery comes before the sink's next event and names a kept event that
+//!   routes to that sink by that route.
 //! - A vector record agrees with its column (`vector::verify_record`).
 //! - The saved events follow each other with no gap: their indexes rise by one inside a commit,
-//!   and every commit ends with its summary. Only the oldest event kept may start part-way
-//!   into its commit, where retiring the oldest events stopped.
+//!   and every commit ends with its summary. An erased event keeps its place and is never a
+//!   summary. Only the oldest event kept may start part-way into its commit, where retiring the
+//!   oldest events stopped. The large body of a kept event loads from its slices.
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
-//! and its count of their bytes, and each table's row count, index entry counts and kept
-//! counts against what the walk met.
+//! and its count of their bytes, each sink's `waiting` against its pending deliveries and the
+//! deliveries the log holds for it from its next event on, and each table's row count, index
+//! entry counts and kept counts against what the walk met.
 
 use std::collections::BTreeMap;
 use std::ops::Bound::Included;
@@ -25,8 +28,9 @@ use std::ops::Bound::Included;
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{
-    Cell, CountId, EVENT_KEY_BYTES, Entry, IndexId, Key, Read, Record, Row, TableId, VectorId,
-    VectorRecord, View, read_event, reading,
+    Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row, SinkRecord,
+    StoredEvent, TableId, VectorId, VectorRecord, View, event_bill, read_event, read_record,
+    reading,
 };
 use crate::types::event::{EventId, EventType};
 use crate::types::{ContentSize, Kind, Result, Value, VerifyReport};
@@ -58,12 +62,15 @@ struct Walk<'a> {
     cover: PeakLease,
     report: VerifyReport,
     /// The rows met of each table.
-    rows: Vec<u64>,
+    row_counts: Vec<u64>,
     indexes: BTreeMap<IndexId, IndexCheck>,
     counts: BTreeMap<CountId, CountCheck>,
     /// For each vector column: its table, the column, and the owners of its partitions.
     vectors: BTreeMap<VectorId, (usize, &'a VectorColumn, Owners)>,
     events: EventsMet,
+    /// For each sink with a place in the log: its next event, its `waiting`, and the pending
+    /// deliveries met.
+    sinks: BTreeMap<String, (EventId, u64, u64)>,
 }
 
 /// What the walk has met of one index.
@@ -140,7 +147,7 @@ impl<'a> Walk<'a> {
             view,
             catalog,
             quota,
-            rows: vec![0; tables.len()],
+            row_counts: vec![0; tables.len()],
             tables,
             held,
             answer,
@@ -150,6 +157,7 @@ impl<'a> Walk<'a> {
             counts,
             vectors,
             events: EventsMet::default(),
+            sinks: BTreeMap::new(),
         })
     }
 
@@ -168,8 +176,9 @@ impl<'a> Walk<'a> {
                     .records += 1;
                 Ok(())
             }
-            Record::Delivery(key, value) => {
-                crate::events::validate(view, key, value, &mut loaded).map(drop)
+            Record::Sink(key, value) => {
+                let record = read_record(key, value);
+                self.sink(record.ok_or_else(|| view.damaged("an invalid sink record"))?)
             }
             Record::Audit(value) => match crate::events::read_audit(value) {
                 Some(_) => Ok(()),
@@ -223,7 +232,7 @@ impl<'a> Walk<'a> {
             check.called_for += u64::from(called_for);
             loaded.shrink(loaded.bytes());
         }
-        self.rows[at] += 1;
+        self.row_counts[at] += 1;
         self.report.tables[at].rows += bytes;
         self.report.tables[at].large_values += large;
         Ok(())
@@ -250,7 +259,7 @@ impl<'a> Walk<'a> {
         loaded: &mut Lease,
     ) -> Result<()> {
         let view = self.view;
-        let check = self.indexes.get(&id).ok_or_else(|| undeclared(view))?;
+        let check = self.indexes.get_mut(&id).ok_or_else(|| undeclared(view))?;
         let (at, index) = (check.table, check.place);
         let table = self.tables[at];
         let name = index_name(table, index);
@@ -264,10 +273,7 @@ impl<'a> Walk<'a> {
         if expected.is_none_or(|entry| entry.key.as_bytes() != entry_bytes || entry.cut != cut) {
             return Err(damage());
         }
-        self.indexes
-            .get_mut(&id)
-            .expect("set up for each index")
-            .met += 1;
+        check.met += 1;
         for count in table
             .rules
             .counts
@@ -341,6 +347,13 @@ impl<'a> Walk<'a> {
     /// totals agree with what the walk met.
     fn finish(self) -> Result<crate::Owned<VerifyReport>> {
         self.events.finish(self.view)?;
+        for (sink, &(next, waiting, pending)) in &self.sinks {
+            let owed = pending + self.view.deliveries_from(sink, next)?;
+            if owed != waiting {
+                let damage = format!("sink {sink} waits for {waiting} deliveries, not {owed}");
+                return Err(self.view.damaged(&damage));
+            }
+        }
         for (at, table) in self.tables.iter().enumerate() {
             self.table_totals(at, table)?;
         }
@@ -351,7 +364,7 @@ impl<'a> Walk<'a> {
     /// rows call for, and each kept count has a record for every group, the last one included.
     fn table_totals(&self, at: usize, table: &Table) -> Result<()> {
         let view = self.view;
-        if self.rows[at] != view.count(table.id)? {
+        if self.row_counts[at] != view.count(table.id)? {
             let name = &table.name;
             return Err(view.damaged(&format!("row count of {name} differs from its rows")));
         }
@@ -375,6 +388,37 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
+    /// A sink's place, met before its pending deliveries: each of those comes before the next
+    /// event and names a kept event that routes to the sink by its route.
+    fn sink(&mut self, record: SinkRecord<'_>) -> Result<()> {
+        let view = self.view;
+        match record {
+            SinkRecord::Position(sink, position) => {
+                self.held.grow((sink.len() + 64) as u64)?;
+                let met = (position.next, position.waiting, 0);
+                self.sinks.insert(sink.to_owned(), met);
+            }
+            SinkRecord::Pending(id, delivery) => {
+                let place = self.sinks.get_mut(id.sink);
+                let bad = || view.damaged("a pending delivery names no saved event for its sink");
+                let (next, _, pending) = place.ok_or_else(bad)?;
+                let mut routed = 0;
+                let span = (Included(id.event), Included(id.event));
+                view.events_oldest_first(span, &mut |_, bytes| {
+                    routed = view.routes_to(bytes, id.sink, Some(id.route))?;
+                    Ok(false)
+                })?;
+                // A delivery is uncertain only once a call was made.
+                let uncertain = delivery.state == PendingState::Uncertain;
+                if id.event >= *next || routed != 1 || uncertain && delivery.attempts == 0 {
+                    return Err(bad());
+                }
+                *pending += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the table `id` is among the declared tables.
     fn table_at(&self, id: TableId) -> Result<usize> {
         let at = self.tables.iter().position(|table| table.id == id);
@@ -382,7 +426,6 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The damage of a record that belongs to nothing declared.
 fn undeclared(view: &View) -> crate::types::Error {
     view.damaged("a record has no declared owner")
 }
@@ -407,8 +450,14 @@ impl EventsMet {
         if id.commit() == crate::types::TxId(0) || id.commit() > view.commit() {
             return Err(invalid());
         }
-        let record = read_event(value).ok_or_else(invalid)?;
-        record.change(&mut Vec::new(), lease)?.ok_or_else(invalid)?;
+        let summary = match read_event(value).ok_or_else(invalid)? {
+            StoredEvent::Kept(record) => {
+                let mut scratch = EventScratch::new(lease.split(0));
+                record.change(view, &mut scratch)?.ok_or_else(invalid)?;
+                record.event_type() == EventType::Commit
+            }
+            StoredEvent::Erased => false,
+        };
         let follows = match self.last {
             None => true,
             Some((last, true)) => id.commit() > last.commit() && id.index() == 0,
@@ -420,8 +469,8 @@ impl EventsMet {
             return Err(view.damaged("a saved event is missing"));
         }
         self.first.get_or_insert(id);
-        self.last = Some((id, record.event_type() == EventType::Commit));
-        self.bytes += EVENT_KEY_BYTES + value.len() as u64;
+        self.last = Some((id, summary));
+        self.bytes += event_bill(value);
         Ok(())
     }
 
@@ -432,12 +481,12 @@ impl EventsMet {
         let bytes = view.saved_event_bytes()?;
         let sound = match (self.first, self.last) {
             (Some(first), Some((_, ended))) => {
-                ended && first == view.oldest_saved_event()? && self.bytes == bytes
+                ended && first == view.oldest_event_mark()? && self.bytes == bytes
             }
             // With every event retired, the oldest-event mark points past the last one
             // retired, so validate the mark is well-formed and the byte bill is zero.
             _ => {
-                view.oldest_saved_event()?;
+                view.oldest_event_mark()?;
                 bytes == 0
             }
         };

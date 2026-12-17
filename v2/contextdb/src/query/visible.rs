@@ -97,12 +97,8 @@ impl<'a> Visible<'a> {
             // and any other issuer's principal hold none.
             let actor = reader.principal.as_deref().map(Principal::actor);
             let (kind, name) = match actor {
-                Some(Subject::Id(issued)) if issued.issuer() == AGENT => {
-                    ("Agent", issued.subject())
-                }
-                Some(Subject::Id(issued)) if issued.issuer() == HUMAN => {
-                    ("Human", issued.subject())
-                }
+                Some(Subject::Id(issued)) if issued.issuer() == AGENT => ("Agent", issued.name()),
+                Some(Subject::Id(issued)) if issued.issuer() == HUMAN => ("Human", issued.name()),
                 None | Some(Subject::Host | Subject::System | Subject::Id(_)) => {
                     return Err(Error::PrincipalRequired {
                         table: table.name.clone(),

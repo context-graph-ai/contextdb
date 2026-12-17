@@ -1550,8 +1550,11 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     if let Some(role) = support::role() {
         let db = support::open(&role.folder);
         let _connected = db
-            .connect_sink("outgoing", None, |e| match e.action_id {
-                2 => support::wait_to_be_killed("calling 2"),
+            .connect_sink("outgoing", None, |e| match e.row_values["id"] {
+                Value::Int64(2) => {
+                    support::say(format!("cut {} {}", e.event_id, e.route));
+                    support::wait_to_be_killed("calling 2")
+                }
                 _ => Ok(()),
             })
             .unwrap();
@@ -1560,7 +1563,15 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     let folder = support::folder("kill-in-sink-call");
     support::close(support::delivery_queue(&folder, 8, 2));
     let mut child = Child::start("a_cut_sink_call_is_uncertain_and_retried", "sink", &folder);
-    child.until("calling 2");
+    let before = child.until("calling 2");
+    let cut = before
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("cut "));
+    let (event_id, route) = cut
+        .and_then(|cut| cut.split_once(' '))
+        .expect("the child named the delivery it was cut in");
+    let cut: (contextdb::event::EventId, String) = (event_id.parse().unwrap(), route.to_owned());
     child.kill();
     // A reader opens at once on what the killed writer last saved: the cut call is queued and
     // uncertain.
@@ -1575,8 +1586,14 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     drop((status, reader));
     let db = support::open(&folder);
     let _connected = db
-        .connect_sink("outgoing", None, |e| {
-            assert_eq!(e.action_id, 2, "only the cut one comes again");
+        .connect_sink("outgoing", None, move |e| {
+            assert_eq!(
+                e.row_values["id"],
+                Value::Int64(2),
+                "only the cut one comes again"
+            );
+            let again = (e.event_id, e.route.clone());
+            assert_eq!(again, cut, "it comes again by the same event id and route");
             Ok(())
         })
         .unwrap();

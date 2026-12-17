@@ -5,7 +5,8 @@
 //!
 //! 1. one for each setting the commit changed, with its value before and after;
 //! 2. one for each declaration that changed the catalog, with its statement;
-//! 3. last, the commit's summary: how many rows it changed and in which tables.
+//! 3. one for each row a route selected, saved by `events/rows.rs`;
+//! 4. last, the commit's summary: how many rows it changed and in which tables.
 //!
 //! The summary carries the commit layer, when the commit happened and who made it, which every
 //! other event of the commit shares. Saving it last keeps it until the last of its commit's
@@ -18,20 +19,21 @@
 //! retires the oldest; `query/events.rs` prints them for `SHOW EVENTS`.
 
 use super::CommitEvent;
-use crate::settings::{Declared, Kind, SETTINGS};
+use crate::settings::{Declared, SETTINGS, StoredNumber};
 use crate::sql::Plan;
 use crate::sql::ast::EventDeclaration;
 use crate::store::{ChangeSet, Read as _};
 use crate::types::Result;
-use crate::types::event::{Change, Commit, SchemaObject, SchemaOp, SettingValue, TableNames};
+use crate::types::event::{
+    Change, Commit, CommitSummary, NameList, SchemaObject, SchemaOp, SettingValue,
+};
 use std::borrow::Cow;
 
-/// Saves a commit's events in `changes`: its setting changes, then the `declared` declarations
-/// that changed the catalog, then its `summary`. Every event shares the commit layer `commit`.
-pub(crate) fn save<'a>(
+/// Saves the commit's setting changes and the `declared` declarations that changed the catalog.
+/// Every event shares the commit layer `commit`.
+pub(crate) fn save_statements<'a>(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
-    summary: &CommitEvent,
     declared: impl Iterator<Item = (&'a Plan, &'a str)>,
 ) -> Result<()> {
     save_settings(changes, &commit)?;
@@ -41,9 +43,18 @@ pub(crate) fn save<'a>(
             changes.put_event(commit, change)?;
         }
     }
-    let tables = TableNames::staged(summary.tables_changed());
+    Ok(())
+}
+
+/// Saves the commit's summary, always its last event.
+pub(crate) fn save_summary(
+    changes: &mut ChangeSet,
+    commit: Commit<'_>,
+    summary: &CommitEvent,
+) -> Result<()> {
+    let tables = NameList::staged(summary.tables_changed());
     let row_count = summary.row_count as u64;
-    let commit_change = Change::CommitSummary { row_count, tables };
+    let commit_change = Change::CommitSummary(CommitSummary::new(row_count, tables));
     changes.put_event(commit, commit_change).map(drop)
 }
 
@@ -78,9 +89,9 @@ fn setting_value(slot: usize, declared: Declared) -> SettingValue {
     match declared {
         Declared::Default => SettingValue::Default,
         Declared::Unlimited => SettingValue::Unlimited,
-        Declared::Value(number) => match SETTINGS[slot].1 {
-            Kind::Ratio(_) => SettingValue::Ratio(f64::from_bits(number)),
-            _ => SettingValue::Whole(number),
+        Declared::Value(number) => match crate::settings::stored_number(slot, number) {
+            StoredNumber::Ratio(ratio) => SettingValue::Ratio(ratio),
+            StoredNumber::Whole(whole) => SettingValue::Whole(whole),
         },
     }
 }

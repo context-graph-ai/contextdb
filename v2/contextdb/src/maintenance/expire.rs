@@ -23,7 +23,7 @@ pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
     let from = [&[AUDIT][..], &swept.to_be_bytes()].concat();
     let mut next = *swept;
     let (mut judged, mut expired) = (0, 0);
-    view.deliveries(
+    view.runtime_records(
         (Included(&from), Excluded(&[AUDIT + 1])),
         &mut |key, value| {
             let number = key

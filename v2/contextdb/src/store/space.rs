@@ -214,7 +214,7 @@ impl Store {
 
     /// With no disk limit, a commit of nothing under the turn, so a later transaction takes the
     /// pages the last commit freed; the commit number stays.
-    pub(crate) fn release(&self) -> Result<()> {
+    pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<()> {
         self.fit();
         let release = super::disk::release_freed(&self.data);
         release.map_err(|e| failure::failed(&self.held.folder, "release", e))

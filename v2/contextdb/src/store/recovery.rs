@@ -12,13 +12,29 @@ const RECOVERY_RESERVE_MIN: u64 = 64 * crate::types::MIB;
 const RECOVERY_FREE_MIN: u64 = 4 * crate::types::KIB;
 const RECOVERY_PROBE_PAGES: usize = 16;
 
-/// The room a write has under the disk limit, as `recovery_wait` measures it.
+/// The disk a commit left, measured while no reader could start.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiskMeasurement {
+    /// The bytes the folder uses.
+    pub(crate) used_bytes: u64,
+    /// The bytes free on its disk.
+    pub(crate) free_bytes: u64,
+}
+
+/// The bytes `data` uses and the disk limit it is held to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiskUsage {
+    pub(crate) used_bytes: u64,
+    pub(crate) limit_bytes: u64,
+}
+
+/// The room a write has under the disk limit.
 pub(crate) struct DiskRoom {
-    /// The bytes `data` uses and the limit, when the write must wait for maintenance to free
-    /// pages; `None` when it can go ahead.
-    pub(crate) wait_bounds: Option<(u64, u64)>,
+    /// The disk usage when the write must wait for maintenance to free pages; `None` when it
+    /// can go ahead.
+    pub(crate) wait_usage: Option<DiskUsage>,
     /// True when fewer pages than the target are free to take.
-    pub(crate) below_target_pages: bool,
+    pub(crate) below_target: bool,
 }
 
 impl Store {
@@ -38,7 +54,7 @@ impl Store {
     /// storage library's limit is taken from it. The pages a write can take are the growth left
     /// under the limit, the free pages, and the pages earlier commits freed that no reader holds.
     /// While recovery is still finding free pages, no write is counted as below its target.
-    pub(crate) fn recovery_wait(&self, pages: u64) -> Result<DiskRoom> {
+    pub(crate) fn measure_write_room(&self, pages: u64) -> Result<DiskRoom> {
         self.recount();
         self.fit();
         let (finding, bytes, limit) = self.recovery_state()?;
@@ -51,8 +67,8 @@ impl Store {
         let room = limit.saturating_sub(reserve).saturating_sub(bytes);
         if room >= RECOVERY_FREE_MIN.max(pages * super::PAGE_BYTES) {
             return Ok(DiskRoom {
-                wait_bounds: None,
-                below_target_pages: false,
+                wait_usage: None,
+                below_target: false,
             });
         }
         // A write first releases freed pages no reader holds, probing up to 16 pages for them.
@@ -60,9 +76,13 @@ impl Store {
             self.compaction(|t| Ok(t.compaction_space(&mut { RECOVERY_PROBE_PAGES })?))?;
         let wait = room < RECOVERY_FREE_MIN && (finding.is_some() || free + waiting == 0);
         let below = finding.is_none() && room / super::PAGE_BYTES + free + waiting < pages;
+        let usage = DiskUsage {
+            used_bytes: bytes,
+            limit_bytes: limit,
+        };
         Ok(DiskRoom {
-            wait_bounds: wait.then_some((bytes, limit)),
-            below_target_pages: below,
+            wait_usage: wait.then_some(usage),
+            below_target: below,
         })
     }
 

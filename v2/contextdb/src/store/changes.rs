@@ -17,7 +17,9 @@ pub struct ChangeSet {
     pub(super) write: Option<WriteTransaction>,
     pub(super) written: bool,
     pub(super) derived: u64,
-    pub(super) tally: BTreeMap<TableId, u64>,
+    /// Each table the write changed, with the kinds of change its rows had and, for a write in
+    /// parts, the rows written so far.
+    pub(super) tally: BTreeMap<TableId, (u64, RowOps)>,
     pub(super) held: Lease,
     /// The number of the last note queued: a statement's own are those queued after its start.
     pub(crate) queued: u64,
@@ -52,15 +54,18 @@ pub struct ChangeSet {
     /// Staged numbers of the vector part, by their place among the store's numbers.
     pub(super) numbers: BTreeMap<u64, u64>,
     /// The saved events the commit retires.
-    pub(super) retiring: Option<super::events::Retiring>,
+    pub(super) retiring: Option<super::retire::Retiring>,
+    /// The bytes `EVENT_BYTES` loses because this commit replaced older events with tombstones.
+    pub(super) erased_event_bytes: u64,
     /// The index the commit's next saved event takes. It lives outside the staged records, so
     /// a part written through keeps counting from where the last part stopped.
     pub(super) next_event_index: u32,
     /// The bytes of the large value a refused write left unwritten.
     pub(super) unwritten: u64,
-    /// The pages a write the store refused for room missed, as `refused` in `store/events.rs`
-    /// reckons them. Zero for a write that was not refused for room.
-    pub(crate) missing_pages: u64,
+    /// The extra pages a write refused at the disk limit needs to run again.
+    /// `ChangeSet::record_write_shortfall` in `store/retire.rs` sets it when deleting saved
+    /// events can help; `None` when it cannot.
+    pub(crate) missing_pages: Option<std::num::NonZeroU64>,
     /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
     pub(super) copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
@@ -73,6 +78,40 @@ pub struct ChangeSet {
     pub(super) undo: Lease,
     pub(super) reserved: Lease,
     pub(super) drain: bool,
+}
+
+/// A table the write changed: `rows` counts its changed rows, and `ops` may name a kind of
+/// change a later statement undid.
+pub(crate) struct ChangedTable {
+    pub(crate) id: TableId,
+    pub(crate) rows: u64,
+    pub(crate) ops: RowOps,
+}
+
+/// The kinds of change a table's rows may have had. It can name a kind that a later statement
+/// undid, and it never leaves out one that happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RowOps(u8);
+
+impl RowOps {
+    const INSERT: u8 = 1;
+    const UPDATE: u8 = 2;
+    const DELETE: u8 = 4;
+
+    fn bit(op: EventTypeTrigger) -> u8 {
+        match op {
+            EventTypeTrigger::Insert => Self::INSERT,
+            EventTypeTrigger::Update => Self::UPDATE,
+            EventTypeTrigger::Delete => Self::DELETE,
+        }
+    }
+
+    /// Also true for Update when a row was removed and then written again, which the commit
+    /// saves as an update.
+    pub(crate) fn may_include(self, op: EventTypeTrigger) -> bool {
+        let again = Self::INSERT | Self::DELETE;
+        self.0 & Self::bit(op) != 0 || op == EventTypeTrigger::Update && self.0 & again == again
+    }
 }
 
 /// Staged records of several tables, indexes or counts, by number and then by key.
@@ -156,9 +195,10 @@ impl ChangeSet {
             vectors: BTreeMap::new(),
             numbers: BTreeMap::new(),
             retiring: None,
+            erased_event_bytes: 0,
             next_event_index: 0,
             unwritten: 0,
-            missing_pages: 0,
+            missing_pages: None,
             copied: Vec::new(),
             made: 0,
             operation: None,
@@ -280,6 +320,11 @@ impl ChangeSet {
         }
         let rows = self.rows.entry(table.0).or_default();
         let new_key = rows.get(&key).map_or(new_key, |before| before.new_key);
+        let op = match (&values, new_key) {
+            (None, _) => EventTypeTrigger::Delete,
+            (Some(_), true) => EventTypeTrigger::Insert,
+            (Some(_), false) => EventTypeTrigger::Update,
+        };
         let row = StagedRow {
             bytes: size_of::<Row>() as u64
                 + held
@@ -293,6 +338,8 @@ impl ChangeSet {
         };
         let before = rows.insert(key.clone(), row);
         self.remember((Undo::Row(table.0, key, before, self.operation), bytes))?;
+        // Held with the table's summary charged above, or by `tallied` for a write in parts.
+        self.tally.entry(table).or_default().1.0 |= RowOps::bit(op);
         Ok(())
     }
 
@@ -449,7 +496,7 @@ impl ChangeSet {
         self.remember((Undo::Vector(key, before), bytes))
     }
 
-    /// A named runtime cursor uses the same charged record journal as delivery.
+    /// A named runtime cursor uses the same charged record journal as a sink's place.
     pub(crate) fn put_schedule(&mut self, name: &str, due: Option<u64>) -> Result<()> {
         let bytes = STAGED_BYTES + 2 * (name.len() + 1) as u64 + 8;
         self.write_room(bytes)?;
@@ -478,48 +525,6 @@ impl ChangeSet {
     /// Stages the number of the last audit record.
     pub(crate) fn put_last_audit(&mut self, value: u64) -> Result<()> {
         self.put_number(disk::LAST_AUDIT, value)
-    }
-
-    /// Builds pending bytes under the journal's charge. Outer None skips; inner None removes.
-    /// A new action takes its identity only after the route matched.
-    pub(crate) fn put_delivery(
-        &mut self,
-        action: Option<u64>,
-        row: Option<(TableId, &Key)>,
-        build: impl FnOnce(
-            &View,
-            Option<StagedValues<'_>>,
-            &mut Lease,
-        ) -> Result<Option<Option<Vec<u8>>>>,
-    ) -> Result<bool> {
-        let mark = self.reserved.bytes();
-        self.write_room(STAGED_BYTES + 18)?;
-        let staged = row
-            .and_then(|(table, key)| self.rows.get(&table.0)?.get(key))
-            .and_then(|row| Some((row.values.as_deref()?, row.left.as_slice())));
-        let result = build(&self.base, staged, &mut self.reserved);
-        match result {
-            Ok(Some(value)) => {
-                let bytes = self.reserved.bytes() - mark;
-                let action = match action {
-                    Some(action) => action,
-                    None => {
-                        let at = disk::LAST_ACTION;
-                        let base = self.base.last_action()?;
-                        let next = self.numbers.get(&at).copied().unwrap_or(base) + 1;
-                        self.put_number(at, next)?;
-                        next
-                    }
-                };
-                let key = Key([&[DELIVERY][..], &action.to_be_bytes()].concat());
-                self.stage_record(key, value, bytes)?;
-                Ok(true)
-            }
-            other => {
-                self.reserved.shrink(self.reserved.bytes() - mark);
-                other.map(|_| false)
-            }
-        }
     }
 
     /// Exactly the number disk::write stores, after set_number and rebase.

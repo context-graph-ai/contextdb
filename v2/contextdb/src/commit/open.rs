@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::settings::{Declared, MemoryLimit, Setting, StatementStatisticsLimit};
+use crate::store::DiskMeasurement;
 
 impl Staged {
     /// Keeps a declaration, with `catalog` the tables after it, once its answer, the indexes it
@@ -29,7 +30,7 @@ impl Staged {
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
 /// CASCADE` dropped, and whether it changed the catalog at all.
-struct Ran {
+struct DeclarationResult {
     catalog: Catalog,
     dropped: Vec<String>,
     changed: bool,
@@ -118,9 +119,11 @@ impl Open {
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
     ) -> Result<QueryResult> {
         let limits = crate::query::ReadLimits::unlimited();
+        let connected = |sink: &str| self.deliveries.connected(sink);
         let mut counted =
             query::Work::new(&limits, &*self.clock, &self.cancelled, (None, self.verify))
                 .since(generation);
+        counted.connected = Some(&connected);
         counted.checkpoint(false)?;
         counted.statements = Some(&self.statements);
         let (result, rows_read) = run(&counted);
@@ -286,7 +289,7 @@ impl Open {
         changes: &mut ChangeSet,
         quota: &Quota,
         now: i64,
-    ) -> Result<Ran> {
+    ) -> Result<DeclarationResult> {
         let mark = changes.mark();
         let declared = schema::declare(plan, catalog, changes, now, quota)?;
         // A declaration that changes the catalog stages its schema record; a no-op stages none.
@@ -308,7 +311,7 @@ impl Open {
                 stage::fill_index(table, index, &catalog, changes, quota)?;
             }
         }
-        Ok(Ran {
+        Ok(DeclarationResult {
             catalog,
             dropped: declared.dropped,
             changed,
@@ -357,8 +360,8 @@ impl Open {
             *catalog = tables;
             for declaration in declared {
                 let (plan, now) = (&declaration.plan, declaration.now);
-                let ran = Self::declare(plan, catalog, changes, quota, now)?;
-                (*catalog, declaration.changed) = (Arc::new(ran.catalog), ran.changed);
+                let declared = Self::declare(plan, catalog, changes, quota, now)?;
+                (*catalog, declaration.changed) = (Arc::new(declared.catalog), declared.changed);
             }
             stage::check_provenance(changes, &before, quota)?;
             overtaken = Some(before);
@@ -390,28 +393,32 @@ impl Open {
         at: Setting,
         n: Declared,
         answers: bool,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<Option<DiskMeasurement>> {
         let held = self.turn()?;
+        // The value is refused before anything commits: the drain below may delete saved events.
+        let memory_limit = {
+            let current = self.newest()?.0;
+            crate::settings::check(at, n, &crate::settings::load(|at| current.setting(at))?)?;
+            match at == MemoryLimit {
+                true => {
+                    let next = memory_ceiling(n, || current.file_bytes())?;
+                    self.memory_limit_before_commit(next)?;
+                    Some(next)
+                }
+                false => None,
+            }
+        };
         // A raise, which may be what gives a full store room, drains a backlog once saved; any
         // other setting, a lower disk limit too, drains it before it commits.
         let raise = (at == DiskLimit)
             .then(|| crate::settings::disk_ceiling(n))
             .filter(|next| *next > *locked(&self.disk));
         if raise.is_none() {
-            self.drain_events_to_cap(&held, None)?;
+            self.delete_old_events_over_cap(&held, None)?;
             self.reclaim_event_pages(&held)?;
         }
         let mut staged = held.begin()?;
-        crate::settings::check(
-            at,
-            n,
-            &crate::settings::load(|at| staged.changes.setting(at))?,
-        )?;
-        if at == MemoryLimit {
-            let next = memory_ceiling(n, || staged.changes.base().file_bytes())?;
-            self.memory_limit_before_commit(next)?;
-            staged.1.memory_limit = Some(next);
-        }
+        staged.1.memory_limit = memory_limit;
         staged.1.changes.put_setting(at as usize, n)?;
         staged.1.raise = raise;
         let reply = if at == DiskLimit && answers {

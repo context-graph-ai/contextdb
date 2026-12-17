@@ -295,9 +295,6 @@ impl Kind {
     }
 }
 
-/// The last kind before the bytes the event records begin with.
-pub(super) const LEFT: u8 = Kind::Left as u8;
-
 /// Every kind's byte, in order.
 pub(super) fn kinds() -> impl Iterator<Item = u8> {
     Kind::ALL.into_iter().map(|kind| kind as u8)

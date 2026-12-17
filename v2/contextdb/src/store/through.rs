@@ -36,16 +36,17 @@ impl ChangeSet {
             false => Ok(()),
         }
     }
-    pub(crate) fn changed_tables(&self) -> Box<dyn Iterator<Item = (TableId, u64)> + '_> {
-        match self.data {
-            Some(_) => Box::new(self.tally.iter().map(|(&id, &n)| (id, n))),
-            None => Box::new(
-                self.rows
-                    .iter()
-                    .filter(|(_, r)| !r.is_empty())
-                    .map(|(&id, r)| (TableId(id), r.len() as u64)),
-            ),
-        }
+    /// The tables the write changed, in id order, without taking memory. A write sent to disk
+    /// in parts answers the same as one held in memory.
+    pub(crate) fn changed_tables(&self) -> impl Iterator<Item = ChangedTable> + '_ {
+        let streaming = self.streaming();
+        self.tally.iter().filter_map(move |(&id, &(written, ops))| {
+            let rows = match streaming {
+                true => written,
+                false => self.rows.get(&id.0).map_or(0, |rows| rows.len() as u64),
+            };
+            (streaming || rows > 0).then_some(ChangedTable { id, rows, ops })
+        })
     }
     pub(super) fn remember(&mut self, (undo, bytes): (Undo, u64)) -> Result<()> {
         if self.data.is_none() {
@@ -90,8 +91,9 @@ impl ChangeSet {
             Ok(write)
         })();
         let data = self.data.clone().expect("a write-through change set");
-        let write =
-            put.map_err(|e| self.refused(&data, failure::failed(self.first().folder(), "put", e)))?;
+        let write = put.map_err(|e| {
+            self.record_write_shortfall(&data, failure::failed(self.first().folder(), "put", e))
+        })?;
         self.reserved.shrink(self.derived);
         self.derived = 0;
         self.vectors.clear();
@@ -258,7 +260,7 @@ impl ChangeSet {
     fn tallied(&mut self, table: TableId) -> Result<()> {
         if !self.tally.contains_key(&table) {
             self.held.grow(384)?;
-            self.tally.insert(table, 0);
+            self.tally.insert(table, Default::default());
         }
         Ok(())
     }

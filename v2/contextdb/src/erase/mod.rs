@@ -193,9 +193,10 @@ pub(crate) fn stage(
 
 /// Takes the keys of `table` with no row in the first view whose copy is selected: by `filter`
 /// when the statement names the table, or by meeting the values a parent taken left for it.
-/// A key is decided by its newest kept version; one with none by each queued delivery's copy,
-/// which takes that delivery. Only the columns the visibility, the condition and the references
-/// read are loaded. Returns how many keys it took.
+/// Each key is tested by its newest kept version. A key with no version left is tested by each
+/// saved event of its row, one at a time, and only the events that match are erased. Only the
+/// columns the visibility, the condition and the references read are loaded. Returns how many
+/// keys it took.
 fn rowless(
     slot: &RefCell<&mut ChangeSet>,
     given: &Given,
@@ -289,7 +290,8 @@ fn rowless(
     }
     crate::events::erase_gone(
         slot,
-        (table, named.as_deref()),
+        table,
+        named.as_deref(),
         quota,
         &mut passes,
         &mut |changes, key, row| {
@@ -301,7 +303,7 @@ fn rowless(
 }
 
 /// Notes `key` of `table` taken, once (`kind` `N` for a key with a row or a kept version, `V`
-/// for one with only queued deliveries), and leaves, for each reference by which a child
+/// for one with only saved row events), and leaves, for each reference by which a child
 /// follows its erase, the values this copy of it names, once each whichever copy names them:
 /// queued for the live children and noted for the copies of children with no row to meet.
 /// NULL values follow nothing, nor values a row not taken holds now, in any context. False

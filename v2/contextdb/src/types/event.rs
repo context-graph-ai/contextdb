@@ -4,10 +4,12 @@
 //! An event has two layers. The commit layer says which commit it was, when it happened and
 //! who made it. Every event of a commit shares one commit layer, so a commit that changes many
 //! things stores who and when once. The change layer says what this one event changed: the
-//! commit's rows and tables, a setting, or a declaration.
+//! commit's rows and tables, a setting, a declaration, or one row a route selected, with the
+//! row's table and its values under their column names.
 //!
 //! An event is identified by its commit's number and its index inside that commit. A commit
-//! saves its setting changes first, then its declarations, and last the commit's own summary.
+//! saves its setting changes first, then its declarations, then its routed rows, and last the
+//! commit's own summary.
 //!
 //! Every stored code is written down in one table beside its type. The order of a Rust enum
 //! never decides a stored byte.
@@ -17,12 +19,14 @@
 //! [`Principal`], from `types/principal.rs`.
 
 use std::fmt;
+use std::str::FromStr;
 
-pub use super::principal::{Issued, Principal, PrincipalRef, Subject};
-use super::{Kind, TxId};
+pub use super::principal::{IssuedSubject, Principal, PrincipalRef, Subject};
+use super::{Error, Kind, TxId, Value};
 
 /// Where an event is in the log: its commit's number and its index inside that commit. Ids
-/// sort in the order the events were saved.
+/// sort in the order the events were saved. Prints and parses as `<commit>.<index>`, such as
+/// `41.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EventId {
     commit: TxId,
@@ -30,7 +34,8 @@ pub struct EventId {
 }
 
 impl EventId {
-    pub(crate) const fn new(commit: TxId, index: u32) -> Self {
+    /// The event at `index` inside commit `commit`.
+    pub const fn new(commit: TxId, index: u32) -> Self {
         Self { commit, index }
     }
 
@@ -43,12 +48,38 @@ impl EventId {
     pub const fn index(self) -> u32 {
         self.index
     }
+
+    /// The next index in the same commit, whether or not an event has it: where a walk that
+    /// has looked at this event goes on.
+    pub(crate) const fn following(self) -> Self {
+        Self::new(self.commit, self.index.saturating_add(1))
+    }
 }
 
 /// Printed as `<commit>.<index>`.
 impl fmt::Display for EventId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.commit.get(), self.index)
+    }
+}
+
+/// Reads `<commit>.<index>`, two numbers in decimal; any other text is
+/// [`Error::EventIdInvalid`].
+impl FromStr for EventId {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        fn number<N: FromStr>(part: &str) -> Option<N> {
+            part.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| part.parse().ok())?
+        }
+        let parsed = text
+            .split_once('.')
+            .and_then(|(commit, index)| Some(Self::new(TxId(number(commit)?), number(index)?)));
+        parsed.ok_or_else(|| Error::EventIdInvalid {
+            text: text.to_owned(),
+        })
     }
 }
 
@@ -66,38 +97,63 @@ pub enum EventType {
     SchemaAlter,
     /// A declaration dropped something.
     SchemaDrop,
+    /// A row a route selected was inserted.
+    RowInsert,
+    /// A row a route selected was updated.
+    RowUpdate,
+    /// A row a route selected was deleted.
+    RowDelete,
 }
 
 impl EventType {
-    /// Every event type with its stored code and its printed name. A code is never reused or
-    /// renumbered. Codes 10 to 15 are kept for `row.*` events and 20 for `schedule.due`.
-    pub(crate) const ALL: [(EventType, u8, &'static str); 5] = [
-        (Self::Commit, 1, "commit"),
-        (Self::SettingSet, 2, "setting.set"),
-        (Self::SchemaCreate, 3, "schema.create"),
-        (Self::SchemaAlter, 4, "schema.alter"),
-        (Self::SchemaDrop, 5, "schema.drop"),
+    /// Every event type, the ones `from_code` reads.
+    pub(crate) const ALL: [EventType; 8] = [
+        Self::Commit,
+        Self::SettingSet,
+        Self::SchemaCreate,
+        Self::SchemaAlter,
+        Self::SchemaDrop,
+        Self::RowInsert,
+        Self::RowUpdate,
+        Self::RowDelete,
     ];
+
+    /// Whether `name` is kept for the engine's own event types, in any letter case: `commit`,
+    /// and every name under `setting.`, `schema.`, `row.` and `schedule.`.
+    pub(crate) fn is_reserved(name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        let families = ["setting.", "schema.", "row.", "schedule."];
+        name == "commit" || families.iter().any(|family| name.starts_with(family))
+    }
 
     /// The code the log stores for this type.
     pub(crate) fn code(self) -> u8 {
-        self.entry().1
+        self.entry().0
     }
 
     /// The type a stored code names; `None` for a code no type has.
     pub(crate) fn from_code(code: u8) -> Option<Self> {
-        let entry = Self::ALL.iter().find(|entry| entry.1 == code);
-        entry.map(|entry| entry.0)
+        Self::ALL.into_iter().find(|kind| kind.code() == code)
     }
 
     /// The name `SHOW EVENTS` prints, such as `schema.create`.
     pub fn as_str(self) -> &'static str {
-        self.entry().2
+        self.entry().1
     }
 
-    fn entry(self) -> &'static (EventType, u8, &'static str) {
-        let entry = Self::ALL.iter().find(|entry| entry.0 == self);
-        entry.expect("every event type is in the table")
+    /// The type's stored code and printed name. A code is never reused or renumbered. Code 20
+    /// is kept for `schedule.due`.
+    const fn entry(self) -> (u8, &'static str) {
+        match self {
+            Self::Commit => (1, "commit"),
+            Self::SettingSet => (2, "setting.set"),
+            Self::SchemaCreate => (3, "schema.create"),
+            Self::SchemaAlter => (4, "schema.alter"),
+            Self::SchemaDrop => (5, "schema.drop"),
+            Self::RowInsert => (10, "row.insert"),
+            Self::RowUpdate => (11, "row.update"),
+            Self::RowDelete => (12, "row.delete"),
+        }
     }
 }
 
@@ -125,7 +181,11 @@ impl SchemaOp {
             EventType::SchemaCreate => Some(Self::Create),
             EventType::SchemaAlter => Some(Self::Alter),
             EventType::SchemaDrop => Some(Self::Drop),
-            EventType::Commit | EventType::SettingSet => None,
+            EventType::Commit
+            | EventType::SettingSet
+            | EventType::RowInsert
+            | EventType::RowUpdate
+            | EventType::RowDelete => None,
         }
     }
 }
@@ -148,38 +208,45 @@ pub enum SchemaObject {
 }
 
 impl SchemaObject {
-    /// Every kind with its stored code and its printed word. The first six codes are the ones
-    /// the catalog already stores for its kinds of declaration; an index has no catalog kind of
-    /// its own and takes the next code.
-    pub(crate) const ALL: [(SchemaObject, u8, &'static str); 7] = [
-        (Self::Table, 1, "table"),
-        (Self::Trigger, 2, "trigger"),
-        (Self::EventType, 3, "event type"),
-        (Self::Sink, 4, "sink"),
-        (Self::Route, 5, "route"),
-        (Self::Schedule, 6, "schedule"),
-        (Self::Index, 7, "index"),
+    /// Every kind, the ones `from_code` reads.
+    pub(crate) const ALL: [SchemaObject; 7] = [
+        Self::Table,
+        Self::Trigger,
+        Self::EventType,
+        Self::Sink,
+        Self::Route,
+        Self::Schedule,
+        Self::Index,
     ];
 
     /// The code the log stores for this kind.
     pub(crate) fn code(self) -> u8 {
-        self.entry().1
+        self.entry().0
     }
 
     /// The kind a stored code names; `None` for a code no kind has.
     pub(crate) fn from_code(code: u8) -> Option<Self> {
-        let entry = Self::ALL.iter().find(|entry| entry.1 == code);
-        entry.map(|entry| entry.0)
+        Self::ALL.into_iter().find(|kind| kind.code() == code)
     }
 
     /// The word `SHOW EVENTS` prints, such as `event type`.
     pub fn as_str(self) -> &'static str {
-        self.entry().2
+        self.entry().1
     }
 
-    fn entry(self) -> &'static (SchemaObject, u8, &'static str) {
-        let entry = Self::ALL.iter().find(|entry| entry.0 == self);
-        entry.expect("every schema object is in the table")
+    /// The kind's stored code and printed word. The first six codes are the ones the catalog
+    /// already stores for its kinds of declaration; an index has no catalog kind of its own and
+    /// takes the next code.
+    const fn entry(self) -> (u8, &'static str) {
+        match self {
+            Self::Table => (1, "table"),
+            Self::Trigger => (2, "trigger"),
+            Self::EventType => (3, "event type"),
+            Self::Sink => (4, "sink"),
+            Self::Route => (5, "route"),
+            Self::Schedule => (6, "schedule"),
+            Self::Index => (7, "index"),
+        }
     }
 }
 
@@ -218,13 +285,13 @@ pub enum SettingValue {
     Ratio(f64),
 }
 
-/// The names of the tables a commit changed, in name order.
+/// A list of table or column names, as a commit holds it or as it is stored.
 ///
 /// While a commit is saved, the names are the commit's own list. When an event is read back,
 /// they are the stored bytes, already checked: each name is its length in four little-endian
 /// bytes followed by its UTF-8.
 #[derive(Debug, Clone, Copy)]
-pub struct TableNames<'a>(Names<'a>);
+pub(crate) struct NameList<'a>(Names<'a>);
 
 #[derive(Debug, Clone, Copy)]
 enum Names<'a> {
@@ -232,46 +299,42 @@ enum Names<'a> {
     Stored { count: u32, bytes: &'a [u8] },
 }
 
-impl<'a> TableNames<'a> {
+impl<'a> NameList<'a> {
     pub(crate) const fn staged(names: &'a [String]) -> Self {
         Self(Names::Staged(names))
     }
 
-    /// The names stored as `bytes`, or `None` when the bytes are not exactly `count` names.
-    pub(crate) fn stored(count: u32, bytes: &'a [u8]) -> Option<Self> {
-        let mut rest = bytes;
+    /// Takes `count` stored names from the front of `bytes`, which keeps what follows them;
+    /// `None` when the bytes do not start with `count` names.
+    pub(crate) fn take_stored(count: u32, bytes: &mut &'a [u8]) -> Option<Self> {
+        let all = *bytes;
         for _ in 0..count {
-            next_name(&mut rest)?;
+            next_name(bytes)?;
         }
-        let names = Self(Names::Stored { count, bytes });
-        rest.is_empty().then_some(names)
+        let bytes = &all[..all.len() - bytes.len()];
+        Some(Self(Names::Stored { count, bytes }))
     }
 
-    /// How many tables the commit changed.
-    pub fn len(self) -> usize {
+    /// How many names the list holds.
+    pub(crate) fn len(self) -> usize {
         match self.0 {
             Names::Staged(names) => names.len(),
             Names::Stored { count, .. } => count as usize,
         }
     }
 
-    /// True when the commit changed no table.
-    pub fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-
-    /// The names, in name order.
-    pub fn iter(self) -> TableNamesIter<'a> {
-        TableNamesIter(match self.0 {
+    /// The names, in their order.
+    pub(crate) fn iter(self) -> NameIter<'a> {
+        NameIter(match self.0 {
             Names::Staged(names) => NamesIter::Staged(names.iter()),
             Names::Stored { bytes, .. } => NamesIter::Stored(bytes),
         })
     }
 }
 
-/// The names of a [`TableNames`], in name order.
+/// The names of a [`NameList`], in their order.
 #[derive(Debug, Clone)]
-pub struct TableNamesIter<'a>(NamesIter<'a>);
+pub(crate) struct NameIter<'a>(NamesIter<'a>);
 
 /// The names still to give: the rest of the commit's own list, or the rest of the stored bytes.
 #[derive(Debug, Clone)]
@@ -280,7 +343,7 @@ enum NamesIter<'a> {
     Stored(&'a [u8]),
 }
 
-impl<'a> Iterator for TableNamesIter<'a> {
+impl<'a> Iterator for NameIter<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<&'a str> {
@@ -292,13 +355,60 @@ impl<'a> Iterator for TableNamesIter<'a> {
 }
 
 /// Two lists are equal when they hold the same names, however each is held.
-impl PartialEq for TableNames<'_> {
+impl PartialEq for NameList<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.iter().eq(other.iter())
     }
 }
 
-impl Eq for TableNames<'_> {}
+impl Eq for NameList<'_> {}
+
+/// A whole row: one value for each column the table had at the commit, in column order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowImage<'a> {
+    names: NameList<'a>,
+    values: &'a [Value],
+}
+
+impl<'a> RowImage<'a> {
+    /// The row of the columns `names`, one value for each.
+    pub(crate) fn new(names: NameList<'a>, values: &'a [Value]) -> Option<Self> {
+        (names.len() == values.len()).then_some(Self { names, values })
+    }
+
+    /// Each column's name with its value, in column order.
+    pub fn iter(self) -> impl Iterator<Item = (&'a str, &'a Value)> {
+        self.names.iter().zip(self.values)
+    }
+}
+
+/// A commit's summary: how many rows it changed, and the tables it changed them in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitSummary<'a> {
+    row_count: u64,
+    tables: NameList<'a>,
+}
+
+impl<'a> CommitSummary<'a> {
+    pub(crate) const fn new(row_count: u64, tables: NameList<'a>) -> Self {
+        Self { row_count, tables }
+    }
+
+    /// How many rows the commit changed.
+    pub const fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    /// The names of the tables the commit changed rows in.
+    pub fn tables(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.tables.iter()
+    }
+
+    /// How many tables the commit changed rows in.
+    pub(crate) fn table_count(&self) -> usize {
+        self.tables.len()
+    }
+}
 
 /// Takes one stored name off the front of `bytes`; `None` when the bytes do not hold one.
 fn next_name<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
@@ -347,10 +457,7 @@ impl<'a> Commit<'a> {
 #[non_exhaustive]
 pub enum Change<'a> {
     /// The commit's own summary, saved last in every commit.
-    CommitSummary {
-        row_count: u64,
-        tables: TableNames<'a>,
-    },
+    CommitSummary(CommitSummary<'a>),
     /// A setting changed, named as `SHOW EVENTS` prints it, such as `disk_limit`.
     Setting {
         name: &'a str,
@@ -364,15 +471,25 @@ pub enum Change<'a> {
         name: &'a str,
         statement: &'a str,
     },
+    /// A row was inserted: the row as the commit left it.
+    RowInsert { table: &'a str, row: RowImage<'a> },
+    /// A row was updated: the row as the commit left it. The row before the update is not
+    /// saved.
+    RowUpdate { table: &'a str, row: RowImage<'a> },
+    /// A row was deleted: the row as it was before the commit removed it.
+    RowDelete { table: &'a str, row: RowImage<'a> },
 }
 
 impl Change<'_> {
     /// The event type that records this change.
     pub const fn event_type(&self) -> EventType {
         match self {
-            Self::CommitSummary { .. } => EventType::Commit,
+            Self::CommitSummary(_) => EventType::Commit,
             Self::Setting { .. } => EventType::SettingSet,
             Self::Schema { op, .. } => op.event_type(),
+            Self::RowInsert { .. } => EventType::RowInsert,
+            Self::RowUpdate { .. } => EventType::RowUpdate,
+            Self::RowDelete { .. } => EventType::RowDelete,
         }
     }
 }
@@ -403,11 +520,6 @@ impl<'a> Event<'a> {
     /// The commit layer the event shares with the rest of its commit.
     pub const fn commit(&self) -> Commit<'a> {
         self.commit
-    }
-
-    /// The event's position inside its commit.
-    pub const fn index(&self) -> u32 {
-        self.index
     }
 
     /// What kind of change the event records.

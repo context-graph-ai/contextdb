@@ -62,9 +62,9 @@ pub(crate) fn summary(
     source: CommitSource,
 ) -> Result<CommitEvent> {
     let (mut row_count, mut tables, mut names_bytes) = (0, 0, 0);
-    for (id, count) in changes.changed_tables() {
-        row_count += count as usize;
-        if let Some(table) = catalog.by_id(id) {
+    for changed in changes.changed_tables() {
+        row_count += changed.rows as usize;
+        if let Some(table) = catalog.by_id(changed.id) {
             tables += 1;
             names_bytes += table.name.len();
         }
@@ -85,7 +85,7 @@ pub(crate) fn summary(
     let mut names = Vec::with_capacity(tables);
     let changed = changes
         .changed_tables()
-        .filter_map(|(id, _)| catalog.by_id(id));
+        .filter_map(|changed| catalog.by_id(changed.id));
     names.extend(changed.map(|table| table.name.clone()));
     names.sort_unstable();
     event.tables_changed = Some(Arc::new((names.into_boxed_slice(), held)));

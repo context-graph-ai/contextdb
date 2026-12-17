@@ -6,8 +6,8 @@
 //! keys. A large value is cut into slices of 243 bytes, each under a place number of its own:
 //! the slices of one value are under consecutive places, and its row says how many bytes there
 //! are and which place is the first. The vector part's blocks have a table to themselves.
-//! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), deliveries, schedules,
-//! audits, and owed ranges, each under its own first byte. Kept counts and versions have one
+//! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), sinks' places in the
+//! log (`SINK_POS`, 14), schedules, audits, and owed ranges, each under its own first byte. Kept counts and versions have one
 //! table each. `NUMBERS` holds scalar counters: newest commit, schema commit, next free place,
 //! settings, per-table row counts, vector counters, and saved-event accounting (oldest event
 //! and total event bytes).
@@ -79,17 +79,17 @@ pub(super) enum Walked {
 }
 use Walked::*;
 
-pub(crate) const DELIVERY: u8 = keys::LEFT + 1;
-pub(crate) const SCHEDULE: u8 = DELIVERY + 1;
-pub(crate) const AUDIT: u8 = SCHEDULE + 1;
+pub(crate) const SCHEDULE: u8 = 11;
+pub(crate) const AUDIT: u8 = 12;
 /// The first byte of a saved event, then its commit's number in eight bytes and its index in
 /// four: written as 13, not as `AUDIT + 1`, so it keeps its byte when `AUDIT` goes.
 pub(crate) const EVENT: u8 = 13;
+/// The first byte of a sink's place in the saved events and of its pending deliveries.
+pub(crate) const SINK_POS: u8 = 14;
 /// The first byte of the mark of an owed range: what `drop::VECTOR` and the kinds after it
 /// name, then the number of what owes, to the commit or the end place that bounds it in eight
-/// bytes and the key the next batch goes on after. Kinds 14 to 35 are free.
+/// bytes and the key the next batch goes on after. Kinds 15 to 35 are free.
 pub(crate) const OWED: u8 = 36;
-pub(super) const LAST_ACTION: u64 = 5 << 32;
 pub(crate) const LAST_AUDIT: u64 = 8 << 32;
 /// The oldest saved event kept, as its commit's number and its index; and the bytes of the
 /// events kept, 13 for each key and the stored value.
@@ -145,7 +145,7 @@ pub(super) fn places(kept: &Beside) -> Stored<Range<u64>> {
     Ok(kept.place..end)
 }
 
-fn save_slices(
+pub(super) fn save_slices(
     beside: &mut redb::Table<'_, u64, &'static [u8]>,
     free: &mut u64,
     bytes: &[u8],
@@ -684,7 +684,7 @@ pub(crate) enum Record<'a> {
     Index(IndexId, Key, Joined),
     Count(CountId),
     Version(TableId, Row),
-    Delivery(&'a [u8], &'a [u8]),
+    Sink(&'a [u8], &'a [u8]),
     Schedule(&'a str, u64),
     Audit(&'a [u8]),
     Event(EventId, &'a [u8]),
@@ -692,8 +692,8 @@ pub(crate) enum Record<'a> {
 }
 
 impl View {
-    /// Reserves first, then gathers a large value or delivery body with one slice range.
-    fn gather(&self, kept: &Beside, lease: &mut Lease) -> Result<Vec<u8>> {
+    /// Reserves first, then gathers a large value or an event's body with one slice range.
+    pub(super) fn gather(&self, kept: &Beside, lease: &mut Lease) -> Result<Vec<u8>> {
         let m = &*self.moment;
         let places = self.told(places(kept))?;
         if places.end > self.number(NEXT_PLACE)? || kept.bytes > isize::MAX as u64 {
@@ -982,7 +982,7 @@ impl View {
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&OWED)) => Owed,
-                    (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT | EVENT))) => Events,
+                    (Vectors, Some(&(SCHEDULE | AUDIT | EVENT | SINK_POS))) => Events,
                     _ => kind,
                 };
                 each(kind, key, value)?;
@@ -1061,29 +1061,13 @@ impl View {
         Ok(records)
     }
 
-    pub(crate) fn delivery_body<'a>(
-        &self,
-        bytes: &'a [u8],
-        held: &mut Lease,
-    ) -> Result<std::borrow::Cow<'a, [u8]>> {
-        let (_, body, kept) = self.told(record::delivery_parts(bytes))?;
-        match kept {
-            Some(kept) => self.gather(&kept, held).map(std::borrow::Cow::Owned),
-            None => Ok(std::borrow::Cow::Borrowed(body)),
-        }
-    }
-
     pub(crate) fn publication_owed(&self) -> Result<bool> {
         self.number(PUBLICATION_OWED).map(|n| n != 0)
     }
 
-    pub(crate) fn last_action(&self) -> Result<u64> {
-        self.number(LAST_ACTION)
-    }
-
     pub(crate) fn runtime_record<'a>(&self, key: &'a [u8], value: &'a [u8]) -> Result<Record<'a>> {
-        if key.first() == Some(&DELIVERY) {
-            return Ok(Record::Delivery(key, value));
+        if key.first() == Some(&SINK_POS) {
+            return Ok(Record::Sink(key, value));
         }
         if key.first() == Some(&AUDIT) {
             return Ok(Record::Audit(value));
@@ -1110,15 +1094,16 @@ impl View {
             Bound::Excluded(&[OWED + 1][..]),
         );
         let mut any = false;
-        self.deliveries(range, &mut |_, _| {
+        self.runtime_records(range, &mut |_, _| {
             any = true;
             Ok(false)
         })?;
         Ok(any)
     }
 
-    /// Lends bounded delivery or schedule runtime records without cloning their bytes.
-    pub(crate) fn deliveries(
+    /// Lends the records of `VECTORS` in `range`, such as saved events, sinks' records and
+    /// schedules, without cloning their bytes.
+    pub(crate) fn runtime_records(
         &self,
         range: (Bound<&[u8]>, Bound<&[u8]>),
         each: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
@@ -1278,7 +1263,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                     None => false,
                 };
                 if notes.is_some() && !again {
-                    *changes.tally.entry(TableId(*table)).or_default() += 1;
+                    changes.tally.entry(TableId(*table)).or_default().0 += 1;
                 }
                 let at = [key.as_slice(), &commit].concat();
                 match rows.get(key.as_slice())? {
@@ -1433,45 +1418,21 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
         Some(_) => vec![write.open_table(NOTES)?],
         None => Vec::new(),
     };
-    // Finish and release delivery bodies before the row encoder needs its buffer.
-    for (key, staged) in changes
-        .vectors
-        .iter_mut()
-        .filter(|(k, _)| k.0[0] == DELIVERY)
-    {
-        let mut value = staged.take();
-        let bytes = value.as_ref().map_or(0, Vec::capacity) as u64;
-        if let Some(value) = &mut value {
-            record::keep_delivery(value, |body| {
-                save_slices(&mut beside, &mut free, body, write)
-            })?;
+    for (key, value) in changes.vectors.iter_mut() {
+        if key.0[0] == EVENT {
+            let slices = (&mut beside, &mut free);
+            let given = super::events::write_or_remove_body_slices(
+                &mut vectors,
+                slices,
+                key,
+                value.as_mut(),
+                write,
+            )?;
+            changes.reserved.shrink(given);
+            if changes.data.is_some() {
+                changes.derived -= given;
+            }
         }
-        let old = vectors
-            .get(key.0.as_slice())?
-            .map(|before| record::delivery_parts(before.value()).map(|v| v.2))
-            .transpose()?
-            .flatten();
-        let new = value
-            .as_ref()
-            .map(|v| record::delivery_parts(v).map(|v| v.2))
-            .transpose()?
-            .flatten();
-        if let Some(old) = old.filter(|old| Some(old) != new.as_ref()) {
-            remove_slices(&mut beside, &old, write)?;
-        }
-        match &value {
-            Some(value) => vectors.insert_discard(key.0.as_slice(), value.as_slice())?,
-            None => drop(vectors.remove(key.0.as_slice())?),
-        }
-        drop(value);
-        changes.reserved.shrink(bytes);
-        if changes.data.is_some() {
-            changes.derived -= bytes;
-        }
-        checkpoint(write)?;
-    }
-    changes.vectors.retain(|k, _| k.0[0] != DELIVERY);
-    for (key, value) in changes.vectors.iter().filter(|(k, _)| k.0[0] != DELIVERY) {
         let table = match key.0[0] {
             NOTE => &mut temp[0],
             kind if keys::with_blocks(kind) => &mut blocks,
@@ -1483,7 +1444,12 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
         }
         checkpoint(write)?;
     }
-    super::events::settle(&mut vectors, &mut numbers, changes)?;
+    super::events::retire_events_and_update_log_metadata(
+        (&mut vectors, &mut beside),
+        &mut numbers,
+        changes,
+        write,
+    )?;
     checkpoint(write)?;
     for (at, number) in &changes.numbers {
         numbers.insert_discard(*at, *number)?;

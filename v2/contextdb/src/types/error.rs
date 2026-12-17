@@ -22,12 +22,28 @@ pub enum Error {
     TriggerEventUnsupported,
     /// No stored sink has this name.
     SinkNotDeclared { sink_name: String },
+    /// `text` is not an event id, `<commit>.<index>`.
+    EventIdInvalid { text: String },
+    /// The event asked for was removed from the log. `oldest` is where the log begins now.
+    HistoryTrimmed {
+        requested: crate::types::event::EventId,
+        oldest: crate::types::event::EventId,
+    },
+    /// The event asked for is past the newest one kept. `newest` is `None` when none is kept.
+    EventNotSaved {
+        requested: crate::types::event::EventId,
+        newest: Option<crate::types::event::EventId>,
+    },
     /// A principal-scoped handle cannot register another principal.
     SinkPrincipalMismatch,
     /// A principal was asked for with an empty issuer or subject, which names no one. Returned
     /// by [`crate::Subject::id`], [`crate::Principal::agent`] and their kind, before any handle,
     /// reader or sink can be given it.
     PrincipalEmpty,
+    /// A principal read from a saved commit names the engine itself, as its actor or as the
+    /// one it acted for, and was asked to be kept as one a handle may act as. Returned by
+    /// `Principal::try_from`; no host acts as the engine.
+    PrincipalSystem,
     /// One text, table list, or event count in a saved event exceeded the 32-bit limit the
     /// binary format can hold.
     EventTooLarge,
@@ -412,10 +428,31 @@ impl fmt::Display for Error {
             Error::ParseError(detail) => write!(f, "parse error: {detail}"),
             Error::MaintenanceFailed { reason } => write!(f, "maintenance failed: {reason}"),
             Error::SinkNotDeclared { sink_name } => write!(f, "sink not declared: {sink_name}; declare it with CREATE SINK"),
+            Error::EventIdInvalid { text } => {
+                write!(f, "'{text}' is not an event id: an id is <commit>.<index>, such as 41.0")
+            }
+            Error::HistoryTrimmed { requested, oldest } => write!(
+                f,
+                "event {requested} was removed from the log, which begins at event {oldest} now"
+            ),
+            Error::EventNotSaved {
+                requested,
+                newest: Some(newest),
+            } => write!(
+                f,
+                "event {requested} is past the newest event kept, {newest}"
+            ),
+            Error::EventNotSaved {
+                requested,
+                newest: None,
+            } => write!(f, "event {requested} is not saved: the log keeps no event"),
             Error::PrincipalEmpty => write!(
                 f,
                 "a principal needs an issuer and a subject that are not empty: an empty one names \
                  no one"
+            ),
+            Error::PrincipalSystem => f.write_str(
+                "the engine's own principal, `system`, cannot be given to a handle, reader or sink",
             ),
             Error::EventTooLarge => {
                 f.write_str("an event exceeded the 32-bit limit its stored form can hold")

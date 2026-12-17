@@ -583,6 +583,7 @@ fn vector_partition_limit_counts_and_refuses() {
             "CREATE TABLE long_keys (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, \
              v VECTOR(256) PARTITION_KEY (ctx) MAX_PARTITIONS 4096)",
         );
+        support::run(&db, "CREATE TABLE warm (id INTEGER PRIMARY KEY)");
         let insert = "INSERT INTO long_keys (id, ctx, v) VALUES ($id, $ctx, $v)";
         let tx = db.transaction().expect("begin");
         for n in 1..=partitions {
@@ -597,6 +598,10 @@ fn vector_partition_limit_counts_and_refuses() {
         support::close(db);
 
         let (db, bytes, opened) = open_counting_reads(&folder);
+        // A commit to another table first reads the pages every commit reads, such as the event
+        // log's; the count below is then the vector insert's own reads.
+        support::run(&db, "INSERT INTO warm VALUES (1)");
+        let warmed = bytes.load(Ordering::SeqCst);
         db.execute(
             insert,
             &params! {
@@ -606,25 +611,20 @@ fn vector_partition_limit_counts_and_refuses() {
             },
         )
         .expect("a row under an existing partition");
-        (opened, bytes.load(Ordering::SeqCst) - opened)
+        (opened, bytes.load(Ordering::SeqCst) - warmed)
     };
-    // The promise: the bytes read for one insert at 2048 partitions are at most four times
-    // those at 32: square-root growth reads eight times as much, while a lookup through a few
+    // The promise: the bytes read for one insert at the larger count are at most four times
+    // those at the smaller, which is a 32nd of it: square-root growth reads eight times as much, while a lookup through a few
     // trees that each grow a level reads a few more pages.
-    // Only (32, 2048) catches a walk of every partition record: at smaller sizes the insert's
-    // commit re-reads a few system pages in some layouts and not others, a swing as large as
-    // the walk itself (measured: (16, 512) would pass a full walk, (8, 256) fails with none).
     for (small, large) in [(8, 256), (32, 2048)] {
         let ((open_few, few), (open_most, most)) =
             (reads_of_one_insert(small), reads_of_one_insert(large));
-        if (small, large) == (32, 2048) {
-            assert!(
-                most <= few * 4,
-                "one insert read {few} bytes of the file with {small} partitions and {most} \
-                 with {large}: its reads grow with the number of partitions as a walk of the \
-                 partition list does"
-            );
-        }
+        assert!(
+            most <= few * 4,
+            "one insert read {few} bytes of the file with {small} partitions and {most} with \
+             {large}: its reads grow with the number of partitions as a walk of the partition \
+             list does"
+        );
         // Each partition holds one pending vector of 1 KiB or more: opening reads one record
         // for each partition, and so grows by less than the bytes of the pending vectors added.
         assert!(

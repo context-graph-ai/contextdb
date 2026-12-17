@@ -145,9 +145,9 @@ fn statement(pair: Pair) -> Result<Statement> {
         }
         Rule::show_setting => {
             let name = pair.clone().into_inner().next().unwrap();
-            if let Some(report) = crate::sql::plan::REPORTS
+            if let Some(&(report, ..)) = crate::sql::plan::REPORTS
                 .iter()
-                .position(|row| row.0[5..].eq_ignore_ascii_case(name.as_str()))
+                .find(|row| row.1[5..].eq_ignore_ascii_case(name.as_str()))
             {
                 let mut names = idents(pair.clone()).into_iter();
                 let count = |rule, what| {

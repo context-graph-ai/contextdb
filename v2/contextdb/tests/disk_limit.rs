@@ -1,6 +1,7 @@
 mod support;
 use contextdb::{DatabaseOpenOptions, DiskLimit, Error, Value, params};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TryRecvError;
 use support::Child;
 #[test]
 fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
@@ -80,8 +81,8 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     db.set_disk_limit(u64::MAX).unwrap();
     assert_eq!(db.disk_limit().unwrap(), DiskLimit::Unlimited);
     db.set_memory_limit(64 << 20).unwrap();
-    // A store in use has saved events over several pages, and at a full disk the oldest give way
-    // to a write that needs their room. 300 updates save such a history; a history of
+    // A store in use has saved events over several pages, and at a full disk the oldest are
+    // deleted for a write that needs their room. 300 updates save such a history; a history of
     // one page has no room to give, and its write is refused.
     for n in 0..300 {
         support::run(&db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
@@ -160,7 +161,7 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     );
     assert!(support::data_file(&folder) <= limit);
     // A reader on an older commit holds every page the writes after it free: once they run out,
-    // a write is refused with that cause, and no event gives way for it.
+    // a write is refused with that cause, and no event is deleted for it.
     let held = db.read_session(Default::default()).unwrap();
     let held = held.into_one_moment().unwrap();
     let refused = (n + 500..n + 2500).find_map(|n| {
@@ -217,15 +218,15 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     }
 }
 
-/// Updates row 2 of `t`, `n` on, until the oldest saved events give way: every
+/// Updates row 2 of `t`, `n` on, until the oldest saved events are deleted: every
 /// update saves an event, so at a disk limit the file cannot pass, the free pages are spent in
 /// the end. Answers the next `n`.
 fn spend_the_free_pages(db: &contextdb::Database, mut n: i64) -> i64 {
-    let (first, _) = support::saved_range(db);
+    let first = support::saved_range(db).oldest;
     while support::still_saved(db, first) {
         assert!(
             n < 5000,
-            "a store that cannot grow gives its oldest events way in the end"
+            "a store that cannot grow deletes its oldest events in the end"
         );
         support::run(db, &format!("UPDATE t SET tag = {n} WHERE id = 2"));
         n += 1;
@@ -233,8 +234,9 @@ fn spend_the_free_pages(db: &contextdb::Database, mut n: i64) -> i64 {
     n
 }
 
-/// A store at its file's length as its disk limit whose free pages updates of `t` spent, its 300
-/// earlier updates' events saved over several pages; `setup` runs first. Answers the next `n`.
+/// Runs `setup`, then 300 updates of `t` whose events fill several pages; sets the disk limit to
+/// the file's length, and updates `t` until its free pages are spent and the oldest events start
+/// being deleted. Answers the folder, the store and the next `n`.
 fn spent(
     name: &str,
     options: DatabaseOpenOptions,
@@ -257,12 +259,12 @@ fn spent(
 
 #[test]
 fn a_transaction_at_a_spent_limit_gives_way_events_that_fill_a_writes_room_however_small() {
-    // Before a transaction commits at a spent disk limit, the oldest saved events give way until
-    // their bytes fill the room kept for a write, 8 pages, however small each event is. The
-    // transaction's own view holds the pages they free until it ends, and that does not stop
-    // the giving way after a first batch. The oldest events here, one-row commits', take some
-    // 54 bytes each, so 8 pages are some 600 of them; 64 would free less than one page.
-    // Transactions of a 3,000-letter row each spend the free pages until the first gives way.
+    // Before a transaction commits at a spent disk limit, the oldest saved events are deleted
+    // until their bytes fill the room kept for a write, 8 pages, however small each event is.
+    // The transaction keeps the pages they free in use until it ends, and deleting goes on past
+    // the first batch all the same. The oldest events here, one-row commits', take some 54 bytes
+    // each, so 8 pages are some 600 of them; one batch of 64 frees less than one page.
+    // Transactions of a 3,000-letter row each spend the free pages until the first deletes.
     let folder = support::folder("room-of-small-events");
     let db = support::open(&folder);
     support::declare(&db);
@@ -294,7 +296,7 @@ fn a_transaction_at_a_spent_limit_gives_way_events_that_fill_a_writes_room_howev
     }
     assert!(
         gone.is_some_and(|gone| gone >= 600),
-        "the events that gave way fill a write's room: {gone:?}"
+        "the deleted events fill a write's room: {gone:?}"
     );
     support::close(db);
 }
@@ -302,9 +304,9 @@ fn a_transaction_at_a_spent_limit_gives_way_events_that_fill_a_writes_room_howev
 #[test]
 fn a_transaction_refused_for_room_gives_one_batch_of_the_oldest_events_way_and_its_retry_goes_in() {
     // A transaction whose commit takes more pages than the room kept for a write (8) is refused
-    // once, and its staged work goes with the refusal. The oldest saved events give way at once,
-    // one batch whose bytes fill the pages it missed and that room, and the same transaction run
-    // again takes the room they freed, with no more giving way. An index declared and dropped
+    // once, and its staged work goes with the refusal. The oldest saved events are deleted at
+    // once, one batch whose bytes fill the pages it missed and that room, and the same
+    // transaction run again takes the room they freed, with nothing more deleted. An index declared and dropped
     // 100 times, 1,000 letters in each statement, saves some 200 KiB of events, so the batch
     // leaves some.
     let mut setup = vec!["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)".to_owned()];
@@ -334,7 +336,7 @@ fn a_transaction_refused_for_room_gives_one_batch_of_the_oldest_events_way_and_i
     let gone = before.len() - after.len();
     assert!(
         gone > 0 && !after.is_empty() && after[..] == before[gone..],
-        "the oldest gave way, some are left, and they stay given way though the write was \
+        "the oldest were deleted, some are left, and they stay deleted though the write was \
          refused: {gone} of {}",
         before.len()
     );
@@ -345,7 +347,7 @@ fn a_transaction_refused_for_room_gives_one_batch_of_the_oldest_events_way_and_i
     assert_eq!(
         kept[..kept.len() - 1],
         after[..],
-        "the run again gives no more events way"
+        "the run again deletes no more events"
     );
     assert!(support::data_file(&folder) <= limit);
     support::close(db);
@@ -368,7 +370,7 @@ fn growing_writes_at_a_spent_disk_limit_are_refused_only_once_every_saved_event_
     assert_eq!(
         support::rows(&db, "SHOW EVENTS LIMIT 1"),
         Vec::<Vec<Value>>::new(),
-        "the first refusal comes once every saved event gave way"
+        "the first refusal comes once every saved event was deleted"
     );
     support::close(db);
 }
@@ -412,7 +414,7 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
     // once and its trigger's callback run once. One that commits is heard once and saves one
     // commit event, at the number it committed at. One whose commit takes more pages than the
     // room kept for a write (8) is refused once, its failed commit heard and nothing committed;
-    // the oldest saved events give way for what it missed, and the same update run again goes
+    // the oldest saved events are deleted for what it missed, and the same update run again goes
     // in (README: `on_query` and `post_query` observe submitted statements, and `commit_failed`
     // hears a refusal that is returned).
     let told = std::sync::Arc::new(Told::default());
@@ -426,12 +428,12 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
     let (_folder, db, mut n) = spent("statement-gives-way", options, &[]);
     support::run(&db, "CREATE TRIGGER heard ON t WHEN UPDATE");
     let heard = db.subscribe().unwrap();
-    let (first, _) = support::saved_range(&db);
+    let first = support::saved_range(&db).oldest;
     let mut refused = false;
     while support::still_saved(&db, first) || refused {
         assert!(
             n < 5000,
-            "a statement at a spent disk limit makes the oldest give way in the end"
+            "a statement at a spent disk limit deletes the oldest in the end"
         );
         let counts = told.counts();
         let run = db.execute(&format!("UPDATE t SET tag = {n} WHERE id = 2"), &params! {});
@@ -451,7 +453,10 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
                 [1, 1, 1, 1, 0, 1],
                 "update {n}: begun, ended, checked and failed once, never committed"
             );
-            assert!(heard.try_recv().is_err(), "update {n}: no commit is heard");
+            assert!(
+                matches!(heard.try_recv(), Err(TryRecvError::Empty)),
+                "update {n}: no commit is heard"
+            );
             refused = true;
             continue;
         }
@@ -461,7 +466,10 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
             "update {n}: begun, ended, checked and committed once, never failed, its trigger once"
         );
         assert!(heard.try_recv().is_ok(), "update {n}: its commit is heard");
-        assert!(heard.try_recv().is_err(), "update {n}: and heard once");
+        assert!(
+            matches!(heard.try_recv(), Err(TryRecvError::Empty)),
+            "update {n}: and heard once"
+        );
         let at = params! {"at" => support::watermark(&db).get() as i64};
         let own = db.execute("SHOW EVENTS WHERE type = 'commit' AND commit = $at", &at);
         assert_eq!(
@@ -500,8 +508,8 @@ impl contextdb::DatabasePlugin for OwnBudget {
 fn a_plugins_own_disk_refusal_is_returned_once_and_retires_no_event() {
     // A refusal for room that a plug-in returns is the plug-in's answer, not the store's: on a
     // store with no disk limit it comes back as given, the hook is asked once, and no saved
-    // event gives way for it (README: `on_ddl` observes submitted statements; only the
-    // store's own write refused for room makes events give way).
+    // event is deleted for it (README: `on_ddl` observes submitted statements; only the
+    // store's own write refused for room deletes events).
     let budget = std::sync::Arc::new(OwnBudget::default());
     let mut options = DatabaseOpenOptions::default();
     options.plugin = Some(budget.clone());
@@ -565,7 +573,7 @@ fn a_refused_vector_write_changes_no_row_watermark_or_search() {
     let refused = db.execute(sql, &params! {"big" => support::letters(3, 2 << 20)});
     assert!(matches!(refused, Err(Error::DiskLimitExceeded { .. })));
     assert!(before == (support::watermark(&db), support::rows(&db, search)));
-    // 2 MiB needs more pages than retiring every saved event frees, so none gives way for it.
+    // 2 MiB needs more pages than deleting every saved event frees, so none is deleted for it.
     assert_eq!(
         support::saved_range(&db),
         saved,
@@ -785,7 +793,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
 
 /// The retry the folder's `space` file keeps: after its version byte, the release mark it was
 /// decided under (two u64s), the next candidate's ordinal (a u32) and whether nothing smaller
-/// is owed (a byte); none while the file is missing.
+/// is left to try (a byte); none while the file is missing.
 fn retry(folder: &std::path::Path) -> Option<(Vec<u8>, u32, u8)> {
     let space = std::fs::read(folder.join("space")).ok()?;
     let k = u32::from_le_bytes(space.get(17..21)?.try_into().unwrap());
@@ -794,7 +802,7 @@ fn retry(folder: &std::path::Path) -> Option<(Vec<u8>, u32, u8)> {
 
 #[test]
 fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_commits() {
-    // A tidy-up step refused for room at commit owes the next poll the next page
+    // A tidy-up step refused for room at commit leaves the next poll to try the next page
     // alone, kept in the `space` file under the release mark, so a store opened for one cycle at
     // a time still gets past the refusal instead of trying the same step forever.
     let folder = support::folder("retry-across-opens");
@@ -838,41 +846,44 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
             report.compacted_pages,
         );
         support::close(db);
-        // The file is written only once a step is refused: none means no retry is owed.
-        let left = retry(&folder).unwrap_or_default();
-        opens.push((did, left, support::data_file(&folder)));
+        // The file is written only once a step is refused: none means no retry is pending.
+        opens.push((did, retry(&folder), support::data_file(&folder)));
     }
-    let Some(first) = opens.iter().position(|(did, ..)| did.0) else {
-        panic!("a whole step is refused for room at commit: {opens:?}")
+    // This layout is fixed by the rows above, and so is what each open does: the first moves
+    // two pages into the room below and commits; the second's whole step is refused at commit;
+    // the third tries the next page alone and is refused too; the fourth moves the page after
+    // that alone, which commits.
+    let [first, refused, refused_again, moved] = &opens[..] else {
+        unreachable!()
     };
-    let ((_, (mark, owed, rest), _), after) = (&opens[first], &opens[first + 1..]);
+    assert_eq!(
+        (first.0, &first.1),
+        ((false, Some(2)), &None),
+        "the first open moves two pages and leaves no retry: {opens:?}"
+    );
+    let Some((mark, ..)) = &refused.1 else {
+        panic!("a refused step leaves its retry in the file: {opens:?}")
+    };
     // What the packing pass left was decided under an older mark, which the delete moved on,
     // so it is not believed: the refused open starts the retry from nothing.
     assert!(
-        stale.is_none_or(|(at, ..)| at != *mark),
+        stale.as_ref().is_none_or(|(at, ..)| at != mark),
         "the delete moved the release mark"
     );
     assert_eq!(
-        (opens[first].0, *owed, *rest),
-        ((true, Some(0)), 1, 0),
-        "the whole step is refused at commit, and the next page alone is owed: {opens:?}"
+        (refused.0, &refused.1),
+        ((true, Some(0)), &Some((mark.clone(), 1, 0))),
+        "the whole step is refused at commit, and the next page alone is tried next: {opens:?}"
     );
-    // Each open after it tries the page owed alone: one refused owes the next, and the first
-    // that moves commits and spends the retry.
-    let Some(moved) = after.iter().position(|(did, ..)| !did.0) else {
-        panic!("an open after the refusal moves a page alone: {opens:?}")
-    };
-    for (n, (did, (_, k, _), _)) in after[..moved].iter().enumerate() {
-        assert_eq!(
-            (*did, *k),
-            ((true, Some(0)), n as u32 + 2),
-            "a page alone refused owes the next one: {opens:?}"
-        );
-    }
     assert_eq!(
-        (after[moved].0, after[moved].1.1),
-        ((false, Some(1)), 0),
-        "a page moved alone commits and spends the retry: {opens:?}"
+        (refused_again.0, &refused_again.1),
+        ((true, Some(0)), &Some((mark.clone(), 2, 0))),
+        "that page alone is refused too, and the retry moves to the page after it: {opens:?}"
+    );
+    assert_eq!(
+        (moved.0, moved.1.as_ref().map(|(_, k, rest)| (*k, *rest))),
+        ((false, Some(1)), Some((0, 0))),
+        "the page after it moves alone, which commits and spends the retry: {opens:?}"
     );
     assert!(
         opens.iter().all(|(.., len)| *len <= limit),

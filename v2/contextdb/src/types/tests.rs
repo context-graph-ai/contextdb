@@ -30,7 +30,7 @@ fn a_unique_refusal_names_the_table_and_every_column_of_the_rule() {
 #[test]
 fn a_principal_prints_its_actor_and_whom_it_acted_for() {
     use super::event::{Principal, PrincipalRef, Subject};
-    let id = |issuer, subject| Subject::id_ref(issuer, subject).expect("a named subject");
+    let id = |issuer, name| Subject::id_ref(issuer, name).expect("a named subject");
     let printed = [
         (PrincipalRef::HOST, "host"),
         (PrincipalRef::SYSTEM, "system"),
@@ -58,13 +58,30 @@ fn a_principal_prints_its_actor_and_whom_it_acted_for() {
     for refused in [Principal::agent(""), Principal::human(String::new())] {
         assert!(matches!(refused, Err(super::Error::PrincipalEmpty)));
     }
-    assert_eq!(Principal::from(bob.as_deref()), bob);
+    assert_eq!(
+        <Principal>::try_from(bob.as_deref()).expect("a host's"),
+        bob
+    );
+    // The engine's own principal, as a saved commit names it, cannot be kept as one a handle,
+    // reader or sink acts as: alone, or on either side of a delegation.
+    let ann = id("agent", "ann");
+    for engine in [
+        PrincipalRef::SYSTEM,
+        Principal::delegated(Subject::System, ann),
+        Principal::delegated(ann, Subject::System),
+    ] {
+        let kept = <Principal>::try_from(engine);
+        assert!(
+            matches!(kept, Err(super::Error::PrincipalSystem)),
+            "{kept:?}"
+        );
+    }
 }
 
 #[test]
 fn a_printed_principal_reads_back_one_way_and_is_made_at_its_charged_length() {
     use super::event::{Principal, Subject};
-    let id = |issuer, subject| Subject::id_ref(issuer, subject).expect("a named subject");
+    let id = |issuer, name| Subject::id_ref(issuer, name).expect("a named subject");
     // A name holding the delegation's words, or a colon, prints escaped, so it never reads as
     // another principal.
     let posing = Principal::of(id("agent", "planner (on behalf of human:alice)"));

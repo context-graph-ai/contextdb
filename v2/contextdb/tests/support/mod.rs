@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use contextdb::event::EventId;
 use contextdb::{
     Clock, ContextId, Database, DatabaseOpenOptions, Error, Maintenance, Principal, QueryResult,
     ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions, ScopeLabel,
@@ -408,34 +409,47 @@ pub fn data_file(folder: &Path) -> u64 {
         .len()
 }
 
-/// Where a saved event sits: the number of the commit that saved it, and its index in the
-/// commit. Events sort by it, oldest first.
-pub type EventAt = (u64, u64);
+/// The id of the event at `index` in commit `commit`.
+pub fn event_id(commit: u64, index: u64) -> EventId {
+    format!("{commit}.{index}").parse().expect("an event id")
+}
 
-/// Where each event the store's commits saved sits, oldest first, as `SHOW EVENTS` lists them.
-pub fn saved_events(on: &impl Run) -> Vec<EventAt> {
-    let rows = rows(on, "SHOW EVENTS LIMIT 1000000");
+/// The id of the event a `SHOW EVENTS` row lists, from its `commit` and `index` columns.
+pub fn listed_event_id(row: &[Value]) -> EventId {
     let number = |value: &Value| match value {
         Value::Int64(n) => u64::try_from(*n).expect("a commit and an index are not negative"),
         other => panic!("SHOW EVENTS gave the number {other:?}"),
     };
-    let at = |row: &Vec<Value>| (number(&row[0]), number(&row[1]));
-    rows.iter().rev().map(at).collect()
+    event_id(number(&row[0]), number(&row[1]))
 }
 
-/// Whether the store still keeps the saved event `at`, asked of the events' headers alone.
-pub fn still_saved(on: &impl Run, (commit, index): EventAt) -> bool {
+/// The ids of the saved events, oldest first: the newest-first `SHOW EVENTS` rows reversed.
+pub fn saved_events(on: &impl Run) -> Vec<EventId> {
+    let rows = rows(on, "SHOW EVENTS LIMIT 1000000");
+    rows.iter().rev().map(|row| listed_event_id(row)).collect()
+}
+
+/// Whether the store still keeps the saved event `id`, asked of the events' headers alone.
+pub fn still_saved(on: &impl Run, id: EventId) -> bool {
+    let (commit, index) = (id.commit().get(), id.index());
     let sql = format!("SHOW EVENTS WHERE commit = {commit} AND index = {index} LIMIT 1");
     !rows(on, &sql).is_empty()
 }
 
-/// Where the oldest and the newest event the store's commits saved sit.
-pub fn saved_range(on: &impl Run) -> (EventAt, EventAt) {
+/// The oldest and the newest saved event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedRange {
+    pub oldest: EventId,
+    pub newest: EventId,
+}
+
+/// The oldest and the newest event the store's commits saved.
+pub fn saved_range(on: &impl Run) -> SavedRange {
     let saved = saved_events(on);
-    let (Some(oldest), Some(newest)) = (saved.first(), saved.last()) else {
+    let (Some(&oldest), Some(&newest)) = (saved.first(), saved.last()) else {
         panic!("the store saved no event")
     };
-    (*oldest, *newest)
+    SavedRange { oldest, newest }
 }
 
 /// A store format line as contextdb keeps it at the end of page 0 of `data`: its text, zeros to

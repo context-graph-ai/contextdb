@@ -6,9 +6,9 @@
 //! made it. The seventh, `body`, is the rest of the change as one JSON object, and it may have
 //! to be unpacked first.
 //!
-//! So the condition is asked of the header first whenever it does not read `body`. An event
-//! the condition turns away is never unpacked and never made into JSON. When the condition does
-//! read `body`, the whole row is made before it is asked.
+//! If `WHERE` reads only header columns, the scan checks them before it decodes the body, so an
+//! event the filter turns away is never unpacked or made into JSON. If `WHERE` reads `body`, the
+//! scan builds the whole row first.
 //!
 //! Events are read newest first and the condition is asked in that order, so a statement stops
 //! as soon as it has the rows it asked for. A statement run whole and a cursor's pages read
@@ -24,9 +24,10 @@ use super::subquery::{self, Pass};
 use super::{Values, row_overhead};
 use crate::memory::Lease;
 use crate::sql::Expr;
+use crate::sql::ast::Report;
 use crate::sql::ast::Show;
-use crate::sql::plan::{EVENT_FIELDS, SHOW_EVENTS};
-use crate::store::{Read as _, Saved};
+use crate::sql::plan::EVENT_FIELDS;
+use crate::store::{EventScratch, Read as _, Saved, View};
 use crate::types::event::{Change, EventId, SettingValue};
 use crate::types::{ColumnDef, ColumnType, JSON_MEMBER, JSON_OBJECT, Result, Value};
 
@@ -68,7 +69,7 @@ struct Prepared {
 impl Scan {
     /// The scan of `show`, when it is a `SHOW EVENTS`.
     pub(super) fn of(show: &Show) -> Option<Self> {
-        (show.report == SHOW_EVENTS).then(|| Self {
+        (show.report == Report::Events).then(|| Self {
             below: None,
             offset: show.offset,
             left: show.limit.unwrap_or(DEFAULT_LIMIT),
@@ -131,7 +132,7 @@ impl Scan {
             let mut lease = given.quota.lease(0, "event")?;
             let mut row = head_row(&saved, &mut lease)?;
             let load_body = |row: &mut Vec<Value>, lease: &mut Lease| -> Result<()> {
-                with_body(row, &saved, lease)?
+                with_body(row, (view, &saved), lease)?
                     .ok_or_else(|| view.damaged("an invalid event record"))
             };
             if reads_body {
@@ -187,7 +188,7 @@ fn prepare(
         lease: &mut binding,
         run: false,
     };
-    subquery::values(found.clone(), &[&outer], 0, given, &mut pass, false)?;
+    subquery::values(&found, &[&outer], 0, given, &mut pass, false)?;
     let mut read = [false; EVENT_FIELDS.len()];
     if let Some(filter) = filter {
         reads(filter, scope, given.params, &mut read)?;
@@ -199,7 +200,7 @@ fn prepare(
             lease: &mut held,
             run: true,
         };
-        subquery::values(found, &[&outer], 0, given, &mut pass, false)?
+        subquery::values(&found, &[&outer], 0, given, &mut pass, false)?
     } else {
         Vec::new()
     };
@@ -236,13 +237,31 @@ fn columns(held: &mut Lease) -> Result<Vec<ColumnDef>> {
 /// Puts the event's change into `row` as its `body`, unpacking the record first when it is
 /// packed. What the unpacking and the JSON take is charged to `lease` before it is made;
 /// `None` when the record's body is damaged.
-fn with_body(row: &mut [Value], saved: &Saved<'_>, lease: &mut Lease) -> Result<Option<()>> {
-    let mut scratch = Vec::new();
-    let Some(change) = saved.record.change(&mut scratch, lease)? else {
+fn with_body(
+    row: &mut [Value],
+    (view, saved): (&View, &Saved<'_>),
+    lease: &mut Lease,
+) -> Result<Option<()>> {
+    let mut scratch = EventScratch::new(lease.split(0));
+    let Some(change) = saved.record.change(view, &mut scratch)? else {
         return Ok(None);
     };
     lease.grow(body_bytes(&change))?;
-    row[BODY] = Value::Json(body(&change));
+    // A row's values are moved into the JSON, not copied: the names are taken first, so the
+    // scratch that holds the values is free to give them up.
+    let row_names: Option<Vec<String>> = match &change {
+        Change::RowInsert { row, .. }
+        | Change::RowUpdate { row, .. }
+        | Change::RowDelete { row, .. } => {
+            Some(row.iter().map(|(name, _)| name.to_owned()).collect())
+        }
+        _ => None,
+    };
+    let json = match row_names {
+        Some(names) => row_json(names, scratch.take_values()),
+        None => body(&change),
+    };
+    row[BODY] = Value::Json(json);
     Ok(Some(()))
 }
 
@@ -271,8 +290,8 @@ fn head_row(saved: &Saved<'_>, lease: &mut Lease) -> Result<Vec<Value>> {
 fn body_bytes(change: &Change<'_>) -> u64 {
     let item = size_of::<serde_json::Value>() as u64;
     let held = match change {
-        Change::CommitSummary { tables, .. } => {
-            let names = tables.iter().map(|name| item + name.len() as u64);
+        Change::CommitSummary(summary) => {
+            let names = summary.tables().map(|name| item + name.len() as u64);
             "rows".len() as u64 + "tables".len() as u64 + names.sum::<u64>()
         }
         Change::Setting { .. } => "from".len() as u64 + "to".len() as u64 + 2 * SETTING_WORD_BYTES,
@@ -282,12 +301,21 @@ fn body_bytes(change: &Change<'_>) -> u64 {
             let keys = "object".len() + "statement".len();
             (keys + object.as_str().len() + statement.len()) as u64
         }
+        Change::RowInsert { row, .. }
+        | Change::RowUpdate { row, .. }
+        | Change::RowDelete { row, .. } => {
+            let cells = row.iter().map(|(name, value)| {
+                JSON_MEMBER + name.len() as u64 + item + crate::types::heap_bytes(value)
+            });
+            "row".len() as u64 + JSON_OBJECT + cells.sum::<u64>()
+        }
     };
     JSON_OBJECT + 2 * JSON_MEMBER + held
 }
 
 /// The rest of the change as one JSON object: the rows and tables of a commit, the values
-/// before and after of a setting, and the object and statement of a declaration.
+/// before and after of a setting, and the object and statement of a declaration. A row event's
+/// body is `row_json`, which takes the values the scratch owns; here it is an empty object.
 fn body(change: &Change<'_>) -> serde_json::Value {
     use serde_json::Value as J;
     let object = |members: [(&str, J); 2]| {
@@ -297,9 +325,9 @@ fn body(change: &Change<'_>) -> serde_json::Value {
         J::Object(members.collect())
     };
     match change {
-        Change::CommitSummary { row_count, tables } => object([
-            ("rows", J::from(*row_count)),
-            ("tables", tables.iter().map(J::from).collect()),
+        Change::CommitSummary(summary) => object([
+            ("rows", J::from(summary.row_count())),
+            ("tables", summary.tables().map(J::from).collect()),
         ]),
         Change::Setting { from, to, .. } => {
             object([("from", setting_json(*from)), ("to", setting_json(*to))])
@@ -312,21 +340,58 @@ fn body(change: &Change<'_>) -> serde_json::Value {
             ("object", J::from(kind.as_str())),
             ("statement", J::from(*statement)),
         ]),
+        Change::RowInsert { .. } | Change::RowUpdate { .. } | Change::RowDelete { .. } => {
+            J::Object(serde_json::Map::new())
+        }
     }
 }
 
-/// A setting's value as JSON: a number, or the word `default` or `unlimited`.
-fn setting_json(value: SettingValue) -> serde_json::Value {
+/// A row event's body: `{"row": {...}}`, the values by column, moved into the JSON.
+fn row_json(names: Vec<String>, values: Vec<Value>) -> serde_json::Value {
+    use serde_json::Value as J;
+    let cells = names.into_iter().zip(values.into_iter().map(value_json));
+    J::Object(
+        [("row".to_owned(), J::Object(cells.collect()))]
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// A value as JSON, as Postgres's `to_json` gives it: a timestamp is its milliseconds, and a
+/// `NaN` or infinite `REAL` is the string `"NaN"`, `"Infinity"` or `"-Infinity"`.
+fn value_json(value: Value) -> serde_json::Value {
     use serde_json::Value as J;
     match value {
-        SettingValue::Default => J::from("default"),
-        SettingValue::Unlimited => J::from("unlimited"),
-        // Past i64::MAX a whole number is its digits, as `SHOW` prints the setting.
-        SettingValue::Whole(number) => {
-            i64::try_from(number).map_or_else(|_| J::from(number.to_string()), J::from)
-        }
-        SettingValue::Ratio(ratio) => {
-            serde_json::Number::from_f64(ratio).map_or(J::Null, J::Number)
-        }
+        Value::Null => J::Null,
+        Value::Bool(bool) => J::from(bool),
+        Value::Int64(number) | Value::Timestamp(number) => J::from(number),
+        Value::TxId(tx) => J::from(tx.get()),
+        Value::Float64(number) => float_json(number),
+        Value::Text(text) => J::String(text),
+        Value::Uuid(uuid) => J::from(uuid.to_string()),
+        Value::Json(json) => json,
+        Value::Vector(vector) => vector.iter().map(|x| float_json(f64::from(*x))).collect(),
+    }
+}
+
+/// A float as JSON, a non-finite one as Postgres's `to_json` spells it.
+fn float_json(number: f64) -> serde_json::Value {
+    match serde_json::Number::from_f64(number) {
+        Some(number) => serde_json::Value::Number(number),
+        None if number.is_nan() => "NaN".into(),
+        None if number > 0.0 => "Infinity".into(),
+        None => "-Infinity".into(),
+    }
+}
+
+/// A setting's value as JSON: a number as `SHOW` prints it, or the word `default` or
+/// `unlimited` that reports give.
+fn setting_json(value: SettingValue) -> serde_json::Value {
+    use crate::settings::Declared;
+    match value {
+        SettingValue::Default => Declared::Default.word().into(),
+        SettingValue::Unlimited => Declared::Unlimited.word().into(),
+        SettingValue::Whole(number) => value_json(crate::settings::exact(number)),
+        SettingValue::Ratio(ratio) => float_json(ratio),
     }
 }

@@ -770,9 +770,12 @@ impl<A> Database<A> {
                 open.host(|plugin| plugin.on_ddl(sql))?;
             }
             if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
-                // Check authority before taking a writing turn so a denied statement cannot
-                // trigger event retirement.
+                // Authority is checked before the writing turn, so a statement the handle may not
+                // run never waits for one.
                 crate::query::admin(&self.inner.reader, plan.admin_only())?;
+                if let Plan::DeclareEvent(event) = &plan {
+                    open.triggers.declares(event)?;
+                }
                 // Taken before the statement reads anything, so no other commit can overtake it.
                 let purge = matches!(plan, Plan::Purge(_));
                 if purge && crate::events::in_sink_call() {
@@ -780,7 +783,7 @@ impl<A> Database<A> {
                     return Err(Error::CallbackReentry { operation });
                 }
                 let _delivery = purge.then(|| locked(&open.deliveries.active));
-                let held = open.writing_turn()?;
+                let held = open.take_writing_turn_and_delete_old_events()?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
@@ -811,11 +814,12 @@ impl<A> Database<A> {
                 } else {
                     staged.run(plan, (sql, parse, form), params, generation)
                 };
-                // A part refused for room owes its room once the change set is dropped, while
-                // keeping the writer turn so no other writer can intervene before reclamation.
+                // A part refused for room: the failed change set is dropped to let go of its
+                // pages, and the writing turn is kept while the room is reclaimed, so no other
+                // write takes that room first.
                 let result = match staging {
-                    Err(error) if staged.changes.missing_pages > 0 => {
-                        return Err(staged.reclaim_refusal(error)?);
+                    Err(error) if staged.changes.missing_pages.is_some() => {
+                        return Err(staged.release_and_delete_old_events(error)?);
                     }
                     staging => staging?,
                 };

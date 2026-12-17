@@ -432,6 +432,16 @@ impl Catalog {
         self.events.get(key).map(|e| &***e)
     }
 
+    /// Refuses a sink that is not declared with `SinkNotDeclared`.
+    pub(crate) fn require_sink(&self, name: &str) -> Result<()> {
+        match self.events.contains_key(&(Kind::Sink, name.to_owned())) {
+            true => Ok(()),
+            false => Err(Error::SinkNotDeclared {
+                sink_name: name.into(),
+            }),
+        }
+    }
+
     /// The table with this number.
     pub(crate) fn by_id(&self, id: TableId) -> Option<&Table> {
         self.table(&self.ids.get(&id)?.name)
@@ -495,7 +505,7 @@ impl Catalog {
                 catalog.put(table, charge, quota)
             }
         })?;
-        view.deliveries(
+        view.runtime_records(
             (Included(&[SCHEDULE][..]), Excluded(&[SCHEDULE + 1][..])),
             &mut |key, value| {
                 let Record::Schedule(name, due) = view.runtime_record(key, value)? else {
@@ -508,7 +518,7 @@ impl Catalog {
         // A number an owed range names is not given again while it owes.
         for (source, n) in catalog.numbers.iter_mut().enumerate() {
             let range = [source as u8, source as u8 + 1].map(|at| [OWED, at]);
-            view.deliveries(
+            view.runtime_records(
                 (Included(&range[0][..]), Excluded(&range[1][..])),
                 &mut |key, _| {
                     let id = key

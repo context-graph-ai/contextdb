@@ -336,7 +336,7 @@ fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec
     let base = changes.base();
     let mut moves = Vec::new();
     let mut cover = held.peak_lease();
-    for (id, _) in changes.changed_tables() {
+    for id in changes.changed_tables().map(|changed| changed.id) {
         let Some(table) = catalog.by_id(id).filter(|t| !t.vectors.is_empty()) else {
             continue;
         };
@@ -567,7 +567,7 @@ pub(crate) fn left_behind(
 pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -> Result<()> {
     let changed = changes
         .changed_tables()
-        .filter_map(|(id, _)| catalog.by_id(id));
+        .filter_map(|changed| catalog.by_id(changed.id));
     let tables: Vec<_> = changed.filter(|t| !t.vectors.is_empty()).collect();
     for table in tables {
         if erased_from(changes, table.id, &Key::from_bytes(&[]), quota)?.is_none() {

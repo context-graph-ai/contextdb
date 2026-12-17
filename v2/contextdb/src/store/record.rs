@@ -28,7 +28,7 @@ use crate::memory::{Lease, PeakLease};
 use crate::types::{self, TxId, Uuid, Value};
 
 /// A text, JSON or vector value that takes more bytes than this is kept beside its row.
-const BESIDE_FROM: usize = 1024;
+pub(super) const BESIDE_FROM: usize = 1024;
 
 /// The tag and the length in front of a text, JSON or vector value.
 const FRONT: usize = 9;
@@ -133,42 +133,6 @@ pub(super) fn encode_row<E: From<types::Error>>(
     Ok(row)
 }
 
-/// Delivery framing: opaque identity, then an inline body or the same address a row keeps.
-/// The identity a delivery record leads with, or `None` when the record is not sound.
-pub(crate) fn delivery_identity(bytes: &[u8]) -> Option<&[u8]> {
-    delivery_parts(bytes).ok().map(|parts| parts.0)
-}
-
-pub(super) fn delivery_parts(bytes: &[u8]) -> Stored<(&[u8], &[u8], Option<Beside>)> {
-    let (length, bytes) = bytes.split_first_chunk::<4>().ok_or_else(unsound)?;
-    let (identity, mut body) = bytes
-        .split_at_checked(u32::from_le_bytes(*length) as usize)
-        .ok_or_else(unsound)?;
-    if !matches!(body.first(), Some(&NULL | &BESIDE)) {
-        return Err(unsound());
-    }
-    let kept = skip_cell(&mut body).ok_or_else(unsound)?;
-    if kept.is_some() && !body.is_empty() {
-        return Err(unsound());
-    }
-    Ok((identity, body, kept))
-}
-
-pub(super) fn keep_delivery(
-    bytes: &mut Vec<u8>,
-    save: impl FnOnce(&[u8]) -> Stored<u64>,
-) -> Stored<()> {
-    let (identity, body, _) = delivery_parts(bytes)?;
-    if body.len() > BESIDE_FROM {
-        let (at, length, place) = (4 + identity.len(), body.len() as u64, save(body)?);
-        bytes.truncate(at);
-        bytes.push(BESIDE);
-        bytes.extend(length.to_le_bytes());
-        bytes.extend(place.to_le_bytes());
-    }
-    Ok(())
-}
-
 /// Puts the compressed form of a large value's plain record in its place, when the value is
 /// one that is compressed and that saves an eighth of its bytes.
 pub(super) fn compress(record: &mut Vec<u8>, lease: &mut Lease) -> u64 {
@@ -191,11 +155,14 @@ pub(super) fn pack(row: &mut Vec<u8>, lease: &mut Lease) -> u64 {
 /// Puts `front` and one LZ4 block of `record[from..]` in its place when [`squeeze_at`] packs it.
 /// Answers the compressor's room `lease` holds, to give back once the record is written.
 pub(super) fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], lease: &mut Lease) -> u64 {
-    let (packed, room) = squeeze_at(record, from, front.len(), lease);
+    let Squeezed {
+        packed,
+        compressor_room,
+    } = squeeze_at(record, from, front.len(), lease);
     if packed {
         record[..front.len()].copy_from_slice(front);
     }
-    room
+    compressor_room
 }
 
 /// Replaces `record[to..]` with one LZ4 block of `record[from..]` when the slice is at most
@@ -207,12 +174,16 @@ pub(super) fn squeeze_at(
     from: usize,
     to: usize,
     lease: &mut Lease,
-) -> (bool, u64) {
+) -> Squeezed {
     let bytes = &record[from..];
     let len = bytes.len();
     let room = get_maximum_output_size(len);
+    let squeezed = |packed, room: usize| Squeezed {
+        packed,
+        compressor_room: room as u64,
+    };
     if len > COMPRESS_TO || lease.grow(room as u64).is_err() {
-        return (false, 0);
+        return squeezed(false, 0);
     }
     let mut block = vec![0; room];
     if let Ok(size) = compress_into(bytes, &mut block)
@@ -221,9 +192,16 @@ pub(super) fn squeeze_at(
         // Packed in place, so no second copy of the record is held.
         record[to..to + size].copy_from_slice(&block[..size]);
         record.truncate(to + size);
-        return (true, room as u64);
+        return squeezed(true, room);
     }
-    (false, room as u64)
+    squeezed(false, room)
+}
+
+/// What [`squeeze_at`] did: whether it packed the record, and the compressor's room it holds on
+/// the lease, which a plain record can hold too when packing saved too little.
+pub(super) struct Squeezed {
+    pub(super) packed: bool,
+    pub(super) compressor_room: u64,
 }
 
 pub(crate) struct Length(pub(crate) usize);
@@ -283,9 +261,6 @@ pub(crate) fn value_len(value: &Value) -> usize {
     put_value(&mut count, value);
     count.0
 }
-pub(crate) fn put_text(out: &mut impl Write, text: &str) {
-    put_long(out, TEXT, text.as_bytes());
-}
 
 fn put(out: &mut impl Write, tag: u8, bytes: &[u8]) {
     out.write_all(&[tag]).unwrap();
@@ -312,8 +287,8 @@ pub(super) fn plain<'a>(
         .into())
 }
 
-/// The `len` bytes, 256 to 1 MiB, that one block [`squeeze`] wrote decodes to, or `None`; `grow`
-/// is asked for them before they are made.
+/// Decodes one block [`squeeze`] wrote into `len` bytes, calling `grow` before the output is
+/// allocated. Answers `None` for a damaged block or a length outside 256 bytes to 1 MiB.
 pub(super) fn unsqueeze(
     block: &[u8],
     len: u64,

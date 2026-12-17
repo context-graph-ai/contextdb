@@ -51,7 +51,7 @@ impl CursorRows {
                 &view,
                 (&quota, None, None, parsing.bytes()),
                 None,
-                None,
+                (None, None),
                 (&reader, params, now),
             )?
         } else {
@@ -102,7 +102,7 @@ impl CursorRows {
                 &self.view,
                 (&self.quota, None, None, self._parsing.bytes()),
                 work.limits.tables.as_ref(),
-                Some(work.verify),
+                (Some(work.verify), work.connected),
                 (&self.reader, &self.params, self.now),
             )?;
         }

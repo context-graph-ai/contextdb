@@ -124,9 +124,8 @@ fn ties_let_go_when_a_walk_turns_direct_take_their_room_with_them() {
     );
 }
 
-/// A reader of the store in `folder` under a memory limit of `limit` bytes and no other limit,
-/// or `None` when it cannot open in that much.
-fn reader_under(folder: &std::path::Path, limit: u64) -> Option<crate::ReadSession> {
+/// A reader of the store in `folder` under a memory limit of `limit` bytes and no other limit.
+fn reader_under(folder: &std::path::Path, limit: u64) -> crate::Result<crate::ReadSession> {
     let mut options = crate::ReadSessionOptions::default();
     options.limits = crate::ReadLimits {
         memory: crate::MemoryLimit::Bytes(limit),
@@ -136,7 +135,7 @@ fn reader_under(folder: &std::path::Path, limit: u64) -> Option<crate::ReadSessi
         active: None,
         ..options.limits
     };
-    crate::ReadSession::open_with_options(folder, options).ok()
+    crate::ReadSession::open_with_options(folder, options)
 }
 
 /// The bytes `SHOW MEMORY_LIMIT` reports `reader` uses.
@@ -190,26 +189,35 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
         400 * value + 512 * place,
         "each value and its place once"
     );
-    // A direct statement lets its binding's room go before its subqueries run: past what it
-    // needs to give no row, giving one needs no more than the values themselves.
+    // A direct statement gives back its binding's memory before its subqueries run, so `LIMIT 1`
+    // needs only what `LIMIT 0` needs plus the 400 subquery values themselves.
+    // The rows a reader of `limit` bytes answers, `None` when it is refused for memory; any
+    // other error fails the test.
     let answers = |sql: &str, limit: u64| {
-        reader_under(&folder, limit)
-            .is_some_and(|reader| reader.execute(sql, &HashMap::new()).is_ok())
+        let answered = reader_under(&folder, limit)
+            .and_then(|reader| reader.execute(sql, &HashMap::new()))
+            .map(|result| result.rows().len());
+        match answered {
+            Ok(rows) => Some(rows),
+            Err(crate::Error::MemoryLimitExceeded { .. }) => None,
+            Err(other) => panic!("{sql} under {limit} bytes: {other:?}"),
+        }
     };
     let none = format!("{} LIMIT 0", condition(400));
     let (mut refused, mut enough) = (0, 64 << 20);
-    assert!(answers(&none, enough), "a roomy reader answers");
+    assert_eq!(answers(&none, enough), Some(0), "a roomy reader answers");
     while enough - refused > 1 {
         let mid = refused + (enough - refused) / 2;
-        *if answers(&none, mid) {
+        *if answers(&none, mid).is_some() {
             &mut enough
         } else {
             &mut refused
         } = mid;
     }
     let one = format!("{} LIMIT 1", condition(400));
-    assert!(
+    assert_eq!(
         answers(&one, enough + 400 * value),
+        Some(1),
         "one row in the room of the values"
     );
 }

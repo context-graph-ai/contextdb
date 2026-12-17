@@ -164,6 +164,23 @@ pub struct ReadSession {
     /// The one moment every read answers from, once `into_one_moment` has taken it.
     moment: Option<Core>,
 }
+/// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
+/// asks it whether each sink has code connected: false when the writer has none for a sink, and
+/// NULL when the writer is not open.
+pub(crate) struct WriterSinks(Option<Arc<crate::events::Deliveries>>);
+
+impl WriterSinks {
+    pub(crate) fn new(live: Option<&Weak<crate::events::Deliveries>>) -> Self {
+        Self(live.and_then(Weak::upgrade))
+    }
+
+    /// The question a statement is given, `None` when no writer is open.
+    pub(crate) fn connected(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        let deliveries = self.0.as_deref()?;
+        Some(move |sink: &str| deliveries.connected(sink))
+    }
+}
+
 impl ReadSession {
     /// Opens an existing store for bounded reading; never creates a store.
     ///
@@ -284,6 +301,9 @@ impl ReadSession {
         )
         .paged(Some(self.store.pages()));
         work.statements = Some(&self.statements);
+        let sinks = WriterSinks::new(self.live.as_ref().map(|(deliveries, _)| deliveries));
+        let connected = sinks.connected();
+        work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
         let (mut seen, mut form) = (None, None);
         let result = (|| {
             work.checkpoint(false)?;
@@ -447,7 +467,7 @@ impl ReadSession {
         self.check_tables(tables.iter().map(String::as_str))?;
         // Unlike `SHOW VECTOR_*`, `SHOW EVENTS` is store-wide and does not filter by `tables`.
         if let Some(allowed) = &self.limits.tables
-            && matches!(plan, Plan::ShowReport(show) if show.report == crate::sql::plan::SHOW_EVENTS)
+            && matches!(plan, Plan::ShowReport(show) if show.report == crate::sql::ast::Report::Events)
         {
             return Err(Error::ReadLimitExceeded {
                 field: "tables",

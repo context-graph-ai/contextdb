@@ -1,14 +1,17 @@
-//! The events a store saves are one run from the oldest kept to the newest, their bytes counted:
-//! `verify` holds the run to its counts, an export copies both, and at a full disk limit the
-//! oldest give way so writes go on, refused only while a reader holds the room they free.
+//! The saved events form one unbroken run from the oldest kept to the newest, and the store
+//! counts their bytes: `verify` checks the run against its counts, and an export copies both. At
+//! a full disk limit the oldest events are deleted so writes go on. While a reader that started
+//! before the deletion is still open, the pages the deleted events freed cannot be reused; they
+//! can once that reader closes.
 mod support;
 
+use contextdb::event::EventId;
 use contextdb::{Database, Error, params};
 use std::path::{Path, PathBuf};
 
 /// A closed store whose seven user commits saved nine events, and where each sits, oldest
 /// first: a CREATE TABLE's two, five inserts' one each, and a CREATE INDEX's two.
-fn store_with_events(name: &str) -> (PathBuf, Vec<support::EventAt>) {
+fn store_with_events(name: &str) -> (PathBuf, Vec<EventId>) {
     let folder = support::folder(name);
     let db = support::open(&folder);
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
@@ -37,7 +40,10 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
     // A store that never saved an event counts none, and is sound.
     let fresh = support::folder("event-counts-fresh");
     support::close(support::open(&fresh));
-    assert_eq!(support::raw::saved_event_numbers(&fresh), ((0, 0), 0));
+    assert_eq!(
+        support::raw::saved_event_numbers(&fresh),
+        (support::event_id(0, 0), 0)
+    );
     let db = support::open(&fresh);
     db.verify().expect("a store with no saved event is sound");
     support::close(db);
@@ -48,12 +54,18 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
     // Retirement stopped part-way into the oldest commit, whose summary is kept with what is
     // left of it; and every event retired, the oldest-event mark one past the newest.
     let newest = saved[8];
-    let past = (newest.0, newest.1 + 1);
+    let past = support::event_id(newest.commit().get(), u64::from(newest.index()) + 1);
     for (name, gone, oldest) in [
         ("part-way", &saved[..1], saved[1]),
         ("retired", &saved[..], past),
     ] {
-        let change = |at: &Path| support::raw::change_saved_events(at, gone, (Some(oldest), None));
+        let change = |at: &Path| {
+            support::raw::remove_events_and_update_retention_metadata(
+                at,
+                gone,
+                (Some(oldest), None),
+            )
+        };
         let verified = verified_after(&folder, &format!("event-counts-{name}"), change);
         assert!(verified.is_ok(), "{name}: {verified:?}");
     }
@@ -68,7 +80,9 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
         ("late-oldest", vec![], Some(saved[1])),
     ];
     for (name, gone, oldest) in damaged {
-        let change = |at: &Path| support::raw::change_saved_events(at, &gone, (oldest, None));
+        let change = |at: &Path| {
+            support::raw::remove_events_and_update_retention_metadata(at, &gone, (oldest, None))
+        };
         let verified = verified_after(&folder, &format!("event-counts-{name}"), change);
         assert!(
             matches!(verified, Err(Error::StoreCorrupted { .. })),
@@ -77,8 +91,13 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
     }
     // The bytes counted are not the bytes kept, with events kept or with none.
     for (name, gone) in [("bill", &[][..]), ("empty-bill", &saved[..])] {
-        let change =
-            |at: &Path| support::raw::change_saved_events(at, gone, (None, Some(bytes + 1)));
+        let change = |at: &Path| {
+            support::raw::remove_events_and_update_retention_metadata(
+                at,
+                gone,
+                (None, Some(bytes + 1)),
+            )
+        };
         let verified = verified_after(&folder, &format!("event-counts-{name}"), change);
         assert!(
             matches!(verified, Err(Error::StoreCorrupted { .. })),
@@ -145,7 +164,7 @@ fn at_its_disk_limit_a_store_updates_on_past_many_pages_of_events_and_a_held_rea
     support::close(db);
     assert!(
         before + 120 - kept >= 64,
-        "the oldest gave way, a batch at least: {kept} of {} kept",
+        "the oldest were deleted, a batch at least: {kept} of {} kept",
         before + 120
     );
     // A reader on an older commit holds every page the writes after it free, so they run out,
@@ -174,8 +193,8 @@ fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
     support::close(db);
     let (before, _) = support::raw::saved_event_numbers(&folder);
     // A transaction of a row the full store has no room for is refused once, after one batch of
-    // the oldest saved events gave way for it. That batch's commit is its own: it stays, though
-    // the write it was for is refused.
+    // the oldest saved events was deleted to make room for it. That batch's commit is its own:
+    // it stays, though the write it was for is refused.
     let db = support::open(&folder);
     let tx = db.transaction().unwrap();
     let row = params! { "id" => -1, "body" => support::letters(-1, 3000) };
@@ -196,8 +215,8 @@ fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
         after > before,
         "the batch retired for the refused write is kept: {before:?} {after:?}"
     );
-    // A statement of rows that cannot fit however many give way runs again after each batch
-    // until none is left: every saved event retired, and the oldest-event mark past them.
+    // A statement of rows that cannot fit however many events are deleted runs again after each
+    // batch until none is left: every saved event deleted, and the oldest-event mark past them.
     let db = support::open(&folder);
     let rows = (10_000..10_200).map(|id| format!("({id}, '{}')", support::letters(id, 3000)));
     let sql = format!(
@@ -211,7 +230,7 @@ fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
     );
     assert!(
         support::saved_events(&db).is_empty(),
-        "every saved event gave way"
+        "every saved event was deleted"
     );
     support::close(db);
     let (past, bytes) = support::raw::saved_event_numbers(&folder);
@@ -253,7 +272,7 @@ fn a_write_at_its_disk_limit_meets_a_count_of_event_bytes_below_the_events_as_da
     }
     db.set_disk_limit(support::data_file(&folder)).unwrap();
     support::close(db);
-    support::raw::change_saved_events(&folder, &[], (None, Some(10)));
+    support::raw::remove_events_and_update_retention_metadata(&folder, &[], (None, Some(10)));
     let db = support::open(&folder);
     for id in 0..1024 {
         let row = params! { "id" => id, "body" => support::letters(id, 3000) };
@@ -280,7 +299,7 @@ fn a_disk_limit_raise_over_a_count_of_event_bytes_past_any_sum_is_refused_as_dam
     let limit = 4 * support::data_file(&folder);
     db.set_disk_limit(limit).unwrap();
     support::close(db);
-    support::raw::change_saved_events(&folder, &[], (None, Some(u64::MAX)));
+    support::raw::remove_events_and_update_retention_metadata(&folder, &[], (None, Some(u64::MAX)));
     let db = support::open(&folder);
     let (shown, saved) = (
         support::rows(&db, "SHOW DISK_LIMIT"),
@@ -305,32 +324,46 @@ fn a_disk_limit_raise_over_a_count_of_event_bytes_past_any_sum_is_refused_as_dam
     );
 }
 
-/// How many saved events are left after 1,200 writes of a page each at a spent disk limit, in a
-/// copy of `base`; `refused` first has a transaction of 200 such rows refused for room.
-fn kept_after_small_writes(base: &Path, name: &str, refused: bool) -> usize {
+/// A copy of `base` named `name`, open with its disk limit at the length of its file.
+fn open_limited_copy(base: &Path, name: &str) -> Database {
     let folder = support::folder(name);
     std::fs::copy(base.join("data"), folder.join("data")).unwrap();
     let db = support::open(&folder);
     db.set_disk_limit(support::data_file(&folder)).unwrap();
-    let row = |id: i64| params! { "id" => id, "body" => support::letters(id, 3000) };
-    if refused {
-        let tx = db.transaction().unwrap();
-        for id in -200..0 {
-            tx.execute("INSERT INTO fill VALUES ($id, $body)", &row(id))
-                .unwrap();
-        }
-        let refused = tx.commit();
-        assert!(
-            matches!(refused, Err(Error::DiskLimitExceeded { .. })),
-            "{refused:?}"
-        );
+    db
+}
+
+/// The row of `fill` numbered `id`, about a page of text.
+fn fill_row(id: i64) -> std::collections::HashMap<String, contextdb::Value> {
+    params! { "id" => id, "body" => support::letters(id, 3000) }
+}
+
+/// Has a transaction of 200 page-sized rows refused at the disk limit.
+fn assert_large_transaction_refused(db: &Database) {
+    let tx = db.transaction().unwrap();
+    for id in -200..0 {
+        tx.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id))
+            .unwrap();
     }
-    // A write that a page split takes past the pages kept is refused once while events give way
-    // for it, and run again as its refusal says.
-    let insert = |id| db.execute("INSERT INTO fill VALUES ($id, $body)", &row(id));
+    let refused = tx.commit();
+    assert!(
+        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
+        "{refused:?}"
+    );
+}
+
+/// How many saved events are left after 1,200 page-sized writes to `db` at its disk limit.
+fn kept_after_small_writes(db: Database) -> usize {
+    // A write that a page split takes past the room kept is refused once while old events are
+    // deleted to make that room, then run again, as its refusal says.
+    let insert = |id| db.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id));
     for id in 1..=1200 {
-        if let Err(Error::DiskLimitExceeded { .. }) = insert(id) {
-            insert(id).unwrap();
+        match insert(id) {
+            Ok(_) => {}
+            Err(Error::DiskLimitExceeded { .. }) => {
+                insert(id).unwrap();
+            }
+            Err(other) => panic!("write {id}: {other:?}"),
         }
     }
     db.verify().expect("sound");
@@ -341,12 +374,11 @@ fn kept_after_small_writes(base: &Path, name: &str, refused: bool) -> usize {
 
 #[test]
 fn a_refused_writes_owed_room_is_spent_once_made_and_later_writes_give_way_as_any_would() {
-    // At a spent disk limit a write the store refuses for room owes the pages it missed, and the
-    // oldest saved events give way until they are free. Once they are, nothing more is owed:
-    // the writes after it give events way only for the few pages each needs. The 1,200 writes
-    // need more pages than the refused write owed, so in the end a store that had the refusal
-    // keeps as many events as one that did not, within 128 events, some 64 pages. Owing the
-    // refused write's 200 pages on would give some 400 more events of two to a page way.
+    // After a write is refused at the disk limit, the oldest saved events are deleted until the
+    // 200 pages it missed are free. Once they are, later writes delete events only for the few
+    // pages each needs. After 1,200 writes, a store that had the refusal keeps within 128
+    // events (some 64 pages) of one that did not; still reserving the refused write's 200 pages
+    // would delete some 400 more events, two to a page.
     let base = support::folder("owed-room-base");
     let db = support::open(&base);
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
@@ -361,8 +393,10 @@ fn a_refused_writes_owed_room_is_spent_once_made_and_later_writes_give_way_as_an
         support::run(&db, &sql);
     }
     support::close(db);
-    let plain = kept_after_small_writes(&base, "owed-room-plain", false);
-    let after = kept_after_small_writes(&base, "owed-room-refused", true);
+    let plain = kept_after_small_writes(open_limited_copy(&base, "owed-room-plain"));
+    let refused = open_limited_copy(&base, "owed-room-refused");
+    assert_large_transaction_refused(&refused);
+    let after = kept_after_small_writes(refused);
     assert!(
         after + 2 * 64 >= plain,
         "the refused write's room, once made, is owed no more: {after} events are kept after it \
@@ -380,11 +414,11 @@ fn a_disk_limit_raise_retires_no_saved_event_and_a_lowering_at_a_full_limit_give
     for n in 1..=40 {
         support::run(&db, &format!("UPDATE t SET n = {n} WHERE id = 1"));
     }
-    let (first, _) = support::saved_range(&db);
+    let first = support::saved_range(&db).oldest;
     let mut limit = support::data_file(&folder);
     let refused = (0..2000).find_map(|n| {
         let raised = db.set_disk_limit(limit + 1).err();
-        let (oldest, _) = support::saved_range(&db);
+        let oldest = support::saved_range(&db).oldest;
         assert_eq!(oldest, first, "raise {n} retired no saved event");
         limit += u64::from(raised.is_none());
         raised.map(|error| (n, error))
@@ -399,22 +433,22 @@ fn a_disk_limit_raise_retires_no_saved_event_and_a_lowering_at_a_full_limit_give
         "a raise by SQL after raise {n} is refused too: {again:?}"
     );
     assert_eq!(
-        support::saved_range(&db).0,
+        support::saved_range(&db).oldest,
         first,
         "a refused raise kept every saved event"
     );
     assert_eq!(db.disk_limit().unwrap(), contextdb::DiskLimit::Bytes(limit));
-    // A lowering is no raise: refused for room, it gives the oldest saved events way, as any
-    // other write does.
+    // A lowering is no raise: refused for room, it deletes the oldest saved events, as any other
+    // write does.
     db.set_disk_limit(limit - 1).unwrap();
     assert_eq!(
         db.disk_limit().unwrap(),
         contextdb::DiskLimit::Bytes(limit - 1)
     );
-    let (oldest, _) = support::saved_range(&db);
+    let oldest = support::saved_range(&db).oldest;
     assert!(
         oldest > first,
-        "the oldest gave way to the lowering: {first:?} {oldest:?}"
+        "the lowering deleted the oldest: {first:?} {oldest:?}"
     );
     db.verify().expect("sound");
     support::close(db);
@@ -449,20 +483,25 @@ mod at_the_cap {
     use std::sync::atomic::Ordering;
 
     const CAP: u64 = 64 << 20;
-    /// Schema changes of `h` that make one saved event each, of the statement's text: an
-    /// 8 KiB comment of letters, which saving barely shrinks.
+    /// The `i`th of a run of schema changes of `h`, which alternately drop and create its index,
+    /// carrying a comment of `padding` letters, which saving barely shrinks.
+    fn schema_statement(i: i64, padding: usize) -> String {
+        let word = if i % 2 == 0 {
+            "DROP INDEX hn"
+        } else {
+            "CREATE INDEX hn ON h (n)"
+        };
+        format!("{word} /* {} */", support::letters(i, padding))
+    }
+    /// Schema changes of `h` that make one saved event each, of an 8 KiB statement.
     fn schema_changes(on: &impl support::Run, from: i64, count: i64) {
         for i in from..from + count {
-            let word = if i % 2 == 0 {
-                "DROP INDEX hn"
-            } else {
-                "CREATE INDEX hn ON h (n)"
-            };
-            support::run(on, &format!("{word} /* {} */", support::letters(i, 8192)));
+            support::run(on, &schema_statement(i, 8192));
         }
     }
-    /// One schema change whose own saved event is past the cap: a comment of 66 MiB.
-    fn oversized(db: &Database) {
+    /// Drops `h`'s index with a statement whose own saved event is past the cap: a comment of
+    /// 66 MiB.
+    fn drop_index_with_oversized_event(db: &Database) {
         support::run(
             db,
             &format!("DROP INDEX hn /* {} */", support::letters(-7, 66 << 20)),
@@ -484,20 +523,12 @@ mod at_the_cap {
     /// transaction whose own events its commit keeps: some 190 records, more than a batch of 64
     /// (RETIRE_BATCH_KEYS), past the cap. Its disk limit is `limit`; answers where each of its
     /// events sits.
-    fn backlog(name: &str, limit: DiskLimit) -> (PathBuf, Vec<support::EventAt>) {
+    fn backlog(name: &str, limit: DiskLimit) -> (PathBuf, Vec<contextdb::event::EventId>) {
         let (folder, db) = begun(name);
         db.set_disk_limit(limit).unwrap();
         let tx = db.transaction().unwrap();
         for i in 0..2200 {
-            let word = if i % 2 == 0 {
-                "DROP INDEX hn"
-            } else {
-                "CREATE INDEX hn ON h (n)"
-            };
-            support::run(
-                &tx,
-                &format!("{word} /* {} */", support::letters(i, 32 << 10)),
-            );
+            support::run(&tx, &schema_statement(i, 32 << 10));
         }
         tx.commit().unwrap();
         support::close(db);
@@ -512,8 +543,9 @@ mod at_the_cap {
 
     #[test]
     fn at_the_smallest_memory_a_disk_limit_change_ends_a_store_past_the_cap_inside_it() {
-        // A DISK_LIMIT commit gives saved events way past its one batch once it is saved, and at
-        // the smallest memory a writer is promised the store still ends inside the cap.
+        // Once a new DISK_LIMIT is saved, the oldest saved events are deleted, in as many
+        // batches as it takes, until the events kept fit under the 64 MiB cap. This holds even
+        // at the smallest memory a writer is promised.
         let (folder, _) = backlog("cap-smallest-memory-limit", DiskLimit::Bytes(1 << 30));
         let smallest =
             support::opening::opening_charge(&folder, None) + support::limit_commit_bytes();
@@ -523,7 +555,7 @@ mod at_the_cap {
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
             bytes <= CAP,
-            "the raise's commit and the giving way after it end the store inside its cap: {bytes}"
+            "the raise's commit and the deleting after it end the store inside its cap: {bytes}"
         );
         let db = support::open(&folder);
         db.verify().expect("sound");
@@ -532,7 +564,7 @@ mod at_the_cap {
 
     #[test]
     fn a_transaction_at_the_cap_on_an_unlimited_disk_gives_many_batches_way_in_its_own_commit() {
-        // Saved events are bounded however large one transaction is: the oldest give way inside
+        // Saved events are bounded however large one transaction is: the oldest are deleted inside
         // its commit, as many batches of 64 (RETIRE_BATCH_KEYS) as its own events need, and none
         // of its own.
         let (folder, db) = begun("cap-one-transaction");
@@ -555,7 +587,7 @@ mod at_the_cap {
         let gone = before.iter().filter(|at| **at < after[0]).count();
         assert!(
             gone > 64 && gone < before.len(),
-            "more than a batch of the oldest gave way in the one commit, and none of its own: \
+            "more than a batch of the oldest was deleted in the one commit, and none of its own: \
              {gone} of {}",
             before.len()
         );
@@ -568,30 +600,37 @@ mod at_the_cap {
         );
         assert!(
             bytes > CAP - (1 << 20),
-            "and give way only what the cap asks: {bytes}"
+            "and delete only what the cap asks: {bytes}"
         );
     }
 
     #[test]
     fn an_event_past_the_cap_is_kept_by_its_commit_and_gives_way_to_the_next() {
-        // A commit's own events never give way for it; the next commit's do.
+        // An event past the cap is kept through the commit that saved it; the next commit
+        // deletes it to bring the log back under the cap.
         let (folder, db) = begun("cap-oversized-then-small");
         schema_changes(&db, 0, 200);
-        let (_, before) = support::saved_range(&db);
-        oversized(&db);
+        let before = support::saved_range(&db).newest;
+        drop_index_with_oversized_event(&db);
         // The oversized commit's events: the schema event past the cap, then its summary.
         let kept = support::saved_events(&db);
+        let [oversized, _] = kept.as_slice() else {
+            panic!("only the oversized commit's events are kept: {kept:?}")
+        };
         assert!(
-            kept.len() == 2 && kept[0] > before,
-            "only the oversized commit's events are kept: {kept:?}"
+            *oversized > before,
+            "{oversized:?} is newer than {before:?}"
         );
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(bytes > CAP, "the oversized event is kept whole: {bytes}");
         let db = support::open(&folder);
         support::run(&db, "INSERT INTO h VALUES (1, 1)");
-        let (after, _) = support::saved_range(&db);
-        assert!(after > kept[0], "the oversized event gave way: {after:?}");
+        let after = support::saved_range(&db).oldest;
+        assert!(
+            after > *oversized,
+            "the oversized event was deleted: {after:?}"
+        );
         db.verify().unwrap();
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
@@ -604,9 +643,9 @@ mod at_the_cap {
     #[test]
     fn at_the_smallest_memory_a_setting_commits_after_an_event_past_the_cap() {
         // The smallest memory a writer is promised is what its open holds and the room to
-        // commit one setting, however large the events it makes give way.
+        // commit one setting, however large the events it deletes.
         let (folder, db) = begun("cap-smallest-memory");
-        oversized(&db);
+        drop_index_with_oversized_event(&db);
         // The oversized event comes before its commit's summary.
         let saved = support::saved_events(&db);
         let own = saved[saved.len() - 2];
@@ -620,22 +659,22 @@ mod at_the_cap {
         let (oldest, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
             oldest > own,
-            "the oversized event, {own:?}, gave way to the setting: the oldest is {oldest:?}"
+            "the setting deleted the oversized event, {own:?}: the oldest is {oldest:?}"
         );
         assert!(
             bytes < 1 << 20,
-            "the oversized event gave way to the setting: {bytes}"
+            "the setting deleted the oversized event: {bytes}"
         );
     }
 
     #[test]
     fn a_kill_in_a_disk_limit_raise_past_the_cap_leaves_the_counts_whole_and_the_next_write_ends_it()
      {
-        // Raising the limit of a store whose events are past their cap by more than a batch:
-        // the raise's commit gives one batch way and the giving way after it the rest, each in
-        // its own commit. A kill at any storage call leaves the old limit with every event, or
-        // the new one with whole batches given way; the counts hold to the events either way,
-        // and the next write ends the store inside its cap.
+        // Raising the disk limit of a store whose events are past their cap by more than a
+        // batch: the raise's commit deletes one batch of old events, and each later batch goes
+        // in a commit of its own. A kill at any storage call leaves the old limit with every
+        // event, or the new limit with only whole batches deleted; the counts match the events
+        // either way, and the next write brings the log inside its cap.
         let test = "at_the_cap::a_kill_in_a_disk_limit_raise_past_the_cap_leaves_the_counts_whole_and_the_next_write_ends_it";
         let (old, new) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(2 << 30));
         if let Some(role) = support::role() {
@@ -655,7 +694,7 @@ mod at_the_cap {
         let counted = support::folder("cap-raise-count");
         std::fs::copy(source.join("data"), counted.join("data")).unwrap();
         let (begins, calls, _) = support::learned(test, "raiser", &counted, Some("raising"));
-        // Whether a kill left the raise saved and its events still past the cap: the giving way
+        // Whether a kill left the raise saved and its events still past the cap: the deleting
         // after the raise's commit is the part a kill can cut short.
         let mut seen = [false; 3];
         support::for_each_stop(
@@ -691,7 +730,7 @@ mod at_the_cap {
                     let gone = own.iter().filter(|at| **at < kept[0]).count();
                     assert!(
                         bytes <= CAP || gone % 64 == 0,
-                        "killed at storage call {k}: whole batches gave way, {gone} events"
+                        "killed at storage call {k}: whole batches were deleted, {gone} events"
                     );
                 }
                 seen[usize::from(limit == new) + usize::from(limit == new && bytes > CAP)] = true;
@@ -711,15 +750,15 @@ mod at_the_cap {
             seen,
             [true, true, true],
             "kills land before the raise commits, after it with events past the cap, and after \
-             they gave way"
+             they were deleted"
         );
     }
 
     #[test]
     fn a_drain_refused_after_a_raise_is_returned_and_the_next_write_finishes_it() {
-        // A raise is saved by its own commit, and the giving way after it belongs to the same
-        // call: a write of that giving way that fails comes back to the caller, never dropped,
-        // with the raise saved, and the next write finishes the giving way.
+        // The raise commits before old events are deleted down to the cap. If a write of that
+        // deleting fails, `set_disk_limit` returns the storage error, the raised limit stays
+        // saved, and the next write finishes deleting.
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
         let (old, raised) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(2 << 30));
@@ -768,7 +807,7 @@ mod at_the_cap {
         support::close(db);
         assert!(one_commit.0 > 0, "a commit syncs the data file");
 
-        // The raise's commit is one such commit; the write after it is the giving way's first.
+        // The raise's commit is one such commit; the write after it is the deleting's first.
         let (options, armed, _, failed) = watched(one_commit);
         let db = opened(&folder, options);
         armed.store(true, SeqCst);
@@ -779,15 +818,17 @@ mod at_the_cap {
             "a write after the raise's commit was failed"
         );
         assert!(
-            refused.is_err(),
-            "the failed write of the giving way after the raise comes back to the caller: {refused:?}"
+            matches!(&refused, Err(contextdb::Error::StoreIo { reason, .. })
+                if reason.contains("the giving way's first write fails")),
+            "the injected failure of the deleting after the raise comes back to the caller: \
+             {refused:?}"
         );
         drop(db);
         let db = support::open(&folder);
         assert_eq!(db.disk_limit().unwrap(), raised, "the raise is saved");
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
-        assert!(bytes > CAP, "the giving way was cut short: {bytes}");
+        assert!(bytes > CAP, "the deleting was cut short: {bytes}");
         let db = support::open(&folder);
         support::run(&db, "INSERT INTO h VALUES (1, 1)");
         db.verify().expect("sound");
@@ -801,9 +842,9 @@ mod at_the_cap {
 
     #[test]
     fn a_kill_in_a_lowering_owed_more_than_one_batch_never_leaves_the_lower_limit_over_the_cap() {
-        // Only a raise saves its limit before the saved events give way: a lowering gives the
-        // events past their cap way first, so a kill at any storage call of it never leaves the
-        // lower limit saved with the events over their cap.
+        // Before saving a lower disk limit, the oldest events past the cap are deleted, so a kill
+        // at any storage call never leaves the lower limit saved with the log over its cap. Only
+        // a raise saves its limit first.
         let test = "at_the_cap::a_kill_in_a_lowering_owed_more_than_one_batch_never_leaves_the_lower_limit_over_the_cap";
         let (old, new) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(512 << 20));
         if let Some(role) = support::role() {
@@ -863,17 +904,15 @@ mod at_the_cap {
 
     /// Holds the first commit it is told of once armed: the commit's thread waits at the barrier
     /// until the test has done its work and meets it there again.
-    #[derive(Default)]
     struct Paused {
         armed: std::sync::atomic::AtomicBool,
-        meet: std::sync::OnceLock<std::sync::Arc<std::sync::Barrier>>,
+        meet: std::sync::Barrier,
     }
     impl contextdb::DatabasePlugin for Paused {
         fn post_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
             if self.armed.swap(false, Ordering::SeqCst) {
-                let meet = self.meet.get().expect("a barrier");
-                meet.wait();
-                meet.wait();
+                self.meet.wait();
+                self.meet.wait();
             }
         }
     }
@@ -881,24 +920,25 @@ mod at_the_cap {
     #[test]
     fn a_commit_made_while_a_raise_tells_its_plugin_keeps_its_events_through_the_raises_giving_way()
     {
-        // The giving way after a raise is the raise's own: it retires only events saved before
-        // the raise's, never those of a commit made in between by another thread, even one whose
-        // own event is past the cap (the oldest give way, never a commit's own).
+        // The deleting of old events after a raise deletes only events saved before the raise,
+        // never those of a commit another thread makes meanwhile, even one whose own event is
+        // past the cap: a commit's own events are never deleted to make its room.
         let (folder, _) = backlog("cap-raise-and-another-commit", DiskLimit::Bytes(1 << 30));
-        let paused = std::sync::Arc::new(Paused::default());
-        let meet = std::sync::Arc::new(std::sync::Barrier::new(2));
-        paused.meet.set(meet.clone()).expect("set once");
+        let paused = std::sync::Arc::new(Paused {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            meet: std::sync::Barrier::new(2),
+        });
         let mut options = DatabaseOpenOptions::default();
         options.plugin = Some(paused.clone());
         let db = opened(&folder, options);
         paused.armed.store(true, Ordering::SeqCst);
         let (first, last) = std::thread::scope(|scope| {
             let raise = scope.spawn(|| db.set_disk_limit(DiskLimit::Bytes(2 << 30)));
-            // The raise is saved and its plug-in is being told; its giving way has not begun.
-            meet.wait();
-            oversized(&db);
+            // The raise is saved and its plug-in is being told; no old event is deleted yet.
+            paused.meet.wait();
+            drop_index_with_oversized_event(&db);
             let own = support::saved_events(&db);
-            meet.wait();
+            paused.meet.wait();
             raise
                 .join()
                 .expect("the raise's thread")

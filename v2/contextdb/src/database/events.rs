@@ -1,9 +1,13 @@
-//! The sinks a handle connects, and the trigger history.
+//! The sinks a handle connects, what an operator does about a sink — see how far it has got,
+//! and send it back or forward — and the trigger history.
 
 use super::Database;
+use crate::commit::CommitKind::Bookkeeping;
 use crate::events::{CASCADE_DEPTH_CAP, Deliveries, retained};
-use crate::store::{AUDIT, LAST_AUDIT, Read};
-use crate::types::{Principal, Result, SinkError, SinkEvent};
+use crate::store::{AUDIT, LAST_AUDIT, Read, SinkPosition, View};
+use crate::system::locked;
+use crate::types::event::EventId;
+use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
@@ -37,6 +41,27 @@ impl<A> Database<A> {
     }
 }
 
+/// Where a seek to `to` starts the sink, or its refusal.
+fn start_at(view: &View, to: Option<EventId>) -> Result<EventId> {
+    let oldest = view.oldest_event_mark()?;
+    let Some(to) = to else {
+        return Ok(oldest);
+    };
+    if to < oldest {
+        return Err(Error::HistoryTrimmed {
+            requested: to,
+            oldest,
+        });
+    }
+    match view.newest_saved_event()? {
+        Some(newest) if to <= newest => Ok(to),
+        newest => Err(Error::EventNotSaved {
+            requested: to,
+            newest,
+        }),
+    }
+}
+
 /// A sink's connected code, as [`Database::connect_sink`] connected it. It holds nothing of the
 /// store, so it never keeps the store open.
 #[must_use = "dropping the connection leaves the code connected; disconnect it to stop delivery"]
@@ -48,7 +73,7 @@ pub struct SinkConnection {
 
 impl SinkConnection {
     /// Disconnects the code, unless a later connection has replaced it or the store has closed.
-    /// The sink's queued actions stay, for the next code connected to it.
+    /// What the sink is owed stays, for the next code connected to it.
     pub fn disconnect(self) {
         if let Some(deliveries) = self.deliveries.upgrade() {
             deliveries.disconnect(&self.sink, self.generation);
@@ -60,6 +85,52 @@ impl Database {
     /// The deepest a trigger's writes may fire triggers again. Initial firings are at depth
     /// one; a firing beyond the cap refuses the whole commit.
     pub const TRIGGER_CASCADE_DEPTH_CAP: u32 = CASCADE_DEPTH_CAP;
+
+    /// Sends the sink back or forward: it is handed its events from `to` on, `to` included, also
+    /// those delivered before. When `to` was erased, or names no event between two that exist,
+    /// the sink goes on from the next event kept after it. `None` starts at the oldest event kept,
+    /// and with no event kept, at the next one saved.
+    ///
+    /// Deliveries still pending are dropped, and so is `missed_before`. The seek is saved when
+    /// this returns. It waits for a delivery pass or a PURGE under way to end.
+    ///
+    /// # Errors
+    ///
+    /// `CallbackReentry` inside a sink's code, and `SinkNotDeclared` for an unknown sink. A `to`
+    /// before the place where the log begins returns `HistoryTrimmed`, and a `to` past the newest
+    /// saved event returns `EventNotSaved`. With the log empty, every `to` at or past the place
+    /// where it begins returns `EventNotSaved`.
+    pub fn seek_sink(&self, sink: &str, to: Option<EventId>) -> Result<()> {
+        if crate::events::in_sink_call() {
+            let operation = "seek_sink inside a sink".into();
+            return Err(Error::CallbackReentry { operation });
+        }
+        let open = self.opened()?;
+        let (view, catalog) = open.newest()?;
+        catalog.require_sink(sink)?;
+        start_at(&view, to)?;
+        drop(view);
+        let _pass = locked(&open.deliveries.active);
+        let mut staged = open.turn()?.begin()?;
+        let changes = &mut *staged.work().changes;
+        // A write may have removed events since the first look.
+        let base = changes.base().clone();
+        let next = start_at(&base, to)?;
+        let waiting = base.deliveries_from(sink, next)?;
+        let mut position = changes
+            .staged_position(sink)?
+            .unwrap_or(SinkPosition::new(next));
+        (position.next, position.waiting, position.missed_before) = (next, waiting, None);
+        changes.remove_pending_of(sink)?;
+        changes.put_sink_position(sink, &position)?;
+        staged.commit(Bookkeeping)?;
+        // The next pass scans from the new place. A sink with no counters has no scan to reset.
+        if let Some(counters) = locked(&open.deliveries.counters).get_mut(sink) {
+            counters.scan = None;
+        }
+        open.signal.wake();
+        Ok(())
+    }
 
     /// The newest 1,024 firings, oldest first, whatever their age. A refused write's firings
     /// are stored `RolledBack` before its refusal returns, under a `firing_tx` no commit
@@ -112,7 +183,7 @@ fn audit(
     let mut answer = Vec::new();
     let from = [&[AUDIT][..], &from.to_be_bytes()].concat();
     let span = (Included(&from[..]), Excluded(&[AUDIT + 1][..]));
-    view.deliveries(span, &mut |_, value| {
+    view.runtime_records(span, &mut |_, value| {
         let bad = || view.damaged("an invalid audit record");
         held.grow(value.len() as u64)?;
         let (stamp, entry) = crate::events::read_audit(value).ok_or_else(bad)?;

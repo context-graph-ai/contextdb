@@ -18,6 +18,8 @@ mod disk;
 mod events;
 mod layers;
 mod perishable;
+mod retire;
+mod sinks;
 mod through;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
 /// against flush frequency.
@@ -32,6 +34,7 @@ mod keys;
 mod reader;
 mod record;
 mod recovery;
+pub(crate) use recovery::{DiskMeasurement, DiskUsage};
 mod space;
 #[cfg(test)]
 mod tests;
@@ -73,15 +76,18 @@ use crate::memory::{Lease, PeakLease, Quota};
 pub(crate) use crate::memory::{reader_page_cache_bytes, writer_page_cache_bytes};
 use crate::settings::Declared;
 use crate::system::{Opening::Folder, locked};
-use crate::types::{Error, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes};
+use crate::types::{
+    Error, EventTypeTrigger, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes,
+};
 pub use changes::ChangeSet;
+pub(crate) use changes::ChangedTable;
 pub(crate) use changes::RowGuard;
 use changes::*;
-pub(crate) use disk::{AUDIT, DELIVERY, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
+pub(crate) use disk::{AUDIT, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
 use disk::{Moment, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
-    EVENT_KEY_BYTES, EVENT_LOG_MAX, RETIRE_BATCH_KEYS, RETIRE_ROOM_KEYS, Saved, events_filling,
+    ChangedRow, EventRecord, EventRoute, EventScratch, RowHeader, Saved, StoredEvent, event_bill,
     read_event,
 };
 use failure::Stored;
@@ -94,8 +100,14 @@ use layers::{overlay, staged_in};
 pub(crate) use perishable::{Perishable, Working, form};
 pub(crate) use reader::ReadStore;
 pub(crate) use record::{
-    Length, delivery_identity, most, put_text, put_value, read_value, split_cells, value_len,
-    value_prefix,
+    Length, most, put_value, read_value, split_cells, value_len, value_prefix,
+};
+pub(crate) use retire::{
+    EVENT_LOG_MAX, RETIRE_BATCH_KEYS, RETIRE_ROOM_KEYS, RetireCap, events_filling,
+};
+pub(crate) use sinks::{
+    DeliveryFailure, PendingDelivery, PendingId, PendingState, SinkPosition, SinkRecord,
+    read_record,
 };
 pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
 
@@ -144,18 +156,18 @@ impl Pages {
 /// The room a write transaction sets aside for the storage library's buffered changes.
 pub(crate) const DRAIN_BYTES: usize = WriteTransaction::DRAIN_BYTES;
 
-/// The memory the commit of one setting needs: the storage library's; the first room of the
-/// commit's undo list, four entries, and its next, eight, taken while the first is held, for
-/// the setting and the two events the commit saves, the setting's and the commit's summary;
-/// each event, a record staged with its 13-byte key kept twice and the event's bytes, at most
-/// 256 for these two (the setting's has a 31-byte name at the longest,
-/// `storage_compaction_min_interval`, and two values; the summary names no table and no
-/// principal, because only the full handle changes a setting); and the retirement of one batch
-/// of older events, in the commit or in one of its own before it, which takes no more.
+/// The memory the commit of one setting needs, the storage library's workspace included.
+///
+/// The undo list grows from four entries to eight while the first four are still held, so
+/// twelve entries are counted. The commit saves two events, the setting's and the commit's
+/// summary; each is staged with its 13-byte key kept twice and at most 256 bytes of its own.
+/// The longest setting name, `storage_compaction_min_interval`, is 31 bytes, and the summary
+/// names no table and no principal, because only the full handle changes a setting. Deleting
+/// one batch of older events, in this commit or in one just before it, takes no more.
 pub(crate) const SETTING_COMMIT_BYTES: u64 = DRAIN_BYTES as u64
     + 12 * size_of::<(Undo, u64)>() as u64
     + 2 * (STAGED_BYTES + 2 * events::EVENT_KEY_BYTES + 256)
-    + events::retire_bill(RETIRE_BATCH_KEYS);
+    + retire::retire_bill(RETIRE_BATCH_KEYS);
 
 /// What a refusal names when the memory limit cannot hold the page cache.
 const CACHE_NEEDED: &str = "page cache needed to open the store";
@@ -872,7 +884,9 @@ impl Store {
             Ok(commit) => Ok(TxId(commit)),
             Err(error) => {
                 let error = failure::failed(&self.held.folder, "commit", error);
-                let mut error = changes.borrow_mut().refused(&self.data, error);
+                let mut error = changes
+                    .borrow_mut()
+                    .record_write_shortfall(&self.data, error);
                 if let Error::DiskLimitExceeded {
                     current_bytes,
                     limit_bytes,

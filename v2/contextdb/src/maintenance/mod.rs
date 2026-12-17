@@ -3,6 +3,7 @@
 //! held between steps or while build arithmetic runs. Worker ownership lives in `database`
 //! and thread creation and waiting live in `system`.
 
+mod deliver;
 mod expire;
 mod remove;
 mod verify;
@@ -10,22 +11,20 @@ mod verify;
 pub use crate::types::{
     ContentSize, Maintenance, MaintenanceReport, VectorMaintenanceReport, VerifyReport, WaitingOn,
 };
+pub(crate) use deliver::deliver;
 pub(crate) use verify::verify;
 
 use crate::settings::{CompactionInterval, CompactionStart, CompactionStop, Setting};
-use std::ops::Bound::{Excluded, Included};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::commit::CommitKind::{Bookkeeping, Engine};
 use crate::commit::{Open, running};
-use crate::events::{during_sink_call, identity, key, load_body};
-use crate::query::Visible;
 use crate::sql::ast::EventDeclaration;
 use crate::store::{Read, VectorNumber};
 use crate::system::locked;
-use crate::types::{Error, Kind, Result, SinkError};
+use crate::types::{Error, Kind, Result};
 use crate::vector;
 
 pub(crate) type Expiry = std::collections::BTreeMap<crate::store::IndexId, crate::store::Key>;
@@ -110,8 +109,9 @@ fn stages(
             statement_timeout: false,
         }),
     };
-    let (mut changed, more_delivery, delivered, held_back) = deliver(open)?;
-    report.delivered = Some(delivered);
+    let delivery = deliver(open)?;
+    let (mut changed, more_delivery) = (delivery.progressed, delivery.call_limit_reached);
+    report.delivered = Some(delivery.delivered);
     changed |= run_schedules(open)?;
     // Rows removed in this cycle are gone before its vector steps, which build for what stays.
     let more_removal = remove::run(open, state, report, &check)?;
@@ -250,7 +250,7 @@ fn stages(
         stalled_partitions: Some(stalled),
     };
     let deferred = report.deferred.unwrap_or(0);
-    report.deferred = Some(deferred + held_back);
+    report.deferred = Some(deferred + delivery.deferred);
     // Recovery leaves vector work and compaction for the following cycle, even
     // when this step classified the final page; delivery and removal still run.
     Ok(recovery.is_some() || changed && (runnable || more_compaction))
@@ -290,9 +290,10 @@ fn stalls(
 /// commit releases a page that can open a lower place, as the store records across a reopen.
 /// A step refused for room that had chosen a page owes the next poll's attempt the next page
 /// alone, kept in the folder's `space` file under the release mark; one that had chosen none is
-/// not tried again unasked while the mark stands. With no disk limit, a step refused while the
-/// pages the last commit freed wait is followed by one commit of nothing, so the pass goes on
-/// into them, once until a step moves a page.
+/// not retried unasked while the mark stands. With no disk limit, the pages the last commit freed
+/// become reusable only after another commit, so a step that runs out of space while such pages
+/// wait is followed once by a commit of nothing; another such commit waits until a step moves a
+/// page.
 pub(crate) fn compact(
     open: &Open,
     state: &State,
@@ -371,34 +372,38 @@ pub(crate) fn compact(
     let (step, selected, read) = open.store.compaction_step(stop, k);
     // The newest view is read again, so it holds no page the step let go.
     locked(&open.newest).view = None;
-    // With no disk limit the pages the last commit freed come back only after another commit:
-    // a step refused while some wait gets one commit of nothing and runs again, once until a
-    // step moves a page. Refused again before one does, nothing is left to move.
-    let room = matches!(
-        step,
-        Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })
-    );
-    let released = state.released.load(Relaxed);
-    if room && unlimited && selected && freed > 0 && !released && !open.store.readers_hold()? {
-        open.store.release()?;
-        state.released.store(true, Relaxed);
-        (report.compaction_advanced, report.compaction_pages_read) = (Some(true), Some(read));
-        return Ok(true);
-    }
-    drop(held);
     let step = match step {
         Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => {
             let readers = open.store.readers_hold()?;
-            refused(report, readers);
-            let terminal = !selected || unlimited && !readers;
-            open.store
-                .remember(|space| space.retry = (mark, k + 1, terminal));
-            (report.compaction_advanced, report.compaction_pages_read) =
-                (Some(!terminal), Some(read));
-            return Ok(false);
+            let seen = OutOfSpace {
+                unlimited,
+                selected,
+                freed_pages_wait: freed > 0,
+                reclaimed: state.released.load(Relaxed),
+                readers,
+            };
+            match compaction_refusal_action(seen) {
+                RefusalAction::ReclaimFreedPages => {
+                    open.store.commit_to_reclaim_freed_pages()?;
+                    state.released.store(true, Relaxed);
+                    (report.compaction_advanced, report.compaction_pages_read) =
+                        (Some(true), Some(read));
+                    return Ok(true);
+                }
+                RefusalAction::Stop { terminal } => {
+                    drop(held);
+                    refused(report, readers);
+                    open.store
+                        .remember(|space| space.retry = (mark, k + 1, terminal));
+                    (report.compaction_advanced, report.compaction_pages_read) =
+                        (Some(!terminal), Some(read));
+                    return Ok(false);
+                }
+            }
         }
         step => step?,
     };
+    drop(held);
     open.store
         .remember(|space| space.retry = Default::default());
     if step.moved > 0 {
@@ -414,6 +419,38 @@ pub(crate) fn compact(
         (*window, _) = (Some(now), open.store.surplus());
     }
     Ok(!step.ended && !readers)
+}
+
+/// What the store looked like when a compaction step ran out of space.
+struct OutOfSpace {
+    unlimited: bool,
+    /// The step had chosen a page to move.
+    selected: bool,
+    /// The last commit freed pages that are not reusable yet.
+    freed_pages_wait: bool,
+    /// A commit of nothing already ran since a step last moved a page.
+    reclaimed: bool,
+    /// A reader holds back freed pages.
+    readers: bool,
+}
+
+/// What `compact` does about a step that ran out of space.
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalAction {
+    /// With no disk limit, commit nothing once so the pages the last commit freed become
+    /// reusable, and run the pass on.
+    ReclaimFreedPages,
+    /// Stop the pass; a terminal stop is not retried unasked while the mark stands.
+    Stop { terminal: bool },
+}
+
+fn compaction_refusal_action(seen: OutOfSpace) -> RefusalAction {
+    let reclaim = seen.unlimited && seen.selected && seen.freed_pages_wait;
+    if reclaim && !seen.reclaimed && !seen.readers {
+        return RefusalAction::ReclaimFreedPages;
+    }
+    let terminal = !seen.selected || seen.unlimited && !seen.readers;
+    RefusalAction::Stop { terminal }
 }
 
 /// A complete record copy returned by [`crate::Database::export_snapshot`].
@@ -442,159 +479,6 @@ pub(crate) fn export(
         records,
         bytes_written,
     })
-}
-
-type Change = (u64, Option<(u64, u8)>);
-type Tally = (String, bool, bool, bool, bool);
-fn settle(
-    open: &Open,
-    tally: &mut (u64, u64),
-    previous: Option<(Change, Tally)>,
-    mark: Option<Change>,
-) -> Result<bool> {
-    if previous.is_none() && mark.is_none() {
-        return Ok(false);
-    }
-    let mut staged = open.turn()?.begin()?;
-    for (action, change) in previous.as_ref().map(|p| p.0).into_iter().chain(mark) {
-        staged
-            .work()
-            .changes
-            .put_delivery(Some(action), None, |view, _, encoded| {
-                let at = key(action);
-                let mut replacement = None;
-                view.deliveries(
-                    (Included(at.as_slice()), Included(at.as_slice())),
-                    &mut |_, bytes| {
-                        replacement = Some(None);
-                        if let Some((attempts, flag)) = change {
-                            encoded.grow(bytes.len() as u64)?;
-                            let mut out = bytes.to_vec();
-                            out[16..24].copy_from_slice(&attempts.to_be_bytes());
-                            out[24] = flag;
-                            replacement = Some(Some(out));
-                        }
-                        Ok(false)
-                    },
-                )?;
-                Ok(replacement)
-            })?;
-    }
-    staged.commit(Bookkeeping)?;
-    let Some((_, (sink, success, terminal, retried, fresh))) = previous else {
-        return Ok(false);
-    };
-    let mut counters = locked(&open.deliveries.counters);
-    let metrics = &mut counters.get_mut(&sink).expect("examined sink").0;
-    metrics.delivered += u64::from(success);
-    metrics.window_refused &= !success;
-    metrics.retried += u64::from(retried);
-    metrics.uncertain += u64::from(fresh);
-    metrics.permanent_failures += u64::from(terminal);
-    tally.0 += u64::from(success);
-    tally.1 += u64::from(!success && !terminal);
-    Ok(success || terminal)
-}
-/// One finite pass, with no view, registry lock or commit lock held during host code.
-/// Answers whether it progressed, whether more is due, and the actions it delivered and
-/// deferred.
-pub(crate) fn deliver(open: &Open) -> Result<(bool, bool, u64, u64)> {
-    let Some(_dispatch) = crate::system::try_locked(&open.deliveries.active) else {
-        return Ok((false, false, 0, 0));
-    };
-    let (mut carried, mut tally) = (None, (0, 0));
-    let done = pass(open, &mut tally, &mut carried);
-    let last = settle(open, &mut tally, carried, None)?;
-    done.map(|(progressed, more)| (progressed | last, more, tally.0, tally.1))
-}
-fn pass(
-    open: &Open,
-    tally: &mut (u64, u64),
-    carried: &mut Option<(Change, Tally)>,
-) -> Result<(bool, bool)> {
-    let upper = key(open.newest()?.0.last_action()?);
-    let (mut cursor, mut progressed) = (key(0), false);
-    for _ in 0..256 {
-        let (view, catalog) = open.newest()?;
-        let mut found = None;
-        view.deliveries(
-            (Excluded(cursor.as_slice()), Included(upper.as_slice())),
-            &mut |k, bytes| {
-                let mut held = open.quota.lease(0, "delivery attempt")?;
-                let mut delivery = identity(&view, k, bytes, &mut held)?;
-                let (sink, action) = (&delivery.sink, delivery.event.action_id);
-                open.deliveries.examine(&open.quota, sink, action)?;
-                let registration = locked(&open.deliveries.callbacks)
-                    .get(&delivery.sink)
-                    .cloned();
-                let table = catalog
-                    .table(&delivery.event.table)
-                    .filter(|t| t.id == delivery.table);
-                let loaded = if table.is_some() && registration.is_some() {
-                    load_body(&view, bytes, &mut delivery, &mut held)
-                } else {
-                    Ok(())
-                };
-                let admitted = match (table, &registration, loaded) {
-                    (_, _, Err(Error::MemoryLimitExceeded { .. })) => {
-                        let mut counters = locked(&open.deliveries.counters);
-                        let window = &mut counters.get_mut(&delivery.sink).expect("examined").0;
-                        (window.window_refusals, window.window_refused) =
-                            (window.window_refusals + 1, true);
-                        false
-                    }
-                    (_, _, Err(error)) => return Err(error),
-                    (None, _, _) => true,
-                    (Some(t), Some(r), _) => match Visible::new(t, &catalog, &r.0, &mut held) {
-                        Ok(mut filter) => filter.sees(&view, |at| {
-                            delivery
-                                .event
-                                .row_values
-                                .get(&t.meta.columns[at].name)
-                                .or_else(|| t.missing.get(at))
-                        })?,
-                        Err(Error::PrincipalRequired { .. }) => false,
-                        Err(error) => return Err(error),
-                    },
-                    _ => false,
-                };
-                if !admitted {
-                    tally.1 += 1;
-                    return Ok(true);
-                }
-                found = Some((delivery, registration.filter(|_| table.is_some()), held));
-                Ok(false)
-            },
-        )?;
-        let Some((delivery, registration, held)) = found else {
-            return Ok((progressed, false));
-        };
-        cursor = key(delivery.event.action_id);
-        drop((view, catalog));
-        let (action, attempts) = (delivery.event.action_id, delivery.attempts);
-        let mark = (delivery.flag != 2).then_some((action, Some((attempts, 2))));
-        progressed |= settle(open, tally, carried.take(), mark)?;
-        let outcome = registration.map(|registration| {
-            during_sink_call(|| (registration.1)(&delivery.event)).unwrap_or_else(|_| {
-                Err(SinkError::OutcomeUncertain("host callback panicked".into()))
-            })
-        });
-        let success = matches!(outcome, Some(Ok(())));
-        let terminal = matches!(outcome, None | Some(Err(SinkError::Permanent(_))));
-        let fresh = matches!(outcome, Some(Err(SinkError::OutcomeUncertain(_))));
-        let stored = (!success && !terminal)
-            .then_some((attempts + 1, u8::from(delivery.flag != 0 || fresh)));
-        let tally = (
-            delivery.sink.clone(),
-            success,
-            terminal,
-            attempts > 0,
-            fresh || delivery.flag == 2,
-        );
-        *carried = Some(((action, stored), tally));
-        drop((delivery, held, outcome));
-    }
-    Ok((progressed, cursor < upper))
 }
 
 /// Step two of the same cycle; the commit lock serializes both timer and caller drives. A store
@@ -647,7 +531,10 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let mut catalog = staged.catalog.next(&staged.quota)?;
             catalog.advance_schedule(name, next, staged.work().changes)?;
             *staged.work().catalog = Arc::new(catalog);
-            let (staged, result) = staged.bound(|save| {
+            let crate::commit::HostRun {
+                write: staged,
+                result,
+            } = staged.bound(|save| {
                 running(open, Some(name.clone()), true);
                 if missed {
                     return Err(Error::MissedTicksExceeded {

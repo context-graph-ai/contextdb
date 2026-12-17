@@ -233,7 +233,7 @@ pub use error::Error;
 pub mod event;
 mod principal;
 pub(crate) use principal::{AGENT, HUMAN};
-pub use principal::{Issued, Principal, Subject};
+pub use principal::{IssuedSubject, Principal, Subject};
 
 /// Who submitted a commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,11 +635,30 @@ pub enum TriggerEvent {
     Insert,
     Update,
 }
+/// The kind of row change an event type is declared for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventTypeTrigger {
     Insert,
     Update,
     Delete,
+}
+impl EventTypeTrigger {
+    /// The type of the row event saved for a change of this kind.
+    pub const fn saved_event_type(self) -> event::EventType {
+        match self {
+            Self::Insert => event::EventType::RowInsert,
+            Self::Update => event::EventType::RowUpdate,
+            Self::Delete => event::EventType::RowDelete,
+        }
+    }
+}
+impl From<TriggerEvent> for EventTypeTrigger {
+    fn from(event: TriggerEvent) -> Self {
+        match event {
+            TriggerEvent::Insert => Self::Insert,
+            TriggerEvent::Update => Self::Update,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkType {
@@ -825,23 +844,26 @@ impl ScopeLabel {
     }
 }
 
-/// One durable action, delivered only after its rows have committed.
+/// One delivery of a saved row event to a sink, made only after its commit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SinkEvent {
-    /// Stable receiver deduplication identity, retained across retries and reopen.
-    pub action_id: u64,
+    /// The saved event. With `route`, it is the same on every retry and after a restart, so a
+    /// receiver recognises a repeated delivery by the two together.
+    pub event_id: event::EventId,
+    /// The route that led the event to this sink. One event comes once for each route.
+    pub route: String,
     pub event_type: String,
     pub table: String,
     pub row_values: std::collections::HashMap<String, Value>,
     pub severity: String,
-    /// The actual durable commit containing the action and its rows.
+    /// The commit that saved the event and its row.
     pub at_lsn: TxId,
 }
 /// The host's acknowledgement of an external action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinkError {
     Transient(String),
-    /// The action may have succeeded; retry retains the same action identity.
+    /// The delivery may have acted; it is tried again under the same `event_id` and `route`.
     OutcomeUncertain(String),
     Permanent(String),
 }

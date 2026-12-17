@@ -14,24 +14,51 @@ pub use super::ast::{
 use std::sync::{Arc, Mutex};
 
 use super::Plan;
-use super::ast::{Expr, Statement};
+use super::ast::{Expr, Report, Statement};
 use crate::memory::{Lease, Quota};
 use crate::system::locked;
 use crate::types::Result;
 
 /// The reports `SHOW` names: each one's statement, whether only an unnarrowed handle may run
 /// it, and which clauses it takes: `FOR table.column`, `WHERE`, and `LIMIT` with `OFFSET`.
-/// `query` fills each by its place here.
-pub(crate) const REPORTS: [(&str, bool, [bool; 3]); 6] = [
-    ("SHOW VECTOR_INDEXES", true, [false; 3]),
-    ("SHOW VECTOR_PARTITIONS", true, [true, false, true]),
-    ("SHOW CONTENT_SIZE", true, [false; 3]),
-    ("SHOW STATEMENT_STATISTICS", true, [true, false, true]),
-    ("SHOW READ_CACHE_SHARE", false, [false; 3]),
-    ("SHOW EVENTS", true, [false, true, true]),
+/// `query` fills each by its place here, which is its [`Report`]'s number.
+pub(crate) const REPORTS: [(Report, &str, bool, [bool; 3]); 7] = [
+    (
+        Report::VectorIndexes,
+        "SHOW VECTOR_INDEXES",
+        true,
+        [false; 3],
+    ),
+    (
+        Report::VectorPartitions,
+        "SHOW VECTOR_PARTITIONS",
+        true,
+        [true, false, true],
+    ),
+    (Report::ContentSize, "SHOW CONTENT_SIZE", true, [false; 3]),
+    (
+        Report::StatementStatistics,
+        "SHOW STATEMENT_STATISTICS",
+        true,
+        [true, false, true],
+    ),
+    (
+        Report::ReadCacheShare,
+        "SHOW READ_CACHE_SHARE",
+        false,
+        [false; 3],
+    ),
+    (Report::Events, "SHOW EVENTS", true, [false, true, true]),
+    (Report::Sinks, "SHOW SINKS", true, [false; 3]),
 ];
-/// The index of `SHOW EVENTS` in [`REPORTS`].
-pub(crate) const SHOW_EVENTS: usize = 5;
+// Each report sits at its own number, so a reordered row fails the build.
+const _: () = {
+    let mut at = 0;
+    while at < REPORTS.len() {
+        assert!(REPORTS[at].0 as usize == at);
+        at += 1;
+    }
+};
 /// The columns of `SHOW EVENTS`, the ones its `WHERE` may name. Their types are `columns` in
 /// `query/events.rs`, which prints the rows.
 pub(crate) const EVENT_FIELDS: [&str; 7] = [
@@ -42,6 +69,18 @@ pub(crate) const EVENT_FIELDS: [&str; 7] = [
     "subject",
     "principal",
     "body",
+];
+
+/// The columns of SHOW SINKS, one row for each declared sink, by name.
+pub(crate) const SINK_FIELDS: [&str; 8] = [
+    "name",
+    "connected",
+    "next_event", // "<commit>.<index>", which EventId parses; NULL before its first event
+    "waiting",    // deliveries it is still owed
+    "last_delivered_at",
+    "attempts",      // of its oldest pending delivery, 0 with none
+    "last_failure",  // "transient", "uncertain", "permanent" or "out of memory"
+    "missed_before", // "<commit>.<index>"
 ];
 
 /// What a planned statement does to the store.
@@ -96,7 +135,7 @@ impl Statement {
             Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at as usize].0,
             Statement::ResetStatements => "RESET STATEMENT_STATISTICS",
             Statement::ShowReport(show) => {
-                let (name, admin, _) = REPORTS[show.report];
+                let (_, name, admin, _) = REPORTS[show.report as usize];
                 return admin.then_some(name);
             }
             _ => return None,

@@ -121,7 +121,7 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         let _connected = db
             .connect_sink("audit", None, move |event| {
                 seen.fetch_add(1, SeqCst);
-                rising.lock().unwrap().push(event.action_id);
+                rising.lock().unwrap().push(event.event_id);
                 Ok(())
             })
             .unwrap();
@@ -134,7 +134,7 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         assert_eq!(delivered.load(SeqCst), (prior + missed) as u64);
         assert!(
             ids.lock().unwrap().windows(2).all(|pair| pair[0] < pair[1]),
-            "action ids rise, never repeat"
+            "event ids rise, never repeat"
         );
         close(db);
         let db = open_with(&folder, options()).unwrap();

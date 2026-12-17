@@ -5,10 +5,10 @@
 //! A principal says who acts. What it may see or write is decided apart from it: by the
 //! handle's Contexts and scope labels, and on a table with an access list by the grants of the
 //! actor, which `query/visible.rs` reads by the actor's issuer (`agent` or `human`) and
-//! subject. `store/events.rs` keeps the principal in a commit's summary, and `SHOW EVENTS`
+//! name. `store/events.rs` keeps the principal in a commit's summary, and `SHOW EVENTS`
 //! prints it in its `principal` column.
 //!
-//! A printed principal reads back one way only. Inside an issuer or a subject, `%`, `:` and the
+//! A printed principal reads back one way only. Inside an issuer or a name, `%`, `:` and the
 //! space print as `%25`, `%3A` and `%20`, so the colon after the issuer and the words
 //! ` (on behalf of ` are never part of a name. Names without them, such as `agent:planner` or
 //! `oidc/okta:00u123`, print as they are.
@@ -48,7 +48,7 @@ impl Principal {
     /// allocation with its two reference counts.
     pub(crate) fn shared_bytes(&self) -> u64 {
         let texts = |subject: &Subject| match subject {
-            Subject::Id(issued) => issued.issuer.capacity() + issued.subject.capacity(),
+            Subject::Id(issued) => issued.issuer.capacity() + issued.name.capacity(),
             Subject::Host | Subject::System => 0,
         };
         let on_behalf_of = self.on_behalf_of.as_ref().map_or(0, texts);
@@ -56,10 +56,30 @@ impl Principal {
     }
 }
 
-/// A borrowed principal kept as one that owns its texts.
-impl From<PrincipalRef<'_>> for Principal {
-    fn from(principal: PrincipalRef<'_>) -> Self {
-        principal.map(str::to_owned)
+/// A borrowed principal kept as one that owns its texts, such as one a saved commit names.
+/// Refused with [`Error::PrincipalSystem`] when the engine itself acts or is acted for: no
+/// handle, reader or sink may act as the engine, so a host cannot keep the engine's principal
+/// from a saved commit and write as it.
+impl TryFrom<PrincipalRef<'_>> for Principal {
+    type Error = Error;
+
+    fn try_from(principal: PrincipalRef<'_>) -> Result<Self> {
+        let names_system = principal.actor.is_system()
+            || principal
+                .on_behalf_of
+                .is_some_and(|subject| subject.is_system());
+        match names_system {
+            true => Err(Error::PrincipalSystem),
+            false => Ok(principal.into_owned()),
+        }
+    }
+}
+
+impl PrincipalRef<'_> {
+    /// The same principal owning its texts, the engine's own included. Crate-only, for the
+    /// engine's bookkeeping; a host keeps one through `TryFrom`, which refuses the engine.
+    pub(crate) fn into_owned(self) -> Principal {
+        self.map(str::to_owned)
     }
 }
 
@@ -105,7 +125,8 @@ impl<S> Principal<S> {
 }
 
 impl<S: AsRef<str>> Principal<S> {
-    /// The same principal, borrowing its texts: a commit borrows its handle's this way.
+    /// The same principal, its issuer and name texts borrowed rather than copied: a commit
+    /// borrows its handle's principal this way.
     pub fn as_deref(&self) -> PrincipalRef<'_> {
         Principal {
             actor: self.actor.as_deref(),
@@ -150,42 +171,56 @@ pub enum Subject<S = String> {
     Host,
     /// The engine itself, such as a schedule's callback or the engine's own bookkeeping.
     /// Marked `#[non_exhaustive]` so only the engine can construct it; callers can still match
-    /// `Subject::System { .. }` or call [`Subject::is_system`] when reading saved events.
+    /// `Subject::System { .. }` or call [`Subject::is_system`] when reading saved events. A
+    /// principal naming it cannot be kept as an owned [`Principal`], the only kind a handle,
+    /// reader or sink is given, so no host writes as the engine.
     #[non_exhaustive]
     System,
     /// A name an issuer gave out, made by [`Subject::id`], [`Subject::agent`] or
     /// [`Subject::human`].
-    Id(Issued<S>),
+    Id(IssuedSubject<S>),
 }
 
-/// A name an issuer gave out: the issuer, and the subject it names. Neither is empty.
+/// A subject named by an issuer: the issuer, and the name it gave out. Neither is empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Issued<S = String> {
+pub struct IssuedSubject<S = String> {
     issuer: S,
-    subject: S,
+    name: S,
 }
 
-impl<S: AsRef<str>> Issued<S> {
+impl<S: AsRef<str>> IssuedSubject<S> {
     /// Who gave the name out, such as `agent` or `oidc/okta`.
     pub fn issuer(&self) -> &str {
         self.issuer.as_ref()
     }
 
-    /// Whom the issuer named, such as `planner`.
-    pub fn subject(&self) -> &str {
-        self.subject.as_ref()
+    /// The name the issuer gave out, such as `planner`.
+    pub fn name(&self) -> &str {
+        self.name.as_ref()
+    }
+
+    /// The subject `issuer` named `name`; refused with [`Error::PrincipalEmpty`] when either
+    /// is empty, since it would name no one.
+    fn named(issuer: S, name: S) -> Result<Self> {
+        let issued = Self { issuer, name };
+        issued.check()?;
+        Ok(issued)
+    }
+
+    /// Refuses an empty issuer or name with [`Error::PrincipalEmpty`].
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.issuer.as_ref().is_empty() || self.name.as_ref().is_empty() {
+            true => Err(Error::PrincipalEmpty),
+            false => Ok(()),
+        }
     }
 }
 
 impl Subject {
-    /// The name `issuer` gave out as `subject`; refused with [`Error::PrincipalEmpty`] when
-    /// either is empty, since it would name no one.
-    pub fn id(issuer: impl Into<String>, subject: impl Into<String>) -> Result<Self> {
-        let (issuer, subject) = (issuer.into(), subject.into());
-        if issuer.is_empty() || subject.is_empty() {
-            return Err(Error::PrincipalEmpty);
-        }
-        Ok(Self::Id(Issued { issuer, subject }))
+    /// The subject `issuer` named `name`; refused with [`Error::PrincipalEmpty`] when either
+    /// is empty, since it would name no one.
+    pub fn id(issuer: impl Into<String>, name: impl Into<String>) -> Result<Self> {
+        IssuedSubject::named(issuer.into(), name.into()).map(Self::Id)
     }
 
     /// The agent named `name`; refused with [`Error::PrincipalEmpty`] when the name is empty.
@@ -200,13 +235,10 @@ impl Subject {
 }
 
 impl<'a> Subject<&'a str> {
-    /// Borrows a validated issuer and subject for zero-copy decoding; refused with
+    /// Borrows a validated issuer and name for zero-copy decoding; refused with
     /// [`Error::PrincipalEmpty`] when either is empty.
-    pub(crate) fn id_ref(issuer: &'a str, subject: &'a str) -> Result<Self> {
-        if issuer.is_empty() || subject.is_empty() {
-            return Err(Error::PrincipalEmpty);
-        }
-        Ok(Self::Id(Issued { issuer, subject }))
+    pub(crate) fn id_ref(issuer: &'a str, name: &'a str) -> Result<Self> {
+        IssuedSubject::named(issuer, name).map(Self::Id)
     }
 }
 
@@ -222,9 +254,9 @@ impl<S> Subject<S> {
         match self {
             Self::Host => Subject::Host,
             Self::System => Subject::System,
-            Self::Id(Issued { issuer, subject }) => Subject::Id(Issued {
+            Self::Id(IssuedSubject { issuer, name }) => Subject::Id(IssuedSubject {
                 issuer: f(issuer),
-                subject: f(subject),
+                name: f(name),
             }),
         }
     }
@@ -236,9 +268,9 @@ impl<S: AsRef<str>> Subject<S> {
         match self {
             Self::Host => Subject::Host,
             Self::System => Subject::System,
-            Self::Id(issued) => Subject::Id(Issued {
+            Self::Id(issued) => Subject::Id(IssuedSubject {
                 issuer: issued.issuer(),
-                subject: issued.subject(),
+                name: issued.name(),
             }),
         }
     }
@@ -248,26 +280,26 @@ impl<S: AsRef<str>> Subject<S> {
         match self {
             Self::Host => "host".len(),
             Self::System => "system".len(),
-            Self::Id(issued) => escaped_len(issued.issuer()) + 1 + escaped_len(issued.subject()),
+            Self::Id(issued) => escaped_len(issued.issuer()) + 1 + escaped_len(issued.name()),
         }
     }
 }
 
-/// Printed as `host`, `system`, or `<issuer>:<subject>`, each of the two escaped.
+/// Printed as `host`, `system`, or `<issuer>:<name>`, each of the two escaped.
 impl<S: AsRef<str>> fmt::Display for Subject<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Host => f.write_str("host"),
             Self::System => f.write_str("system"),
             Self::Id(issued) => {
-                let (issuer, subject) = (Escaped(issued.issuer()), Escaped(issued.subject()));
-                write!(f, "{issuer}:{subject}")
+                let (issuer, name) = (Escaped(issued.issuer()), Escaped(issued.name()));
+                write!(f, "{issuer}:{name}")
             }
         }
     }
 }
 
-/// The characters escaped inside an issuer or a subject, and what each prints as. Each is one
+/// The characters escaped inside an issuer or a name, and what each prints as. Each is one
 /// byte, and prints as three.
 const ESCAPES: [(char, &str); 3] = [('%', "%25"), (':', "%3A"), (' ', "%20")];
 
@@ -278,7 +310,7 @@ fn escape(c: char) -> Option<&'static str> {
         .map(|(_, code)| *code)
 }
 
-/// An issuer or a subject as it prints, its escaped characters written as their codes.
+/// An issuer or a name as it prints, its escaped characters written as their codes.
 struct Escaped<'a>(&'a str);
 
 impl fmt::Display for Escaped<'_> {

@@ -207,7 +207,7 @@ pub(super) fn frame<R>(
     }
 
     let outer: Vec<_> = relations(select).collect();
-    let values = values(subqueries(select), &outer, depth, given, pass, false)?;
+    let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
     let taken = pass.lease.bytes() - start;
     let given = Given {
         ctx: given.ctx.over(&values),
@@ -240,7 +240,7 @@ pub(super) fn frame<R>(
 /// Works out each SELECT of `found`, written inside a statement whose relations FROM names
 /// `outer`, `depth` statements deep: its values, under the place its text begins.
 pub(super) fn values(
-    found: Vec<(&Select, Purpose)>,
+    found: &[(&Select, Purpose)],
     outer: &[&String],
     depth: usize,
     given: &Given<'_>,
@@ -248,7 +248,7 @@ pub(super) fn values(
     capped: bool,
 ) -> Result<Values> {
     let mut values = Vec::new();
-    for (query, purpose) in found {
+    for &(query, purpose) in found {
         let one = std::cell::Cell::new(None);
         let single = &mut |columns: &[ColumnDef], source: &dyn Source, pass: &mut Pass<'_>| {
             if columns.len() != 1 {
@@ -319,7 +319,7 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
         lease: held,
         run: given.ctx.said.is_none(),
     };
-    let found = values(found, &[name], 0, given, &mut pass, true)?;
+    let found = values(&found, &[name], 0, given, &mut pass, true)?;
     let plain = match plan {
         Plan::Insert(insert) => insert.values.iter().map(Vec::len).sum(),
         _ => 0,
@@ -344,7 +344,7 @@ pub(crate) fn tables_read(
         }
         Plan::Explain(inner) => return tables_read(inner, catalog, allowed),
         Plan::ShowReport(crate::sql::ast::Show {
-            report: 1,
+            report: crate::sql::ast::Report::VectorPartitions,
             column: Some((table, _)),
             ..
         }) => {

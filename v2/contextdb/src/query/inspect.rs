@@ -13,8 +13,7 @@ use super::{QueryResult, Reader, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Quantization, Table, VectorColumn};
-use crate::sql::ast::Show;
-use crate::sql::plan::REPORTS;
+use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
 use crate::store::{Key, Read, VectorNumber};
 use crate::types::{Error, Maintenance, Result, Value, VectorIndexRef, VectorSearchMode};
@@ -81,7 +80,8 @@ pub(crate) const MEMORY_FIELDS: [&str; 3] = ["limit", "used", "available"];
 /// The row `SHOW DISK_LIMIT` gives under the disk limit `limit`, with `used` bytes in the folder
 /// and `free` on its disk: what the store can still grow is the room under the limit and on the
 /// disk, whichever is less.
-pub(crate) fn disk_row(limit: Option<u64>, (used, free): (u64, u64)) -> Vec<Value> {
+pub(crate) fn disk_row(limit: Option<u64>, measured: crate::store::DiskMeasurement) -> Vec<Value> {
+    let (used, free) = (measured.used_bytes, measured.free_bytes);
     let room = limit.map_or(free, |n| n.saturating_sub(used).min(free));
     vec![
         limit.map_or(text("unlimited"), exact),
@@ -122,7 +122,7 @@ pub(crate) struct Source<'a> {
     catalog: &'a Catalog,
     statements: Option<&'a super::Statements>,
     /// The statement's work, its reader, its parameters and the time it reads as now.
-    scan: Option<&'a super::Work<'a>>,
+    work: Option<&'a super::Work<'a>>,
     reader: &'a Reader,
     params: &'a HashMap<String, Value>,
     now: i64,
@@ -133,17 +133,19 @@ pub(crate) struct Source<'a> {
     wait: &'a str,
     limits: Option<&'a super::ReadLimits>,
     verify: Option<super::Verify>,
+    connected: Option<super::Connected<'a>>,
 }
 pub(crate) type Push<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
 type Fill = fn(&Show, &mut Source<'_>, &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()>;
-/// The fields and the filling of each report, in the order of [`REPORTS`].
-const FILLS: [(&[&str], Fill); 6] = [
+/// The fields and the filling of each report, in the order of `REPORTS` in `sql/plan.rs`.
+const FILLS: [(&[&str], Fill); 7] = [
     (&INDEX_FIELDS, indexes),
     (&PART_FIELDS, parts),
     (&SIZE_FIELDS, content),
     (&RUN_FIELDS, runs),
     (&SHARE_FIELDS, share),
     (&crate::sql::plan::EVENT_FIELDS, events),
+    (&crate::sql::plan::SINK_FIELDS, sinks),
 ];
 
 pub(super) fn show(
@@ -157,7 +159,7 @@ pub(super) fn show(
         u64,
     ),
     allowed: Option<&BTreeSet<String>>,
-    verify: Option<super::Verify>,
+    (verify, connected): (Option<super::Verify>, Option<super::Connected<'_>>),
     (reader, params, now): (&Reader, &HashMap<String, Value>, i64),
 ) -> Result<Option<QueryResult>> {
     // The partitions read are held until their rows are made.
@@ -205,7 +207,10 @@ pub(super) fn show(
                         let committed = read.committed();
                         disk_row(
                             disk.bytes(),
-                            (committed.folder_bytes()?, committed.free_bytes()?),
+                            crate::store::DiskMeasurement {
+                                used_bytes: committed.folder_bytes()?,
+                                free_bytes: committed.free_bytes()?,
+                            },
                         )
                     };
                     push(row, &mut rows)?;
@@ -250,7 +255,7 @@ pub(super) fn show(
             let from = &mut Source {
                 catalog,
                 statements: work.and_then(|work| work.statements),
-                scan: work,
+                work,
                 reader,
                 params,
                 now,
@@ -262,13 +267,14 @@ pub(super) fn show(
                     .filter(|work| work.pages.is_some())
                     .map(|work| work.limits),
                 verify,
+                connected,
                 wait: match figures.map(|figures| figures.maintenance) {
                     Some(Maintenance::Engine) => "wait for the engine's cycle",
                     Some(_) => "run a maintenance cycle",
                     None => "wait for the engine's cycle, or run one if you drive them",
                 },
             };
-            let (fields, fill) = FILLS[show.report];
+            let (fields, fill) = FILLS[show.report as usize];
             fill(show, from, &mut |row| push(row, &mut rows))?;
             (fields, rows)
         }
@@ -280,9 +286,41 @@ pub(super) fn show(
         result.rows_examined = work.examined.get();
         result.distance_evaluations = work.evaluations.get();
     }
-    result.report =
-        matches!(plan, Plan::ShowReport(show) if REPORTS[show.report].0 != "SHOW CONTENT_SIZE");
+    result.report = matches!(plan, Plan::ShowReport(show) if show.report != Report::ContentSize);
     Ok(Some(result))
+}
+
+/// One row for each declared sink, by name: whether its code is connected, where it is in the
+/// saved events, and what it is owed. A webhook's URL is not shown.
+fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+    let view = from.read.committed();
+    let mut held = from.quota.lease(0, "SHOW SINKS")?;
+    for (declared, _) in from.catalog.event_values() {
+        let crate::sql::ast::EventDeclaration::Sink(sink) = declared else {
+            continue;
+        };
+        let position = view.sink_position(&sink.name, &mut held)?;
+        let mut attempts = 0;
+        view.pending_deliveries(&sink.name, None, &mut |_, oldest| {
+            attempts = oldest.attempts;
+            Ok(false)
+        })?;
+        let id = |id: crate::types::event::EventId| text(&id.to_string());
+        let connected = from.connected.map(|connected| connected(&sink.name));
+        push(vec![
+            text(&sink.name),
+            connected.map_or(Value::Null, Value::Bool),
+            position.map_or(Value::Null, |position| id(position.next)),
+            exact(position.map_or(0, |position| position.waiting)),
+            (position.and_then(|position| position.last_delivered_at_ms))
+                .map_or(Value::Null, Value::Timestamp),
+            exact(attempts),
+            (position.and_then(|position| position.last_failure))
+                .map_or(Value::Null, |failure| text(failure.as_str())),
+            (position.and_then(|position| position.missed_before)).map_or(Value::Null, id),
+        ])?;
+    }
+    Ok(())
 }
 
 fn events(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
@@ -301,8 +339,8 @@ fn events(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         reader: from.reader,
         quota: from.quota,
         ctx,
-        evaluations: from.scan.map_or(&evaluated, |work| &work.evaluations),
-        examined: from.scan.map(|work| (&work.examined, Some(work))),
+        evaluations: from.work.map_or(&evaluated, |work| &work.evaluations),
+        examined: from.work.map(|work| (&work.examined, Some(work))),
         named: None,
         bound: None,
     };

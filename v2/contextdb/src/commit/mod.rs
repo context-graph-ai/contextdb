@@ -11,7 +11,7 @@ pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::active;
 pub use triggers::InSave;
-pub(crate) use triggers::{Triggers, fire, running, running_here, with_bound};
+pub(crate) use triggers::{HostRun, Triggers, fire, running, running_here, with_bound};
 pub(crate) use turn::{CommitKind, Draft, Turn};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
@@ -236,9 +236,10 @@ pub(crate) struct Open {
     pub(crate) newest: Mutex<Core>,
     /// The highest number a transaction was given or a commit carries.
     numbered: Mutex<u64>,
-    /// The pages the store's own refusal for room showed a write may take past `ROOM_PAGES`,
-    /// kept for the open until no saved event is left.
-    owed: std::sync::atomic::AtomicU64,
+    /// The free pages to make before the next write, `ROOM_PAGES` included, after a write ran
+    /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
+    /// holds enough pages freed by deleting events, or no saved events remain.
+    extra_room_target: std::sync::atomic::AtomicU64,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
@@ -294,7 +295,7 @@ impl Staged {
 
     /// Lets a refused write go: its storage transaction, its memory and its changes. Answers
     /// the two things its refusal still needs, the pages it missed and its firings.
-    fn release(self) -> (u64, crate::events::AuditQueue) {
+    fn release(self) -> (Option<std::num::NonZeroU64>, crate::events::AuditQueue) {
         (self.changes.missing_pages, self.audit)
     }
 }
@@ -538,7 +539,7 @@ impl Open {
             signal: Arc::new(system::Signal::default()),
             maintenance: options.maintenance,
             numbered: Mutex::new(newest.commit.0),
-            owed: Default::default(),
+            extra_room_target: Default::default(),
             cancelled: Default::default(),
             transactions: Arc::default(),
             started_under: ceiling,

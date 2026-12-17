@@ -221,7 +221,10 @@ fn worker(role: support::Role) {
                 let delivered = delivered.clone();
                 move |event| {
                     assert!(
-                        delivered.lock().unwrap().insert(event.action_id),
+                        delivered
+                            .lock()
+                            .unwrap()
+                            .insert((event.event_id, event.route.clone())),
                         "event delivered twice"
                     );
                     Ok(())
