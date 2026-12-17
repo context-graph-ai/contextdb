@@ -26,6 +26,7 @@ const HELP: &[&str] = &[
     ".events status   .maintenance run | status (needs --write)",
     "SHOW VECTOR_INDEXES; SHOW VECTOR_PARTITIONS; Describe vectors.",
     "SHOW STATEMENT_STATISTICS; RESET STATEMENT_STATISTICS; Count the work of statements.",
+    "SHOW EVENTS [WHERE ...] [LIMIT n [OFFSET m]]; Inspect saved commit events (newest first).",
     ".verify   .trace on | off   .help [vector | propagate] \\?   .quit \\q",
 ];
 const VECTOR_HELP: &[&str] = &[

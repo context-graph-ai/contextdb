@@ -87,9 +87,13 @@ pub mod opening;
 pub mod raw;
 
 /// The memory the commit of one setting needs: the storage library's bounded freed-page
-/// workspace and the first room of the commit's undo list, four entries of 136 bytes.
+/// workspace, the first room of the commit's undo list, four entries of 136 bytes, and its next,
+/// eight, and the commit's two events, each a record staged at 320 bytes, its key of 13 bytes
+/// twice and at most 256 bytes of event; and the retirement of 64 older events, a page number
+/// of 12 bytes for each page a range removal frees, at most two for each key and two paths of
+/// 128, three times over while its list doubles.
 pub fn limit_commit_bytes() -> usize {
-    raw::DRAIN_BYTES + 4 * 136
+    raw::DRAIN_BYTES + 12 * 136 + 2 * (320 + 26 + 256) + 12 * 3 * (2 * 64 + 2 * 128)
 }
 
 /// Spare for changing a limit and observing it, beside the data room a test specifies.
@@ -404,6 +408,36 @@ pub fn data_file(folder: &Path) -> u64 {
         .len()
 }
 
+/// Where a saved event sits: the number of the commit that saved it, and its index in the
+/// commit. Events sort by it, oldest first.
+pub type EventAt = (u64, u64);
+
+/// Where each event the store's commits saved sits, oldest first, as `SHOW EVENTS` lists them.
+pub fn saved_events(on: &impl Run) -> Vec<EventAt> {
+    let rows = rows(on, "SHOW EVENTS LIMIT 1000000");
+    let number = |value: &Value| match value {
+        Value::Int64(n) => u64::try_from(*n).expect("a commit and an index are not negative"),
+        other => panic!("SHOW EVENTS gave the number {other:?}"),
+    };
+    let at = |row: &Vec<Value>| (number(&row[0]), number(&row[1]));
+    rows.iter().rev().map(at).collect()
+}
+
+/// Whether the store still keeps the saved event `at`, asked of the events' headers alone.
+pub fn still_saved(on: &impl Run, (commit, index): EventAt) -> bool {
+    let sql = format!("SHOW EVENTS WHERE commit = {commit} AND index = {index} LIMIT 1");
+    !rows(on, &sql).is_empty()
+}
+
+/// Where the oldest and the newest event the store's commits saved sit.
+pub fn saved_range(on: &impl Run) -> (EventAt, EventAt) {
+    let saved = saved_events(on);
+    let (Some(oldest), Some(newest)) = (saved.first(), saved.last()) else {
+        panic!("the store saved no event")
+    };
+    (*oldest, *newest)
+}
+
 /// A store format line as contextdb keeps it at the end of page 0 of `data`: its text, zeros to
 /// byte 120, then the FNV-1a 64 of those 120 bytes, low byte first.
 pub fn format_line(number: u32, release: &str) -> Vec<u8> {
@@ -450,8 +484,9 @@ pub fn assert_format_refusal(error: &Error, says: &[&str]) {
 }
 
 /// Brings an empty store to its disk limit with every free page held: 400 rows deleted under
-/// a reader on the commit before, then a row that takes the free pages left, and the file's
-/// length as the limit. While the returned reader lives, a writer starts at zero free pages,
+/// a reader on the commit before, then a row that takes the free pages left but those the
+/// commit of the limit takes for its setting and its two events, and the file's length as the
+/// limit. While the returned reader lives, a writer starts at zero free pages,
 /// so its admission itself waits for maintenance, and a cycle can give back nothing.
 pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
     run(db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
@@ -466,7 +501,7 @@ pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
     let held = db.read_session(Default::default()).unwrap();
     let held = held.into_one_moment().unwrap();
     run(db, "DELETE FROM t");
-    let row = params! { "id" => 2, "body" => letters(2, 5000) };
+    let row = params! { "id" => 2, "body" => letters(2, 750) };
     db.execute("INSERT INTO t VALUES ($id, $body)", &row)
         .expect("the free pages left hold one row");
     db.set_disk_limit(data_file(folder)).unwrap();
@@ -1328,7 +1363,7 @@ pub fn assert_sound(
 }
 
 /// How the refusal of an INDEXED search over an index behind its writes goes on after the
-/// column's name (design section 6, F3): a maintenance cycle cures it.
+/// column's name: a maintenance cycle cures it.
 pub const INDEXED_REFUSED: &str = " cannot be searched INDEXED for this statement now: its index \
     is behind its writes; run a maintenance cycle, or use EXACT or AUTO";
 
@@ -1544,7 +1579,7 @@ pub fn vector_records(folder: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
     raw::vector_records(folder)
 }
 /// A store whose data file cancels the handle at the first sync after the flag is set: a
-/// maintenance batch is one commit, so the cycle ends after it (design 4, the guard).
+/// maintenance batch is one commit, so the cycle ends after it.
 pub fn cancelling(
     folder: &Path,
     mut options: DatabaseOpenOptions,
@@ -1566,7 +1601,7 @@ pub fn cancelling(
 }
 
 /// Runs at most `most` cycles through [`cancelling`]'s door, ending early at one that commits
-/// nothing. Each that commits must return the interruption with its report kept (S2, rule 2) and
+/// nothing. Each that commits must return the interruption with its report kept and
 /// leave `verify` clean. Gives each batch's report and the `verify` after it.
 pub fn batches(
     db: &Database,

@@ -2,10 +2,15 @@
 //! Routed actions commit with those rows and are delivered afterwards by maintenance.
 
 mod delivery;
+mod notes;
+mod summary;
 pub(crate) use delivery::{
     Deliveries, during_sink_call, erase, erase_gone, identity, in_sink_call, key, load_body,
     prepare, validate,
 };
+pub(crate) use notes::save;
+pub use summary::CommitEvent;
+pub(crate) use summary::summary;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

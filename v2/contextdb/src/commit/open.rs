@@ -11,7 +11,7 @@ impl Staged {
         &mut self,
         catalog: Catalog,
         dropped: Vec<String>,
-        kept: (Plan, Box<str>, Lease, i64),
+        kept: Declaration,
     ) -> Result<Option<(Vec<Vec<Value>>, Lease)>> {
         let mut held = self.quota.lease(0, "dropped indexes answer")?;
         let mut rows = Vec::new();
@@ -25,6 +25,14 @@ impl Staged {
         self.declared.push(kept);
         Ok((!rows.is_empty()).then_some((rows, held)))
     }
+}
+
+/// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
+/// CASCADE` dropped, and whether it changed the catalog at all.
+struct Ran {
+    catalog: Catalog,
+    dropped: Vec<String>,
+    changed: bool,
 }
 
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
@@ -59,56 +67,8 @@ impl Open {
             counted: 0,
             reader: query::Reader::admin(),
             memory_limit: None,
+            raise: None,
         })
-    }
-
-    /// Starts every host-write transaction through the same number allocator. A writer at the
-    /// disk limit wakes maintenance and, after each cycle, retakes the turn and looks for room
-    /// again; it waits for another cycle only when that one moved what frees room.
-    pub(crate) fn writing_turn(&self) -> Result<turn::Held<'_>> {
-        let mut waited = false;
-        loop {
-            let held = self.turn()?;
-            let Some((current_bytes, limit_bytes)) = self.store.recovery_wait()? else {
-                return Ok(held);
-            };
-            let refused = |hint| Error::DiskLimitExceeded {
-                operation: "write",
-                current_bytes,
-                limit_bytes,
-                hint,
-            };
-            let r = locked(&self.last_cycle).clone().unwrap_or_default();
-            let n = |field: Option<u64>| field.unwrap_or(0);
-            let stuck = || {
-                refused(match r {
-                    _ if self.store.readers_hold() => crate::store::READERS,
-                    _ if r.memory_refused == Some(true) => {
-                        "maintenance was refused memory and could free no space; raise the memory limit"
-                    }
-                    _ => "nothing is left to give back; raise the disk limit or remove data",
-                })
-            };
-            if self.maintenance == Maintenance::Caller {
-                let finding = |_| refused("free space is being found; run maintenance");
-                return Err(self.store.recovery_state()?.0.map_or_else(stuck, finding));
-            }
-            if waited
-                && r.recovery_advanced != Some(true)
-                && r.removal_advanced != Some(true)
-                && r.compaction_advanced != Some(true)
-                && n(r.removed_records) + n(r.expired_rows) == 0
-            {
-                return Err(stuck());
-            }
-            let generation = self.signal.generation();
-            drop(held);
-            self.signal.wake();
-            if !self.signal.wait_progress(generation) {
-                return Err(stuck());
-            }
-            waited = true;
-        }
     }
 
     pub(crate) fn transaction_stage(&self, reader: &query::Reader) -> Result<turn::Draft> {
@@ -204,15 +164,21 @@ impl Open {
                     self.triggers.declares(event)?;
                 }
                 schema::named(&mut plan, &staged.catalog)?;
-                let (catalog, dropped) = Self::declare(
+                let declared = Self::declare(
                     &plan,
                     &staged.catalog,
                     &mut staged.changes,
                     &staged.quota,
                     now,
                 )?;
-                let kept = (plan.clone(), text.into(), parsing, now);
-                match staged.keep_declaration(catalog, dropped, kept)? {
+                let kept = Declaration {
+                    plan: plan.clone(),
+                    text: text.into(),
+                    _parsing: parsing,
+                    now,
+                    changed: declared.changed,
+                };
+                match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
                     None => Ok(QueryResult::affected(0, 0).measured(&staged.quota, reader)),
                     Some((rows, held)) => {
                         let columns = vec!["dropped_indexes".to_owned()];
@@ -312,16 +278,19 @@ impl Open {
     }
 
     /// Stages one declaration, with the entries of each index and the records of each kept
-    /// count it makes for the rows already there. Returns the tables as they will be, and the
-    /// names of the indexes a `DROP COLUMN ... CASCADE` dropped.
+    /// count it makes for the rows already there. Returns the tables as they will be, the names
+    /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and whether the catalog changed.
     fn declare(
         plan: &Plan,
         catalog: &Catalog,
         changes: &mut ChangeSet,
         quota: &Quota,
         now: i64,
-    ) -> Result<(Catalog, Vec<String>)> {
+    ) -> Result<Ran> {
+        let mark = changes.mark();
         let declared = schema::declare(plan, catalog, changes, now, quota)?;
+        // A declaration that changes the catalog stages its schema record; a no-op stages none.
+        let changed = changes.mark() > mark;
         for vector in &declared.dropped_vectors {
             let pending = vector::pending_count(changes, vector)?;
             changes.stage_drop(crate::store::Dropped::Vectors(vector.id, pending))?;
@@ -339,26 +308,29 @@ impl Open {
                 stage::fill_index(table, index, &catalog, changes, quota)?;
             }
         }
-        Ok((catalog, declared.dropped))
+        Ok(Ran {
+            catalog,
+            dropped: declared.dropped,
+            changed,
+        })
     }
 
-    /// The one commit function: everything that changes the store is written here, one commit
-    /// at a time. `_held` is the commit lock.
+    /// Lays a transaction over the newest moment when another commit overtook it, that is when
+    /// it began before the newest commit. Answers the moment it began at, or `None` when
+    /// nothing overtook it.
     ///
-    /// A transaction that began before the newest commit was overtaken. One that declared runs
-    /// its declarations again over the newest moment, because a table's and an index's number
-    /// are counted on from the catalog and a new index is filled from the rows that are there;
-    /// a refusal of that second run is the commit's refusal. One that wrote rows is laid over
-    /// the newest moment and `write` checks its rows against it. Every row guard it took is
-    /// checked there too, whatever else it staged. Then the vector part stages
-    /// what the rows mean for it, so a row and its place in a search commit together. The
-    /// commit carries the transaction's number, or the next after the newest commit when that
-    /// is higher.
+    /// - Its rows and row guards stay staged. If a table or an index was declared since it
+    ///   began, they were staged against the old declarations, so the commit is refused.
+    /// - Its declarations run again over the newest tables, because a table's and an index's
+    ///   number come from the newest catalog, and a new index is filled from the newest rows.
+    ///   A refusal of that second run refuses the commit.
+    /// - Every row it changed or guarded must be as it was when the transaction began. If a
+    ///   commit since changed one, the commit is refused as a conflict.
     pub(crate) fn rebase(&self, staged: &mut Staged) -> Result<Option<View>> {
         let (changes, catalog, declared, quota) = (
             &mut staged.changes,
             &mut staged.catalog,
-            &staged.declared,
+            &mut staged.declared,
             &staged.quota,
         );
         let (view, tables) = self.newest()?;
@@ -383,8 +355,10 @@ impl Open {
                 });
             }
             *catalog = tables;
-            for (plan, _text, _held, now) in declared {
-                *catalog = Arc::new(Self::declare(plan, catalog, changes, quota, *now)?.0);
+            for declaration in declared {
+                let (plan, now) = (&declaration.plan, declaration.now);
+                let ran = Self::declare(plan, catalog, changes, quota, now)?;
+                (*catalog, declaration.changed) = (Arc::new(ran.catalog), ran.changed);
             }
             stage::check_provenance(changes, &before, quota)?;
             overtaken = Some(before);
@@ -417,7 +391,17 @@ impl Open {
         n: Declared,
         answers: bool,
     ) -> Result<Option<(u64, u64)>> {
-        let mut staged = self.turn()?.begin()?;
+        let held = self.turn()?;
+        // A raise, which may be what gives a full store room, drains a backlog once saved; any
+        // other setting, a lower disk limit too, drains it before it commits.
+        let raise = (at == DiskLimit)
+            .then(|| crate::settings::disk_ceiling(n))
+            .filter(|next| *next > *locked(&self.disk));
+        if raise.is_none() {
+            self.drain_events_to_cap(&held, None)?;
+            self.reclaim_event_pages(&held)?;
+        }
+        let mut staged = held.begin()?;
         crate::settings::check(
             at,
             n,
@@ -429,10 +413,11 @@ impl Open {
             staged.1.memory_limit = Some(next);
         }
         staged.1.changes.put_setting(at as usize, n)?;
+        staged.1.raise = raise;
         let reply = if at == DiskLimit && answers {
             staged.commit_measured()?
         } else {
-            staged.commit()?;
+            staged.commit(CommitKind::User)?;
             None
         };
         if at == StatementStatisticsLimit {
@@ -447,8 +432,7 @@ impl Open {
     }
 
     /// Before the commit of a changed memory limit: refuses a limit this session cannot run
-    /// under. It changes nothing. The event pass moves this to a system adapter that runs
-    /// before commit.
+    /// under. It changes nothing.
     fn memory_limit_before_commit(&self, next: Ceiling) -> Result<()> {
         let over = |c: &u64| next.bytes().is_none_or(|l| l > *c);
         if let Some(ceiling) = self.started_under.filter(over) {
@@ -461,13 +445,11 @@ impl Open {
     }
 
     /// After the commit of a changed memory limit: puts the committed limit in force.
-    /// The event pass moves this to a system adapter that runs after commit.
     pub(super) fn memory_limit_after_commit(&self, next: Ceiling) {
         self.quota.commit_ceiling(next);
     }
 
     /// After the commit of a changed disk limit: puts the committed limit in force.
-    /// The event pass moves this to a system adapter that runs after commit.
     pub(super) fn disk_limit_after_commit(&self, next: Ceiling) {
         self.store.set_disk_ceiling(next);
         *locked(&self.disk) = next;

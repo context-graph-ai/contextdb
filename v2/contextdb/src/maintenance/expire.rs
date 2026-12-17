@@ -47,7 +47,7 @@ pub(super) fn audit(open: &Open, state: &super::State) -> Result<u64> {
         next = 0;
     }
     if expired > 0 {
-        staged.commit()?;
+        staged.commit(crate::commit::CommitKind::Bookkeeping)?;
     }
     // The prune goes on from a batch only once it has committed.
     *swept = next;

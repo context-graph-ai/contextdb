@@ -28,6 +28,9 @@ pub enum Error {
     /// by [`crate::Subject::id`], [`crate::Principal::agent`] and their kind, before any handle,
     /// reader or sink can be given it.
     PrincipalEmpty,
+    /// One text, table list, or event count in a saved event exceeded the 32-bit limit the
+    /// binary format can hold.
+    EventTooLarge,
     /// The stored trigger or schedule `declaration` has no code named `code` in this open: an
     /// open that gave none of a saved one's code, a `CREATE TRIGGER` or `CREATE SCHEDULE` whose
     /// code was not given at open, or, opened with `DatabaseOpenOptions::without_code`, a write
@@ -414,6 +417,9 @@ impl fmt::Display for Error {
                 "a principal needs an issuer and a subject that are not empty: an empty one names \
                  no one"
             ),
+            Error::EventTooLarge => {
+                f.write_str("an event exceeded the 32-bit limit its stored form can hold")
+            }
             Error::SinkPrincipalMismatch => write!(
                 f,
                 "principal-scoped handles cannot register sinks for another principal"

@@ -400,7 +400,13 @@ fn a_declaration_whose_answer_is_refused_keeps_nothing() {
     let (before, catalog) = (staged.catalog.clone(), staged.catalog.next(&free).unwrap());
     // A quota whose open cushion is all of it refuses the answer's first row.
     staged.quota = Quota::new(Ceiling::Bytes(1 << 20)).unwrap().for_statement();
-    let kept = (plan, sql.into(), free.lease(0, "parse").unwrap(), 0);
+    let kept = crate::commit::Declaration {
+        plan,
+        text: sql.into(),
+        _parsing: free.lease(0, "parse").unwrap(),
+        now: 0,
+        changed: true,
+    };
     let refused = staged.keep_declaration(catalog, vec!["t_tag".into()], kept);
     assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));
     assert!(staged.kind == Staging::Empty && std::sync::Arc::ptr_eq(&staged.catalog, &before));

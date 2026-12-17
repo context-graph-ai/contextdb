@@ -444,7 +444,17 @@ impl ReadSession {
         }
         admin(&self.reader, plan.admin_only())?;
         let tables = query::tables_read(plan, catalog, self.limits.tables.as_ref())?;
-        self.check_tables(tables.iter().map(String::as_str))
+        self.check_tables(tables.iter().map(String::as_str))?;
+        // Unlike `SHOW VECTOR_*`, `SHOW EVENTS` is store-wide and does not filter by `tables`.
+        if let Some(allowed) = &self.limits.tables
+            && matches!(plan, Plan::ShowReport(show) if show.report == crate::sql::plan::SHOW_EVENTS)
+        {
+            return Err(Error::ReadLimitExceeded {
+                field: "tables",
+                limit: allowed.len() as u64,
+            });
+        }
+        Ok(())
     }
     fn check_tables<'a>(&self, tables: impl IntoIterator<Item = &'a str>) -> Result<()> {
         if let Some(allowed) = &self.limits.tables

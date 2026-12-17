@@ -51,6 +51,16 @@ pub struct ChangeSet {
     pub(super) vectors: BTreeMap<Key, Option<Vec<u8>>>,
     /// Staged numbers of the vector part, by their place among the store's numbers.
     pub(super) numbers: BTreeMap<u64, u64>,
+    /// The saved events the commit retires.
+    pub(super) retiring: Option<super::events::Retiring>,
+    /// The index the commit's next saved event takes. It lives outside the staged records, so
+    /// a part written through keeps counting from where the last part stopped.
+    pub(super) next_event_index: u32,
+    /// The bytes of the large value a refused write left unwritten.
+    pub(super) unwritten: u64,
+    /// The pages a write the store refused for room missed, as `refused` in `store/events.rs`
+    /// reckons them. Zero for a write that was not refused for room.
+    pub(crate) missing_pages: u64,
     /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
     pub(super) copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
@@ -145,6 +155,10 @@ impl ChangeSet {
             reclaim: None,
             vectors: BTreeMap::new(),
             numbers: BTreeMap::new(),
+            retiring: None,
+            next_event_index: 0,
+            unwritten: 0,
+            missing_pages: 0,
             copied: Vec::new(),
             made: 0,
             operation: None,
@@ -394,10 +408,10 @@ impl ChangeSet {
     }
 
     pub(crate) fn changed_setting(&self, at: usize) -> Option<Declared> {
-        (self.numbers.get(&(at as u64 + 3)).copied()).map(|n| disk::declared(Some(n)))
+        (self.numbers.get(&disk::setting_key(at)).copied()).map(|n| disk::declared(Some(n)))
     }
     pub(crate) fn put_setting(&mut self, at: usize, value: Declared) -> Result<()> {
-        self.put_number(at as u64 + 3, disk::stored_setting(value))
+        self.put_number(disk::setting_key(at), disk::stored_setting(value))
     }
 
     /// Stages a record of the vector part, new or in place of the record with that key. The
@@ -521,7 +535,7 @@ impl ChangeSet {
     /// Stages a number at its physical key, also used to preserve export metadata.
     pub(super) fn put_number(&mut self, at: u64, value: u64) -> Result<()> {
         // The fixed setting inventory fits in the opening cushion, as MEMORY_LIMIT did.
-        let bytes = if (3..3 + crate::settings::SETTINGS.len() as u64).contains(&at) {
+        let bytes = if disk::is_setting_key(at) {
             0
         } else {
             STAGED_BYTES

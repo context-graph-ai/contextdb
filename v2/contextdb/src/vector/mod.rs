@@ -41,7 +41,7 @@ mod unindexed;
 pub(crate) use build::{
     Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
-pub(crate) use inspect::{Inspected, State, owners, partitions, stamp, verify_record};
+pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
 pub(crate) use seal::{seal, sealing};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use slot::{Reduced, distance};

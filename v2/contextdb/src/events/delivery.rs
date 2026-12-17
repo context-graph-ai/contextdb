@@ -481,11 +481,7 @@ impl Deliveries {
                 }),
                 EventDeclaration::Sink(sink) => status.sinks.push(SinkStatus {
                     name: sink.name.clone(),
-                    sink_type: match sink.sink_type {
-                        crate::types::SinkType::Callback => "callback",
-                        crate::types::SinkType::Webhook => "webhook",
-                    }
-                    .into(),
+                    sink_type: sink.sink_type.as_str().into(),
                     callback_registered: live && callbacks.contains_key(&sink.name),
                     metrics: metrics.remove(&sink.name).unwrap_or_default().0,
                 }),

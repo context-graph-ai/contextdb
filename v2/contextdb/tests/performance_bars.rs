@@ -69,9 +69,11 @@ fn imports_and_one_row_commits_keep_their_counted_write_bounds() {
     let asked = 2;
     find(asked);
     // With each sealed row's slot record kept in the vector part, a one-row commit writes 29
-    // pages, one more than before. The pending record carries the row's 776-byte slot (Find F1,
-    // design.md:1173-1175), where it held only the key: 31 pages since the Find merge 0acee6147.
-    for (first, rows, pages) in [(1, 1000, 1815), (1001, 1, 31), (1002, 1000, 1835)] {
+    // pages, one more than before. The pending record carries the row's 776-byte slot,
+    // where it held only the key: 31 pages since the Find merge 0acee6147.
+    // A commit saves its own event after the newest saved one: 32 pages, the one more the page
+    // of the newest saved events (measured: 31 when no event is saved).
+    for (first, rows, pages) in [(1, 1000, 1815), (1001, 1, 32), (1002, 1000, 1835)] {
         if first == 1002 {
             support::run(
                 &db,
@@ -163,7 +165,7 @@ fn a_season_stays_level() {
     let db = support::open_with(&folder, options).unwrap();
     consumer(&db);
     // The promise is the size at rest after each turnover, not the interval: MIN_INTERVAL 0 lets
-    // a pass start in this short run (design 4, S4).
+    // a pass start in this short run.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     support::run(
         &db,
@@ -229,7 +231,7 @@ fn a_season_stays_level() {
         ));
     }
     println!("churn-size {} bytes", support::data_file(&folder));
-    // The eighth turnover against the store as first filled and drained (design 4, the guard).
+    // The eighth turnover against the store as first filled and drained.
     let (old, state) = (states[0], states[7]);
     let growth = state.0.abs_diff(old.0);
     // Size, compaction step, file drift, statement peak and fixed-find drift, in that order.

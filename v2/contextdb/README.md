@@ -192,6 +192,7 @@ SET DISK_LIMIT 1G;       SET DISK_LIMIT UNLIMITED;     SHOW DISK_LIMIT;
 SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
+SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
 SET STATEMENT_STATISTICS_LIMIT count;
 CREATE TRIGGER name ON table WHEN INSERT | UPDATE [INCLUDING SYNC];
 CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table;
@@ -644,10 +645,13 @@ A handle made with `Database::scoped_with_constraints(contexts, scope_labels, pr
 those three allow; `None` declares nothing for that rule; labels are built with
 `ScopeLabel::new("a")`. A principal is who the handle acts as, such as `Principal::agent("ann")`
 or `Principal::human("bob")`, each returning `Err(Error::PrincipalEmpty)` for an empty name; a
-handle with no declared principal (`None`) acts as `Principal::HOST`. Such a handle is a `ScopedDatabase`, which is never
+handle with no declared principal (`None`) acts as `Principal::HOST`, and each commit's saved
+events name the principal that made it. Such a handle is a `ScopedDatabase`, which is never
 administrative: only the full handle `Database::open` gives may run `CREATE`, `ALTER`, `DROP`,
-`SET MEMORY_LIMIT` and the two `SHOW VECTOR_*` statements, and only it has the store's control
-calls, such as `set_memory_limit` and `run_maintenance_cycle`. `scoped_with_constraints(None,
+`SET MEMORY_LIMIT`, `SHOW EVENTS`, and the two `SHOW VECTOR_*` statements, and only it has the
+store's control calls, such as `set_memory_limit` and `run_maintenance_cycle`. `SHOW EVENTS`
+prints each saved commit's events newest first (default `LIMIT 100`, capped at 64 MiB and
+retiring oldest-first under `DISK_LIMIT`). `scoped_with_constraints(None,
 None, None)` sees every row and administers nothing. On this page every `ScopedDatabase`, that
 one included, is a narrowed handle; the full handle, and a `ReadSession` opened by path that
 declares no Contexts, labels or principal, are unnarrowed. A handle made from a

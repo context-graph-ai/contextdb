@@ -40,6 +40,8 @@ pub enum Statement {
 pub struct Show {
     pub report: usize,
     pub column: Option<(String, String)>,
+    /// The condition of `WHERE`, over the report's fields.
+    pub filter: Option<Expr>,
     pub limit: Option<u64>,
     pub offset: u64,
 }

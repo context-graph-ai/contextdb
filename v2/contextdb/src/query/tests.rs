@@ -123,3 +123,93 @@ fn ties_let_go_when_a_walk_turns_direct_take_their_room_with_them() {
         "two pairs and their room, nothing more"
     );
 }
+
+/// A reader of the store in `folder` under a memory limit of `limit` bytes and no other limit,
+/// or `None` when it cannot open in that much.
+fn reader_under(folder: &std::path::Path, limit: u64) -> Option<crate::ReadSession> {
+    let mut options = crate::ReadSessionOptions::default();
+    options.limits = crate::ReadLimits {
+        memory: crate::MemoryLimit::Bytes(limit),
+        result_rows: None,
+        result_bytes: None,
+        work: None,
+        active: None,
+        ..options.limits
+    };
+    crate::ReadSession::open_with_options(folder, options).ok()
+}
+
+/// The bytes `SHOW MEMORY_LIMIT` reports `reader` uses.
+fn used(reader: &crate::ReadSession) -> u64 {
+    let report = reader
+        .execute("SHOW MEMORY_LIMIT", &HashMap::new())
+        .unwrap();
+    let at = report.columns().iter().position(|name| name == "used");
+    match &report.rows()[0][at.unwrap()] {
+        Value::Int64(bytes) => *bytes as u64,
+        other => panic!("SHOW MEMORY_LIMIT reports {other:?} as used"),
+    }
+}
+
+#[test]
+fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_cursor() {
+    let folder = crate::vector::tests::fresh("events-subquery-charge");
+    let db = Database::open(&folder).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        db.execute(sql, &HashMap::new()).unwrap();
+    }
+    drop(db);
+    let condition = |n: usize| {
+        let each = (0..n).map(|i| format!("commit <> (SELECT {})", 1000 + i));
+        format!(
+            "SHOW EVENTS WHERE {}",
+            each.collect::<Vec<_>>().join(" AND ")
+        )
+    };
+    // Between fetches a cursor keeps each subquery's value and the room of the list of them,
+    // which grows by doubling from four places: once, not again for the condition's binding.
+    let session = reader_under(&folder, 512 << 20).unwrap();
+    let kept = |n: usize| {
+        let base = used(&session);
+        let mut cursor = session.open_cursor(&condition(n), &HashMap::new()).unwrap();
+        let opened = used(&session);
+        cursor.fetch(std::num::NonZeroUsize::new(1)).unwrap();
+        assert!(cursor.has_more(), "the cursor stops between its two events");
+        let kept = used(&session) - opened;
+        drop(cursor);
+        assert_eq!(used(&session), base, "a closed cursor keeps nothing");
+        kept
+    };
+    let place = size_of::<(usize, crate::query::sets::List)>() as u64;
+    let value = kept(3) - kept(2);
+    assert_eq!(
+        kept(400),
+        400 * value + 512 * place,
+        "each value and its place once"
+    );
+    // A direct statement lets its binding's room go before its subqueries run: past what it
+    // needs to give no row, giving one needs no more than the values themselves.
+    let answers = |sql: &str, limit: u64| {
+        reader_under(&folder, limit)
+            .is_some_and(|reader| reader.execute(sql, &HashMap::new()).is_ok())
+    };
+    let none = format!("{} LIMIT 0", condition(400));
+    let (mut refused, mut enough) = (0, 64 << 20);
+    assert!(answers(&none, enough), "a roomy reader answers");
+    while enough - refused > 1 {
+        let mid = refused + (enough - refused) / 2;
+        *if answers(&none, mid) {
+            &mut enough
+        } else {
+            &mut refused
+        } = mid;
+    }
+    let one = format!("{} LIMIT 1", condition(400));
+    assert!(
+        answers(&one, enough + 400 * value),
+        "one row in the room of the values"
+    );
+}

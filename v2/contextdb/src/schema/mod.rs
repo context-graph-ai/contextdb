@@ -17,6 +17,7 @@ mod alter;
 mod check;
 mod record;
 mod render;
+pub(crate) use render::name as quote_name;
 mod rules;
 #[cfg(test)]
 mod tests;

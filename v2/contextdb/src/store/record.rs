@@ -40,6 +40,8 @@ const COMPRESSED: u8 = 0x80;
 /// stored bytes and its real bytes together for a moment, so this keeps that extra under 1 MiB
 /// and a longer value reads holding no more than its own bytes.
 const COMPRESS_TO: usize = 1 << 20;
+/// The fewest bytes a record, or a saved event after its head, is compressed from.
+pub(super) const PACK_FROM: usize = 256;
 
 const NULL: u8 = 0;
 const BOOL: u8 = 1;
@@ -179,35 +181,49 @@ pub(super) fn compress(record: &mut Vec<u8>, lease: &mut Lease) -> u64 {
 
 /// Puts a row's record of 256 bytes or more in its stored form, when that saves an eighth.
 pub(super) fn pack(row: &mut Vec<u8>, lease: &mut Lease) -> u64 {
-    if row.len() < 256 {
+    if row.len() < PACK_FROM {
         return 0;
     }
     let front = [&[PACKED][..], &(row.len() as u32).to_le_bytes()].concat();
     squeeze(row, 0, &front, lease)
 }
 
-/// Puts `front` and one LZ4 block of the record's bytes from `from` on in its place, when they
-/// are at most 1 MiB and that saves an eighth of them. The compressor's buffer (1.1 times them
-/// and 20 bytes) is asked of `lease` first and returned, to give back once the record is
-/// written; without room for it the record stays plain: compression never refuses a commit.
-fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], lease: &mut Lease) -> u64 {
-    let len = record.len() - from;
+/// Puts `front` and one LZ4 block of `record[from..]` in its place when [`squeeze_at`] packs it.
+/// Answers the compressor's room `lease` holds, to give back once the record is written.
+pub(super) fn squeeze(record: &mut Vec<u8>, from: usize, front: &[u8], lease: &mut Lease) -> u64 {
+    let (packed, room) = squeeze_at(record, from, front.len(), lease);
+    if packed {
+        record[..front.len()].copy_from_slice(front);
+    }
+    room
+}
+
+/// Replaces `record[to..]` with one LZ4 block of `record[from..]` when the slice is at most
+/// 1 MiB and placing it at `to` saves an eighth of its length. The compressor's buffer (1.1 times
+/// the slice and 20 bytes) is asked of `lease` first and its size answered; without room for it
+/// the record stays plain: compression never refuses a commit.
+pub(super) fn squeeze_at(
+    record: &mut Vec<u8>,
+    from: usize,
+    to: usize,
+    lease: &mut Lease,
+) -> (bool, u64) {
+    let bytes = &record[from..];
+    let len = bytes.len();
     let room = get_maximum_output_size(len);
     if len > COMPRESS_TO || lease.grow(room as u64).is_err() {
-        return 0;
+        return (false, 0);
     }
     let mut block = vec![0; room];
-    // A buffer of that size holds whatever the bytes compress to, so nothing fails here.
-    if let Ok(size) = compress_into(&record[from..], &mut block)
-        && front.len() + size <= record.len() - len / 8
+    if let Ok(size) = compress_into(bytes, &mut block)
+        && to + size <= record.len() - len / 8
     {
-        // The block moves up to let the front in; the buffer is 11 bytes longer than both.
-        block.copy_within(..size, front.len());
-        block[..front.len()].copy_from_slice(front);
-        block.truncate(front.len() + size);
-        *record = block;
+        // Packed in place, so no second copy of the record is held.
+        record[to..to + size].copy_from_slice(&block[..size]);
+        record.truncate(to + size);
+        return (true, room as u64);
     }
-    room as u64
+    (false, room as u64)
 }
 
 pub(crate) struct Length(pub(crate) usize);
@@ -267,7 +283,7 @@ pub(crate) fn value_len(value: &Value) -> usize {
     put_value(&mut count, value);
     count.0
 }
-pub(crate) fn put_text(out: &mut Vec<u8>, text: &str) {
+pub(crate) fn put_text(out: &mut impl Write, text: &str) {
     put_long(out, TEXT, text.as_bytes());
 }
 
@@ -291,12 +307,22 @@ pub(super) fn plain<'a>(
         return Ok(row.into());
     };
     let len = u64::from(u32::from_le_bytes(*len));
-    if !(256..=COMPRESS_TO as u64).contains(&len) {
-        return Err(unsound());
-    }
-    Ok(unpack(&[], block, len, |bytes| cover.cover(bytes))?
+    Ok(unsqueeze(block, len, |bytes| cover.cover(bytes))?
         .ok_or_else(unsound)?
         .into())
+}
+
+/// The `len` bytes, 256 to 1 MiB, that one block [`squeeze`] wrote decodes to, or `None`; `grow`
+/// is asked for them before they are made.
+pub(super) fn unsqueeze(
+    block: &[u8],
+    len: u64,
+    grow: impl FnOnce(u64) -> types::Result<()>,
+) -> types::Result<Option<Vec<u8>>> {
+    if !(PACK_FROM as u64..=COMPRESS_TO as u64).contains(&len) {
+        return Ok(None);
+    }
+    unpack(&[], block, len, grow)
 }
 
 /// Reads cells only after their lengths, tags and payloads have been checked.

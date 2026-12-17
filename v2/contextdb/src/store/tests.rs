@@ -11,15 +11,19 @@
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use lz4_flex::block::{compress_into, get_maximum_output_size};
+use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::{
-    Cell, ChangeSet, Compact, CountId, Dropped, EntryShape, IndexId, KEY_LIMIT, Key, Read, Store,
-    TableId, VectorId, VectorRecord, keys, record,
+    Cell, ChangeSet, Compact, CountId, Dropped, EntryShape, IndexId, KEY_LIMIT, Key, Read, Saved,
+    Store, TableId, VectorId, VectorRecord, keys, record,
 };
 use crate::DatabaseOpenOptions;
 use crate::memory::{PeakLease, Quota};
+use crate::types::event::{
+    Change, Commit, Event, EventId, EventType, Principal, PrincipalRef, SchemaObject, SchemaOp,
+    SettingValue, Subject, TableNames,
+};
 use crate::types::{Ceiling, ColumnType, Error, Result, SortDirection, TxId, Uuid, Value};
 
 fn key(values: &[Value]) -> Key {
@@ -1683,4 +1687,876 @@ fn a_damaged_row_in_work_is_refused_and_never_read_on() {
             None
         );
     }
+}
+
+// ---- saved events: the record each is stored as, and bytes that are no record ----
+
+/// The commit layer most event tests save under: commit 5, at -5, made by `principal`.
+fn layer(principal: PrincipalRef<'_>) -> Commit<'_> {
+    Commit::new(TxId(5), -5, principal)
+}
+
+/// A declaration's change: `op` on the table `orders`, made by `statement`.
+fn declared(op: SchemaOp, statement: &str) -> Change<'_> {
+    Change::Schema {
+        op,
+        object: SchemaObject::Table,
+        name: "orders",
+        statement,
+    }
+}
+
+/// What `change` is stored as under `commit`, with no limit on memory.
+fn stored(commit: Commit<'_>, change: Change<'_>) -> Vec<u8> {
+    let event = Event::new(commit, 2, change);
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut lease = quota.lease(0, "encode").expect("a lease");
+    let len = super::events::encoded_len(&event).expect("every length fits");
+    super::events::encode(&event, len, &mut lease).0
+}
+
+/// Whether the body of `bytes` holds no change, the header reading as a record.
+fn body_is_damaged(bytes: &[u8]) -> bool {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut lease = quota.lease(0, "read").expect("a lease");
+    let record = super::events::read_event(bytes).expect("its header reads");
+    let mut scratch = Vec::new();
+    let change = record
+        .change(&mut scratch, &mut lease)
+        .expect("no memory refusal");
+    change.is_none()
+}
+
+#[test]
+fn every_change_reads_back_from_its_record_as_it_was_saved_packed_or_not() {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let mut lease = quota.lease(0, "read").expect("a lease");
+    let names = ["orders".to_owned(), "people".to_owned()];
+    let long = "SELECT ? FROM orders WHERE id = ? ".repeat(40);
+    let ratio = SettingValue::Ratio(0.25);
+    let mut changes = vec![
+        Change::CommitSummary {
+            row_count: u64::MAX,
+            tables: TableNames::staged(&names),
+        },
+        Change::CommitSummary {
+            row_count: 0,
+            tables: TableNames::staged(&[]),
+        },
+        Change::Setting {
+            name: "disk_limit",
+            from: SettingValue::Default,
+            to: SettingValue::Whole(1 << 40),
+        },
+        Change::Setting {
+            name: "storage_compaction_start_ratio",
+            from: ratio,
+            to: SettingValue::Unlimited,
+        },
+        declared(
+            SchemaOp::Create,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY)",
+        ),
+        declared(SchemaOp::Alter, &long),
+        declared(SchemaOp::Drop, "DROP TABLE orders"),
+    ];
+    for (object, ..) in SchemaObject::ALL {
+        let name = object.as_str();
+        let (op, statement) = (SchemaOp::Drop, "DROP IT");
+        changes.push(Change::Schema {
+            op,
+            object,
+            name,
+            statement,
+        });
+    }
+    let id = |issuer, subject| Subject::id_ref(issuer, subject).expect("a named subject");
+    let principals = [
+        Principal::HOST,
+        Principal::SYSTEM,
+        Principal::of(id("agent", "gate-agent")),
+        Principal::of(id("human", "ann")),
+        Principal::delegated(id("iroh", "node-1"), id("oidc/okta", "sub-9")),
+        Principal::delegated(Subject::System, Subject::Host),
+    ];
+    for change in changes {
+        for principal in principals {
+            let bytes = stored(layer(principal), change);
+            let record = super::events::read_event(&bytes).expect("a record");
+            let summary = matches!(change, Change::CommitSummary { .. });
+            let subject = match change {
+                Change::Setting { name, .. } | Change::Schema { name, .. } => Some(name),
+                _ => None,
+            };
+            assert_eq!(record.event_type(), change.event_type());
+            assert_eq!(record.subject(), subject);
+            assert_eq!(record.commit_layer(), summary.then_some((-5, principal)));
+            let mut scratch = Vec::new();
+            let read = record.change(&mut scratch, &mut lease).unwrap();
+            assert_eq!(read, Some(change));
+        }
+    }
+    // A long statement is kept as one block, and unpacks into what it was.
+    let packed = stored(layer(Principal::HOST), declared(SchemaOp::Alter, &long));
+    assert!(
+        packed.len() < long.len() / 2,
+        "{} of {}",
+        packed.len(),
+        long.len()
+    );
+    assert_eq!(packed[0], 2, "the packed form");
+}
+
+#[test]
+fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record_bytes() {
+    let types = EventType::ALL.map(|(_, code, name)| (code, name));
+    let expected = [
+        (1, "commit"),
+        (2, "setting.set"),
+        (3, "schema.create"),
+        (4, "schema.alter"),
+        (5, "schema.drop"),
+    ];
+    assert_eq!(types, expected);
+    for (event_type, code, name) in EventType::ALL {
+        assert_eq!(EventType::from_code(code), Some(event_type));
+        assert_eq!((event_type.code(), event_type.as_str()), (code, name));
+    }
+    let objects = SchemaObject::ALL.map(|(_, code, word)| (code, word));
+    let expected = [
+        (1, "table"),
+        (2, "trigger"),
+        (3, "event type"),
+        (4, "sink"),
+        (5, "route"),
+        (6, "schedule"),
+        (7, "index"),
+    ];
+    assert_eq!(objects, expected);
+    for (object, code, _) in SchemaObject::ALL {
+        assert_eq!(
+            (SchemaObject::from_code(code), object.code()),
+            (Some(object), code)
+        );
+    }
+    // A key: the EVENT tag, the commit's number and the index, both big-endian.
+    let key = super::events::key(EventId::new(TxId(5), 2)).0;
+    assert_eq!(key, [13, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2]);
+    // A summary: form, type, at and who made it, here the id an agent was given: its tag, the
+    // issuer and the subject; then the rows, the table count and each name.
+    let names = ["t".to_owned()];
+    let tables = TableNames::staged(&names);
+    let summary = Change::CommitSummary {
+        row_count: 2,
+        tables,
+    };
+    let agent = layer(Principal::of(
+        Subject::id_ref("agent", "ai").expect("named"),
+    ));
+    let bytes = [
+        &[1, 1][..],
+        &(-5_i64).to_le_bytes(),
+        &[2],
+        &5_u32.to_le_bytes(),
+        b"agent",
+        &2_u32.to_le_bytes(),
+        b"ai",
+        &2_u64.to_le_bytes(),
+        &1_u32.to_le_bytes(),
+        &1_u32.to_le_bytes(),
+        b"t",
+    ];
+    assert_eq!(stored(agent, summary), bytes.concat());
+    // The host and the engine are one byte each. An actor acting for someone else has the
+    // high bit set on its tag, and the subject it acted for follows.
+    for (principal, code) in [(Principal::HOST, 0), (Principal::SYSTEM, 1)] {
+        assert_eq!(stored(layer(principal), summary)[10..11], [code]);
+    }
+    let for_the_host =
+        Principal::delegated(Subject::id_ref("iroh", "n").expect("named"), Subject::Host);
+    let principal = [
+        &[0x82][..],
+        &4_u32.to_le_bytes(),
+        b"iroh",
+        &1_u32.to_le_bytes(),
+        b"n",
+        &[0],
+    ];
+    assert_eq!(
+        stored(layer(for_the_host), summary)[10..25],
+        principal.concat()
+    );
+    assert_eq!(
+        stored(
+            layer(Principal::delegated(Subject::System, Subject::Host)),
+            summary
+        )[10..12],
+        [0x81, 0]
+    );
+    // A setting: its name, then from and to, each a kind and a number when it has one.
+    let setting = |from, to| Change::Setting {
+        name: "x",
+        from,
+        to,
+    };
+    let (default, whole) = (SettingValue::Default, SettingValue::Whole(3));
+    let bytes = [&[1, 2, 1, 0, 0, 0, b'x', 1, 3][..], &3_u64.to_le_bytes()];
+    assert_eq!(
+        stored(layer(Principal::HOST), setting(default, whole)),
+        bytes.concat()
+    );
+    let (unlimited, half) = (SettingValue::Unlimited, SettingValue::Ratio(0.5));
+    let bytes = [
+        &[1, 2, 1, 0, 0, 0, b'x', 2, 4][..],
+        &0.5_f64.to_bits().to_le_bytes(),
+    ];
+    assert_eq!(
+        stored(layer(Principal::HOST), setting(unlimited, half)),
+        bytes.concat()
+    );
+    // A declaration: its type, the object's code, the name, then the statement to the end.
+    for (op, op_code) in [
+        (SchemaOp::Create, 3),
+        (SchemaOp::Alter, 4),
+        (SchemaOp::Drop, 5),
+    ] {
+        for (object, code, _) in SchemaObject::ALL {
+            let change = Change::Schema {
+                op,
+                object,
+                name: "n",
+                statement: "S",
+            };
+            let bytes = [1, op_code, code, 1, 0, 0, 0, b'n', b'S'];
+            assert_eq!(stored(layer(Principal::HOST), change), bytes);
+        }
+    }
+}
+
+#[test]
+fn a_principal_with_an_empty_issuer_or_subject_is_refused_before_it_is_written() {
+    let summary = Change::CommitSummary {
+        row_count: 0,
+        tables: TableNames::staged(&[]),
+    };
+    // No caller can make an empty id; the crate's own `map` can, and is refused.
+    let named = Subject::id_ref("human", "ann").expect("named");
+    let (no_issuer, no_subject) = (
+        named.map(|text| if text == "human" { "" } else { text }),
+        named.map(|text| if text == "ann" { "" } else { text }),
+    );
+    for principal in [
+        Principal::of(no_issuer),
+        Principal::of(no_subject),
+        Principal::delegated(named, no_issuer),
+        Principal::delegated(Subject::Host, no_subject),
+    ] {
+        let event = Event::new(layer(principal), 0, summary);
+        let refused = super::events::encoded_len(&event);
+        assert!(
+            matches!(refused, Err(Error::PrincipalEmpty)),
+            "{principal:?}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_principal_with_a_compressible_body_packs_in_place_and_reads_back() {
+    let long_actor = "a".repeat(2048);
+    let names: Vec<String> = (0..32)
+        .map(|i| format!("repeated_table_name_{i:02}"))
+        .collect();
+    let tables = TableNames::staged(&names);
+    let commit = layer(Principal::of(
+        Subject::id_ref("agent", long_actor.as_str()).expect("non-empty"),
+    ));
+    let raw = stored(
+        commit,
+        Change::CommitSummary {
+            row_count: 42,
+            tables,
+        },
+    );
+    let record = super::events::read_event(&raw).expect("packed event reads back");
+    let quota = Quota::new(crate::types::Ceiling::Unlimited).expect("quota");
+    let mut lease = quota.lease(0, "test").expect("lease");
+    let mut scratch = Vec::new();
+    let change = record
+        .change(&mut scratch, &mut lease)
+        .expect("decode")
+        .expect("valid change");
+    assert!(matches!(
+        change,
+        Change::CommitSummary { row_count: 42, .. }
+    ));
+}
+
+#[test]
+fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_refused() {
+    let names = ["orders".to_owned()];
+    let tables = TableNames::staged(&names);
+    let summary = stored(
+        layer(Principal::of(
+            Subject::id_ref("human", "ann").expect("named"),
+        )),
+        Change::CommitSummary {
+            row_count: 1,
+            tables,
+        },
+    );
+    let setting = stored(
+        layer(Principal::HOST),
+        Change::Setting {
+            name: "x",
+            from: SettingValue::Default,
+            to: SettingValue::Whole(3),
+        },
+    );
+    let schema = stored(
+        layer(Principal::HOST),
+        declared(SchemaOp::Create, "CREATE TABLE orders ()"),
+    );
+    let with = |bytes: &[u8], at: usize, byte: u8| {
+        let mut changed = bytes.to_vec();
+        changed[at] = byte;
+        changed
+    };
+    let longer = |bytes: &[u8]| [bytes, &[0]].concat();
+    // The summary with who made it, `human:ann` in bytes 10 to 27, replaced by `principal`.
+    let made_by =
+        |principal: &[&[u8]]| [&summary[..10], &principal.concat(), &summary[27..]].concat();
+    let (none, iroh) = (
+        &0_u32.to_le_bytes()[..],
+        &[&4_u32.to_le_bytes()[..], b"iroh"].concat(),
+    );
+    let n = &[&1_u32.to_le_bytes()[..], b"n"].concat();
+    assert!(super::events::read_event(&made_by(&[&[2], iroh, n])).is_some());
+    // A header that is no event's: an unknown form, type, object or subject tag, an id with an
+    // empty issuer or subject, an actor acting for one who acts for another, a cut name and a
+    // name that is not UTF-8.
+    for damaged in [
+        with(&schema, 0, 3),
+        with(&schema, 1, 9),
+        with(&schema, 2, 8),
+        with(&summary, 10, 7),
+        with(&summary, 10, 3),
+        with(&summary, 10, 0x83),
+        made_by(&[&[2], none, n]),
+        made_by(&[&[2], iroh, none]),
+        made_by(&[&[0x80, 0x81]]),
+        made_by(&[&[0x80, 0x82], iroh, n]),
+        schema[..5].to_vec(),
+        schema[..9].to_vec(),
+        with(&schema, 7, 0xff),
+    ] {
+        assert!(super::events::read_event(&damaged).is_none(), "{damaged:?}");
+    }
+    // A body that does not hold what its header says: a byte past the table names, a cut
+    // name, a count of more names than there are, an unknown setting kind, a byte past the
+    // setting's values and a statement that is not UTF-8.
+    let count = summary.len() - 4 - names[0].len() - 4;
+    for damaged in [
+        longer(&summary),
+        summary[..summary.len() - 1].to_vec(),
+        with(&summary, count, 2),
+        with(&setting, setting.len() - 9, 9),
+        longer(&setting),
+        with(&schema, schema.len() - 1, 0xff),
+    ] {
+        assert!(body_is_damaged(&damaged), "{damaged:?}");
+    }
+    // A packed body that unpacks past the memory left is refused before it is unpacked, and a
+    // packed body whose block is damaged is none.
+    let statement = "x".repeat(1 << 19);
+    let packed = stored(
+        layer(Principal::HOST),
+        declared(SchemaOp::Create, &statement),
+    );
+    assert_eq!(packed[0], 2, "the packed form");
+    let tight = Quota::new(Ceiling::Bytes(1 << 20)).expect("a quota");
+    let mut lease = tight.lease(0, "event").expect("a lease");
+    let record = super::events::read_event(&packed).expect("its header reads");
+    let mut scratch = Vec::new();
+    let refused = record.change(&mut scratch, &mut lease);
+    assert!(
+        matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(lease.bytes(), 0, "nothing was unpacked");
+    assert!(body_is_damaged(&packed[..packed.len() - 1]));
+}
+
+// ---- how events and records are stored packed, and what packing is charged ----
+
+/// An event whose change declares the table `orders` with `statement`. Its header takes 13
+/// bytes: the form, the type, the object, and the name's length and its six letters.
+fn statement_event(statement: &str) -> Event<'_> {
+    Event::new(
+        layer(Principal::HOST),
+        0,
+        declared(SchemaOp::Create, statement),
+    )
+}
+
+/// `len` letters of which the first `same` are one letter repeated, and the rest scattered.
+fn partly_repeated(len: usize, same: usize) -> String {
+    "a".repeat(same) + &scattered(len - same)
+}
+
+/// A lease of its own quota with exactly `free` bytes left to take.
+fn lease_with_free(free: u64) -> (Quota, super::Lease, super::Lease) {
+    let quota = Quota::new(Ceiling::Bytes(1 << 30)).expect("a quota");
+    let lease = quota.lease(0, "under test").expect("a lease");
+    let mut filler = quota.lease(0, "filler").expect("a lease");
+    filler.grow(lease.free() - free).expect("fill the quota");
+    assert_eq!(lease.free(), free);
+    (quota, lease, filler)
+}
+
+/// What the event with `statement` is stored as, with the compressor's room `encode` answered
+/// and its lease holds after, from a lease with `free` bytes left.
+fn stored_statement(statement: &str, free: u64) -> (Vec<u8>, u64, u64) {
+    let event = statement_event(statement);
+    let (_quota, mut lease, _filler) = lease_with_free(free);
+    let len = super::events::encoded_len(&event).expect("every length fits");
+    let (bytes, room) = super::events::encode(&event, len, &mut lease);
+    (bytes, room, lease.bytes())
+}
+
+/// The event with `statement` plain: as it is stored with no room left for the compressor.
+fn plain_statement(statement: &str) -> Vec<u8> {
+    stored_statement(statement, 0).0
+}
+
+/// The room the compressor is asked for to pack `len` bytes.
+fn compressor_room(len: usize) -> u64 {
+    get_maximum_output_size(len) as u64
+}
+
+/// Asserts that `packed`, after its first `front` bytes, is one LZ4 block of `plain`.
+fn assert_one_block_of(packed: &[u8], front: usize, plain: &[u8]) {
+    let mut unpacked = vec![0; plain.len()];
+    let len = decompress_into(&packed[front..], &mut unpacked).expect("one LZ4 block");
+    assert_eq!((len, &unpacked[..]), (plain.len(), plain));
+}
+
+/// Where packing saves exactly an eighth: the letters and the fewest repeated of them for which
+/// what `make` gives, its part from `from` compressed behind `front` bytes, takes exactly as
+/// many bytes as an eighth saved allows; with one fewer repeated it takes more.
+fn at_the_eighth(
+    make: impl Fn(usize, usize) -> Vec<u8>,
+    from: usize,
+    front: usize,
+) -> (usize, usize) {
+    let packed = |bytes: &[u8]| {
+        let mut block = vec![0; get_maximum_output_size(bytes.len() - from)];
+        front + compress_into(&bytes[from..], &mut block).expect("it fits")
+    };
+    let allowed = |bytes: &[u8]| bytes.len() - (bytes.len() - from) / 8;
+    (256..2_048)
+        .find_map(|letters| {
+            let fits = |same| {
+                let bytes = make(letters, same);
+                packed(&bytes) <= allowed(&bytes)
+            };
+            if !fits(letters) {
+                return None;
+            }
+            let (mut low, mut high) = (0, letters);
+            while low < high {
+                let mid = (low + high) / 2;
+                match fits(mid) {
+                    true => high = mid,
+                    false => low = mid + 1,
+                }
+            }
+            let (exact, short) = (make(letters, low), make(letters, low.checked_sub(1)?));
+            let at = packed(&exact) == allowed(&exact) && packed(&short) > allowed(&short);
+            at.then_some((letters, low))
+        })
+        .expect("some bytes save exactly an eighth")
+}
+
+#[test]
+fn an_event_is_stored_as_its_head_and_body_or_packed_behind_its_head_and_the_bodys_length() {
+    let statement = "a".repeat(2_000);
+    let plain = plain_statement(&statement);
+    // Plain: the form 1, the type `schema.create` (3), the object `table` (1), and the name's
+    // length and the name; then the body, the statement.
+    let head = [&[1, 3, 1][..], &6_u32.to_le_bytes(), b"orders"].concat();
+    assert_eq!(plain[..13], head[..]);
+    assert_eq!(plain[13..], *statement.as_bytes());
+    // Packed: the form 2, the same head, the body's length, then the body as one LZ4 block.
+    let (packed, ..) = stored_statement(&statement, 1 << 29);
+    assert_eq!(packed[0], 2);
+    assert_eq!(packed[1..13], plain[1..13]);
+    assert_eq!(packed[13..17], ((plain.len() - 13) as u32).to_le_bytes());
+    assert_one_block_of(&packed, 17, &plain[13..]);
+}
+
+#[test]
+fn an_event_is_packed_from_256_body_bytes_to_1_mib_when_that_saves_an_eighth() {
+    // A body of exactly `body` bytes, of one letter repeated.
+    let body_of = |statement: &str| plain_statement(statement).len() - 13;
+    let sized = |body: usize| {
+        let letters = body - (body_of(&"a".repeat(body)) - body);
+        let statement = "a".repeat(letters);
+        assert_eq!(body_of(&statement), body);
+        statement
+    };
+    // Below 256 and past 1 MiB the compressor is not asked for room; between, it is, and the
+    // lease holds it until the caller gives it back.
+    for (body, form) in [(255, 1), (256, 2), (1 << 20, 2), ((1 << 20) + 1, 1)] {
+        let (stored, room, held) = stored_statement(&sized(body), 1 << 29);
+        let asked = if form == 2 { compressor_room(body) } else { 0 };
+        assert_eq!(
+            (stored[0], room, held),
+            (form, asked, asked),
+            "a body of {body}"
+        );
+    }
+    // Packed when that saves exactly an eighth; one fewer repeated letter is left plain, its
+    // compressor's room asked for all the same.
+    let make = |letters, same| plain_statement(&partly_repeated(letters, same));
+    let (letters, same) = at_the_eighth(make, 13, 17);
+    for (same, form) in [(same, 2), (same - 1, 1)] {
+        let statement = partly_repeated(letters, same);
+        let room = compressor_room(body_of(&statement));
+        let (stored, answered, held) = stored_statement(&statement, 1 << 29);
+        assert_eq!(
+            (stored[0], answered, held),
+            (form, room, room),
+            "{same} repeated"
+        );
+    }
+}
+
+#[test]
+fn an_event_is_packed_with_exactly_the_compressors_room_free_and_left_plain_one_byte_short() {
+    let statement = "a".repeat(2_000);
+    let plain = plain_statement(&statement);
+    let room = compressor_room(plain.len() - 13);
+    let (stored, answered, held) = stored_statement(&statement, room);
+    assert_eq!(
+        (stored[0], answered, held),
+        (2, room, room),
+        "packed, its room held"
+    );
+    let (stored, answered, held) = stored_statement(&statement, room - 1);
+    assert_eq!(
+        (stored, answered, held),
+        (plain, 0, 0),
+        "plain, nothing taken"
+    );
+}
+
+#[test]
+fn the_shared_compressor_packs_rows_values_and_events_behind_their_fronts_at_an_eighth_saved() {
+    // A row has no bytes ahead of its block and a front of 5, a large value 9 of each, and an
+    // event 13 ahead and a front of 17.
+    for (from, front) in [(0, 5), (9, 9), (13, 17)] {
+        let front_bytes = vec![0xEE; front];
+        let squeezed = |bytes: &[u8], free| {
+            let (_quota, mut lease, _filler) = lease_with_free(free);
+            let mut record = bytes.to_vec();
+            let room = super::record::squeeze(&mut record, from, &front_bytes, &mut lease);
+            (record, room, lease.bytes())
+        };
+        let make = |letters, same| partly_repeated(from + letters, same).into_bytes();
+        let (letters, same) = at_the_eighth(make, from, front);
+        // Saving exactly an eighth, it is packed: the front, then one block of what was after
+        // the bytes ahead, the compressor's room held.
+        let exact = make(letters, same);
+        let room = compressor_room(exact.len() - from);
+        let (record, answered, held) = squeezed(&exact, room);
+        assert_eq!(record[..front], front_bytes[..], "{from} ahead");
+        assert_one_block_of(&record, front, &exact[from..]);
+        assert_eq!((answered, held), (room, room), "{from} ahead");
+        // Saving less, it is left as it was, the room asked for all the same.
+        let short = make(letters, same - 1);
+        let room = compressor_room(short.len() - from);
+        assert_eq!(
+            squeezed(&short, 1 << 29),
+            (short, room, room),
+            "{from} ahead"
+        );
+        // With one byte less than the room free, it is left as it was and nothing is taken.
+        let room = compressor_room(exact.len() - from);
+        assert_eq!(squeezed(&exact, room - 1), (exact, 0, 0), "{from} ahead");
+    }
+}
+
+#[test]
+fn a_packed_events_compressor_room_counts_towards_a_part_while_it_is_staged() {
+    let (store, quota) = opened(&fresh_folder("event-part"));
+    let text = "a".repeat(4_096);
+    let change = declared(SchemaOp::Create, &text);
+    let event = statement_event(&text);
+    let len = super::events::encoded_len(&event).expect("every length fits");
+    let room = get_maximum_output_size(len - 13) as u64;
+    let begin = |fill: u64| {
+        let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
+        store.through(&mut changes);
+        changes.reserved.grow(fill).expect("fill the reservation");
+        changes
+    };
+    // What staging the event leaves in the reservation, where no part is written.
+    let mut changes = begin(0);
+    let start = changes.reserved.bytes();
+    changes
+        .put_event(layer(Principal::HOST), change)
+        .expect("stage the event");
+    assert!(changes.derived > 0, "no part was written");
+    let kept = changes.reserved.bytes() - start;
+    // A part is written when the reservation, the compressor's room in it, reaches PART_BYTES.
+    let fill = super::PART_BYTES - start - kept - room;
+    let mut changes = begin(fill);
+    changes
+        .put_event(layer(Principal::HOST), change)
+        .expect("stage the event");
+    assert_eq!(changes.derived, 0, "a part was written");
+    let mut changes = begin(fill - 1);
+    changes
+        .put_event(layer(Principal::HOST), change)
+        .expect("stage the event");
+    assert!(changes.derived > 0, "one byte short, no part was written");
+    assert_eq!(
+        changes.reserved.bytes(),
+        fill - 1 + start + kept,
+        "the room was given back"
+    );
+}
+
+// ---- saved events: the run kept, its bill, and what gives way ----
+
+/// Commits `count` saved events of `len` scattered letters each, and with them retires the
+/// oldest from before them until those kept take `keep` bytes or `keys` have gone. Answers the
+/// ids it saved, and the oldest-event mark and the bytes kept after the commit. `through`
+/// writes it through its own open storage transaction, as a long write is.
+fn save_and_retire(
+    (store, quota): &(Store, Quota),
+    (count, len): (usize, usize),
+    (keep, keys): (u64, u64),
+    through: bool,
+) -> (Vec<EventId>, EventId, u64) {
+    let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
+    if through {
+        store.through(&mut changes);
+    }
+    let statement = scattered(len);
+    let commit = Commit::new(changes.commit_number(), 0, Principal::HOST);
+    let change = declared(SchemaOp::Create, &statement);
+    let saved = (0..count).map(|_| changes.put_event(commit, change).expect("stage an event"));
+    let saved = saved.collect();
+    changes
+        .stage_event_retirement(keep, keys, None)
+        .expect("retire");
+    store.commit(changes).expect("commit");
+    let view = store.view().expect("a view");
+    let oldest = view.oldest_saved_event().expect("the oldest-event mark");
+    (saved, oldest, view.saved_event_bytes().expect("the bill"))
+}
+
+/// The ids of the saved events the newest moment keeps, in order, and the bytes they are
+/// counted as: 13 for each key and the stored value.
+fn kept_events(store: &Store) -> (Vec<EventId>, u64) {
+    let (mut ids, mut bytes) = (Vec::new(), 0);
+    let view = store.view().expect("a view");
+    let mut each = |id, value: &[u8]| {
+        ids.push(id);
+        bytes += 13 + value.len() as u64;
+        Ok(true)
+    };
+    view.events_oldest_first((Bound::Unbounded, Bound::Unbounded), &mut each)
+        .expect("the saved events");
+    (ids, bytes)
+}
+
+#[test]
+fn a_count_of_saved_event_bytes_below_the_events_is_damage_when_they_retire() {
+    let folder = fresh_folder("understated-event-bytes");
+    let held = opened(&folder);
+    save_and_retire(&held, (65, 40), (u64::MAX, u64::MAX), false);
+    drop(held);
+    // The store counts 1 byte for its 65 saved events.
+    tamper(
+        &folder,
+        redb::TableDefinition::<u64, u64>::new("numbers"),
+        |t| {
+            t.insert(super::disk::EVENT_BYTES, 1).unwrap();
+        },
+    );
+    let (store, quota) = opened(&folder);
+    let damaged = |outcome: Result<()>| matches!(outcome, Err(Error::StoreCorrupted { .. }));
+    // Retiring meets an event of more bytes than the count has left.
+    let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
+    let retired = changes.stage_event_retirement(0, u64::MAX, None);
+    assert!(damaged(retired.map(drop)), "staged");
+    // 65 new events of the same size make the count the commit stages with cover the old
+    // ones, but the store's own count does not: the commit is refused.
+    let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
+    let (commit, statement) = (
+        Commit::new(changes.commit_number(), 0, Principal::HOST),
+        scattered(40),
+    );
+    for _ in 0..65 {
+        let change = declared(SchemaOp::Create, &statement);
+        changes.put_event(commit, change).expect("stage an event");
+    }
+    let staged = changes.stage_event_retirement(0, u64::MAX, None);
+    assert!(
+        staged.expect("the new events cover the old"),
+        "old events retire"
+    );
+    assert!(damaged(store.commit(changes).map(drop)), "committed");
+}
+
+#[test]
+fn saved_events_give_way_oldest_first_to_their_cap_never_a_commits_own_and_with_no_drift() {
+    let held = opened(&fresh_folder("event-retention"));
+    let cap = 16 * 1024;
+    // Commits of 65 events each cross the cap again and again; after each, the events kept are
+    // one run up to the newest, starting at the oldest-event mark, counted to the byte, and
+    // under the cap.
+    let mut saved = Vec::new();
+    for round in 1..=12 {
+        let (ids, oldest, bytes) = save_and_retire(&held, (65, 40), (cap, u64::MAX), false);
+        saved.extend(ids);
+        let (kept, counted) = kept_events(&held.0);
+        assert_eq!(kept[..], saved[saved.len() - kept.len()..], "round {round}");
+        assert_eq!(
+            kept.first(),
+            Some(&oldest),
+            "round {round}: the mark is the oldest"
+        );
+        assert_eq!(counted, bytes, "round {round}: the bill is the bytes kept");
+        assert!(bytes <= cap, "round {round}: {bytes} bytes kept");
+    }
+    assert!(
+        kept_events(&held.0).0.len() < saved.len(),
+        "older events gave way"
+    );
+    // An event larger than the cap is kept whole, every older one retired, and the next commit
+    // retires it.
+    let (big, oldest, bytes) = save_and_retire(&held, (1, 20_000), (cap, u64::MAX), false);
+    assert_eq!((kept_events(&held.0).0, oldest), (big.clone(), big[0]));
+    assert!(bytes > cap, "{bytes}");
+    let (next, oldest, bytes) = save_and_retire(&held, (1, 40), (cap, u64::MAX), false);
+    assert!(oldest == next[0] && bytes <= cap, "{oldest} {bytes}");
+    // A batch retires at most its keys.
+    save_and_retire(&held, (3, 40), (u64::MAX, u64::MAX), false);
+    let (before, _) = kept_events(&held.0);
+    let (_, oldest, _) = save_and_retire(&held, (0, 0), (0, 1), false);
+    assert_eq!(
+        oldest, before[1],
+        "one batch of one key retires the oldest alone"
+    );
+    // With every event retired nothing is counted and the mark is just past the last retired;
+    // the next event begins the run again.
+    let (_, oldest, bytes) = save_and_retire(&held, (0, 0), (0, u64::MAX), false);
+    let last = before[before.len() - 1];
+    let past = EventId::new(last.commit(), last.index() + 1);
+    assert_eq!((oldest, bytes), (past, 0));
+    assert_eq!(kept_events(&held.0), (Vec::new(), 0));
+    let (again, oldest, _) = save_and_retire(&held, (1, 40), (0, u64::MAX), false);
+    assert_eq!(oldest, again[0]);
+}
+
+#[test]
+fn a_write_through_retires_more_than_one_batch_inside_its_own_storage_transaction() {
+    let held = opened(&fresh_folder("event-retention-through"));
+    save_and_retire(&held, (200, 40), (u64::MAX, u64::MAX), false);
+    // Its one event is larger than the cap, so all 200 older ones give way in its commit.
+    let (own, oldest, bytes) = save_and_retire(&held, (1, 30_000), (16 * 1024, u64::MAX), true);
+    assert_eq!(oldest, own[0]);
+    assert_eq!(kept_events(&held.0), (own, bytes));
+}
+
+#[test]
+fn a_commit_written_through_numbers_its_events_on_across_its_parts() {
+    let held = opened(&fresh_folder("event-parts"));
+    let (store, quota) = &held;
+    let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
+    store.through(&mut changes);
+    let commit = Commit::new(changes.commit_number(), 0, Principal::HOST);
+    let change = declared(SchemaOp::Create, "CREATE TABLE orders ()");
+    // A part is written after each event: the next event still takes the next index.
+    let mut saved = Vec::new();
+    for _ in 0..3 {
+        saved.push(changes.put_event(commit, change).expect("stage an event"));
+        changes.put_part(false).expect("write a part");
+    }
+    store.commit(changes).expect("commit");
+    let ids: Vec<_> = (0..3)
+        .map(|index| EventId::new(commit.id(), index))
+        .collect();
+    assert_eq!(saved, ids);
+    let view = store.view().expect("a view");
+    let bill = view.saved_event_bytes().expect("the bill");
+    assert_eq!(
+        kept_events(store),
+        (ids.clone(), bill),
+        "each part counted once"
+    );
+    assert_eq!(view.oldest_saved_event().expect("the mark"), ids[0]);
+}
+
+#[test]
+fn a_commit_retired_one_event_at_a_time_reads_its_commit_layer_until_its_summary_goes() {
+    let held = opened(&fresh_folder("event-layer"));
+    let (store, quota) = &held;
+    let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
+    let commit = Commit::new(
+        changes.commit_number(),
+        42,
+        Principal::of(Subject::id_ref("human", "ann").expect("named")),
+    );
+    for op in [SchemaOp::Create, SchemaOp::Alter, SchemaOp::Drop] {
+        changes
+            .put_event(commit, declared(op, "S"))
+            .expect("stage an event");
+    }
+    let names = ["orders".to_owned()];
+    let tables = TableNames::staged(&names);
+    let summary = Change::CommitSummary {
+        row_count: 1,
+        tables,
+    };
+    changes
+        .put_event(commit, summary)
+        .expect("stage the summary");
+    store.commit(changes).expect("commit");
+    let (later, ..) = save_and_retire(&held, (1, 40), (u64::MAX, u64::MAX), false);
+    // Each event of the commit, newest first, as its index and its commit layer.
+    let layers = |below| {
+        let (view, mut seen) = (store.view().expect("a view"), Vec::new());
+        let mut lease = quota.lease(0, "walk").expect("a lease");
+        let mut each = |saved: Saved<'_>| {
+            let layer = (saved.commit.at(), Principal::from(saved.commit.principal()));
+            if saved.id.commit() == commit.id() {
+                seen.push((saved.id.index(), layer));
+            }
+            Ok(true)
+        };
+        view.events_newest_first(below, &mut lease, &mut each)
+            .expect("the walk");
+        seen
+    };
+    let ann = (42, Principal::human("ann").expect("named"));
+    // The later commit saved no summary of its own, so the walks start below it.
+    let below_later = Some(EventId::new(later[0].commit(), 0));
+    // The oldest go first, the summary last; until it goes, every event left reads the commit
+    // layer, from the summary or, for a walk that starts inside the commit, by seeking it.
+    for gone in 0..4 {
+        let expected: Vec<_> = (gone..4).rev().map(|index| (index, ann.clone())).collect();
+        assert_eq!(layers(below_later), expected, "{gone} gone");
+        let inside = Some(EventId::new(commit.id(), 3));
+        assert_eq!(layers(inside), expected[1..], "{gone} gone, from inside");
+        save_and_retire(&held, (0, 0), (0, 1), false);
+    }
+    assert_eq!(
+        kept_events(store).0,
+        later,
+        "the later commit's own event stays"
+    );
 }

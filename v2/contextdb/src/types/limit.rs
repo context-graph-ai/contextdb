@@ -57,7 +57,7 @@ impl MemoryLimit {
 }
 
 /// The limit in force once a store is open: a number of bytes, or none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Ceiling {
     Bytes(u64),
     Unlimited,

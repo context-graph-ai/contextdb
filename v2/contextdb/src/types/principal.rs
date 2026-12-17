@@ -5,14 +5,15 @@
 //! A principal says who acts. What it may see or write is decided apart from it: by the
 //! handle's Contexts and scope labels, and on a table with an access list by the grants of the
 //! actor, which `query/visible.rs` reads by the actor's issuer (`agent` or `human`) and
-//! subject.
+//! subject. `store/events.rs` keeps the principal in a commit's summary, and `SHOW EVENTS`
+//! prints it in its `principal` column.
 //!
 //! A printed principal reads back one way only. Inside an issuer or a subject, `%`, `:` and the
 //! space print as `%25`, `%3A` and `%20`, so the colon after the issuer and the words
 //! ` (on behalf of ` are never part of a name. Names without them, such as `agent:planner` or
 //! `oidc/okta:00u123`, print as they are.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use super::{Error, Result};
 
@@ -65,6 +66,9 @@ impl From<PrincipalRef<'_>> for Principal {
 impl<S> Principal<S> {
     /// The host process, through a handle that names no one.
     pub const HOST: Self = Self::of(Subject::Host);
+    /// The engine itself. Crate-only so host callers cannot stamp commits as the engine.
+    pub(crate) const SYSTEM: Self = Self::of(Subject::System);
+
     /// `actor`, acting for itself.
     pub const fn of(actor: Subject<S>) -> Self {
         Self {
@@ -107,6 +111,22 @@ impl<S: AsRef<str>> Principal<S> {
             actor: self.actor.as_deref(),
             on_behalf_of: self.on_behalf_of.as_ref().map(Subject::as_deref),
         }
+    }
+
+    /// The length of the principal as it prints.
+    pub(crate) fn printed_len(&self) -> usize {
+        let on_behalf_of = self.on_behalf_of.as_ref().map_or(0, |subject| {
+            " (on behalf of ".len() + subject.printed_len() + ")".len()
+        });
+        self.actor.printed_len() + on_behalf_of
+    }
+
+    /// The principal as it prints, in a string of exactly its length, which callers charge
+    /// with [`Self::printed_len`] before they make it.
+    pub(crate) fn printed(&self) -> String {
+        let mut text = String::with_capacity(self.printed_len());
+        write!(text, "{self}").expect("writing to a string does not fail");
+        text
     }
 }
 
@@ -179,6 +199,17 @@ impl Subject {
     }
 }
 
+impl<'a> Subject<&'a str> {
+    /// Borrows a validated issuer and subject for zero-copy decoding; refused with
+    /// [`Error::PrincipalEmpty`] when either is empty.
+    pub(crate) fn id_ref(issuer: &'a str, subject: &'a str) -> Result<Self> {
+        if issuer.is_empty() || subject.is_empty() {
+            return Err(Error::PrincipalEmpty);
+        }
+        Ok(Self::Id(Issued { issuer, subject }))
+    }
+}
+
 impl<S> Subject<S> {
     /// Whether this subject is the engine itself (`Subject::System`).
     pub const fn is_system(&self) -> bool {
@@ -209,6 +240,15 @@ impl<S: AsRef<str>> Subject<S> {
                 issuer: issued.issuer(),
                 subject: issued.subject(),
             }),
+        }
+    }
+
+    /// The length of the subject as it prints.
+    fn printed_len(&self) -> usize {
+        match self {
+            Self::Host => "host".len(),
+            Self::System => "system".len(),
+            Self::Id(issued) => escaped_len(issued.issuer()) + 1 + escaped_len(issued.subject()),
         }
     }
 }
@@ -253,4 +293,10 @@ impl fmt::Display for Escaped<'_> {
         }
         f.write_str(&self.0[start..])
     }
+}
+
+/// The length of `text` as it prints.
+fn escaped_len(text: &str) -> usize {
+    let escaped = text.chars().filter(|c| escape(*c).is_some()).count();
+    text.len() + 2 * escaped
 }

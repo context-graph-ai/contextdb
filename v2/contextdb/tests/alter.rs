@@ -348,7 +348,7 @@ fn a_dropped_columns_bytes_leave_the_store() {
 #[test]
 fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     const BIG: &str = "CREATE TABLE big (id INT PRIMARY KEY, tag INT, note TEXT)";
-    // Design 4, S1: a drop commits its catalog change with at most one batch and owes the rest.
+    // A drop commits its catalog change with at most one batch and owes the rest.
     // The name is free when it returns; a held reader and an export are safe across the
     // batches; a number an owed range names is not given again.
     let folder = support::folder("drop-in-batches");
@@ -1041,8 +1041,10 @@ fn a_renamed_vector_column_keeps_its_declaration_and_its_vectors() {
         "nothing is rewritten"
     );
     // An ALTER of only a vector column's declaration writes no vector record: the pages of a
-    // text column's rename, the table's own record (design 8.3).
-    assert_eq!([renamed, mode], [of_text; 2], "pages written");
+    // text column's rename, the table's own record. Each ALTER also saves its
+    // commit's two events (measured: 10 pages for each of the three, and 9 when no event is
+    // saved).
+    assert_eq!([renamed, mode], [of_text, of_text], "pages written");
     // The same answers under the new name, from the blocks and from the unindexed vectors, and
     // none under the old one.
     assert_eq!(nearest(&db, "embedding", "").expect("a search"), whole);

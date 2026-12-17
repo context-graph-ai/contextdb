@@ -3,6 +3,9 @@ use crate::types::{Ceiling, MemoryLimit};
 use crate::{Error, Result};
 
 pub(crate) type Values = [Declared; 8];
+/// The stored numbers for `DEFAULT` and for no ceiling, the one place they are written down.
+pub(crate) const RESET: u64 = u64::MAX - 1;
+pub(crate) const UNLIMITED: u64 = u64::MAX;
 /// What a statement or the store declares for a setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Declared {
@@ -20,8 +23,30 @@ impl Declared {
             Declared::Default | Declared::Unlimited => None,
         }
     }
+    /// The word reports and events give a declaration: `default`, `unlimited`, or `declared`
+    /// for a number.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Declared::Default => "default",
+            Declared::Unlimited => "unlimited",
+            Declared::Value(_) => "declared",
+        }
+    }
 }
-/// Each setting's slot: its row of [`SETTINGS`], and with 3 added the number it is stored at.
+/// The number the setting at `at` stores, as users read it: a ratio as its fraction, any other
+/// as the whole number.
+pub(crate) fn value(at: usize, number: u64) -> crate::types::Value {
+    match SETTINGS[at].1 {
+        Ratio(_) => crate::types::Value::Float64(f64::from_bits(number)),
+        _ => exact(number),
+    }
+}
+/// A whole number as a number, or as its digits in text above `i64::MAX`.
+pub(crate) fn exact(n: u64) -> crate::types::Value {
+    i64::try_from(n).map_or_else(|_| crate::types::Value::Text(n.to_string()), Into::into)
+}
+/// Each setting's slot: its row of [`SETTINGS`]. The store keeps it at that row's number plus
+/// `FIRST_SETTING_KEY` (`store/disk.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Setting {
     MemoryLimit = 0,
@@ -179,7 +204,7 @@ impl std::str::FromStr for crate::types::DiskLimit {
             _ => parse_size(text)
                 .ok()
                 .map(|n| n as u64)
-                .filter(|n| *n < u64::MAX - 1)
+                .filter(|n| *n < RESET)
                 .map(Self::Bytes)
                 .ok_or_else(|| {
                     Error::ParseError(format!(
@@ -190,9 +215,9 @@ impl std::str::FromStr for crate::types::DiskLimit {
     }
 }
 /// Refuses `Bytes(u64::MAX)`, which a quota would read as no ceiling while sizing caches from it.
-/// `u64::MAX - 1` is a valid ceiling for a session; only a stored declaration refuses it (`check`).
+/// `RESET` is a valid ceiling for a session; only a stored declaration refuses it (`check`).
 pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
-    if limit == MemoryLimit::Bytes(u64::MAX) {
+    if limit == MemoryLimit::Bytes(UNLIMITED) {
         return Err(Error::PlanError(
             "a memory limit of u64::MAX bytes is not a size; use MemoryLimit::Unlimited".into(),
         ));
@@ -242,8 +267,8 @@ pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<
         return Ok(());
     };
     let valid = match SETTINGS[at as usize].1 {
-        // The two largest numbers are how the store saves "never set" and no limit.
-        Bytes => next < u64::MAX - 1,
+        // Stored values stay below the `RESET` and `UNLIMITED` markers.
+        Bytes => next < RESET,
         Ratio(other) => {
             let n = f64::from_bits(next);
             let peer = values[other as usize].number().unwrap_or(other.default());
@@ -255,8 +280,8 @@ pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<
                     n < peer
                 }
         }
-        // The compaction interval may be set to zero. A poll interval of zero is refused.
-        Seconds => next > 0 || at == CompactionInterval,
+        // The compaction interval may be set to zero; a poll interval of zero is refused.
+        Seconds => (next > 0 || at == CompactionInterval) && next < RESET,
         Count => next > 0 && next <= u32::MAX as u64,
         Many => next <= u32::MAX as u64,
     };

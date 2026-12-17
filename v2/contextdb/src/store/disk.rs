@@ -5,13 +5,14 @@
 //! the number of their table or index and then their key, so one table's rows are one run of
 //! keys. A large value is cut into slices of 243 bytes, each under a place number of its own:
 //! the slices of one value are under consecutive places, and its row says how many bytes there
-//! are and which place is the first. The vector part's blocks have a table to themselves, and
-//! its partition entries and pending entries share another. Kept counts and versions have one
-//! each. The last table holds the few numbers the store keeps: the newest commit, the commit that last
-//! changed the schema, the next free place, the declared memory limit, each table's row count,
-//! and the vector part's three numbers.
+//! are and which place is the first. The vector part's blocks have a table to themselves.
+//! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), deliveries, schedules,
+//! audits, and owed ranges, each under its own first byte. Kept counts and versions have one
+//! table each. `NUMBERS` holds scalar counters: newest commit, schema commit, next free place,
+//! settings, per-table row counts, vector counters, and saved-event accounting (oldest event
+//! and total event bytes).
 
-use crate::settings::{Declared, Setting};
+use crate::settings::{Declared, RESET, Setting, UNLIMITED};
 use std::cell::Cell;
 use std::io;
 use std::ops::{Bound, Range};
@@ -33,6 +34,7 @@ use super::{
 use super::{NOTE, counts, drop, locked, record, split};
 use super::{VectorId, VectorNumber, VectorRecord};
 use crate::memory::{Lease, PeakLease, Quota};
+use crate::types::event::EventId;
 use crate::types::{Error, MemoryLimit, Result, TxId, Value};
 
 /// Rows: table number and key, to the row as `record` writes it.
@@ -80,12 +82,20 @@ use Walked::*;
 pub(crate) const DELIVERY: u8 = keys::LEFT + 1;
 pub(crate) const SCHEDULE: u8 = DELIVERY + 1;
 pub(crate) const AUDIT: u8 = SCHEDULE + 1;
+/// The first byte of a saved event, then its commit's number in eight bytes and its index in
+/// four: written as 13, not as `AUDIT + 1`, so it keeps its byte when `AUDIT` goes.
+pub(crate) const EVENT: u8 = 13;
 /// The first byte of the mark of an owed range: what `drop::VECTOR` and the kinds after it
 /// name, then the number of what owes, to the commit or the end place that bounds it in eight
-/// bytes and the key the next batch goes on after. Kinds 13 to 35 are taken by other records.
+/// bytes and the key the next batch goes on after. Kinds 14 to 35 are free.
 pub(crate) const OWED: u8 = 36;
 pub(super) const LAST_ACTION: u64 = 5 << 32;
 pub(crate) const LAST_AUDIT: u64 = 8 << 32;
+/// The oldest saved event kept, as its commit's number and its index; and the bytes of the
+/// events kept, 13 for each key and the stored value.
+pub(super) const OLDEST_EVENT_COMMIT: u64 = 9 << 32;
+pub(super) const OLDEST_EVENT_INDEX: u64 = 10 << 32;
+pub(super) const EVENT_BYTES: u64 = 11 << 32;
 const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 
 /// The bytes of one slice of a large value; the last slice of a value may be shorter. A leaf
@@ -96,12 +106,24 @@ const SLICE: usize = 243;
 const COMMIT: u64 = 0;
 const SCHEMA_COMMIT: u64 = 1;
 const NEXT_PLACE: u64 = 2;
+/// The settings are kept at the numbers from here on, in the order of `settings::SETTINGS`.
+const FIRST_SETTING_KEY: u64 = 3;
 const NEXT_TABLE: u64 = 6 << 32;
 const PUBLICATION_OWED: u64 = 7 << 32;
 
 /// Where a table's row count is kept among the numbers.
 pub(super) fn count_of(table: u32) -> u64 {
     (1 << 32) | u64::from(table)
+}
+
+/// Where the setting in row `at` of `settings::SETTINGS` is kept among the numbers.
+pub(super) fn setting_key(at: usize) -> u64 {
+    FIRST_SETTING_KEY + at as u64
+}
+
+/// Whether `at` is one of the setting keys in `NUMBERS`.
+pub(super) fn is_setting_key(at: u64) -> bool {
+    (FIRST_SETTING_KEY..FIRST_SETTING_KEY + crate::settings::SETTINGS.len() as u64).contains(&at)
 }
 
 /// Where a number of the vector part is kept among the numbers.
@@ -212,13 +234,10 @@ pub(super) type ByteTable<'a> = redb::Table<'a, &'static [u8], &'static [u8]>;
 pub(crate) const READERS: &str =
     "a reader on an older commit holds the freed space; end that reader or raise the disk limit";
 
-fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
+pub(super) fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored<u64> {
     Ok(numbers.get(key)?.map_or(0, |number| number.value()))
 }
 
-/// The stored numbers for `DEFAULT` and for no ceiling, the one place they are written down.
-const RESET: u64 = u64::MAX - 1;
-const UNLIMITED: u64 = u64::MAX;
 /// The number a declared setting is stored as.
 pub(super) fn stored_setting(declared: Declared) -> u64 {
     match declared {
@@ -238,7 +257,7 @@ pub(super) fn declared(stored: Option<u64>) -> Declared {
 
 /// The stored setting: absent or `DEFAULT`, explicit `UNLIMITED`, or a number.
 fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Declared> {
-    Ok(declared(numbers.get(at as u64 + 3)?.map(|n| n.value())))
+    Ok(declared(numbers.get(setting_key(at))?.map(|n| n.value())))
 }
 
 /// The memory limit explicitly remembered by the newest commit.
@@ -280,7 +299,7 @@ pub(crate) struct Moment {
     schema: ReadOnlyTable<&'static str, &'static [u8]>,
     numbers: ReadOnlyTable<u64, u64>,
     blocks: ReadOnlyTable<&'static [u8], &'static [u8]>,
-    vectors: ReadOnlyTable<&'static [u8], &'static [u8]>,
+    pub(super) vectors: ReadOnlyTable<&'static [u8], &'static [u8]>,
     versions: ReadOnlyTable<&'static [u8], &'static [u8]>,
     commit: TxId,
     pub(super) folder: Arc<Path>,
@@ -668,6 +687,7 @@ pub(crate) enum Record<'a> {
     Delivery(&'a [u8], &'a [u8]),
     Schedule(&'a str, u64),
     Audit(&'a [u8]),
+    Event(EventId, &'a [u8]),
     Vector(VectorId, bool, VectorRecord<'a>, &'a [u8]),
 }
 
@@ -700,7 +720,7 @@ impl View {
 
     /// `read`, once this view's moment and its own protection still hold: every read of a
     /// view is checked this way, so none bypasses the protection.
-    fn told<T, E: Into<Failed>>(&self, read: std::result::Result<T, E>) -> Result<T> {
+    pub(super) fn told<T, E: Into<Failed>>(&self, read: std::result::Result<T, E>) -> Result<T> {
         self.valid()?;
         read.map_err(|error| failed(self.folder(), "read", error))
     }
@@ -962,7 +982,7 @@ impl View {
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&OWED)) => Owed,
-                    (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT))) => Events,
+                    (Vectors, Some(&(DELIVERY | SCHEDULE | AUDIT | EVENT))) => Events,
                     _ => kind,
                 };
                 each(kind, key, value)?;
@@ -1067,6 +1087,11 @@ impl View {
         }
         if key.first() == Some(&AUDIT) {
             return Ok(Record::Audit(value));
+        }
+        if key.first() == Some(&EVENT) {
+            let id = super::events::event_id(key);
+            let id = id.ok_or_else(|| self.damaged("an invalid event key"))?;
+            return Ok(Record::Event(id, value));
         }
         let bad = || self.damaged("an invalid schedule cursor");
         let name = key
@@ -1206,6 +1231,17 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
     Ok(write)
 }
 
+/// A commit that rewrites the commit number with its own value: the storage library takes the
+/// pages the last commit freed, and the number a user sees stays.
+pub(super) fn release_freed(data: &redb::Database) -> Stored<()> {
+    let mut write = data.begin_write()?;
+    write.release_freed()?;
+    let mut numbers = write.open_table(NUMBERS)?;
+    numbers.insert_discard(COMMIT, number(&numbers, COMMIT)?)?;
+    drop(numbers);
+    Ok(write.commit()?)
+}
+
 pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> Stored<()> {
     put_derived(write, changes)?;
     let mut cover = changes.reserved.peak_lease();
@@ -1293,8 +1329,10 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                                 // The compressor's buffer is counted until the value is written.
                                 let room = record::compress(large, &mut changes.reserved);
                                 let first = free;
-                                for slice in large.chunks(SLICE) {
-                                    beside.insert_discard(free, slice)?;
+                                for (n, slice) in large.chunks(SLICE).enumerate() {
+                                    let rest = (large.len() - n * SLICE) as u64;
+                                    let unwritten = |_: &_| changes.unwritten = rest;
+                                    beside.insert_discard(free, slice).inspect_err(unwritten)?;
                                     checkpoint(write)?;
                                     free += 1;
                                 }
@@ -1445,6 +1483,8 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
         }
         checkpoint(write)?;
     }
+    super::events::settle(&mut vectors, &mut numbers, changes)?;
+    checkpoint(write)?;
     for (at, number) in &changes.numbers {
         numbers.insert_discard(*at, *number)?;
         checkpoint(write)?;

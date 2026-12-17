@@ -351,15 +351,17 @@ pub(crate) fn tables_read(
             found.insert(table.clone());
         }
         _ => {
-            if let Some((table, exprs)) = plan.written() {
-                found.insert(table.clone());
-                let mut inner = Vec::new();
-                for expr in exprs {
-                    gather(expr, &mut inner);
-                }
-                for (select, _) in inner {
-                    select_tables(select, &BTreeSet::new(), catalog, allowed, &mut found);
-                }
+            let (table, exprs) = match plan {
+                Plan::ShowReport(show) => (None, Some(show.filter.iter().collect())),
+                _ => plan.written().unzip(),
+            };
+            found.extend(table.cloned());
+            let mut inner = Vec::new();
+            for expr in exprs.into_iter().flatten() {
+                gather(expr, &mut inner);
+            }
+            for (select, _) in inner {
+                select_tables(select, &BTreeSet::new(), catalog, allowed, &mut found);
             }
         }
     }

@@ -1,16 +1,18 @@
 //! commit: one store held for writing, what a transaction stages on it, and the one commit
 //! function every write goes through, with the triggers it fires on the way.
 
+mod disk_control;
 mod observers;
 mod open;
 mod plugin;
 mod triggers;
 mod turn;
+pub use crate::events::CommitEvent;
+pub use observers::SubscriptionMetrics;
 pub(crate) use observers::active;
-pub use observers::{CommitEvent, SubscriptionMetrics};
 pub use triggers::InSave;
 pub(crate) use triggers::{Triggers, fire, running, running_here, with_bound};
-pub(crate) use turn::{Draft, Turn};
+pub(crate) use turn::{CommitKind, Draft, Turn};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use std::cell::RefCell;
@@ -28,11 +30,12 @@ use crate::sql::{self, Effect, Plan};
 use crate::stage;
 use crate::store::{ChangeSet, Create, Read, Store, View, WrapStorage};
 use crate::system::{self, Clock, locked};
+pub use crate::types::CommitSource;
 use crate::types::{
     Ceiling, Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value,
 };
 use crate::vector::{self, Tally};
-pub use plugin::{CommitSource, CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
+pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
 /// The ceiling a declared memory limit puts in force for a writer; the file's bytes are read
 /// for the default alone, which they size.
@@ -233,6 +236,9 @@ pub(crate) struct Open {
     pub(crate) newest: Mutex<Core>,
     /// The highest number a transaction was given or a commit carries.
     numbered: Mutex<u64>,
+    /// The pages the store's own refusal for room showed a write may take past `ROOM_PAGES`,
+    /// kept for the open until no saved event is left.
+    owed: std::sync::atomic::AtomicU64,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
@@ -285,6 +291,12 @@ impl Staged {
             number: self.number,
         }
     }
+
+    /// Lets a refused write go: its storage transaction, its memory and its changes. Answers
+    /// the two things its refusal still needs, the pages it missed and its firings.
+    fn release(self) -> (u64, crate::events::AuditQueue) {
+        (self.changes.missing_pages, self.audit)
+    }
 }
 
 /// What one transaction has staged.
@@ -298,9 +310,8 @@ pub(crate) struct Staged {
     /// The tables as the transaction sees them: those of the moment it began at and those it
     /// has declared since.
     pub(crate) catalog: Arc<Catalog>,
-    /// The declarations it ran, in order, each with the time it read, for a commit that has
-    /// to run them again.
-    pub(crate) declared: Vec<(Plan, Box<str>, Lease, i64)>,
+    /// The declarations it ran, in order, for a commit that has to run them again.
+    pub(crate) declared: Vec<Declaration>,
     /// The vector partitions its statements have made and emptied, for the limit a statement
     /// is refused by. The commit function does not read it: it counts again.
     pub(crate) partitions: Tally,
@@ -313,6 +324,23 @@ pub(crate) struct Staged {
     pub(crate) counted: u64,
     /// The memory limit a `SET MEMORY_LIMIT` resolved and checked, put in force once committed.
     pub(crate) memory_limit: Option<Ceiling>,
+    /// The higher disk limit a `SET DISK_LIMIT` raises to, in force for its own commit.
+    pub(crate) raise: Option<Ceiling>,
+}
+
+/// One declaration a transaction ran. It is kept so that a commit another commit overtook can
+/// run it again over the newest catalog, and so that the commit can save its event.
+pub(crate) struct Declaration {
+    pub(crate) plan: Plan,
+    /// The statement's text, which its saved event keeps.
+    pub(crate) text: Box<str>,
+    /// The memory parsing the statement took, held while the declaration is kept.
+    pub(crate) _parsing: Lease,
+    /// The time the declaration read, read again when it runs again.
+    pub(crate) now: i64,
+    /// Whether its last run changed the catalog. One that changed nothing, such as `CREATE
+    /// TABLE IF NOT EXISTS` on a table that exists, saves no event.
+    pub(crate) changed: bool,
 }
 
 /// A matching committed view and catalog. Writers publish it under their commit lock;
@@ -510,6 +538,7 @@ impl Open {
             signal: Arc::new(system::Signal::default()),
             maintenance: options.maintenance,
             numbered: Mutex::new(newest.commit.0),
+            owed: Default::default(),
             cancelled: Default::default(),
             transactions: Arc::default(),
             started_under: ceiling,

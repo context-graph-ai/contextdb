@@ -447,9 +447,8 @@ impl Database {
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
-        self.opened()?
-            .set(MemoryLimit, Declared::from(limit.into()), false)
-            .map(drop)
+        let (open, limit) = (self.opened()?, Declared::from(limit.into()));
+        open.set(MemoryLimit, limit, false).map(drop)
     }
 
     /// Changes the store's disk limit, the most its files may hold together: `data` and the
@@ -457,17 +456,22 @@ impl Database {
     ///
     /// Pass a size in bytes (a `u64`), a [`crate::DiskLimit::Bytes`], or
     /// [`crate::DiskLimit::Unlimited`]. The new limit is saved inside the store by a commit, and
-    /// every later open of the store uses it. A higher limit is in force for that commit, so
-    /// raising the limit of a store full at the old one succeeds without deleting anything; if
-    /// the commit fails, the old limit stays in force. A lower limit takes effect only once
-    /// its commit, made under the limit in force, succeeds. A limit smaller than the file's current size is
-    /// accepted: the file keeps its size and does not grow. A growth refused at the limit leaves
-    /// the handle usable. `Bytes(u64::MAX)` and `Bytes(u64::MAX - 1)` are refused, and the limit
-    /// stays what it was.
+    /// every later open of the store uses it.
+    ///
+    /// A higher limit is in force for its own commit, so raising the limit of a store full at
+    /// the old one succeeds without deleting a row. If the commit fails, the old limit stays in
+    /// force. Once committed, the raise retires the saved events past their size limit, which
+    /// a full store could not retire before. If that retirement fails, the raise stays
+    /// committed, the failure is returned, and the next write retires those events.
+    ///
+    /// A lower limit takes effect only once its commit, made under the limit in force,
+    /// succeeds. A limit smaller than the file's current size is accepted: the file keeps its
+    /// size and does not grow. A growth refused at the limit leaves the handle usable.
+    /// `Bytes(u64::MAX)` and `Bytes(u64::MAX - 1)` are refused, and the limit stays what it
+    /// was.
     pub fn set_disk_limit(&self, limit: impl Into<crate::types::DiskLimit>) -> Result<()> {
-        self.opened()?
-            .set(DiskLimit, Declared::from(limit.into()), false)
-            .map(drop)
+        let (open, limit) = (self.opened()?, Declared::from(limit.into()));
+        open.set(DiskLimit, limit, false).map(drop)
     }
 
     /// Checks one committed store without changing it, returning content bytes by table.
@@ -760,12 +764,15 @@ impl<A> Database<A> {
         let open = self.opened()?;
         let generation = open.cancelled.load(Relaxed);
         let mut seen = None;
-        let result = open.observed(sql, || {
+        let attempt = || {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
             if matches!(plan.effect(), Effect::Declares) {
                 open.host(|plugin| plugin.on_ddl(sql))?;
             }
             if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
+                // Check authority before taking a writing turn so a denied statement cannot
+                // trigger event retirement.
+                crate::query::admin(&self.inner.reader, plan.admin_only())?;
                 // Taken before the statement reads anything, so no other commit can overtake it.
                 let purge = matches!(plan, Plan::Purge(_));
                 if purge && crate::events::in_sink_call() {
@@ -783,7 +790,7 @@ impl<A> Database<A> {
                     Plan::Delete(delete) => Some((std::slice::from_ref(delete), Erasure::Delete)),
                     _ => None,
                 };
-                let result = if let Some((selections, mode)) = selection {
+                let staging = if let Some((selections, mode)) = selection {
                     parse.grow(sql::planning(sql))?;
                     quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                     let now = system::now_millis(&*open.clock);
@@ -800,12 +807,20 @@ impl<A> Database<A> {
                         let read = staged.changes.rows_read.get();
                         *staged.work().counted = read;
                         (result, read)
-                    })?
+                    })
                 } else {
-                    staged.run(plan, (sql, parse, form), params, generation)?
+                    staged.run(plan, (sql, parse, form), params, generation)
+                };
+                // A part refused for room owes its room once the change set is dropped, while
+                // keeping the writer turn so no other writer can intervene before reclamation.
+                let result = match staging {
+                    Err(error) if staged.changes.missing_pages > 0 => {
+                        return Err(staged.reclaim_refusal(error)?);
+                    }
+                    staging => staging?,
                 };
                 let quota = staged.quota.clone();
-                staged.commit()?;
+                staged.commit(crate::commit::CommitKind::User)?;
                 Ok(result.measured(&quota, &self.inner.reader))
             } else {
                 // A statement that stages nothing has nothing to commit. A read is checked
@@ -822,7 +837,8 @@ impl<A> Database<A> {
                     generation,
                 )
             }
-        });
+        };
+        let result = open.observed(sql, attempt);
         query::handed(result, seen.as_ref())
     }
 

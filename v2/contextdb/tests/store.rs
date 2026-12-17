@@ -451,7 +451,7 @@ fn the_thread_count_follows_open_handles_only() {
         Arc::strong_count(&clock) > 2,
         "the handle and its worker hold the clock"
     );
-    // An import and an append leave the threads as they were (intent:55-59, design 8.3).
+    // An import and an append leave the threads as they were.
     support::declare(&db);
     let census = support::threads();
     support::insert_together(&db, 1..=1000);
@@ -571,7 +571,7 @@ impl contextdb::DatabasePlugin for Hooks {
     }
 }
 
-/// Who is told of a failed close (section 7, C2): a holder that is not the last closes nothing
+/// Who is told of a failed close: a holder that is not the last closes nothing
 /// and succeeds; the last holder's close returns the drive's failure, else the close hook's, else
 /// success; and the file is closed whatever failed before it.
 #[test]
@@ -658,7 +658,7 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
     }
 }
 
-/// The handle's rules at open (section 7, C3): a failed `on_open` runs no `on_close`, and
+/// The handle's rules at open: a failed `on_open` runs no `on_close`, and
 /// `on_query` is shown every submitted statement, one that fails to parse included.
 #[test]
 fn a_failed_open_hook_runs_no_close_hook_and_on_query_sees_every_statement() {
@@ -721,7 +721,7 @@ fn an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_caus
     }
 }
 
-/// A growth happens whole or leaves nothing (section 7, C4). A lengthening that fails part way
+/// A growth happens whole or leaves nothing. A lengthening that fails part way
 /// through writing zeros is cut back to the file's old length, and the store stays usable; when
 /// the cut-back fails too, the length is not known and the handle refuses every later call,
 /// a full disk included, which is then not told as one to try again.
@@ -931,4 +931,61 @@ fn a_damaged_format_line_is_refused_as_damage_unless_the_other_line_is_sound() {
         let after = std::fs::read(folder.join("data")).unwrap();
         assert!(after == data, "{name}: data is left as it was");
     }
+}
+
+#[test]
+fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is_the_next() {
+    // The commit number a user sees counts commits of work. With no disk limit, a compaction
+    // step refused while the pages the last commit freed wait is followed by one commit of
+    // nothing so the pass goes on into them; that commit is the tidy-up's, so the number stays
+    // where it was, through a reopen, and the user's next commit is the next number.
+    let folder = support::folder("compaction-keeps-the-number");
+    let db = support::open(&folder);
+    run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let tx = db.transaction().unwrap();
+    for id in 1..=2000 {
+        let row = params! { "id" => id, "body" => "x".repeat(6000) };
+        tx.execute("INSERT INTO notes VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    // A clean close gives back the free pages at the end of the file, so the pages the delete
+    // frees are the only room below the end, and they wait for the next commit.
+    support::close(db);
+    let db = support::open(&folder);
+    run(&db, "DELETE FROM notes WHERE id < 3");
+    let before = support::watermark(&db);
+    for step in 0.. {
+        assert!(step < 64, "the pass ends");
+        let report = db.compact_now().unwrap();
+        assert_eq!(
+            support::watermark(&db),
+            before,
+            "compaction step {step} moved the commit number: {report:?}"
+        );
+        if report.work_remaining == Some(false) {
+            break;
+        }
+    }
+    support::close(db);
+    let db = support::open(&folder);
+    assert_eq!(
+        support::watermark(&db),
+        before,
+        "the reopened store has the commit number of its last commit of work"
+    );
+    run(&db, "INSERT INTO notes VALUES (1, 'again')");
+    let next = support::watermark(&db);
+    assert_eq!(
+        next.get(),
+        before.get() + 1,
+        "the user's next commit is the next number"
+    );
+    support::close(db);
+    let db = support::open(&folder);
+    assert_eq!(support::watermark(&db), next, "and is kept");
+    support::close(db);
 }

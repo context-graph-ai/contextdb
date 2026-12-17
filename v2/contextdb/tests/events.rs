@@ -975,8 +975,13 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         let empty = delivery_queue(&path.join("empty"), 0, 0);
         let before = empty.export_snapshot(path.join("empty-export")).unwrap();
         let after = db.export_snapshot(path.join("clean-export")).unwrap();
+        // Each store's export also copies the events its commits saved, one record each.
+        let saved = |db: &contextdb::Database| {
+            let sql = "SHOW EVENTS LIMIT 100000";
+            support::rows(db, sql).len() as u64
+        };
         assert!(
-            after.records <= before.records + 4,
+            after.records - saved(&db) <= before.records - saved(&empty) + 4,
             "removed delivery left slices"
         );
         open(&path.join("clean-export")).verify().unwrap();
@@ -1179,7 +1184,7 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
         assert!(insert.is_err(), "{outcome}");
         // After the disk refused a sync the commit's outcome is unknown: once reopened the row and
         // its event are both there, delivered once, or both absent.
-        // A close after the drive refused a sync returns that failure (section 7, C2).
+        // A close after the drive refused a sync returns that failure.
         let closed = db.close().map_err(contextdb::CloseError::into_error);
         assert!(
             outcome == "plug-in" && closed.is_ok()

@@ -315,7 +315,7 @@ fn quoted(text: &str) -> String {
 
 /// The name of a table, a column or an index as SQL reads it back: bare when it is one plain
 /// word in lower case, which is how a name without quotes is stored, in double quotes otherwise.
-fn name(name: &str) -> String {
+pub(crate) fn name(name: &str) -> String {
     word(name, !name.contains(|c: char| c.is_ascii_uppercase()))
 }
 
