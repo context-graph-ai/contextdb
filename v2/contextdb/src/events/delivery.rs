@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::ops::Bound::{Excluded, Included};
 
 type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
-/// A connected sink's reader, code and charge, and the generation its connection names.
+/// A connected sink's reader, code, registration charge, and generation.
 type SinkEntry = Arc<(Reader, Box<Handler>, Lease, u64)>;
 /// Each sink's counters, with the count of its uncertain pending deliveries beside them.
 type Metrics = BTreeMap<String, (SinkMetrics, u64)>;
@@ -39,14 +39,21 @@ impl Deliveries {
                 sink_name: name.into(),
             });
         }
-        if matches!((&reader.principal, &principal), (Some(a), Some(b)) if **a != *b) {
+        // A handle that declared a principal delivers as it, and may not ask for anyone else.
+        // Any principal the sink retains (supplied here or inherited from a scoped handle) is
+        // charged to this sink's registration lease.
+        if matches!((&reader.principal, &principal), (Some(held), Some(asked)) if **held != *asked)
+        {
             return Err(Error::SinkPrincipalMismatch);
         }
-        let principal = reader.principal.clone().or_else(|| principal.map(Arc::new));
-        let bytes = name.len() + size_of::<F>() + 256;
-        let held = quota.lease(bytes as u64, "sink registration")?;
         let mut reader = reader.clone();
-        reader.principal = principal;
+        reader.principal = reader.principal.or_else(|| principal.map(Arc::new));
+        let principal_bytes = reader
+            .principal
+            .as_deref()
+            .map_or(0, Principal::shared_bytes);
+        let bytes = (name.len() + size_of::<F>() + 256) as u64 + principal_bytes;
+        let held = quota.lease(bytes, "sink registration")?;
         let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let entry: SinkEntry = Arc::new((reader, Box::new(deliver), held, generation));
         locked(&self.callbacks).insert(name.into(), entry);

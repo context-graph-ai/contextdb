@@ -4,7 +4,7 @@
 
 mod support;
 
-use contextdb::{Error, Principal, Value, params};
+use contextdb::{Error, Value, params};
 
 use support::{acl, context, context_set, label_set};
 
@@ -59,7 +59,7 @@ fn a_narrowed_reader_naming_a_hidden_row_by_its_key_is_refused_by_the_rule_that_
     .expect("grant access id 1");
 
     let (contexts, labels) = (context_set(&[1]), label_set(&["public"]));
-    let agent = Principal::Agent("a".to_owned());
+    let agent = support::agent("a");
     let in_one = db.scoped_with_constraints(Some(contexts), None, None);
     let public = db.scoped_with_constraints(None, Some(labels), None);
     let granted = db.scoped_with_constraints(None, None, Some(agent));

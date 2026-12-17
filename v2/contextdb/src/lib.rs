@@ -42,12 +42,12 @@ pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
 pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
-    Error, EventTypeDecl, EventTypeTrigger, FormatRefusal, History, IndexDecl, KeptCounts,
+    Error, EventTypeDecl, EventTypeTrigger, FormatRefusal, History, IndexDecl, Issued, KeptCounts,
     MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn,
     ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkType, SortDirection, StateMachine, StoreFormat,
-    SyncDirection, TableMeta, TriggerContext, TriggerDecl, TriggerEvent, TxId, Uuid, Value,
-    VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue,
-    VectorSearchMode,
+    Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl, TriggerEvent, TxId, Uuid,
+    Value, VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue,
+    VectorPolicyDeclarationIssue, VectorSearchMode,
 };
 
 /// The JSON package whose `Value` a [`Value::Json`] holds, so a host needs no copy of its own.

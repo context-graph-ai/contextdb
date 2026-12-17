@@ -1240,3 +1240,111 @@ fn hidden_events_wait_while_later_visible_events_are_delivered_first() {
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     assert_eq!(ids(&whole), [Value::Int64(1), Value::Int64(2)]);
 }
+
+#[test]
+fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
+    let folder = folder("sink-principal-grants");
+    let db = open(&folder);
+    run(
+        &db,
+        "CREATE TABLE acl_grants (id INTEGER PRIMARY KEY, principal_kind TEXT, \
+         principal_id TEXT, acl_id UUID)",
+    );
+    run(
+        &db,
+        "CREATE TABLE notices (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES acl_grants(acl_id))",
+    );
+    let grant = "INSERT INTO acl_grants VALUES (1, 'Agent', 'a', $acl)";
+    db.execute(grant, &params! { "acl" => acl(1) })
+        .expect("grant access id 1");
+    run(&db, "CREATE EVENT TYPE added WHEN INSERT ON notices");
+    run(&db, "CREATE SINK outgoing TYPE callback");
+    run(&db, "CREATE ROUTE notify EVENT added TO outgoing");
+    // A handle that names someone connects as itself, and never as anyone else.
+    let as_a = named(&db, agent("a"));
+    let refused = as_a.connect_sink("outgoing", Some(agent("b")), |_| Ok(()));
+    assert!(refused.is_err_and(|error| matches!(error, Error::SinkPrincipalMismatch)));
+    let _as_itself = as_a
+        .connect_sink("outgoing", Some(agent("a")), |_| Ok(()))
+        .expect("the handle's own principal");
+    // The full handle's sink, connected as agent `a`, is delivered only the row `a` holds a
+    // grant for, although the full handle itself sees both.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let into = delivered.clone();
+    let _connected = db
+        .connect_sink("outgoing", Some(agent("a")), move |event| {
+            into.lock().unwrap().push(event.row_values["id"].clone());
+            Ok(())
+        })
+        .expect("connect the sink as agent a");
+    for n in [1_u128, 2] {
+        let id = i64::try_from(n).expect("small");
+        let insert = "INSERT INTO notices VALUES ($id, $acl)";
+        db.execute(insert, &params! { "id" => id, "acl" => acl(n) })
+            .expect("a notice");
+    }
+    db.run_maintenance_cycle().expect("a maintenance cycle");
+    assert_eq!(*delivered.lock().unwrap(), [Value::Int64(1)]);
+    // Connected as the host, declared, the sink holds no grants and is delivered nothing.
+    let as_host = Arc::new(Mutex::new(Vec::new()));
+    let into = as_host.clone();
+    let _connected = db
+        .connect_sink("outgoing", Some(contextdb::Principal::HOST), move |event| {
+            into.lock().unwrap().push(event.row_values["id"].clone());
+            Ok(())
+        })
+        .expect("connect the sink as the host");
+    let insert = "INSERT INTO notices VALUES (3, $acl)";
+    db.execute(insert, &params! { "acl" => acl(1) })
+        .expect("a notice");
+    db.run_maintenance_cycle().expect("a maintenance cycle");
+    assert!(as_host.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
+    use contextdb::{Principal, Subject};
+    let db = open(&folder("sink-principal-charged"));
+    run(&db, "CREATE SINK outgoing TYPE callback");
+    let room = 1 << 20;
+    db.set_memory_limit(db.memory_used().expect("memory used") + room)
+        .expect("a tight memory limit");
+    let long = "n".repeat(2 << 20);
+    let actor = Subject::agent(long.clone()).expect("named");
+    let large = Principal::delegated(actor, Subject::human(long).expect("named"));
+    let refused = db.connect_sink("outgoing", Some(large.clone()), |_| Ok(()));
+    assert!(
+        refused.is_err_and(|error| matches!(error, Error::MemoryLimitExceeded { .. })),
+        "4 MiB of names does not fit in 1 MiB of room"
+    );
+    let scoped = db.scoped_with_constraints(None, None, Some(large));
+    let refused_inherited = scoped.connect_sink("outgoing", None, |_| Ok(()));
+    assert!(
+        refused_inherited.is_err_and(|error| matches!(error, Error::MemoryLimitExceeded { .. })),
+        "4 MiB of inherited principal names does not fit in 1 MiB of room"
+    );
+    run(&db, "CREATE SINK second TYPE callback");
+    let small = Principal::agent("a").expect("named");
+    let _connected = db
+        .connect_sink("outgoing", Some(small), |_| Ok(()))
+        .expect("a small principal fits");
+    // An explicitly supplied `Principal::HOST` also allocates its own `Arc<Principal>`, so it is
+    // charged on registration and released when disconnected.
+    let before_host = db.memory_used().expect("memory used");
+    let as_none = db
+        .connect_sink("second", None, |_| Ok(()))
+        .expect("connect with no principal");
+    let none_charge = db.memory_used().expect("memory used") - before_host;
+    as_none.disconnect();
+    assert_eq!(db.memory_used().expect("memory used"), before_host);
+    let as_host = db
+        .connect_sink("second", Some(Principal::HOST), |_| Ok(()))
+        .expect("connect with explicit Host principal");
+    let host_charge = db.memory_used().expect("memory used") - before_host;
+    assert!(
+        host_charge > none_charge,
+        "explicit Host retains an Arc<Principal> and charges more than None ({host_charge} vs {none_charge})"
+    );
+    as_host.disconnect();
+    assert_eq!(db.memory_used().expect("memory used"), before_host);
+}

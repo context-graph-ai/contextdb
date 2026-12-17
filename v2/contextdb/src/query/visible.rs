@@ -11,11 +11,15 @@ use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
 use crate::sql::ast::{BinOp, ColumnRef};
 use crate::store::Read;
-use crate::types::{ContextId, Error, Principal, Result, ScopeLabel, Uuid, Value};
+use crate::types::{
+    AGENT, ContextId, Error, HUMAN, Principal, Result, ScopeLabel, Subject, Uuid, Value,
+};
 
 /// Who is asking. Each rule a reader declares narrows what it is shown; `None` declares
-/// nothing for that rule. Administrative authority is its own bit, never read from the rules:
-/// a narrowed handle that declares none of them still sees every row and is no administrator.
+/// nothing for that rule. A reader with no principal acts as [`Principal::HOST`]; one that
+/// declares a principal, even the host, is held to that principal's grants. Administrative
+/// authority is its own bit, never read from the rules: a narrowed handle that declares none
+/// of them still sees every row and is no administrator.
 #[derive(Clone)]
 pub(crate) struct Reader {
     pub contexts: Option<Arc<BTreeSet<ContextId>>>,
@@ -84,15 +88,22 @@ impl<'a> Visible<'a> {
     ) -> Result<Visible<'a>> {
         let cover = lease.peak_lease();
         let mut acl = None;
-        // A reader that declares no rule sees every row, administrator or not.
+        // A reader that declares no rule and no principal sees every row, administrator or not.
         let declares = reader.contexts.is_some() || reader.scope_labels.is_some();
         if let Some((column, from, access)) = &table.rules.acl
             && (declares || reader.principal.is_some())
         {
-            let (kind, name) = match reader.principal.as_deref() {
-                Some(Principal::Agent(name)) => ("Agent", name.as_str()),
-                Some(Principal::Human(name)) => ("Human", name.as_str()),
-                Some(Principal::System) | None => {
+            // Grants are held by agents and people, by name: no principal, the host, the engine
+            // and any other issuer's principal hold none.
+            let actor = reader.principal.as_deref().map(Principal::actor);
+            let (kind, name) = match actor {
+                Some(Subject::Id(issued)) if issued.issuer() == AGENT => {
+                    ("Agent", issued.subject())
+                }
+                Some(Subject::Id(issued)) if issued.issuer() == HUMAN => {
+                    ("Human", issued.subject())
+                }
+                None | Some(Subject::Host | Subject::System | Subject::Id(_)) => {
                     return Err(Error::PrincipalRequired {
                         table: table.name.clone(),
                     });

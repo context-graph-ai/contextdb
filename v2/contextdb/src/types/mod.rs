@@ -228,6 +228,9 @@ pub use format::{FormatRefusal, StoreFormat};
 mod limit;
 pub(crate) use limit::{Ceiling, GIB, KIB, MIB};
 pub use limit::{DiskLimit, MemoryLimit};
+mod principal;
+pub(crate) use principal::{AGENT, HUMAN};
+pub use principal::{Issued, Principal, Subject};
 
 #[cfg(test)]
 mod tests;
@@ -792,17 +795,6 @@ impl ScopeLabel {
     pub fn new(label: impl Into<String>) -> ScopeLabel {
         ScopeLabel(label.into())
     }
-}
-
-/// Who a handle acts for, as a table's access-control grants name them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Principal {
-    /// The system itself.
-    System,
-    /// An agent, by name.
-    Agent(String),
-    /// A person, by name.
-    Human(String),
 }
 
 /// One durable action, delivered only after its rows have committed.

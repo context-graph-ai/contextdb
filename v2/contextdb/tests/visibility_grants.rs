@@ -15,7 +15,7 @@ use support::{Run, acl, context, context_set, label_set};
 
 /// A handle that names this agent and nothing else.
 fn agent(db: &Database, name: &str) -> ScopedDatabase {
-    db.scoped_with_constraints(None, None, Some(Principal::Agent(name.to_owned())))
+    db.scoped_with_constraints(None, None, Some(support::agent(name)))
 }
 
 // ---- what a statement answered ----
@@ -103,7 +103,7 @@ fn grant(db: &Database, table: &str, id: i64, name: &str, n: u128, more: &[(&str
 fn a_grant_row_the_reader_may_not_see_gives_no_access() {
     let folder = support::folder("grants-hidden-grant-row");
     let db = support::open(&folder);
-    let a = Some(Principal::Agent("a".to_owned()));
+    let a = Some(support::agent("a"));
 
     // Hidden by its Context: the grant of access id 2 is in a Context the reader is not in.
     declare_grants(&db, "placed_grants", ", context_id UUID CONTEXT_ID");
@@ -274,4 +274,16 @@ fn a_closed_store_is_read_as_its_owner_with_no_row_narrowing() {
             "{table}: a closed store read with no principal returns every row, with or without an ACL column"
         );
     }
+    // A read session that declares a principal, even the host, is held to its grants: the host
+    // holds none, so the guarded table is refused and the plain one is read.
+    let mut options = contextdb::ReadSessionOptions::default();
+    options.principal = Some(Principal::HOST);
+    let as_host = contextdb::ReadSession::open_with_options(&folder, options)
+        .expect("a closed store opens for reading");
+    let refused = support::refusal(&as_host, "SELECT id FROM closed_guarded");
+    assert!(
+        matches!(refused, Error::PrincipalRequired { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(seen(&as_host, "closed_plain"), [1, 2, 3]);
 }

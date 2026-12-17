@@ -642,7 +642,9 @@ after reopen. The two reports and the two subscription calls are the full handle
 A handle made with `Database::scoped_with_constraints(contexts, scope_labels, principal)` (or
 `scoped_with_contexts(contexts)`) shares the open store and sees, and may write, only the rows
 those three allow; `None` declares nothing for that rule; labels are built with
-`ScopeLabel::new("a")`. Such a handle is a `ScopedDatabase`, which is never
+`ScopeLabel::new("a")`. A principal is who the handle acts as, such as `Principal::agent("ann")`
+or `Principal::human("bob")`, each returning `Err(Error::PrincipalEmpty)` for an empty name; a
+handle with no declared principal (`None`) acts as `Principal::HOST`. Such a handle is a `ScopedDatabase`, which is never
 administrative: only the full handle `Database::open` gives may run `CREATE`, `ALTER`, `DROP`,
 `SET MEMORY_LIMIT` and the two `SHOW VECTOR_*` statements, and only it has the store's control
 calls, such as `set_memory_limit` and `run_maintenance_cycle`. `scoped_with_constraints(None,
@@ -660,11 +662,13 @@ A table opts in by declaring a column:
   and a label the handle holds; it hides no row. `SCOPE_LABEL_READ ('a') WRITE ('a', 'b')` hides
   rows as well: a handle that holds labels reads the rows whose label is on the read list and
   one it holds, and a row with no label is hidden from it; it writes under the write list.
-- `ACL REFERENCES grants(acl_id)` on a `UUID` column: a row is shown to a principal that holds a
-  grant for its `acl_id`. A grant is a row of the table `grants`, with `principal_kind` (`Agent`
-  or `Human`), `principal_id` and `acl_id`; the grant row has to be visible to the handle too. A
-  narrowed handle that names no principal, or `Principal::System`, is refused such a table
-  (`PrincipalRequired`).
+- `ACL REFERENCES grants(acl_id)` on a `UUID` column: a row is shown to an agent or a person that
+  holds a grant for its `acl_id`. A grant is a row of the table `grants`, with `principal_kind`
+  (`Agent` or `Human`), `principal_id` (the name) and `acl_id`; the grant row has to be visible
+  to the handle too. Omitting the principal (`None`) with no Contexts or labels skips grants;
+  passing `Some(Principal::HOST)` explicitly declares the host (which holds no grants) and is
+  refused (`PrincipalRequired`), as is a handle that declares Contexts or labels with no
+  principal, or acts as any issuer other than `agent` and `human`.
 
 What a narrowed handle gets:
 
@@ -739,7 +743,7 @@ fn main() -> contextdb::Result<()> {
     let agent = db.scoped_with_constraints(
         Some(contexts),
         None,
-        Some(Principal::Agent("reader".to_owned())),
+        Some(Principal::agent("reader")?),
     );
     let list = agent.execute("SELECT id FROM reports", &params! {})?;
     println!("a list read: {} row", list.rows().len());

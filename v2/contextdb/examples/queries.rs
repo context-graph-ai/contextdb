@@ -736,7 +736,7 @@ fn grants(folder: &Path) -> Fallible<()> {
     let narrowed = db.scoped_with_constraints(
         Some(BTreeSet::from([ContextId::new(context)])),
         None,
-        Some(Principal::Agent("a".to_owned())),
+        Some(Principal::agent("a")?),
     );
     let read = "SELECT id, body FROM guarded WHERE context_id = $c";
     let asked = vec![params! { "c" => context }; 20];

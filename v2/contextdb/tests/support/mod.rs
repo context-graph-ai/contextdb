@@ -502,17 +502,17 @@ pub fn with_labels<A>(db: &Database<A>, names: &[&str]) -> ScopedDatabase {
     db.scoped_with_constraints(None, Some(label_set(names)), None)
 }
 
-/// A handle that names this principal and nothing else.
+/// A handle that acts as this principal and declares nothing else.
 pub fn named<A>(db: &Database<A>, principal: Principal) -> ScopedDatabase {
     db.scoped_with_constraints(None, None, Some(principal))
 }
 
 pub fn agent(name: &str) -> Principal {
-    Principal::Agent(name.to_owned())
+    Principal::agent(name).expect("a named agent")
 }
 
 pub fn human(name: &str) -> Principal {
-    Principal::Human(name.to_owned())
+    Principal::human(name).expect("a named person")
 }
 
 /// The documented grant table.

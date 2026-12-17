@@ -24,6 +24,10 @@ pub enum Error {
     SinkNotDeclared { sink_name: String },
     /// A principal-scoped handle cannot register another principal.
     SinkPrincipalMismatch,
+    /// A principal was asked for with an empty issuer or subject, which names no one. Returned
+    /// by [`crate::Subject::id`], [`crate::Principal::agent`] and their kind, before any handle,
+    /// reader or sink can be given it.
+    PrincipalEmpty,
     /// The stored trigger or schedule `declaration` has no code named `code` in this open: an
     /// open that gave none of a saved one's code, a `CREATE TRIGGER` or `CREATE SCHEDULE` whose
     /// code was not given at open, or, opened with `DatabaseOpenOptions::without_code`, a write
@@ -405,6 +409,11 @@ impl fmt::Display for Error {
             Error::ParseError(detail) => write!(f, "parse error: {detail}"),
             Error::MaintenanceFailed { reason } => write!(f, "maintenance failed: {reason}"),
             Error::SinkNotDeclared { sink_name } => write!(f, "sink not declared: {sink_name}; declare it with CREATE SINK"),
+            Error::PrincipalEmpty => write!(
+                f,
+                "a principal needs an issuer and a subject that are not empty: an empty one names \
+                 no one"
+            ),
             Error::SinkPrincipalMismatch => write!(
                 f,
                 "principal-scoped handles cannot register sinks for another principal"

@@ -74,7 +74,8 @@ pub struct ReadSessionOptions {
     pub contexts: Option<BTreeSet<ContextId>>,
     /// Admitted scope labels; None is unconstrained, Some(empty) admits none.
     pub scope_labels: Option<BTreeSet<ScopeLabel>>,
-    /// Principal whose grants this session uses; None declares no principal.
+    /// Who the session reads as, whose grants it uses; None declares no principal. A declared
+    /// principal, the host included, is held to its grants.
     pub principal: Option<Principal>,
     /// Clock for NOW() and active-time admission; None uses the machine clock. An idle cursor
     /// is let go by the writer's clock.

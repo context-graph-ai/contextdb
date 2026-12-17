@@ -9,11 +9,13 @@ use crate::types::{ContextId, Principal, ScopeLabel};
 
 impl<A> Database<A> {
     /// A handle over the same open store that is shown, and may write, only the rows these
-    /// Contexts, scope labels and principal may. `None` declares nothing for that rule. The new
-    /// handle is never administrative, whatever it declares.
+    /// Contexts, scope labels and principal may. `None` declares nothing for that rule; a
+    /// handle that declares no principal acts as [`Principal::HOST`], and one that declares a
+    /// principal, the host included, is held to that principal's grants. The new handle is
+    /// never administrative, whatever it declares.
     ///
     /// The new handle never has more than this one: of Contexts and of scope labels it keeps
-    /// those that both name, and a principal this handle has is kept whatever is asked. It
+    /// those that both name, and a principal this handle declared is kept whatever is asked. It
     /// holds the store open like the handle it was made from, so the store is let go when each
     /// of them is closed or dropped.
     pub fn scoped_with_constraints(

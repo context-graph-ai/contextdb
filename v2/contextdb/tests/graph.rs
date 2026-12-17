@@ -496,7 +496,7 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
     edge(&db, 1, 11, 12, 1);
     edge(&db, 2, 11, 13, 1);
     edge(&db, 3, 12, 13, 1);
-    let ann = db.scoped_with_constraints(None, None, Some(Principal::Agent("ann".to_owned())));
+    let ann = db.scoped_with_constraints(None, None, Some(support::agent("ann")));
     match ann.execute(&from(12, "(a)-[:E]->(b)"), &params! {}) {
         Err(Error::AclDenied { .. }) => {}
         other => panic!("a pattern pinned to a node with no grant got {other:?}"),
@@ -591,7 +591,7 @@ fn a_pattern_that_meets_a_row_needing_a_grant_is_refused_unless_another_rule_hid
         edge(&db, id as i64 + 1, a, b, 1);
     }
     let narrowed = in_contexts(&db, &[1]);
-    let system = db.scoped_with_constraints(None, None, Some(Principal::System));
+    let system = db.scoped_with_constraints(None, None, Some(Principal::HOST));
     let required = |table: &str| Error::PrincipalRequired {
         table: table.to_owned(),
     };

@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::HashMap;
 
-use contextdb::{Database, Error, Principal, ScopedDatabase, Uuid, Value, params};
+use contextdb::{Database, Error, Principal, ScopedDatabase, Subject, Uuid, Value, params};
 
 use support::{GRANTS, Run, acl, agent, context, context_set, grant, human, ids, in_contexts};
 use support::{label_set, named, with_labels};
@@ -263,10 +263,14 @@ fn a_narrowed_handle_with_no_principal_that_holds_grants_is_refused_an_access_co
             "a Context and a label",
             db.scoped_with_constraints(Some(context_set(&[1])), Some(label_set(&["public"])), None),
         ),
-        ("the system principal", named(&db, Principal::System)),
         (
-            "a Context and the system principal",
-            db.scoped_with_constraints(Some(context_set(&[1])), None, Some(Principal::System)),
+            "a principal no access list grants to",
+            named(&db, from_iroh()),
+        ),
+        ("the host, declared", named(&db, Principal::HOST)),
+        (
+            "a Context and the host, declared",
+            db.scoped_with_constraints(Some(context_set(&[1])), None, Some(Principal::HOST)),
         ),
     ];
     let new_note = "INSERT INTO notes (id, context_id, acl_id, payload) \
@@ -340,7 +344,7 @@ fn a_table_is_narrowed_only_by_what_it_declares() {
     let others = [
         ("a label", with_labels(&db, &["public"])),
         ("a principal", named(&db, agent("report-reader"))),
-        ("the system principal", named(&db, Principal::System)),
+        ("the host, declared", named(&db, Principal::HOST)),
     ];
 
     // A table that declares no Context column, no label and no access column is read whole by
@@ -388,7 +392,7 @@ fn a_table_is_narrowed_only_by_what_it_declares() {
         );
     }
     let principal_in_context =
-        db.scoped_with_constraints(Some(context_set(&[2])), None, Some(Principal::System));
+        db.scoped_with_constraints(Some(context_set(&[2])), None, Some(Principal::HOST));
     assert_eq!(
         ids(&principal_in_context, "SELECT id FROM scoped ORDER BY id"),
         [2, 4]
@@ -1810,4 +1814,24 @@ fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it(
         [1],
         "the reader's own row still serves"
     );
+}
+
+#[test]
+fn an_empty_name_is_refused_before_any_handle_can_be_given_it() {
+    // A name read at run time that turns out empty is an error the caller must handle; it
+    // never becomes "no principal", which a handle that declares nothing else would read as
+    // every row.
+    let read_at_run_time = String::new();
+    for refused in [
+        Principal::agent(read_at_run_time.clone()),
+        Principal::human(read_at_run_time),
+    ] {
+        assert!(matches!(refused, Err(Error::PrincipalEmpty)), "{refused:?}");
+    }
+}
+
+/// A principal whose issuer is neither `agent` nor `human`, which no grant row can name.
+fn from_iroh() -> Principal {
+    let subject = Subject::id("iroh".to_owned(), "node-1".to_owned());
+    Principal::of(subject.expect("a named subject"))
 }
