@@ -2,7 +2,8 @@
 //! what a DROP may not take from under them, and whether the row a route supplies is the row its
 //! sink's function reads.
 
-use super::{Catalog, RowRead, check};
+use super::{Catalog, Function, RowRead, check};
+use crate::memory::Quota;
 use crate::sql::Plan;
 use crate::sql::ast::NamedDeclaration;
 use crate::types::{Error, EventSource, EventTypeDecl, Kind, Result, ScheduleKind};
@@ -47,7 +48,7 @@ pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
 pub(crate) fn check_stored(catalog: &Catalog) -> Result<()> {
     for (declared, _) in catalog.named_values() {
         check_targets(declared, catalog)?;
-        check_pairing(declared, catalog)?;
+        check_pairing(declared, catalog, None)?;
     }
     Ok(())
 }
@@ -116,13 +117,20 @@ fn runs_tx(schedule: &str) -> Error {
 
 /// Rejects a standalone statement that would leave an invalid binding.
 /// Checks route source, table, schedule, predicate, endpoint and compatibility
-/// between the function and its row reads against the supplied catalog.
-pub(crate) fn check_statement_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
+/// between the function and its row reads against the supplied catalog. A declared function is
+/// planned for its reads, charged to `quota` while it is checked.
+pub(crate) fn check_statement_dependencies(
+    plan: &Plan,
+    catalog: &Catalog,
+    quota: &Quota,
+) -> Result<()> {
     check_dependencies(plan, catalog)?;
     match plan {
-        // A function's reads are known once it is planned, at its declaration.
-        Plan::DeclareNamed(NamedDeclaration::Function(_), _) => Ok(()),
-        Plan::DeclareNamed(decl, _) => check_pairing(decl, catalog),
+        Plan::DeclareNamed(decl @ NamedDeclaration::Function(declared), _) => {
+            let (function, _held) = Function::planned(declared, quota)?;
+            check_pairing(decl, catalog, Some((&declared.name, &function.reads)))
+        }
+        Plan::DeclareNamed(decl, _) => check_pairing(decl, catalog, None),
         _ => Ok(()),
     }
 }
@@ -136,14 +144,19 @@ pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
     };
     let (kind, name) = decl.identity();
     match catalog.named_entry(&(kind, name.to_owned())) {
-        Some((current, _)) => check_pairing(current, catalog),
+        Some((current, _)) => check_pairing(current, catalog, None),
         None => Ok(()),
     }
 }
 
 /// Checks the triggers and routes `decl` touches, with `decl` read in place of the catalog's
-/// declaration of its name.
-fn check_pairing(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
+/// declaration of its name, and `planned`, a function's name and reads, in place of the
+/// catalog's function of that name.
+fn check_pairing(
+    decl: &NamedDeclaration,
+    catalog: &Catalog,
+    planned: Option<(&str, &RowRead)>,
+) -> Result<()> {
     use NamedDeclaration::*;
     let identity = decl.identity();
     let named = |kind, name: &str| match identity == (kind, name) {
@@ -153,10 +166,18 @@ fn check_pairing(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
             .map(|(d, _)| d),
     };
     // The function named and the table whose row it reads, when it reads one.
-    fn reads<'a>(catalog: &'a Catalog, function: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    fn reads<'a>(
+        catalog: &'a Catalog,
+        planned: Option<(&'a str, &'a RowRead)>,
+        function: Option<&'a str>,
+    ) -> Option<(&'a str, &'a str)> {
         let function = function?;
-        match catalog.function(function).map(|f| &f.reads) {
-            Some(RowRead::Columns { table, .. }) => Some((function, table)),
+        let read = match planned {
+            Some((name, read)) if name == function => Some(read),
+            _ => catalog.function(function).map(|f| &f.reads),
+        };
+        match read {
+            Some(RowRead::Columns { table, .. }) => Some((function, table.as_str())),
             _ => None,
         }
     }
@@ -175,7 +196,8 @@ fn check_pairing(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
             Function(f) => trigger.trigger_type.function() == Some(&f.name),
             _ => true,
         };
-        let Some((f, table)) = reads(catalog, trigger.trigger_type.function()).filter(|_| affected)
+        let Some((f, table)) =
+            reads(catalog, planned, trigger.trigger_type.function()).filter(|_| affected)
         else {
             continue;
         };
@@ -225,7 +247,7 @@ fn check_pairing(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
             continue;
         }
         let name = &route.name;
-        let read = reads(catalog, sink_function(&route.sink));
+        let read = reads(catalog, planned, sink_function(&route.sink));
         match &event_type.source {
             EventSource::Row { table, .. } => {
                 if let Some(where_in) = &route.where_in {

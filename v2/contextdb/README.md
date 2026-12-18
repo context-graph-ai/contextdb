@@ -620,16 +620,23 @@ a trigger's or plug-in's veto, a saved row that lacks a column it reads), the ea
 stays, nothing of the attempt is saved, and `SHOW SINKS` shows `function failed` as the sink's
 last failure, without the SQL or the row; the delivery is tried again in a later cycle, in
 order, and nothing after it passes it. An engine failure, missing Rust code or a memory refusal
-is returned from the cycle instead, with nothing saved. `connect_sink` on a function sink is
+is returned from the cycle instead, with nothing saved: a store opened without code refuses a
+delivery whose function writes a table with a Rust trigger with `CallbackMissing`, before any
+event is deleted for room, and the delivery stays owed. `connect_sink` on a function sink is
 refused with `SinkIsSqlFunction`. A function a sink runs is not dropped (`function 'f' is run
 by sink 's'; replace the sink first`), and a function sink cannot change into a callback sink,
-or back, while deliveries wait for it. The maintenance report counts confirmed deliveries of
-both kinds. The shell registers no host callbacks.
+or back, while deliveries wait for it, and `CREATE OR REPLACE FUNCTION` that would read a row its
+routes or triggers do not supply is refused before any event is deleted for room. The maintenance
+report counts confirmed deliveries of both kinds: a host answer counts once it is saved against
+its delivery, and not when the event was erased while the code ran. An answer is saved even when
+the cycle then stops on an error, so the code is not called again for it. The shell registers no
+host callbacks.
 
 Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
 `SinkEvent::route` together, and one event comes twice when two routes lead to the same sink,
 in the order of the routes' names. Code that asks to be tried again waits for a later poll: the
-report's `work_remaining` does not count it until other code is connected.
+report's `work_remaining` does not count it until other code is connected. Maintenance run from
+inside a sink's code does not count the pass that called that code as work remaining.
 A delivered event stays in the log until it is removed for room or erased; `PURGE` and
 `DROP TABLE` erase the row events of the rows they remove and keep each commit's own events.
 The log keeps its newest 64 MiB and gives its oldest events way at the disk limit, so a sink
@@ -644,7 +651,7 @@ owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero wit
 `missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
 own events under, `commit` and those beginning `setting.`, `schema.`, `row.` and `schedule.`,
 with `SchemaInvalid`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once -->
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
 
 
 `DROP TRIGGER`, `DROP ROUTE` and `DROP SCHEDULE` accept `IF EXISTS`;

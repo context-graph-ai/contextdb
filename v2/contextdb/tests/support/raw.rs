@@ -13,6 +13,8 @@ pub const DRAIN_BYTES: usize = redb::WriteTransaction::DRAIN_BYTES;
 const SAVED_EVENT: u8 = 13;
 /// The first two bytes of a sink's position key, in that table too.
 const SINK_POSITION: [u8; 2] = [14, b'P'];
+/// The first two bytes of a sink's pending delivery key, in that table too.
+const SINK_PENDING: [u8; 2] = [14, b'Q'];
 
 /// The documented vector records of a closed store, by key. Saved events and sink positions,
 /// which share their table, are left out; a sink's pending deliveries are kept, so a delivery
@@ -145,6 +147,35 @@ pub fn saved_event_ids(folder: &Path) -> Vec<EventId> {
     saved
         .unwrap()
         .map(|entry| saved_event_id(entry.unwrap().0.value()))
+        .collect()
+}
+
+/// Each pending delivery of a closed store, in key order: the sink, the event and the route,
+/// read from the key alone. A key holds the sink's name after its big-endian length, then the
+/// event's commit and index, both big-endian, then the route.
+pub fn pending_deliveries(folder: &Path) -> Vec<(String, EventId, String)> {
+    let db = redb::Builder::new()
+        .open_read_only(folder.join("data"))
+        .unwrap();
+    let read = db.begin_read().unwrap();
+    let records = read
+        .open_table(TableDefinition::<&[u8], &[u8]>::new("vectors"))
+        .unwrap();
+    let end = [SINK_PENDING[0], SINK_PENDING[1] + 1];
+    let pending = records
+        .range(SINK_PENDING.as_slice()..end.as_slice())
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    let named = |key: &[u8]| {
+        let length = u32::from_be_bytes(key[2..6].try_into().unwrap()) as usize;
+        let (sink, rest) = key[6..].split_at(length);
+        let commit = u64::from_be_bytes(rest[..8].try_into().unwrap());
+        let index = u32::from_be_bytes(rest[8..12].try_into().unwrap());
+        let event = super::event_id(commit, u64::from(index));
+        (text(sink), event, text(&rest[12..]))
+    };
+    pending
+        .map(|entry| named(entry.unwrap().0.value()))
         .collect()
 }
 

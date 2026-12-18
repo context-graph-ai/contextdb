@@ -1672,6 +1672,10 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
 /// schedule declared at the first is due at the second.
 const MADE_AT: u64 = 100;
 const RUN_AT: u64 = 1000;
+/// The ids of the rows inserted into `t`, in order.
+const ROWS: [i64; 3] = [1, 2, 4];
+/// The rows of the wide table and the bytes of each: together more than one streamed part.
+const WIDE: (i64, usize) = (1200, 1000);
 
 /// Options whose clock stands at `seconds`.
 fn at(seconds: u64) -> DatabaseOpenOptions {
@@ -1680,39 +1684,46 @@ fn at(seconds: u64) -> DatabaseOpenOptions {
     options
 }
 
-/// A closed store whose three inserted rows each owe two deliveries, by routes `a` and `z`, to a
-/// SQL function that adds one to a counter, and one to a function that only reads; and whose
-/// schedule, due at `RUN_AT`, routes its tick to a function that adds one to a second counter.
-/// Each counter update is routed on to a sink with no code connected.
+/// A closed store whose three rows of `t` each owe: two deliveries, by routes `a` and `z`, to a
+/// function that adds one to that row's mark; one to a function that only reads, so its delivery
+/// moves the sink's bookmark alone; and one to a function whose UPDATE matches no row. Its
+/// schedule, due at `RUN_AT`, routes its tick to a function that adds one to a counter. Each
+/// mark and counter update is routed on to a sink with no code connected.
 fn store_with_sql_sinks(name: &str) -> PathBuf {
     let folder = support::folder(name);
     let db = support::open_with(&folder, at(MADE_AT)).expect("open");
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE TABLE marks (id INT PRIMARY KEY, n INT)",
         "CREATE TABLE counter (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO marks VALUES (1, 0), (2, 0), (4, 0)",
         "INSERT INTO counter VALUES (1, 0)",
-        "INSERT INTO counter VALUES (2, 0)",
-        "CREATE FUNCTION bump AS 'UPDATE counter SET n = n + 1 WHERE id = 1'",
-        "CREATE FUNCTION beat AS 'UPDATE counter SET n = n + 1 WHERE id = 2'",
+        "CREATE FUNCTION bump AS 'UPDATE marks SET n = n + 1 WHERE id = $t.id'",
         "CREATE FUNCTION look AS 'SELECT COUNT(*) FROM t'",
+        "CREATE FUNCTION miss AS 'UPDATE marks SET n = n + 1 WHERE id = -$t.id'",
+        "CREATE FUNCTION beat AS 'UPDATE counter SET n = n + 1'",
         "CREATE SINK bumps FUNCTION bump",
-        "CREATE SINK beats FUNCTION beat",
         "CREATE SINK looks FUNCTION look",
+        "CREATE SINK misses FUNCTION miss",
+        "CREATE SINK beats FUNCTION beat",
         "CREATE EVENT TYPE added WHEN INSERT ON t",
         "CREATE ROUTE a EVENT added TO bumps",
         "CREATE ROUTE z EVENT added TO bumps",
         "CREATE ROUTE seen EVENT added TO looks",
+        "CREATE ROUTE missed EVENT added TO misses",
         "CREATE SCHEDULE pulse EVERY 60 SECONDS",
         "CREATE EVENT TYPE pulsed WHEN SCHEDULE pulse",
         "CREATE ROUTE on_pulse EVENT pulsed TO beats",
-        "CREATE EVENT TYPE bumped WHEN UPDATE ON counter",
+        "CREATE EVENT TYPE marked WHEN UPDATE ON marks",
+        "CREATE EVENT TYPE counted WHEN UPDATE ON counter",
         "CREATE SINK watch TYPE callback",
-        "CREATE ROUTE watched EVENT bumped TO watch",
-        "INSERT INTO t VALUES (1)",
-        "INSERT INTO t VALUES (2)",
-        "INSERT INTO t VALUES (3)",
+        "CREATE ROUTE watched EVENT marked TO watch",
+        "CREATE ROUTE counted_out EVENT counted TO watch",
     ] {
         support::run(&db, sql);
+    }
+    for id in ROWS {
+        support::run(&db, &format!("INSERT INTO t VALUES ({id})"));
     }
     support::close(db);
     folder
@@ -1733,31 +1744,57 @@ fn sql_sinks_delivered(role: support::Role) {
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
 }
 
-/// The SQL-sink store's counts: each counter, each SQL sink's waiting count, the saved ticks
-/// and the saved counter updates.
-fn sql_sink_counts(db: &Database) -> [i64; 7] {
-    let waiting = |sink: &str| {
-        let shown = support::rows(db, "SHOW SINKS");
-        let row = shown.iter().find(|row| row[0] == support::text(sink));
-        match row.map(|row| &row[4]) {
-            Some(Value::Int64(waiting)) => *waiting,
-            other => panic!("SHOW SINKS lists {sink}: {other:?}"),
+/// The deliveries sink `sink` still waits for, as `SHOW SINKS` says.
+fn waiting(db: &Database, sink: &str) -> i64 {
+    let shown = support::rows(db, "SHOW SINKS");
+    let row = shown.iter().find(|row| row[0] == support::text(sink));
+    match row.map(|row| &row[4]) {
+        Some(Value::Int64(waiting)) => *waiting,
+        other => panic!("SHOW SINKS lists {sink}: {other:?}"),
+    }
+}
+
+/// What the SQL-sink store holds: each row's mark, and the deliveries each sink still waits for.
+struct SqlSinks {
+    marks: [i64; 3],
+    counted: i64,
+    /// `bumps`, `looks`, `misses` and `beats`.
+    waiting: [i64; 4],
+    ticks: i64,
+    updates: i64,
+}
+
+impl SqlSinks {
+    fn read(db: &Database) -> Self {
+        let mark = |id: i64| support::int(db, &format!("SELECT n FROM marks WHERE id = {id}"));
+        let saved = |kind: &str| {
+            let shown = format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000");
+            support::rows(db, &shown).len() as i64
+        };
+        Self {
+            marks: ROWS.map(mark),
+            counted: support::int(db, "SELECT n FROM counter WHERE id = 1"),
+            waiting: ["bumps", "looks", "misses", "beats"].map(|sink| waiting(db, sink)),
+            ticks: saved("schedule.due"),
+            updates: saved("row.update"),
         }
-    };
-    let n = |id: i64| support::int(db, &format!("SELECT n FROM counter WHERE id = {id}"));
-    let saved = |kind: &str| {
-        let shown = format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000");
-        support::rows(db, &shown).len() as i64
-    };
-    [
-        n(1),
-        waiting("bumps"),
-        n(2),
-        waiting("beats"),
-        waiting("looks"),
-        saved("schedule.due"),
-        saved("row.update"),
-    ]
+    }
+}
+
+/// The events the rows of `t` saved, in the order they were inserted.
+fn row_events(db: &Database) -> Vec<contextdb::event::EventId> {
+    let shown = support::shown(db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000");
+    let mut saved: Vec<_> = shown
+        .iter()
+        .map(|event| match (&event["commit"], &event["index"]) {
+            (Value::Int64(commit), Value::Int64(index)) => {
+                support::event_id(*commit as u64, *index as u64)
+            }
+            other => panic!("SHOW EVENTS places an event: {other:?}"),
+        })
+        .collect();
+    saved.sort();
+    saved
 }
 
 #[test]
@@ -1777,47 +1814,174 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
         source,
         |k, folder, _| {
             let db = support::open_with(folder, at(RUN_AT)).expect("open");
-            let [bumped, owed, beaten, beats_owed, looks_owed, ticks, updates] =
-                sql_sink_counts(&db);
-            // An increment and its bookmark are saved together, and each sibling route once.
+            db.verify().expect("sound as the kill left it");
+            let found = SqlSinks::read(&db);
+            let events = row_events(&db);
+            support::close(db);
+            // Routes `a` then `z` of each row in turn, each increment saved with its bookmark:
+            // the marks are a run of twos, at most one one, then zeros.
+            let bumped: i64 = found.marks.iter().sum();
+            let expected = [0, 1, 2].map(|at| (bumped - 2 * at).clamp(0, 2));
+            assert_eq!(found.marks, expected, "killed at call {k}: marks");
             assert_eq!(
-                bumped + owed,
-                6,
-                "killed at call {k}: each row's two routes once"
+                found.waiting[0],
+                6 - bumped,
+                "killed at call {k}: bumps owed"
+            );
+            // A row half delivered owes its route `z` as a pending delivery; nothing else is
+            // pending in any sink.
+            let half = found.marks.iter().position(|&mark| mark == 1);
+            let pending = half.map(|at| ("bumps".to_owned(), events[at], "z".to_owned()));
+            assert_eq!(
+                support::raw::pending_deliveries(folder),
+                pending.into_iter().collect::<Vec<_>>(),
+                "killed at call {k}: pending"
+            );
+            // A bookmark-only delivery and one whose UPDATE matched no row change no row: the
+            // marks and the update events count only the increments.
+            assert!(
+                found.waiting[1] <= 3 && found.waiting[2] <= 3,
+                "killed at call {k}"
             );
             // A tick and its schedule's next due time are saved together.
-            assert!(ticks <= 1, "killed at call {k}: {ticks} ticks");
+            assert!(
+                found.ticks <= 1,
+                "killed at call {k}: {} ticks",
+                found.ticks
+            );
+            let beaten = found.counted + found.waiting[3];
             assert_eq!(
-                beaten + beats_owed,
-                ticks,
+                beaten, found.ticks,
                 "killed at call {k}: the tick's delivery"
             );
-            assert!(
-                looks_owed <= 3,
-                "killed at call {k}: {looks_owed} reads owed"
-            );
             // A function's write saves its own routed events with it.
+            let updates = bumped + found.counted;
             assert_eq!(
-                updates,
-                bumped + beaten,
+                found.updates, updates,
                 "killed at call {k}: one update event each"
             );
+            let db = support::open_with(folder, at(RUN_AT)).expect("open");
             for _ in 0..8 {
                 let report = db.run_maintenance_cycle().expect("a cycle after the kill");
                 if report.work_remaining == Some(false) {
                     break;
                 }
             }
-            let done = [6, 0, 1, 0, 0, 1, 7];
-            assert_eq!(sql_sink_counts(&db), done, "killed at call {k}: recovered");
+            let done = |db: &Database| {
+                let found = SqlSinks::read(db);
+                assert_eq!(found.marks, [2, 2, 2], "killed at call {k}: marks");
+                assert_eq!(found.counted, 1, "killed at call {k}: counter");
+                assert_eq!(found.waiting, [0; 4], "killed at call {k}: waiting");
+                assert_eq!((found.ticks, found.updates), (1, 7), "killed at call {k}");
+            };
+            done(&db);
             let report = db.run_maintenance_cycle().expect("another cycle");
             assert_eq!(
                 report.delivered,
                 Some(0),
                 "killed at call {k}: nothing runs twice"
             );
-            assert_eq!(sql_sink_counts(&db), done, "killed at call {k}: still once");
+            done(&db);
             db.verify().unwrap();
+            support::close(db);
+            assert!(support::raw::pending_deliveries(folder).is_empty());
+        },
+    );
+}
+
+/// A closed store whose two rows of `t`, ids 1 and 2, each owe a delivery to a function that adds
+/// the row's id to the tag of every row of a wide table: an UPDATE larger than a streamed part.
+fn store_with_wide_sink(name: &str) -> PathBuf {
+    let folder = support::folder(name);
+    let db = support::open_with(&folder, at(MADE_AT)).expect("open");
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE TABLE wide (id INT PRIMARY KEY, tag INT, body TEXT)",
+        "CREATE FUNCTION spread AS 'UPDATE wide SET tag = tag + $t.id'",
+        "CREATE SINK spreads FUNCTION spread",
+        "CREATE EVENT TYPE added WHEN INSERT ON t",
+        "CREATE ROUTE wide_out EVENT added TO spreads",
+    ] {
+        support::run(&db, sql);
+    }
+    let tx = db.transaction().unwrap();
+    for id in 0..WIDE.0 {
+        let row = params! { "id" => id, "body" => support::letters(id, WIDE.1) };
+        tx.execute("INSERT INTO wide VALUES ($id, 0, $body)", &row)
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    support::run(&db, "INSERT INTO t VALUES (1)");
+    support::run(&db, "INSERT INTO t VALUES (2)");
+    support::close(db);
+    folder
+}
+
+/// The least and the most tag of the wide table's rows.
+fn tags(db: &Database) -> (i64, i64) {
+    let found = support::rows(db, "SELECT MIN(tag), MAX(tag) FROM wide");
+    match found.as_slice() {
+        [row] => match row.as_slice() {
+            [Value::Int64(least), Value::Int64(most)] => (*least, *most),
+            other => panic!("two tags: {other:?}"),
+        },
+        other => panic!("one row of tags: {other:?}"),
+    }
+}
+
+/// Two SQL deliveries each write an UPDATE larger than a streamed part, so each writes parts
+/// before it commits. Killed at 32 storage calls spread evenly over them, each delivery is saved
+/// whole with its bookmark or not at all: every wide row carries the same sum, the ids of the
+/// rows delivered in order, and the sink waits for the rest.
+#[test]
+fn a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all() {
+    if let Some(role) = support::role() {
+        return sql_sinks_delivered(role);
+    }
+    let test = "a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all";
+    let counted = store_with_wide_sink("kill-wide-sink-count");
+    let (begins, calls, _) = learned(test, "writer", &counted, Some("delivering"));
+    let stride = ((calls - begins) / 32).max(1) as usize;
+    let source = store_with_wide_sink("kill-wide-sink-source");
+    for_each_stop(
+        test,
+        "writer",
+        (begins + 1..=calls).step_by(stride),
+        source,
+        |k, folder, _| {
+            let db = support::open_with(folder, at(RUN_AT)).expect("open");
+            db.verify().expect("sound as the kill left it");
+            let (least, most) = tags(&db);
+            assert_eq!(
+                least, most,
+                "killed at call {k}: one whole update at a time"
+            );
+            let delivered = [0, 1, 3].iter().position(|&sum| sum == least);
+            let delivered = delivered.unwrap_or_else(|| panic!("killed at call {k}: tag {least}"));
+            assert_eq!(
+                waiting(&db, "spreads"),
+                2 - delivered as i64,
+                "killed at call {k}"
+            );
+            support::close(db);
+            assert!(support::raw::pending_deliveries(folder).is_empty());
+            let db = support::open_with(folder, at(RUN_AT)).expect("open");
+            for _ in 0..4 {
+                let report = db.run_maintenance_cycle().expect("a cycle after the kill");
+                if report.work_remaining == Some(false) {
+                    break;
+                }
+            }
+            assert_eq!(tags(&db), (3, 3), "killed at call {k}: recovered");
+            let report = db.run_maintenance_cycle().expect("another cycle");
+            assert_eq!(
+                report.delivered,
+                Some(0),
+                "killed at call {k}: nothing runs twice"
+            );
+            assert_eq!((tags(&db), waiting(&db, "spreads")), ((3, 3), 0));
+            db.verify().unwrap();
+            support::close(db);
         },
     );
 }

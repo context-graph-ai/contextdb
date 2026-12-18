@@ -525,3 +525,192 @@ fn a_function_sink_decodes_only_the_values_it_reads() {
     assert_eq!(shown["last_failure"], Value::Null);
     close(db);
 }
+
+/// Opens `folder` with the Rust code of trigger `audited`, or without any code.
+fn open_audited(folder: &std::path::Path, code: bool) -> Database {
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    match code {
+        true => options.trigger("audited", |_, _| Ok(())),
+        false => options.without_code(),
+    };
+    open_with(folder, options).expect("open the audited store")
+}
+
+/// At a full disk limit, where any write first deletes the oldest saved events, two writes are
+/// refused before anything is deleted. A function replaced by one that reads a row its route
+/// does not supply is refused at once. Opened without Rust code, a delivery whose function
+/// writes a table with a Rust trigger is refused with `CallbackMissing`, and the sink still owes
+/// it: the saved events, the waiting count and the sink's failure fields are as they were. With
+/// the code back and the limit raised, it is delivered.
+#[test]
+fn at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event() {
+    let folder = folder("full-disk-refusals");
+    let db = open_audited(&folder, true);
+    for sql in [
+        "CREATE TABLE jobs (id INT PRIMARY KEY)",
+        "CREATE TABLE other (id INT PRIMARY KEY)",
+        "CREATE TABLE audit (id INT PRIMARY KEY)",
+        "CREATE TABLE fill (id INT PRIMARY KEY, body TEXT)",
+        "CREATE TRIGGER audited ON audit WHEN INSERT",
+        "CREATE FUNCTION record AS 'INSERT INTO audit (id) VALUES ($jobs.id)'",
+        "CREATE EVENT TYPE job_made WHEN INSERT ON jobs",
+        "CREATE SINK recorder FUNCTION record",
+        "CREATE ROUTE jobs_to_recorder EVENT job_made TO recorder",
+    ] {
+        run(&db, sql);
+    }
+    db.set_disk_limit(data_file(&folder)).unwrap();
+    for id in 0.. {
+        let row = params! { "id" => id, "body" => letters(id, 3000) };
+        match db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
+            Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
+            Err(Error::DiskLimitExceeded { .. }) => break,
+            Err(other) => panic!("a fill row failed for another reason: {other:?}"),
+        }
+    }
+    run(&db, "INSERT INTO jobs VALUES (1)");
+    let saved = saved_events(&db);
+    let replaced = refusal(
+        &db,
+        "CREATE OR REPLACE FUNCTION record AS 'INSERT INTO audit (id) VALUES ($other.id)'",
+    );
+    let reason = "route 'jobs_to_recorder' supplies table 'jobs' to function 'record', which \
+                  reads a row of table 'other'";
+    assert!(
+        matches!(&replaced, Error::SchemaInvalid { reason: r } if r == reason),
+        "{replaced:?}"
+    );
+    assert_eq!(saved_events(&db), saved, "the replacement deleted nothing");
+    close(db);
+    let db = open_audited(&folder, false);
+    let missing = db.run_maintenance_cycle();
+    assert!(
+        matches!(&missing, Err(Error::CallbackMissing { declaration, .. }) if declaration == "audited"),
+        "{missing:?}"
+    );
+    assert_eq!(saved_events(&db), saved, "the delivery deleted nothing");
+    let shown = sink_row(&db, "recorder");
+    assert_eq!(shown["waiting"], Value::Int64(1));
+    assert_eq!(shown["attempts"], Value::Int64(0));
+    assert_eq!(shown["last_failure"], Value::Null);
+    assert_eq!(shown["missed_before"], Value::Null);
+    close(db);
+    // With the code back and room to write, the delivery is made.
+    let db = open_audited(&folder, true);
+    db.set_disk_limit(data_file(&folder) + (1 << 20)).unwrap();
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(rows(&db, "SELECT id FROM audit"), [[Value::Int64(1)]]);
+    close(db);
+}
+
+/// One sink's code answers, then choosing for the next sink fails: its reader names a principal
+/// and the table's grant table is malformed. The cycle returns that failure, and the first
+/// answer is saved all the same, so once the second sink is connected again the first sink's
+/// code is not called a second time.
+#[test]
+fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
+    let folder = folder("answer-kept-on-failure");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE bad_grants (id UUID PRIMARY KEY, issuer INTEGER, subject TEXT, acl_id UUID)",
+        "CREATE TABLE secret (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES bad_grants(acl_id))",
+        "CREATE EVENT TYPE made WHEN INSERT ON secret",
+        "CREATE SINK first TYPE callback",
+        "CREATE SINK second TYPE callback",
+        "CREATE ROUTE to_first EVENT made TO first",
+        "CREATE ROUTE to_second EVENT made TO second",
+        "INSERT INTO secret VALUES (1, NULL)",
+    ] {
+        run(&db, sql);
+    }
+    let first = connect(&db, "first");
+    let narrowed = db.connect_sink("second", Some(agent("reader")), |_| Ok(()));
+    let narrowed = narrowed.expect("connect code that reads as an agent");
+    let failed = db.run_maintenance_cycle();
+    assert!(
+        matches!(failed, Err(Error::SchemaInvalid { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(ids(&first.events), [1]);
+    assert_eq!(sink_row(&db, "first")["waiting"], Value::Int64(0));
+    drop(narrowed);
+    let second = connect(&db, "second");
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(ids(&first.events), [1], "the first sink is called once");
+    assert_eq!(ids(&second.events), [1]);
+    drop((first, second));
+    close(db);
+}
+
+/// A table dropped while a sink's code runs erases the event the code was handed. The answer
+/// then settles nothing, and it is not counted delivered.
+#[test]
+fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
+    use std::sync::Barrier;
+    let folder = folder("erased-during-call");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE to_out EVENT made TO out",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        run(&db, sql);
+    }
+    let (entered, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (inside, after) = (entered.clone(), done.clone());
+    let code = db.connect_sink("out", None, move |_| {
+        inside.wait();
+        after.wait();
+        Ok(())
+    });
+    let code = code.expect("connect code that waits for the drop");
+    std::thread::scope(|scope| {
+        let cycle = scope.spawn(|| db.run_maintenance_cycle());
+        entered.wait();
+        run(&db, "DROP TABLE t");
+        done.wait();
+        let report = cycle.join().unwrap().unwrap();
+        assert_eq!(report.delivered, Some(0), "no outcome was saved");
+    });
+    assert_eq!(db.sink_metrics("out").unwrap().delivered, 0);
+    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
+    drop(code);
+    close(db);
+}
+
+/// Maintenance run from inside a sink's own code does not report the pass that called the code
+/// as work it must wait for.
+#[test]
+fn maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass() {
+    let folder = folder("maintenance-inside-sink");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE to_out EVENT made TO out",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        run(&db, sql);
+    }
+    let handle = Arc::new(Mutex::new(Some(db.clone())));
+    let nested = Arc::new(Mutex::new(Vec::new()));
+    let (inner, into) = (handle.clone(), nested.clone());
+    let code = db.connect_sink("out", None, move |_| {
+        if let Some(db) = inner.lock().unwrap().as_ref() {
+            let report = db.run_maintenance_cycle().expect("a cycle inside the sink");
+            into.lock().unwrap().push(report.work_remaining);
+        }
+        Ok(())
+    });
+    let code = code.expect("connect code that runs maintenance");
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(*nested.lock().unwrap(), [Some(false)]);
+    handle.lock().unwrap().take();
+    drop(code);
+    close(db);
+}

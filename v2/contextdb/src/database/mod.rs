@@ -773,7 +773,11 @@ impl<A> Database<A> {
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
                 open.admit_statement(&plan, &self.inner.reader)?;
                 if matches!(plan.effect(), Effect::Declares) {
-                    crate::schema::check_statement_dependencies(&plan, &open.newest()?.1)?;
+                    crate::schema::check_statement_dependencies(
+                        &plan,
+                        &open.newest()?.1,
+                        &open.quota,
+                    )?;
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
@@ -783,8 +787,9 @@ impl<A> Database<A> {
                     return Err(Error::CallbackReentry { operation });
                 }
                 let _delivery = purge.then(|| locked(&open.deliveries.active));
+                let reader = &self.inner.reader;
                 let held =
-                    open.take_statement_turn_and_delete_old_events(&plan, &self.inner.reader)?;
+                    open.turn_with_room_checked(&|| open.statement_still_valid(&plan, reader))?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;

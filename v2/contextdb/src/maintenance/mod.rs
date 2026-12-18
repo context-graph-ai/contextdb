@@ -523,8 +523,8 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let mut held = open
                 .quota
                 .lease((name.len() * 2 + 160) as u64, "schedule dispatch")?;
-            // The declaration run is held, so a failed run moves the due time only of this same
-            // declaration.
+            // Keep a handle on this exact schedule declaration. If the run fails and the schedule
+            // was dropped or declared again meanwhile, the new one's due time must not move.
             let key = (Kind::Schedule, name.clone());
             let Some(declared) = staged.catalog.named.get(&key).cloned() else {
                 break;

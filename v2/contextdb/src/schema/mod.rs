@@ -662,17 +662,6 @@ impl Catalog {
         // Stored records load in the order of their kinds, so a trigger loads before the
         // function it runs. Whether every stored link holds is checked only here, once every
         // record is loaded.
-        let mut runs = catalog
-            .named_values()
-            .filter_map(|(declared, _)| match declared {
-                NamedDeclaration::Trigger(trigger) => trigger.trigger_type.function(),
-                _ => None,
-            });
-        if runs.any(|function| catalog.function(function).is_none()) {
-            drop(runs);
-            return Err(view.damaged("a stored trigger runs a function the store does not hold"));
-        }
-        drop(runs);
         dependencies::check_stored(&catalog).map_err(|error| match error.is_engine_error() {
             true => error,
             false => view.damaged("invalid stored event dependency"),

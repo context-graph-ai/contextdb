@@ -474,18 +474,20 @@ fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
         None => {
             let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
             let words: Vec<_> = text.split_whitespace().collect();
-            let multiplier = match words.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
-                Some("millisecond" | "milliseconds") if words.len() == 2 => 1,
-                Some("second" | "seconds") if words.len() == 2 => 1000,
-                Some("minute" | "minutes") if words.len() == 2 => 60_000,
-                Some("hour" | "hours") if words.len() == 2 => 3_600_000,
+            let [count, unit] = words[..] else {
+                let text = crate::types::excerpt(&text);
+                return Err(Error::PlanError(format!(
+                    "invalid schedule interval: {text}"
+                )));
+            };
+            let multiplier = match unit.to_ascii_lowercase().as_str() {
+                "millisecond" | "milliseconds" => 1,
+                "second" | "seconds" => 1000,
+                "minute" | "minutes" => 60_000,
+                "hour" | "hours" => 3_600_000,
                 _ => 0,
             };
-            (
-                words.first().copied().unwrap_or("").to_owned(),
-                multiplier,
-                text,
-            )
+            (count.to_owned(), multiplier, text)
         }
     };
     let every_ms = count

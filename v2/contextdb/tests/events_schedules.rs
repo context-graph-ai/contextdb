@@ -312,8 +312,14 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     // A TX schedule is named by no event type, and a used schedule is not dropped.
     drop((_connected, narrowed));
     close(db);
+    let runs = Arc::new(AtomicU64::new(0));
+    let ran = runs.clone();
     let mut options = DatabaseOpenOptions::default();
-    options.schedule("advance", |_| Ok(()));
+    options.schedule("advance", move |_| {
+        ran.fetch_add(1, SeqCst);
+        Ok(())
+    });
+    options.clock = Some(Arc::new(At(now.clone())));
     let db = open_with(&folder, options).unwrap();
     run(&db, "CREATE SCHEDULE tx_beat EVERY '1 minute' TX (advance)");
     let refused = [
@@ -359,11 +365,32 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         );
     }
     // Either interval form serves both kinds; a schedule that saves ticks runs in whole seconds.
-    run(&db, "CREATE SCHEDULE quoted_beat EVERY '2 minutes'");
-    run(
-        &db,
+    let declared = now.load(SeqCst);
+    for sql in [
+        "CREATE SCHEDULE quoted_beat EVERY '2 minutes'",
+        "CREATE EVENT TYPE quoted_due WHEN SCHEDULE quoted_beat",
+        "CREATE ROUTE quoted_to_pulse EVENT quoted_due TO pulse",
         "CREATE SCHEDULE counted_tx EVERY 30 SECONDS TX (advance)",
-    );
+    ] {
+        run(&db, sql);
+    }
+    // Each runs at its own deadline: the counted TX interval calls its code at 30 seconds, and
+    // the quoted interval saves its tick at two minutes.
+    let quoted = |db: &contextdb::Database| {
+        let beat = contextdb::Value::Text("quoted_beat".into());
+        ticks(db).iter().filter(|tick| tick[1] == beat).count()
+    };
+    for (after, calls) in [(29, 0), (30, 1)] {
+        now.store(declared + after, SeqCst);
+        db.run_maintenance_cycle().unwrap();
+        assert_eq!(runs.load(SeqCst), calls, "TX code at {after} seconds");
+        assert_eq!(quoted(&db), 0, "no tick at {after} seconds");
+    }
+    for (after, saved) in [(119, 0), (120, 1)] {
+        now.store(declared + after, SeqCst);
+        db.run_maintenance_cycle().unwrap();
+        assert_eq!(quoted(&db), saved, "ticks at {after} seconds");
+    }
     let error = refusal(&db, "CREATE SCHEDULE half_beat EVERY '1500 milliseconds'");
     let whole = "a schedule with no TX runs in whole seconds: 1500 milliseconds";
     assert!(

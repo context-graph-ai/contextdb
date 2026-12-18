@@ -68,20 +68,26 @@ impl Open {
         self.writing_turn(self.maintenance == Maintenance::Engine, &|| Ok(()))
     }
 
-    /// [`Self::take_writing_turn_and_delete_old_events`] for one statement. After every take of
-    /// the turn, and before any event is deleted, it checks the statement again against the
-    /// declarations as they are now: what it names must exist, and the reader must hold its
-    /// write grants. A statement that no longer passes deletes nothing.
-    pub(crate) fn take_statement_turn_and_delete_old_events(
+    /// Refuses `plan` when it no longer passes against the declarations as they are now: what
+    /// it names must exist, a function it declares must read what its sinks and triggers
+    /// supply, and `reader` must hold its write grants.
+    pub(crate) fn statement_still_valid(
         &self,
         plan: &crate::sql::Plan,
         reader: &crate::query::Reader,
+    ) -> Result<()> {
+        let catalog = self.newest()?.1;
+        crate::schema::check_statement_dependencies(plan, &catalog, &self.quota)?;
+        crate::query::check_write_grant_table(plan, &catalog, reader)
+    }
+
+    /// [`Self::take_writing_turn_and_delete_old_events`], running `check` under every take of
+    /// the turn, before any event is deleted. A write that `check` refuses deletes nothing.
+    pub(crate) fn turn_with_room_checked(
+        &self,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<turn::Held<'_>> {
-        self.writing_turn(self.maintenance == Maintenance::Engine, &|| {
-            let catalog = self.newest()?.1;
-            crate::schema::check_statement_dependencies(plan, &catalog)?;
-            crate::query::check_write_grant_table(plan, &catalog, reader)
-        })
+        self.writing_turn(self.maintenance == Maintenance::Engine, check)
     }
 
     /// [`Self::take_writing_turn_and_delete_old_events`] for the open's own commit, made before
@@ -104,7 +110,7 @@ impl Open {
                 return Ok(held);
             };
             if !wait {
-                return Err(self.no_room(usage, true)?);
+                return Err(self.no_room_now(usage)?);
             }
             let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
             let removed = last_cycle.removed_records.unwrap_or(0);
@@ -115,13 +121,13 @@ impl Open {
                 && last_cycle.compaction_advanced != Some(true)
                 && removed + expired == 0
             {
-                return Err(self.no_room(usage, false)?);
+                return Err(self.nothing_to_free(usage)?);
             }
             let generation = self.signal.generation();
             drop(held);
             self.signal.wake();
             if !self.signal.wait_progress(generation) {
-                return Err(self.no_room(usage, false)?);
+                return Err(self.nothing_to_free(usage)?);
             }
             waited = true;
         }
@@ -140,26 +146,30 @@ impl Open {
         Ok(Some(usage))
     }
 
-    /// The refusal of a write that found no room at `usage`: when `finding` and free space is
-    /// still being found, that it is; otherwise why nothing more can be freed.
-    pub(super) fn no_room(&self, usage: crate::store::DiskUsage, finding: bool) -> Result<Error> {
-        let refused = |hint| Error::DiskLimitExceeded {
-            operation: "write",
-            current_bytes: usage.used_bytes,
-            limit_bytes: usage.limit_bytes,
-            hint,
-        };
-        if finding && self.store.recovery_state()?.0.is_some() {
-            return Ok(refused("free space is being found; run maintenance"));
+    /// The error for a write refused at `usage` that does not wait for maintenance: free space
+    /// is still being found, and maintenance should be run, or else nothing more can be freed.
+    pub(super) fn no_room_now(&self, usage: crate::store::DiskUsage) -> Result<Error> {
+        if self.store.recovery_state()?.0.is_some() {
+            let hint = "free space is being found; run maintenance";
+            return Ok(no_room(usage, hint));
         }
+        self.nothing_to_free(usage)
+    }
+
+    /// The error for a write refused at `usage` when nothing more can be freed: readers hold
+    /// the old pages, maintenance was refused memory, or nothing is left to delete.
+    fn nothing_to_free(&self, usage: crate::store::DiskUsage) -> Result<Error> {
         let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
-        Ok(refused(if self.store.readers_hold()? {
-            crate::store::READERS
-        } else if last_cycle.memory_refused == Some(true) {
-            "maintenance was refused memory and could free no space; raise the memory limit"
-        } else {
-            "nothing is left to free; raise the disk limit or remove data"
-        }))
+        Ok(no_room(
+            usage,
+            if self.store.readers_hold()? {
+                crate::store::READERS
+            } else if last_cycle.memory_refused == Some(true) {
+                "maintenance was refused memory and could free no space; raise the memory limit"
+            } else {
+                "nothing is left to free; raise the disk limit or remove data"
+            },
+        ))
     }
 
     /// Makes room for a write at the disk limit, under the turn. The pages needed are
@@ -224,7 +234,7 @@ impl Open {
     /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/retire.rs`) counted.
     /// The callers are a refused commit (`commit/turn.rs`) and a statement refused while it
     /// stages a part (`Database::execute` in `database/mod.rs`).
-    pub(crate) fn delete_old_events_after_refusal(
+    pub(crate) fn delete_old_events_for_missing_room(
         &self,
         held: &turn::Held<'_>,
         missing_pages: Option<NonZeroU64>,
@@ -349,4 +359,14 @@ fn reclaim_step(
         });
     }
     Ok(ReclaimStep::DeleteBatch)
+}
+
+/// A write's refusal for room at `usage`, with `hint`.
+fn no_room(usage: crate::store::DiskUsage, hint: &'static str) -> Error {
+    Error::DiskLimitExceeded {
+        operation: "write",
+        current_bytes: usage.used_bytes,
+        limit_bytes: usage.limit_bytes,
+        hint,
+    }
 }

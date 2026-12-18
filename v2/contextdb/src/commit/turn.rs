@@ -227,7 +227,8 @@ impl Stage<'_> {
     pub(crate) fn release_and_delete_old_events(self, error: Error) -> Refusal {
         let Stage(held, staged) = self;
         let (missing_pages, _) = staged.release();
-        held.0.refused(&held, missing_pages, error)
+        held.0
+            .delete_old_events_after_refusal(&held, missing_pages, error)
     }
 }
 
@@ -239,7 +240,7 @@ impl Held<'_> {
         let open = self.0;
         match open.make_room(&self)? {
             None => Ok(self),
-            Some(usage) => Err(open.no_room(usage, true)?),
+            Some(usage) => Err(open.no_room_now(usage)?),
         }
     }
 }
@@ -404,7 +405,7 @@ impl Open {
                 // The write's storage transaction would hold the pages that retired events
                 // free, so the write is let go before any event retires.
                 let (missing_pages, _nothing_fired) = staged.release();
-                return Err(self.refused(held, missing_pages, error));
+                return Err(self.delete_old_events_after_refusal(held, missing_pages, error));
             }
         };
         let super::HostRun {
@@ -682,7 +683,7 @@ impl Open {
         // The write's storage transaction would hold the pages that retired events free, so
         // the write is let go before any event retires.
         let (missing_pages, audit) = staged.release();
-        let mut refusal = self.refused(held, missing_pages, error);
+        let mut refusal = self.delete_old_events_after_refusal(held, missing_pages, error);
         // The firings are stored as rolled back before any refusal returns, with the error the
         // caller would otherwise see.
         let reason = refusal.reclaim.as_deref().unwrap_or(&refusal.error);
@@ -692,13 +693,13 @@ impl Open {
 
     /// Deletes the oldest saved events when that makes the room a refused write missed, keeping
     /// any error of doing so apart from the write's own.
-    fn refused(
+    fn delete_old_events_after_refusal(
         &self,
         held: &Held<'_>,
         missing_pages: Option<std::num::NonZeroU64>,
         mut error: Error,
     ) -> Refusal {
-        let reclaim = self.delete_old_events_after_refusal(held, missing_pages, &mut error);
+        let reclaim = self.delete_old_events_for_missing_room(held, missing_pages, &mut error);
         Refusal {
             error,
             reclaim: reclaim.err().map(Box::new),

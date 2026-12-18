@@ -35,8 +35,9 @@ pub(crate) struct Deliveries {
     pub(crate) counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
     next: std::sync::atomic::AtomicU64,
-    /// Counts the delivery passes begun and the seeks made: what a pass learned holds only
-    /// while this stays as the pass left it.
+    /// Goes up by one each time a delivery pass begins or a sink is moved by a seek. A pass
+    /// remembers which deliveries it tried and left owed. If this count has changed since the
+    /// pass began, that list may be out of date and is ignored.
     pub(crate) passes_and_seeks: std::sync::atomic::AtomicU64,
 }
 
@@ -121,6 +122,13 @@ impl Deliveries {
             }
         };
         Ok(change(sink_counters))
+    }
+
+    /// Where the sink's scan stood at the end of the last pass that kept it. Makes no counters.
+    pub(crate) fn kept_scan(&self, sink: &str) -> Option<EventId> {
+        locked(&self.counters)
+            .get(sink)
+            .and_then(|counters| counters.scan)
     }
 
     /// The sink's metrics: this open's counters, and what the store says it is owed.
