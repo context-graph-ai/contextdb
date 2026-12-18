@@ -157,6 +157,17 @@ pub(crate) enum TriggerRow<'a> {
     /// DELETE removed a row with no previous staged replacement.
     /// Read it from the view beneath the transaction's in-memory changes.
     DeletedFromBase,
+    /// A row read from a view, whose values kept outside the row are loaded from that same view.
+    /// A row a streamed DELETE removed is read from the view the statement began with, since the
+    /// write may already have freed those values.
+    Read {
+        /// The statement that wrote or removed the row.
+        operation: RowOperation,
+        /// Inline values and references to cells kept beside the row.
+        values: StagedValues<'a>,
+        /// The view the row and its large values are read from.
+        from: &'a super::View,
+    },
 }
 
 pub(super) struct StagedRow {

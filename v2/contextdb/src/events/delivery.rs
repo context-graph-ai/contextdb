@@ -35,6 +35,9 @@ pub(crate) struct Deliveries {
     pub(crate) counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
     next: std::sync::atomic::AtomicU64,
+    /// Counts the delivery passes begun and the seeks made: what a pass learned holds only
+    /// while this stays as the pass left it.
+    pub(crate) passes_and_seeks: std::sync::atomic::AtomicU64,
 }
 
 impl Deliveries {

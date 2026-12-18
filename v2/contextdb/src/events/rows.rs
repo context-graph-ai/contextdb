@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::select::{RouteChange, routes_on};
+use super::select::{row_routes, schedule_routes};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::store::{ChangeSet, ChangedRow, ChangedTable, EventRoute, Read as _, TableId};
@@ -28,11 +28,8 @@ pub(crate) fn save_rows(
     let mut held = quota.lease(0, "routed rows")?;
     let listens = |table: &ChangedTable| {
         let listening = |operation| {
-            let change = RouteChange::Row {
-                table: table.id,
-                operation,
-            };
-            table.ops.may_include(operation) && routes_on(catalog, change).next().is_some()
+            let routed = row_routes(catalog, table.id, operation).next().is_some();
+            table.ops.may_include(operation) && routed
         };
         [Insert, Update, Delete].into_iter().any(listening)
     };
@@ -121,7 +118,7 @@ pub(crate) fn save_schedule_due(
 ) -> Result<usize> {
     let mut held = quota.lease(0, "routed tick")?;
     let mut chosen = Vec::new();
-    for listening in routes_on(catalog, RouteChange::Schedule(schedule)) {
+    for listening in schedule_routes(catalog, schedule) {
         held.room(&mut chosen, usize::MAX)?;
         chosen.push(EventRoute {
             sink: &listening.route.sink,
@@ -164,11 +161,7 @@ fn select_routes<'c>(
     (held, loaded): (&mut Lease, &mut Lease),
 ) -> Result<()> {
     chosen.clear();
-    let change = RouteChange::Row {
-        table: row.table,
-        operation: row.operation,
-    };
-    for listening in routes_on(catalog, change) {
+    for listening in row_routes(catalog, row.table, row.operation) {
         if let Some(predicate) = &listening.route.where_in {
             let value = changes.changed_value(row, table.column(&predicate.column)?, loaded)?;
             let selected =

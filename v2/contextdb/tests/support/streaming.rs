@@ -696,10 +696,25 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     )
     .unwrap();
     once(&db, (1999, 1999));
+    // Keeping current versions only, the DELETE frees each row's large body as it is written;
+    // a Rust trigger and a SQL trigger still read the body the statement found.
+    support::run(&db, "ALTER TABLE u SET SYNC OFF");
+    support::run(&db, "ALTER TABLE u SET HISTORY CURRENT ONLY");
     support::run(&db, "CREATE TRIGGER gone ON u WHEN DELETE");
+    sql(
+        &db,
+        "CREATE FUNCTION keep_removed AS 'UPDATE picked SET name = ''removed'' WHERE id = $u.id AND $u.body IS NOT NULL'; CREATE TRIGGER keep_on_delete AFTER DELETE ON u FOR EACH ROW EXECUTE FUNCTION keep_removed()",
+        0,
+    );
     support::run(&db, "DELETE FROM u WHERE id < 2000");
     let [_, fired] = once(&db, (0, 1999));
     assert!(fired.values().all(|row| row[2] == body), "as found");
+    let kept = support::rows(&db, "SELECT COUNT(*) FROM picked WHERE name = 'removed'");
+    assert_eq!(
+        kept,
+        [[Value::Int64(1999)]],
+        "the SQL trigger read every large body"
+    );
 }
 
 /// A state change of `n` rows, each followed by the row that references it, is followed

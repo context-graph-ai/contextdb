@@ -27,59 +27,55 @@ pub(crate) fn triggers_on(
         })
 }
 
-/// What the commit is selecting routes for.
-#[derive(Clone, Copy)]
-pub(crate) enum RouteChange<'a> {
-    /// A net row change on a table.
-    Row {
-        /// The table containing the changed row.
-        table: TableId,
-        /// The net operation selected for the row.
-        operation: RowOperation,
-    },
-    /// The name of the schedule whose tick will be saved.
-    Schedule(&'a str),
-}
-
-/// Yields matching declarations in event-type then route-name order.
-/// The caller tests row predicates against the image being saved.
-pub(crate) fn routes_on<'c>(
-    catalog: &'c Catalog,
-    change: RouteChange<'c>,
-) -> impl Iterator<Item = ListeningRoute<'c>> {
-    let (row, schedule) = match change {
-        RouteChange::Row { table, operation } => (Some((table, operation)), None),
-        RouteChange::Schedule(name) => (None, Some(name)),
-    };
-    // A row's event types and routes are found by its table; a schedule's among all named.
-    let on = move |kind| {
-        row.into_iter()
-            .flat_map(move |(table, _)| catalog.on(table, kind))
-    };
-    let named = move || schedule.into_iter().flat_map(|_| catalog.named_values());
+/// The routes on `table` for changes of kind `operation`, by event type and then by name. A
+/// route's WHERE is not asked here, because it needs the row.
+pub(crate) fn row_routes(
+    catalog: &Catalog,
+    table: TableId,
+    operation: RowOperation,
+) -> impl Iterator<Item = ListeningRoute<'_>> {
     let types =
-        on(Kind::EventType)
-            .chain(named())
+        catalog
+            .on(table, Kind::EventType)
             .filter_map(move |(declared, _)| match declared {
-                NamedDeclaration::EventType(event_type) => {
-                    let selects = match (&event_type.source, row, schedule) {
-                        (EventSource::Row { operation, .. }, Some((_, wanted)), _) => {
-                            *operation == wanted
-                        }
-                        (EventSource::Schedule { schedule }, _, Some(wanted)) => schedule == wanted,
-                        _ => false,
-                    };
-                    selects.then_some(event_type)
+                NamedDeclaration::EventType(event_type)
+                    if matches!(&event_type.source,
+                    EventSource::Row { operation: listened, .. } if *listened == operation) =>
+                {
+                    Some(event_type)
                 }
                 _ => None,
             });
-    types.flat_map(move |event_type| {
-        let routes = on(Kind::Route).chain(named());
-        routes.filter_map(move |(declared, _)| match declared {
-            NamedDeclaration::Route(route) if route.event_type == event_type.name => {
-                Some(ListeningRoute { event_type, route })
+    types.flat_map(move |event_type| routes_from(catalog.on(table, Kind::Route), event_type))
+}
+
+/// The routes from the event types of `schedule`, by event type and then by name.
+pub(crate) fn schedule_routes<'c>(
+    catalog: &'c Catalog,
+    schedule: &'c str,
+) -> impl Iterator<Item = ListeningRoute<'c>> {
+    let types = catalog
+        .named_values()
+        .filter_map(move |(declared, _)| match declared {
+            NamedDeclaration::EventType(event_type)
+                if event_type.source.schedule() == Some(schedule) =>
+            {
+                Some(event_type)
             }
             _ => None,
-        })
+        });
+    types.flat_map(move |event_type| routes_from(catalog.named_values(), event_type))
+}
+
+/// The routes among `declared` that lead from `event_type`, in the order `declared` gives them.
+fn routes_from<'c>(
+    declared: impl Iterator<Item = &'c (NamedDeclaration, u64)>,
+    event_type: &'c EventTypeDecl,
+) -> impl Iterator<Item = ListeningRoute<'c>> {
+    declared.filter_map(move |(declared, _)| match declared {
+        NamedDeclaration::Route(route) if route.event_type == event_type.name => {
+            Some(ListeningRoute { event_type, route })
+        }
+        _ => None,
     })
 }

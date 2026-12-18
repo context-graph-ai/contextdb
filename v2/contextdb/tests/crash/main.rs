@@ -1666,6 +1666,162 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     assert_eq!(uncertain, 1, "a call begun and never finished is uncertain");
 }
 
+// ---- a kill while SQL sinks deliver ----
+
+/// The seconds the SQL-sink store is made at, and the later seconds its deliveries run at: the
+/// schedule declared at the first is due at the second.
+const MADE_AT: u64 = 100;
+const RUN_AT: u64 = 1000;
+
+/// Options whose clock stands at `seconds`.
+fn at(seconds: u64) -> DatabaseOpenOptions {
+    let mut options = DatabaseOpenOptions::default();
+    options.clock = Some(Arc::new(support::At(Arc::new(AtomicU64::new(seconds)))));
+    options
+}
+
+/// A closed store whose three inserted rows each owe two deliveries, by routes `a` and `z`, to a
+/// SQL function that adds one to a counter, and one to a function that only reads; and whose
+/// schedule, due at `RUN_AT`, routes its tick to a function that adds one to a second counter.
+/// Each counter update is routed on to a sink with no code connected.
+fn store_with_sql_sinks(name: &str) -> PathBuf {
+    let folder = support::folder(name);
+    let db = support::open_with(&folder, at(MADE_AT)).expect("open");
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE TABLE counter (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO counter VALUES (1, 0)",
+        "INSERT INTO counter VALUES (2, 0)",
+        "CREATE FUNCTION bump AS 'UPDATE counter SET n = n + 1 WHERE id = 1'",
+        "CREATE FUNCTION beat AS 'UPDATE counter SET n = n + 1 WHERE id = 2'",
+        "CREATE FUNCTION look AS 'SELECT COUNT(*) FROM t'",
+        "CREATE SINK bumps FUNCTION bump",
+        "CREATE SINK beats FUNCTION beat",
+        "CREATE SINK looks FUNCTION look",
+        "CREATE EVENT TYPE added WHEN INSERT ON t",
+        "CREATE ROUTE a EVENT added TO bumps",
+        "CREATE ROUTE z EVENT added TO bumps",
+        "CREATE ROUTE seen EVENT added TO looks",
+        "CREATE SCHEDULE pulse EVERY 60 SECONDS",
+        "CREATE EVENT TYPE pulsed WHEN SCHEDULE pulse",
+        "CREATE ROUTE on_pulse EVENT pulsed TO beats",
+        "CREATE EVENT TYPE bumped WHEN UPDATE ON counter",
+        "CREATE SINK watch TYPE callback",
+        "CREATE ROUTE watched EVENT bumped TO watch",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (2)",
+        "INSERT INTO t VALUES (3)",
+    ] {
+        support::run(&db, sql);
+    }
+    support::close(db);
+    folder
+}
+
+/// Runs the SQL-sink store's maintenance through a door that stops before the call the role
+/// names: one cycle delivers the rows and saves the tick, the next delivers the tick.
+fn sql_sinks_delivered(role: support::Role) {
+    let (storage, calls) = faulting_before_call(role.number("stop_at"), true, false);
+    let mut options = at(RUN_AT);
+    options.storage = Some(storage);
+    let db = support::open_with(&role.folder, options).expect("open");
+    support::say(format!("delivering {}", calls.load(Ordering::SeqCst)));
+    for _ in 0..2 {
+        db.run_maintenance_cycle().expect("a cycle");
+    }
+    support::close(db);
+    support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
+}
+
+/// The SQL-sink store's counts: each counter, each SQL sink's waiting count, the saved ticks
+/// and the saved counter updates.
+fn sql_sink_counts(db: &Database) -> [i64; 7] {
+    let waiting = |sink: &str| {
+        let shown = support::rows(db, "SHOW SINKS");
+        let row = shown.iter().find(|row| row[0] == support::text(sink));
+        match row.map(|row| &row[4]) {
+            Some(Value::Int64(waiting)) => *waiting,
+            other => panic!("SHOW SINKS lists {sink}: {other:?}"),
+        }
+    };
+    let n = |id: i64| support::int(db, &format!("SELECT n FROM counter WHERE id = {id}"));
+    let saved = |kind: &str| {
+        let shown = format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000");
+        support::rows(db, &shown).len() as i64
+    };
+    [
+        n(1),
+        waiting("bumps"),
+        n(2),
+        waiting("beats"),
+        waiting("looks"),
+        saved("schedule.due"),
+        saved("row.update"),
+    ]
+}
+
+#[test]
+fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
+    if let Some(role) = support::role() {
+        return sql_sinks_delivered(role);
+    }
+    let test = "a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once";
+    let counted = store_with_sql_sinks("kill-sql-sinks-count");
+    let (begins, calls, _) = learned(test, "writer", &counted, Some("delivering"));
+    assert!(calls > begins, "the deliveries made no write and no sync");
+    let source = store_with_sql_sinks("kill-sql-sinks-source");
+    for_each_stop(
+        test,
+        "writer",
+        begins + 1..=calls,
+        source,
+        |k, folder, _| {
+            let db = support::open_with(folder, at(RUN_AT)).expect("open");
+            let [bumped, owed, beaten, beats_owed, looks_owed, ticks, updates] =
+                sql_sink_counts(&db);
+            // An increment and its bookmark are saved together, and each sibling route once.
+            assert_eq!(
+                bumped + owed,
+                6,
+                "killed at call {k}: each row's two routes once"
+            );
+            // A tick and its schedule's next due time are saved together.
+            assert!(ticks <= 1, "killed at call {k}: {ticks} ticks");
+            assert_eq!(
+                beaten + beats_owed,
+                ticks,
+                "killed at call {k}: the tick's delivery"
+            );
+            assert!(
+                looks_owed <= 3,
+                "killed at call {k}: {looks_owed} reads owed"
+            );
+            // A function's write saves its own routed events with it.
+            assert_eq!(
+                updates,
+                bumped + beaten,
+                "killed at call {k}: one update event each"
+            );
+            for _ in 0..8 {
+                let report = db.run_maintenance_cycle().expect("a cycle after the kill");
+                if report.work_remaining == Some(false) {
+                    break;
+                }
+            }
+            let done = [6, 0, 1, 0, 0, 1, 7];
+            assert_eq!(sql_sink_counts(&db), done, "killed at call {k}: recovered");
+            let report = db.run_maintenance_cycle().expect("another cycle");
+            assert_eq!(
+                report.delivered,
+                Some(0),
+                "killed at call {k}: nothing runs twice"
+            );
+            assert_eq!(sql_sink_counts(&db), done, "killed at call {k}: still once");
+            db.verify().unwrap();
+        },
+    );
+}
+
 // ---- a kill inside the tidy-up ----
 
 /// The body of row `id` of the tidy-up's store: a large value for rows 0 and -1, one page for

@@ -279,17 +279,20 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     );
     let hidden = refusal(&narrowed, "SHOW SCHEDULES");
     assert!(matches!(hidden, Error::AdminRequired { .. }), "{hidden:?}");
-    let connected = narrowed.connect_sink("pulse", None, move |event| {
-        into.lock()
-            .unwrap()
-            .push(format!("{} {:?}", event.route, event.payload));
-        Ok(())
-    });
-    if let Ok(connected) = connected {
-        db.run_maintenance_cycle().unwrap();
-        assert!(heard.lock().unwrap().is_empty());
-        drop(connected);
-    }
+    let connected = narrowed
+        .connect_sink("pulse", None, move |event| {
+            into.lock()
+                .unwrap()
+                .push(format!("{} {:?}", event.route, event.payload));
+            Ok(())
+        })
+        .expect("a narrowed handle may connect a callback sink");
+    db.run_maintenance_cycle().unwrap();
+    assert!(
+        heard.lock().unwrap().is_empty(),
+        "a narrowed reader is not handed a tick"
+    );
+    drop(connected);
     let into = heard.clone();
     let _connected = db
         .connect_sink("pulse", None, move |event| {
@@ -355,4 +358,21 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
             "{sql}: {error:?}"
         );
     }
+    // Either interval form serves both kinds; a schedule that saves ticks runs in whole seconds.
+    run(&db, "CREATE SCHEDULE quoted_beat EVERY '2 minutes'");
+    run(
+        &db,
+        "CREATE SCHEDULE counted_tx EVERY 30 SECONDS TX (advance)",
+    );
+    let error = refusal(&db, "CREATE SCHEDULE half_beat EVERY '1500 milliseconds'");
+    let whole = "a schedule with no TX runs in whole seconds: 1500 milliseconds";
+    assert!(
+        matches!(&error, Error::PlanError(detail) if detail == whole),
+        "{error:?}"
+    );
+    let names: Vec<_> = rows(&db, "SHOW SCHEDULES")
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert!(names.contains(&text("quoted_beat")) && names.contains(&text("counted_tx")));
 }

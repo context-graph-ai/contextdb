@@ -71,7 +71,10 @@ pub(crate) fn cycle(
             let busy = report.work_remaining == Some(true);
             report.work_remaining = Some(*again || busy || report.compaction_waiting_on.is_some());
         }
-        Err(error) => report.failure = Some(error.to_string()),
+        // A failure a step named in full is kept.
+        Err(error) => {
+            report.failure.get_or_insert_with(|| error.to_string());
+        }
     }
     publish(open, report.clone());
     result.map(|again| (report, again))
@@ -254,8 +257,7 @@ fn stages(
         partitions += waiting;
         stalled += blocked;
     }
-    let runnable =
-        partitions > stalled || (partial && remaining > 0) || more_removal || more_delivery;
+    let runnable = partitions > stalled || (partial && remaining > 0) || more_removal;
     report.vector = VectorMaintenanceReport {
         maintenance_vectors_done: Some(done),
         maintenance_vectors_remaining: Some(remaining),
@@ -265,8 +267,9 @@ fn stages(
     let deferred = report.deferred.unwrap_or(0);
     report.deferred = Some(deferred + delivery_deferred);
     // Recovery leaves vector work and compaction for the following cycle, even
-    // when this step classified the final page; delivery and removal still run.
-    Ok(recovery.is_some() || changed && (runnable || more_compaction))
+    // when this step classified the final page; delivery and removal still run. A delivery
+    // ready now asks for another cycle even when this one made no progress.
+    Ok(recovery.is_some() || more_delivery || changed && (runnable || more_compaction))
 }
 
 /// Keeps in the folder's `space` file the partitions refused for room, each with the stamp of
@@ -520,9 +523,13 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let mut held = open
                 .quota
                 .lease((name.len() * 2 + 160) as u64, "schedule dispatch")?;
-            let Some((NamedDeclaration::Schedule(schedule), _)) =
-                staged.catalog.named_entry(&(Kind::Schedule, name.clone()))
-            else {
+            // The declaration run is held, so a failed run moves the due time only of this same
+            // declaration.
+            let key = (Kind::Schedule, name.clone());
+            let Some(declared) = staged.catalog.named.get(&key).cloned() else {
+                break;
+            };
+            let (NamedDeclaration::Schedule(schedule), _) = &**declared else {
                 break;
             };
             let every = schedule.every_ms;
@@ -602,7 +609,9 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let result = result.and_then(|()| staged.commit(kind));
             if let Err(error) = result {
                 let mut settlement = open.turn()?.begin()?;
-                if settlement.catalog.schedules.get(name) == Some(&due) {
+                let current = settlement.catalog.named.get(&key);
+                let same = current.is_some_and(|entry| Arc::ptr_eq(entry, &declared));
+                if same && settlement.catalog.schedules.get(name) == Some(&due) {
                     let mut catalog = settlement.catalog.next(&settlement.quota)?;
                     catalog.advance_schedule(name, next, settlement.work().changes)?;
                     *settlement.work().catalog = Arc::new(catalog);

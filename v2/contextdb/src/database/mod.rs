@@ -783,7 +783,8 @@ impl<A> Database<A> {
                     return Err(Error::CallbackReentry { operation });
                 }
                 let _delivery = purge.then(|| locked(&open.deliveries.active));
-                let held = open.take_writing_turn_and_delete_old_events()?;
+                let held =
+                    open.take_statement_turn_and_delete_old_events(&plan, &self.inner.reader)?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
@@ -819,7 +820,7 @@ impl<A> Database<A> {
                 // write takes that room first.
                 let result = match staging {
                     Err(error) if staged.changes.missing_pages.is_some() => {
-                        return Err(staged.release_and_delete_old_events(error)?);
+                        return Err(staged.release_and_delete_old_events(error).into_error());
                     }
                     staging => staging?,
                 };

@@ -437,14 +437,14 @@ fn run_function(
 /// no cell for reads as the table's stored default.
 fn row_values<Row: Default + Extend<(String, Value)>>(
     columns: impl Iterator<Item = (usize, String)>,
-    (values, left): StagedValues<'_>,
-    (table, staged): (&Table, &Staged),
+    ((values, left), from): (StagedValues<'_>, &dyn Read),
+    table: &Table,
     held: &mut Lease,
 ) -> Result<Row> {
     let mut row = Row::default();
     for (at, name) in columns {
         let value = match left.iter().find(|(slot, _)| *slot == at) {
-            Some((_, beside)) => Some(staged.changes.load(beside, held)?),
+            Some((_, beside)) => Some(from.load(beside, held)?),
             None => values.get(at).or_else(|| table.missing.get(at)).cloned(),
         }
         .unwrap_or(Value::Null);
@@ -459,7 +459,7 @@ fn row_values<Row: Default + Extend<(String, Value)>>(
 fn fired(
     trigger: &crate::types::TriggerDecl,
     table: &Table,
-    row: StagedValues<'_>,
+    row: (StagedValues<'_>, &dyn Read),
     staged: &Staged,
     (operation, depth): (RowOperation, u32),
 ) -> Result<(Fired, Lease)> {
@@ -491,7 +491,7 @@ fn fired(
     let mut bytes = (trigger.name.len() + trigger.table.len()) as u64;
     columns(&mut |at, of, name| {
         let named = of.map_or(0, |of| of.len() + 1) + name.len() + 128;
-        let value = row.0.get(at).or_else(|| table.missing.get(at));
+        let value = row.0.0.get(at).or_else(|| table.missing.get(at));
         bytes += named as u64 + value.map_or(0, heap_bytes);
     })?;
     let mut held = staged.quota.lease(bytes, "trigger row context")?;
@@ -506,12 +506,12 @@ fn fired(
     let run = match &trigger.trigger_type {
         TriggerType::Function { name: function } => FiredRun::Function {
             function: function.clone(),
-            params: row_values(named, row, (table, staged), &mut held)?,
+            params: row_values(named, row, table, &mut held)?,
         },
         _ => FiredRun::Code {
             table: trigger.table.clone(),
             operation,
-            values: row_values(named, row, (table, staged), &mut held)?,
+            values: row_values(named, row, table, &mut held)?,
         },
     };
     let fired = Fired {
@@ -557,7 +557,8 @@ pub(crate) fn with_bound(
 
 impl Dispatch {
     /// Queues the triggers `rows` fire; a row read from its note fires once and is not remembered.
-    /// A row DELETE removed from beneath the in-memory changes is read from that view.
+    /// A DELETE may remove a row that this transaction never changed in memory. In that case,
+    /// we read the row's last committed values from storage so its triggers get the removed row.
     fn enqueue<'s>(
         &mut self,
         staged: &'s Staged,
@@ -568,7 +569,9 @@ impl Dispatch {
         let changes = &staged.changes;
         for (table_id, key, row) in rows {
             let event = match row {
-                TriggerRow::Staged { operation, .. } => operation,
+                TriggerRow::Staged { operation, .. } | TriggerRow::Read { operation, .. } => {
+                    operation
+                }
                 TriggerRow::DeletedFromBase => RowOperation::Delete,
             };
             let Some(table) = staged.catalog.by_id(table_id) else {
@@ -580,8 +583,9 @@ impl Dispatch {
             {
                 continue;
             }
-            // A key the statement wrote through fired from its note: a removed one was there
-            // when the statement began and is gone from the view it left.
+            // This key's triggers already ran when the statement wrote it straight to storage.
+            // Skip it so they don't run twice. For a delete, that means the row existed before
+            // the statement and is gone now.
             if !noted
                 && self.through == Some(event)
                 && changes.noted(b'N', table_id, key, &staged.quota)?
@@ -589,16 +593,18 @@ impl Dispatch {
             {
                 continue;
             }
-            let read;
-            let row = match row {
-                TriggerRow::Staged { values, .. } => values,
+            // The removed row read from storage stays charged until its values are copied.
+            let (read, mut cover);
+            let row: (StagedValues<'_>, &dyn Read) = match row {
+                TriggerRow::Staged { values, .. } => (values, changes),
+                TriggerRow::Read { values, from, .. } => (values, from),
                 TriggerRow::DeletedFromBase => {
-                    let mut cover = staged.quota.peak_lease("trigger row")?;
+                    cover = staged.quota.peak_lease("trigger row")?;
                     let stored = changes.committed().row(table_id, key, &mut cover)?;
                     let stored = stored
                         .ok_or_else(|| changes.damaged("a changed row is not where it was"))?;
                     read = crate::store::split_cells(stored.cells);
-                    (&read.0[..], &read.1[..])
+                    ((&read.0[..], &read.1[..]), changes.committed())
                 }
             };
             for trigger in triggers_on(&staged.catalog, table_id, event) {
@@ -636,14 +642,14 @@ impl Dispatch {
         let mut cover = quota.peak_lease("trigger row")?;
         while self.initial.is_empty() && !after.is_empty() {
             let view = changes.committed();
-            let (id, key, row) =
+            let (id, key, row, from) =
                 match changes.next_written(view, after, &fires, (quota, &mut cover))? {
                     // A removed key is read as the statement found it, and only if it was there.
                     Some((id, key, None)) if event == RowOperation::Delete => {
                         let row = changes.first().row(id, &key, &mut cover)?;
-                        (id, key, row)
+                        (id, key, row, changes.first())
                     }
-                    Some((id, key, row)) if event != RowOperation::Delete => (id, key, row),
+                    Some((id, key, row)) if event != RowOperation::Delete => (id, key, row, view),
                     Some(_) => continue,
                     None => {
                         after.clear();
@@ -653,9 +659,10 @@ impl Dispatch {
             let Some(row) = row else { continue };
             let (values, left) = crate::store::split_cells(row.cells);
             let values = (&values[..], &left[..]);
-            let row = TriggerRow::Staged {
+            let row = TriggerRow::Read {
                 operation: event,
                 values,
+                from,
             };
             self.enqueue(staged, std::iter::once((id, &key, row)), 1)?;
         }
@@ -663,8 +670,10 @@ impl Dispatch {
     }
 }
 
-/// Whether a written-through key fired from its note: a written one is in the view the
-/// statement left, and a removed one was in the view it began with and is not in that view.
+/// Some statements write rows straight to storage and leave a note for each key they touched.
+/// Those keys already fired their triggers when the note was taken, so we must not fire them
+/// again. An inserted or updated key counts as already fired if its row exists after the
+/// statement. A deleted key counts if its row existed before the statement and is gone after.
 fn from_note(staged: &Staged, event: RowOperation, table: TableId, key: &Key) -> Result<bool> {
     let changes = &staged.changes;
     let left = changes.committed().contains(table, key)?;

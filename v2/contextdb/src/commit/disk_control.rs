@@ -65,7 +65,23 @@ impl Open {
     /// maintenance and waits for it to finish a cycle, then takes the turn and looks again. If
     /// that cycle freed nothing, the write is refused.
     pub(crate) fn take_writing_turn_and_delete_old_events(&self) -> Result<turn::Held<'_>> {
-        self.writing_turn(self.maintenance == Maintenance::Engine)
+        self.writing_turn(self.maintenance == Maintenance::Engine, &|| Ok(()))
+    }
+
+    /// [`Self::take_writing_turn_and_delete_old_events`] for one statement. After every take of
+    /// the turn, and before any event is deleted, it checks the statement again against the
+    /// declarations as they are now: what it names must exist, and the reader must hold its
+    /// write grants. A statement that no longer passes deletes nothing.
+    pub(crate) fn take_statement_turn_and_delete_old_events(
+        &self,
+        plan: &crate::sql::Plan,
+        reader: &crate::query::Reader,
+    ) -> Result<turn::Held<'_>> {
+        self.writing_turn(self.maintenance == Maintenance::Engine, &|| {
+            let catalog = self.newest()?.1;
+            crate::schema::check_statement_dependencies(plan, &catalog)?;
+            crate::query::check_write_grant_table(plan, &catalog, reader)
+        })
     }
 
     /// [`Self::take_writing_turn_and_delete_old_events`] for the open's own commit, made before
@@ -73,39 +89,24 @@ impl Open {
     /// deleted, it refuses at once, as it does when the caller runs maintenance, and waits for
     /// no cycle.
     pub(crate) fn take_writing_turn_at_open(&self) -> Result<turn::Held<'_>> {
-        self.writing_turn(false)
+        self.writing_turn(false, &|| Ok(()))
     }
 
-    /// Takes the turn as both of those do; `wait` says whether a write with no room waits for
-    /// the maintenance worker's next cycle.
-    fn writing_turn(&self, wait: bool) -> Result<turn::Held<'_>> {
+    /// Takes the turn as those do; `wait` says whether a write with no room waits for the
+    /// maintenance worker's next cycle, and `check` runs under each take of the turn, before any
+    /// event is deleted.
+    fn writing_turn(&self, wait: bool, check: &dyn Fn() -> Result<()>) -> Result<turn::Held<'_>> {
         let mut waited = false;
         loop {
             let held = self.turn()?;
-            let Some(usage) = self.reclaim_event_pages(&held)?.wait_usage else {
-                self.delete_old_events_over_cap(&held, None)?;
+            check()?;
+            let Some(usage) = self.make_room(&held)? else {
                 return Ok(held);
             };
-            let refused = |hint| Error::DiskLimitExceeded {
-                operation: "write",
-                current_bytes: usage.used_bytes,
-                limit_bytes: usage.limit_bytes,
-                hint,
-            };
-            let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
-            let stuck = || -> Result<Error> {
-                Ok(refused(if self.store.readers_hold()? {
-                    crate::store::READERS
-                } else if last_cycle.memory_refused == Some(true) {
-                    "maintenance was refused memory and could free no space; raise the memory limit"
-                } else {
-                    "nothing is left to free; raise the disk limit or remove data"
-                }))
-            };
             if !wait {
-                let finding = |_| Ok(refused("free space is being found; run maintenance"));
-                return Err(self.store.recovery_state()?.0.map_or_else(stuck, finding)?);
+                return Err(self.no_room(usage, true)?);
             }
+            let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
             let removed = last_cycle.removed_records.unwrap_or(0);
             let expired = last_cycle.expired_rows.unwrap_or(0);
             if waited
@@ -114,16 +115,51 @@ impl Open {
                 && last_cycle.compaction_advanced != Some(true)
                 && removed + expired == 0
             {
-                return Err(stuck()?);
+                return Err(self.no_room(usage, false)?);
             }
             let generation = self.signal.generation();
             drop(held);
             self.signal.wake();
             if !self.signal.wait_progress(generation) {
-                return Err(stuck()?);
+                return Err(self.no_room(usage, false)?);
             }
             waited = true;
         }
+    }
+
+    /// Under the turn, deletes the oldest saved events while the disk is short of room or the
+    /// log is past `EVENT_LOG_MAX`. Answers the disk usage when there is still no room.
+    pub(super) fn make_room(
+        &self,
+        held: &turn::Held<'_>,
+    ) -> Result<Option<crate::store::DiskUsage>> {
+        let Some(usage) = self.reclaim_event_pages(held)?.wait_usage else {
+            self.delete_old_events_over_cap(held, None)?;
+            return Ok(None);
+        };
+        Ok(Some(usage))
+    }
+
+    /// The refusal of a write that found no room at `usage`: when `finding` and free space is
+    /// still being found, that it is; otherwise why nothing more can be freed.
+    pub(super) fn no_room(&self, usage: crate::store::DiskUsage, finding: bool) -> Result<Error> {
+        let refused = |hint| Error::DiskLimitExceeded {
+            operation: "write",
+            current_bytes: usage.used_bytes,
+            limit_bytes: usage.limit_bytes,
+            hint,
+        };
+        if finding && self.store.recovery_state()?.0.is_some() {
+            return Ok(refused("free space is being found; run maintenance"));
+        }
+        let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
+        Ok(refused(if self.store.readers_hold()? {
+            crate::store::READERS
+        } else if last_cycle.memory_refused == Some(true) {
+            "maintenance was refused memory and could free no space; raise the memory limit"
+        } else {
+            "nothing is left to free; raise the disk limit or remove data"
+        }))
     }
 
     /// Makes room for a write at the disk limit, under the turn. The pages needed are
@@ -192,18 +228,18 @@ impl Open {
         &self,
         held: &turn::Held<'_>,
         missing_pages: Option<NonZeroU64>,
-        mut error: Error,
-    ) -> Result<Error> {
-        if let Some(target) = reclaim_target(&error, missing_pages) {
+        error: &mut Error,
+    ) -> Result<()> {
+        if let Some(target) = reclaim_target(error, missing_pages) {
             let retired_bytes =
                 self.delete_oldest_events(held, crate::store::events_filling(target))?;
             self.extra_room_target.fetch_max(target, Relaxed);
             let retired = self.reclaim_event_pages(held)?.retired || retired_bytes > 0;
-            if let (true, Error::DiskLimitExceeded { hint, .. }) = (retired, &mut error) {
+            if let (true, Error::DiskLimitExceeded { hint, .. }) = (retired, error) {
                 *hint = EVENTS_DELETED;
             }
         }
-        Ok(error)
+        Ok(())
     }
 
     /// Retires the oldest saved events in one commit, until `bytes` of them are gone or

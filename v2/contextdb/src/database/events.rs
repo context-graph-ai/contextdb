@@ -128,6 +128,8 @@ impl Database {
         if let Some(counters) = locked(&open.deliveries.counters).get_mut(sink) {
             counters.scan = None;
         }
+        let moved = &open.deliveries.passes_and_seeks;
+        moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         open.signal.wake();
         Ok(())
     }

@@ -110,6 +110,7 @@ impl Draft {
             open.take_writing_turn_and_delete_old_events()?
         };
         open.commit(held, staged, Open::commit_to_store, CommitKind::User)
+            .map_err(Refusal::into_error)
             .map(|_| ())
     }
 
@@ -199,6 +200,12 @@ impl Stage<'_> {
     /// Commits the work through the one commit function of the store whose turn it holds.
     /// Saves the work and its events in one transaction under the held turn.
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
+        self.commit_delivery(kind).map_err(Refusal::into_error)
+    }
+
+    /// Commits the work as [`Self::commit`] does, answering a refusal with the write's own error
+    /// kept apart from any error of cleaning up after it.
+    pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
         let Stage(held, staged) = self;
         held.0
             .commit(held, staged, Open::commit_to_store, kind)
@@ -211,16 +218,59 @@ impl Stage<'_> {
         let Stage(held, staged) = self;
         held.0
             .commit(held, staged, Open::commit_measuring_disk, CommitKind::User)
+            .map_err(Refusal::into_error)
     }
 
     /// Lets the refused write's staged work go and, still holding the writer's turn, deletes the
     /// oldest saved events to make the room it missed, before another writer can commit or
     /// change the disk limit.
-    pub(crate) fn release_and_delete_old_events(self, error: Error) -> Result<Error> {
+    pub(crate) fn release_and_delete_old_events(self, error: Error) -> Refusal {
         let Stage(held, staged) = self;
         let (missing_pages, _) = staged.release();
-        held.0
-            .delete_old_events_after_refusal(&held, missing_pages, error)
+        held.0.refused(&held, missing_pages, error)
+    }
+}
+
+impl Held<'_> {
+    /// Deletes the oldest saved events under this turn while the disk is short of room or the
+    /// log is past `EVENT_LOG_MAX`. Refuses a remaining shortage at once, without waiting for
+    /// maintenance, and otherwise answers this same turn.
+    pub(crate) fn delete_old_events_without_waiting(self) -> Result<Self> {
+        let open = self.0;
+        match open.make_room(&self)? {
+            None => Ok(self),
+            Some(usage) => Err(open.no_room(usage, true)?),
+        }
+    }
+}
+
+/// A refused write's own error, and the errors of cleaning up after it, each kept apart.
+pub(crate) struct Refusal {
+    /// What refused the write.
+    pub(crate) error: Error,
+    /// Deleting old events for the room the write missed failed with this.
+    pub(crate) reclaim: Option<Box<Error>>,
+    /// Storing the write's firings as rolled back failed with this.
+    pub(crate) rollback: Option<Box<Error>>,
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            reclaim: None,
+            rollback: None,
+        }
+    }
+}
+
+impl Refusal {
+    /// The one error a caller is answered with: the rollback's, else the reclaim's, else the
+    /// write's own.
+    pub(crate) fn into_error(self) -> Error {
+        self.rollback
+            .or(self.reclaim)
+            .map_or(self.error, |cleanup| *cleanup)
     }
 }
 
@@ -315,13 +365,13 @@ impl Open {
         staged: Staged,
         to_store: ToStore,
         kind: CommitKind<'_>,
-    ) -> Result<Option<DiskMeasurement>> {
+    ) -> std::result::Result<Option<DiskMeasurement>, Refusal> {
         let (mut staged, overtaken) = self.settle_rows(&held, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind);
         locked(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
-            Ok(written) => self.after_commit(held, staged, written),
-            Err(error) => Err(self.retire_events_and_record_rollback(&held, staged, error)?),
+            Ok(written) => Ok(self.after_commit(held, staged, written)?),
+            Err(error) => Err(self.retire_events_and_record_rollback(&held, staged, error)),
         }
     }
 
@@ -336,7 +386,11 @@ impl Open {
     ///    rules are checked.
     ///
     /// Returns the staged write and, if it was rebased, its original snapshot.
-    fn settle_rows(&self, held: &Held<'_>, mut staged: Staged) -> Result<(Staged, Option<View>)> {
+    fn settle_rows(
+        &self,
+        held: &Held<'_>,
+        mut staged: Staged,
+    ) -> std::result::Result<(Staged, Option<View>), Refusal> {
         let part = |staged: &mut Staged| {
             let (changes, passes) = (&mut staged.changes, &mut staged.passes);
             self.part(changes, &staged.catalog, &staged.quota, passes)
@@ -350,7 +404,7 @@ impl Open {
                 // The write's storage transaction would hold the pages that retired events
                 // free, so the write is let go before any event retires.
                 let (missing_pages, _nothing_fired) = staged.release();
-                return Err(self.delete_old_events_after_refusal(held, missing_pages, error)?);
+                return Err(self.refused(held, missing_pages, error));
             }
         };
         let super::HostRun {
@@ -359,7 +413,7 @@ impl Open {
         } = super::fire(self, staged);
         match result.and_then(|()| part(&mut staged)) {
             Ok(()) => Ok((staged, overtaken)),
-            Err(error) => Err(self.retire_events_and_record_rollback(held, staged, error)?),
+            Err(error) => Err(self.retire_events_and_record_rollback(held, staged, error)),
         }
     }
 
@@ -623,22 +677,32 @@ impl Open {
         held: &Held<'_>,
         staged: Staged,
         error: Error,
-    ) -> Result<Error> {
+    ) -> Refusal {
         self.failed(&staged.changes, staged.source, &error);
         // The write's storage transaction would hold the pages that retired events free, so
         // the write is let go before any event retires.
         let (missing_pages, audit) = staged.release();
-        match self.delete_old_events_after_refusal(held, missing_pages, error) {
-            Ok(error) => {
-                self.rolled_back(held, audit, &error)?;
-                Ok(error)
-            }
-            Err(reclaim_error) => {
-                // The firings are stored as rolled back before any refusal returns; a failure
-                // to store them is the error the caller sees.
-                self.rolled_back(held, audit, &reclaim_error)?;
-                Err(reclaim_error)
-            }
+        let mut refusal = self.refused(held, missing_pages, error);
+        // The firings are stored as rolled back before any refusal returns, with the error the
+        // caller would otherwise see.
+        let reason = refusal.reclaim.as_deref().unwrap_or(&refusal.error);
+        refusal.rollback = self.rolled_back(held, audit, reason).err().map(Box::new);
+        refusal
+    }
+
+    /// Deletes the oldest saved events when that makes the room a refused write missed, keeping
+    /// any error of doing so apart from the write's own.
+    fn refused(
+        &self,
+        held: &Held<'_>,
+        missing_pages: Option<std::num::NonZeroU64>,
+        mut error: Error,
+    ) -> Refusal {
+        let reclaim = self.delete_old_events_after_refusal(held, missing_pages, &mut error);
+        Refusal {
+            error,
+            reclaim: reclaim.err().map(Box::new),
+            rollback: None,
         }
     }
 

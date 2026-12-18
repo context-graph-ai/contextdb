@@ -132,7 +132,7 @@ fn gone_copy_to_erase(
     {
         return Ok(None);
     }
-    let mut values = record.row_values(first, &mut decoded)?;
+    let mut values = record.row_values(first, &mut decoded, |_| true)?;
     let columns = table.meta.columns.iter().zip(&table.missing);
     let row: Vec<_> = columns
         .map(|(column, missing)| {

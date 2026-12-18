@@ -12,15 +12,8 @@ use crate::types::{Error, EventSource, EventTypeDecl, Kind, Result, ScheduleKind
 /// Reads only the catalog supplied by the caller.
 pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
     use NamedDeclaration::*;
-    let named = |kind, name: &str| {
-        catalog
-            .named_entry(&(kind, name.to_owned()))
-            .map(|(d, _)| d)
-    };
-    let missing =
-        |noun: &str, name: &str| check::invalid(format!("{noun} '{name}' does not exist"));
-    let decl = match plan {
-        Plan::DeclareNamed(decl, _) => decl,
+    match plan {
+        Plan::DeclareNamed(decl, _) => check_targets(decl, catalog),
         Plan::DropNamed { kind, name, .. } => {
             let mut values = catalog.named_values().map(|(declared, _)| declared);
             let user = values.find_map(|declared| match (kind, declared) {
@@ -43,10 +36,33 @@ pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
                 )),
                 _ => None,
             }));
-            return user.map_or(Ok(()), |reason| Err(check::invalid(reason)));
+            user.map_or(Ok(()), |reason| Err(check::invalid(reason)))
         }
-        _ => return Ok(()),
+        _ => Ok(()),
+    }
+}
+
+/// Checks that every stored declaration's table, function, schedule and endpoints exist and
+/// that each route's source fits its sink's function, once every record of a store is loaded.
+pub(crate) fn check_stored(catalog: &Catalog) -> Result<()> {
+    for (declared, _) in catalog.named_values() {
+        check_targets(declared, catalog)?;
+        check_pairing(declared, catalog)?;
+    }
+    Ok(())
+}
+
+/// Refuses a declaration whose table, function, schedule or route endpoints do not exist, or an
+/// event type on a schedule that runs host code.
+fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
+    use NamedDeclaration::*;
+    let named = |kind, name: &str| {
+        catalog
+            .named_entry(&(kind, name.to_owned()))
+            .map(|(d, _)| d)
     };
+    let missing =
+        |noun: &str, name: &str| check::invalid(format!("{noun} '{name}' does not exist"));
     match decl {
         Trigger(d) => {
             catalog

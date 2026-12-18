@@ -612,7 +612,8 @@ schedule's name. A tick goes only to code connected through a handle that is not
 
 `CREATE SINK name FUNCTION f` delivers by running the SQL function `f` in its own transaction,
 under the writer's turn, with no host code, so it also works in `contextdb --write`. The function
-reads the saved row as `$table.column` and runs with the engine's full authority, as `system`.
+reads the saved row as `$table.column` and runs with the engine's full authority, as `system`;
+only the saved values it reads are decoded.
 Its writes and the sink's bookmark commit together: a delivery is done exactly when its effects
 are saved, and a crash before that runs it again. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
@@ -626,7 +627,9 @@ or back, while deliveries wait for it. The maintenance report counts confirmed d
 both kinds. The shell registers no host callbacks.
 
 Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
-`SinkEvent::route` together, and one event comes twice when two routes lead to the same sink.
+`SinkEvent::route` together, and one event comes twice when two routes lead to the same sink,
+in the order of the routes' names. Code that asks to be tried again waits for a later poll: the
+report's `work_remaining` does not count it until other code is connected.
 A delivered event stays in the log until it is removed for room or erased; `PURGE` and
 `DROP TABLE` erase the row events of the rows they remove and keep each commit's own events.
 The log keeps its newest 64 MiB and gives its oldest events way at the disk limit, so a sink
@@ -641,7 +644,7 @@ owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero wit
 `missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
 own events under, `commit` and those beginning `setting.`, `schema.`, `row.` and `schedule.`,
 with `SchemaInvalid`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text -->
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once -->
 
 
 `DROP TRIGGER`, `DROP ROUTE` and `DROP SCHEDULE` accept `IF EXISTS`;
@@ -695,7 +698,8 @@ handle that is not narrowed. A row inserted and then updated in one transaction 
 table's `UPDATE` triggers.
 <!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, an_update_after_an_insert_of_one_key_fires_the_update_trigger, every_script_gives_its_expected_output -->
 
-`CREATE SCHEDULE beat EVERY 60 SECONDS` with no `TX` needs no code. Each time it is due it saves
+`CREATE SCHEDULE beat EVERY 60 SECONDS` with no `TX` needs no code, and runs in whole seconds
+(`EVERY '1 minute'` is the same; `EVERY '1500 milliseconds'` is refused). Each time it is due it saves
 one `schedule.due` event, subject the schedule's name, principal `system` and body `{}`, in the
 same commit as its next due time, even when no route selects it; several intervals missed save
 one tick. `CREATE EVENT TYPE beat_due WHEN SCHEDULE beat` lets routes take the tick to a sink,

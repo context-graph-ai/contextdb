@@ -406,3 +406,122 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
 }
+
+/// The routes of one event reach a sink in route-name order, whatever the order of their event
+/// types. Code that asks to be tried again is left for a later poll: the cycle reports no work
+/// ready until other code is connected.
+#[test]
+fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
+    let folder = folder("sibling-order");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE first WHEN INSERT ON t",
+        "CREATE EVENT TYPE second WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE z EVENT first TO out",
+        "CREATE ROUTE a EVENT second TO out",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        run(&db, sql);
+    }
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let into = called.clone();
+    let retrying = db.connect_sink("out", None, move |event| {
+        into.lock().unwrap().push(event.route.clone());
+        Err(contextdb::SinkError::Transient("later".into()))
+    });
+    let retrying = retrying.expect("connect code that asks to be tried again");
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        *called.lock().unwrap(),
+        ["a", "z"],
+        "each route once, by name"
+    );
+    assert_eq!(
+        report.work_remaining,
+        Some(false),
+        "a retry waits for a later poll"
+    );
+    drop(retrying);
+    let kept = connect(&db, "out");
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(2));
+    let routes: Vec<_> = kept
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.route.clone())
+        .collect();
+    assert_eq!(routes, ["a", "z"]);
+    drop(kept);
+    close(db);
+}
+
+/// Text that does not shrink when packed, `bytes` long.
+fn noise(bytes: usize) -> String {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..bytes)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from(b'a' + (seed % 26) as u8)
+        })
+        .collect()
+}
+
+/// A SQL function is handed only the saved values it reads. Under a limit that holds a large
+/// saved row once but not twice, a function that reads only the row's id runs. One that reads
+/// the large value is refused for memory, the refusal is returned, and the delivery stays owed
+/// as it was, with no failure saved.
+#[test]
+fn a_function_sink_decodes_only_the_values_it_reads() {
+    const LIMIT: usize = 24 << 20;
+    let body = noise(9 << 20);
+    let folder = folder("function-sink-memory");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)",
+        "CREATE TABLE seen (id INT PRIMARY KEY)",
+        "CREATE FUNCTION note_id AS 'INSERT INTO seen (id) VALUES ($big.id)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON big",
+        "CREATE SINK ids FUNCTION note_id",
+        "CREATE ROUTE to_ids EVENT made TO ids",
+    ] {
+        run(&db, sql);
+    }
+    let insert = |db: &Database, id: i64| {
+        let values = params! {"id" => id, "body" => body.clone()};
+        db.execute("INSERT INTO big VALUES ($id, $body)", &values)
+            .unwrap();
+    };
+    insert(&db, 1);
+    close(db);
+    let db = open_limited(&folder, LIMIT);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(rows(&db, "SELECT id FROM seen"), [[Value::Int64(1)]]);
+    close(db);
+    let db = open(&folder);
+    for sql in [
+        "CREATE FUNCTION check_body AS 'UPDATE seen SET id = id WHERE $big.body IS NULL'",
+        "CREATE SINK bodies FUNCTION check_body",
+        "CREATE ROUTE to_bodies EVENT made TO bodies",
+    ] {
+        run(&db, sql);
+    }
+    insert(&db, 2);
+    close(db);
+    let db = open_limited(&folder, LIMIT);
+    let refused = db.run_maintenance_cycle();
+    assert!(
+        matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    let shown = sink_row(&db, "bodies");
+    assert_eq!(shown["waiting"], Value::Int64(1));
+    assert_eq!(shown["attempts"], Value::Int64(0));
+    assert_eq!(shown["last_failure"], Value::Null);
+    close(db);
+}

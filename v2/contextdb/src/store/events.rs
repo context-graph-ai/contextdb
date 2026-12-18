@@ -38,7 +38,7 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use redb::ReadableTable as _;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::disk::{
     EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, number, remove_slices, save_slices,
@@ -1241,13 +1241,15 @@ impl<'a> EventRecord<'a> {
         }))
     }
 
-    /// The row's values by column name, charged to `lease` as each is read. They are read once,
-    /// into the map the sink is handed.
+    /// The values of the row's columns that `wanted` keeps, by column name, read once into the
+    /// map the caller is handed. The map's entries and names are charged to `lease` before it
+    /// is filled, and each value as it is read. A column left out is stepped over undecoded.
     pub(crate) fn row_values(
         &self,
         view: &View,
         lease: &mut Lease,
-    ) -> Result<HashMap<String, Value>> {
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, Value>> {
         let damaged = || view.damaged("an invalid row event");
         // A separate lease covers the temporary body buffer, so its charge ends here. The
         // caller's lease still covers the returned map.
@@ -1256,12 +1258,12 @@ impl<'a> EventRecord<'a> {
             .plain_body(view, &mut buffer, &mut body_lease)?
             .ok_or_else(damaged)?;
         let row_body = split_row_body(body).ok_or_else(damaged)?;
-        let names = row_body.names;
-        let slot = size_of::<(String, Value)>() as u64 + 16;
-        let name_bytes: usize = names.iter().map(str::len).sum();
-        lease.grow(names.len() as u64 * slot + name_bytes as u64)?;
-        let mut row = HashMap::with_capacity(names.len());
-        let sound = read_row_values(row_body, lease, |name, value| {
+        let kept = || row_body.names.iter().filter(|name| wanted(name));
+        let name_bytes: usize = kept().map(str::len).sum();
+        let entry = crate::memory::node::<(String, Value)>();
+        lease.grow(kept().count() as u64 * entry + name_bytes as u64)?;
+        let mut row = BTreeMap::new();
+        let sound = read_row_values(row_body, lease, &wanted, |name, value| {
             row.insert(name.to_owned(), value);
         })?;
         sound.then_some(row).ok_or_else(damaged)
@@ -1288,7 +1290,7 @@ impl<'a> EventRecord<'a> {
         let names = row_body.names;
         held.room(values, names.len())?;
         values.reserve_exact(names.len());
-        if !read_row_values(row_body, held, |_, value| values.push(value))? {
+        if !read_row_values(row_body, held, &|_| true, |_, value| values.push(value))? {
             return Ok(None);
         }
         let Some(row) = RowImage::new(names, values) else {
@@ -1309,15 +1311,23 @@ struct RowBody<'a> {
     values: &'a [u8],
 }
 
-/// Reads a row body's values in column order, charging each to `lease`, and hands each to `each`
-/// with its column's name. Answers false when the body is damaged: a value cannot be read, or
-/// bytes are left over after the last.
+/// Reads a row body's values in column order, charging each to `lease`, and hands each column
+/// `wanted` keeps to `each` with its name; the others are stepped over undecoded. Answers false
+/// when the body is damaged: a value cannot be read or stepped over, or bytes are left over
+/// after the last.
 fn read_row_values<'a>(
     RowBody { names, mut values }: RowBody<'a>,
     lease: &mut Lease,
+    wanted: &dyn Fn(&str) -> bool,
     mut each: impl FnMut(&'a str, Value),
 ) -> Result<bool> {
     for name in names.iter() {
+        if !wanted(name) {
+            if record::skip_event_value(&mut values).is_none() {
+                return Ok(false);
+            }
+            continue;
+        }
         let Some(value) = record::read_value(&mut values, lease)? else {
             return Ok(false);
         };

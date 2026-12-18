@@ -462,41 +462,52 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
     })
 }
 
-/// `EVERY <n> SECONDS`: a positive whole number of seconds, in milliseconds.
-fn seconds_interval(seconds: &Pair<'_>) -> Result<u64> {
-    let digits = first(seconds.clone());
-    let refused = || {
-        let text = crate::types::excerpt(seconds.as_str());
-        Error::PlanError(format!("invalid schedule interval: {text}"))
+/// `EVERY <n> SECONDS` or `EVERY '<n> <unit>'`: a positive interval in milliseconds. A schedule
+/// with no TX saves ticks in whole seconds only.
+fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
+    let (count, multiplier, text) = match child(pair.clone(), Rule::schedule_seconds) {
+        Some(seconds) => (
+            first(seconds.clone()).as_str().to_owned(),
+            1000,
+            seconds.as_str().to_owned(),
+        ),
+        None => {
+            let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
+            let words: Vec<_> = text.split_whitespace().collect();
+            let multiplier = match words.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("millisecond" | "milliseconds") if words.len() == 2 => 1,
+                Some("second" | "seconds") if words.len() == 2 => 1000,
+                Some("minute" | "minutes") if words.len() == 2 => 60_000,
+                Some("hour" | "hours") if words.len() == 2 => 3_600_000,
+                _ => 0,
+            };
+            (
+                words.first().copied().unwrap_or("").to_owned(),
+                multiplier,
+                text,
+            )
+        }
     };
-    let count: u64 = digits.as_str().parse().map_err(|_| refused())?;
-    count
-        .checked_mul(1000)
-        .filter(|ms| *ms > 0)
-        .ok_or_else(refused)
+    let every_ms = count
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|ms| *ms > 0);
+    let text = crate::types::excerpt(&text);
+    match every_ms {
+        Some(ms) if saves_ticks && ms % 1000 != 0 => Err(Error::PlanError(format!(
+            "a schedule with no TX runs in whole seconds: {text}"
+        ))),
+        Some(ms) => Ok(ms),
+        None => Err(Error::PlanError(format!(
+            "invalid schedule interval: {text}"
+        ))),
+    }
 }
 
-/// `EVERY '<n> <unit>' TX (code) [MISSED_TICK_POLICY '<policy>' [WITHIN <n> SECONDS]]`: the
-/// interval in milliseconds and the Rust code it runs.
-fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<(u64, ScheduleKind)> {
-    let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
-    let words: Vec<_> = text.split_whitespace().collect();
-    let multiplier = match words.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("millisecond" | "milliseconds") => 1,
-        Some("second" | "seconds") => 1000,
-        Some("minute" | "minutes") => 60_000,
-        Some("hour" | "hours") => 3_600_000,
-        _ => 0,
-    };
-    let every_ms = words
-        .first()
-        .and_then(|s| s.parse::<u64>().ok())
-        .and_then(|n| n.checked_mul(multiplier))
-        .filter(|n| *n > 0 && words.len() == 2)
-        .ok_or_else(|| {
-            let text = crate::types::excerpt(&text);
-            Error::PlanError(format!("invalid schedule interval: {text}"))
-        })?;
+/// `TX (code) [MISSED_TICK_POLICY '<policy>' [WITHIN <n> SECONDS]]`: the Rust code a schedule runs
+/// and what it does with ticks it missed.
+fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<ScheduleKind> {
     let policy = child(pair.clone(), Rule::missed_tick_clause);
     let missed_tick_policy = policy
         .clone()
@@ -517,12 +528,11 @@ fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<(u64, ScheduleKind
         .and_then(|p| child(p, Rule::integer))
         .map(|p| number(&p, "catch-up seconds"))
         .transpose()?;
-    let kind = ScheduleKind::Callback {
+    Ok(ScheduleKind::Callback {
         name: code,
         missed_tick_policy,
         catch_up_within_seconds,
-    };
-    Ok((every_ms, kind))
+    })
 }
 
 /// `CREATE [OR REPLACE] FUNCTION name [()] AS '<statement>'`. Its text is read when the
@@ -594,10 +604,11 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
             }),
         }),
         Rule::create_schedule_stmt => {
-            let (every_ms, kind) = match child(pair.clone(), Rule::schedule_seconds) {
-                Some(seconds) => (seconds_interval(&seconds)?, ScheduleKind::SaveTick),
-                None => callback_schedule(&pair, names.next().expect("the code it runs"))?,
+            let kind = match names.next() {
+                Some(code) => callback_schedule(&pair, code)?,
+                None => ScheduleKind::SaveTick,
             };
+            let every_ms = schedule_interval(&pair, kind == ScheduleKind::SaveTick)?;
             Schedule(ScheduleDecl {
                 name,
                 every_ms,

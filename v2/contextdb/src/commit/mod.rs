@@ -13,7 +13,7 @@ pub use observers::SubscriptionMetrics;
 pub(crate) use observers::active;
 pub use triggers::InSave;
 pub(crate) use triggers::{HostRun, Triggers, fire, running, running_here, with_bound};
-pub(crate) use turn::{CommitKind, Draft, Turn};
+pub(crate) use turn::{CommitKind, Draft, Refusal, Turn};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use std::cell::RefCell;

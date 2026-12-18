@@ -487,6 +487,15 @@ pub(super) fn decode_value(mut bytes: &[u8]) -> Option<Value> {
     take_value(tag, &mut bytes).filter(|_| bytes.is_empty())
 }
 
+/// Steps over one value of a saved event without decoding it. `None` for a cell an event never
+/// holds (one written beside the row, a reduced vector, a write's number) or one cut short.
+pub(crate) fn skip_event_value(bytes: &mut &[u8]) -> Option<()> {
+    if matches!(bytes.first(), Some(&(WRITTEN | BESIDE | REDUCED))) {
+        return None;
+    }
+    skip_cell(bytes).map(drop)
+}
+
 pub(crate) fn read_value(bytes: &mut &[u8], held: &mut Lease) -> types::Result<Option<Value>> {
     if bytes.first() == Some(&REDUCED) {
         return Ok(None);

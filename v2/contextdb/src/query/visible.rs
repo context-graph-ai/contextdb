@@ -87,22 +87,25 @@ impl<'a> Visible<'a> {
     ) -> Result<Visible<'a>> {
         let cover = lease.peak_lease();
         let mut acl = None;
-        if let Some((from, [access, issuer, subject], (issued_by, name))) =
-            grant_table(table, catalog, reader)?
+        if let Some(GrantTable {
+            table: from,
+            access_column: access,
+            issuer_column,
+            subject_column,
+            reader_issuer,
+            reader_subject,
+        }) = grant_table(table, catalog, reader)?
         {
             let columns = &from.meta.columns;
-            let named: usize = [access, issuer, subject]
-                .map(|at| columns[at].name.len())
-                .iter()
-                .sum();
-            let text = issued_by.len() + name.len();
+            let positions = [access, issuer_column, subject_column];
+            let named: usize = positions.map(|at| columns[at].name.len()).iter().sum();
+            let text = reader_issuer.len() + reader_subject.len();
             lease.grow((4 * (named + text) + 1024 + columns.len()) as u64)?;
             let values = [
                 Value::Uuid(Uuid::nil()),
-                Value::Text(issued_by.to_owned()),
-                Value::Text(name.to_owned()),
+                Value::Text(reader_issuer.to_owned()),
+                Value::Text(reader_subject.to_owned()),
             ];
-            let positions = [access, issuer, subject];
             let (filter, params) = super::table::equal(from, &positions, &values);
             let mut filtered = vec![false; columns.len()];
             reads(&filter, &crate::query::scope(from), &params, &mut filtered)?;
@@ -188,9 +191,21 @@ impl<'a> Visible<'a> {
     }
 }
 
-/// A grant table, the positions of its access ID, issuer and subject columns, and the reader's
-/// issuer and subject.
-type GrantTable<'a> = (&'a Table, [usize; 3], (&'a str, &'a str));
+/// The grant table a reader's grants are looked up in, and what a grant must hold to match.
+struct GrantTable<'a> {
+    /// The table that holds the grants.
+    table: &'a Table,
+    /// The place of the column a grant names the access ID in.
+    access_column: usize,
+    /// The place of the `issuer` column.
+    issuer_column: usize,
+    /// The place of the `subject` column.
+    subject_column: usize,
+    /// The issuer of the reader's principal, which a grant's `issuer` equals.
+    reader_issuer: &'a str,
+    /// The name of the reader's principal, which a grant's `subject` equals.
+    reader_subject: &'a str,
+}
 
 /// The grant table a reader looks its grants up in, the positions of its access ID, issuer and
 /// subject columns, and the reader's issuer and subject; `None` for a table with no access
@@ -236,12 +251,14 @@ fn grant_table<'a>(
             ))),
         }
     };
-    let positions = [
-        column("access ID", access, ColumnType::Uuid)?,
-        column("issuer", "issuer", ColumnType::Text)?,
-        column("subject", "subject", ColumnType::Text)?,
-    ];
-    Ok(Some((grants, positions, (issued.issuer(), issued.name()))))
+    Ok(Some(GrantTable {
+        table: grants,
+        access_column: column("access ID", access, ColumnType::Uuid)?,
+        issuer_column: column("issuer", "issuer", ColumnType::Text)?,
+        subject_column: column("subject", "subject", ColumnType::Text)?,
+        reader_issuer: issued.issuer(),
+        reader_subject: issued.name(),
+    }))
 }
 
 /// Checks the grant columns this reader needs for a standalone write.

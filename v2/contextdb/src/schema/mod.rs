@@ -46,7 +46,7 @@ use crate::store::{
 pub(crate) use crate::types::Quantization;
 use crate::types::{
     ColumnType, Error, EventSource, EventTypeDecl, FunctionDecl, IndexDecl, Kind, Result,
-    SortDirection, TableMeta, TriggerDecl, TriggerType, Value, VectorIndexRef, VectorSearchMode,
+    ScheduleKind, SortDirection, TableMeta, Value, VectorIndexRef, VectorSearchMode,
 };
 
 pub(crate) const SCHEMA: u64 = 64;
@@ -540,6 +540,12 @@ impl Catalog {
         self.functions.get(name).map(|f| &***f)
     }
 
+    /// The shared entry of the function of this name, whose identity changes when it is
+    /// declared again.
+    pub(crate) fn function_entry(&self, name: &str) -> Option<&Arc<Owned<Function>>> {
+        self.functions.get(name)
+    }
+
     /// Returns the declared sink for delivery, registration or seek.
     /// An unknown name gives SinkNotDeclared.
     pub(crate) fn require_sink(&self, name: &str) -> Result<&crate::types::SinkDecl> {
@@ -599,8 +605,11 @@ impl Catalog {
             let mut charge = quota.lease(0, "loading declarations")?;
             if bytes.first() != Some(&(Kind::Table as u8)) {
                 let (decl, heap) = record::decode_named(bytes, view, &mut charge, &mut cover)?;
+                // A schedule runs at a positive interval, and one that saves ticks in whole
+                // seconds.
                 if let NamedDeclaration::Schedule(d) = &decl
-                    && d.every_ms == 0
+                    && (d.every_ms == 0
+                        || (d.kind == ScheduleKind::SaveTick && d.every_ms % 1000 != 0))
                 {
                     return Err(view.damaged("inconsistent schedule runtime state"));
                 }
@@ -643,16 +652,20 @@ impl Catalog {
                 },
             )?;
         }
+        // Each schedule has exactly one due time, and each due time a schedule.
+        let declared = |name: &String| catalog.named.contains_key(&(Kind::Schedule, name.clone()));
+        let schedules = catalog.named.keys().filter(|key| key.0 == Kind::Schedule);
+        let cursors = |key: &(Kind, String)| catalog.schedules.contains_key(&key.1);
+        if !catalog.schedules.keys().all(declared) || !schedules.clone().all(cursors) {
+            return Err(view.damaged("inconsistent schedule runtime state"));
+        }
         // Stored records load in the order of their kinds, so a trigger loads before the
-        // function it runs. Whether each trigger's function exists is checked only here, once
-        // every record is loaded.
+        // function it runs. Whether every stored link holds is checked only here, once every
+        // record is loaded.
         let mut runs = catalog
             .named_values()
             .filter_map(|(declared, _)| match declared {
-                NamedDeclaration::Trigger(TriggerDecl {
-                    trigger_type: TriggerType::Function { name },
-                    ..
-                }) => Some(name),
+                NamedDeclaration::Trigger(trigger) => trigger.trigger_type.function(),
                 _ => None,
             });
         if runs.any(|function| catalog.function(function).is_none()) {
@@ -660,6 +673,10 @@ impl Catalog {
             return Err(view.damaged("a stored trigger runs a function the store does not hold"));
         }
         drop(runs);
+        dependencies::check_stored(&catalog).map_err(|error| match error.is_engine_error() {
+            true => error,
+            false => view.damaged("invalid stored event dependency"),
+        })?;
         // A reference may name a table loaded after its own.
         let _copy = quota.lease(catalog.pointers(), "loading declarations")?;
         for table in catalog.tables.clone().into_values() {
@@ -1045,11 +1062,12 @@ fn named_declaration(
         next.mention(route, true, quota)?;
     }
     if let Schedule(d) = decl {
-        next.advance_schedule(
-            name,
-            (now.max(0) as u64).saturating_add(d.every_ms),
-            changes,
-        )?;
+        let first = (now.max(0) as u64).checked_add(d.every_ms).ok_or_else(|| {
+            Error::PlanError(format!(
+                "schedule '{name}' has no representable next due time"
+            ))
+        })?;
+        next.advance_schedule(name, first, changes)?;
     }
     let mut declared = Declared::from(next);
     declared.replaced = replaced;
