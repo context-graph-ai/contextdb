@@ -581,13 +581,19 @@ fn at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event()
         "{replaced:?}"
     );
     assert_eq!(saved_events(&db), saved, "the replacement deleted nothing");
+    let functions = rows(&db, "SHOW FUNCTIONS");
     let unknown = db.execute(
         "CREATE OR REPLACE FUNCTION record AS 'INSERT INTO audit (id) VALUES ($jobs.nonexistent)'",
         &params! {},
     );
     assert!(
-        matches!(&unknown, Err(error) if !matches!(error, Error::DiskLimitExceeded { .. })),
+        matches!(&unknown, Err(Error::ColumnNotFound { column, .. }) if column == "nonexistent"),
         "a column the table lacks is refused at the statement: {unknown:?}"
+    );
+    assert_eq!(
+        rows(&db, "SHOW FUNCTIONS"),
+        functions,
+        "the old function is kept"
     );
     assert_eq!(
         saved_events(&db),
@@ -729,9 +735,10 @@ fn maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass() {
 }
 
 /// After a reopen, a SQL sink owes only a pending sibling route, so the pass never scans the log.
-/// Under every memory limit from 1 MiB up, a cycle either refuses with nothing saved, the
-/// function's write absent and the delivery still owed, or delivers and counts it in the sink's
-/// counters, which the pass made before the delivery committed.
+/// Under each memory limit from 1 MiB up, in steps of 64 KiB, the store either refuses to open
+/// for memory, or a cycle refuses for memory with nothing saved, the function's write absent and
+/// the delivery still owed, or the cycle delivers and counts it in the sink's counters, which
+/// the pass made before the delivery committed. Some limit below 64 MiB delivers.
 #[test]
 fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted() {
     let name = "outbox";
@@ -756,15 +763,16 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
     run(&db, replaced);
     assert_eq!(int(&db, "SELECT COUNT(*) FROM done"), 1);
     close(db);
-    let mut limit = 1 << 20;
-    let delivered = loop {
+    let mut delivered = None;
+    for limit in (1 << 20..64 << 20).step_by(64 << 10) {
         let copy = support::folder("pending-only-restart-copy");
         std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
         let mut options = contextdb::DatabaseOpenOptions::default();
         options.memory_limit = contextdb::MemoryLimit::Bytes(limit);
-        limit += 64 << 10;
-        let Ok(db) = open_with(&copy, options) else {
-            continue;
+        let db = match open_with(&copy, options) {
+            Ok(db) => db,
+            Err(Error::MemoryLimitExceeded { .. }) => continue,
+            Err(other) => panic!("opening under a limit failed for another reason: {other:?}"),
         };
         let cycle = db.run_maintenance_cycle();
         let metrics = db.sink_metrics(name);
@@ -779,14 +787,87 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
             }
             Ok(report) => {
                 assert_eq!((done, waiting), (2, 0), "delivered at {limit}");
-                break (report.delivered, metrics.unwrap().delivered);
+                delivered = Some((report.delivered, metrics.unwrap().delivered));
+                break;
             }
             Err(other) => panic!("a cycle under a limit failed for another reason: {other:?}"),
         }
-    };
+    }
     assert_eq!(
         delivered,
-        (Some(1), 1),
+        Some((Some(1), 1)),
         "counted in the report and the sink's counters"
     );
+}
+
+/// The store's clock, which disconnects a sink's code the first time it is read after `armed`
+/// is set.
+struct Disconnecting {
+    armed: std::sync::atomic::AtomicBool,
+    connection: Mutex<Option<SinkConnection>>,
+}
+
+impl contextdb::Clock for Disconnecting {
+    fn now(&self) -> std::time::SystemTime {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Some(connection) = self.connection.lock().unwrap().take()
+        {
+            connection.disconnect();
+        }
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
+    }
+}
+
+/// A pass chooses a sink's next delivery, passing over a row its code may not see, and takes
+/// the writer's turn to mark it in flight. The code is disconnected in between, when the clock
+/// is read under that turn. The disconnected code is not called again: the pass chooses afresh
+/// from the sink's saved place and finds no code, and both later rows stay owed to the code
+/// connected next.
+#[test]
+fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
+    let folder = folder("disconnected-after-choice");
+    let clock = Arc::new(Disconnecting {
+        armed: false.into(),
+        connection: Mutex::new(None),
+    });
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.clock = Some(clock.clone());
+    let db = open_with(&folder, options).expect("open");
+    for sql in [
+        "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
+        "CREATE TABLE notes (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES grants(acl_id))",
+        "CREATE EVENT TYPE made WHEN INSERT ON notes",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE to_out EVENT made TO out",
+    ] {
+        run(&db, sql);
+    }
+    let grant = "INSERT INTO grants VALUES (1, 'agent', 'a', $acl)";
+    db.execute(grant, &params! { "acl" => acl(1) }).unwrap();
+    // Agent `a` may see rows 1 and 3; row 2 is passed over.
+    for (id, list) in [(1_i64, 1), (2, 2), (3, 1)] {
+        let insert = "INSERT INTO notes VALUES ($id, $acl)";
+        db.execute(insert, &params! { "id" => id, "acl" => acl(list) })
+            .unwrap();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (into, arm) = (seen.clone(), clock.clone());
+    let code = db.connect_sink("out", Some(agent("a")), move |event| {
+        into.lock().unwrap().push(event.values()["id"].clone());
+        arm.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    *clock.connection.lock().unwrap() = Some(code.expect("connect code that reads as agent a"));
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Value::Int64(1)],
+        "called only while connected"
+    );
+    assert_eq!(report.delivered, Some(1));
+    let next = connect(&db, "out");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(ids(&next.events), [2, 3]);
+    drop(next);
+    close(db);
 }

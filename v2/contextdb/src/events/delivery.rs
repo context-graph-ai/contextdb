@@ -100,8 +100,8 @@ impl Deliveries {
         locked(&self.callbacks).contains_key(name)
     }
 
-    /// Runs `change` on the sink's counters, making empty ones, charged to `quota`, the first
-    /// time.
+    /// Runs `change` on the sink's counters, making empty ones the first time and counting their
+    /// memory against the memory limit.
     pub(crate) fn with_or_create_sink_counters<T>(
         &self,
         quota: &Quota,
@@ -124,7 +124,8 @@ impl Deliveries {
         Ok(change(sink_counters))
     }
 
-    /// Makes the sink's counters, charged to `quota`, if this open has none yet.
+    /// Makes the sink's counters if this open has none yet, counting their memory against the
+    /// memory limit.
     pub(crate) fn reserve_counters(&self, quota: &Quota, sink: &str) -> Result<()> {
         self.with_or_create_sink_counters(quota, sink, |_| ())
     }

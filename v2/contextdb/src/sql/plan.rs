@@ -155,7 +155,7 @@ impl Statement {
     }
 
     /// The table an INSERT, UPDATE or DELETE writes, `None` for any other statement.
-    pub(crate) fn written_table(&self) -> Option<&str> {
+    pub(crate) fn written_table(&self) -> Option<&String> {
         match self {
             Statement::Insert(insert) => Some(&insert.table),
             Statement::Update(update) => Some(&update.table),
@@ -168,20 +168,21 @@ impl Statement {
     /// then the assignments of `ON CONFLICT`; the SET values, then WHERE; WHERE. `None` for
     /// any other statement.
     pub(crate) fn written(&self) -> Option<(&String, Vec<&Expr>)> {
-        Some(match self {
+        let table = self.written_table()?;
+        let expressions = match self {
             Statement::Insert(insert) => {
                 let conflict = insert.on_conflict.iter().flat_map(|on| &on.assignments);
                 let values = insert.values.iter().flatten();
-                let written = values.chain(conflict.map(|(_, value)| value));
-                (&insert.table, written.collect())
+                values.chain(conflict.map(|(_, value)| value)).collect()
             }
             Statement::Update(update) => {
                 let set = update.assignments.iter().map(|(_, value)| value);
-                (&update.table, set.chain(&update.where_clause).collect())
+                set.chain(&update.where_clause).collect()
             }
-            Statement::Delete(delete) => (&delete.table, delete.where_clause.iter().collect()),
-            _ => return None,
-        })
+            Statement::Delete(delete) => delete.where_clause.iter().collect(),
+            _ => Vec::new(),
+        };
+        Some((table, expressions))
     }
 }
 

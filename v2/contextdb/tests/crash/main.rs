@@ -1744,16 +1744,28 @@ fn sql_sinks_delivered(role: support::Role) {
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
 }
 
-/// The deliveries sink `sink` still waits for, and the event it reads next, as `SHOW SINKS`
-/// says.
-fn place(db: &Database, sink: &str) -> (i64, Option<contextdb::event::EventId>) {
+/// What `SHOW SINKS` says of one sink.
+struct ShownSink {
+    /// The deliveries it still waits for.
+    waiting: i64,
+    /// The event it reads next; `None` when the column is empty.
+    next: Option<contextdb::event::EventId>,
+}
+
+/// What `SHOW SINKS` says of sink `sink`. A next event that is not an event id fails the test.
+fn shown_sink(db: &Database, sink: &str) -> ShownSink {
     let shown = support::rows(db, "SHOW SINKS");
     let row = shown.iter().find(|row| row[0] == support::text(sink));
-    match row.map(|row| (&row[4], &row[3])) {
-        Some((Value::Int64(waiting), Value::Null)) => (*waiting, None),
-        Some((Value::Int64(waiting), Value::Text(next))) => (*waiting, next.parse().ok()),
+    let (waiting, next) = match row.map(|row| (&row[4], &row[3])) {
+        Some((Value::Int64(waiting), next)) => (*waiting, next),
         other => panic!("SHOW SINKS lists {sink}: {other:?}"),
-    }
+    };
+    let next = match next {
+        Value::Null => None,
+        Value::Text(next) => Some(next.parse().expect("SHOW SINKS names an event id")),
+        other => panic!("SHOW SINKS names {sink}'s next event: {other:?}"),
+    };
+    ShownSink { waiting, next }
 }
 
 /// What the SQL-sink store holds: each row's mark, and the deliveries each sink still waits for.
@@ -1778,8 +1790,8 @@ impl SqlSinks {
         Self {
             marks: ROWS.map(mark),
             counted: support::int(db, "SELECT n FROM counter WHERE id = 1"),
-            waiting: ["bumps", "looks", "misses", "beats"].map(|sink| place(db, sink).0),
-            next: ["looks", "misses"].map(|sink| place(db, sink).1),
+            waiting: ["bumps", "looks", "misses", "beats"].map(|sink| shown_sink(db, sink).waiting),
+            next: ["looks", "misses"].map(|sink| shown_sink(db, sink).next),
             ticks: saved("schedule.due"),
             updates: saved("row.update"),
         }
@@ -1852,13 +1864,20 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                 rounds(bumped) >= looked && looked >= missed && missed >= rounds(bumped - 1),
                 "killed at call {k}: {bumped} bumped, {looked} looked, {missed} missed"
             );
-            // Each reads next past the last row it was handed, and no further than the next row.
+            // Each reads next the first row's event, or the event just after the last row it was
+            // handed.
             for (next, done) in found.next.into_iter().zip([looked, missed]) {
-                let after = (done > 0).then(|| events[done as usize - 1]);
-                let upto = events.get(done as usize).copied();
-                assert!(
-                    next.or(after) >= after && (upto.is_none() || next <= upto),
-                    "killed at call {k}: next {next:?} after {done} rows"
+                let expected = match done as usize {
+                    0 => events[0],
+                    done => {
+                        let last = events[done - 1];
+                        contextdb::event::EventId::new(last.commit(), last.index() + 1)
+                    }
+                };
+                assert_eq!(
+                    next,
+                    Some(expected),
+                    "killed at call {k}: after {done} rows"
                 );
             }
             // A tick and its schedule's next due time are saved together.
@@ -1982,7 +2001,7 @@ fn a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_a
             let delivered = [0, 1, 3].iter().position(|&sum| sum == least);
             let delivered = delivered.unwrap_or_else(|| panic!("killed at call {k}: tag {least}"));
             assert_eq!(
-                place(&db, "spreads").0,
+                shown_sink(&db, "spreads").waiting,
                 2 - delivered as i64,
                 "killed at call {k}"
             );
@@ -2002,7 +2021,7 @@ fn a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_a
                 Some(0),
                 "killed at call {k}: nothing runs twice"
             );
-            assert_eq!((tags(&db), place(&db, "spreads").0), ((3, 3), 0));
+            assert_eq!((tags(&db), shown_sink(&db, "spreads").waiting), ((3, 3), 0));
             db.verify().unwrap();
             support::close(db);
         },
