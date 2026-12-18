@@ -266,8 +266,9 @@ impl From<Error> for Refusal {
 }
 
 impl Refusal {
-    /// The one error a caller is answered with: the rollback's, else the reclaim's, else the
-    /// write's own.
+    /// The error returned to the caller. If cleaning up after the refused write failed, that
+    /// failure is returned, because the store may now be in a worse state than the write's own
+    /// error suggests. Otherwise the write's own error is returned.
     pub(crate) fn into_error(self) -> Error {
         self.rollback
             .or(self.reclaim)

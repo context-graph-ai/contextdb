@@ -124,6 +124,18 @@ impl Deliveries {
         Ok(change(sink_counters))
     }
 
+    /// Makes the sink's counters, charged to `quota`, if this open has none yet.
+    pub(crate) fn reserve_counters(&self, quota: &Quota, sink: &str) -> Result<()> {
+        self.with_or_create_sink_counters(quota, sink, |_| ())
+    }
+
+    /// Changes the sink's counters when this open has them. Makes none and allocates nothing.
+    pub(crate) fn update_counters(&self, sink: &str, change: impl FnOnce(&mut SinkCounters)) {
+        if let Some(counters) = locked(&self.counters).get_mut(sink) {
+            change(counters);
+        }
+    }
+
     /// Where the sink's scan stood at the end of the last pass that kept it. Makes no counters.
     pub(crate) fn kept_scan(&self, sink: &str) -> Option<EventId> {
         locked(&self.counters)

@@ -30,7 +30,7 @@ env:
   # ever passes 150,000 lines or 1,000 tests.
   SHIPPED_LINES: 55000
   TESTS: 730
-  TEST_LINES: 65500
+  TEST_LINES: 66000
 
 jobs:
   lint:

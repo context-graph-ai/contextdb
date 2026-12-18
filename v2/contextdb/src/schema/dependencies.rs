@@ -118,7 +118,8 @@ fn runs_tx(schedule: &str) -> Error {
 /// Rejects a standalone statement that would leave an invalid binding.
 /// Checks route source, table, schedule, predicate, endpoint and compatibility
 /// between the function and its row reads against the supplied catalog. A declared function is
-/// planned for its reads, charged to `quota` while it is checked.
+/// planned for its reads, charged to `quota` while it is checked, and the table and columns it
+/// reads must exist.
 pub(crate) fn check_statement_dependencies(
     plan: &Plan,
     catalog: &Catalog,
@@ -128,6 +129,7 @@ pub(crate) fn check_statement_dependencies(
     match plan {
         Plan::DeclareNamed(decl @ NamedDeclaration::Function(declared), _) => {
             let (function, _held) = Function::planned(declared, quota)?;
+            function.check_reads(catalog)?;
             check_pairing(decl, catalog, Some((&declared.name, &function.reads)))
         }
         Plan::DeclareNamed(decl, _) => check_pairing(decl, catalog, None),

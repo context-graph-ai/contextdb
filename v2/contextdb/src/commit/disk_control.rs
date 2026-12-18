@@ -81,13 +81,15 @@ impl Open {
         crate::query::check_write_grant_table(plan, &catalog, reader)
     }
 
-    /// [`Self::take_writing_turn_and_delete_old_events`], running `check` under every take of
-    /// the turn, before any event is deleted. A write that `check` refuses deletes nothing.
-    pub(crate) fn turn_with_room_checked(
+    /// Like [`Self::take_writing_turn_and_delete_old_events`], but runs `still_valid` each time
+    /// it gets the writer's turn and before it deletes any old events to make room. The turn may
+    /// be taken more than once while waiting for maintenance, and the declarations can change in
+    /// between. If `still_valid` fails, its error is returned and nothing is deleted.
+    pub(crate) fn take_writing_turn_and_delete_old_events_if(
         &self,
-        check: &dyn Fn() -> Result<()>,
+        still_valid: &dyn Fn() -> Result<()>,
     ) -> Result<turn::Held<'_>> {
-        self.writing_turn(self.maintenance == Maintenance::Engine, check)
+        self.writing_turn(self.maintenance == Maintenance::Engine, still_valid)
     }
 
     /// [`Self::take_writing_turn_and_delete_old_events`] for the open's own commit, made before
@@ -361,7 +363,7 @@ fn reclaim_step(
     Ok(ReclaimStep::DeleteBatch)
 }
 
-/// A write's refusal for room at `usage`, with `hint`.
+/// Builds the error returned when a write does not fit under the disk limit.
 fn no_room(usage: crate::store::DiskUsage, hint: &'static str) -> Error {
     Error::DiskLimitExceeded {
         operation: "write",

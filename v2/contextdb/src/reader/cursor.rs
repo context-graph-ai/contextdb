@@ -20,9 +20,9 @@ pub struct Cursor {
     touched: i64,
     /// Through a writer, whether its store can still be read.
     writer: Option<Health>,
-    /// Through a writer, its connected sinks and whether it opened without code, for `SHOW
-    /// SINKS` and `SHOW SCHEDULES`.
-    live: Option<(Weak<crate::events::Deliveries>, bool)>,
+    /// Through a writer, its connected sinks and its status mode, which says whether it opened
+    /// without code, for `SHOW SINKS` and `SHOW SCHEDULES`.
+    live: Option<(Weak<crate::events::Deliveries>, crate::types::StatusMode)>,
 }
 /// A reading cursor holds its rows, their view with its own protection, and the store that
 /// view is of; a finished one holds nothing, and every later fetch is an empty page.

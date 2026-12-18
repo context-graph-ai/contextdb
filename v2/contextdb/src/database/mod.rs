@@ -788,8 +788,9 @@ impl<A> Database<A> {
                 }
                 let _delivery = purge.then(|| locked(&open.deliveries.active));
                 let reader = &self.inner.reader;
-                let held =
-                    open.turn_with_room_checked(&|| open.statement_still_valid(&plan, reader))?;
+                let held = open.take_writing_turn_and_delete_old_events_if(&|| {
+                    open.statement_still_valid(&plan, reader)
+                })?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;

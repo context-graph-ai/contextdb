@@ -154,6 +154,16 @@ impl Statement {
         })
     }
 
+    /// The table an INSERT, UPDATE or DELETE writes, `None` for any other statement.
+    pub(crate) fn written_table(&self) -> Option<&str> {
+        match self {
+            Statement::Insert(insert) => Some(&insert.table),
+            Statement::Update(update) => Some(&update.table),
+            Statement::Delete(delete) => Some(&delete.table),
+            _ => None,
+        }
+    }
+
     /// The table an INSERT, UPDATE or DELETE names and every expression it holds: the VALUES,
     /// then the assignments of `ON CONFLICT`; the SET values, then WHERE; WHERE. `None` for
     /// any other statement.

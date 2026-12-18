@@ -1744,12 +1744,14 @@ fn sql_sinks_delivered(role: support::Role) {
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
 }
 
-/// The deliveries sink `sink` still waits for, as `SHOW SINKS` says.
-fn waiting(db: &Database, sink: &str) -> i64 {
+/// The deliveries sink `sink` still waits for, and the event it reads next, as `SHOW SINKS`
+/// says.
+fn place(db: &Database, sink: &str) -> (i64, Option<contextdb::event::EventId>) {
     let shown = support::rows(db, "SHOW SINKS");
     let row = shown.iter().find(|row| row[0] == support::text(sink));
-    match row.map(|row| &row[4]) {
-        Some(Value::Int64(waiting)) => *waiting,
+    match row.map(|row| (&row[4], &row[3])) {
+        Some((Value::Int64(waiting), Value::Null)) => (*waiting, None),
+        Some((Value::Int64(waiting), Value::Text(next))) => (*waiting, next.parse().ok()),
         other => panic!("SHOW SINKS lists {sink}: {other:?}"),
     }
 }
@@ -1760,6 +1762,8 @@ struct SqlSinks {
     counted: i64,
     /// `bumps`, `looks`, `misses` and `beats`.
     waiting: [i64; 4],
+    /// The event `looks` and `misses` each read next.
+    next: [Option<contextdb::event::EventId>; 2],
     ticks: i64,
     updates: i64,
 }
@@ -1774,7 +1778,8 @@ impl SqlSinks {
         Self {
             marks: ROWS.map(mark),
             counted: support::int(db, "SELECT n FROM counter WHERE id = 1"),
-            waiting: ["bumps", "looks", "misses", "beats"].map(|sink| waiting(db, sink)),
+            waiting: ["bumps", "looks", "misses", "beats"].map(|sink| place(db, sink).0),
+            next: ["looks", "misses"].map(|sink| place(db, sink).1),
             ticks: saved("schedule.due"),
             updates: saved("row.update"),
         }
@@ -1837,12 +1842,25 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                 pending.into_iter().collect::<Vec<_>>(),
                 "killed at call {k}: pending"
             );
-            // A bookmark-only delivery and one whose UPDATE matched no row change no row: the
-            // marks and the update events count only the increments.
+            // A pass hands each sink one delivery a round, in name order: `bumps`, then `looks`,
+            // then `misses`. So `looks` is at most one round behind `bumps` and `misses` at most
+            // one sink behind `looks`. A bookmark-only delivery and one whose UPDATE matched no
+            // row change no row: the marks and the update events count only the increments.
+            let (looked, missed) = (3 - found.waiting[1], 3 - found.waiting[2]);
+            let rounds = |n: i64| n.clamp(0, 3);
             assert!(
-                found.waiting[1] <= 3 && found.waiting[2] <= 3,
-                "killed at call {k}"
+                rounds(bumped) >= looked && looked >= missed && missed >= rounds(bumped - 1),
+                "killed at call {k}: {bumped} bumped, {looked} looked, {missed} missed"
             );
+            // Each reads next past the last row it was handed, and no further than the next row.
+            for (next, done) in found.next.into_iter().zip([looked, missed]) {
+                let after = (done > 0).then(|| events[done as usize - 1]);
+                let upto = events.get(done as usize).copied();
+                assert!(
+                    next.or(after) >= after && (upto.is_none() || next <= upto),
+                    "killed at call {k}: next {next:?} after {done} rows"
+                );
+            }
             // A tick and its schedule's next due time are saved together.
             assert!(
                 found.ticks <= 1,
@@ -1867,6 +1885,11 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                     break;
                 }
             }
+            // Recovery runs each owed delivery once, the bookmark-only ones included.
+            let ran =
+                ["bumps", "looks", "misses"].map(|sink| db.sink_metrics(sink).unwrap().delivered);
+            let owed = [6 - bumped, 3 - looked, 3 - missed].map(|n| n as u64);
+            assert_eq!(ran, owed, "killed at call {k}: deliveries run in recovery");
             let done = |db: &Database| {
                 let found = SqlSinks::read(db);
                 assert_eq!(found.marks, [2, 2, 2], "killed at call {k}: marks");
@@ -1959,7 +1982,7 @@ fn a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_a
             let delivered = [0, 1, 3].iter().position(|&sum| sum == least);
             let delivered = delivered.unwrap_or_else(|| panic!("killed at call {k}: tag {least}"));
             assert_eq!(
-                waiting(&db, "spreads"),
+                place(&db, "spreads").0,
                 2 - delivered as i64,
                 "killed at call {k}"
             );
@@ -1979,7 +2002,7 @@ fn a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_a
                 Some(0),
                 "killed at call {k}: nothing runs twice"
             );
-            assert_eq!((tags(&db), waiting(&db, "spreads")), ((3, 3), 0));
+            assert_eq!((tags(&db), place(&db, "spreads").0), ((3, 3), 0));
             db.verify().unwrap();
             support::close(db);
         },

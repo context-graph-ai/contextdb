@@ -536,9 +536,9 @@ fn open_audited(folder: &std::path::Path, code: bool) -> Database {
     open_with(folder, options).expect("open the audited store")
 }
 
-/// At a full disk limit, where any write first deletes the oldest saved events, two writes are
+/// At a full disk limit, where any write first deletes the oldest saved events, three writes are
 /// refused before anything is deleted. A function replaced by one that reads a row its route
-/// does not supply is refused at once. Opened without Rust code, a delivery whose function
+/// does not supply, or a column its table lacks, is refused at once. Opened without Rust code, a delivery whose function
 /// writes a table with a Rust trigger is refused with `CallbackMissing`, and the sink still owes
 /// it: the saved events, the waiting count and the sink's failure fields are as they were. With
 /// the code back and the limit raised, it is delivered.
@@ -581,6 +581,19 @@ fn at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event()
         "{replaced:?}"
     );
     assert_eq!(saved_events(&db), saved, "the replacement deleted nothing");
+    let unknown = db.execute(
+        "CREATE OR REPLACE FUNCTION record AS 'INSERT INTO audit (id) VALUES ($jobs.nonexistent)'",
+        &params! {},
+    );
+    assert!(
+        matches!(&unknown, Err(error) if !matches!(error, Error::DiskLimitExceeded { .. })),
+        "a column the table lacks is refused at the statement: {unknown:?}"
+    );
+    assert_eq!(
+        saved_events(&db),
+        saved,
+        "the unknown column deleted nothing"
+    );
     close(db);
     let db = open_audited(&folder, false);
     let missing = db.run_maintenance_cycle();
@@ -713,4 +726,67 @@ fn maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass() {
     handle.lock().unwrap().take();
     drop(code);
     close(db);
+}
+
+/// After a reopen, a SQL sink owes only a pending sibling route, so the pass never scans the log.
+/// Under every memory limit from 1 MiB up, a cycle either refuses with nothing saved, the
+/// function's write absent and the delivery still owed, or delivers and counts it in the sink's
+/// counters, which the pass made before the delivery committed.
+#[test]
+fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted() {
+    let name = "outbox";
+    let folder = folder("pending-only-restart");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)".to_owned(),
+        "CREATE TABLE done (id INT PRIMARY KEY)".into(),
+        "CREATE FUNCTION f AS 'INSERT INTO done (id) VALUES ($t.id)'".into(),
+        "CREATE EVENT TYPE made WHEN INSERT ON t".into(),
+        format!("CREATE SINK {name} FUNCTION f"),
+        format!("CREATE ROUTE a EVENT made TO {name}"),
+        format!("CREATE ROUTE z EVENT made TO {name}"),
+        "INSERT INTO t VALUES (1)".into(),
+    ] {
+        run(&db, &sql);
+    }
+    // Route `a` inserts row 1; route `z` repeats it and is refused, so it stays pending.
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(db.sink_metrics(name).unwrap().queued, 1);
+    let replaced = "CREATE OR REPLACE FUNCTION f AS 'INSERT INTO done (id) VALUES ($t.id + 100)'";
+    run(&db, replaced);
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM done"), 1);
+    close(db);
+    let mut limit = 1 << 20;
+    let delivered = loop {
+        let copy = support::folder("pending-only-restart-copy");
+        std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        options.memory_limit = contextdb::MemoryLimit::Bytes(limit);
+        limit += 64 << 10;
+        let Ok(db) = open_with(&copy, options) else {
+            continue;
+        };
+        let cycle = db.run_maintenance_cycle();
+        let metrics = db.sink_metrics(name);
+        drop(db);
+        let db = open(&copy);
+        let done = int(&db, "SELECT COUNT(*) FROM done");
+        let waiting = db.sink_metrics(name).unwrap().queued;
+        close(db);
+        match cycle {
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                assert_eq!((done, waiting), (1, 1), "refused at {limit}");
+            }
+            Ok(report) => {
+                assert_eq!((done, waiting), (2, 0), "delivered at {limit}");
+                break (report.delivered, metrics.unwrap().delivered);
+            }
+            Err(other) => panic!("a cycle under a limit failed for another reason: {other:?}"),
+        }
+    };
+    assert_eq!(
+        delivered,
+        (Some(1), 1),
+        "counted in the report and the sink's counters"
+    );
 }
