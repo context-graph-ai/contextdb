@@ -1061,11 +1061,7 @@ fn split_head(bytes: &[u8]) -> Option<SplitHead<'_>> {
                 key,
                 routes,
             };
-            let op = match row_type {
-                EventType::RowInsert => EventTypeTrigger::Insert,
-                EventType::RowUpdate => EventTypeTrigger::Update,
-                _ => EventTypeTrigger::Delete,
-            };
+            let op = EventTypeTrigger::from_event_type(row_type)?;
             Head::Row { op, header }
         }
     };

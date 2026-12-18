@@ -10,11 +10,11 @@
 
 use crate::commit::CommitKind::Bookkeeping;
 use crate::commit::Open;
-use crate::events::{ConnectedSink, during_sink_call};
+use crate::events::ConnectedSink;
 use crate::memory::Lease;
 use crate::query::Visible;
 use crate::schema::Catalog;
-use crate::sql::ast::EventDeclaration;
+use crate::sql::ast::NamedDeclaration;
 use crate::store::{
     ChangeSet, DeliveryFailure, PendingDelivery, PendingId, PendingState, Read as _, SinkPosition,
     StoredEvent, View, read_event,
@@ -83,7 +83,7 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
             };
             calls += 1;
             pass.report.progressed = true;
-            let finished = invoke_sink(&sink, marked);
+            let finished = invoke_sink(open, &sink, marked);
             pass.count_and_advance_pending(open, &finished)?;
             pass.last = Some(finished);
         }
@@ -93,9 +93,11 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
 }
 
 /// Calls the sink's code, once the mark is saved. Changes nothing in the store.
-fn invoke_sink(sink: &ConnectedSink, marked: Marked) -> Finished {
+fn invoke_sink(open: &Open, sink: &ConnectedSink, marked: Marked) -> Finished {
     let Marked(selected) = marked;
-    let called = during_sink_call(|| (sink.code)(&selected.event));
+    let called = open
+        .deliveries
+        .during_sink_call(|| (sink.code)(&selected.event));
     let panicked = |_| Err(SinkError::OutcomeUncertain("host callback panicked".into()));
     let outcome = match called.unwrap_or_else(panicked) {
         Ok(()) => DeliveryOutcome::Delivered,
@@ -151,8 +153,8 @@ impl PassState {
             report: DeliveryPass::default(),
         };
         let mut held = open.quota.lease(0, "delivery pass")?;
-        for (declared, _) in catalog.event_values() {
-            let EventDeclaration::Sink(sink) = declared else {
+        for (declared, _) in catalog.named_values() {
+            let NamedDeclaration::Sink(sink) = declared else {
                 continue;
             };
             let Some(position) = view.sink_position(&sink.name, &mut held)? else {

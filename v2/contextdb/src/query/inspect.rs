@@ -12,7 +12,7 @@ use super::search::{self, Scope, Search};
 use super::{QueryResult, Reader, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Compaction, Quantization, Table, VectorColumn};
+use crate::schema::{Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn};
 use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
 use crate::store::{Key, Read, VectorNumber};
@@ -137,16 +137,20 @@ pub(crate) struct Source<'a> {
 }
 pub(crate) type Push<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
 type Fill = fn(&Show, &mut Source<'_>, &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()>;
-/// The fields and the filling of each report, in the order of `REPORTS` in `sql/plan.rs`.
-const FILLS: [(&[&str], Fill); 7] = [
-    (&INDEX_FIELDS, indexes),
-    (&PART_FIELDS, parts),
-    (&SIZE_FIELDS, content),
-    (&RUN_FIELDS, runs),
-    (&SHARE_FIELDS, share),
-    (&crate::sql::plan::EVENT_FIELDS, events),
-    (&crate::sql::plan::SINK_FIELDS, sinks),
-];
+/// The columns and filler function for each `SHOW` report.
+const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str], Fill) {
+    use crate::sql::ast::Report;
+    match report {
+        Report::VectorIndexes => (&INDEX_FIELDS, indexes),
+        Report::VectorPartitions => (&PART_FIELDS, parts),
+        Report::ContentSize => (&SIZE_FIELDS, content),
+        Report::StatementStatistics => (&RUN_FIELDS, runs),
+        Report::ReadCacheShare => (&SHARE_FIELDS, share),
+        Report::Events => (&crate::sql::plan::EVENT_FIELDS, events),
+        Report::Sinks => (&crate::sql::plan::SINK_FIELDS, sinks),
+        Report::Functions => (&crate::sql::plan::FUNCTION_FIELDS, functions),
+    }
+}
 
 pub(super) fn show(
     plan: &Plan,
@@ -274,7 +278,7 @@ pub(super) fn show(
                     None => "wait for the engine's cycle, or run one if you drive them",
                 },
             };
-            let (fields, fill) = FILLS[show.report as usize];
+            let (fields, fill) = report_fill(show.report);
             fill(show, from, &mut |row| push(row, &mut rows))?;
             (fields, rows)
         }
@@ -295,8 +299,8 @@ pub(super) fn show(
 fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
-    for (declared, _) in from.catalog.event_values() {
-        let crate::sql::ast::EventDeclaration::Sink(sink) = declared else {
+    for (declared, _) in from.catalog.named_values() {
+        let crate::sql::ast::NamedDeclaration::Sink(sink) = declared else {
             continue;
         };
         let position = view.sink_position(&sink.name, &mut held)?;
@@ -319,6 +323,21 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
                 .map_or(Value::Null, |failure| text(failure.as_str())),
             (position.and_then(|position| position.missed_before)).map_or(Value::Null, id),
         ])?;
+    }
+    Ok(())
+}
+
+/// One row for each function, by name: its name and its statement's text, charged before the
+/// row is made.
+fn functions(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+    for (declared, _) in from.catalog.named_values() {
+        if let crate::sql::ast::NamedDeclaration::Function(function) = declared {
+            let bytes = (function.name.len() + function.text.len()) as u64;
+            let making = from.quota.lease(bytes + super::row_overhead(2), "query")?;
+            let row = vec![text(&function.name), text(&function.text)];
+            drop(making);
+            push(row)?;
+        }
     }
     Ok(())
 }
@@ -644,6 +663,65 @@ pub(crate) fn explain(
     quota: &Quota,
     (now, work, parsing): (i64, Option<&super::Work<'_>>, u64),
 ) -> Result<crate::Owned<String>> {
+    let allowed = work.and_then(|work| work.limits.tables.as_ref());
+    let given = (catalog, read, reader, quota);
+    let (said, mut held) = check_and_explain(plan, params, given, (now, allowed, parsing))?;
+    if said.is_empty() {
+        return Err(not_supported("explaining this statement"));
+    }
+    let text = said.join("\n");
+    drop(said);
+    held.shrink(held.bytes().saturating_sub(text.capacity() as u64));
+    Ok(crate::Owned::charged(text, held))
+}
+
+/// Checks `function` against `catalog`, the catalog as its declaration would leave it, as
+/// EXPLAIN checks a statement, reading no row. Each `$table.column` is bound to NULL for the
+/// check, and a `LIMIT` or `OFFSET` written as one, in any SELECT of the statement, is bound to
+/// 0, so the check never refuses a
+/// placeholder for the value it will have when the trigger fires. Refuses the name of a
+/// function built into the engine, in any letter case (`SchemaInvalid`); a table
+/// (`TableNotFound`) or a column (`ColumnNotFound`) the catalog does not hold; anything else the
+/// check of a statement refuses. Whether a row's value fits its column is not checked here: a
+/// value that does not fit refuses the write when the trigger fires. Holds its memory under
+/// `quota` and lets it go when it returns.
+pub(crate) fn check_function(
+    function: &Function,
+    catalog: &Catalog,
+    read: &dyn Read,
+    quota: &Quota,
+) -> Result<()> {
+    let name = &function.declared.name;
+    let built_in = crate::sql::AGGREGATES
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(name));
+    if built_in || super::expression::scalar(name).is_some() {
+        return Err(Error::SchemaInvalid {
+            reason: format!("'{name}' is a function built into the engine"),
+        });
+    }
+    // The firing row's values are not known yet: NULL stands for each, and 0 for a count.
+    let mut params = HashMap::new();
+    if let RowRead::Columns { table, columns } = &function.reads {
+        for column in columns {
+            params.insert(format!("{table}.{column}"), Value::Null);
+        }
+    }
+    for name in subquery::count_names(&function.plan) {
+        params.insert(name.clone(), Value::Int64(0));
+    }
+    let given = (catalog, read, &Reader::admin(), quota);
+    check_and_explain(&function.plan, &params, given, (0, None, 0)).map(drop)
+}
+
+/// Runs the checks EXPLAIN runs on `plan`, with `params` bound and no row read, and returns the
+/// lines EXPLAIN prints for it, with the lease that holds their memory.
+fn check_and_explain(
+    plan: &Plan,
+    params: &HashMap<String, Value>,
+    (catalog, read, reader, quota): (&Catalog, &dyn Read, &Reader, &Quota),
+    (now, allowed, parsing): (i64, Option<&BTreeSet<String>>, u64),
+) -> Result<(Vec<String>, Lease)> {
     let named = subquery::tables_read(plan, Some(catalog), None)?;
     let bytes: u64 = named
         .iter()
@@ -656,7 +734,7 @@ pub(crate) fn explain(
     let mut ctx = EvalContext::new(params, now, &kept);
     (ctx.said, ctx.explained, ctx.held) = (Some(&said), Some(plan), Some(&held));
     let given = Given {
-        allowed: work.and_then(|work| work.limits.tables.as_ref()),
+        allowed,
         params,
         catalog,
         read,
@@ -688,15 +766,7 @@ pub(crate) fn explain(
         _ => {}
     }
     subquery::written(plan, &given, &mut seeing)?;
-    let said = said.take();
-    if said.is_empty() {
-        return Err(not_supported("explaining this statement"));
-    }
-    let mut held = held.into_inner();
-    let text = said.join("\n");
-    drop(said);
-    held.shrink(held.bytes().saturating_sub(text.capacity() as u64));
-    Ok(crate::Owned::charged(text, held))
+    Ok((said.take(), held.into_inner()))
 }
 
 /// Says the path the rows of the table `name` that pass `filter` are read by, with no index

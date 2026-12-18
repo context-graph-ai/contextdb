@@ -1,0 +1,136 @@
+# CREATE FUNCTION keeps one statement; a trigger that names it runs it for each row it fires on,
+# inside the write, with the row's values as $table.column. No program code is needed.
+
+CREATE TABLE camera_checks (id INTEGER PRIMARY KEY, missed_checks INTEGER NOT NULL, notes TEXT);
+CREATE TABLE sites (id INTEGER PRIMARY KEY, name TEXT);
+
+CREATE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Check camera connection'' WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
+CREATE TRIGGER note_on_insert AFTER INSERT ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
+
+INSERT INTO camera_checks (id, missed_checks) VALUES (7, 4);
+INSERT INTO camera_checks (id, missed_checks) VALUES (8, 1);
+
+SELECT id, missed_checks, notes FROM camera_checks ORDER BY id;
+----
+id | missed_checks | notes  (read 2, compared 0)
+7 | 4 | Check camera connection
+8 | 1 | NULL
+
+SHOW FUNCTIONS;
+----
+name | text  (read 0, compared 0)
+fill_camera_note | UPDATE camera_checks SET notes = 'Check camera connection' WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL
+
+# A name already declared is refused; OR REPLACE takes its place, and the next row runs the new text.
+CREATE FUNCTION fill_camera_note AS 'SELECT 1';
+----
+error: SchemaInvalid | schema invalid: function 'fill_camera_note' already exists
+
+CREATE OR REPLACE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Inspect camera cable'' WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
+
+INSERT INTO camera_checks (id, missed_checks) VALUES (9, 5);
+
+SELECT notes FROM camera_checks WHERE id = 9;
+----
+notes  (read 1, compared 0)
+Inspect camera cable
+
+# A function's text is one SELECT, INSERT, UPDATE or DELETE, read and checked when it is declared.
+CREATE FUNCTION two AS 'SELECT 1; SELECT 2';
+----
+error: PlanError | plan error: a function's text is one SELECT, INSERT, UPDATE or DELETE statement
+
+CREATE FUNCTION made AS 'CREATE TABLE x (id INTEGER PRIMARY KEY)';
+----
+error: PlanError | plan error: a function's text is one SELECT, INSERT, UPDATE or DELETE statement
+
+CREATE FUNCTION unread AS 'SELEC 1';
+----
+error: ParseError
+
+CREATE FUNCTION args(a INTEGER) AS 'SELECT 1';
+----
+error: PlanError | plan error: a function with arguments is not supported in this version of the library
+
+CREATE FUNCTION bare AS 'SELECT id FROM camera_checks WHERE id = $id';
+----
+error: PlanError | plan error: $id in function 'bare' names no column of the firing row: write $table.column
+
+CREATE FUNCTION both AS 'SELECT id FROM camera_checks WHERE id = $camera_checks.id OR id = $sites.id';
+----
+error: PlanError | plan error: function 'both' reads the rows of two tables, 'camera_checks' and 'sites': a function reads the one row that fired it
+
+CREATE FUNCTION nowhere AS 'SELECT 1 FROM sites WHERE id = $cameras.id';
+----
+error: TableNotFound
+
+CREATE FUNCTION no_column AS 'SELECT 1 FROM sites WHERE id = $camera_checks.serial';
+----
+error: ColumnNotFound
+
+CREATE FUNCTION wrong_table AS 'UPDATE nowhere SET notes = NULL';
+----
+error: TableNotFound
+
+CREATE FUNCTION count AS 'SELECT 1';
+----
+error: SchemaInvalid | schema invalid: 'count' is a function built into the engine
+
+CREATE FUNCTION NOW AS 'SELECT 1';
+----
+error: SchemaInvalid | schema invalid: 'now' is a function built into the engine
+
+# A count written as a value of the row is any count until the row is known.
+CREATE FUNCTION recent AS 'SELECT id FROM camera_checks ORDER BY id LIMIT $camera_checks.missed_checks';
+CREATE FUNCTION nested AS 'UPDATE camera_checks SET notes = ''first'' WHERE id IN (SELECT id FROM camera_checks ORDER BY id LIMIT $camera_checks.missed_checks OFFSET $camera_checks.id)';
+
+# So is a value written into a column that takes no NULL.
+CREATE TABLE copies (id INTEGER PRIMARY KEY, missed INTEGER NOT NULL);
+CREATE FUNCTION copy_check AS 'INSERT INTO copies (id, missed) VALUES ($camera_checks.id, $camera_checks.missed_checks + 1)';
+
+# A trigger runs a function that exists, on the table whose row it reads, for one change.
+CREATE TRIGGER lost AFTER INSERT ON camera_checks FOR EACH ROW EXECUTE FUNCTION nope();
+----
+error: SchemaInvalid | schema invalid: function 'nope' does not exist
+
+CREATE TRIGGER elsewhere AFTER INSERT ON sites FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
+----
+error: SchemaInvalid | schema invalid: trigger 'elsewhere' on table 'sites' runs function 'fill_camera_note', which reads a row of table 'camera_checks'
+
+CREATE TRIGGER both_changes AFTER INSERT OR UPDATE ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
+----
+error: PlanError | plan error: AFTER INSERT OR UPDATE is not supported: declare one trigger for each change
+
+CREATE TRIGGER on_delete AFTER DELETE ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
+----
+error: TriggerEventUnsupported
+
+# A function's refusal refuses the write that fired it, and nothing of the write is kept.
+CREATE FUNCTION bad_note AS 'UPDATE camera_checks SET missed_checks = ''many'' WHERE id = $camera_checks.id';
+CREATE TRIGGER bad_on_update AFTER UPDATE ON camera_checks FOR EACH ROW EXECUTE FUNCTION bad_note();
+
+UPDATE camera_checks SET notes = 'seen' WHERE id = 8;
+----
+error: TriggerFunctionFailed
+
+SELECT notes FROM camera_checks WHERE id = 8;
+----
+notes  (read 1, compared 0)
+NULL
+
+# A function is dropped once no trigger runs it.
+DROP FUNCTION bad_note;
+----
+error: SchemaInvalid | schema invalid: function 'bad_note' is run by trigger 'bad_on_update'; drop the trigger first
+
+DROP TRIGGER bad_on_update;
+DROP FUNCTION bad_note;
+DROP FUNCTION IF EXISTS bad_note;
+
+DROP FUNCTION bad_note;
+----
+error: SchemaInvalid | schema invalid: function 'bad_note' does not exist
+
+CREATE PROCEDURE tidy;
+----
+error: StoredProcNotSupported

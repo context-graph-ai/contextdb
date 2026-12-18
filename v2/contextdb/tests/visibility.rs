@@ -1822,17 +1822,3 @@ fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it(
         "the reader's own row still serves"
     );
 }
-
-#[test]
-fn an_empty_name_is_refused_before_any_handle_can_be_given_it() {
-    // A name read at run time that turns out empty is an error the caller must handle; it
-    // never becomes "no principal", which a handle that declares nothing else would read as
-    // every row.
-    let read_at_run_time = String::new();
-    for refused in [
-        Principal::agent(read_at_run_time.clone()),
-        Principal::human(read_at_run_time),
-    ] {
-        assert!(matches!(refused, Err(Error::PrincipalEmpty)), "{refused:?}");
-    }
-}

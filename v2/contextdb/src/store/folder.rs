@@ -222,7 +222,7 @@ impl Export {
     pub(super) fn writer(&self, quota: &Quota, options: &WriteOpenOptions) -> Result<Store> {
         let dir = self.made.0.try_clone().map(|made| Folder(made, true));
         let dir = dir.map_err(|e| failure::failed(&self.path, "export", e))?;
-        writing_in(&self.path, dir, quota, options, 0)
+        writing_in(&self.path, dir, quota, options, 0).and_then(Store::publish_new_file)
     }
 
     /// The bytes of the data file in the export's folder, wherever that has moved.
@@ -580,11 +580,11 @@ impl Room {
         file.write_all_at(&[0; 8], 0).map(|()| marked)
     }
 
-    /// The page a writer counts at open, holding the readers gate alone, mapped and unmarked
-    /// until [`Room::counted`]. It is made a page long by writing it, so a full disk is an error
-    /// and never a fault on the mapped page.
-    fn uncounted(dir: &Folder) -> io::Result<Room> {
-        let file = system::open_in(&dir.0, "room".as_ref(), Opening::Kept, true)?;
+    /// The page `name` a writer counts at open, holding the readers gate alone, mapped and
+    /// unmarked until [`Room::counted`]. It is made a page long by writing it, so a full disk is
+    /// an error and never a fault on the mapped page.
+    fn uncounted(dir: &Folder, name: &str) -> io::Result<Room> {
+        let file = system::open_in(&dir.0, name.as_ref(), Opening::Kept, true)?;
         // A new page has no limit; one there keeps its limit in force until the store's own is.
         if file.metadata()?.len() < system::SharedPage::BYTES {
             let mut page = [0; system::SharedPage::BYTES as usize];
@@ -1048,11 +1048,20 @@ pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> 
 
 /// The file a store is created in, moved to `data` once it is whole and synced.
 const CREATING: &str = "data.creating";
+/// The `room` page of a store an open creates, private to it until the store is named `data`.
+const ROOM_CREATING: &str = "room.creating";
+
+/// The files of a store an open creates, under their temporary names, removed if dropped.
+pub(super) struct Creating {
+    data: Removed,
+    room: Removed,
+}
 
 /// Whether the open creates the store, and when there is no `data` to keep, the `CREATING` it
 /// creates it in, removed when the creation fails. A creation a cut left is removed first.
-fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Option<Removed>)> {
+fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Option<Creating>)> {
     drop(system::unlink_in(&dir.0, CREATING.as_ref()));
+    drop(system::unlink_in(&dir.0, ROOM_CREATING.as_ref()));
     let found = match dir.open("data".as_ref(), Opening::Read) {
         Ok(data) => Some(data.metadata()?.len()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -1062,8 +1071,9 @@ fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Option<Remove
     if found.is_some() && create != Create::Fresh {
         return Ok((found == Some(0), None));
     }
-    let creating = Removed::within(dir.0.try_clone()?, CREATING.as_ref(), false);
-    Ok((true, Some(creating)))
+    let data = Removed::within(dir.0.try_clone()?, CREATING.as_ref(), false);
+    let room = Removed::within(dir.0.try_clone()?, ROOM_CREATING.as_ref(), false);
+    Ok((true, Some(Creating { data, room })))
 }
 /// Asks for `data` shared without waiting: a writer holds it alone from owning `lock` to its
 /// close. Writers never race for it, so the probe's instant never refuses one.
@@ -1089,7 +1099,7 @@ pub(super) fn writing(
     quota: &Quota,
     options: &WriteOpenOptions,
     bytes: u64,
-) -> Result<Store> {
+) -> Result<(Store, super::Unnamed)> {
     let failed = |e| failure::failed(folder, "open", e);
     if options.create != Create::IfMissing && !folder.join("data").try_exists().map_err(failed)? {
         return Err(Error::StoreMissing {
@@ -1110,7 +1120,7 @@ fn writing_in(
     quota: &Quota,
     options: &WriteOpenOptions,
     mut bytes: u64,
-) -> Result<Store> {
+) -> Result<(Store, super::Unnamed)> {
     let failed = |e| failure::failed(folder, "open", e);
     let mut cache = quota.lease(bytes, super::CACHE_NEEDED)?;
     let maps: MapCover = Arc::new((
@@ -1130,7 +1140,10 @@ fn writing_in(
         let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &maps)?;
         // A newer-format refusal never modifies `room`.
         super::format::opened(&backend, folder)?;
-        marked = Room::unmark(&dir)?;
+        // A store this open creates counts on its own page, and leaves `room` as it is.
+        if creating.is_none() {
+            marked = Room::unmark(&dir)?;
+        }
         // Only a writer holds the page maps of its file.
         locked(&maps.0).cover(super::writer_file_index_bytes(redb::StorageBackend::len(
             &backend,
@@ -1210,22 +1223,32 @@ fn writing_in(
         });
     }
     let held = Locked::taken(&*gate);
-    let room = Room::uncounted(&store.dir).map_err(|e| failed(e.into()))?;
+    let page = if creating.is_some() {
+        ROOM_CREATING
+    } else {
+        "room"
+    };
+    let room = Room::uncounted(&store.dir, page).map_err(|e| failed(e.into()))?;
     let flushed = if marked { Ok(()) } else { file.0.sync_data() };
     let len = flushed
         .and_then(|()| Ok(file.0.len()? + sweep(&store.dir.0, None, Sweep::Dead(None))?))
         .map_err(|e| failed(e.into()))?;
-    // The commits flushed the whole store to disk; the folder is flushed once it is named `data`
-    if let Some(creating) = creating {
-        system::rename_in(&store.dir.0, CREATING.as_ref(), "data".as_ref())
-            .map(|()| creating.keep())
-            .and_then(|()| store.dir.0.sync_all())
-            .map_err(|e| failed(e.into()))?;
-    }
     room.counted(len);
     drop((held, file.2.set(room)));
     drop(waiting);
-    Ok(store)
+    Ok((store, super::Unnamed(creating)))
+}
+
+/// Names a created store's file `data` and its page `room`, keeps them, and flushes the folder;
+/// the commits flushed the whole store to disk. The page there is unmarked first, so a kill
+/// part way leaves readers counting `data` themselves.
+pub(super) fn name_created(dir: &Folder, creating: Creating) -> io::Result<()> {
+    Room::unmark(dir)?;
+    system::rename_in(&dir.0, CREATING.as_ref(), "data".as_ref())?;
+    system::rename_in(&dir.0, ROOM_CREATING.as_ref(), "room".as_ref())?;
+    creating.data.keep();
+    creating.room.keep();
+    dir.0.sync_all()
 }
 
 /// The page cache the limit a store remembers calls for, read from its data file.

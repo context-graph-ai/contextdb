@@ -30,6 +30,8 @@ pub(crate) struct Deliveries {
     pub(crate) callbacks: Mutex<BTreeMap<String, Arc<ConnectedSink>>>,
     /// Held by a delivery pass, a `PURGE` and a seek, so that one runs at a time.
     pub(crate) active: Mutex<()>,
+    /// The thread currently inside one of this store's host sink callbacks, if any.
+    active_thread: Mutex<Option<std::thread::ThreadId>>,
     pub(crate) counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
     next: std::sync::atomic::AtomicU64,
@@ -146,14 +148,14 @@ impl Deliveries {
             routes: Vec::new(),
             schedules: Vec::new(),
         };
-        for (event, _) in catalog.event_values() {
+        for (event, _) in catalog.named_values() {
             match event {
-                EventDeclaration::EventType(event) => status.event_types.push(EventTypeStatus {
+                NamedDeclaration::EventType(event) => status.event_types.push(EventTypeStatus {
                     name: event.name.clone(),
                     trigger: format!("{:?}", event.event).to_uppercase(),
                     table: event.table.clone(),
                 }),
-                EventDeclaration::Sink(sink) => {
+                NamedDeclaration::Sink(sink) => {
                     let metrics = match live {
                         true => self.live_metrics(&sink.name),
                         false => SinkMetrics::default(),
@@ -171,12 +173,12 @@ impl Deliveries {
                         metrics: metrics?,
                     });
                 }
-                EventDeclaration::Route(route) => status.routes.push(RouteStatus {
+                NamedDeclaration::Route(route) => status.routes.push(RouteStatus {
                     name: route.name.clone(),
                     event_type: route.event_type.clone(),
                     sink: route.sink.clone(),
                 }),
-                EventDeclaration::Schedule(d) => status.schedules.push(ScheduleStatus {
+                NamedDeclaration::Schedule(d) => status.schedules.push(ScheduleStatus {
                     name: d.name.clone(),
                     paused,
                 }),
@@ -207,18 +209,18 @@ fn stored_metrics(
     Ok(metrics)
 }
 
-thread_local!(static IN_SINK_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+impl Deliveries {
+    /// Whether this thread is inside one of this store's host sink callbacks.
+    pub(crate) fn in_sink_call(&self) -> bool {
+        *locked(&self.active_thread) == Some(std::thread::current().id())
+    }
 
-/// Whether this thread is inside a host sink.
-pub(crate) fn in_sink_call() -> bool {
-    IN_SINK_CALL.get()
-}
-
-/// Runs a host sink with [`in_sink_call`] true and catches its panic, so the earlier answer is
-/// put back however the sink ends, inside another sink too.
-pub(crate) fn during_sink_call<T>(run: impl FnOnce() -> T) -> std::thread::Result<T> {
-    let earlier = IN_SINK_CALL.replace(true);
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-    IN_SINK_CALL.set(earlier);
-    ran
+    /// Runs a host sink with [`Deliveries::in_sink_call`] true for this store and catches its
+    /// panic, restoring the earlier thread id however the sink ends.
+    pub(crate) fn during_sink_call<T>(&self, run: impl FnOnce() -> T) -> std::thread::Result<T> {
+        let earlier = locked(&self.active_thread).replace(std::thread::current().id());
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        *locked(&self.active_thread) = earlier;
+        ran
+    }
 }

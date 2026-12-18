@@ -389,6 +389,7 @@ fn entries(read: &dyn Read, index: IndexId) -> Result<Vec<(Key, Key, Option<usiz
 fn opened(folder: &Path) -> (Store, Quota) {
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
         .expect("open the store");
     (store, quota)
 }
@@ -1844,6 +1845,7 @@ fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record_bytes() {
         (5, "route"),
         (6, "schedule"),
         (7, "index"),
+        (8, "function"),
     ];
     assert_eq!(objects, expected);
     for object in SchemaObject::ALL {
@@ -1979,6 +1981,10 @@ fn a_long_principal_with_a_compressible_body_packs_in_place_and_reads_back() {
         commit,
         Change::CommitSummary(CommitSummary::new(42, tables)),
     );
+    assert_eq!(
+        raw[0], 2,
+        "a long principal with a compressible body must pack in place"
+    );
     let record = kept_event(&raw);
     let quota = Quota::new(crate::types::Ceiling::Unlimited).expect("quota");
     let EmptyView { _store, view } = empty_view("packed-summary-reads-back");
@@ -2048,7 +2054,7 @@ fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_refused() {
     for damaged in [
         with(&schema, 0, 3),
         with(&schema, 1, 9),
-        with(&schema, 2, 8),
+        with(&schema, 2, 9),
         with(&summary, 10, 7),
         with(&summary, 10, 3),
         with(&summary, 10, 0x83),

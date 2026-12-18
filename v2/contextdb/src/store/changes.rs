@@ -17,9 +17,9 @@ pub struct ChangeSet {
     pub(super) write: Option<WriteTransaction>,
     pub(super) written: bool,
     pub(super) derived: u64,
-    /// Each table the write changed, with the kinds of change its rows had and, for a write in
-    /// parts, the rows written so far.
-    pub(super) tally: BTreeMap<TableId, (u64, RowOps)>,
+    /// Each table the write changed: for a write in parts, the rows written so far, and the
+    /// kinds of change and of statement its rows had.
+    pub(super) tally: BTreeMap<TableId, (u64, Kinds)>,
     pub(super) held: Lease,
     /// The number of the last note queued: a statement's own are those queued after its start.
     pub(crate) queued: u64,
@@ -80,12 +80,26 @@ pub struct ChangeSet {
     pub(super) drain: bool,
 }
 
-/// A table the write changed: `rows` counts its changed rows, and `ops` may name a kind of
-/// change a later statement undid.
+/// A table the write changed.
 pub(crate) struct ChangedTable {
     pub(crate) id: TableId,
     pub(crate) rows: u64,
+    /// The kinds of change its rows end as, which the routes save. A row inserted and then
+    /// updated in one write ends as an insert.
     pub(crate) ops: RowOps,
+    /// The kinds of statement that wrote its rows, which the triggers listen to. A row inserted
+    /// and then updated in one write counts here as both an insert and an update, so the
+    /// table's `UPDATE` triggers fire for it. Like `ops`, it may name a kind that a later
+    /// statement undid; every kind that a statement did is in it.
+    pub(crate) written_by: RowOps,
+}
+
+/// The kinds of change a table's rows had in a write, and the kinds of statement that wrote
+/// them: the two sets [`ChangedTable`] hands on.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Kinds {
+    pub(super) ops: RowOps,
+    pub(super) written_by: RowOps,
 }
 
 /// The kinds of change a table's rows may have had. It can name a kind that a later statement
@@ -339,7 +353,10 @@ impl ChangeSet {
         let before = rows.insert(key.clone(), row);
         self.remember((Undo::Row(table.0, key, before, self.operation), bytes))?;
         // Held with the table's summary charged above, or by `tallied` for a write in parts.
-        self.tally.entry(table).or_default().1.0 |= RowOps::bit(op);
+        let kinds = &mut self.tally.entry(table).or_default().1;
+        kinds.ops.0 |= RowOps::bit(op);
+        let statement = self.operation.map_or(0, |by| RowOps::bit(by.into()));
+        kinds.written_by.0 |= RowOps::bit(op) | statement;
         Ok(())
     }
 

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::commit::CommitKind::{Bookkeeping, Engine};
 use crate::commit::{Open, running};
-use crate::sql::ast::EventDeclaration;
+use crate::sql::ast::NamedDeclaration;
 use crate::store::{Read, VectorNumber};
 use crate::system::locked;
 use crate::types::{Error, Kind, Result};
@@ -509,8 +509,8 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let mut held = open
                 .quota
                 .lease((name.len() * 2 + 160) as u64, "schedule dispatch")?;
-            let Some((EventDeclaration::Schedule(schedule), _)) =
-                staged.catalog.event(&(Kind::Schedule, name.clone()))
+            let Some((NamedDeclaration::Schedule(schedule), _)) =
+                staged.catalog.named_entry(&(Kind::Schedule, name.clone()))
             else {
                 break;
             };

@@ -100,10 +100,6 @@ CREATE PROCEDURE tidy() AS 'DELETE FROM notes';
 ----
 error: StoredProcNotSupported
 
-CREATE FUNCTION twice(n INTEGER) AS 'n * 2';
-----
-error: StoredProcNotSupported
-
 SELECT id FROM notes WHERE body MATCH 'word';
 ----
 error: FullTextSearchNotSupported

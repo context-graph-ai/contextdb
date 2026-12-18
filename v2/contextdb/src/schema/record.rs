@@ -17,9 +17,9 @@ use crate::sql::ast;
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventTypeDecl, EventTypeTrigger,
-    History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain, RetainUnit, RouteDecl,
-    RouteWhereIn, ScheduleDecl, SinkDecl, SinkType, SortDirection, StateMachine, SyncDirection,
-    TableMeta, TriggerDecl, TriggerEvent, Value, VectorSearchMode,
+    FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain, RetainUnit,
+    RouteDecl, RouteWhereIn, ScheduleDecl, SinkDecl, SinkType, SortDirection, StateMachine,
+    SyncDirection, TableMeta, TriggerDecl, TriggerEvent, TriggerRuns, Value, VectorSearchMode,
 };
 
 /// The kind of a table's record, and the only one this code reads.
@@ -447,8 +447,31 @@ impl Stored for KeptCounts {
     }
 }
 
+/// What a trigger runs: one byte, 0 for the program's Rust code and 1 for a function, then the
+/// function's name.
+impl Stored for TriggerRuns {
+    fn put(&self, out: &mut Encoded) {
+        match self {
+            TriggerRuns::HostCode => out.0.push(0),
+            TriggerRuns::Function(name) => {
+                out.0.push(1);
+                name.put(out);
+            }
+        }
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        match u8::get(read)? {
+            0 => Some(TriggerRuns::HostCode),
+            1 => Stored::get(read).map(TriggerRuns::Function),
+            _ => None,
+        }
+    }
+}
+
 fields! {
-    TriggerDecl { name, table, event, including_sync }
+    TriggerDecl { name, table, event, including_sync, runs }
+    FunctionDecl { name, text }
     EventTypeDecl { name, table, event }
     SinkDecl { name, sink_type, url }
     RouteWhereIn { column, values }
@@ -456,14 +479,14 @@ fields! {
     ScheduleDecl { name, every_ms, callback, missed_tick_policy, catch_up_within_seconds }
 }
 kinds! {
-    Kind { Table, Trigger, EventType, Sink, Route, Schedule }
+    Kind { Table, Trigger, EventType, Sink, Route, Schedule, Function }
     MissedTickPolicy { SkipAndAudit, CatchUp, FailLoud }
     TriggerEvent { Insert, Update }
     EventTypeTrigger { Insert, Update, Delete }
     SinkType { Callback, Webhook }
 }
-pub(super) fn encode_event(event: &ast::EventDeclaration) -> Encoded {
-    use ast::EventDeclaration::*;
+pub(super) fn encode_named(event: &ast::NamedDeclaration) -> Encoded {
+    use ast::NamedDeclaration::*;
     let mut out = (vec![event.identity().0 as u8, VERSION], 0);
     match event {
         Trigger(d) => d.put(&mut out),
@@ -471,16 +494,17 @@ pub(super) fn encode_event(event: &ast::EventDeclaration) -> Encoded {
         Sink(d) => d.put(&mut out),
         Route(d) => d.put(&mut out),
         Schedule(d) => d.put(&mut out),
+        Function(d) => d.put(&mut out),
     }
     out
 }
-pub(super) fn decode_event(
+pub(super) fn decode_named(
     bytes: &[u8],
     view: &View,
     held: &mut Lease,
     cover: &mut PeakLease,
-) -> Result<(ast::EventDeclaration, u64)> {
-    use ast::EventDeclaration::*;
+) -> Result<(ast::NamedDeclaration, u64)> {
+    use ast::NamedDeclaration::*;
     let mut read = Reader::new(bytes, held, cover)?;
     let parsed = (|| {
         let kind = Kind::get(&mut read)?;
@@ -493,7 +517,8 @@ pub(super) fn decode_event(
             Kind::Sink => Sink(Stored::get(&mut read)?),
             Kind::Route => Route(Stored::get(&mut read)?),
             Kind::Schedule => Schedule(Stored::get(&mut read)?),
-            _ => return None,
+            Kind::Function => Function(Stored::get(&mut read)?),
+            Kind::Table => return None,
         })
     })();
     if let Some(error) = read.refused.take() {
@@ -505,5 +530,5 @@ pub(super) fn decode_event(
             read.held.shrink(read.funded - read.heap);
             (event, read.heap)
         })
-        .ok_or_else(|| view.damaged("a schema record does not read as an event declaration"))
+        .ok_or_else(|| view.damaged("a schema record does not read as a named declaration"))
 }

@@ -196,6 +196,10 @@ SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
 SHOW SINKS;
 SET STATEMENT_STATISTICS_LIMIT count;
 CREATE TRIGGER name ON table WHEN INSERT | UPDATE [INCLUDING SYNC];
+CREATE TRIGGER name AFTER INSERT | UPDATE ON table FOR EACH ROW EXECUTE FUNCTION function();
+CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete';
+DROP FUNCTION [IF EXISTS] name;
+SHOW FUNCTIONS;
 CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table;
 CREATE SINK name [TYPE callback | TYPE webhook URL 'url'];
 CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
@@ -286,7 +290,7 @@ DROP SCHEDULE [IF EXISTS] name;
 
 Not in this version, and refused: `INSERT ... SELECT`, `INTERSECT`, `EXCEPT`, `RIGHT` and `FULL`
 `JOIN`, recursive `WITH`, `EXISTS`, a subquery that reads the outer row, a window function other
-than `ROW_NUMBER`, `CREATE PROCEDURE` and `CREATE FUNCTION`, `CREATE UNIQUE INDEX`
+than `ROW_NUMBER`, `CREATE PROCEDURE`, `CREATE UNIQUE INDEX`
 (write `UNIQUE` on the column or in the table); and the vector clauses `IVF (...)`, `SEARCH (...)` and
 `WITH (quantization = 'SQ4')`, which no version reads; the refusal of each says what to write instead.
 Most are refused by name; this is the sentence the refusal prints:
@@ -562,6 +566,28 @@ is refused when it commits, and then it has lost everything it wrote, also when 
 and deleted it again while another commit took the key. A transaction that declares a table
 cannot also write rows.
 
+## Definitions
+
+`DatabaseOpenOptions::definition(name, text)` adds declarations as SQL text, with `;` between
+them, applied when the store is opened, in the order they were added; `name` is what a refusal
+calls the text, and `contextdb --write --definition <file>` gives a file. A definition holds
+`CREATE TABLE`, `CREATE INDEX`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT TYPE`,
+`CREATE SINK`, `CREATE ROUTE` and `CREATE SCHEDULE`. A declaration the store already holds is left
+alone. A table or an index that differs from the store refuses the open. Any other declaration
+that differs takes the stored one's place; when two definitions declare it, the one added last
+counts, and opening again without the later one puts the earlier one's text back. A declaration
+that no definition names stays in the store.
+
+Everything new or replaced is saved in one commit; when nothing is, no commit is made. A refused
+statement refuses the open with `SchemaInvalid`, whose reason begins `<name>, line <n>: `, or with
+`ParseError` for text that does not read. A refusal for memory, for the disk or by a cancel is its
+own kind. None of the declarations and none of their events is then saved, and a store this open
+would have created is not left behind; with `Create::Fresh`, the store that was there stays. The
+definitions are checked in full before the writer's turn is taken, so a refused one deletes no
+old event to make room at the disk limit. When two declarations disagree, the refusal names the
+later one.
+<!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, a_refused_definition_saves_nothing_and_names_its_file_and_line, declarations_that_depend_on_each_other_are_replaced_together, a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room -->
+
 ## Event declarations and transactional triggers
 
 Event types, sinks, routes and schedules are persisted declarations.
@@ -613,6 +639,35 @@ lives only for the call; `SET MEMORY_LIMIT` and control calls are refused.
 `declared_events()?.triggers` lists the declarations. Trigger code prepares database rows;
 external notifications must wait for durable commit.
 <!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it -->
+
+A trigger may instead run a function: one `SELECT`, `INSERT`, `UPDATE` or `DELETE` kept under a
+name, with no Rust code, so it also runs in `contextdb --write`. The function reads the row that
+fired the trigger as `$table.column`; it takes no arguments and may not take the name of a
+function built into the engine, such as `count` or `now`. Its text is read and checked when it is
+declared, and a trigger names a function that exists, on the table whose row it reads.
+
+```sql
+CREATE TABLE camera_checks (id INTEGER PRIMARY KEY, missed_checks INTEGER NOT NULL, notes TEXT);
+CREATE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Check camera connection''
+  WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
+CREATE TRIGGER note_on_insert AFTER INSERT ON camera_checks FOR EACH ROW
+  EXECUTE FUNCTION fill_camera_note();
+INSERT INTO camera_checks (id, missed_checks) VALUES (7, 4);
+SELECT id, notes FROM camera_checks;
+-- id  notes
+-- 7   Check camera connection
+```
+
+The row and what the function wrote commit together. When the function's statement is refused,
+the write is refused with `TriggerFunctionFailed`, which names the trigger, the function and the
+statement's own refusal, and nothing of the write is saved; a refusal for memory, for the disk or
+by a cancel comes back as its own kind. `CREATE OR REPLACE FUNCTION` changes what the trigger does
+for rows written afterwards. `AFTER INSERT OR UPDATE` is refused: declare one trigger for each.
+`AFTER DELETE` is refused with `TriggerEventUnsupported`. A function a trigger runs cannot be
+dropped until the trigger is. `SHOW FUNCTIONS` lists each function's `name` and `text`, for a
+handle that is not narrowed. A row inserted and then updated in one transaction fires the
+table's `UPDATE` triggers.
+<!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, an_update_after_an_insert_of_one_key_fires_the_update_trigger, every_script_gives_its_expected_output -->
 
 For `CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)`, name its code at open with
 `DatabaseOpenOptions::schedule("advance", code)`, where the code is
@@ -1391,7 +1446,9 @@ map: `params! { "id" => Uuid::new_v4(), "body" => "buy milk" }`, or `params! {}`
 takes `bool`, `i64`, `f64`, `&str`, `String`, `Uuid`, a `serde_json::Value` and a `Vec<f32>`;
 any other value is written as a `Value`, for example `Value::Timestamp(1_767_225_601_000)` or
 `Value::Null`. `contextdb::Uuid` and `contextdb::serde_json` are the types the library uses, so
-`Uuid::new_v4()` and JSON values need no dependency of your own.
+`Uuid::new_v4()` and JSON values need no dependency of your own. A name with a dot,
+`$camera_checks.id`, is bound under the key `"camera_checks.id"`; in a function's text it is the
+column of the row that fired its trigger.
 
 ## Refusals
 

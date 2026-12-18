@@ -65,6 +65,20 @@ impl Open {
     /// maintenance and waits for it to finish a cycle, then takes the turn and looks again. If
     /// that cycle freed nothing, the write is refused.
     pub(crate) fn take_writing_turn_and_delete_old_events(&self) -> Result<turn::Held<'_>> {
+        self.writing_turn(self.maintenance == Maintenance::Engine)
+    }
+
+    /// [`Self::take_writing_turn_and_delete_old_events`] for the open's own commit, made before
+    /// the maintenance worker is started: with still no room once the oldest events are
+    /// deleted, it refuses at once, as it does when the caller runs maintenance, and waits for
+    /// no cycle.
+    pub(crate) fn take_writing_turn_at_open(&self) -> Result<turn::Held<'_>> {
+        self.writing_turn(false)
+    }
+
+    /// Takes the turn as both of those do; `wait` says whether a write with no room waits for
+    /// the maintenance worker's next cycle.
+    fn writing_turn(&self, wait: bool) -> Result<turn::Held<'_>> {
         let mut waited = false;
         loop {
             let held = self.turn()?;
@@ -88,7 +102,7 @@ impl Open {
                     "nothing is left to free; raise the disk limit or remove data"
                 }))
             };
-            if self.maintenance == Maintenance::Caller {
+            if !wait {
                 let finding = |_| Ok(refused("free space is being found; run maintenance"));
                 return Err(self.store.recovery_state()?.0.map_or_else(stuck, finding)?);
             }

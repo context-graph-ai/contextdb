@@ -242,6 +242,7 @@ fn a_store(test: &str) -> (PathBuf, Store, Quota) {
     let folder = fresh(test);
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
         .expect("open a fresh store");
     (folder, store, quota)
 }
@@ -866,6 +867,7 @@ fn beneath(folder: &Path, db: Database) -> (Store, Quota, VectorId, Partition) {
     db.close().expect("close");
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
         .expect("open the store");
     let view = store.view().expect("the newest commit");
     let catalog = Catalog::load(&view, &quota).expect("the tables");
@@ -957,6 +959,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         let counts = |folder: &Path| -> Vec<usize> {
             let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
             let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+                .and_then(Store::publish_new_file)
                 .expect("open the store");
             let view = store.view().expect("the newest commit");
             let catalog = Catalog::load(&view, &quota).expect("the tables");
@@ -1118,8 +1121,9 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     for io_failure in [false, true] {
         std::fs::write(folder.join("data"), &saved).unwrap();
         if !io_failure {
-            let store =
-                Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default()).unwrap();
+            let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+                .and_then(Store::publish_new_file)
+                .unwrap();
             let mut bad = centroids.clone();
             bad[..4].copy_from_slice(&f32::NAN.to_le_bytes());
             put(&store, &quota, record, bad);
@@ -1287,8 +1291,9 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
         std::fs::write(folder.join("data"), &saved[state]).expect("copy the sound state");
     }
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
-    let store =
-        Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default()).expect("open");
+    let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
+        .expect("open");
     let view = store.view().expect("the newest commit");
     let catalog = Catalog::load(&view, &quota).expect("tables");
     let cycle: StageWith = &|changes, catalog, quota| seal(changes, catalog, quota, 4096).map(drop);
@@ -1798,7 +1803,9 @@ fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
     while db.run_maintenance_cycle().unwrap().work_remaining == Some(true) {}
     run("INSERT INTO d VALUES (5,1,$v),(6,2,$v),(7,4,$v)");
     db.close().unwrap();
-    let s = Store::open_for_writing(&f, &b, &Default::default()).unwrap();
+    let s = Store::open_for_writing(&f, &b, &Default::default())
+        .and_then(Store::publish_new_file)
+        .unwrap();
     let (v, h) = (s.view().unwrap(), &mut b.lease(0, "q").unwrap());
     let w = unindexed_work(&v, &Catalog::load(&v, &b).unwrap(), h, &Default::default()).unwrap();
     let got: Vec<_> = w.iter().map(|w| &w.tuple).collect();

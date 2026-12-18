@@ -718,18 +718,18 @@ impl<A> Database<A> {
     ///
     /// Reader memory and limit refusals, and the control refusals above.
     pub fn declared_events(&self) -> Result<crate::Owned<crate::types::DeclaredEvents>> {
-        use sql::ast::EventDeclaration::*;
+        use sql::ast::NamedDeclaration::*;
         let open = self.opened()?;
         let newest = locked(&open.newest);
         let held = newest.catalog.answering(&open.quota, 1)?;
         let mut answer = crate::types::DeclaredEvents::default();
-        for (event, _) in newest.catalog.event_values() {
+        for (event, _) in newest.catalog.named_values() {
             match event {
                 Trigger(d) => answer.triggers.push(d.clone()),
                 EventType(d) => answer.event_types.push(d.clone()),
                 Sink(d) => answer.sinks.push(d.clone()),
                 Route(d) => answer.routes.push(d.clone()),
-                Schedule(_) => {}
+                Schedule(_) | Function(_) => {}
             }
         }
         Ok(crate::Owned::charged(answer, held))
@@ -766,19 +766,16 @@ impl<A> Database<A> {
         let mut seen = None;
         let attempt = || {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
-            if matches!(plan.effect(), Effect::Declares) {
-                open.host(|plugin| plugin.on_ddl(sql))?;
-            }
             if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
-                // Authority is checked before the writing turn, so a statement the handle may not
-                // run never waits for one.
-                crate::query::admin(&self.inner.reader, plan.admin_only())?;
-                if let Plan::DeclareEvent(event) = &plan {
-                    open.triggers.declares(event)?;
+                // Checked before the writing turn and before `on_ddl`, so an unauthorized
+                // statement never waits for a turn, deletes old events, or reaches the plug-in.
+                open.admit_statement(&plan, &self.inner.reader)?;
+                if matches!(plan.effect(), Effect::Declares) {
+                    open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
                 let purge = matches!(plan, Plan::Purge(_));
-                if purge && crate::events::in_sink_call() {
+                if purge && open.deliveries.in_sink_call() {
                     let operation = "PURGE inside a sink".into();
                     return Err(Error::CallbackReentry { operation });
                 }
@@ -812,7 +809,7 @@ impl<A> Database<A> {
                         (result, read)
                     })
                 } else {
-                    staged.run(plan, (sql, parse, form), params, generation)
+                    staged.run(&plan, (sql, parse, form), params, generation)
                 };
                 // A part refused for room: the failed change set is dropped to let go of its
                 // pages, and the writing turn is kept while the room is reclaimed, so no other
@@ -833,7 +830,7 @@ impl<A> Database<A> {
                 let reads = plan.effect() == Effect::Reads;
                 seen = reads.then(|| staged.changes.base().clone());
                 open.run(
-                    plan,
+                    &plan,
                     (sql, parse, form),
                     params,
                     &mut staged,
@@ -1036,7 +1033,7 @@ impl Transaction<'_> {
             let draft = &mut *self.staged.borrow_mut();
             let mark = draft.changes.mark();
             let generation = open.cancelled.load(Relaxed);
-            let result = draft.run(plan, (sql, parsing, form), params, generation);
+            let result = draft.run(&plan, (sql, parsing, form), params, generation);
             if result.is_err() {
                 let work = draft.work();
                 work.changes.rewind(mark);

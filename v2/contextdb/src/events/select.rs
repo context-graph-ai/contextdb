@@ -3,7 +3,7 @@
 //! no row is read and no memory is taken.
 
 use crate::schema::Catalog;
-use crate::sql::ast::EventDeclaration;
+use crate::sql::ast::NamedDeclaration;
 use crate::store::TableId;
 use crate::types::{EventTypeDecl, EventTypeTrigger, Kind, RouteDecl, TriggerDecl};
 
@@ -22,7 +22,7 @@ pub(crate) fn triggers_on(
     catalog
         .on(table, Kind::Trigger)
         .filter_map(move |(declared, _)| match declared {
-            EventDeclaration::Trigger(trigger) if EventTypeTrigger::from(trigger.event) == op => {
+            NamedDeclaration::Trigger(trigger) if EventTypeTrigger::from(trigger.event) == op => {
                 Some(trigger)
             }
             _ => None,
@@ -40,7 +40,7 @@ pub(crate) fn routes_on(
         catalog
             .on(table, Kind::EventType)
             .filter_map(move |(declared, _)| match declared {
-                EventDeclaration::EventType(event_type) if event_type.event == op => {
+                NamedDeclaration::EventType(event_type) if event_type.event == op => {
                     Some(event_type)
                 }
                 _ => None,
@@ -48,7 +48,7 @@ pub(crate) fn routes_on(
     types.flat_map(move |event_type| {
         let routes = catalog.on(table, Kind::Route);
         routes.filter_map(move |(declared, _)| match declared {
-            EventDeclaration::Route(route) if route.event_type == event_type.name => {
+            NamedDeclaration::Route(route) if route.event_type == event_type.name => {
                 Some(ListeningRoute { event_type, route })
             }
             _ => None,

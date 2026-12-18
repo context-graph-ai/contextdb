@@ -521,11 +521,11 @@ error: StoredProcNotSupported
 
 CREATE FUNCTION one () RETURNS INTEGER AS 'SELECT 1';
 ----
-error: StoredProcNotSupported
+error: ParseError
 
 Create Function one;
 ----
-error: StoredProcNotSupported
+error: ParseError
 
 CREATE TABLE procedure (id INTEGER PRIMARY KEY, function TEXT);
 

@@ -101,11 +101,11 @@ impl Database {
     /// saved event returns `EventNotSaved`. With the log empty, every `to` at or past the place
     /// where it begins returns `EventNotSaved`.
     pub fn seek_sink(&self, sink: &str, to: Option<EventId>) -> Result<()> {
-        if crate::events::in_sink_call() {
+        let open = self.opened()?;
+        if open.deliveries.in_sink_call() {
             let operation = "seek_sink inside a sink".into();
             return Err(Error::CallbackReentry { operation });
         }
-        let open = self.opened()?;
         let (view, catalog) = open.newest()?;
         catalog.require_sink(sink)?;
         start_at(&view, to)?;

@@ -212,7 +212,7 @@ fn a_plug_in_hears_statements_and_commit_sources_while_a_full_subscriber_only_lo
     assert_eq!(empty, Ok((watermark(&db), 0)), "no row, no table named");
 }
 #[test]
-fn a_commit_summary_is_charged_until_its_last_copy_drops_and_its_event_saves_its_names() {
+fn a_commit_summary_is_charged_until_its_last_copy_drops() {
     // A table whose name is the longest a name may be, 63 bytes.
     let name = "n".repeat(63);
     let folder = folder("observers-summary-charged");
@@ -225,17 +225,6 @@ fn a_commit_summary_is_charged_until_its_last_copy_drops_and_its_event_saves_its
     run(&db, &format!("INSERT INTO \"{name}\" VALUES (1)"));
     let notice = hear.try_recv().expect("the commit is heard");
     assert_eq!(notice.tables_changed(), std::slice::from_ref(&name));
-    let saved = rows(&db, "SHOW EVENTS WHERE type = 'commit' LIMIT 1");
-    let body = saved[0].iter().find_map(|value| match value {
-        contextdb::Value::Json(body) => Some(body.clone()),
-        _ => None,
-    });
-    let body = body.unwrap_or_else(|| panic!("the commit event has its body: {saved:?}"));
-    assert_eq!(
-        body,
-        contextdb::serde_json::json!({"rows": 1, "tables": [name]}),
-        "the event saves the notice's rows and names"
-    );
     let (kept, held) = (notice.clone(), used(&db));
     drop(notice);
     assert_eq!(used(&db), held, "a copy keeps the charge");

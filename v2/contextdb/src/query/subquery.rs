@@ -331,6 +331,33 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
     Ok(found)
 }
 
+/// The `$name`s written in place of a LIMIT or OFFSET count anywhere in `plan`: in each SELECT,
+/// its WITH and UNION SELECTs, and every SELECT inside an expression, at any depth.
+pub(super) fn count_names(plan: &Plan) -> Vec<&String> {
+    fn of<'s>(select: &'s SelectPlan, names: &mut Vec<&'s String>) {
+        names.extend(select.limit_name.iter().chain(&select.offset_name));
+        let with = select.with.iter().map(|(_, inner)| inner);
+        for inner in with.chain(select.union.iter().map(|(_, inner)| inner)) {
+            of(inner, names);
+        }
+        for (inner, _) in subqueries(select) {
+            of(inner, names);
+        }
+    }
+    let mut names = Vec::new();
+    if let Plan::Select(select) = plan {
+        of(select, &mut names);
+    }
+    let mut inner = Vec::new();
+    for expr in plan.written().map(|(_, exprs)| exprs).into_iter().flatten() {
+        gather(expr, &mut inner);
+    }
+    for (select, _) in inner {
+        of(select, &mut names);
+    }
+    names
+}
+
 /// Consumer-data tables read by a statement; visibility filters remain internal.
 pub(crate) fn tables_read(
     plan: &Plan,

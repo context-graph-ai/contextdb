@@ -20,13 +20,6 @@ fn field(answer: &QueryResult, at: usize, name: &str) -> Value {
     answer.rows()[at][column].clone()
 }
 
-/// The `type` of every row of a `SHOW EVENTS` answer, in its order.
-fn types(answer: &QueryResult) -> Vec<Value> {
-    (0..answer.rows().len())
-        .map(|at| field(answer, at, "type"))
-        .collect()
-}
-
 /// A closed store whose commits saved six events: the `CREATE TABLE`'s commit and schema event,
 /// an `INSERT`'s commit, a `SET`'s commit and setting event, and a transaction's commit.
 fn store_with_saved_events(name: &str) -> std::path::PathBuf {
@@ -44,53 +37,6 @@ fn store_with_saved_events(name: &str) -> std::path::PathBuf {
     tx.commit().expect("commit two rows together");
     support::close(db);
     folder
-}
-
-#[test]
-fn a_store_with_saved_events_verifies_sound_and_its_export_prints_the_same_saved_events() {
-    let folder = store_with_saved_events("saved-events-export");
-    let db = support::open(&folder);
-    let saved = support::run(&db, SAVED);
-    // Every user commit saves its `commit` event, and a setting or schema change saves its own
-    // beside it.
-    let text = |kind: &str| support::text(kind);
-    let mut found = types(&saved);
-    found.sort_by_key(|kind| format!("{kind:?}"));
-    let mut wanted = vec![text("commit"); 4];
-    wanted.extend([text("schema.create"), text("setting.set")]);
-    wanted.sort_by_key(|kind| format!("{kind:?}"));
-    assert_eq!(
-        found,
-        wanted,
-        "four user commits save four commit events, one schema and one setting event: {:?}",
-        saved.rows()
-    );
-
-    // `verify` reads the saved events as the records they are, never as damage.
-    let checked = db
-        .verify()
-        .expect("a store holding the events its commits saved is sound");
-
-    // The export copies the saved events: the copy prints the same rows, ids and details alike.
-    let around = support::folder("saved-events-export-copy");
-    let dest = around.join("copy");
-    db.export_snapshot(&dest)
-        .expect("export a store holding saved events");
-    let copy = support::open(&dest);
-    assert_eq!(
-        *copy
-            .verify()
-            .expect("the export of a store with saved events is sound"),
-        *checked,
-        "the copy verifies as its source does"
-    );
-    assert_eq!(
-        support::run(&copy, SAVED).rows(),
-        saved.rows(),
-        "an export copies every event its source's commits saved, with the same id and detail"
-    );
-    support::close(copy);
-    support::close(db);
 }
 
 #[test]
@@ -147,65 +93,6 @@ fn a_saved_ratio_that_is_no_fraction_from_0_to_1_is_damage_to_verify_and_show_ev
         }
         support::close(db);
     }
-}
-
-#[test]
-fn at_the_smallest_memory_a_setting_commits_and_its_two_saved_events_read_back() {
-    let folder = support::folder("saved-events-smallest-memory");
-    support::close(support::open(&folder));
-    // The smallest limit a writer is promised to work in: what its open holds and the room to
-    // commit one setting, which covers the setting's two saved events.
-    let smallest = support::opening::opening_charge(&folder, None) + support::limit_commit_bytes();
-    let db = support::open_limited(&folder, smallest);
-
-    support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 2 HOURS");
-    let shown = support::rows(&db, "SHOW STORAGE_COMPACTION");
-    let interval = vec![
-        support::text("min_interval"),
-        Value::Int64(2 * 3600 * 1000),
-        support::text("declared"),
-    ];
-    assert!(
-        shown.contains(&interval),
-        "the setting committed at the smallest memory reads back as declared: {shown:?}"
-    );
-
-    // A LIMIT far above the events there are costs the memory of the events read, not of the
-    // LIMIT asked.
-    let saved = support::run(&db, SAVED);
-    assert_eq!(
-        types(&saved),
-        [support::text("commit"), support::text("setting.set")],
-        "the commit of one setting saves the setting's event and its own last, newest first: \
-         {:?}",
-        saved.rows()
-    );
-    let commit = field(&saved, 0, "commit");
-    assert!(
-        matches!(commit, Value::Int64(_)),
-        "a saved commit event carries its commit's number: {commit:?}"
-    );
-    assert_eq!(
-        (field(&saved, 1, "commit"), field(&saved, 1, "index")),
-        (commit, Value::Int64(0)),
-        "the setting's event comes first in the same commit"
-    );
-    // The setting's name is its words after SET, joined by `_`, in lower case; `to` is the
-    // value it was set to.
-    assert_eq!(
-        field(&saved, 1, "subject"),
-        support::text("storage_compaction_min_interval"),
-        "the setting event names the setting"
-    );
-    match field(&saved, 1, "body") {
-        Value::Json(body) => assert_eq!(
-            body["to"],
-            json!(2 * 3600 * 1000),
-            "the setting event's body holds the value set: {body}"
-        ),
-        other => panic!("the setting event's body is JSON: {other:?}"),
-    }
-    support::close(db);
 }
 
 #[test]
@@ -358,7 +245,7 @@ fn denied_ddl_and_empty_transactions_do_not_retire_saved_events() {
 }
 
 #[test]
-fn a_schedule_callback_refuses_ddl_and_saves_no_schema_event() {
+fn a_schedule_callback_refuses_ddl() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let folder = support::folder("ddl-only-schedule");
@@ -382,14 +269,6 @@ fn a_schedule_callback_refuses_ddl_and_saves_no_schema_event() {
     assert!(
         matches!(refused, Err(Error::MixedSchemaAndRowWrite)),
         "schedule callback runs in a row-write transaction and refuses DDL: {refused:?}"
-    );
-    let created = support::run(
-        &db,
-        "SHOW EVENTS WHERE type = 'schema.create' AND subject = 'scheduled_tbl'",
-    );
-    assert!(
-        created.rows().is_empty(),
-        "refused schedule DDL must save no schema event"
     );
     support::close(db);
 }

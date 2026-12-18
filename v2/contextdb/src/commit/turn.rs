@@ -116,7 +116,7 @@ impl Draft {
     /// Runs one planned statement in the transaction, through the store that began it.
     pub(crate) fn run(
         &mut self,
-        plan: Plan,
+        plan: &Plan,
         text: Text<'_>,
         params: &Params,
         generation: u64,
@@ -170,7 +170,7 @@ impl Stage<'_> {
     /// Runs one planned statement through the store whose turn this is.
     pub(crate) fn run(
         &mut self,
-        plan: Plan,
+        plan: &Plan,
         text: Text<'_>,
         params: &Params,
         generation: u64,
@@ -391,6 +391,10 @@ impl Open {
     /// the write was rebased, its original snapshot is used to detect concurrent changes.
     fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog, quota) = (&staged.changes, &staged.catalog, &staged.quota);
+        // A write that replaced two things that depend on each other is judged as a whole.
+        for declaration in &staged.declared {
+            schema::check_declared(&declaration.plan, catalog)?;
+        }
         self.host(|plugin| plugin.pre_commit(changes, staged.source))?;
         stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
             if changes.streaming() {
@@ -456,7 +460,11 @@ impl Open {
                 .declared
                 .iter()
                 .filter(|declaration| declaration.changed);
-            let declared = declared.map(|declaration| (&declaration.plan, &*declaration.text));
+            let declared = declared.map(|declaration| crate::events::RanDeclaration {
+                plan: &declaration.plan,
+                statement: &declaration.text,
+                replaced: declaration.replaced,
+            });
             crate::events::save_statements(changes, commit, declared)?;
         }
         let saved_rows = match policy.rows {

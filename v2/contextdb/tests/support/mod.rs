@@ -31,6 +31,30 @@ use contextdb::{
     ScopedDatabase, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
 };
 
+// ---- the camera walkthrough of the docs, as three definitions ----
+
+pub const WALKTHROUGH_BASE: &str = "\
+-- The table the walkthrough writes to.
+CREATE TABLE camera_checks (id INTEGER PRIMARY KEY, missed_checks INTEGER NOT NULL, notes TEXT);
+";
+
+pub const WALKTHROUGH_CAMERA: &str = "\
+CREATE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Check camera connection''
+  WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
+CREATE TRIGGER note_on_insert AFTER INSERT ON camera_checks FOR EACH ROW
+  EXECUTE FUNCTION fill_camera_note();
+CREATE EVENT TYPE check_added WHEN INSERT ON camera_checks;
+CREATE SINK audit_log;
+CREATE SINK alert_desk;
+CREATE ROUTE to_audit EVENT check_added TO audit_log;
+CREATE ROUTE to_alerts EVENT check_added TO alert_desk;
+";
+
+pub const WALKTHROUGH_SITE: &str = "\
+CREATE OR REPLACE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Inspect camera cable''
+  WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
+";
+
 // ---- folders and opening ----
 
 /// An empty folder for one test, under the build's temporary directory. It is left behind when

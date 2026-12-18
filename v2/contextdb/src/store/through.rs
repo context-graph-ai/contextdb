@@ -1,4 +1,5 @@
 //! Parts of one storage transaction and reads of its complete private view.
+use super::changes::Kinds;
 use super::*;
 use redb::ReadableTable as _;
 
@@ -40,13 +41,20 @@ impl ChangeSet {
     /// in parts answers the same as one held in memory.
     pub(crate) fn changed_tables(&self) -> impl Iterator<Item = ChangedTable> + '_ {
         let streaming = self.streaming();
-        self.tally.iter().filter_map(move |(&id, &(written, ops))| {
-            let rows = match streaming {
-                true => written,
-                false => self.rows.get(&id.0).map_or(0, |rows| rows.len() as u64),
-            };
-            (streaming || rows > 0).then_some(ChangedTable { id, rows, ops })
-        })
+        self.tally
+            .iter()
+            .filter_map(move |(&id, &(written, Kinds { ops, written_by }))| {
+                let rows = match streaming {
+                    true => written,
+                    false => self.rows.get(&id.0).map_or(0, |rows| rows.len() as u64),
+                };
+                (streaming || rows > 0).then_some(ChangedTable {
+                    id,
+                    rows,
+                    ops,
+                    written_by,
+                })
+            })
     }
     pub(super) fn remember(&mut self, (undo, bytes): (Undo, u64)) -> Result<()> {
         if self.data.is_none() {

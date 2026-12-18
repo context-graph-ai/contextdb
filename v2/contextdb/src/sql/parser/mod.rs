@@ -53,41 +53,98 @@ pub(super) fn parse(text: &str) -> Result<(Statement, String)> {
         SqlParser::parse(Rule::statement, text).map_err(|error| syntax_error(text, &error))?;
     let (mut form, mut end) = (String::new(), 0);
     for part in read.clone().flatten() {
-        let later = match part.as_rule() {
-            // A constant, a vector whole, becomes `?` in the statement's form.
-            Rule::null_lit
-            | Rule::bool_lit
-            | Rule::float
-            | Rule::integer
-            | Rule::string
-            | Rule::vector_lit
-                if part.as_span().start() >= end =>
-            {
-                form.extend([&text[end..part.as_span().start()], "?"]);
-                end = part.as_span().end();
-                continue;
-            }
-            Rule::later_name => {
-                let words: Vec<&str> = part.as_str().split_whitespace().collect();
-                words.join(" ").to_ascii_uppercase()
-            }
-            Rule::subquery => "INSERT ... SELECT".to_owned(),
-            Rule::vector_options => "USE VECTOR with options".to_owned(),
-            _ => continue,
-        };
-        if matches!(&*later, "IVF" | "SEARCH") {
-            let instead = "the index sizes its own groups and measures how far a search scans; \
-                           for the true nearest rows write USE VECTOR EXACT or SEARCH_MODE EXACT, \
-                           to move the size from which AUTO uses the index write INDEXING_THRESHOLD, \
-                           and to bound how far a search scans write PROBES n";
-            return Err(not_carried(&format!("{later} (...)"), instead));
+        // A constant, a vector whole, becomes `?` in the statement's form.
+        if is_constant(&part) && part.as_span().start() >= end {
+            form.extend([&text[end..part.as_span().start()], "?"]);
+            end = part.as_span().end();
+            continue;
         }
-        return Err(not_supported(&later));
+        refuse_later(&part)?;
     }
     form += &text[end..];
     let first = read.flatten().nth(1);
     let first = first.expect("the statement rule holds one statement");
     Ok((statement(first)?, form))
+}
+
+/// One statement of several, as read.
+pub(super) struct Listed<'t> {
+    /// The statement, or its refusal as [`parse`] would refuse it alone.
+    pub(super) statement: Result<Statement>,
+    /// The statement's own text, without its `;`.
+    pub(super) text: &'t str,
+    /// The line of the whole text it begins on, counted from 1.
+    pub(super) line: u32,
+    /// Each `$name` it uses, once, in the order written, without the `$`.
+    pub(super) parameters: Vec<String>,
+}
+
+/// Reads statements with `;` between them, comments allowed. Text that does not read is refused
+/// whole, its line and column counted in the whole text; a statement that reads but is refused
+/// carries its refusal in its own place.
+pub(super) fn statements(text: &str) -> Result<Vec<Listed<'_>>> {
+    check_source_nesting(text)?;
+    let mut read =
+        SqlParser::parse(Rule::statements, text).map_err(|error| syntax_error(text, &error))?;
+    let all = read.next().expect("the rule of several statements");
+    let mut listed = Vec::new();
+    for pair in all.into_inner().filter(|pair| pair.as_rule() != Rule::EOI) {
+        let mut parameters: Vec<String> = Vec::new();
+        let mut parts = pair.clone().into_inner().flatten();
+        for part in parts
+            .clone()
+            .filter(|part| part.as_rule() == Rule::parameter)
+        {
+            let name = &part.as_str()[1..];
+            if !parameters.iter().any(|known| known == name) {
+                parameters.push(name.to_owned());
+            }
+        }
+        let (text, line) = (pair.as_str(), pair.as_span().start_pos().line_col().0);
+        let later = parts.try_for_each(|part| refuse_later(&part));
+        listed.push(Listed {
+            statement: later.and_then(|()| statement(pair)),
+            text,
+            line: u32::try_from(line).unwrap_or(u32::MAX),
+            parameters,
+        });
+    }
+    Ok(listed)
+}
+
+/// Whether the part is a constant: what a statement's form writes as `?`.
+fn is_constant(part: &Pair) -> bool {
+    matches!(
+        part.as_rule(),
+        Rule::null_lit
+            | Rule::bool_lit
+            | Rule::float
+            | Rule::integer
+            | Rule::string
+            | Rule::vector_lit
+    )
+}
+
+/// Refuses a part that begins a statement or a clause a later version of the library reads,
+/// by its name; any other part passes.
+fn refuse_later(part: &Pair) -> Result<()> {
+    let later = match part.as_rule() {
+        Rule::later_name => {
+            let words: Vec<&str> = part.as_str().split_whitespace().collect();
+            words.join(" ").to_ascii_uppercase()
+        }
+        Rule::subquery => "INSERT ... SELECT".to_owned(),
+        Rule::vector_options => "USE VECTOR with options".to_owned(),
+        _ => return Ok(()),
+    };
+    if matches!(&*later, "IVF" | "SEARCH") {
+        let instead = "the index sizes its own groups and measures how far a search scans; \
+                       for the true nearest rows write USE VECTOR EXACT or SEARCH_MODE EXACT, \
+                       to move the size from which AUTO uses the index write INDEXING_THRESHOLD, \
+                       and to bound how far a search scans write PROBES n";
+        return Err(not_carried(&format!("{later} (...)"), instead));
+    }
+    Err(not_supported(&later))
 }
 
 /// The statement one rule of the grammar matched.
@@ -100,7 +157,9 @@ fn statement(pair: Pair) -> Result<Statement> {
         | Rule::create_schedule_stmt
         | Rule::drop_trigger_stmt
         | Rule::drop_route_stmt
-        | Rule::drop_schedule_stmt => ddl::event_declaration(pair),
+        | Rule::drop_schedule_stmt
+        | Rule::create_function_stmt
+        | Rule::drop_function_stmt => ddl::named_declaration(pair),
         Rule::stored_procedure => Err(Error::StoredProcNotSupported),
         Rule::create_table_stmt => ddl::create_table(pair).map(Statement::CreateTable),
         Rule::create_index_stmt => Ok(Statement::CreateIndex(ddl::create_index(pair))),
@@ -145,9 +204,9 @@ fn statement(pair: Pair) -> Result<Statement> {
         }
         Rule::show_setting => {
             let name = pair.clone().into_inner().next().unwrap();
-            if let Some(&(report, ..)) = crate::sql::plan::REPORTS
+            if let Some(&report) = Report::ALL
                 .iter()
-                .find(|row| row.1[5..].eq_ignore_ascii_case(name.as_str()))
+                .find(|report| report.entry().statement[5..].eq_ignore_ascii_case(name.as_str()))
             {
                 let mut names = idents(pair.clone()).into_iter();
                 let count = |rule, what| {

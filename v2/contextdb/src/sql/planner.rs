@@ -32,7 +32,7 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
         Statement::Select(select) => select_stands(select),
         Statement::Explain(statement) => stands(statement),
         // The name alone decides it, so it is refused before the statement takes a writing turn.
-        Statement::DeclareEvent(super::ast::EventDeclaration::EventType(declared))
+        Statement::DeclareNamed(super::ast::NamedDeclaration::EventType(declared), _)
             if crate::types::event::EventType::is_reserved(&declared.name) =>
         {
             Err(Error::SchemaInvalid {
@@ -44,7 +44,7 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
             })
         }
         Statement::ShowReport(show) => {
-            let [column, filter, limit] = super::plan::REPORTS[show.report as usize].3;
+            let [column, filter, limit] = show.report.entry().clauses;
             let refused = |clause| Error::ParseError(format!("this report accepts no {clause}"));
             if !column && show.column.is_some() {
                 return Err(refused("FOR"));

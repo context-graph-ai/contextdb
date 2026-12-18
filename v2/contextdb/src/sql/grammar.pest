@@ -4,6 +4,8 @@ line_comment = _{ "--" ~ (!"\n" ~ ANY)* }
 block_comment = _{ "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
 
 statement = { SOI ~ stmt ~ ";"? ~ EOI }
+// Several statements with `;` between them, as a definition or a function's text holds them.
+statements = { SOI ~ ";"* ~ (stmt ~ (";"+ ~ stmt)*)? ~ ";"* ~ EOI }
 stmt = _{
     stored_procedure
     | create_table_stmt
@@ -22,6 +24,7 @@ stmt = _{
     | select_stmt
     | create_trigger_stmt | create_event_type_stmt | create_sink_stmt | create_route_stmt
     | create_schedule_stmt | drop_trigger_stmt | drop_route_stmt | drop_schedule_stmt
+    | create_function_stmt | drop_function_stmt
     | !with_word ~ later
 }
 
@@ -145,7 +148,7 @@ create_table_stmt = {
 }
 // The program stored in a database that no version reads: it is refused by its own kind.
 stored_procedure = { ^"CREATE" ~ stored_word ~ ANY* }
-stored_word = @{ (^"PROCEDURE" | ^"FUNCTION") ~ !ident_char }
+stored_word = @{ ^"PROCEDURE" ~ !ident_char }
 if_not_exists = { ^"IF" ~ ^"NOT" ~ ^"EXISTS" }
 table_element = _{ column_def | unique_table_constraint | primary_key_columns | foreign_key }
 unique_table_constraint = { ^"UNIQUE" ~ "(" ~ identifier ~ ("," ~ identifier)* ~ ")" }
@@ -385,7 +388,8 @@ formula_operand = _{ coalesce | float | integer | braced | "(" ~ formula_sum ~ "
 coalesce = { ^"coalesce" ~ "(" ~ formula_sum ~ "," ~ (float | integer) ~ ")" }
 braced = { "{" ~ identifier ~ "}" }
 
-parameter = @{ "$" ~ ident }
+// `$name`, or `$table.column` for a value of the row that fired a function.
+parameter = @{ "$" ~ ident ~ ("." ~ ident)? }
 null_lit = { ^"NULL" }
 bool_lit = { ^"TRUE" | ^"FALSE" }
 // A number read as Postgres reads a decimal constant: `4.`, `.001`, `5e2`, `1.925e-3`.
@@ -399,7 +403,16 @@ ident = @{ (ASCII_ALPHA | "_") ~ ident_char* }
 quoted_ident = @{ "\"" ~ ("\"\"" | (!"\"" ~ ANY))* ~ "\"" }
 identifier = { quoted_ident | ident }
 
-create_trigger_stmt = { ^"CREATE" ~ ^"TRIGGER" ~ identifier ~ ^"ON" ~ identifier ~ ^"WHEN" ~ event_trigger ~ including_sync_clause? }
+// Two forms: the trigger that runs the program's Rust code, and the one that runs a function.
+create_trigger_stmt = {
+    ^"CREATE" ~ ^"TRIGGER" ~ identifier
+    ~ (
+        ^"ON" ~ identifier ~ ^"WHEN" ~ event_trigger ~ including_sync_clause?
+        | after_events ~ ^"ON" ~ identifier ~ ^"FOR" ~ ^"EACH" ~ ^"ROW"
+          ~ ^"EXECUTE" ~ ^"FUNCTION" ~ identifier ~ "(" ~ ")"
+    )
+}
+after_events = { ^"AFTER" ~ event_trigger ~ (^"OR" ~ event_trigger)* }
 including_sync_clause = { ^"INCLUDING" ~ ^"SYNC" }
 drop_trigger_stmt = { ^"DROP" ~ ^"TRIGGER" ~ if_exists? ~ identifier ~ on_table? }
 create_event_type_stmt = { ^"CREATE" ~ ^"EVENT" ~ ^"TYPE" ~ identifier ~ ^"WHEN" ~ event_trigger ~ ^"ON" ~ identifier }
@@ -413,3 +426,9 @@ drop_route_stmt = { ^"DROP" ~ ^"ROUTE" ~ if_exists? ~ identifier }
 create_schedule_stmt = { ^"CREATE" ~ ^"SCHEDULE" ~ identifier ~ ^"EVERY" ~ string ~ ^"TX" ~ "(" ~ identifier ~ ")" ~ missed_tick_clause? }
 missed_tick_clause = { ^"MISSED_TICK_POLICY" ~ string ~ (^"WITHIN" ~ integer ~ ^"SECONDS")? }
 drop_schedule_stmt = { ^"DROP" ~ ^"SCHEDULE" ~ if_exists? ~ identifier }
+create_function_stmt = { ^"CREATE" ~ or_replace? ~ ^"FUNCTION" ~ identifier ~ function_arguments? ~ ^"AS" ~ string }
+or_replace = { ^"OR" ~ ^"REPLACE" }
+// What stands in a function's parentheses. Only `()` is read; anything in them is refused.
+function_arguments = { "(" ~ function_argument_text? ~ ")" }
+function_argument_text = @{ (!")" ~ ANY)+ }
+drop_function_stmt = { ^"DROP" ~ ^"FUNCTION" ~ if_exists? ~ identifier }

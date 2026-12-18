@@ -2685,3 +2685,113 @@ fn input_ending_without_a_semicolon_runs_and_an_unclosed_comment_fails_loudly() 
         run.stdout
     );
 }
+
+#[test]
+fn definition_files_run_the_camera_walkthrough_with_no_rust() {
+    let dir = folder("definition-walkthrough");
+    let files = [
+        ("base.sql", "CREATE TABLE camera_checks (id INTEGER PRIMARY KEY, missed_checks INTEGER NOT NULL, notes TEXT);\n"),
+        ("camera.sql", "CREATE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Check camera connection'' WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
+CREATE TRIGGER note_on_insert AFTER INSERT ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
+CREATE EVENT TYPE check_added WHEN INSERT ON camera_checks;
+CREATE SINK audit_log;
+CREATE SINK alert_desk;
+CREATE ROUTE to_audit EVENT check_added TO audit_log;
+CREATE ROUTE to_alerts EVENT check_added TO alert_desk;
+"),
+        ("site.sql", "CREATE OR REPLACE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Inspect camera cable'' WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';\n"),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let with = |store: &str, names: &[&str], input: &str| {
+        let mut args = vec![store, "--write"];
+        names
+            .iter()
+            .for_each(|name| args.extend(["--definition", name]));
+        shell(&dir, &args, input)
+    };
+    let insert = |id: u32, missed: u32| {
+        format!("INSERT INTO camera_checks (id, missed_checks) VALUES ({id}, {missed});\n")
+    };
+    let notes = "SELECT id, notes FROM camera_checks ORDER BY id;\n";
+    let events = "SHOW EVENTS WHERE type = 'row.insert';\n";
+    // The table alone keeps the row as written and saves no row event.
+    let run = with(
+        "plain",
+        &["base.sql"],
+        &format!("{}{notes}{events}", insert(7, 4)),
+    )
+    .ok();
+    assert_eq!(tables(&run.stdout)[0], [["id", "notes"], ["7", "NULL"]]);
+    assert!(!run.stdout.contains("row.insert"), "{}", run.stdout);
+    // With the camera's definitions the note comes with the row, in the same commit.
+    let camera = ["base.sql", "camera.sql"];
+    let run = with(
+        "store",
+        &camera,
+        &format!("{}{notes}{events}", insert(7, 4)),
+    )
+    .ok();
+    let printed = tables(&run.stdout);
+    assert_eq!(
+        printed[0],
+        [["id", "notes"], ["7", "Check camera connection"]]
+    );
+    assert!(
+        run.stdout.contains("row.insert"),
+        "a row event: {}",
+        run.stdout
+    );
+    // The site's text replaces the camera's; row 7 keeps its note.
+    let site = ["base.sql", "camera.sql", "site.sql"];
+    let run = with("store", &site, &format!("{}{notes}", insert(8, 3))).ok();
+    let rows = [
+        ["id", "notes"],
+        ["7", "Check camera connection"],
+        ["8", "Inspect camera cable"],
+    ];
+    assert_eq!(tables(&run.stdout), [rows]);
+    // Without site.sql the camera's text is back for row 9; rows 7 and 8 keep their notes.
+    let run = with("store", &camera, &format!("{}{notes}", insert(9, 6))).ok();
+    let printed = tables(&run.stdout);
+    assert_eq!(
+        printed[0][2..],
+        [
+            ["8", "Inspect camera cable"],
+            ["9", "Check camera connection"]
+        ]
+    );
+    // A definition needs --write, and a file that cannot be read ends the run with status 2
+    // before the store is opened.
+    for args in [
+        &["store", "--definition", "base.sql"][..],
+        &["store", "--write", "--definition", "missing.sql"],
+    ] {
+        let run = shell(&dir, args, "");
+        assert_eq!(run.code, Some(2), "{args:?}: {}", run.stderr);
+    }
+    // So do two files of one name.
+    let run = with("store", &["base.sql", "./base.sql"], "");
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("two definition files are named 'base.sql'"),
+        "{}",
+        run.stderr
+    );
+    // A refused definition refuses the open and names its file and line.
+    std::fs::write(
+        dir.join("broken.sql"),
+        "CREATE SINK extra;\nCREATE ROUTE r EVENT nothing TO extra;\n",
+    )
+    .unwrap();
+    let run = with("store", &["base.sql", "broken.sql"], "");
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("broken.sql, line 2: event type 'nothing' does not exist"),
+        "{}",
+        run.stderr
+    );
+}

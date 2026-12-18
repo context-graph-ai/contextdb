@@ -429,7 +429,7 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
     support::run(&db, "CREATE TRIGGER heard ON t WHEN UPDATE");
     let heard = db.subscribe().unwrap();
     let first = support::saved_range(&db).oldest;
-    let mut refused = false;
+    let (mut refused, mut saw_refusal) = (false, false);
     while support::still_saved(&db, first) || refused {
         assert!(
             n < 5000,
@@ -457,7 +457,7 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
                 matches!(heard.try_recv(), Err(TryRecvError::Empty)),
                 "update {n}: no commit is heard"
             );
-            refused = true;
+            (refused, saw_refusal) = (true, true);
             continue;
         }
         assert_eq!(
@@ -479,6 +479,7 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
         );
         (n, refused) = (n + 1, false);
     }
+    assert!(saw_refusal, "at least one update was refused for room");
     assert_eq!(support::int(&db, "SELECT tag FROM t WHERE id = 2"), n - 1);
     support::close(db);
 }

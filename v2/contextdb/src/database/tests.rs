@@ -43,6 +43,7 @@ fn an_index_entry_with_no_row_is_refused_as_damage_by_a_lookup_through_it() {
     {
         let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
         let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+            .and_then(Store::publish_new_file)
             .expect("open the store");
         let view = store.view().expect("a view");
         let catalog = Catalog::load(&view, &quota).expect("the tables");
@@ -406,6 +407,7 @@ fn a_declaration_whose_answer_is_refused_keeps_nothing() {
         _parsing: free.lease(0, "parse").unwrap(),
         now: 0,
         changed: true,
+        replaced: false,
     };
     let refused = staged.keep_declaration(catalog, vec!["t_tag".into()], kept);
     assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));

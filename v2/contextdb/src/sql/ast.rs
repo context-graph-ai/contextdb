@@ -11,8 +11,11 @@ pub use crate::types::{
 #[derive(Debug, Clone)]
 pub enum Statement {
     CreateTable(CreateTable),
-    DeclareEvent(EventDeclaration),
-    DropEvent {
+    /// A trigger, an event type, a sink, a route, a schedule or a function, declared under its
+    /// name. `CREATE OR REPLACE FUNCTION` is read as [`IfDeclared::Replace`].
+    DeclareNamed(NamedDeclaration, IfDeclared),
+    /// `DROP` of one of those: `table` is the `ON table` of `DROP TRIGGER`.
+    DropNamed {
         kind: crate::types::Kind,
         name: String,
         if_exists: bool,
@@ -36,7 +39,7 @@ pub enum Statement {
     ResetStatements,
 }
 
-/// A report `SHOW` names. Each is its row of `REPORTS` in `sql/plan.rs`.
+/// A report `SHOW` names. Its wording, access rule and allowed clauses live in `Report::entry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Report {
     VectorIndexes,
@@ -46,6 +49,7 @@ pub enum Report {
     ReadCacheShare,
     Events,
     Sinks,
+    Functions,
 }
 
 #[derive(Debug, Clone)]
@@ -499,16 +503,28 @@ pub struct DropIndex {
     pub if_exists: bool,
 }
 
-/// A declaration's kind byte also separates its namespace in the schema store.
+/// A declaration kept under a kind and a name. The kind's byte also separates its namespace in
+/// the schema store.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EventDeclaration {
+pub enum NamedDeclaration {
     Trigger(crate::types::TriggerDecl),
     EventType(crate::types::EventTypeDecl),
     Sink(crate::types::SinkDecl),
     Route(crate::types::RouteDecl),
     Schedule(crate::types::ScheduleDecl),
+    Function(crate::types::FunctionDecl),
 }
-impl EventDeclaration {
+
+/// What a declaration does when its name is already declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IfDeclared {
+    /// It is refused: the name is taken.
+    Refuse,
+    /// It takes the declared one's place.
+    Replace,
+}
+
+impl NamedDeclaration {
     pub(crate) fn identity(&self) -> (crate::types::Kind, &str) {
         use crate::types::Kind;
         match self {
@@ -517,6 +533,7 @@ impl EventDeclaration {
             Self::Sink(d) => (Kind::Sink, &d.name),
             Self::Route(d) => (Kind::Route, &d.name),
             Self::Schedule(d) => (Kind::Schedule, &d.name),
+            Self::Function(d) => (Kind::Function, &d.name),
         }
     }
 }

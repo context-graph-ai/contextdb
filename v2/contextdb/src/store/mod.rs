@@ -603,6 +603,28 @@ pub(crate) trait Viewing {
     fn view_on(&self, standing: &Quota, alone: bool) -> Result<View>;
 }
 
+/// The file of a store an open created and its own `room` page, kept under temporary names
+/// until [`Self::publish_new_file`] renames them to `data` and `room`. Dropped before then, both
+/// are removed, and the `data` and `room` that `Create::Fresh` would replace are left as they
+/// are. It holds nothing for a store that was already there.
+pub(crate) struct Unnamed(Option<folder::Creating>);
+
+impl Unnamed {
+    /// Renames the created file to `data` and its own page, counted since the open, to `room`,
+    /// and flushes the folder, while holding the exclusive lock on the `readers` folder so no
+    /// reader opens the store halfway through. Does nothing for a store that was already there.
+    pub(crate) fn publish_new_file(self, store: &Store) -> Result<()> {
+        let Some(creating) = self.0 else {
+            return Ok(());
+        };
+        let failed = |e| failure::failed(&store.held.folder, "open", e);
+        let gate = store.dir.open("readers".as_ref(), Folder);
+        let gate = gate.and_then(Locked::exclusive).map_err(failed)?;
+        folder::name_created(&store.dir, creating).map_err(failed)?;
+        gate.release().map_err(failed)
+    }
+}
+
 /// One store folder held for writing. The storage library's handle comes first, so the data
 /// file is let go before the lock on the folder is. Every file the writer opens is opened in
 /// `dir`, the folder as it was when the writer took it, wherever that has since moved.
@@ -765,18 +787,22 @@ impl Store {
     /// Reserves the page cache from `quota`: the cache the quota's limit calls for, and with
     /// no limit there the cache that the limit the store remembers calls for. The caller sets
     /// the remembered limit on the quota afterwards, and the cache fits under it.
+    ///
+    /// A store the open creates keeps its temporary name until the caller names it with
+    /// [`Unnamed::publish_new_file`], or at once with [`Self::publish_new_file`].
     pub(crate) fn open_for_writing<'a>(
         folder: &Path,
         quota: &Quota,
         options: impl Into<WriteOpenOptions<'a>>,
-    ) -> Result<Store> {
+    ) -> Result<(Store, Unnamed)> {
         let options = options.into();
-        folder::writing(
-            folder,
-            quota,
-            &options,
-            writer_page_cache_bytes(quota.ceiling().into()),
-        )
+        let cache = writer_page_cache_bytes(quota.ceiling().into());
+        folder::writing(folder, quota, &options, cache)
+    }
+
+    /// The store just opened, named `data` if the open created it.
+    pub(crate) fn publish_new_file((store, unnamed): (Store, Unnamed)) -> Result<Store> {
+        unnamed.publish_new_file(&store).map(|()| store)
     }
 
     /// Refuses a ceiling below cache, transactions and answers plus the room to commit one

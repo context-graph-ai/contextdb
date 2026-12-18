@@ -8,7 +8,7 @@
 use super::rules::{self, Count, RankPolicy};
 use super::{Catalog, Kind, RESERVED_PREFIXES, Table, VectorColumn, check, record, render};
 use crate::memory::Quota;
-use crate::sql::ast::{AlterAction, EventDeclaration::*, Statement, VectorClauses};
+use crate::sql::ast::{AlterAction, NamedDeclaration::*, Statement, VectorClauses};
 use crate::sql::plan::CreateTablePlan;
 use crate::sql::{self, Plan};
 use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorNumber};
@@ -27,6 +27,8 @@ pub(crate) struct Declared {
     pub dropped: Vec<String>,
     /// The vector columns the table no longer declares, whose drop `database` stages.
     pub dropped_vectors: Vec<VectorColumn>,
+    /// Whether the declaration took the place of another of its kind and name.
+    pub(crate) replaced: bool,
 }
 
 impl From<Catalog> for Declared {
@@ -37,6 +39,7 @@ impl From<Catalog> for Declared {
             counts: Vec::new(),
             dropped: Vec::new(),
             dropped_vectors: Vec::new(),
+            replaced: false,
         }
     }
 }
@@ -154,7 +157,7 @@ pub(super) fn declare(
             // Its triggers, its event types and the routes they feed go with it.
             for key in catalog.ids[&old.id].events.iter() {
                 changes.delete_schema(&key.0.key(&key.1))?;
-                declared.catalog.take_event(key, quota)?;
+                declared.catalog.take_named(key, quota)?;
             }
         }
     }
@@ -303,7 +306,7 @@ fn altered(
             let routes = routes.filter(|(e, _)| matches!(e, Route(r) if uses(r, from)));
             let related = others.map(|t| u64::from(t.stored)).sum::<u64>()
                 + routes
-                    .map(|(_, heap)| *heap + size_of::<crate::sql::ast::EventDeclaration>() as u64)
+                    .map(|(_, heap)| *heap + size_of::<crate::sql::ast::NamedDeclaration>() as u64)
                     .sum::<u64>();
             let _related =
                 quota.lease(super::SCHEMA * related, "renaming dependent declarations")?;
@@ -371,10 +374,10 @@ fn altered(
                 let mut r = r.clone();
                 if uses(&r, from) && rename(&mut r.where_in.as_mut().unwrap().column) {
                     let route = Route(r);
-                    let (record, heap) = record::encode_event(&route);
+                    let (record, heap) = record::encode_named(&route);
                     changes.put_schema(&Kind::Route.key(route.identity().1), record)?;
                     let held = quota.lease(heap, "a declaration")?;
-                    declared.catalog.put_event((route, heap), held, quota)?;
+                    declared.catalog.put_named((route, heap), held, quota)?;
                 }
             }
             again(&table, catalog, quota, |_, _| {})
@@ -453,7 +456,7 @@ fn missing(table: String, index: &str) -> Error {
 }
 
 /// Whether the engine made the index for itself.
-fn engine(index: &IndexDecl) -> bool {
+pub(super) fn engine(index: &IndexDecl) -> bool {
     let mut reserved = RESERVED_PREFIXES.iter();
     reserved.any(|prefix| index.name.starts_with(prefix))
 }

@@ -465,9 +465,11 @@ impl ReadSession {
         admin(&self.reader, plan.admin_only())?;
         let tables = query::tables_read(plan, catalog, self.limits.tables.as_ref())?;
         self.check_tables(tables.iter().map(String::as_str))?;
-        // Unlike `SHOW VECTOR_*`, `SHOW EVENTS` is store-wide and does not filter by `tables`.
+        // Unlike `SHOW VECTOR_*`, `SHOW EVENTS` and `SHOW FUNCTIONS` are store-wide and do not
+        // filter by `tables`.
+        use crate::sql::ast::Report::{Events, Functions};
         if let Some(allowed) = &self.limits.tables
-            && matches!(plan, Plan::ShowReport(show) if show.report == crate::sql::ast::Report::Events)
+            && matches!(plan, Plan::ShowReport(show) if matches!(show.report, Events | Functions))
         {
             return Err(Error::ReadLimitExceeded {
                 field: "tables",

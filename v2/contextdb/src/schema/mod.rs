@@ -12,6 +12,9 @@
 //! order (`__unique_<column>_<column>...`), the index that serves the child side of each
 //! reference no earlier index leads with (`__fk_<column>...`), the two indexes of a table of
 //! edges (`__graph_edge_...`), then the indexes of CREATE INDEX in the order they were made.
+//!
+//! A function is kept with its statement planned once. A function that a trigger runs is always
+//! there: a trigger is refused without it, and it cannot be dropped while a trigger runs it.
 
 mod alter;
 mod check;
@@ -30,7 +33,7 @@ use std::sync::Arc;
 pub(crate) use self::alter::{Declared, named};
 pub(crate) use self::rules::{Reference, Rules};
 use crate::memory::{self, Lease, Owned, Quota};
-use crate::sql::ast::EventDeclaration;
+use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::sql::plan::{CreateTablePlan, InsertPlan};
 use crate::sql::{self, Expr, Plan};
 use crate::store::{
@@ -39,8 +42,8 @@ use crate::store::{
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
-    ColumnType, Error, IndexDecl, Kind, Result, SortDirection, TableMeta, Value, VectorIndexRef,
-    VectorSearchMode,
+    ColumnType, Error, FunctionDecl, IndexDecl, Kind, Result, SortDirection, TableMeta,
+    TriggerDecl, TriggerRuns, Value, VectorIndexRef, VectorSearchMode,
 };
 
 pub(crate) const SCHEMA: u64 = 64;
@@ -353,6 +356,30 @@ impl Table {
             column: vector.column.clone(),
         }
     }
+
+    /// Whether this table and `other` declare the same: columns, key, rules, options and
+    /// VECTOR clauses. The numbers the engine gave, the sizes and the indexes of CREATE INDEX
+    /// are not looked at.
+    fn declares_as(&self, other: &Table) -> bool {
+        fn indexes(t: &Table) -> impl Iterator<Item = &IndexDecl> {
+            t.meta.indexes.iter().filter(|i| alter::engine(i))
+        }
+        fn vectors(t: &Table) -> impl Iterator<Item = VectorColumn> + '_ {
+            let clauses = t.vectors.iter().cloned();
+            clauses.map(|v| VectorColumn {
+                id: VectorId(0),
+                ..v
+            })
+        }
+        let meta = |t: &Table| TableMeta {
+            indexes: Vec::new(),
+            ..t.meta.clone()
+        };
+        meta(self) == meta(other)
+            && indexes(self).eq(indexes(other))
+            && vectors(self).eq(vectors(other))
+            && (&self.key, self.key_is_element) == (&other.key, other.key_is_element)
+    }
 }
 
 /// What an index over a JSON path keeps for the field there: its text as JSON writes it, a
@@ -368,10 +395,81 @@ pub(crate) fn field_key(field: &serde_json::Value) -> Option<Value> {
 
 const TABLE_NODE: u64 = memory::node::<(String, Arc<Owned<Table>>)>();
 const SCHEDULE_NODE: u64 = memory::node::<(String, u64)>();
-/// An event declaration, with what it is charged.
-type Event = (EventDeclaration, u64);
+/// A declaration kept under a name, with what it is charged.
+type Named = (NamedDeclaration, u64);
 
-const EVENT_NODE: u64 = memory::node::<((Kind, String), Arc<Owned<Event>>)>();
+const NAMED_NODE: u64 = memory::node::<((Kind, String), Arc<Owned<Named>>)>();
+const FUNCTION_NODE: u64 = memory::node::<(String, Arc<Owned<Function>>)>();
+
+/// The values of the firing row that a function's statement reads.
+pub(crate) enum RowRead {
+    Nothing,
+    Columns { table: String, columns: Vec<String> },
+}
+
+/// A function as the catalog keeps it. The plan is made when the function is declared and when
+/// the store is opened, and is charged with the entry, so a firing plans nothing.
+pub(crate) struct Function {
+    pub(crate) declared: FunctionDecl,
+    pub(crate) plan: Plan,
+    pub(crate) reads: RowRead,
+}
+
+impl Function {
+    /// Plans the function's text and says which row values it reads, charged to what it holds.
+    /// A `$name` not written `$table.column`, and the names of two tables, are refused with
+    /// `PlanError`. The tables and columns are not looked up here.
+    fn planned(declared: &FunctionDecl, quota: &Quota) -> Result<(Function, Lease)> {
+        let body = sql::function_body(&declared.text, quota)?;
+        let mut reads = RowRead::Nothing;
+        for name in body.names {
+            let Some((table, column)) = name.split_once('.') else {
+                return Err(Error::PlanError(format!(
+                    "${name} in function '{}' names no column of the firing row: write \
+                     $table.column",
+                    declared.name
+                )));
+            };
+            match &mut reads {
+                RowRead::Nothing => {
+                    let (table, columns) = (table.to_owned(), vec![column.to_owned()]);
+                    reads = RowRead::Columns { table, columns };
+                }
+                RowRead::Columns {
+                    table: read,
+                    columns,
+                } if read == table => {
+                    columns.push(column.to_owned());
+                }
+                RowRead::Columns { table: read, .. } => {
+                    return Err(Error::PlanError(format!(
+                        "function '{}' reads the rows of two tables, '{read}' and '{table}': a \
+                         function reads the one row that fired it",
+                        declared.name
+                    )));
+                }
+            }
+        }
+        let function = Function {
+            declared: declared.clone(),
+            plan: body.plan,
+            reads,
+        };
+        Ok((function, body.held))
+    }
+
+    /// Refuses a table or a column the function reads and `catalog` lacks.
+    fn check_reads(&self, catalog: &Catalog) -> Result<()> {
+        let RowRead::Columns { table, columns } = &self.reads else {
+            return Ok(());
+        };
+        let found = catalog.table(table);
+        let found = found.ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        columns
+            .iter()
+            .try_for_each(|column| found.column(column).map(drop))
+    }
+}
 const ID_NODE: u64 = memory::node::<(TableId, Arc<Owned<On>>)>();
 const VECTOR_NODE: u64 = memory::node::<(VectorId, TableId)>();
 
@@ -385,7 +483,9 @@ pub(crate) struct On {
 
 /// Every table declared in a store at one moment; each entry is shared, with its own charge.
 pub(crate) struct Catalog {
-    pub(crate) events: BTreeMap<(Kind, String), Arc<Owned<Event>>>,
+    pub(crate) named: BTreeMap<(Kind, String), Arc<Owned<Named>>>,
+    /// Each function of `named`, planned, by name.
+    functions: BTreeMap<String, Arc<Owned<Function>>>,
     pub(crate) schedules: BTreeMap<String, u64>,
     tables: BTreeMap<String, Arc<Owned<Table>>>,
     ids: BTreeMap<TableId, Arc<Owned<On>>>,
@@ -424,17 +524,38 @@ impl Catalog {
         self.fit()
     }
 
-    pub(crate) fn event_values(&self) -> impl Iterator<Item = &Event> {
-        self.events.values().map(|e| &***e)
+    pub(crate) fn named_values(&self) -> impl Iterator<Item = &Named> {
+        self.named.values().map(|e| &***e)
     }
 
-    pub(crate) fn event(&self, key: &(Kind, String)) -> Option<&Event> {
-        self.events.get(key).map(|e| &***e)
+    pub(crate) fn named_entry(&self, key: &(Kind, String)) -> Option<&Named> {
+        self.named.get(key).map(|e| &***e)
+    }
+
+    /// The function of this name.
+    pub(crate) fn function(&self, name: &str) -> Option<&Function> {
+        self.functions.get(name).map(|f| &***f)
+    }
+
+    /// The triggers that run the function of this name, by trigger name.
+    pub(crate) fn triggers_running<'c>(
+        &'c self,
+        function: &'c str,
+    ) -> impl Iterator<Item = &'c TriggerDecl> {
+        self.named_values()
+            .filter_map(move |(declared, _)| match declared {
+                NamedDeclaration::Trigger(t)
+                    if t.runs == TriggerRuns::Function(function.into()) =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            })
     }
 
     /// Refuses a sink that is not declared with `SinkNotDeclared`.
     pub(crate) fn require_sink(&self, name: &str) -> Result<()> {
-        match self.events.contains_key(&(Kind::Sink, name.to_owned())) {
+        match self.named.contains_key(&(Kind::Sink, name.to_owned())) {
             true => Ok(()),
             false => Err(Error::SinkNotDeclared {
                 sink_name: name.into(),
@@ -448,10 +569,10 @@ impl Catalog {
     }
 
     /// The declarations of this kind ON the table with this number.
-    pub(crate) fn on(&self, id: TableId, kind: Kind) -> impl Iterator<Item = &Event> {
+    pub(crate) fn on(&self, id: TableId, kind: Kind) -> impl Iterator<Item = &Named> {
         let keys = self.ids.get(&id).into_iter().flat_map(|on| &on.events);
         keys.filter(move |key| key.0 == kind)
-            .filter_map(|key| self.event(key))
+            .filter_map(|key| self.named_entry(key))
     }
 
     /// Every table with a reference that names `table`, in name order.
@@ -469,7 +590,8 @@ impl Catalog {
         let none = || quota.lease(0, "loading declarations");
         Ok(Self {
             tables: BTreeMap::new(),
-            events: BTreeMap::new(),
+            named: BTreeMap::new(),
+            functions: BTreeMap::new(),
             schedules: BTreeMap::new(),
             ids: BTreeMap::new(),
             vectors: BTreeMap::new(),
@@ -488,13 +610,17 @@ impl Catalog {
         view.each_schema(|bytes| {
             let mut charge = quota.lease(0, "loading declarations")?;
             if bytes.first() != Some(&(Kind::Table as u8)) {
-                let (event, heap) = record::decode_event(bytes, view, &mut charge, &mut cover)?;
-                if let EventDeclaration::Schedule(d) = &event
+                let (decl, heap) = record::decode_named(bytes, view, &mut charge, &mut cover)?;
+                if let NamedDeclaration::Schedule(d) = &decl
                     && d.every_ms == 0
                 {
                     return Err(view.damaged("inconsistent schedule runtime state"));
                 }
-                catalog.put_event((event, heap), charge, quota)
+                let put = catalog.put_named((decl, heap), charge, quota);
+                put.map_err(|error| match error.is_engine_error() {
+                    true => error,
+                    false => view.damaged("a stored function's text does not read"),
+                })
             } else {
                 let (mut table, _) = record::decode(bytes, view, &mut charge, &mut cover)?;
                 table.stored = bytes.len() as u32;
@@ -529,6 +655,23 @@ impl Catalog {
                 },
             )?;
         }
+        // Stored records load in the order of their kinds, so a trigger loads before the
+        // function it runs. Whether each trigger's function exists is checked only here, once
+        // every record is loaded.
+        let mut runs = catalog
+            .named_values()
+            .filter_map(|(declared, _)| match declared {
+                NamedDeclaration::Trigger(TriggerDecl {
+                    runs: TriggerRuns::Function(f),
+                    ..
+                }) => Some(f),
+                _ => None,
+            });
+        if runs.any(|function| catalog.function(function).is_none()) {
+            drop(runs);
+            return Err(view.damaged("a stored trigger runs a function the store does not hold"));
+        }
+        drop(runs);
         // A reference may name a table loaded after its own.
         let _copy = quota.lease(catalog.pointers(), "loading declarations")?;
         for table in catalog.tables.clone().into_values() {
@@ -543,7 +686,8 @@ impl Catalog {
         Ok(Self {
             held: quota.lease(self.pointers(), "copying declarations")?,
             tables: self.tables.clone(),
-            events: self.events.clone(),
+            named: self.named.clone(),
+            functions: self.functions.clone(),
             schedules: self.schedules.clone(),
             ids: self.ids.clone(),
             vectors: self.vectors.clone(),
@@ -556,12 +700,14 @@ impl Catalog {
     /// A version's own bytes: its maps' nodes, a map's first leaf as four, and their keys.
     fn pointers(&self) -> u64 {
         let nodes = |len: usize, node: u64| (len + 3 * len.min(1)) as u64 * node;
-        let events = self.events.keys().map(|(_, name)| name);
+        let events = self.named.keys().map(|(_, name)| name);
         let keys = self.tables.keys().chain(self.schedules.keys());
+        let keys = keys.chain(self.functions.keys());
         keys.chain(events).map(|key| key.len() as u64).sum::<u64>()
             + nodes(self.tables.len(), TABLE_NODE)
             + nodes(self.ids.len(), ID_NODE)
-            + nodes(self.events.len(), EVENT_NODE)
+            + nodes(self.named.len(), NAMED_NODE)
+            + nodes(self.functions.len(), FUNCTION_NODE)
             + nodes(self.schedules.len(), SCHEDULE_NODE)
             + nodes(self.vectors.len(), VECTOR_NODE)
     }
@@ -569,9 +715,11 @@ impl Catalog {
     /// Totals the entries and holds what [`Self::pointers`] counts, after a change.
     pub(crate) fn fit(&mut self) -> Result<()> {
         let tables = self.tables.values().map(|table| table.bytes());
-        let events = self.events.values().map(|event| event.bytes());
+        let events = self.named.values().map(|event| event.bytes());
         let ons = self.ids.values().map(|on| on.bytes());
-        self.entries = tables.chain(events).chain(ons).sum::<u64>() + self.edges.bytes();
+        let functions = self.functions.values().map(|function| function.bytes());
+        let entries = tables.chain(events).chain(ons).chain(functions);
+        self.entries = entries.sum::<u64>() + self.edges.bytes();
         let (held, wanted) = (self.held.bytes(), self.pointers());
         self.held.grow(wanted.saturating_sub(held))?;
         self.held.shrink(held.saturating_sub(wanted));
@@ -627,28 +775,50 @@ impl Catalog {
         Ok(())
     }
 
-    /// Puts an event declaration, charged `held`, ON its table.
-    fn put_event(&mut self, event: Event, held: Lease, quota: &Quota) -> Result<()> {
-        self.mention(&event.0, true, quota)?;
-        let (kind, name) = event.0.identity();
+    /// Puts a named declaration, charged `held`, ON its table, and a function planned.
+    fn put_named(&mut self, decl: Named, held: Lease, quota: &Quota) -> Result<()> {
+        if let NamedDeclaration::Function(declared) = &decl.0 {
+            let (function, held) = Function::planned(declared, quota)?;
+            let function = Owned::shared(function, held)?;
+            self.functions.insert(declared.name.clone(), function);
+        }
+        self.mention(&decl.0, true, quota)?;
+        let (kind, name) = decl.0.identity();
         let key = (kind, name.to_owned());
-        self.events.insert(key, Owned::shared(event, held)?);
+        self.named.insert(key, Owned::shared(decl, held)?);
         Ok(())
     }
 
-    /// Takes an event declaration out.
-    fn take_event(&mut self, key: &(Kind, String), quota: &Quota) -> Result<()> {
-        let old = self.events.remove(key).expect("a declared event");
+    /// Takes a named declaration out.
+    fn take_named(&mut self, key: &(Kind, String), quota: &Quota) -> Result<()> {
+        let old = self.named.remove(key).expect("a declared event");
+        if key.0 == Kind::Function {
+            self.functions.remove(&key.1);
+        }
         self.mention(&old.0, false, quota)
     }
 
+    /// The routes from the event type of this name.
+    fn routes_from<'c>(
+        &'c self,
+        event_type: &'c str,
+    ) -> impl Iterator<Item = (&'c crate::types::RouteDecl, u64)> {
+        self.named_values()
+            .filter_map(move |(declared, charged)| match declared {
+                NamedDeclaration::Route(route) if route.event_type == event_type => {
+                    Some((route, *charged))
+                }
+                _ => None,
+            })
+    }
+
     /// Names a trigger, an event type or a route ON the table it is of, or no longer.
-    fn mention(&mut self, event: &EventDeclaration, put: bool, quota: &Quota) -> Result<()> {
-        use EventDeclaration::{EventType, Route, Trigger};
-        let table = match event {
+    fn mention(&mut self, decl: &NamedDeclaration, put: bool, quota: &Quota) -> Result<()> {
+        use NamedDeclaration::{EventType, Route, Trigger};
+        let table = match decl {
             Trigger(d) => &d.table,
             EventType(d) => &d.table,
-            Route(d) => match self.event(&(Kind::EventType, d.event_type.clone())) {
+            Route(d) => match self.named_entry(&(Kind::EventType, d.event_type.clone())) {
                 Some((EventType(d), _)) => &d.table,
                 _ => return Ok(()),
             },
@@ -657,7 +827,7 @@ impl Catalog {
         let Some(id) = self.table(table).map(|table| table.id) else {
             return Ok(());
         };
-        let (kind, name) = event.identity();
+        let (kind, name) = decl.identity();
         let key = (kind, name.to_owned());
         self.edit(id, quota, |on| toggle(&mut on.events, key, put))
     }
@@ -825,6 +995,349 @@ impl Catalog {
     }
 }
 
+/// Declares a trigger, an event type, a sink, a route, a schedule or a function in `next`, a
+/// copy of `catalog`. A name already declared is refused under `IfDeclared::Refuse` and is
+/// replaced under `Replace`; a schedule is replaced under both. A replaced sink keeps its place
+/// in the log, which is kept under its name.
+fn named_declaration(
+    decl: &NamedDeclaration,
+    if_declared: IfDeclared,
+    catalog: &Catalog,
+    mut next: Catalog,
+    changes: &mut ChangeSet,
+    now: i64,
+    quota: &Quota,
+) -> Result<Declared> {
+    use NamedDeclaration::*;
+    let (kind, name) = decl.identity();
+    let key = (kind, name.to_owned());
+    let table = match decl {
+        Trigger(d) => Some(&d.table),
+        EventType(d) => Some(&d.table),
+        _ => None,
+    };
+    if let Some(table) = table {
+        catalog
+            .table(table)
+            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+    }
+    if let Trigger(TriggerDecl {
+        runs: TriggerRuns::Function(f),
+        ..
+    }) = decl
+        && catalog.function(f).is_none()
+    {
+        return Err(check::invalid(format!("function '{f}' does not exist")));
+    }
+    if let Route(d) = decl {
+        for (kind, name) in [(Kind::EventType, &d.event_type), (Kind::Sink, &d.sink)] {
+            if !catalog.named.contains_key(&(kind, name.clone())) {
+                let noun = kind.words().0;
+                return Err(check::invalid(format!("{noun} '{name}' does not exist")));
+            }
+        }
+    }
+    let replaced = catalog.named.contains_key(&key);
+    if replaced && kind != Kind::Schedule && if_declared == IfDeclared::Refuse {
+        let noun = kind.words().0;
+        return Err(check::invalid(format!("{noun} '{name}' already exists")));
+    }
+    // A route is ON the table of its event type: a moved event type takes its routes along.
+    // Their copies are charged what the catalog charges them before they are made.
+    let moving = matches!(decl, EventType(_)) && replaced;
+    let moved_bytes = (next.routes_from(name).map(|(_, charged)| charged)).sum::<u64>();
+    let _moved = quota.lease(
+        if moving { moved_bytes } else { 0 },
+        "a moved event type's routes",
+    )?;
+    let routes = match moving {
+        true => next
+            .routes_from(name)
+            .map(|(route, _)| Route(route.clone()))
+            .collect(),
+        false => Vec::new(),
+    };
+    for route in &routes {
+        next.mention(route, false, quota)?;
+    }
+    if replaced && kind != Kind::Schedule {
+        next.take_named(&key, quota)?;
+    }
+    let (record, heap) = record::encode_named(decl);
+    changes.put_schema(&kind.key(name), record)?;
+    let held = quota.lease(heap, "a declaration")?;
+    next.put_named((decl.clone(), heap), held, quota)?;
+    if let Function(_) = decl {
+        next.function(name).expect("put above").check_reads(&next)?;
+    }
+    for route in &routes {
+        next.mention(route, true, quota)?;
+    }
+    if let Schedule(d) = decl {
+        next.advance_schedule(
+            name,
+            (now.max(0) as u64).saturating_add(d.every_ms),
+            changes,
+        )?;
+    }
+    let mut declared = Declared::from(next);
+    declared.replaced = replaced;
+    Ok(declared)
+}
+
+/// Checks one declaration against the catalog as it leaves it. A statement of SQL is checked
+/// when it runs; a write that replaces things (`OR REPLACE`, a definition) is checked at its
+/// end, so that two declarations that depend on each other are judged together. The caller
+/// asks it of each declaration, and so knows which one was refused. It is the one place these
+/// rules are checked.
+///
+/// A function or a trigger: a trigger that runs a function is on the table whose row the
+/// function reads, or `SchemaInvalid`. A route or an event type: the route's WHERE column, and
+/// that of every route from the event type, is a column of the event type's table, or
+/// `ColumnNotFound`.
+pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
+    use NamedDeclaration::*;
+    let Plan::DeclareNamed(decl, _) = declared else {
+        return Ok(());
+    };
+    let mut triggers: Vec<&TriggerDecl> = Vec::new();
+    let mut routes: Vec<&crate::types::RouteDecl> = Vec::new();
+    let stored = |kind, name: &str| {
+        catalog
+            .named_entry(&(kind, name.to_owned()))
+            .map(|(d, _)| d)
+    };
+    match decl {
+        Trigger(d) => triggers.extend(match stored(Kind::Trigger, &d.name) {
+            Some(Trigger(t)) => Some(t),
+            _ => None,
+        }),
+        Function(d) => triggers.extend(catalog.triggers_running(&d.name)),
+        Route(d) => routes.extend(match stored(Kind::Route, &d.name) {
+            Some(Route(r)) => Some(r),
+            _ => None,
+        }),
+        EventType(d) => routes.extend(catalog.routes_from(&d.name).map(|(route, _)| route)),
+        Sink(_) | Schedule(_) => {}
+    }
+    for trigger in triggers {
+        let TriggerRuns::Function(f) = &trigger.runs else {
+            continue;
+        };
+        let reads = catalog.function(f).map(|function| &function.reads);
+        if let Some(RowRead::Columns { table, .. }) = reads
+            && *table != trigger.table
+        {
+            let on = &trigger.table;
+            return Err(check::invalid(format!(
+                "trigger '{}' on table '{on}' runs function '{f}', which reads a row of table \
+                 '{table}'",
+                trigger.name
+            )));
+        }
+    }
+    for route in routes {
+        let Some(where_in) = &route.where_in else {
+            continue;
+        };
+        let Some(EventType(of)) = stored(Kind::EventType, &route.event_type) else {
+            continue;
+        };
+        let table = catalog.table(&of.table).expect("an event type's table");
+        table.column(&where_in.column)?;
+    }
+    Ok(())
+}
+
+/// What a statement of a definition declares. An index is named with its table, because two
+/// tables may each have an index of one name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredObject<'p> {
+    Table(&'p str),
+    Index { table: &'p str, name: &'p str },
+    Named(Kind, &'p str),
+}
+
+/// What `plan` declares. Any statement but CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE
+/// TRIGGER, CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE is refused with
+/// `SchemaInvalid`, which lists these.
+pub(crate) fn declared_object(plan: &Plan) -> Result<DeclaredObject<'_>> {
+    Ok(match plan {
+        Plan::CreateTable(create) => DeclaredObject::Table(&create.name),
+        Plan::CreateIndex(create) => DeclaredObject::Index {
+            table: &create.table,
+            name: &create.name,
+        },
+        Plan::DeclareNamed(declared, _) => {
+            let (kind, name) = declared.identity();
+            DeclaredObject::Named(kind, name)
+        }
+        _ => {
+            return Err(check::invalid(
+                "a definition holds only CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE \
+                 TRIGGER, CREATE EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE"
+                    .to_owned(),
+            ));
+        }
+    })
+}
+
+/// Whether a statement is the one that counts for what it declares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Precedence {
+    /// It declares a table or an index, or no later statement declares the same thing.
+    Counts,
+    /// A later statement declares the same function, trigger, event type, sink, route or
+    /// schedule.
+    Overridden,
+}
+
+/// The precedence of each object, for objects in the order their statements were given. A
+/// table and an index always count, so every declaration of one is compared with the store.
+pub(crate) fn precedence(objects: &[DeclaredObject<'_>]) -> Vec<Precedence> {
+    let later = |at: usize| objects[at + 1..].contains(&objects[at]);
+    (0..objects.len())
+        .map(|at| match objects[at] {
+            DeclaredObject::Named(..) if later(at) => Precedence::Overridden,
+            _ => Precedence::Counts,
+        })
+        .collect()
+}
+
+/// How a definition's declaration stands against the catalog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Standing {
+    /// The catalog has nothing under this name.
+    New,
+    /// The catalog holds the same declaration.
+    Same,
+    /// The catalog holds another function, trigger, event type, sink, route or schedule under
+    /// this name.
+    Replaces,
+}
+
+/// Compares `plan` with the catalog.
+///
+/// A table is the same when the table its CREATE TABLE makes says what the stored table says:
+/// columns, key, rules, options and VECTOR clauses. The numbers the engine gave, the sizes and
+/// the indexes that CREATE INDEX made are not compared. An index is the same when its table
+/// holds an equal `IndexDecl`: name, columns with their directions, and JSON path. Anything
+/// else is the same when the two declarations are equal.
+///
+/// A table or an index that differs is refused with `SchemaInvalid`, quoting the first line of
+/// the two printed declarations that differs, or naming the table alone when they print alike.
+/// An index is named with its table.
+pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<Standing> {
+    let (stored, mut file) = match plan {
+        Plan::CreateTable(create) => {
+            let Some(stored) = catalog.table(&create.name) else {
+                return Ok(Standing::New);
+            };
+            let file = check::new_table(create, Some(catalog), quota)?;
+            if stored.declares_as(&file) {
+                return Ok(Standing::Same);
+            }
+            (stored, file)
+        }
+        Plan::CreateIndex(create) => {
+            let stored = catalog.table(&create.table);
+            let stored = stored.ok_or_else(|| Error::TableNotFound(create.table.clone()))?;
+            let index = IndexDecl {
+                name: create.name.clone(),
+                columns: create.columns.clone(),
+                json_path: create.json_path.clone(),
+            };
+            let indexes = &stored.meta.indexes;
+            let Some(at) = indexes.iter().position(|i| i.name == index.name) else {
+                return Ok(Standing::New);
+            };
+            if indexes[at] == index {
+                return Ok(Standing::Same);
+            }
+            let mut file = stored.clone();
+            file.meta.indexes[at] = index;
+            (stored, file)
+        }
+        Plan::DeclareNamed(declared, _) => {
+            let (kind, name) = declared.identity();
+            return Ok(match catalog.named_entry(&(kind, name.to_owned())) {
+                None => Standing::New,
+                Some((stored, _)) if stored == declared => Standing::Same,
+                Some(_) => Standing::Replaces,
+            });
+        }
+        _ => unreachable!("`declared_object` let only declarations through"),
+    };
+    let mut held = quota.lease(
+        2 * SCHEMA * u64::from(stored.stored),
+        "comparing a declaration",
+    )?;
+    let mut bare = stored.clone();
+    if let Plan::CreateTable(_) = plan {
+        bare.meta.indexes.retain(alter::engine);
+        file.meta.indexes.retain(alter::engine);
+    }
+    let (ours, theirs) = (render::declaration(&bare), render::declaration(&file));
+    held.grow((ours.len() + theirs.len()) as u64)?;
+    let differs = ours.lines().zip(theirs.lines()).find(|(a, b)| a != b);
+    let what = match plan {
+        Plan::CreateIndex(create) => format!("index '{}' on table '{}'", create.name, create.table),
+        _ => format!("table '{}'", stored.name),
+    };
+    Err(check::invalid(match differs {
+        Some((store, file)) => format!(
+            "{what} differs from the store: the store has \"{}\", the file has \"{}\"",
+            store.trim(),
+            file.trim()
+        ),
+        None => format!("{what} differs from the store"),
+    }))
+}
+
+/// What the open does with one statement of the definitions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Step {
+    /// Leave the store's declaration as it is.
+    Skip,
+    Declare,
+    /// Declare it in place of the one the catalog holds.
+    Replace,
+}
+
+/// Decides what to do with a statement from its precedence (whether a later definition declares
+/// the same object) and its standing (how it compares with the catalog). A statement that a
+/// later one overrides is still declared when the store has nothing of that name, so that
+/// statements after it that depend on it, such as a trigger on a new table, can be declared.
+/// The later statement then replaces it in the same commit.
+pub(crate) fn step(precedence: Precedence, standing: Standing) -> Step {
+    match (precedence, standing) {
+        (_, Standing::New) => Step::Declare,
+        (_, Standing::Same) | (Precedence::Overridden, Standing::Replaces) => Step::Skip,
+        (Precedence::Counts, Standing::Replaces) => Step::Replace,
+    }
+}
+
+/// Checks a CREATE INDEX and returns a catalog with its metadata staged without filling the
+/// index, so later declarations in the same definition rehearsal see it.
+pub(crate) fn stage_index_metadata(
+    create: &crate::sql::ast::CreateIndex,
+    catalog: &Catalog,
+    quota: &Quota,
+) -> Result<Catalog> {
+    let stored = catalog.table(&create.table).map_or(0, |t| t.stored);
+    let copying = quota.lease(
+        SCHEMA * u64::from(stored),
+        "assembling an index declaration",
+    )?;
+    let mut next = catalog.next(quota)?;
+    let mut table = check::with_index(create, catalog)?;
+    let _ = record::encode(&mut table);
+    drop(copying);
+    let held = quota.lease(table.heap, "a declaration")?;
+    next.put(table.shaped(), held, quota)?;
+    Ok(next)
+}
+
 /// The table a table or index declaration is of.
 pub(crate) fn subject(plan: &Plan) -> Option<&String> {
     match plan {
@@ -851,7 +1364,7 @@ pub(crate) fn declare(
     now: i64,
     quota: &crate::memory::Quota,
 ) -> Result<Declared> {
-    use EventDeclaration::*;
+    use NamedDeclaration::*;
     let copied = match plan {
         Plan::CreateIndex(c) => catalog.table(&c.table).map_or(0, |t| t.stored),
         _ => 0,
@@ -868,49 +1381,10 @@ pub(crate) fn declare(
     }
     let mut next = catalog.next(quota)?;
     let mut table = match plan {
-        Plan::DeclareEvent(event) => {
-            let (kind, name) = event.identity();
-            let noun = kind.words().0;
-            let key = (kind, name.to_owned());
-            let table = match event {
-                Trigger(d) => Some(&d.table),
-                EventType(d) => Some(&d.table),
-                _ => None,
-            };
-            if let Some(table) = table {
-                catalog
-                    .table(table)
-                    .ok_or_else(|| Error::TableNotFound(table.clone()))?;
-            }
-            if let Route(d) = event {
-                for (kind, name) in [(Kind::EventType, &d.event_type), (Kind::Sink, &d.sink)] {
-                    if !catalog.events.contains_key(&(kind, name.clone())) {
-                        let noun = kind.words().0;
-                        return Err(check::invalid(format!("{noun} '{name}' does not exist")));
-                    }
-                }
-                let of = &catalog.events[&(Kind::EventType, d.event_type.clone())].0;
-                if let (Some(f), EventType(e)) = (&d.where_in, of) {
-                    catalog.table(&e.table).unwrap().column(&f.column)?;
-                }
-            }
-            if catalog.events.contains_key(&key) && kind != Kind::Schedule {
-                return Err(check::invalid(format!("{noun} '{name}' already exists")));
-            }
-            let (record, heap) = record::encode_event(event);
-            changes.put_schema(&kind.key(name), record)?;
-            let held = quota.lease(heap, "a declaration")?;
-            next.put_event((event.clone(), heap), held, quota)?;
-            if let Schedule(d) = event {
-                next.advance_schedule(
-                    name,
-                    (now.max(0) as u64).saturating_add(d.every_ms),
-                    changes,
-                )?;
-            }
-            return Ok(next.into());
+        Plan::DeclareNamed(decl, if_declared) => {
+            return named_declaration(decl, *if_declared, catalog, next, changes, now, quota);
         }
-        Plan::DropEvent {
+        Plan::DropNamed {
             kind,
             name,
             if_exists,
@@ -918,8 +1392,8 @@ pub(crate) fn declare(
         } => {
             let key = (*kind, name.clone());
             let found = catalog
-                .event(&key)
-                .is_some_and(|(event, _)| match (event, table) {
+                .named_entry(&key)
+                .is_some_and(|(decl, _)| match (decl, table) {
                     (Trigger(d), Some(table)) => d.table == *table,
                     _ => true,
                 });
@@ -936,7 +1410,15 @@ pub(crate) fn declare(
                     "{noun} '{name}'{on} does not exist"
                 )));
             }
-            next.take_event(&key, quota)?;
+            if let Some(trigger) = catalog.triggers_running(name).next()
+                && *kind == Kind::Function
+            {
+                return Err(check::invalid(format!(
+                    "function '{name}' is run by trigger '{}'; drop the trigger first",
+                    trigger.name
+                )));
+            }
+            next.take_named(&key, quota)?;
             if *kind == Kind::Schedule {
                 next.schedules.remove(name);
                 changes.put_schedule(name, None)?;

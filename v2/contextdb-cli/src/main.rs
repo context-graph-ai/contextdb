@@ -49,6 +49,9 @@ struct Args {
     /// The store's disk limit, a size or unlimited, saved as SET DISK_LIMIT saves it.
     #[arg(long, requires = "write")]
     disk_limit: Option<DiskLimit>,
+    /// A file of declarations, applied when the store is opened. May be given more than once.
+    #[arg(long, requires = "write")]
+    definition: Vec<PathBuf>,
     /// engine or caller; requires --write.
     #[arg(long, value_parser=maintenance, requires="write")]
     maintenance: Option<Maintenance>,
@@ -201,9 +204,16 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let definitions = match definitions(&args.definition) {
+        Ok(definitions) => definitions,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            return ExitCode::from(2);
+        }
+    };
     let result = match &args.command {
         Some(command) => commands::run(command, &args, output).map(|ok| u8::from(!ok)),
-        None => run(path.unwrap(), &args, output),
+        None => run(path.unwrap(), &args, &definitions, output),
     };
     ExitCode::from(match result {
         Ok(code) => code,
@@ -213,7 +223,37 @@ fn main() -> ExitCode {
         }
     })
 }
-fn run(path: &Path, args: &Args, output: Output) -> contextdb::Result<u8> {
+/// A definition file as read: its name without its folder, which a refusal names, and its text.
+struct DefinitionFile {
+    name: String,
+    text: String,
+}
+
+/// Each definition file, read once. A file that cannot be read is refused; two files of one
+/// name are refused by the open.
+fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, String> {
+    let mut read: Vec<DefinitionFile> = Vec::new();
+    for file in files {
+        let name = file.file_name().unwrap_or(file.as_os_str());
+        let name = name.to_string_lossy().into_owned();
+        // A definition is named by its file name alone, so two paths can give one name. The
+        // open would refuse them too, but here it is a mistake in the command line: it ends
+        // the run with status 2, as an unreadable file does, before the store is opened.
+        if read.iter().any(|known| known.name == name) {
+            return Err(format!("two definition files are named '{name}'"));
+        }
+        let text = std::fs::read_to_string(file);
+        let text = text.map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        read.push(DefinitionFile { name, text });
+    }
+    Ok(read)
+}
+fn run(
+    path: &Path,
+    args: &Args,
+    definitions: &[DefinitionFile],
+    output: Output,
+) -> contextdb::Result<u8> {
     let terminal = std::io::stdin().is_terminal();
     let mode = args.maintenance.unwrap_or(if terminal {
         Maintenance::Engine
@@ -225,6 +265,9 @@ fn run(path: &Path, args: &Args, output: Output) -> contextdb::Result<u8> {
         options.memory_limit = args.memory_limit;
         options.disk_limit = args.disk_limit;
         options.maintenance = mode;
+        for file in definitions {
+            options.definition(&file.name, &file.text);
+        }
         let db = open(path, options, output)?;
         if args.disk_limit.is_some() {
             output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);

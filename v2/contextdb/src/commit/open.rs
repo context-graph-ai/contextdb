@@ -34,6 +34,7 @@ struct DeclarationResult {
     catalog: Catalog,
     dropped: Vec<String>,
     changed: bool,
+    replaced: bool,
 }
 
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
@@ -94,7 +95,7 @@ impl Open {
     /// statement staged: the caller rewinds the change set or drops it.
     pub(crate) fn run(
         &self,
-        plan: Plan,
+        plan: &Plan,
         (text, parsing, form): (&str, Lease, Option<Arc<str>>),
         params: &HashMap<String, Value>,
         staged: &mut Staged,
@@ -135,9 +136,18 @@ impl Open {
         result
     }
 
+    /// Checks authority and required host code for a statement before it runs or waits for a turn.
+    pub(crate) fn admit_statement(&self, plan: &Plan, reader: &query::Reader) -> Result<()> {
+        admin(reader, plan.admin_only())?;
+        if let Plan::DeclareNamed(decl, _) = plan {
+            self.triggers.require_host_code(decl)?;
+        }
+        Ok(())
+    }
+
     fn statement(
         &self,
-        mut plan: Plan,
+        plan: &Plan,
         parsed: (&str, Lease),
         params: &HashMap<String, Value>,
         staged: &mut Staged,
@@ -152,7 +162,7 @@ impl Open {
         parsing.grow(sql::planning(text))?;
         // One time for the whole statement.
         let now = system::now_millis(&*self.clock);
-        admin(reader, plan.admin_only())?;
+        self.admit_statement(plan, reader)?;
         if !matches!(plan.effect(), Effect::Reads) {
             staged
                 .quota
@@ -163,9 +173,7 @@ impl Open {
                 if staged.kind == Staging::Rows {
                     return Err(Error::MixedSchemaAndRowWrite);
                 }
-                if let Plan::DeclareEvent(event) = &plan {
-                    self.triggers.declares(event)?;
-                }
+                let mut plan = plan.clone();
                 schema::named(&mut plan, &staged.catalog)?;
                 let declared = Self::declare(
                     &plan,
@@ -175,11 +183,12 @@ impl Open {
                     now,
                 )?;
                 let kept = Declaration {
-                    plan: plan.clone(),
+                    plan,
                     text: text.into(),
                     _parsing: parsing,
                     now,
                     changed: declared.changed,
+                    replaced: declared.replaced,
                 };
                 match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
                     None => Ok(QueryResult::affected(0, 0).measured(&staged.quota, reader)),
@@ -215,7 +224,7 @@ impl Open {
                     examined: Some((&counted.examined, Some(counted))),
                     absent: self.triggers.without_code.then_some(&admit),
                 };
-                let applied = stage::apply(&plan, &given, changes, partitions);
+                let applied = stage::apply(plan, &given, changes, partitions);
                 if applied.is_ok() && !changes.is_empty() {
                     staged.kind = Staging::Rows;
                 }
@@ -228,7 +237,7 @@ impl Open {
                 let (catalog, changes) = (&staged.catalog, &staged.changes);
                 let charge = (parsing.bytes(), parse_bytes);
                 query::run(
-                    &plan,
+                    plan,
                     params,
                     catalog,
                     changes,
@@ -240,7 +249,6 @@ impl Open {
             // A setting is not part of the transaction: it takes hold once its own commit has
             // succeeded, and a rollback does not undo it. A disk limit answers with its row.
             Effect::Sets(at, n) => {
-                drop(plan);
                 drop(parsing);
                 let mut held = if at == DiskLimit {
                     // Reserve the returned row's maximum possible size before committing.
@@ -300,6 +308,16 @@ impl Open {
         }
         let mut catalog = declared.catalog;
         catalog.fit()?;
+        // A statement of SQL is judged on its own; the declarations of a write that replaces
+        // (`OR REPLACE`, a definition) are judged together when the write commits.
+        if let Plan::DeclareNamed(_, sql::ast::IfDeclared::Refuse) = plan {
+            schema::check_declared(plan, &catalog)?;
+        }
+        // A mistake in a function's statement refuses its declaration, not a later write.
+        if let Plan::DeclareNamed(sql::ast::NamedDeclaration::Function(function), _) = plan {
+            let function = catalog.function(&function.name).expect("declared above");
+            query::check_function(function, &catalog, changes, quota)?;
+        }
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::subject(plan).and_then(|name| catalog.table(name)) {
             stage::fill_kept_count(&declared.counts, table, &catalog, changes, quota)?;
@@ -315,6 +333,7 @@ impl Open {
             catalog,
             dropped: declared.dropped,
             changed,
+            replaced: declared.replaced,
         })
     }
 
@@ -362,6 +381,7 @@ impl Open {
                 let (plan, now) = (&declaration.plan, declaration.now);
                 let declared = Self::declare(plan, catalog, changes, quota, now)?;
                 (*catalog, declaration.changed) = (Arc::new(declared.catalog), declared.changed);
+                declaration.replaced = declared.replaced;
             }
             stage::check_provenance(changes, &before, quota)?;
             overtaken = Some(before);

@@ -192,8 +192,8 @@ impl SchemaOp {
 
 /// What kind of thing a declaration named.
 ///
-/// The first six kinds are the catalog's own kinds of named declaration (`Kind` in
-/// `types/mod.rs`) and keep its stored codes. `Index` is added here because an index has no
+/// Every kind but `Index` is one of the catalog's own kinds of named declaration (`Kind` in
+/// `types/mod.rs`) and keeps its stored code. `Index` is added here because an index has no
 /// catalog kind: it is declared on its table and kept in that table's record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -205,11 +205,12 @@ pub enum SchemaObject {
     Route,
     Schedule,
     Index,
+    Function,
 }
 
 impl SchemaObject {
     /// Every kind, the ones `from_code` reads.
-    pub(crate) const ALL: [SchemaObject; 7] = [
+    pub(crate) const ALL: [SchemaObject; 8] = [
         Self::Table,
         Self::Trigger,
         Self::EventType,
@@ -217,6 +218,7 @@ impl SchemaObject {
         Self::Route,
         Self::Schedule,
         Self::Index,
+        Self::Function,
     ];
 
     /// The code the log stores for this kind.
@@ -234,9 +236,8 @@ impl SchemaObject {
         self.entry().1
     }
 
-    /// The kind's stored code and printed word. The first six codes are the ones the catalog
-    /// already stores for its kinds of declaration; an index has no catalog kind of its own and
-    /// takes the next code.
+    /// The kind's stored code and printed word. Each code but an index's is the one the catalog
+    /// stores for its kind of declaration; an index has no catalog kind of its own and takes 7.
     const fn entry(self) -> (u8, &'static str) {
         match self {
             Self::Table => (1, "table"),
@@ -246,6 +247,7 @@ impl SchemaObject {
             Self::Route => (5, "route"),
             Self::Schedule => (6, "schedule"),
             Self::Index => (7, "index"),
+            Self::Function => (8, "function"),
         }
     }
 }
@@ -259,6 +261,7 @@ impl From<Kind> for SchemaObject {
             Kind::Sink => Self::Sink,
             Kind::Route => Self::Route,
             Kind::Schedule => Self::Schedule,
+            Kind::Function => Self::Function,
         }
     }
 }

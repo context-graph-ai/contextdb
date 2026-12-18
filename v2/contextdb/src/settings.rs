@@ -33,25 +33,21 @@ impl Declared {
         }
     }
 }
-/// A number the store keeps for a setting, read as the setting's kind says.
-pub(crate) enum StoredNumber {
-    Ratio(f64),
-    Whole(u64),
+/// The ratio a setting at `at` stores, or `None` when the setting holds a whole number.
+fn ratio(at: usize, number: u64) -> Option<f64> {
+    matches!(SETTINGS[at].1, Ratio(_)).then(|| f64::from_bits(number))
 }
 /// The number the setting at `at` stores, read by its kind: a ratio as its fraction, any other
 /// as the whole number.
-pub(crate) fn stored_number(at: usize, number: u64) -> StoredNumber {
-    match SETTINGS[at].1 {
-        Ratio(_) => StoredNumber::Ratio(f64::from_bits(number)),
-        _ => StoredNumber::Whole(number),
-    }
+pub(crate) fn stored_number(at: usize, number: u64) -> crate::types::event::SettingValue {
+    ratio(at, number).map_or(
+        crate::types::event::SettingValue::Whole(number),
+        crate::types::event::SettingValue::Ratio,
+    )
 }
 /// The number the setting at `at` stores, as users read it.
 pub(crate) fn value(at: usize, number: u64) -> crate::types::Value {
-    match stored_number(at, number) {
-        StoredNumber::Ratio(ratio) => crate::types::Value::Float64(ratio),
-        StoredNumber::Whole(whole) => exact(whole),
-    }
+    ratio(at, number).map_or_else(|| exact(number), crate::types::Value::Float64)
 }
 /// A whole number as a number, or as its digits in text above `i64::MAX`.
 pub(crate) fn exact(n: u64) -> crate::types::Value {

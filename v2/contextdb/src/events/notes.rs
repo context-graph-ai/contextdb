@@ -19,9 +19,9 @@
 //! retires the oldest; `query/events.rs` prints them for `SHOW EVENTS`.
 
 use super::CommitEvent;
-use crate::settings::{Declared, SETTINGS, StoredNumber};
+use crate::settings::{Declared, SETTINGS};
 use crate::sql::Plan;
-use crate::sql::ast::EventDeclaration;
+use crate::sql::ast::NamedDeclaration;
 use crate::store::{ChangeSet, Read as _};
 use crate::types::Result;
 use crate::types::event::{
@@ -29,17 +29,26 @@ use crate::types::event::{
 };
 use std::borrow::Cow;
 
+/// A declaration a commit ran, with the statement that made it and whether it took the place
+/// of another declaration of its kind and name.
+pub(crate) struct RanDeclaration<'a> {
+    pub(crate) plan: &'a Plan,
+    pub(crate) statement: &'a str,
+    pub(crate) replaced: bool,
+}
+
 /// Saves the commit's setting changes and the `declared` declarations that changed the catalog.
-/// Every event shares the commit layer `commit`.
+/// Every event shares the commit layer `commit`. One that replaced another is saved as
+/// `schema.alter`.
 pub(crate) fn save_statements<'a>(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
-    declared: impl Iterator<Item = (&'a Plan, &'a str)>,
+    declared: impl Iterator<Item = RanDeclaration<'a>>,
 ) -> Result<()> {
     save_settings(changes, &commit)?;
-    for (plan, statement) in declared {
-        let redacted = safe_statement(plan, statement);
-        if let Some(change) = schema_change(plan, &redacted) {
+    for ran in declared {
+        let redacted = safe_statement(ran.plan, ran.statement);
+        if let Some(change) = schema_change(ran.plan, &redacted, ran.replaced) {
             changes.put_event(commit, change)?;
         }
     }
@@ -89,16 +98,13 @@ fn setting_value(slot: usize, declared: Declared) -> SettingValue {
     match declared {
         Declared::Default => SettingValue::Default,
         Declared::Unlimited => SettingValue::Unlimited,
-        Declared::Value(number) => match crate::settings::stored_number(slot, number) {
-            StoredNumber::Ratio(ratio) => SettingValue::Ratio(ratio),
-            StoredNumber::Whole(whole) => SettingValue::Whole(whole),
-        },
+        Declared::Value(number) => crate::settings::stored_number(slot, number),
     }
 }
 
 /// A sink's URL can carry a token, so the event keeps the statement without it.
 fn safe_statement<'a>(plan: &Plan, statement: &'a str) -> Cow<'a, str> {
-    if let Plan::DeclareEvent(EventDeclaration::Sink(sink)) = plan
+    if let Plan::DeclareNamed(NamedDeclaration::Sink(sink), _) = plan
         && sink.url.is_some()
     {
         let kind = sink.sink_type.as_str();
@@ -110,7 +116,7 @@ fn safe_statement<'a>(plan: &Plan, statement: &'a str) -> Cow<'a, str> {
 
 /// The change a declaration made, with the `statement` that made it; `None` for a plan that
 /// declares nothing.
-fn schema_change<'a>(plan: &'a Plan, statement: &'a str) -> Option<Change<'a>> {
+fn schema_change<'a>(plan: &'a Plan, statement: &'a str, replaced: bool) -> Option<Change<'a>> {
     use SchemaObject::{Index, Table};
     use SchemaOp::{Alter, Create, Drop};
     let (op, object, name) = match plan {
@@ -119,11 +125,12 @@ fn schema_change<'a>(plan: &'a Plan, statement: &'a str) -> Option<Change<'a>> {
         Plan::AlterTable(t) => (Alter, Table, t.table.as_str()),
         Plan::DropTable(t) => (Drop, Table, t.name.as_str()),
         Plan::DropIndex(i) => (Drop, Index, i.name.as_str()),
-        Plan::DeclareEvent(event) => {
+        Plan::DeclareNamed(event, _) => {
             let (kind, name) = event.identity();
-            (Create, SchemaObject::from(kind), name)
+            let op = if replaced { Alter } else { Create };
+            (op, SchemaObject::from(kind), name)
         }
-        Plan::DropEvent { kind, name, .. } => (Drop, SchemaObject::from(*kind), name.as_str()),
+        Plan::DropNamed { kind, name, .. } => (Drop, SchemaObject::from(*kind), name.as_str()),
         _ => return None,
     };
     Some(Change::Schema {

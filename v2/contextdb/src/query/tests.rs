@@ -46,7 +46,9 @@ fn a_json_literal_is_read_once_for_one_statement() {
     db.execute("CREATE INDEX j2 ON t((e -> 'k'))", &crate::params! {})
         .unwrap();
     db.close().unwrap();
-    let store = Store::open_for_writing(&folder, &quota, &options).unwrap();
+    let store = Store::open_for_writing(&folder, &quota, &options)
+        .and_then(Store::publish_new_file)
+        .unwrap();
     let view = store.view().unwrap();
     let catalog = Catalog::load(&view, &quota).unwrap();
     let table = catalog.table("t").unwrap();

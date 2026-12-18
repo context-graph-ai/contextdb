@@ -45,6 +45,7 @@ fn declare(folder: &Path, statements: &[&str]) {
 fn load(folder: &Path) -> Result<Catalog> {
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
         .expect("open the store");
     let view = store.view().expect("the newest commit");
     Catalog::load(&view, &quota)
@@ -87,6 +88,7 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
     );
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
         .expect("open the store");
     // The records come in the order of their tables' names.
     let record = {
@@ -220,7 +222,7 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
     for bytes in [&[1, 255][..], &[0, 1][..]] {
         let mut held = quota.lease(0, "schema damage fixture").expect("a lease");
         let mut cover = quota.peak_lease("schema damage fixture").expect("a cover");
-        let decoded = super::record::decode_event(bytes, &view, &mut held, &mut cover);
+        let decoded = super::record::decode_named(bytes, &view, &mut held, &mut cover);
         assert!(matches!(decoded, Err(Error::StoreCorrupted { .. })));
     }
     drop(view);
@@ -314,6 +316,7 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     {
         let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+            .and_then(Store::publish_new_file)
             .expect("open the store");
         let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
         for record in &records[1..] {
@@ -323,6 +326,7 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
     }
     declare(&folder, &["ALTER TABLE t DROP COLUMN v"]);
     let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
         .expect("open the store");
     let view = store.view().expect("the newest commit");
     let mut left = Vec::new();

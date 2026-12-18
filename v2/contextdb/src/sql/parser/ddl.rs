@@ -1,11 +1,13 @@
-//! The declarations: CREATE TABLE with every clause of a column and of a table, and CREATE INDEX.
+//! The declarations: CREATE TABLE with every clause of a column and of a table, CREATE INDEX,
+//! and the declarations kept under a name: triggers, event types, sinks, routes, schedules and
+//! functions.
 
 use super::{
     Pair, Rule, child, direction, expr, first_ident, has, ident, idents, number, refuse,
     search_mode, signed, string, two_idents,
 };
 use crate::sql::ast::*;
-use crate::types::Result;
+use crate::types::{Error, Result};
 
 /// A clause written twice is refused.
 fn once(written: bool, clause: &str) -> Result<()> {
@@ -415,33 +417,98 @@ pub(super) fn create_index(pair: Pair<'_>) -> CreateIndex {
     index
 }
 
-/// The carried event forms use the same decoded identifiers and strings as tables.
-pub(super) fn event_declaration(pair: Pair<'_>) -> Result<Statement> {
-    use crate::types::*;
-    use EventDeclaration::*;
-    let mut names = idents(pair.clone()).into_iter();
-    let name = names.next().expect("a declaration name");
-    let get = |rule| child(pair.clone(), rule).expect("a grammar clause");
-    let event = || match get(Rule::event_trigger)
-        .as_str()
-        .to_ascii_uppercase()
-        .as_str()
-    {
+/// The kind of row change one `INSERT`, `UPDATE` or `DELETE` word names.
+fn event_word(word: &Pair<'_>) -> crate::types::EventTypeTrigger {
+    use crate::types::EventTypeTrigger;
+    match word.as_str().to_ascii_uppercase().as_str() {
         "INSERT" => EventTypeTrigger::Insert,
         "UPDATE" => EventTypeTrigger::Update,
         _ => EventTypeTrigger::Delete,
+    }
+}
+
+/// A trigger's change: `INSERT` or `UPDATE`. `DELETE` belongs to event types only.
+fn trigger_event(word: &Pair<'_>) -> Result<crate::types::TriggerEvent> {
+    use crate::types::{EventTypeTrigger, TriggerEvent};
+    match event_word(word) {
+        EventTypeTrigger::Insert => Ok(TriggerEvent::Insert),
+        EventTypeTrigger::Update => Ok(TriggerEvent::Update),
+        EventTypeTrigger::Delete => Err(Error::TriggerEventUnsupported),
+    }
+}
+
+/// `CREATE TRIGGER`, in either form. The form that runs a function names one change after
+/// `AFTER`: a trigger for two is declared as two triggers.
+fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
+    use crate::types::{TriggerDecl, TriggerRuns};
+    let [name, table, function @ ..] = &idents(pair.clone())[..] else {
+        unreachable!("a trigger's name and its table")
     };
-    let declaration = match pair.as_rule() {
-        Rule::create_trigger_stmt => Trigger(TriggerDecl {
-            name,
-            table: names.next().expect("a table"),
+    let Some(after) = child(pair.clone(), Rule::after_events) else {
+        let word = child(pair.clone(), Rule::event_trigger).expect("the change it fires on");
+        return Ok(TriggerDecl {
+            name: name.clone(),
+            table: table.clone(),
+            event: trigger_event(&word)?,
             including_sync: has(&pair, Rule::including_sync_clause),
-            event: match event() {
-                EventTypeTrigger::Insert => TriggerEvent::Insert,
-                EventTypeTrigger::Update => TriggerEvent::Update,
-                _ => return Err(Error::TriggerEventUnsupported),
-            },
-        }),
+            runs: TriggerRuns::HostCode,
+        });
+    };
+    let [word] = &after.into_inner().collect::<Vec<_>>()[..] else {
+        return Err(Error::PlanError(
+            "AFTER INSERT OR UPDATE is not supported: declare one trigger for each change".into(),
+        ));
+    };
+    let [function] = function else {
+        unreachable!("the function a trigger runs")
+    };
+    Ok(TriggerDecl {
+        name: name.clone(),
+        table: table.clone(),
+        event: trigger_event(word)?,
+        including_sync: false,
+        runs: TriggerRuns::Function(function.clone()),
+    })
+}
+
+/// `CREATE [OR REPLACE] FUNCTION name [()] AS '<statement>'`. Its text is read when the
+/// catalog declares it.
+fn function(pair: Pair<'_>) -> Result<Statement> {
+    if child(pair.clone(), Rule::function_arguments)
+        .is_some_and(|arguments| has(&arguments, Rule::function_argument_text))
+    {
+        return Err(Error::PlanError(
+            "a function with arguments is not supported in this version of the library".into(),
+        ));
+    }
+    let replace = match has(&pair, Rule::or_replace) {
+        true => IfDeclared::Replace,
+        false => IfDeclared::Refuse,
+    };
+    let declared = crate::types::FunctionDecl {
+        name: first_ident(pair.clone()),
+        text: string(&child(pair, Rule::string).expect("the function's text")),
+    };
+    Ok(Statement::DeclareNamed(
+        NamedDeclaration::Function(declared),
+        replace,
+    ))
+}
+
+/// The named declarations, and their DROP, use the same decoded identifiers and strings as
+/// tables.
+pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
+    use crate::types::*;
+    use NamedDeclaration::*;
+    if pair.as_rule() == Rule::create_function_stmt {
+        return function(pair);
+    }
+    let mut names = idents(pair.clone()).into_iter();
+    let name = names.next().expect("a declaration name");
+    let get = |rule| child(pair.clone(), rule).expect("a grammar clause");
+    let event = || event_word(&get(Rule::event_trigger));
+    let declaration = match pair.as_rule() {
+        Rule::create_trigger_stmt => Trigger(trigger(pair.clone())?),
         Rule::create_event_type_stmt => EventType(EventTypeDecl {
             name,
             table: names.next().expect("a table"),
@@ -515,17 +582,18 @@ pub(super) fn event_declaration(pair: Pair<'_>) -> Result<Statement> {
             })
         }
         rule => {
-            return Ok(Statement::DropEvent {
+            return Ok(Statement::DropNamed {
                 name,
                 if_exists: has(&pair, Rule::if_exists),
                 table: child(pair.clone(), Rule::on_table).map(first_ident),
                 kind: match rule {
                     Rule::drop_trigger_stmt => Kind::Trigger,
                     Rule::drop_route_stmt => Kind::Route,
+                    Rule::drop_function_stmt => Kind::Function,
                     _ => Kind::Schedule,
                 },
             });
         }
     };
-    Ok(Statement::DeclareEvent(declaration))
+    Ok(Statement::DeclareNamed(declaration, IfDeclared::Refuse))
 }

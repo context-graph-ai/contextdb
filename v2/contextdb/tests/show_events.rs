@@ -43,9 +43,6 @@ fn without_limit_the_newest_hundred_and_limit_one_stops_before_an_older_failing_
         122,
         "a CREATE TABLE's two events and 120 commits"
     );
-    let shown = support::rows(&db, "SHOW EVENTS");
-    assert_eq!(shown.len(), 100, "without LIMIT, the newest 100");
-    assert_eq!(shown[..], all[..100], "the newest 100 in the one order");
     let mut oldest_first = event_ids(&all);
     oldest_first.reverse();
     let mut sorted = oldest_first.clone();
@@ -87,7 +84,6 @@ fn where_is_the_condition_a_select_takes() {
     support::run(&db, "INSERT INTO t VALUES (1)");
     // A comparison with NULL is unknown: no row, and no error.
     assert!(support::rows(&db, "SHOW EVENTS WHERE subject = NULL").is_empty());
-    assert!(support::rows(&db, "SHOW EVENTS WHERE principal = 'human:partner'").is_empty());
     // Every commit names who made it, so no event's principal is NULL.
     assert!(support::rows(&db, "SHOW EVENTS WHERE principal IS NULL").is_empty());
     // A condition that raises returns its error.

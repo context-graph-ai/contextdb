@@ -187,7 +187,7 @@ impl<'a> Walk<'a> {
             Record::Schedule(name, _) => {
                 match self
                     .catalog
-                    .events
+                    .named
                     .contains_key(&(Kind::Schedule, name.into()))
                 {
                     true => Ok(()),

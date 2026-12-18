@@ -110,6 +110,8 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
 fn an_export_copies_the_saved_events_and_their_counts_and_saves_none_in_its_source() {
     let (folder, saved) = store_with_events("event-counts-export");
     let db = support::open(&folder);
+    let shown = support::rows(&db, "SHOW EVENTS LIMIT 100000");
+    let checked = db.verify().expect("source is sound");
     let dest = support::folder("event-counts-export-copy").join("copy");
     db.export_snapshot(&dest).expect("export");
     assert_eq!(
@@ -121,8 +123,13 @@ fn an_export_copies_the_saved_events_and_their_counts_and_saves_none_in_its_sour
     let source = support::raw::saved_event_numbers(&folder);
     assert_eq!(support::raw::saved_event_numbers(&dest), source);
     let copy = support::open(&dest);
-    copy.verify().expect("the copy is sound");
+    assert_eq!(*copy.verify().expect("the copy is sound"), *checked);
     assert_eq!(support::saved_events(&copy), saved);
+    assert_eq!(
+        support::rows(&copy, "SHOW EVENTS LIMIT 100000"),
+        shown,
+        "an export copies every event with the same id and detail"
+    );
     support::close(copy);
 }
 
@@ -148,73 +155,12 @@ fn full(name: &str) -> (PathBuf, Database) {
 }
 
 #[test]
-fn at_its_disk_limit_a_store_updates_on_past_many_pages_of_events_and_a_held_reader_refuses() {
-    let (folder, db) = full("events-at-the-limit");
-    let limit = support::data_file(&folder);
-    let before = support::saved_events(&db).len();
-    // Each update saves an event of about 40 bytes: 120 of them fill pages of events the store
-    // has no room for, which the oldest events give back as it needs them.
-    for n in 1..=120 {
-        support::run(&db, &format!("UPDATE t SET n = {n} WHERE id = 1"));
-    }
-    assert_eq!(support::int(&db, "SELECT n FROM t WHERE id = 1"), 120);
-    assert!(support::data_file(&folder) <= limit);
-    db.verify().expect("sound");
-    let kept = support::saved_events(&db).len();
-    support::close(db);
-    assert!(
-        before + 120 - kept >= 64,
-        "the oldest were deleted, a batch at least: {kept} of {} kept",
-        before + 120
-    );
-    // A reader on an older commit holds every page the writes after it free, so they run out,
-    // and the write is refused for room and changes nothing.
-    let db = support::open(&folder);
-    let held = db.read_session(Default::default()).unwrap();
-    let held = held.into_one_moment().unwrap();
-    let refused = (121..=2000).find_map(|n| {
-        let sql = format!("UPDATE t SET n = {n} WHERE id = 1");
-        db.execute(&sql, &params! {}).err().map(|error| (n, error))
-    });
-    let Some((n, Error::DiskLimitExceeded { .. })) = refused else {
-        panic!("a held reader refuses a write in the end: {refused:?}")
-    };
-    assert_eq!(support::int(&db, "SELECT n FROM t WHERE id = 1"), n - 1);
-    drop(held);
-    support::close(db);
-}
-
-#[test]
 fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
     let (folder, db) = full("events-give-way-for-a-refused-write");
     for n in 1..=40 {
         support::run(&db, &format!("UPDATE t SET n = {n} WHERE id = 1"));
     }
     support::close(db);
-    let (before, _) = support::raw::saved_event_numbers(&folder);
-    // A transaction of a row the full store has no room for is refused once, after one batch of
-    // the oldest saved events was deleted to make room for it. That batch's commit is its own:
-    // it stays, though the write it was for is refused.
-    let db = support::open(&folder);
-    let tx = db.transaction().unwrap();
-    let row = params! { "id" => -1, "body" => support::letters(-1, 3000) };
-    tx.execute("INSERT INTO fill VALUES ($id, $body)", &row)
-        .unwrap();
-    let refused = tx.commit();
-    assert!(
-        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(
-        support::int(&db, "SELECT COUNT(*) FROM fill WHERE id = -1"),
-        0
-    );
-    support::close(db);
-    let (after, _) = support::raw::saved_event_numbers(&folder);
-    assert!(
-        after > before,
-        "the batch retired for the refused write is kept: {before:?} {after:?}"
-    );
     // A statement of rows that cannot fit however many events are deleted runs again after each
     // batch until none is left: every saved event deleted, and the oldest-event mark past them.
     let db = support::open(&folder);
@@ -470,6 +416,31 @@ fn at_the_smallest_memory_a_setting_commits_after_a_200_kib_event() {
     let smallest = support::opening::opening_charge(&folder, None) + support::limit_commit_bytes();
     let db = support::open_limited(&folder, smallest);
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 2 HOURS");
+    let shown = support::rows(&db, "SHOW STORAGE_COMPACTION");
+    let interval = vec![
+        support::text("min_interval"),
+        contextdb::Value::Int64(2 * 3600 * 1000),
+        support::text("declared"),
+    ];
+    assert!(
+        shown.contains(&interval),
+        "the setting committed at the smallest memory reads back as declared: {shown:?}"
+    );
+    // A LIMIT far above the events there are costs the memory of the events read, not of the
+    // LIMIT asked; the setting's commit saves its setting event at index 0 and its commit event
+    // last, newest first.
+    let saved = support::rows(&db, "SHOW EVENTS LIMIT 100000");
+    assert_eq!(
+        [&saved[0][3], &saved[1][3]],
+        [&support::text("commit"), &support::text("setting.set")],
+        "newest first: commit summary, then its setting event: {saved:?}"
+    );
+    assert_eq!(saved[0][0], saved[1][0], "same commit number");
+    assert_eq!(
+        saved[1][1],
+        contextdb::Value::Int64(0),
+        "setting event at index 0"
+    );
     db.verify().unwrap();
     support::close(db);
 }

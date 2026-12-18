@@ -1688,7 +1688,7 @@ These are explicitly rejected with descriptive error messages:
 |---------|-------|
 | `WITH RECURSIVE` | `RecursiveCteNotSupported` |
 | Window functions other than `ROW_NUMBER() OVER ([PARTITION BY ...] ORDER BY ...)` | `WindowFunctionNotSupported { form }` |
-| `CREATE PROCEDURE` / `CREATE FUNCTION` | `StoredProcNotSupported` |
+| `CREATE PROCEDURE` | `StoredProcNotSupported` |
 | Full-text search (`WHERE col MATCH pattern`) | `FullTextSearchNotSupported` |
 | `GROUP BY` other than `COUNT(*)` grouped by a declared `MAINTAIN COUNT` list, and `HAVING` | `ParseError("GROUP BY is not supported")` |
 | `COUNT(*)` grouped by columns the table maintains no count over | `PlanError` naming the `ALTER TABLE ... SET MAINTAIN COUNT` that would serve it |

@@ -54,6 +54,14 @@ pub enum Error {
     CallbackMissing { declaration: String, code: String },
     /// Callback writes exceeded the carried cascade bound; nothing commits.
     TriggerCascadeDepthExceeded { trigger_name: String, depth: u32 },
+    /// The statement of `function_name` failed while the trigger `trigger_name` ran it for a
+    /// row. The commit was refused and nothing of it was saved. `error` is the statement's
+    /// refusal.
+    TriggerFunctionFailed {
+        trigger_name: String,
+        function_name: String,
+        error: Box<Error>,
+    },
     /// A host callback panicked; nothing of its transaction commits.
     TriggerCallbackFailed {
         trigger_name: String,
@@ -383,7 +391,7 @@ pub enum Error {
     WindowFunctionNotSupported { form: String },
     /// `EXISTS`, or a subquery that reads a row of the statement around it.
     SubqueryNotSupported,
-    /// `CREATE PROCEDURE` or `CREATE FUNCTION`.
+    /// `CREATE PROCEDURE`.
     StoredProcNotSupported,
     /// `column MATCH pattern`, a full-text search.
     FullTextSearchNotSupported,
@@ -472,6 +480,15 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "trigger cascade depth exceeded for {trigger_name}: depth {depth}"
+            ),
+            Error::TriggerFunctionFailed {
+                trigger_name,
+                function_name,
+                error,
+            } => write!(
+                f,
+                "trigger {trigger_name} ran function {function_name}, whose statement was \
+                 refused, so the write was refused: {error}"
             ),
             Error::TriggerCallbackFailed {
                 trigger_name,
@@ -818,9 +835,10 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
                 "this subquery is not supported: a subquery stands inside IN, or alone as one \
                  value, and reads no row of the statement around it",
             ),
-            Error::StoredProcNotSupported => {
-                f.write_str("stored procedures and functions are not supported")
-            }
+            Error::StoredProcNotSupported => f.write_str(
+                "stored procedures are not supported; CREATE FUNCTION keeps one statement that a \
+                 trigger runs",
+            ),
             Error::FullTextSearchNotSupported => f.write_str(
                 "full-text search (WHERE column MATCH pattern) is not supported; LIKE matches a \
                  pattern",
@@ -842,6 +860,24 @@ impl Error {
             return Error::OpenedPastDamage { path, error };
         }
         self
+    }
+
+    /// Whether this is a failure of the engine and not of a statement: a memory or disk limit,
+    /// a full disk, a damaged or unreadable store, or a cancel. Such an error says nothing about
+    /// the statement that met it, so it is handed on unchanged, never wrapped inside another
+    /// error such as `TriggerFunctionFailed` or a definition's file and line.
+    pub(crate) fn is_engine_error(&self) -> bool {
+        matches!(
+            self,
+            Error::MemoryLimitExceeded { .. }
+                | Error::DiskLimitExceeded { .. }
+                | Error::DiskFull { .. }
+                | Error::StoreCorrupted { .. }
+                | Error::StoreIo { .. }
+                | Error::OpenedPastDamage { .. }
+                | Error::QueryCanceled { .. }
+                | Error::OpenCancelled { .. }
+        )
     }
 }
 

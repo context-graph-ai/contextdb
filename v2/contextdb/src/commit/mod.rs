@@ -1,6 +1,7 @@
 //! commit: one store held for writing, what a transaction stages on it, and the one commit
 //! function every write goes through, with the triggers it fires on the way.
 
+mod define;
 mod disk_control;
 mod observers;
 mod open;
@@ -32,7 +33,7 @@ use crate::store::{ChangeSet, Create, Read, Store, View, WrapStorage};
 use crate::system::{self, Clock, locked};
 pub use crate::types::CommitSource;
 use crate::types::{
-    Ceiling, Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value,
+    Ceiling, Definition, Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value,
 };
 use crate::vector::{self, Tally};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
@@ -138,6 +139,8 @@ pub struct DatabaseOpenOptions {
     /// The code of the store's triggers and schedules, given with [`Self::trigger`] and
     /// [`Self::schedule`].
     pub(crate) code: triggers::Code,
+    /// The definitions given with [`Self::definition`], in the order they were added.
+    pub(crate) definitions: Vec<Definition>,
 }
 
 impl DatabaseOpenOptions {
@@ -159,6 +162,41 @@ impl DatabaseOpenOptions {
         F: Fn(&InSave<'_>) -> Result<()> + Send + Sync + 'static,
     {
         self.code.schedules.insert(name.into(), Arc::new(code));
+        self
+    }
+
+    /// Adds a definition: declarations as SQL text, with `;` between them. Definitions are
+    /// applied in the order they were added. `name` is what a refusal calls this text.
+    ///
+    /// A definition holds CREATE TABLE, CREATE INDEX, CREATE FUNCTION, CREATE TRIGGER, CREATE
+    /// EVENT TYPE, CREATE SINK, CREATE ROUTE and CREATE SCHEDULE. A declaration the store
+    /// already holds is left alone. A table or an index that differs from the store refuses
+    /// the open. Any other declaration that differs takes the stored one's place; when two
+    /// definitions declare it, the one added last counts. A declaration that no definition
+    /// names stays in the store.
+    ///
+    /// Everything new or replaced is saved in one commit. When nothing is, no commit is made.
+    /// A refused statement refuses the open with [`crate::Error::SchemaInvalid`], whose reason
+    /// begins `<name>, line <n>: `, or with [`crate::Error::ParseError`] for text that does not
+    /// read. A refusal for memory, for the disk or by a cancel is its own kind. None of the
+    /// declarations and none of their events is then saved, and a store this open would have
+    /// created is not left behind.
+    ///
+    /// ```
+    /// let folder = std::env::temp_dir().join(format!("definition-doc-{}", std::process::id()));
+    /// let mut options = contextdb::DatabaseOpenOptions::default();
+    /// options.definition("base.sql", "CREATE TABLE checks (id INTEGER PRIMARY KEY);");
+    /// let db = contextdb::Database::open_with_options(&folder, options)?;
+    /// assert!(db.table_names()?.iter().any(|name| name == "checks"));
+    /// # drop(db);
+    /// # std::fs::remove_dir_all(&folder).ok();
+    /// # Ok::<(), contextdb::Error>(())
+    /// ```
+    pub fn definition(&mut self, name: &str, text: &str) -> &mut Self {
+        self.definitions.push(Definition {
+            name: name.into(),
+            text: text.into(),
+        });
         self
     }
 
@@ -342,6 +380,8 @@ pub(crate) struct Declaration {
     /// Whether its last run changed the catalog. One that changed nothing, such as `CREATE
     /// TABLE IF NOT EXISTS` on a table that exists, saves no event.
     pub(crate) changed: bool,
+    /// Whether its last run took the place of a declaration of its kind and name.
+    pub(crate) replaced: bool,
 }
 
 /// A matching committed view and catalog. Writers publish it under their commit lock;
@@ -455,6 +495,14 @@ impl Open {
         // The opening option is the session's ceiling, and the only one. A disk limit given is
         // refused, as `SET DISK_LIMIT` refuses it, before a file is touched or replaced.
         crate::settings::sized(options.memory_limit)?;
+        let given = &options.definitions;
+        let named_before = |at: usize| given[..at].iter().any(|d| d.name == given[at].name);
+        if let Some(at) = (0..given.len()).find(|at| named_before(*at)) {
+            let twice = &given[at].name;
+            return Err(Error::SchemaInvalid {
+                reason: format!("two definitions are named '{twice}'"),
+            });
+        }
         if let Some(limit) = options.disk_limit {
             let unset = [Declared::Default; 8];
             crate::settings::check(DiskLimit, limit.into(), &unset)?;
@@ -479,15 +527,15 @@ impl Open {
         );
         crate::memory::ensure_ceiling_covers_baseline(ceiling, &baseline)?;
         let quota = Quota::new(ceiling)?;
-        let store = Store::open_for_writing(path, &quota, &options)?;
-        let dropped = store.past_damage();
-        Self::start_on(store, quota, ceiling.bytes(), path, options, verify)
+        let opened = Store::open_for_writing(path, &quota, &options)?;
+        let dropped = opened.0.past_damage();
+        Self::start_on(opened, quota, ceiling.bytes(), path, options, verify)
             .map_err(|e| e.past_damage(dropped, path))
     }
 
     /// The rest of [`Open::start`], on the store it opened.
     fn start_on(
-        store: Store,
+        (store, unnamed): (Store, crate::store::Unnamed),
         quota: Quota,
         ceiling: Option<u64>,
         path: &Path,
@@ -505,6 +553,8 @@ impl Open {
         }
         let disk_started_under = crate::settings::disk_ceiling(settings[DiskLimit as usize]);
         store.set_disk_ceiling(disk_started_under);
+        let definitions = std::mem::take(&mut options.definitions);
+        let listed = Self::read_definitions(&definitions, &quota)?;
         let catalog = Arc::new(Catalog::load(&view, &quota)?);
         let triggers = Triggers::new(&quota, std::mem::take(&mut options.code), &catalog)?;
         let live = vector::Totals::load(&view, &catalog)?;
@@ -554,6 +604,12 @@ impl Open {
             store,
         });
         drop(open.turn()?);
+        if open.rehearse(&listed)? {
+            // The maintenance worker is not started yet, so the turn waits for no cycle.
+            let turn = open.take_writing_turn_at_open()?;
+            open.define(turn, listed)?;
+        }
+        unnamed.publish_new_file(&open.store)?;
         if open.store.recovery_state()?.0.is_some() {
             open.signal.wake();
         }

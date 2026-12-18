@@ -27,6 +27,9 @@ const HELP: &[&str] = &[
     "SHOW VECTOR_INDEXES; SHOW VECTOR_PARTITIONS; Describe vectors.",
     "SHOW STATEMENT_STATISTICS; RESET STATEMENT_STATISTICS; Count the work of statements.",
     "SHOW EVENTS [WHERE ...] [LIMIT n [OFFSET m]]; Inspect saved commit events (newest first).",
+    "CREATE [OR REPLACE] FUNCTION <name> AS '<statement>'; DROP FUNCTION [IF EXISTS] <name>;",
+    "CREATE TRIGGER <name> AFTER INSERT|UPDATE ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();",
+    "SHOW FUNCTIONS; List functions. --definition <file> applies declarations at open.",
     ".verify   .trace on | off   .help [vector | propagate] \\?   .quit \\q",
 ];
 const VECTOR_HELP: &[&str] = &[

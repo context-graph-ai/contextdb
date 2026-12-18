@@ -19,7 +19,7 @@ pub(crate) use plan::Effect;
 pub(crate) use planner::{AGGREGATES, inside, inside_mut};
 
 use crate::memory::{Lease, Quota};
-use crate::types::Result;
+use crate::types::{Definition, Error, Result};
 
 /// Reads one SQL statement. Refuses with `ParseError`, or with `PlanError` when the text begins
 /// a statement or a clause that a later version of the library reads. Costs time in proportion
@@ -53,6 +53,98 @@ pub(crate) fn formula(text: &str, quota: &Quota) -> Result<(Expr, Lease)> {
 pub(crate) fn plan(statement: Statement) -> Result<Plan> {
     planner::stands(&statement)?;
     Ok(statement)
+}
+
+/// A function's text, planned as the one statement it is.
+pub(crate) struct FunctionBody {
+    pub(crate) plan: Plan,
+    /// Each `$name` the statement uses, once, in the order written, without the `$`.
+    pub(crate) names: Vec<String>,
+    /// What planning the text took. Whoever keeps `plan` keeps this with it.
+    pub(crate) held: Lease,
+}
+
+/// Reads and plans a function's text. Text that holds no statement or more than one, and a
+/// statement other than SELECT, INSERT, UPDATE or DELETE, are refused with `PlanError`, which
+/// names the four. Text that does not read is refused with `ParseError`. Charged to `quota`
+/// before it is read.
+pub(crate) fn function_body(text: &str, quota: &Quota) -> Result<FunctionBody> {
+    let held = charge(text, quota)?;
+    let one = || {
+        Error::PlanError(
+            "a function's text is one SELECT, INSERT, UPDATE or DELETE statement".to_owned(),
+        )
+    };
+    let [listed] = <[_; 1]>::try_from(parser::statements(text)?).map_err(|_| one())?;
+    let statement = listed.statement?;
+    if !matches!(
+        statement,
+        Plan::Select(_) | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_)
+    ) {
+        return Err(one());
+    }
+    Ok(FunctionBody {
+        plan: plan(statement)?,
+        names: listed.parameters,
+        held,
+    })
+}
+
+/// One statement of a definition, planned.
+pub(crate) struct DefinitionStatement<'t> {
+    pub(crate) plan: Plan,
+    /// The statement's own text, without its `;`.
+    pub(crate) text: &'t str,
+    /// The line of the definition it begins on, counted from 1.
+    pub(crate) line: u32,
+}
+
+/// Reads a definition: statements with `;` between them, comments allowed. Each statement
+/// passes `sql::plan`, as a statement a handle runs does, so a reserved event type name is
+/// refused here. Text that does not read is refused with `ParseError`, the definition's name
+/// written before the line and column. A statement `sql::plan` refuses is refused with
+/// `SchemaInvalid`, whose reason is `<name>, line <n>: ` and then that refusal's words. The
+/// whole text is charged to `quota` before it is read, as one statement's text is.
+pub(crate) fn definition<'t>(
+    definition: &'t Definition,
+    quota: &Quota,
+) -> Result<(Vec<DefinitionStatement<'t>>, Lease)> {
+    let held = charge(&definition.text, quota)?;
+    let name = &*definition.name;
+    let listed = parser::statements(&definition.text).map_err(|error| match error {
+        Error::ParseError(words) => Error::ParseError(format!("{name}: {words}")),
+        other => other,
+    })?;
+    let mut statements = Vec::with_capacity(listed.len());
+    for listed in listed {
+        let plan = (listed.statement.and_then(plan)).map_err(|e| at_line(name, listed.line, e))?;
+        statements.push(DefinitionStatement {
+            plan,
+            text: listed.text,
+            line: listed.line,
+        });
+    }
+    Ok((statements, held))
+}
+
+/// A statement's refusal as a definition's: `SchemaInvalid`, whose reason begins with the
+/// definition's name and the statement's line. A refusal for memory, the disk or a cancel is
+/// handed on as it is.
+pub(crate) fn at_line(name: &str, line: u32, error: Error) -> Error {
+    if error.is_engine_error() {
+        return error;
+    }
+    Error::SchemaInvalid {
+        reason: format!("{name}, line {line}: {}", refusal_words(&error)),
+    }
+}
+
+/// The words of a refusal, without the reason's own wrapper when it is already `SchemaInvalid`.
+fn refusal_words(error: &Error) -> String {
+    match error {
+        Error::SchemaInvalid { reason } => reason.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// The first 63 bytes of an identifier, ending on a whole UTF-8 character.

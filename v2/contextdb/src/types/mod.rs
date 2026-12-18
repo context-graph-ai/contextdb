@@ -597,6 +597,9 @@ pub(crate) enum Kind {
     Sink,
     Route,
     Schedule,
+    /// Code 7 is an index's in the event log (`event::SchemaObject::Index`), which has no
+    /// catalog kind, so a function takes 8.
+    Function = 8,
 }
 impl Kind {
     /// A decoded name can contain any character; a leading kind byte keeps namespaces disjoint.
@@ -612,6 +615,7 @@ impl Kind {
             Self::Sink => ("sink", "CREATE SINK", "DROP SINK"),
             Self::Route => ("route", "CREATE ROUTE", "DROP ROUTE"),
             Self::Schedule => ("schedule", "CREATE SCHEDULE", "DROP SCHEDULE"),
+            Self::Function => ("function", "CREATE FUNCTION", "DROP FUNCTION"),
         }
     }
 }
@@ -649,6 +653,16 @@ impl EventTypeTrigger {
             Self::Insert => event::EventType::RowInsert,
             Self::Update => event::EventType::RowUpdate,
             Self::Delete => event::EventType::RowDelete,
+        }
+    }
+
+    /// The row change kind that saves `kind`, or `None` for a non-row event type.
+    pub(crate) const fn from_event_type(kind: event::EventType) -> Option<Self> {
+        match kind {
+            event::EventType::RowInsert => Some(Self::Insert),
+            event::EventType::RowUpdate => Some(Self::Update),
+            event::EventType::RowDelete => Some(Self::Delete),
+            _ => None,
         }
     }
 }
@@ -691,6 +705,17 @@ pub enum MissedTickPolicy {
     CatchUp,
     FailLoud,
 }
+
+/// One definition: SQL text of declarations (tables, indexes, functions, triggers, event
+/// types, sinks, routes and schedules) applied when the store is opened for writing, with the
+/// name a refusal shows, such as the file's name `camera.sql` that the shell gives. Name and
+/// text are shared through `Arc<str>`, so cloning the open options does not copy the text.
+#[derive(Debug, Clone)]
+pub(crate) struct Definition {
+    pub(crate) name: std::sync::Arc<str>,
+    pub(crate) text: std::sync::Arc<str>,
+}
+
 /// Public descriptions, also used by the schema record codec.
 macro_rules! declarations {
     ($($name:ident { $($field:ident: $kind:ty),* })*) => {$(
@@ -698,13 +723,24 @@ macro_rules! declarations {
         pub struct $name { $(pub $field: $kind,)* }
     )*};
 }
+/// What a trigger runs for each row that fires it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TriggerRuns {
+    /// The Rust code the program gave for this trigger's name when it opened the store.
+    HostCode,
+    /// The function of this name, declared with `CREATE FUNCTION`.
+    Function(String),
+}
+
 declarations! {
-    TriggerDecl { name: String, table: String, event: TriggerEvent, including_sync: bool }
+    TriggerDecl { name: String, table: String, event: TriggerEvent, including_sync: bool, runs: TriggerRuns }
     EventTypeDecl { name: String, table: String, event: EventTypeTrigger }
     SinkDecl { name: String, sink_type: SinkType, url: Option<String> }
     RouteWhereIn { column: String, values: Vec<String> }
     RouteDecl { name: String, event_type: String, sink: String, where_in: Option<RouteWhereIn> }
     ScheduleDecl { name: String, every_ms: u64, callback: String, missed_tick_policy: MissedTickPolicy, catch_up_within_seconds: Option<u32> }
+    FunctionDecl { name: String, text: String }
     VectorOptions { column: String, partition_key_columns: Vec<String>, max_partitions: Option<u32>, search_mode: Option<VectorSearchMode>, quantization: Quantization }
 }
 /// The committed event declarations, each list in name order.

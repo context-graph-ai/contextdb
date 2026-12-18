@@ -1293,6 +1293,70 @@ fn a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together() {
     );
 }
 
+#[test]
+fn a_kill_while_definitions_apply_or_a_function_runs_keeps_all_or_nothing() {
+    if let Some(role) = support::role() {
+        return defined_then_inserted(role);
+    }
+    let test = "a_kill_while_definitions_apply_or_a_function_runs_keeps_all_or_nothing";
+    let empty = |name| {
+        let folder = support::folder(name);
+        support::close(support::open(&folder));
+        folder
+    };
+    let (_, calls, _) = learned(test, "writer", &empty("kill-defined-count"), None);
+    let source = empty("kill-defined-source");
+    for_each_stop(test, "writer", 1..=calls, source, |k, folder, _| {
+        let db = support::open(folder);
+        // The definitions' commit: every declaration of it, or none.
+        let functions = support::rows(&db, "SHOW FUNCTIONS").len();
+        let d = db.declared_events().unwrap();
+        let declared = (
+            functions,
+            d.triggers.len(),
+            d.event_types.len(),
+            d.sinks.len(),
+        );
+        let tables = support::names(&db).len();
+        let all = (declared, tables, d.routes.len());
+        assert!(
+            all == ((0, 0, 0, 0), 0, 0) || all == ((1, 1, 1, 2), 1, 2),
+            "killed at call {k}: {all:?}"
+        );
+        if tables == 0 {
+            return;
+        }
+        // The insert's commit: the row with its note and its row events, or none of them.
+        let notes = support::rows(&db, "SELECT notes FROM camera_checks");
+        let events = support::rows(&db, "SHOW EVENTS WHERE type = 'row.insert'").len();
+        match notes.len() {
+            0 => assert_eq!(events, 0, "killed at call {k}: an event of no row"),
+            _ => {
+                let noted = vec![vec![support::text("Check camera connection")]];
+                assert_eq!((notes, events > 0), (noted, true), "killed at call {k}");
+            }
+        }
+        db.verify().unwrap();
+    });
+}
+
+/// Opens the child's store with the walkthrough's definitions, inserts the row its trigger
+/// notes, and announces `calls <total>` once the store is closed.
+fn defined_then_inserted(role: support::Role) {
+    let (storage, calls) = faulting_before_call(role.number("stop_at"), true, false);
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(storage);
+    options.definition("base.sql", support::WALKTHROUGH_BASE);
+    options.definition("camera.sql", support::WALKTHROUGH_CAMERA);
+    let db = support::open_with(&role.folder, options).expect("open");
+    support::run(
+        &db,
+        "INSERT INTO camera_checks (id, missed_checks) VALUES (7, 4)",
+    );
+    support::close(db);
+    support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
+}
+
 /// A closed store with the table declared and rows 1 to `rows` committed.
 fn store_with_rows(name: &str, rows: i64) -> PathBuf {
     let folder = support::folder(name);

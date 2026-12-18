@@ -48,7 +48,7 @@ pub use types::{
     KeptCounts, MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl,
     RouteWhereIn, ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkType, SortDirection,
     StateMachine, StoreFormat, Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl,
-    TriggerEvent, TxId, Uuid, Value, VectorIndexRef, VectorOptions,
+    TriggerEvent, TriggerRuns, TxId, Uuid, Value, VectorIndexRef, VectorOptions,
     VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue, VectorSearchMode,
 };
 

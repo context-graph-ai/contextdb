@@ -1,5 +1,5 @@
-//! Host code: the triggers' and schedules' code named at open, and the firing of a write's
-//! triggers inside its own transaction.
+//! Host code and functions: what a write's triggers run inside its own transaction. A trigger
+//! that runs a function needs no code from the program that opened the store.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -13,13 +13,14 @@ use super::{Open, Staged};
 use crate::events::{CASCADE_DEPTH_CAP, audit_fired, triggers_on};
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
-use crate::schema::Catalog;
-use crate::sql::Effect;
-use crate::sql::ast::EventDeclaration;
+use crate::schema::{Catalog, RowRead, Table};
+use crate::sql::ast::NamedDeclaration;
+use crate::sql::{Effect, Plan};
 use crate::store::{Key, Read, StagedValues, TableId};
 use crate::system::locked;
 use crate::types::{
-    Error, EventTypeTrigger, Result, ScheduleDecl, TriggerContext, TriggerEvent, Value, heap_bytes,
+    Error, EventTypeTrigger, Result, ScheduleDecl, TriggerContext, TriggerEvent, TriggerRuns, TxId,
+    Value, heap_bytes,
 };
 
 pub(crate) type TriggerCode = dyn Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync;
@@ -48,7 +49,7 @@ pub(crate) struct Triggers {
 
 impl Triggers {
     /// The code given at open, charged; unless opened without code, the first stored trigger
-    /// or schedule of `catalog` with no code refuses the open.
+    /// or schedule of `catalog` that runs Rust code and has none refuses the open.
     pub(crate) fn new(quota: &Quota, code: Code, catalog: &Catalog) -> Result<Self> {
         let triggers = code
             .triggers
@@ -67,28 +68,33 @@ impl Triggers {
             running: Mutex::new(()),
         };
         if !triggers.without_code {
-            for (event, _) in catalog.event_values() {
-                triggers.declares(event)?;
+            for (event, _) in catalog.named_values() {
+                triggers.require_host_code(event)?;
             }
         }
         Ok(triggers)
     }
 
-    /// Refuses a trigger or schedule declaration whose code this open was not given.
-    pub(crate) fn declares(&self, event: &EventDeclaration) -> Result<()> {
-        match event {
-            EventDeclaration::Trigger(trigger) => self.callback(&trigger.name).map(drop),
-            EventDeclaration::Schedule(schedule) => self.schedule(schedule).map(drop),
+    /// Refuses a trigger or schedule declaration that runs Rust code this open was not given.
+    /// A trigger that runs a function needs no code given at open and is not asked.
+    pub(crate) fn require_host_code(&self, declared: &NamedDeclaration) -> Result<()> {
+        match declared {
+            NamedDeclaration::Trigger(trigger) if trigger.runs == TriggerRuns::HostCode => {
+                self.callback(&trigger.name).map(drop)
+            }
+            NamedDeclaration::Schedule(schedule) => self.schedule(schedule).map(drop),
             _ => Ok(()),
         }
     }
 
-    /// Refuses a write to `table`, as the statement is admitted, while one of the triggers
-    /// `catalog` declares on it has no code in this open.
+    /// Refuses a write to `table`, as the statement is admitted, while one of its triggers
+    /// that run Rust code has no code in this open. A trigger that runs a function needs no
+    /// code given at open and is not asked.
     pub(crate) fn admit(&self, catalog: &Catalog, table: &str) -> Result<()> {
-        for (event, _) in catalog.event_values() {
-            if let EventDeclaration::Trigger(trigger) = event
+        for (event, _) in catalog.named_values() {
+            if let NamedDeclaration::Trigger(trigger) = event
                 && trigger.table == table
+                && trigger.runs == TriggerRuns::HostCode
             {
                 self.callback(&trigger.name)?;
             }
@@ -129,7 +135,7 @@ impl Triggers {
 /// Whether this thread runs code of `open`'s store: a trigger, a schedule, a plug-in hook or
 /// delivery code.
 pub(crate) fn running_here(open: &Open) -> bool {
-    open.triggers.firing_here() || super::active(open) || crate::events::in_sink_call()
+    open.triggers.firing_here() || super::active(open) || open.deliveries.in_sink_call()
 }
 
 /// What trigger and schedule code is handed while it runs: the transaction of the save that
@@ -175,6 +181,18 @@ impl InSave<'_> {
                 operation: operation.into(),
             });
         }
+        self.run_planned(&plan, (sql, parsing, form), params)
+    }
+
+    /// Runs a planned statement inside the firing transaction: the plug-in's `on_query` hears
+    /// it, it is staged, and a refusal rewinds it.
+    fn run_planned(
+        &self,
+        plan: &Plan,
+        (sql, parsing, form): (&str, Lease, Option<Arc<str>>),
+        params: &HashMap<String, Value>,
+    ) -> Result<QueryResult> {
+        let open = self.open;
         open.observed(sql, || {
             if matches!(plan.effect(), Effect::Declares) {
                 open.host(|plugin| plugin.on_ddl(sql))?;
@@ -202,10 +220,33 @@ impl Drop for Firing<'_> {
     }
 }
 
+/// One trigger firing queued for one row.
+struct Fired {
+    trigger_name: String,
+    tx: TxId,
+    depth: u32,
+    run: FiredRun,
+}
+
+/// What one trigger runs for one row.
+enum FiredRun {
+    /// The program's code, handed the row.
+    Code {
+        table: String,
+        event: TriggerEvent,
+        row_values: HashMap<String, Value>,
+    },
+    /// A function, with the values of the row it reads, each under `table.column`.
+    Function {
+        function: String,
+        params: HashMap<String, Value>,
+    },
+}
+
 struct Dispatch {
     /// The initial rows' firings, fired before any a callback's writes give (`pending`).
-    initial: VecDeque<(TriggerContext, Lease)>,
-    pending: VecDeque<(TriggerContext, Lease)>,
+    initial: VecDeque<(Fired, Lease)>,
+    pending: VecDeque<(Fired, Lease)>,
     seen: BTreeSet<(String, TableId, Key)>,
     held: Lease,
     /// The event the rows of a set written through fire, each read from its note.
@@ -221,19 +262,29 @@ pub(crate) struct HostRun<W> {
 
 /// Fires every trigger that listens to what `staged` changed.
 ///
-/// When no changed table has a trigger for its kinds of change, the write comes back at once:
-/// no row is read and no memory is taken.
+/// When no changed table has a trigger for the kinds of statement that wrote it, the write
+/// comes back at once: no row is read and no memory is taken.
 ///
 /// A trigger fires once for each table and key, however often the row was staged. A row written
 /// by a trigger's code is looked at after that code returns, one level deeper. Past 16 levels the
 /// whole write is refused with `TriggerCascadeDepthExceeded`. Written through, the statement's
 /// rows are read one at a time from their notes, as it left them.
+///
+/// A trigger that runs a function runs the catalog's plan of it inside the firing transaction,
+/// by the part of `InSave::execute` that runs a planned statement. Only the columns the
+/// statement names are read from the firing row and bound as `$table.column`, each with the
+/// value the commit would save. A large value stored outside the row is read only when it is
+/// named. The function's plan is borrowed from the catalog, not copied; its text and the bound
+/// values are charged to the write before the statement runs and let go when it returns. The
+/// statement's answer is thrown away. Its refusal refuses the write with
+/// `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it is.
+/// The rows it wrote fire triggers one level deeper.
 pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |op: TriggerEvent| {
         let op = EventTypeTrigger::from(op);
         move |table: &crate::store::ChangedTable| {
-            table.ops.may_include(op) && triggers_on(catalog, table.id, op).next().is_some()
+            table.written_by.may_include(op) && triggers_on(catalog, table.id, op).next().is_some()
         }
     };
     let any = [TriggerEvent::Insert, TriggerEvent::Update];
@@ -266,30 +317,50 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
         loop {
             dispatch.noted(&save.staged.borrow(), &mut after)?;
             let next = dispatch.initial.pop_front();
-            let Some((context, _held)) = next.or_else(|| dispatch.pending.pop_front()) else {
+            let Some((fired, _held)) = next.or_else(|| dispatch.pending.pop_front()) else {
                 break;
             };
-            let (name, tx, depth) = (&context.trigger_name, context.tx, context.depth);
-            audit_fired(&mut save.staged.borrow_mut().audit, name, tx, depth)?;
-            if context.depth > CASCADE_DEPTH_CAP {
+            let Fired {
+                trigger_name,
+                tx,
+                depth,
+                run,
+            } = fired;
+            audit_fired(
+                &mut save.staged.borrow_mut().audit,
+                &trigger_name,
+                tx,
+                depth,
+            )?;
+            if depth > CASCADE_DEPTH_CAP {
                 return Err(Error::TriggerCascadeDepthExceeded {
-                    trigger_name: context.trigger_name,
-                    depth: context.depth,
+                    trigger_name,
+                    depth,
                 });
             }
-            let callback = open.triggers.callback(&context.trigger_name)?;
-            running(open, Some(context.trigger_name.clone()), false);
             let mark = save.staged.borrow().changes.mark();
-            catch_unwind(AssertUnwindSafe(|| callback(save, &context))).or_else(|payload| {
-                let text = crate::system::panic_text(&*payload);
-                // The engine's copy is charged to the write's firings, before it is made.
-                let bytes = "panic: ".len() + text.len();
-                save.staged.borrow_mut().audit.1.grow(bytes as u64)?;
-                Err(Error::TriggerCallbackFailed {
-                    trigger_name: context.trigger_name,
-                    reason: format!("panic: {text}"),
-                })
-            })??;
+            match run {
+                FiredRun::Code {
+                    table,
+                    event,
+                    row_values,
+                } => run_code(
+                    open,
+                    save,
+                    TriggerContext {
+                        trigger_name,
+                        table,
+                        event,
+                        tx,
+                        depth,
+                        row_values,
+                    },
+                )?,
+                FiredRun::Function { function, params } => {
+                    running(open, Some(trigger_name.clone()), false);
+                    run_function(save, trigger_name, function, &params)?;
+                }
+            }
             (open.cancels(0) == begun)
                 .then_some(())
                 .ok_or(Error::QueryCanceled {
@@ -300,10 +371,140 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
             let last = staged.audit.0.0.last_mut().expect("this firing's entry");
             last.2 = u32::try_from(written).unwrap_or(u32::MAX);
             let rows = staged.changes.rows_changed_since(mark);
-            dispatch.enqueue(staged, rows, context.depth + 1)?;
+            dispatch.enqueue(staged, rows, depth + 1)?;
         }
         Ok(())
     })
+}
+
+/// Runs the program's code for one row; a panic of it refuses the write.
+fn run_code(open: &Open, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
+    let callback = open.triggers.callback(&context.trigger_name)?;
+    running(open, Some(context.trigger_name.clone()), false);
+    catch_unwind(AssertUnwindSafe(|| callback(save, &context))).or_else(|payload| {
+        let text = crate::system::panic_text(&*payload);
+        // The engine's copy is charged to the write's firings, before it is made.
+        let bytes = "panic: ".len() + text.len();
+        save.staged.borrow_mut().audit.1.grow(bytes as u64)?;
+        Err(Error::TriggerCallbackFailed {
+            trigger_name: context.trigger_name,
+            reason: format!("panic: {text}"),
+        })
+    })?
+}
+
+/// Runs the catalog's plan of `function` for one row, borrowed from the catalog, with the
+/// function's text charged as any statement's text is.
+fn run_function(
+    save: &InSave<'_>,
+    trigger_name: String,
+    function: String,
+    params: &HashMap<String, Value>,
+) -> Result<()> {
+    let catalog = Arc::clone(&save.staged.borrow().catalog);
+    let found = catalog
+        .function(&function)
+        .expect("a trigger's function is declared");
+    let text = &found.declared.text;
+    let parsing = crate::sql::charge(text, &save.staged.borrow().quota)?;
+    let ran = save.run_planned(&found.plan, (text, parsing, None), params);
+    ran.map(drop)
+        .map_err(|error| match error.is_engine_error() {
+            true => error,
+            false => Error::TriggerFunctionFailed {
+                trigger_name,
+                function_name: function,
+                error: Box::new(error),
+            },
+        })
+}
+
+/// The values of `columns` of a firing row, each under its name as `name` gives it, charged to
+/// `held` with what reading a value stored outside the row takes.
+fn row_values(
+    columns: impl Iterator<Item = (usize, String)>,
+    (values, left): StagedValues<'_>,
+    staged: &Staged,
+    held: &mut Lease,
+) -> Result<HashMap<String, Value>> {
+    let mut row = HashMap::new();
+    for (at, name) in columns {
+        let value = match left.iter().find(|(slot, _)| *slot == at) {
+            Some((_, beside)) => staged.changes.load(beside, held)?,
+            None => values[at].clone(),
+        };
+        row.insert(name, value);
+    }
+    Ok(row)
+}
+
+/// What one trigger runs for a row of `table`. The memory for the trigger's names and the row's
+/// values is charged first, and only then are they copied; the lease is returned with them. A
+/// function gets only the columns it reads.
+fn fired(
+    trigger: &crate::types::TriggerDecl,
+    table: &Table,
+    row: StagedValues<'_>,
+    staged: &Staged,
+    (event, depth): (TriggerEvent, u32),
+) -> Result<(Fired, Lease)> {
+    let reads = match &trigger.runs {
+        TriggerRuns::Function(function) => {
+            let found = staged.catalog.function(function);
+            Some(&found.expect("a trigger's function").reads)
+        }
+        _ => None,
+    };
+    // Each column handed on, borrowed: its place in the row, the table a function names it
+    // with, and its name. Walked once to charge, and once more to make the names.
+    let columns = |each: &mut dyn FnMut(usize, Option<&str>, &str)| -> Result<()> {
+        match reads {
+            Some(RowRead::Columns { table: of, columns }) => {
+                for column in columns {
+                    each(table.column(column)?, Some(of), column);
+                }
+            }
+            Some(RowRead::Nothing) => {}
+            None => {
+                for (at, column) in table.meta.columns.iter().enumerate() {
+                    each(at, None, &column.name);
+                }
+            }
+        }
+        Ok(())
+    };
+    let mut bytes = (trigger.name.len() + trigger.table.len()) as u64;
+    columns(&mut |at, of, name| {
+        let named = of.map_or(0, |of| of.len() + 1) + name.len() + 128;
+        bytes += named as u64 + row.0.get(at).map_or(0, heap_bytes);
+    })?;
+    let mut held = staged.quota.lease(bytes, "trigger row context")?;
+    let mut named = Vec::new();
+    columns(&mut |at, of, name| {
+        named.push((
+            at,
+            of.map_or_else(|| name.to_owned(), |of| format!("{of}.{name}")),
+        ));
+    })?;
+    let values = row_values(named.into_iter(), row, staged, &mut held)?;
+    let run = match &trigger.runs {
+        TriggerRuns::Function(function) => FiredRun::Function {
+            function: function.clone(),
+            params: values,
+        },
+        _ => FiredRun::Code {
+            table: trigger.table.clone(),
+            event,
+            row_values: values,
+        },
+    };
+    let fired = Fired {
+        trigger_name: trigger.name.clone(),
+        tx: staged.number,
+        depth,
+        run,
+    };
+    Ok((fired, held))
 }
 
 pub(crate) fn running(open: &Open, name: Option<String>, schedule: bool) {
@@ -347,7 +548,7 @@ impl Dispatch {
         depth: u32,
     ) -> Result<()> {
         let noted = depth == 1 && self.through.is_some();
-        for (table_id, key, (values, left), event) in rows {
+        for (table_id, key, row, event) in rows {
             let Some(table) = staged.catalog.by_id(table_id) else {
                 continue;
             };
@@ -373,44 +574,13 @@ impl Dispatch {
                         continue;
                     }
                 }
-                let mut row_held = staged.quota.lease(
-                    (trigger.name.len()
-                        + trigger.table.len()
-                        + table
-                            .meta
-                            .columns
-                            .iter()
-                            .map(|c| c.name.len() + 128)
-                            .sum::<usize>()) as u64
-                        + values.iter().map(heap_bytes).sum::<u64>(),
-                    "trigger row context",
-                )?;
-                let mut row_values = HashMap::with_capacity(table.meta.columns.len());
-                for (at, column) in table.meta.columns.iter().enumerate() {
-                    let value = if let Some((_, beside)) = left.iter().find(|(slot, _)| *slot == at)
-                    {
-                        staged.changes.load(beside, &mut row_held)?
-                    } else {
-                        values[at].clone()
-                    };
-                    row_values.insert(column.name.clone(), value);
-                }
+                let fired = fired(trigger, table, row, staged, (event, depth))?;
                 let queue = match depth {
                     1 => &mut self.initial,
                     _ => &mut self.pending,
                 };
                 self.held.room(queue, usize::MAX)?;
-                queue.push_back((
-                    TriggerContext {
-                        trigger_name: trigger.name.clone(),
-                        table: trigger.table.clone(),
-                        event,
-                        tx: staged.number,
-                        depth,
-                        row_values,
-                    },
-                    row_held,
-                ));
+                queue.push_back(fired);
             }
         }
         Ok(())

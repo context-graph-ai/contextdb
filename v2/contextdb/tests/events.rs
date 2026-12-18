@@ -1328,6 +1328,11 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
         .expect("a notice");
     db.run_maintenance_cycle().expect("a maintenance cycle");
     assert!(as_host.lock().unwrap().is_empty());
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        [Value::Int64(1)],
+        "reconnecting as the host replaced agent a's callback"
+    );
 }
 
 #[test]
