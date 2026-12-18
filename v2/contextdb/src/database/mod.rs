@@ -270,8 +270,8 @@ impl Database {
     /// and [`crate::Error::OpenCancelled`] when the caller cancels that wait.
     /// [`crate::Error::DatabaseOpenInThisProcess`] when this process already writes the store
     /// and the open gives neither a deadline nor a cancel: use `clone()` for a second handle.
-    /// [`crate::Error::CallbackMissing`] when a stored trigger or schedule has no code in the
-    /// open's options.
+    /// Returns [`crate::Error::CallbackMissing`] if a stored Rust trigger
+    /// or TX schedule needs code. SQL functions need no host registration.
     /// [`crate::Error::StoreIo`] when
     /// the folder or a file in it cannot be created, read or written, and
     /// [`crate::Error::StoreCorrupted`] when stored data fails its check.
@@ -708,18 +708,16 @@ impl<A> Database<A> {
         row_versions(&view, &catalog, reader, &open.quota, (table, key, n))
     }
 
-    /// Lists committed declarations without reading row or change history.
-    ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
-    ///
-    /// Metadata and audit reads use the reader quota and bounds.
-    ///
-    /// # Errors
-    ///
-    /// Reader memory and limit refusals, and the control refusals above.
+    /// Lists committed triggers, event types, sinks and routes in name order
+    /// for administrators. A call on the firing thread returns CallbackReentry.
+    /// Includes function and schedule names used by these declarations.
+    /// No function body, schedule cursor or row history is returned.
+    /// A narrowed handle receives [`crate::Error::AdminRequired`] for
+    /// `declared_events` before any names are copied.
     pub fn declared_events(&self) -> Result<crate::Owned<crate::types::DeclaredEvents>> {
         use sql::ast::NamedDeclaration::*;
         let open = self.opened()?;
+        query::admin(&self.inner.reader, Some("declared_events"))?;
         let newest = locked(&open.newest);
         let held = newest.catalog.answering(&open.quota, 1)?;
         let mut answer = crate::types::DeclaredEvents::default();
@@ -754,12 +752,16 @@ impl<A> Database<A> {
     /// [`crate::Error::StoreIo`] or [`crate::Error::StoreCorrupted`] when the store cannot be
     /// read or written.
     ///
-    /// Trigger dispatch precedes final constraint validation. It can return
-    /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed` or an error returned by the
-    /// trigger's code; `CREATE TRIGGER ... WHEN DELETE` returns `TriggerEventUnsupported`, and
-    /// a `CREATE TRIGGER` or `CREATE SCHEDULE` whose code the open was not given returns
-    /// `CallbackMissing`. Control use on the firing thread returns `CallbackReentry`; SQL
-    /// through the [`crate::InSave`] the code is handed runs in its firing transaction.
+    /// Triggers run before final constraint validation. DELETE supplies
+    /// the removed row. A trigger may refuse the write with
+    /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`,
+    /// `TriggerFunctionFailed` or its own error. Missing Rust code for
+    /// CREATE TRIGGER or a TX schedule gives `CallbackMissing`. Control
+    /// calls on the firing thread can return `CallbackReentry`. SQL through
+    /// [`crate::InSave`] belongs to the firing transaction. A later SQL
+    /// sink failure leaves this commit intact. RAISE returns Raised directly
+    /// or as the cause of TriggerFunctionFailed. SHOW SINKS reports saved
+    /// function refusals. Maintenance returns engine and registration errors.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let open = self.opened()?;
         let generation = open.cancelled.load(Relaxed);
@@ -771,6 +773,7 @@ impl<A> Database<A> {
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
                 open.admit_statement(&plan, &self.inner.reader)?;
                 if matches!(plan.effect(), Effect::Declares) {
+                    crate::schema::check_statement_dependencies(&plan, &open.newest()?.1)?;
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
@@ -1201,9 +1204,10 @@ impl Database {
     pub fn event_bus_status(&self) -> Result<crate::Owned<EventBusStatus>> {
         let open = self.opened()?;
         let (view, catalog) = open.newest()?;
-        let paused = open.triggers.without_code;
-        open.deliveries
-            .status(&view, &catalog, &open.quota, (true, paused))
+        let mode = crate::events::StatusMode::Live {
+            opened_without_code: open.triggers.without_code,
+        };
+        open.deliveries.status(&view, &catalog, &open.quota, mode)
     }
     /// Confirmed outcomes and committed pending depth.
     pub fn sink_metrics(&self, sink: &str) -> Result<SinkMetrics> {

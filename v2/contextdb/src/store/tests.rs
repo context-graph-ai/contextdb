@@ -1831,6 +1831,7 @@ fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record_bytes() {
         (10, "row.insert"),
         (11, "row.update"),
         (12, "row.delete"),
+        (20, "schedule.due"),
     ];
     assert_eq!(types, expected);
     for event_type in EventType::ALL {

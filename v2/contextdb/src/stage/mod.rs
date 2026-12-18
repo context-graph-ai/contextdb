@@ -439,7 +439,7 @@ impl<'a> Rules<'a> {
                     continue;
                 }
             }
-            changes.operation = Some(types::TriggerEvent::Insert);
+            changes.operation = Some(types::RowOperation::Insert);
             self.put(changes, partitions, visible, (None, None), row, Vec::new())?;
             stored += 1;
         }
@@ -465,7 +465,7 @@ impl<'a> Rules<'a> {
         partitions: &mut Tally,
         visible: &mut Visible,
     ) -> Result<u64> {
-        changes.operation = Some(types::TriggerEvent::Update);
+        changes.operation = Some(types::RowOperation::Update);
         let (table, given) = (self.table, self.given);
         let assigned: Vec<usize> = set.iter().map(|&(at, _)| at).collect();
         let mut needed = vec![false; table.meta.columns.len()];
@@ -631,7 +631,8 @@ impl<'a> Rules<'a> {
         partitions: &mut Tally,
         visible: &mut Visible,
     ) -> Result<(u64, u64)> {
-        changes.operation = None;
+        // Expiry removes rows by key; only a DELETE statement fires DELETE triggers.
+        changes.operation = keys.is_none().then_some(types::RowOperation::Delete);
         let (table, given) = (self.table, self.given);
         // A removed row's values are read only to find its index entries and its counts.
         let needed = self.removal_columns();
@@ -858,7 +859,7 @@ impl<'a> Rules<'a> {
             Some((old, _)) if new_key => {
                 changes.operation = None;
                 changes.delete_row(table.id, old)?;
-                changes.operation = Some(types::TriggerEvent::Update);
+                changes.operation = Some(types::RowOperation::Update);
                 Some(key.clone())
             }
             _ => None,

@@ -67,11 +67,11 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         assert!(matches!(denied, Error::AdminRequired { .. }));
         drop(narrowed);
         run(&db, &ddl);
-        // The status lists the schedule, and says it is not paused.
+        // The status lists the schedule, and says its code runs it.
         let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
         let listed = &status["schedules"][0];
         assert_eq!(listed["name"], "timer");
-        assert_eq!(listed["paused"], false);
+        assert_eq!(listed["state"], "running");
         db.run_maintenance_cycle().unwrap();
         assert_eq!(
             int(&db, "SELECT calls FROM ticks"),
@@ -162,7 +162,10 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         };
         let db = open_with(&folder, bare()).unwrap();
         let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
-        assert_eq!(status["schedules"][0]["paused"], true, "{policy}");
+        assert_eq!(
+            status["schedules"][0]["state"], "waiting_for_code",
+            "{policy}"
+        );
         db.run_maintenance_cycle().unwrap();
         assert_eq!(
             int(&db, "SELECT calls FROM ticks"),
@@ -209,4 +212,147 @@ fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {
         matches!(&error, Error::CallbackReentry { operation } if operation.contains("timer")),
         "a write behind a schedule's callback is refused as reentry, not after a wait, naming the schedule: {error:?}"
     );
+}
+
+#[test]
+fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
+    let folder = folder("schedule-due-ticks");
+    let now = Arc::new(AtomicU64::new(1_000));
+    let mut options = DatabaseOpenOptions::default();
+    options.clock = Some(Arc::new(At(now.clone())));
+    // Opened without code: an event schedule needs none, and still runs.
+    options.without_code();
+    let db = open_with(&folder, options).unwrap();
+    for sql in [
+        "CREATE SCHEDULE beat EVERY 60 SECONDS",
+        "CREATE EVENT TYPE beat_due WHEN SCHEDULE beat",
+        "CREATE EVENT TYPE also_due WHEN SCHEDULE beat",
+        "CREATE SINK pulse TYPE callback",
+        "CREATE ROUTE beat_to_pulse EVENT beat_due TO pulse",
+        "CREATE ROUTE also_to_pulse EVENT also_due TO pulse",
+        "CREATE TABLE beats (id INT PRIMARY KEY, n INT)",
+        "INSERT INTO beats VALUES (1, 0)",
+        "CREATE FUNCTION count_beat AS 'UPDATE beats SET n = n + 1'",
+        "CREATE SINK counter FUNCTION count_beat",
+        "CREATE ROUTE beat_to_counter EVENT beat_due TO counter",
+    ] {
+        run(&db, sql);
+    }
+    // The type, subject, principal and body of each saved tick.
+    let ticks = |db: &contextdb::Database| {
+        let saved = rows(db, "SHOW EVENTS WHERE type = 'schedule.due'");
+        saved
+            .into_iter()
+            .map(|row| row[3..].to_vec())
+            .collect::<Vec<_>>()
+    };
+    db.run_maintenance_cycle().unwrap();
+    assert!(ticks(&db).is_empty(), "not due yet");
+    // Three intervals pass: one tick, and the next due time is after now.
+    now.store(1_185, SeqCst);
+    let saving = db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        saving.work_remaining,
+        Some(true),
+        "the tick is owed to the counter"
+    );
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        int(&db, "SELECT n FROM beats"),
+        1,
+        "one tick, one SQL delivery"
+    );
+    let text = |t: &str| contextdb::Value::Text(t.into());
+    let body = contextdb::Value::Json(serde_json::json!({}));
+    let saved = vec![text("schedule.due"), text("beat"), text("system"), body];
+    assert_eq!(ticks(&db), [saved]);
+    let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
+    assert_eq!(status["schedules"][0]["state"], "running");
+    // A narrowed reader is not handed a tick; an administrator's sink is, once for each route.
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let into = heard.clone();
+    let narrowed = named(&db, agent("a"));
+    let text = |t: &str| contextdb::Value::Text(t.into());
+    assert_eq!(
+        rows(&db, "SHOW SCHEDULES"),
+        [[text("beat"), text("running")]]
+    );
+    let hidden = refusal(&narrowed, "SHOW SCHEDULES");
+    assert!(matches!(hidden, Error::AdminRequired { .. }), "{hidden:?}");
+    let connected = narrowed.connect_sink("pulse", None, move |event| {
+        into.lock()
+            .unwrap()
+            .push(format!("{} {:?}", event.route, event.payload));
+        Ok(())
+    });
+    if let Ok(connected) = connected {
+        db.run_maintenance_cycle().unwrap();
+        assert!(heard.lock().unwrap().is_empty());
+        drop(connected);
+    }
+    let into = heard.clone();
+    let _connected = db
+        .connect_sink("pulse", None, move |event| {
+            into.lock()
+                .unwrap()
+                .push(format!("{} {:?}", event.route, event.payload));
+            Ok(())
+        })
+        .unwrap();
+    db.run_maintenance_cycle().unwrap();
+    let due = r#"ScheduleDue { schedule: "beat" }"#;
+    let expected = [
+        format!("also_to_pulse {due}"),
+        format!("beat_to_pulse {due}"),
+    ];
+    assert_eq!(*heard.lock().unwrap(), expected);
+    // A TX schedule is named by no event type, and a used schedule is not dropped.
+    drop((_connected, narrowed));
+    close(db);
+    let mut options = DatabaseOpenOptions::default();
+    options.schedule("advance", |_| Ok(()));
+    let db = open_with(&folder, options).unwrap();
+    run(&db, "CREATE SCHEDULE tx_beat EVERY '1 minute' TX (advance)");
+    let refused = [
+        (
+            "CREATE EVENT TYPE tx_due WHEN SCHEDULE tx_beat",
+            "schedule 'tx_beat' runs TX and emits no schedule event",
+        ),
+        (
+            "CREATE EVENT TYPE no_due WHEN SCHEDULE nowhere",
+            "schedule 'nowhere' does not exist",
+        ),
+        (
+            "DROP SCHEDULE beat",
+            "schedule 'beat' is used by event type 'also_due'; replace the event type first",
+        ),
+        (
+            "CREATE SCHEDULE beat EVERY '1 minute' TX (advance)",
+            "schedule 'beat' runs TX and emits no schedule event",
+        ),
+        (
+            "CREATE ROUTE filtered EVENT beat_due TO pulse WHERE kind IN ('a')",
+            "route 'filtered' cannot filter a schedule by a row column",
+        ),
+        (
+            "CREATE FUNCTION reads_row AS 'UPDATE beats SET n = $beats.n'",
+            "",
+        ),
+        (
+            "CREATE SINK counter FUNCTION reads_row",
+            "route 'beat_to_counter' supplies a schedule to function 'reads_row', which reads a \
+             row of table 'beats'",
+        ),
+    ];
+    for (sql, reason) in refused {
+        if reason.is_empty() {
+            run(&db, sql);
+            continue;
+        }
+        let error = refusal(&db, sql);
+        assert!(
+            matches!(&error, Error::SchemaInvalid { reason: r } if r == reason),
+            "{sql}: {error:?}"
+        );
+    }
 }

@@ -17,7 +17,7 @@ struct Probe(
     Mutex<Vec<String>>,
 );
 impl DatabasePlugin for Probe {
-    fn pre_commit(&self, changes: &ChangeSet, _: CommitSource) -> Result<()> {
+    fn before_commit(&self, changes: &ChangeSet, _: CommitSource) -> Result<()> {
         assert!(!changes.is_empty());
         match *self.0.lock().unwrap() {
             "veto" => return Err(Error::PlanError("host veto".into())),
@@ -26,7 +26,7 @@ impl DatabasePlugin for Probe {
         }
         Ok(())
     }
-    fn post_commit(&self, _: &ChangeSet, _: CommitSource) {
+    fn after_commit(&self, _: &ChangeSet, _: CommitSource) {
         self.2.fetch_add(1, SeqCst);
     }
     fn commit_failed(&self, _: &ChangeSet, _: CommitSource, error: &Error) {
@@ -122,7 +122,7 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
 }
 struct Heard(Mutex<Vec<String>>);
 impl DatabasePlugin for Heard {
-    fn post_commit(&self, _: &ChangeSet, source: CommitSource) {
+    fn after_commit(&self, _: &ChangeSet, source: CommitSource) {
         self.0.lock().unwrap().push(format!("{source:?}"));
     }
     fn post_query(&self, _: &str, _: std::time::Duration, o: &contextdb::QueryOutcome) {

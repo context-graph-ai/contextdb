@@ -144,9 +144,9 @@ pub struct DatabaseOpenOptions {
 }
 
 impl DatabaseOpenOptions {
-    /// Names the code the trigger `name` runs. The open is refused with
-    /// [`crate::Error::CallbackMissing`] while a stored trigger has no code, and so is a
-    /// `CREATE TRIGGER` whose code was not given here. Code given again replaces the earlier.
+    /// Registers code for a Rust trigger, replacing earlier code with the same
+    /// name. Rust triggers on DELETE receive the removed row. Missing code
+    /// for a required registration gives [`crate::Error::CallbackMissing`].
     pub fn trigger<F>(&mut self, name: &str, code: F) -> &mut Self
     where
         F: Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync + 'static,
@@ -155,8 +155,8 @@ impl DatabaseOpenOptions {
         self
     }
 
-    /// Names the code that schedules declared with `TX (name)` run, as [`Self::trigger`] does
-    /// for a trigger.
+    /// Names the Rust code run by TX (name). A later registration replaces
+    /// an earlier one. `EVERY <n> SECONDS` needs no registration.
     pub fn schedule<F>(&mut self, name: &str, code: F) -> &mut Self
     where
         F: Fn(&InSave<'_>) -> Result<()> + Send + Sync + 'static,
@@ -200,12 +200,10 @@ impl DatabaseOpenOptions {
         self
     }
 
-    /// Opens without the store's code, for an administrative tool that does not own it, such
-    /// as `contextdb --write`. A stored trigger or schedule with no code does not refuse the
-    /// open. Schedules are paused: no due tick is run, advanced or marked missed. A write to a
-    /// table one of whose triggers has no code is refused when its statement is admitted, with
-    /// [`crate::Error::CallbackMissing`]. Other tables, `DROP TRIGGER` and `DROP SCHEDULE` work
-    /// as ever.
+    /// Opens for administration even when stored Rust code is missing.
+    /// TX schedules pause without consuming ticks. Event schedules, SQL
+    /// triggers and SQL sinks still run. A write to a table with an
+    /// unregistered Rust trigger fails with [`crate::Error::CallbackMissing`].
     pub fn without_code(&mut self) -> &mut Self {
         self.code.without = true;
         self

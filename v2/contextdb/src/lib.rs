@@ -44,13 +44,14 @@ pub use system::Clock;
 pub use types::event;
 pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
-    Error, EventTypeDecl, EventTypeTrigger, FormatRefusal, History, IndexDecl, IssuedSubject,
-    KeptCounts, MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl,
-    RouteWhereIn, ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkType, SortDirection,
-    StateMachine, StoreFormat, Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl,
-    TriggerEvent, TriggerRuns, TxId, Uuid, Value, VectorIndexRef, VectorOptions,
-    VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue, VectorSearchMode,
+    Error, EventTypeDecl, FormatRefusal, History, IndexDecl, IssuedSubject, KeptCounts,
+    MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn,
+    ScopeLabel, SinkDecl, SinkError, SinkEvent, SortDirection, StateMachine, StoreFormat, Subject,
+    SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId, Uuid, Value, VectorIndexRef,
+    VectorOptions, VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue, VectorSearchMode,
 };
+/// Event sources, row operations, host deliveries, trigger/sink types and schedule state.
+pub use types::{EventSource, RowOperation, ScheduleState, SinkPayload, SinkType, TriggerType};
 
 /// The JSON package whose `Value` a [`Value::Json`] holds, so a host needs no copy of its own.
 pub use serde_json;

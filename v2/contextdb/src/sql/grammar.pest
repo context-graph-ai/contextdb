@@ -6,6 +6,8 @@ block_comment = _{ "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
 statement = { SOI ~ stmt ~ ";"? ~ EOI }
 // Several statements with `;` between them, as a definition or a function's text holds them.
 statements = { SOI ~ ";"* ~ (stmt ~ (";"+ ~ stmt)*)? ~ ";"* ~ EOI }
+// The statements before the one a syntax error is in, each with the `;` after it.
+diagnostic_prefix = { SOI ~ ";"* ~ (stmt ~ ";"+)* }
 stmt = _{
     stored_procedure
     | create_table_stmt
@@ -415,15 +417,25 @@ create_trigger_stmt = {
 after_events = { ^"AFTER" ~ event_trigger ~ (^"OR" ~ event_trigger)* }
 including_sync_clause = { ^"INCLUDING" ~ ^"SYNC" }
 drop_trigger_stmt = { ^"DROP" ~ ^"TRIGGER" ~ if_exists? ~ identifier ~ on_table? }
-create_event_type_stmt = { ^"CREATE" ~ ^"EVENT" ~ ^"TYPE" ~ identifier ~ ^"WHEN" ~ event_trigger ~ ^"ON" ~ identifier }
+// A row change on a table, or the ticks of a schedule. `SCHEDULE` is its own branch, so a
+// table named `schedule` still reads after `ON`.
+create_event_type_stmt = {
+    ^"CREATE" ~ ^"EVENT" ~ ^"TYPE" ~ identifier ~ ^"WHEN" ~ (schedule_source | event_trigger ~ ^"ON" ~ identifier)
+}
+schedule_source = { ^"SCHEDULE" ~ identifier }
 event_trigger = { ^"INSERT" | ^"UPDATE" | ^"DELETE" }
-create_sink_stmt = { ^"CREATE" ~ ^"SINK" ~ identifier ~ (^"TYPE" ~ sink_type)? ~ sink_url_clause? }
-sink_type = { ^"webhook" | ^"callback" }
-sink_url_clause = { ^"URL" ~ string }
+// With no kind, the sink calls the host's Rust code.
+create_sink_stmt = { ^"CREATE" ~ ^"SINK" ~ identifier ~ (^"TYPE" ~ ^"callback" | sink_function)? }
+sink_function = { ^"FUNCTION" ~ identifier }
 create_route_stmt = { ^"CREATE" ~ ^"ROUTE" ~ identifier ~ ^"EVENT" ~ identifier ~ ^"TO" ~ identifier ~ route_where_clause? }
 route_where_clause = { ^"WHERE" ~ identifier ~ ^"IN" ~ labels }
 drop_route_stmt = { ^"DROP" ~ ^"ROUTE" ~ if_exists? ~ identifier }
-create_schedule_stmt = { ^"CREATE" ~ ^"SCHEDULE" ~ identifier ~ ^"EVERY" ~ string ~ ^"TX" ~ "(" ~ identifier ~ ")" ~ missed_tick_clause? }
+// Whole seconds save a `schedule.due` tick; a quoted interval runs the Rust code named in TX.
+create_schedule_stmt = {
+    ^"CREATE" ~ ^"SCHEDULE" ~ identifier ~ ^"EVERY"
+    ~ (schedule_seconds | string ~ ^"TX" ~ "(" ~ identifier ~ ")" ~ missed_tick_clause?)
+}
+schedule_seconds = { integer ~ ^"SECONDS" }
 missed_tick_clause = { ^"MISSED_TICK_POLICY" ~ string ~ (^"WITHIN" ~ integer ~ ^"SECONDS")? }
 drop_schedule_stmt = { ^"DROP" ~ ^"SCHEDULE" ~ if_exists? ~ identifier }
 create_function_stmt = { ^"CREATE" ~ or_replace? ~ ^"FUNCTION" ~ identifier ~ function_arguments? ~ ^"AS" ~ string }

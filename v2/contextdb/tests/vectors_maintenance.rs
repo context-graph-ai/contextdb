@@ -688,11 +688,11 @@ fn faulty(
     (clock, calls, options)
 }
 
-/// A host plug-in whose `pre_commit` panics at the commit that brings `0` from 1 to 0, counting
+/// A host plug-in whose `before_commit` panics at the commit that brings `0` from 1 to 0, counting
 /// none on the thread `skip`, and tells `fired` first.
 struct Failing(AtomicU64, Option<std::thread::ThreadId>, mpsc::Sender<()>);
 impl contextdb::DatabasePlugin for Failing {
-    fn pre_commit(
+    fn before_commit(
         &self,
         _: &contextdb::ChangeSet,
         _: contextdb::CommitSource,

@@ -880,7 +880,7 @@ mod at_the_cap {
         meet: std::sync::Barrier,
     }
     impl contextdb::DatabasePlugin for Paused {
-        fn post_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
             if self.armed.swap(false, Ordering::SeqCst) {
                 self.meet.wait();
                 self.meet.wait();

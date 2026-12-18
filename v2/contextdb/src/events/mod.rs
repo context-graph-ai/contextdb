@@ -11,6 +11,8 @@ mod summary;
 pub(crate) use delivery::{ConnectedSink, Deliveries};
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
 pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
+/// Stages a due schedule in the commit that advances its clock.
+pub(crate) use rows::save_schedule_due;
 pub(crate) use rows::{SavedRows, save_rows};
 pub(crate) use select::triggers_on;
 pub use summary::CommitEvent;
@@ -38,16 +40,21 @@ pub struct SinkMetrics {
     pub retried: u64,
     pub uncertain: u64,
     pub permanent_failures: u64,
-    /// The deliveries this open's passes looked at for the sink while its code was connected.
-    pub examined: u64,
+    /// Matching log entries visited by this sink's scans during this open.
+    /// Each scan counts an entry once. Retrying a pending route adds nothing.
+    pub entries_examined: u64,
     pub window_refusals: u64,
     pub window_refused: bool,
 }
+/// A name a route can use and the row change or tick it selects.
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct EventTypeStatus {
+    /// The name used in CREATE ROUTE.
     pub name: String,
-    pub trigger: String,
-    pub table: String,
+    /// The row operation and table, or the schedule that emits ticks.
+    #[serde(flatten)]
+    pub source: crate::types::EventSource,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SinkStatus {
@@ -62,13 +69,18 @@ pub struct RouteStatus {
     pub event_type: String,
     pub sink: String,
 }
+/// What the reporting writer can run for this schedule.
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct ScheduleStatus {
+    /// The schedule name, which can differ from the callback name.
     pub name: String,
-    /// True when the writer was opened without code: no due tick is run, advanced or marked
-    /// missed until the program that owns the store's code opens it.
-    pub paused: bool,
+    /// Whether this writer can run it. Offline readers report Unknown.
+    pub state: crate::types::ScheduleState,
 }
+
+/// Where status comes from, shared with `SHOW SCHEDULES`.
+pub(crate) use crate::types::StatusMode;
 /// One committed snapshot of declared events, sinks and routes.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EventBusStatus {
@@ -82,14 +94,22 @@ pub struct EventBusStatus {
     pub schedules: Vec<ScheduleStatus>,
 }
 impl EventBusStatus {
-    /// The bytes of text it carries, which a result's size counts.
+    /// Counts the text of every reported declaration against the reader's limit.
     pub(crate) fn text_bytes(&self) -> usize {
-        let types = (self.event_types.iter()).flat_map(|e| [&e.name, &e.trigger, &e.table]);
-        let sinks = (self.sinks.iter()).flat_map(|s| [&s.name, &s.sink_type]);
-        let routes = (self.routes.iter()).flat_map(|r| [&r.name, &r.event_type, &r.sink]);
-        let schedules = self.schedules.iter().map(|s| &s.name);
-        let all = types.chain(sinks).chain(routes).chain(schedules);
-        all.map(String::len).sum()
+        use crate::types::EventSource::{Row, Schedule};
+        let types = self.event_types.iter().map(|e| {
+            e.name.len()
+                + match &e.source {
+                    Row { table, operation } => {
+                        "row".len() + table.len() + operation.as_str().len()
+                    }
+                    Schedule { schedule } => "schedule".len() + schedule.len(),
+                }
+        });
+        let sinks = (self.sinks.iter()).map(|s| s.name.len() + s.sink_type.len());
+        let routes = (self.routes.iter()).map(|r| r.name.len() + r.event_type.len() + r.sink.len());
+        let schedules = (self.schedules.iter()).map(|s| s.name.len() + s.state.as_str().len());
+        types.chain(sinks).chain(routes).chain(schedules).sum()
     }
 }
 

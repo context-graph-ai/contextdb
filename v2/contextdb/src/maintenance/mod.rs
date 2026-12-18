@@ -19,12 +19,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use crate::commit::CommitKind::{Bookkeeping, Engine};
+use crate::commit::CommitKind::{Bookkeeping, Engine, ScheduleDue};
 use crate::commit::{Open, running};
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{Read, VectorNumber};
 use crate::system::locked;
-use crate::types::{Error, Kind, Result};
+use crate::types::{Error, Kind, Result, ScheduleKind};
 use crate::vector;
 
 pub(crate) type Expiry = std::collections::BTreeMap<crate::store::IndexId, crate::store::Key>;
@@ -65,7 +65,12 @@ pub(crate) fn cycle(
     }));
     let result = result.unwrap_or_else(|panic| Err(crate::system::panicked(&*panic)));
     match &result {
-        Ok(again) => report.work_remaining = Some(*again || report.compaction_waiting_on.is_some()),
+        Ok(again) => {
+            // A delivery held by another pass, a PURGE or a seek is work left, though this cycle
+            // does not wait for it.
+            let busy = report.work_remaining == Some(true);
+            report.work_remaining = Some(*again || busy || report.compaction_waiting_on.is_some());
+        }
         Err(error) => report.failure = Some(error.to_string()),
     }
     publish(open, report.clone());
@@ -109,10 +114,18 @@ fn stages(
             statement_timeout: false,
         }),
     };
-    let delivery = deliver(open)?;
-    let (mut changed, more_delivery) = (delivery.progressed, delivery.call_limit_reached);
-    report.delivered = Some(delivery.delivered);
+    let delivery = deliver(open, report)?;
+    let mut changed = delivery.progressed;
     changed |= run_schedules(open)?;
+    let more_delivery = match delivery.has_more_deliveries(open)? {
+        Some(more) => more,
+        None => {
+            report.work_remaining = Some(true);
+            false
+        }
+    };
+    let delivery_deferred = delivery.deferred;
+    drop(delivery);
     // Rows removed in this cycle are gone before its vector steps, which build for what stays.
     let more_removal = remove::run(open, state, report, &check)?;
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
@@ -250,7 +263,7 @@ fn stages(
         stalled_partitions: Some(stalled),
     };
     let deferred = report.deferred.unwrap_or(0);
-    report.deferred = Some(deferred + delivery.deferred);
+    report.deferred = Some(deferred + delivery_deferred);
     // Recovery leaves vector work and compaction for the following cycle, even
     // when this step classified the final page; delivery and removal still run.
     Ok(recovery.is_some() || changed && (runnable || more_compaction))
@@ -481,13 +494,11 @@ pub(crate) fn export(
     })
 }
 
-/// Step two of the same cycle; the commit lock serializes both timer and caller drives. A store
-/// opened without code runs none: its due ticks wait for the program that owns the code.
+/// Runs due schedules against one clock sample. Reports committed progress.
+/// TX schedules pause on an open without code. An event schedule saves its
+/// tick and next due time together even when no route matches.
 pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
     use crate::types::MissedTickPolicy::*;
-    if open.triggers.without_code {
-        return Ok(false);
-    }
     let Some(_running) = crate::system::try_locked(&open.triggers.running) else {
         return Ok(false);
     };
@@ -514,20 +525,56 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             else {
                 break;
             };
-            held.grow(schedule.callback.len() as u64)?;
             let every = schedule.every_ms;
-            let catching = schedule.missed_tick_policy == CatchUp;
+            // Every tick due by now; the next due time is the first one after now.
             let ticks = (now - due) / every + 1;
+            let after = |advance: u64| {
+                every
+                    .checked_mul(advance)
+                    .and_then(|step| due.checked_add(step))
+                    .ok_or_else(|| {
+                        Error::PlanError(format!(
+                            "schedule '{name}' has no representable next due time"
+                        ))
+                    })
+            };
+            let ScheduleKind::Callback {
+                name: code,
+                missed_tick_policy,
+                catch_up_within_seconds,
+            } = &schedule.kind
+            else {
+                // An event schedule saves one tick for every interval elapsed.
+                let saved = after(ticks).and_then(|next| {
+                    let mut catalog = staged.catalog.next(&staged.quota)?;
+                    catalog.advance_schedule(name, next, staged.work().changes)?;
+                    *staged.work().catalog = Arc::new(catalog);
+                    staged.commit(ScheduleDue { schedule: name })
+                });
+                match saved {
+                    Ok(()) => changed = true,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        break;
+                    }
+                }
+                continue;
+            };
+            if open.triggers.without_code {
+                break;
+            }
+            held.grow(code.len() as u64)?;
+            let catching = *missed_tick_policy == CatchUp;
             let mut first = 0;
             if catching {
-                let window = u64::from(schedule.catch_up_within_seconds.unwrap_or(0)) * 1000;
+                let window = u64::from(catch_up_within_seconds.unwrap_or(0)) * 1000;
                 let cutoff = now.saturating_sub(window);
                 first = cutoff.saturating_sub(due).div_ceil(every).min(ticks);
             }
             let advance = (if catching { first + 1 } else { ticks }).min(ticks);
-            let next = due.saturating_add(every.saturating_mul(advance));
-            let missed = schedule.missed_tick_policy == FailLoud && ticks > 1;
-            let callback = open.triggers.schedule(schedule)?;
+            let next = after(advance)?;
+            let missed = *missed_tick_policy == FailLoud && ticks > 1;
+            let callback = open.triggers.schedule_code(name, code)?;
             let mut catalog = staged.catalog.next(&staged.quota)?;
             catalog.advance_schedule(name, next, staged.work().changes)?;
             *staged.work().catalog = Arc::new(catalog);

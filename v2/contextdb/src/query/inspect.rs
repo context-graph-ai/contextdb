@@ -134,6 +134,7 @@ pub(crate) struct Source<'a> {
     limits: Option<&'a super::ReadLimits>,
     verify: Option<super::Verify>,
     connected: Option<super::Connected<'a>>,
+    status_mode: crate::types::StatusMode,
 }
 pub(crate) type Push<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
 type Fill = fn(&Show, &mut Source<'_>, &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()>;
@@ -149,6 +150,7 @@ const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str
         Report::Events => (&crate::sql::plan::EVENT_FIELDS, events),
         Report::Sinks => (&crate::sql::plan::SINK_FIELDS, sinks),
         Report::Functions => (&crate::sql::plan::FUNCTION_FIELDS, functions),
+        Report::Schedules => (&crate::sql::plan::SCHEDULE_FIELDS, schedules),
     }
 }
 
@@ -163,7 +165,11 @@ pub(super) fn show(
         u64,
     ),
     allowed: Option<&BTreeSet<String>>,
-    (verify, connected): (Option<super::Verify>, Option<super::Connected<'_>>),
+    (verify, connected, status_mode): (
+        Option<super::Verify>,
+        Option<super::Connected<'_>>,
+        crate::types::StatusMode,
+    ),
     (reader, params, now): (&Reader, &HashMap<String, Value>, i64),
 ) -> Result<Option<QueryResult>> {
     // The partitions read are held until their rows are made.
@@ -272,6 +278,7 @@ pub(super) fn show(
                     .map(|work| work.limits),
                 verify,
                 connected,
+                status_mode,
                 wait: match figures.map(|figures| figures.maintenance) {
                     Some(Maintenance::Engine) => "wait for the engine's cycle",
                     Some(_) => "run a maintenance cycle",
@@ -295,7 +302,7 @@ pub(super) fn show(
 }
 
 /// One row for each declared sink, by name: whether its code is connected, where it is in the
-/// saved events, and what it is owed. A webhook's URL is not shown.
+/// saved events, and what it is owed. A function sink reads as not connected.
 fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
@@ -310,9 +317,14 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
             Ok(false)
         })?;
         let id = |id: crate::types::event::EventId| text(&id.to_string());
-        let connected = from.connected.map(|connected| connected(&sink.name));
+        // A function sink has no host connection; it reads false whenever a writer is known.
+        let function = sink.sink_type.function().is_some();
+        let connected = from
+            .connected
+            .map(|connected| !function && connected(&sink.name));
         push(vec![
             text(&sink.name),
+            text(sink.sink_type.as_str()),
             connected.map_or(Value::Null, Value::Bool),
             position.map_or(Value::Null, |position| id(position.next)),
             exact(position.map_or(0, |position| position.waiting)),
@@ -323,6 +335,21 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
                 .map_or(Value::Null, |failure| text(failure.as_str())),
             (position.and_then(|position| position.missed_before)).map_or(Value::Null, id),
         ])?;
+    }
+    Ok(())
+}
+
+/// One row for each schedule, by name: its name and whether the writer can run it.
+fn schedules(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+    for (declared, _) in from.catalog.named_values() {
+        if let crate::sql::ast::NamedDeclaration::Schedule(schedule) = declared {
+            let state = from.status_mode.schedule_state(&schedule.kind).as_str();
+            let bytes = (schedule.name.len() + state.len()) as u64;
+            let making = from.quota.lease(bytes + super::row_overhead(2), "query")?;
+            let row = vec![text(&schedule.name), text(state)];
+            drop(making);
+            push(row)?;
+        }
     }
     Ok(())
 }
@@ -675,16 +702,10 @@ pub(crate) fn explain(
     Ok(crate::Owned::charged(text, held))
 }
 
-/// Checks `function` against `catalog`, the catalog as its declaration would leave it, as
-/// EXPLAIN checks a statement, reading no row. Each `$table.column` is bound to NULL for the
-/// check, and a `LIMIT` or `OFFSET` written as one, in any SELECT of the statement, is bound to
-/// 0, so the check never refuses a
-/// placeholder for the value it will have when the trigger fires. Refuses the name of a
-/// function built into the engine, in any letter case (`SchemaInvalid`); a table
-/// (`TableNotFound`) or a column (`ColumnNotFound`) the catalog does not hold; anything else the
-/// check of a statement refuses. Whether a row's value fits its column is not checked here: a
-/// value that does not fit refuses the write when the trigger fires. Holds its memory under
-/// `quota` and lets it go when it returns.
+/// Checks a function's plan without running it. Refuses built-in names and
+/// resolves statement references. RAISE is checked without raising its message.
+/// Bind unknown row values as NULL, or zero for LIMIT and OFFSET. Check
+/// actual values when the trigger or sink runs the plan.
 pub(crate) fn check_function(
     function: &Function,
     catalog: &Catalog,
@@ -692,9 +713,8 @@ pub(crate) fn check_function(
     quota: &Quota,
 ) -> Result<()> {
     let name = &function.declared.name;
-    let built_in = crate::sql::AGGREGATES
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(name));
+    let built_in =
+        (crate::sql::AGGREGATES.iter().chain(&["raise"])).any(|a| a.eq_ignore_ascii_case(name));
     if built_in || super::expression::scalar(name).is_some() {
         return Err(Error::SchemaInvalid {
             reason: format!("'{name}' is a function built into the engine"),

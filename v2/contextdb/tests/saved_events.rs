@@ -139,76 +139,77 @@ fn a_setting_event_shows_a_ratio_as_its_fraction_and_default_and_unlimited_by_na
 }
 
 #[test]
-fn a_webhook_sink_url_is_redacted_in_saved_events_and_exports() {
-    let source = support::folder("webhook-url-redacted");
-    let around = support::folder("webhook-url-redacted-export");
-    let exported = around.join("copy");
-    let db = support::open(&source);
-    let secret = "super-secret-webhook-token-991";
-    support::run(
-        &db,
-        &format!(
-            "CREATE SINK alerts TYPE WEBHOOK   URL 'https://hooks.example.test/in?token={secret}'"
+fn a_refused_sink_clause_is_neither_repeated_nor_saved() {
+    let folder = support::folder("sink-clause-refused");
+    let db = support::open(&folder);
+    let saved = format!("{:?}", support::run(&db, SAVED).rows());
+    let sink = ": invalid CREATE SINK clause";
+    // A URL or a quoted function in any CREATE SINK is refused at its place, and never shown.
+    // One statement alone stops at the `;` after a first one, a definition reads on.
+    for (sql, line, (column, read_on), tail) in [
+        (
+            "CREATE SINK a TYPE webhook URL 'https://x.test/?secret'",
+            1,
+            (15, 15),
+            sink,
         ),
-    );
-    support::run(
-        &db,
-        &format!(
-            "CREATE SINK \"My Callback\" TYPE callback URL 'https://cb.example.test/in?token={secret}'"
+        ("CREATE SINK a URL 'secret'", 1, (15, 15), sink),
+        (
+            "create sink a TYPE callback URL 'secret'",
+            1,
+            (29, 29),
+            sink,
         ),
-    );
-    let shown = support::run(
-        &db,
-        "SHOW EVENTS WHERE type = 'schema.create' AND subject = 'alerts'",
-    );
-    assert_eq!(shown.rows().len(), 1);
-    let body = format!("{:?}", field(&shown, 0, "body"));
-    assert!(
-        body.contains("TYPE webhook URL '<redacted>'")
-            && !body.contains(secret)
-            && !body.contains("hooks.example.test"),
-        "saved schema event must redact webhook URL: {body}"
-    );
-    let cb_shown = support::run(
-        &db,
-        "SHOW EVENTS WHERE type = 'schema.create' AND subject = 'My Callback'",
-    );
-    assert_eq!(cb_shown.rows().len(), 1);
-    let cb_body = format!("{:?}", field(&cb_shown, 0, "body"));
-    assert!(
-        cb_body.contains("\\\"My Callback\\\"")
-            && cb_body.contains("TYPE callback URL '<redacted>'")
-            && !cb_body.contains(secret)
-            && !cb_body.contains("cb.example.test"),
-        "saved callback sink event must preserve type and quoted name while redacting URL: {cb_body}"
-    );
-    let all_source = format!("{:?}", support::run(&db, SAVED).rows());
-    assert!(
-        !all_source.contains(secret) && !all_source.contains("hooks.example.test"),
-        "no saved event may contain webhook URL: {all_source}"
-    );
-    db.export_snapshot(&exported).expect("export snapshot");
+        ("CREATE SINK a FUNCTION 'secret'", 1, (24, 24), sink),
+        (
+            "EXPLAIN explainCreateSinkx FUNCTION 'secret'",
+            1,
+            (37, 37),
+            sink,
+        ),
+        (
+            "/* ; */ CREATE -- ;\n SINK \"é;\"\"x\" URL 'secret",
+            2,
+            (15, 15),
+            sink,
+        ),
+        (
+            "SET MEMORY_LIMIT x\"; CREATE SINK s FUNCTION 'secret\"';",
+            1,
+            (22, 45),
+            sink,
+        ),
+        (
+            "SELECT ';'; BOGUS secret;",
+            1,
+            (13, 13),
+            ": unexpected 'BOGUS'",
+        ),
+        ("bad;CREATESINKx 'secret'", 1, (1, 1), ": unexpected 'bad;'"),
+        ("CREATE SINK ok; BOGUS", 1, (17, 17), ": unexpected 'BOGUS'"),
+        ("/* secret", 1, (1, 1), ""),
+    ] {
+        let detail = |line, column| format!("syntax error at line {line}, column {column}{tail}");
+        let Error::ParseError(refused) = support::refusal(&db, sql) else {
+            panic!("`{sql}` is a syntax error")
+        };
+        assert!(
+            refused.ends_with(&detail(line, column)),
+            "`{sql}`: {refused}"
+        );
+        // In a definition, after a line of its own, the file is named once.
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        options.definition("base.sql", &format!("CREATE TABLE t (id INTEGER);\n{sql}"));
+        let other = support::folder("sink-clause-definition");
+        let Err(Error::ParseError(refused)) = support::open_with(&other, options) else {
+            panic!("the definition `{sql}` does not read")
+        };
+        assert_eq!(refused.matches("base.sql").count(), 1, "{refused}");
+        assert!(refused.ends_with(&detail(line + 1, read_on)), "{refused}");
+        assert!(!refused.contains("secret"), "{refused}");
+    }
+    assert_eq!(format!("{:?}", support::run(&db, SAVED).rows()), saved);
     support::close(db);
-
-    let copy = support::open(&exported);
-    let exported_shown = support::run(
-        &copy,
-        "SHOW EVENTS WHERE type = 'schema.create' AND subject = 'alerts'",
-    );
-    assert_eq!(exported_shown.rows().len(), 1);
-    let exported_body = format!("{:?}", field(&exported_shown, 0, "body"));
-    assert!(
-        exported_body.contains("<redacted>")
-            && !exported_body.contains(secret)
-            && !exported_body.contains("hooks.example.test"),
-        "exported snapshot must not contain webhook URL: {exported_body}"
-    );
-    let all_exported = format!("{:?}", support::run(&copy, SAVED).rows());
-    assert!(
-        !all_exported.contains(secret) && !all_exported.contains("hooks.example.test"),
-        "no exported saved event may contain webhook URL: {all_exported}"
-    );
-    support::close(copy);
 }
 
 #[test]

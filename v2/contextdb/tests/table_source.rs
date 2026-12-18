@@ -25,8 +25,8 @@ fn a_narrowed_reader_naming_a_hidden_row_by_its_key_is_refused_by_the_rule_that_
     );
     support::run(
         &db,
-        "CREATE TABLE acl_grants (id INTEGER PRIMARY KEY, principal_kind TEXT, \
-         principal_id TEXT, acl_id UUID)",
+        "CREATE TABLE acl_grants (id INTEGER PRIMARY KEY, issuer TEXT, \
+         subject TEXT, acl_id UUID)",
     );
     support::run(
         &db,
@@ -52,8 +52,8 @@ fn a_narrowed_reader_naming_a_hidden_row_by_its_key_is_refused_by_the_rule_that_
         .expect("insert a guarded row");
     }
     db.execute(
-        "INSERT INTO acl_grants (id, principal_kind, principal_id, acl_id) \
-         VALUES (1, 'Agent', 'a', $acl)",
+        "INSERT INTO acl_grants (id, issuer, subject, acl_id) \
+         VALUES (1, 'agent', 'a', $acl)",
         &params! { "acl" => acl(1) },
     )
     .expect("grant access id 1");

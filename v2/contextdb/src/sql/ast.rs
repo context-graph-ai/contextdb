@@ -50,6 +50,8 @@ pub enum Report {
     Events,
     Sinks,
     Functions,
+    /// Reports each schedule's name and ability to run.
+    Schedules,
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +272,11 @@ pub enum Expr {
     RowNumber {
         partition_by: Vec<Expr>,
         order_by: Vec<OrderByItem>,
+    },
+    /// Stops the statement with this decoded literal if evaluation reaches it.
+    Raise {
+        /// The caller's message, shared with any resulting error.
+        message: std::sync::Arc<str>,
     },
 }
 

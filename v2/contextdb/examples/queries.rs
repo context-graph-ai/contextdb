@@ -712,7 +712,7 @@ fn dag(folder: &Path) -> Fallible<()> {
 fn grants(folder: &Path) -> Fallible<()> {
     let db = Database::open(folder.join("grants"))?;
     for sql in [
-        "CREATE TABLE grants (id INTEGER PRIMARY KEY, principal_kind TEXT, principal_id TEXT, acl_id UUID)",
+        "CREATE TABLE grants (id INTEGER PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
         "CREATE INDEX grants_acl ON grants (acl_id)",
         "CREATE TABLE guarded (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID, acl_id UUID ACL REFERENCES grants(acl_id), body TEXT)",
         "CREATE INDEX guarded_context ON guarded (context_id)",
@@ -724,7 +724,7 @@ fn grants(folder: &Path) -> Fallible<()> {
         let row = params! { "id" => n, "context_id" => Uuid::from_u128((n % 10) as u128 + 1), "acl_id" => Uuid::from_u128((n % 20_000) as u128 + 1), "body" => "kept" };
         insert(&tx, "guarded", &row)?;
         if n < 20_000 && n % 20 == 0 {
-            let grant = params! { "id" => n, "principal_kind" => "Agent", "principal_id" => "a", "acl_id" => Uuid::from_u128(n as u128 + 1) };
+            let grant = params! { "id" => n, "issuer" => "agent", "subject" => "a", "acl_id" => Uuid::from_u128(n as u128 + 1) };
             insert(&tx, "grants", &grant)?;
         }
         if (n + 1) % PER_COMMIT as i64 == 0 {

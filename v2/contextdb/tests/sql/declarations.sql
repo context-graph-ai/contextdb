@@ -128,7 +128,7 @@ CREATE TABLE memos (
 );
 
 # The column that holds a row's access id, checked against a table of grants.
-CREATE TABLE acl_grants (id UUID PRIMARY KEY, principal_kind TEXT, principal_id TEXT, acl_id UUID);
+CREATE TABLE acl_grants (id UUID PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID);
 CREATE TABLE guarded (id INTEGER PRIMARY KEY, acl_id UUID ACL REFERENCES acl_grants(acl_id), payload TEXT);
 
 # A reference of several columns is an element of the table, to a parent's key or unique rule.

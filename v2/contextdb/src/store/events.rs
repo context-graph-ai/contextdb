@@ -51,7 +51,7 @@ use crate::types::event::{
     Change, Commit, CommitSummary, Event, EventId, EventType, NameList, Principal, PrincipalRef,
     RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
 };
-use crate::types::{ColumnDef, Error, EventTypeTrigger, Result, TxId, Value, heap_bytes};
+use crate::types::{ColumnDef, Error, Result, RowOperation, TxId, Value, heap_bytes};
 
 // Born: an event is given its key, made into bytes and staged in its commit.
 
@@ -152,12 +152,18 @@ fn put_head(out: &mut impl io::Write, event: &Event<'_>) -> Result<()> {
         Change::RowInsert { .. } | Change::RowUpdate { .. } | Change::RowDelete { .. } => {
             Err(row_by_put_event())
         }
+        Change::ScheduleDue { .. } => Err(tick_by_put_event()),
     }
 }
 
 /// A row event is saved by `put_row_event`, which reads the row itself.
 fn row_by_put_event() -> Error {
     Error::PlanError("a row event is saved with its row, not as a change".to_owned())
+}
+
+/// A tick is saved by `put_schedule_due`, with the routes that selected it.
+fn tick_by_put_event() -> Error {
+    Error::PlanError("a schedule event must be saved with its routes".to_owned())
 }
 
 /// The body: what the change holds beyond its header.
@@ -180,6 +186,7 @@ fn put_body(out: &mut impl io::Write, change: &Change<'_>) -> Result<()> {
         Change::RowInsert { .. } | Change::RowUpdate { .. } | Change::RowDelete { .. } => {
             Err(row_by_put_event())
         }
+        Change::ScheduleDue { .. } => Err(tick_by_put_event()),
     }
 }
 
@@ -239,8 +246,35 @@ fn put(out: &mut (impl io::Write + ?Sized), bytes: &[u8]) {
 }
 
 impl ChangeSet {
-    /// Saves `change` as the next event of this commit, under the commit layer `commit`, and
-    /// answers its id. The event is charged as a staged record before its bytes are made, and
+    /// Saves the next event of this commit with the schedule and all
+    /// selected routes. An empty route list still records the tick.
+    pub(crate) fn put_schedule_due(
+        &mut self,
+        commit: Commit<'_>,
+        schedule: &str,
+        routes: &[EventRoute<'_>],
+    ) -> Result<EventId> {
+        let id = self.next_event(commit)?;
+        let put_tick = |out: &mut dyn io::Write| -> Result<()> {
+            put(out, &[PLAIN, EventType::ScheduleDue.code()]);
+            put_text(out, schedule)?;
+            put_routes(out, routes)
+        };
+        let mut len = record::Length(0);
+        put_tick(&mut len)?;
+        let charge = staged_bytes(&key(id), len.0 as u64);
+        self.write_room(charge)?;
+        let mut record = Vec::with_capacity(len.0);
+        put_tick(&mut record)?;
+        let encoded = EncodedEvent {
+            record,
+            compressor_room: 0,
+        };
+        self.stage_event(id, encoded, charge)
+    }
+
+    /// Saves a summary, setting or declaration. Rows and ticks must be
+    /// saved through their own writers with the routes that matched. The event is charged as a staged record before its bytes are made, and
     /// it is packed when that saves room.
     pub(crate) fn put_event(&mut self, commit: Commit<'_>, change: Change<'_>) -> Result<EventId> {
         let event = Event::new(commit, self.next_event(commit)?.index(), change);
@@ -369,11 +403,14 @@ fn body_slice_action(value: Option<&Vec<u8>>) -> BodySlices {
 
 // A routed row: the routes that selected it and how its values are read for its event.
 
-/// A route that selected a row, by the names it had at the commit.
+/// One destination selected when a row or tick committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EventRoute<'a> {
+    /// The sink that is owed this delivery.
     pub(crate) sink: &'a str,
+    /// The declared event type that matched.
     pub(crate) event_type: &'a str,
+    /// The route name used for retry and replay.
     pub(crate) route: &'a str,
 }
 
@@ -382,7 +419,7 @@ pub(crate) struct ChangedRow<'a> {
     pub(crate) table: TableId,
     pub(crate) table_name: &'a str,
     pub(crate) key: &'a Key,
-    pub(crate) op: EventTypeTrigger,
+    pub(crate) operation: RowOperation,
     pub(crate) columns: &'a [ColumnDef],
     pub(crate) missing: &'a [Value],
 }
@@ -409,7 +446,7 @@ impl ChangeSet {
         {
             return Ok(RowSource::Staged(values, &staged.left));
         }
-        let removed = row.op == EventTypeTrigger::Delete;
+        let removed = row.operation == RowOperation::Delete;
         let view: &dyn Read = if removed { self.first() } else { self };
         let stored = view.row(row.table, row.key, cover)?;
         let stored = stored.ok_or_else(|| self.damaged("a changed row is not where it was"))?;
@@ -535,11 +572,16 @@ fn put_row_head(
     row: &ChangedRow<'_>,
     routes: &[EventRoute<'_>],
 ) -> Result<()> {
-    put(out, &[PLAIN, row.op.saved_event_type().code()]);
+    put(out, &[PLAIN, row.operation.saved_event_type().code()]);
     put(out, &row.table.0.to_le_bytes());
     put_text(out, row.table_name)?;
     put(out, &checked_len(row.key.as_bytes().len())?);
     put(out, row.key.as_bytes());
+    put_routes(out, routes)
+}
+
+/// The routes of a row or tick: their count, then each sink, event type and route name.
+fn put_routes(out: &mut dyn io::Write, routes: &[EventRoute<'_>]) -> Result<()> {
     put(out, &checked_len(routes.len())?);
     for route in routes {
         put_text(out, route.sink)?;
@@ -695,21 +737,20 @@ impl View {
         Ok(deliveries)
     }
 
-    /// The routes of the stored event `bytes` that lead to `sink`. An erased event and one not
-    /// of a row have none.
+    /// Routes from a saved row or tick to this sink. Erased events have none.
     pub(crate) fn routes_to_sink<'a, 's>(
         &self,
         bytes: &'a [u8],
         sink: &'s str,
     ) -> Result<impl Iterator<Item = EventRoute<'a>> + use<'a, 's>> {
         let record = read_event(bytes).ok_or_else(|| self.damaged("an invalid event record"))?;
-        let header = match record {
-            StoredEvent::Kept(record) => record.row_header(),
+        let record = match record {
+            StoredEvent::Kept(record) => Some(record),
             StoredEvent::Erased => None,
         };
-        Ok(header
+        Ok(record
             .into_iter()
-            .flat_map(move |header| header.routes_to(sink)))
+            .flat_map(move |record| record.routes_to(sink)))
     }
 
     /// How many routes of the stored event `bytes` lead to `sink`, by `route` when one is named.
@@ -903,24 +944,23 @@ pub(crate) struct RowHeader<'a> {
     routes: &'a [u8],
 }
 
-impl<'a> RowHeader<'a> {
-    /// The routes that selected the row, as they were named at its commit.
-    pub(crate) fn routes(&self) -> impl Iterator<Item = EventRoute<'a>> + use<'a> {
-        let mut rest = self.routes;
-        let count = take::<4>(&mut rest).map_or(0, |count| u32::from_le_bytes(*count));
-        (0..count).map_while(move |_| take_route(&mut rest))
-    }
-
-    /// The routes that selected the row for `sink`.
-    pub(crate) fn routes_to<'s>(
-        &self,
-        sink: &'s str,
-    ) -> impl Iterator<Item = EventRoute<'a>> + use<'a, 's> {
-        self.routes().filter(move |route| route.sink == sink)
-    }
+/// The routes saved in a header, already checked whole by `split_head`.
+fn saved_routes(mut rest: &[u8]) -> impl Iterator<Item = EventRoute<'_>> {
+    let count = take::<4>(&mut rest).map_or(0, |count| u32::from_le_bytes(*count));
+    (0..count).map_while(move |_| take_route(&mut rest))
 }
 
-/// One route of a row's header, as `put_row_head` writes it.
+/// The count and routes at the start of `rest`, checked whole and lent from it.
+fn take_routes<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let routes = *rest;
+    let count = u32::from_le_bytes(*take(rest)?);
+    for _ in 0..count {
+        take_route(rest)?;
+    }
+    Some(&routes[..routes.len() - rest.len()])
+}
+
+/// One route of a row's or tick's header, as `put_routes` writes it.
 fn take_route<'a>(bytes: &mut &'a [u8]) -> Option<EventRoute<'a>> {
     Some(EventRoute {
         sink: take_text(bytes)?,
@@ -966,8 +1006,12 @@ enum Head<'a> {
         name: &'a str,
     },
     Row {
-        op: EventTypeTrigger,
+        operation: RowOperation,
         header: RowHeader<'a>,
+    },
+    Tick {
+        schedule: &'a str,
+        routes: &'a [u8],
     },
 }
 
@@ -999,6 +1043,12 @@ pub(crate) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
         body: mut rest,
     } = split_head(bytes)?;
     let body = match form {
+        _ if matches!(head, Head::Tick { .. }) => {
+            return (form == PLAIN && rest.is_empty()).then_some(StoredEvent::Kept(EventRecord {
+                head,
+                body: Body::Plain(rest),
+            }));
+        }
         PLAIN => Body::Plain(rest),
         PACKED => Body::Packed {
             len: u64::from(u32::from_le_bytes(*take(&mut rest)?)),
@@ -1049,21 +1099,20 @@ fn split_head(bytes: &[u8]) -> Option<SplitHead<'_>> {
             let table = TableId(u32::from_le_bytes(*take(&mut rest)?));
             let table_name = take_text(&mut rest)?;
             let key = take_bytes(&mut rest)?;
-            let routes = rest;
-            let count = u32::from_le_bytes(*take(&mut rest)?);
-            for _ in 0..count {
-                take_route(&mut rest)?;
-            }
-            let routes = &routes[..routes.len() - rest.len()];
+            let routes = take_routes(&mut rest)?;
             let header = RowHeader {
                 table,
                 table_name,
                 key,
                 routes,
             };
-            let op = EventTypeTrigger::from_event_type(row_type)?;
-            Head::Row { op, header }
+            let operation = RowOperation::from_event_type(row_type)?;
+            Head::Row { operation, header }
         }
+        EventType::ScheduleDue => Head::Tick {
+            schedule: take_text(&mut rest)?,
+            routes: take_routes(&mut rest)?,
+        },
     };
     Some(SplitHead {
         form,
@@ -1102,16 +1151,36 @@ impl<'a> EventRecord<'a> {
             Head::Commit { .. } => EventType::Commit,
             Head::Setting { .. } => EventType::SettingSet,
             Head::Schema { op, .. } => op.event_type(),
-            Head::Row { op, .. } => op.saved_event_type(),
+            Head::Row { operation, .. } => operation.saved_event_type(),
+            Head::Tick { .. } => EventType::ScheduleDue,
         }
     }
 
-    /// The name the event is about: the setting, the declared thing, or a row's table; `None`
-    /// for a summary.
+    /// The saved routes of a row or tick, empty for other events.
+    /// Reading the routes opens no body.
+    pub(crate) fn routes(&self) -> impl Iterator<Item = EventRoute<'a>> + use<'a> {
+        let routes = match self.head {
+            Head::Row { header, .. } => header.routes,
+            Head::Tick { routes, .. } => routes,
+            _ => &[],
+        };
+        saved_routes(routes)
+    }
+
+    /// Every saved route to this sink, including distinct routes from the same event.
+    pub(crate) fn routes_to<'s>(
+        &self,
+        sink: &'s str,
+    ) -> impl Iterator<Item = EventRoute<'a>> + use<'a, 's> {
+        self.routes().filter(move |route| route.sink == sink)
+    }
+
+    /// The object, table or schedule named by the event. Summaries have no subject.
     pub(crate) fn subject(&self) -> Option<&'a str> {
         match self.head {
             Head::Commit { .. } => None,
             Head::Setting { name } | Head::Schema { name, .. } => Some(name),
+            Head::Tick { schedule, .. } => Some(schedule),
             Head::Row { header, .. } => Some(header.table_name),
         }
     }
@@ -1120,7 +1189,9 @@ impl<'a> EventRecord<'a> {
     pub(super) fn commit_layer(&self) -> Option<(i64, PrincipalRef<'a>)> {
         match self.head {
             Head::Commit { at, principal } => Some((at, principal)),
-            Head::Setting { .. } | Head::Schema { .. } | Head::Row { .. } => None,
+            Head::Setting { .. } | Head::Schema { .. } | Head::Row { .. } | Head::Tick { .. } => {
+                None
+            }
         }
     }
 
@@ -1208,7 +1279,7 @@ impl<'a> EventRecord<'a> {
         let Some(body) = self.plain_body(view, body, held)? else {
             return Ok(None);
         };
-        let Head::Row { op, header } = self.head else {
+        let Head::Row { operation, header } = self.head else {
             return Ok(read_change(self.head, body));
         };
         let Some(row_body) = split_row_body(body) else {
@@ -1224,10 +1295,10 @@ impl<'a> EventRecord<'a> {
             return Ok(None);
         };
         let table = header.table_name;
-        Ok(Some(match op {
-            EventTypeTrigger::Insert => Change::RowInsert { table, row },
-            EventTypeTrigger::Update => Change::RowUpdate { table, row },
-            EventTypeTrigger::Delete => Change::RowDelete { table, row },
+        Ok(Some(match operation {
+            RowOperation::Insert => Change::RowInsert { table, row },
+            RowOperation::Update => Change::RowUpdate { table, row },
+            RowOperation::Delete => Change::RowDelete { table, row },
         }))
     }
 }
@@ -1285,6 +1356,7 @@ fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
             name,
             statement: std::str::from_utf8(std::mem::take(&mut body)).ok()?,
         },
+        Head::Tick { schedule, .. } => Change::ScheduleDue { schedule },
         Head::Row { .. } => return None,
     };
     body.is_empty().then_some(change)

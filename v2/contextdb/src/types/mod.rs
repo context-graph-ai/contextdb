@@ -232,7 +232,6 @@ mod error;
 pub use error::Error;
 pub mod event;
 mod principal;
-pub(crate) use principal::{AGENT, HUMAN};
 pub use principal::{IssuedSubject, Principal, Subject};
 
 /// Who submitted a commit.
@@ -620,35 +619,20 @@ impl Kind {
     }
 }
 
-/// One changed row supplied to a callback before the complete transaction is validated.
-/// Writes through the supplied handle belong to this transaction; external effects must wait
-/// until durable commit. Initial rows have depth one; callback writes advance it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TriggerContext {
-    pub trigger_name: String,
-    pub table: String,
-    pub event: TriggerEvent,
-    pub tx: TxId,
-    pub depth: u32,
-    pub row_values: std::collections::HashMap<String, Value>,
-}
-
-/// The changes a transactional trigger handles; deletion belongs to event types only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerEvent {
+/// Triggers match a statement's operation. Routes match the net change to a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RowOperation {
+    /// A new row appeared.
     Insert,
+    /// A row changed.
     Update,
-}
-/// The kind of row change an event type is declared for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventTypeTrigger {
-    Insert,
-    Update,
+    /// A row was removed.
     Delete,
 }
-impl EventTypeTrigger {
-    /// The type of the row event saved for a change of this kind.
-    pub const fn saved_event_type(self) -> event::EventType {
+impl RowOperation {
+    /// The event type saved for this net change to a row.
+    pub(crate) const fn saved_event_type(self) -> event::EventType {
         match self {
             Self::Insert => event::EventType::RowInsert,
             Self::Update => event::EventType::RowUpdate,
@@ -656,7 +640,7 @@ impl EventTypeTrigger {
         }
     }
 
-    /// The row change kind that saves `kind`, or `None` for a non-row event type.
+    /// The operation recorded by a row event. Other events have no row operation.
     pub(crate) const fn from_event_type(kind: event::EventType) -> Option<Self> {
         match kind {
             event::EventType::RowInsert => Some(Self::Insert),
@@ -665,26 +649,234 @@ impl EventTypeTrigger {
             _ => None,
         }
     }
-}
-impl From<TriggerEvent> for EventTypeTrigger {
-    fn from(event: TriggerEvent) -> Self {
-        match event {
-            TriggerEvent::Insert => Self::Insert,
-            TriggerEvent::Update => Self::Update,
+
+    /// The SQL word for this operation, as `SHOW` reports and status JSON spell it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+/// The row a Rust trigger receives before final validation. Writes through
+/// the supplied InSave share the transaction. Defer external work until commit.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TriggerContext {
+    /// The registration selected for this row.
+    pub trigger_name: String,
+    /// The table whose statement fired the trigger.
+    pub table: String,
+    /// The row operation that fired this trigger, even if later undone.
+    pub operation: RowOperation,
+    /// The transaction attempting this change.
+    pub tx: TxId,
+    /// One for the original write, one more for each nested firing.
+    pub depth: u32,
+    /// Values in column-name order. DELETE supplies the row just before removal,
+    /// including edits already staged in this transaction.
+    pub values: std::collections::BTreeMap<String, Value>,
+}
+
+/// Which changes routes can select under an event type's name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EventSource {
+    /// A committed row change.
+    #[non_exhaustive]
+    Row {
+        /// The table that owns the row.
+        table: String,
+        /// The change the commit left for that key.
+        operation: RowOperation,
+    },
+    /// A tick of the named schedule.
+    #[non_exhaustive]
+    Schedule {
+        /// The event schedule whose ticks this declaration selects.
+        schedule: String,
+    },
+}
+
+impl EventSource {
+    /// The schedule a tick source names; `None` for a row source.
+    pub(crate) fn schedule(&self) -> Option<&str> {
+        match self {
+            Self::Schedule { schedule } => Some(schedule),
+            Self::Row { .. } => None,
+        }
+    }
+}
+
+/// How a sink handles each delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SinkType {
+    /// Call the Rust closure the host connected to this sink.
     Callback,
-    Webhook,
+    /// Run the named SQL function in its own transaction.
+    Function {
+        /// The declared function used for new and waiting deliveries.
+        name: String,
+    },
 }
 impl SinkType {
-    /// The word SQL and status reports use for this sink type.
-    pub(crate) const fn as_str(self) -> &'static str {
+    /// Returns `callback` or `function` for SHOW SINKS and Rust status.
+    pub(crate) const fn as_str(&self) -> &'static str {
         match self {
             Self::Callback => "callback",
-            Self::Webhook => "webhook",
+            Self::Function { .. } => "function",
+        }
+    }
+
+    /// The SQL function the sink runs; `None` for a callback sink.
+    pub(crate) fn function(&self) -> Option<&str> {
+        match self {
+            Self::Function { name } => Some(name),
+            Self::Callback => None,
+        }
+    }
+}
+
+/// What a trigger runs for each row that fires it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TriggerType {
+    /// The Rust code the program gave for this trigger's name when it opened the store.
+    HostCode,
+    /// The SQL function of this name, declared with `CREATE FUNCTION`.
+    Function {
+        /// The declared function run for each matching key.
+        name: String,
+    },
+}
+
+impl TriggerType {
+    /// The SQL function the trigger runs; `None` for host code.
+    pub(crate) fn function(&self) -> Option<&str> {
+        match self {
+            Self::Function { name } => Some(name),
+            Self::HostCode => None,
+        }
+    }
+}
+
+/// A named rule run once for each matching key before commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TriggerDecl {
+    /// Identifies the trigger and its Rust registration when it uses host code.
+    pub name: String,
+    /// The table whose statements can fire this rule.
+    pub table: String,
+    /// The statement operation this trigger listens for.
+    pub operation: RowOperation,
+    /// Whether the declaration includes changes from sync.
+    pub including_sync: bool,
+    /// The Rust code or SQL function to run for each matching key.
+    pub trigger_type: TriggerType,
+}
+
+/// A name a route can use to select changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EventTypeDecl {
+    /// Identifies this event type in routes and in saved deliveries.
+    pub name: String,
+    /// The changes this name selects.
+    pub source: EventSource,
+}
+
+/// A named destination whose place in the log survives a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SinkDecl {
+    /// The name used by routes and SHOW SINKS.
+    pub name: String,
+    /// Whether this sink calls Rust code or runs a SQL function after commit.
+    pub sink_type: SinkType,
+}
+
+/// A schedule that emits a tick or runs Rust code registered with
+/// [`crate::DatabaseOpenOptions::schedule`] under the name inside TX(...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScheduleDecl {
+    /// Identifies the stored next due time.
+    pub(crate) name: String,
+    /// Positive milliseconds between ticks, in whole seconds for an event.
+    pub(crate) every_ms: u64,
+    /// The work due at each tick.
+    pub(crate) kind: ScheduleKind,
+}
+
+/// What the scheduler does when this schedule is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleKind {
+    /// Save one `schedule.due` event and advance past elapsed ticks.
+    SaveTick,
+    /// Run the registered Rust callback inside the scheduler's transaction.
+    Callback {
+        /// The registration name in TX(...), independent of the schedule name.
+        name: String,
+        /// How to handle ticks missed while the callback could not run.
+        missed_tick_policy: MissedTickPolicy,
+        /// Seconds of catch-up history to include. None includes only the current instant.
+        catch_up_within_seconds: Option<u32>,
+    },
+}
+
+/// Whether a writer can run a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScheduleState {
+    /// The writer can save ticks or run the registered Rust-callback schedule.
+    Running,
+    /// This writer was opened without code; Rust-callback ticks stay due until a writer opens with code.
+    WaitingForCode,
+    /// No live writer was available to report this schedule's state.
+    Unknown,
+}
+impl ScheduleState {
+    /// The word status JSON uses for this state.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::WaitingForCode => "waiting_for_code",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Where status comes from. A live writer supplies its delivery counters
+/// and whether it opened without host code.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum StatusMode {
+    /// Only committed information is available.
+    #[default]
+    Offline,
+    /// A running writer supplies connection and delivery counters.
+    Live {
+        /// The writer opened without code, so TX callbacks wait.
+        opened_without_code: bool,
+    },
+}
+
+impl StatusMode {
+    /// Reports whether this source can run the schedule.
+    pub(crate) fn schedule_state(self, kind: &ScheduleKind) -> ScheduleState {
+        match (self, kind) {
+            (Self::Offline, _) => ScheduleState::Unknown,
+            (
+                Self::Live {
+                    opened_without_code: true,
+                },
+                ScheduleKind::Callback { .. },
+            ) => ScheduleState::WaitingForCode,
+            (Self::Live { .. }, _) => ScheduleState::Running,
         }
     }
 }
@@ -723,23 +915,9 @@ macro_rules! declarations {
         pub struct $name { $(pub $field: $kind,)* }
     )*};
 }
-/// What a trigger runs for each row that fires it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TriggerRuns {
-    /// The Rust code the program gave for this trigger's name when it opened the store.
-    HostCode,
-    /// The function of this name, declared with `CREATE FUNCTION`.
-    Function(String),
-}
-
 declarations! {
-    TriggerDecl { name: String, table: String, event: TriggerEvent, including_sync: bool, runs: TriggerRuns }
-    EventTypeDecl { name: String, table: String, event: EventTypeTrigger }
-    SinkDecl { name: String, sink_type: SinkType, url: Option<String> }
     RouteWhereIn { column: String, values: Vec<String> }
     RouteDecl { name: String, event_type: String, sink: String, where_in: Option<RouteWhereIn> }
-    ScheduleDecl { name: String, every_ms: u64, callback: String, missed_tick_policy: MissedTickPolicy, catch_up_within_seconds: Option<u32> }
     FunctionDecl { name: String, text: String }
     VectorOptions { column: String, partition_key_columns: Vec<String>, max_partitions: Option<u32>, search_mode: Option<VectorSearchMode>, quantization: Quantization }
 }
@@ -880,20 +1058,42 @@ impl ScopeLabel {
     }
 }
 
-/// One delivery of a saved row event to a sink, made only after its commit.
+/// The saved change selected for a host callback.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SinkPayload {
+    /// A row as saved, or its old values for a deletion.
+    #[non_exhaustive]
+    Row {
+        /// The table name saved with the event.
+        table: String,
+        /// The net change. Delete carries values from before the transaction.
+        operation: RowOperation,
+        /// Saved values in column-name order, including explicit NULLs.
+        values: std::collections::BTreeMap<String, Value>,
+    },
+    /// A tick that committed before this call.
+    #[non_exhaustive]
+    ScheduleDue {
+        /// The name of the schedule that emitted this tick.
+        schedule: String,
+    },
+}
+
+/// One committed delivery. A retry repeats the same event ID and route for this sink.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SinkEvent {
-    /// The saved event. With `route`, it is the same on every retry and after a restart, so a
-    /// receiver recognises a repeated delivery by the two together.
+    /// The event shared by all its destinations.
     pub event_id: event::EventId,
-    /// The route that led the event to this sink. One event comes once for each route.
+    /// The saved route. Two routes to one sink mean two deliveries.
     pub route: String,
+    /// The declared event type that matched when the event was saved.
     pub event_type: String,
-    pub table: String,
-    pub row_values: std::collections::HashMap<String, Value>,
-    pub severity: String,
-    /// The commit that saved the event and its row.
-    pub at_lsn: TxId,
+    /// The data available to this receiver.
+    pub payload: SinkPayload,
+    /// The commit that saved the event.
+    pub tx: TxId,
 }
 /// The host's acknowledgement of an external action.
 #[derive(Debug, Clone, PartialEq, Eq)]

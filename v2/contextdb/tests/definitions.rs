@@ -44,7 +44,7 @@ fn kept(db: &contextdb::Database, sink: &str) -> Arc<Mutex<Vec<Value>>> {
     let kept = Arc::new(Mutex::new(Vec::new()));
     let into = kept.clone();
     let connection = db.connect_sink(sink, None, move |event| {
-        into.lock().unwrap().push(event.row_values["id"].clone());
+        into.lock().unwrap().push(event.values()["id"].clone());
         Ok(())
     });
     std::mem::forget(connection.expect("connect code that keeps its rows"));
@@ -508,7 +508,7 @@ fn filled(path: &std::path::Path, tables: &[&str]) -> Database {
 struct RefusesEveryCommit;
 
 impl DatabasePlugin for RefusesEveryCommit {
-    fn pre_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
+    fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
         Err(Error::PlanError("refused by the host".into()))
     }
 }

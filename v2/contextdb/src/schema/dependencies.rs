@@ -1,0 +1,244 @@
+//! The bindings between declarations: what a trigger, sink, event type and route need to exist,
+//! what a DROP may not take from under them, and whether the row a route supplies is the row its
+//! sink's function reads.
+
+use super::{Catalog, RowRead, check};
+use crate::sql::Plan;
+use crate::sql::ast::NamedDeclaration;
+use crate::types::{Error, EventSource, EventTypeDecl, Kind, Result, ScheduleKind};
+
+/// Refuses a missing function or schedule required by a named declaration,
+/// or a DROP that would leave a trigger, sink or event type without its target.
+/// Reads only the catalog supplied by the caller.
+pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
+    use NamedDeclaration::*;
+    let named = |kind, name: &str| {
+        catalog
+            .named_entry(&(kind, name.to_owned()))
+            .map(|(d, _)| d)
+    };
+    let missing =
+        |noun: &str, name: &str| check::invalid(format!("{noun} '{name}' does not exist"));
+    let decl = match plan {
+        Plan::DeclareNamed(decl, _) => decl,
+        Plan::DropNamed { kind, name, .. } => {
+            let mut values = catalog.named_values().map(|(declared, _)| declared);
+            let user = values.find_map(|declared| match (kind, declared) {
+                (Kind::Function, Trigger(d)) if d.trigger_type.function() == Some(name) => {
+                    Some(format!(
+                        "function '{name}' is run by trigger '{}'; drop the trigger first",
+                        d.name
+                    ))
+                }
+                _ => None,
+            });
+            let mut values = catalog.named_values().map(|(declared, _)| declared);
+            let user = user.or_else(|| values.find_map(|declared| match (kind, declared) {
+                (Kind::Function, Sink(d)) if d.sink_type.function() == Some(name) => {
+                    Some(format!("function '{name}' is run by sink '{}'; replace the sink first", d.name))
+                }
+                (Kind::Schedule, EventType(d)) if d.source.schedule() == Some(name) => Some(format!(
+                    "schedule '{name}' is used by event type '{}'; replace the event type first",
+                    d.name
+                )),
+                _ => None,
+            }));
+            return user.map_or(Ok(()), |reason| Err(check::invalid(reason)));
+        }
+        _ => return Ok(()),
+    };
+    match decl {
+        Trigger(d) => {
+            catalog
+                .table(&d.table)
+                .ok_or_else(|| Error::TableNotFound(d.table.clone()))?;
+        }
+        EventType(EventTypeDecl {
+            source: EventSource::Row { table, .. },
+            ..
+        }) => {
+            catalog
+                .table(table)
+                .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        }
+        EventType(EventTypeDecl {
+            source: EventSource::Schedule { schedule },
+            ..
+        }) => match named(Kind::Schedule, schedule) {
+            None => return Err(missing("schedule", schedule)),
+            Some(Schedule(d)) if d.kind != ScheduleKind::SaveTick => {
+                return Err(runs_tx(schedule));
+            }
+            Some(_) => {}
+        },
+        Route(d) => {
+            for (kind, name) in [(Kind::EventType, &d.event_type), (Kind::Sink, &d.sink)] {
+                if named(kind, name).is_none() {
+                    return Err(missing(kind.words().0, name));
+                }
+            }
+        }
+        _ => {}
+    }
+    let function = match decl {
+        Trigger(d) => d.trigger_type.function(),
+        Sink(d) => d.sink_type.function(),
+        _ => None,
+    };
+    match function {
+        Some(f) if catalog.function(f).is_none() => Err(missing("function", f)),
+        _ => Ok(()),
+    }
+}
+
+/// The refusal of an event type on a schedule that runs host code.
+fn runs_tx(schedule: &str) -> Error {
+    check::invalid(format!(
+        "schedule '{schedule}' runs TX and emits no schedule event"
+    ))
+}
+
+/// Rejects a standalone statement that would leave an invalid binding.
+/// Checks route source, table, schedule, predicate, endpoint and compatibility
+/// between the function and its row reads against the supplied catalog.
+pub(crate) fn check_statement_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
+    check_dependencies(plan, catalog)?;
+    match plan {
+        // A function's reads are known once it is planned, at its declaration.
+        Plan::DeclareNamed(NamedDeclaration::Function(_), _) => Ok(()),
+        Plan::DeclareNamed(decl, _) => check_pairing(decl, catalog),
+        _ => Ok(()),
+    }
+}
+
+/// Checks the final bindings affected by this declaration, including routes
+/// through a replaced sink or function. A schedule supplies no row.
+/// A declaration removed again in the same transaction needs no check.
+pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
+    let Plan::DeclareNamed(decl, _) = declared else {
+        return Ok(());
+    };
+    let (kind, name) = decl.identity();
+    match catalog.named_entry(&(kind, name.to_owned())) {
+        Some((current, _)) => check_pairing(current, catalog),
+        None => Ok(()),
+    }
+}
+
+/// Checks the triggers and routes `decl` touches, with `decl` read in place of the catalog's
+/// declaration of its name.
+fn check_pairing(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
+    use NamedDeclaration::*;
+    let identity = decl.identity();
+    let named = |kind, name: &str| match identity == (kind, name) {
+        true => Some(decl),
+        false => catalog
+            .named_entry(&(kind, name.to_owned()))
+            .map(|(d, _)| d),
+    };
+    // The function named and the table whose row it reads, when it reads one.
+    fn reads<'a>(catalog: &'a Catalog, function: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+        let function = function?;
+        match catalog.function(function).map(|f| &f.reads) {
+            Some(RowRead::Columns { table, .. }) => Some((function, table)),
+            _ => None,
+        }
+    }
+    // Only a trigger or a function changes what a trigger runs.
+    let touches_triggers = matches!(decl, Trigger(_) | Function(_));
+    let triggers = catalog
+        .named_values()
+        .take(if touches_triggers { usize::MAX } else { 0 });
+    let own = matches!(decl, Trigger(_)).then_some(decl);
+    let others = triggers
+        .map(|(d, _)| d)
+        .filter(|d: &&NamedDeclaration| own.is_none_or(|own| own.identity() != d.identity()));
+    for trigger in others.chain(own) {
+        let Trigger(trigger) = trigger else { continue };
+        let affected = match decl {
+            Function(f) => trigger.trigger_type.function() == Some(&f.name),
+            _ => true,
+        };
+        let Some((f, table)) = reads(catalog, trigger.trigger_type.function()).filter(|_| affected)
+        else {
+            continue;
+        };
+        if *table != trigger.table {
+            let (name, on) = (&trigger.name, &trigger.table);
+            return Err(check::invalid(format!(
+                "trigger '{name}' on table '{on}' runs function '{f}', which reads a row of table \
+                 '{table}'"
+            )));
+        }
+    }
+    if let Schedule(d) = decl
+        && d.kind != ScheduleKind::SaveTick
+        && catalog.named_values().any(|(declared, _)| {
+            matches!(declared, EventType(e) if e.source.schedule() == Some(&d.name))
+        })
+    {
+        return Err(runs_tx(&d.name));
+    }
+    let sink_function = |sink: &str| match named(Kind::Sink, sink) {
+        Some(Sink(d)) => d.sink_type.function(),
+        _ => None,
+    };
+    let own = match decl {
+        Route(route) => Some(route),
+        _ => None,
+    };
+    let routes = catalog
+        .named_values()
+        .filter_map(|(declared, _)| match declared {
+            Route(route) if own.is_none_or(|own| own.name != route.name) => Some(route),
+            _ => None,
+        });
+    for route in routes.chain(own) {
+        let Some(EventType(event_type)) = named(Kind::EventType, &route.event_type) else {
+            continue;
+        };
+        let affected = match decl {
+            Route(d) => d.name == route.name,
+            EventType(d) => d.name == route.event_type,
+            Sink(d) => d.name == route.sink,
+            Function(d) => sink_function(&route.sink) == Some(&d.name),
+            Schedule(d) => event_type.source.schedule() == Some(&d.name),
+            Trigger(_) => false,
+        };
+        if !affected {
+            continue;
+        }
+        let name = &route.name;
+        let read = reads(catalog, sink_function(&route.sink));
+        match &event_type.source {
+            EventSource::Row { table, .. } => {
+                if let Some(where_in) = &route.where_in {
+                    let found = catalog.table(table);
+                    found
+                        .ok_or_else(|| Error::TableNotFound(table.clone()))?
+                        .column(&where_in.column)?;
+                }
+                if let Some((f, read)) = read.filter(|(_, read)| *read != table) {
+                    return Err(check::invalid(format!(
+                        "route '{name}' supplies table '{table}' to function '{f}', which reads a \
+                         row of table '{read}'"
+                    )));
+                }
+            }
+            EventSource::Schedule { .. } => {
+                if route.where_in.is_some() {
+                    return Err(check::invalid(format!(
+                        "route '{name}' cannot filter a schedule by a row column"
+                    )));
+                }
+                if let Some((f, read)) = read {
+                    return Err(check::invalid(format!(
+                        "route '{name}' supplies a schedule to function '{f}', which reads a row \
+                         of table '{read}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}

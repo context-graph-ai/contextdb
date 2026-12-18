@@ -4,11 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use super::select::routes_on;
+use super::select::{RouteChange, routes_on};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::store::{ChangeSet, ChangedRow, ChangedTable, EventRoute, Read as _, TableId};
-use crate::types::EventTypeTrigger::{self, Delete, Insert, Update};
+use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
 use crate::types::{Result, Value};
 
@@ -27,8 +27,13 @@ pub(crate) fn save_rows(
 ) -> Result<SavedRows> {
     let mut held = quota.lease(0, "routed rows")?;
     let listens = |table: &ChangedTable| {
-        let listening =
-            |op| table.ops.may_include(op) && routes_on(catalog, table.id, op).next().is_some();
+        let listening = |operation| {
+            let change = RouteChange::Row {
+                table: table.id,
+                operation,
+            };
+            table.ops.may_include(operation) && routes_on(catalog, change).next().is_some()
+        };
         [Insert, Update, Delete].into_iter().any(listening)
     };
     let mut routed = Vec::new();
@@ -81,7 +86,7 @@ pub(crate) fn save_rows(
             table: id,
             table_name: &table.name,
             key: &key,
-            op,
+            operation: op,
             columns: &table.meta.columns,
             missing: &table.missing,
         };
@@ -105,9 +110,42 @@ pub(crate) fn save_rows(
     Ok(SavedRows { count })
 }
 
+/// Saves one tick and counts every selected route at its destination.
+/// Returns the number of deliveries added, including siblings at one sink.
+pub(crate) fn save_schedule_due(
+    changes: &mut ChangeSet,
+    commit: Commit<'_>,
+    catalog: &Catalog,
+    schedule: &str,
+    quota: &Quota,
+) -> Result<usize> {
+    let mut held = quota.lease(0, "routed tick")?;
+    let mut chosen = Vec::new();
+    for listening in routes_on(catalog, RouteChange::Schedule(schedule)) {
+        held.room(&mut chosen, usize::MAX)?;
+        chosen.push(EventRoute {
+            sink: &listening.route.sink,
+            event_type: &listening.event_type.name,
+            route: &listening.route.name,
+        });
+    }
+    let event = changes.put_schedule_due(commit, schedule, &chosen)?;
+    let mut waiting: BTreeMap<&str, u64> = BTreeMap::new();
+    for route in &chosen {
+        if !waiting.contains_key(route.sink) {
+            held.grow(route.sink.len() as u64 + 96)?;
+        }
+        *waiting.entry(route.sink).or_default() += 1;
+    }
+    for (sink, deliveries) in waiting {
+        changes.add_waiting(sink, event, deliveries)?;
+    }
+    Ok(chosen.len())
+}
+
 /// What a commit did to a row, by whether the row is there after it and whether its key was new
 /// to the transaction; `None` for a row it made and then deleted.
-fn row_operation(present: bool, new_key: bool) -> Option<EventTypeTrigger> {
+fn row_operation(present: bool, new_key: bool) -> Option<RowOperation> {
     match (present, new_key) {
         (false, true) => None,
         (false, false) => Some(Delete),
@@ -126,7 +164,11 @@ fn select_routes<'c>(
     (held, loaded): (&mut Lease, &mut Lease),
 ) -> Result<()> {
     chosen.clear();
-    for listening in routes_on(catalog, row.table, row.op) {
+    let change = RouteChange::Row {
+        table: row.table,
+        operation: row.operation,
+    };
+    for listening in routes_on(catalog, change) {
         if let Some(predicate) = &listening.route.where_in {
             let value = changes.changed_value(row, table.column(&predicate.column)?, loaded)?;
             let selected =

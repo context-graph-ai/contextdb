@@ -99,11 +99,19 @@ error: SchemaInvalid | schema invalid: trigger 'elsewhere' on table 'sites' runs
 
 CREATE TRIGGER both_changes AFTER INSERT OR UPDATE ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
 ----
-error: PlanError | plan error: AFTER INSERT OR UPDATE is not supported: declare one trigger for each change
+error: PlanError | plan error: AFTER takes one change per trigger
 
-CREATE TRIGGER on_delete AFTER DELETE ON camera_checks FOR EACH ROW EXECUTE FUNCTION fill_camera_note();
+# AFTER DELETE runs the function on the row as the delete found it.
+CREATE TABLE removed (id INTEGER PRIMARY KEY, missed INTEGER, notes TEXT);
+CREATE FUNCTION keep_removed AS 'INSERT INTO removed VALUES ($camera_checks.id, $camera_checks.missed_checks, $camera_checks.notes)';
+CREATE TRIGGER on_delete AFTER DELETE ON camera_checks FOR EACH ROW EXECUTE FUNCTION keep_removed();
+
+DELETE FROM camera_checks WHERE id = 9;
+
+SELECT id, missed, notes FROM removed;
 ----
-error: TriggerEventUnsupported
+id | missed | notes  (read 1, compared 0)
+9 | 5 | Inspect camera cable
 
 # A function's refusal refuses the write that fired it, and nothing of the write is kept.
 CREATE FUNCTION bad_note AS 'UPDATE camera_checks SET missed_checks = ''many'' WHERE id = $camera_checks.id';
@@ -134,3 +142,83 @@ error: SchemaInvalid | schema invalid: function 'bad_note' does not exist
 CREATE PROCEDURE tidy;
 ----
 error: StoredProcNotSupported
+
+# RAISE('text') stops a statement with its text, only when evaluation reaches it.
+SELECT RAISE('can''t go on');
+----
+error: Raised | can't go on
+
+SELECT COALESCE('ok', RAISE('stop')) AS kept;
+----
+kept  (read 0, compared 0)
+ok
+
+SELECT COALESCE(NULL, RAISE('stop'));
+----
+error: Raised | stop
+
+SELECT COALESCE('ok', (SELECT RAISE('stop'))) AS kept;
+----
+kept  (read 0, compared 0)
+ok
+
+SELECT RAISE('no row') FROM sites;
+----
+?column?  (read 0, compared 0)
+
+SELECT id FROM camera_checks WHERE id = 7 OR RAISE('reached');
+----
+error: Raised | reached
+
+SELECT id FROM camera_checks WHERE id > 100 AND RAISE('unreached');
+----
+id  (read 2, compared 0)
+
+SELECT id FROM camera_checks WHERE RAISE('first') AND id > 100;
+----
+error: Raised | first
+
+SELECT RAISE('left') IN (SELECT RAISE('right'));
+----
+error: Raised | left
+
+INSERT INTO sites (id, name) VALUES (1, RAISE('no site'));
+----
+error: Raised | no site
+
+SELECT RAISE();
+----
+error: PlanError | plan error: RAISE requires exactly one argument
+
+SELECT RAISE('a', 'b');
+----
+error: PlanError | plan error: RAISE requires exactly one argument
+
+SELECT RAISE(name) FROM sites;
+----
+error: PlanError | plan error: RAISE requires a text literal
+
+SELECT RAISE(EXISTS (SELECT 1));
+----
+error: SubqueryNotSupported
+
+CREATE FUNCTION RaIsE AS 'SELECT 1';
+----
+error: SchemaInvalid | schema invalid: 'raise' is a function built into the engine
+
+# A guard: a delete is refused while a visible row names it, and nothing of it is kept.
+CREATE TABLE open_items (id INTEGER PRIMARY KEY, check_id INTEGER);
+INSERT INTO open_items VALUES (1, 7);
+CREATE FUNCTION guard_open AS 'SELECT RAISE(''camera check has an open item'') FROM open_items WHERE check_id = $camera_checks.id';
+CREATE TRIGGER keep_open AFTER DELETE ON camera_checks FOR EACH ROW EXECUTE FUNCTION guard_open();
+
+DELETE FROM camera_checks WHERE id = 7;
+----
+error: TriggerFunctionFailed | trigger keep_open ran function guard_open, whose statement was refused, so the write was refused: camera check has an open item
+
+DELETE FROM camera_checks WHERE id = 8;
+
+SELECT id FROM camera_checks ORDER BY id;
+----
+id  (read 1, compared 0)
+7

@@ -16,10 +16,11 @@ use crate::memory::{Lease, PeakLease};
 use crate::sql::ast;
 use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
-    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventTypeDecl, EventTypeTrigger,
+    ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventSource, EventTypeDecl,
     FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain, RetainUnit,
-    RouteDecl, RouteWhereIn, ScheduleDecl, SinkDecl, SinkType, SortDirection, StateMachine,
-    SyncDirection, TableMeta, TriggerDecl, TriggerEvent, TriggerRuns, Value, VectorSearchMode,
+    RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl, SinkType,
+    SortDirection, StateMachine, SyncDirection, TableMeta, TriggerDecl, TriggerType, Value,
+    VectorSearchMode,
 };
 
 /// The kind of a table's record, and the only one this code reads.
@@ -449,11 +450,11 @@ impl Stored for KeptCounts {
 
 /// What a trigger runs: one byte, 0 for the program's Rust code and 1 for a function, then the
 /// function's name.
-impl Stored for TriggerRuns {
+impl Stored for TriggerType {
     fn put(&self, out: &mut Encoded) {
         match self {
-            TriggerRuns::HostCode => out.0.push(0),
-            TriggerRuns::Function(name) => {
+            TriggerType::HostCode => out.0.push(0),
+            TriggerType::Function { name } => {
                 out.0.push(1);
                 name.put(out);
             }
@@ -462,28 +463,111 @@ impl Stored for TriggerRuns {
 
     fn get(read: &mut Reader) -> Option<Self> {
         match u8::get(read)? {
-            0 => Some(TriggerRuns::HostCode),
-            1 => Stored::get(read).map(TriggerRuns::Function),
+            0 => Some(TriggerType::HostCode),
+            1 => Stored::get(read).map(|name| TriggerType::Function { name }),
+            _ => None,
+        }
+    }
+}
+
+/// Stores the source of an event type with its own tag.
+impl Stored for EventSource {
+    /// Writes 0, the row table and operation, or 1 and the schedule name.
+    fn put(&self, out: &mut Encoded) {
+        match self {
+            EventSource::Row { table, operation } => {
+                out.0.push(0);
+                table.put(out);
+                operation.put(out);
+            }
+            EventSource::Schedule { schedule } => {
+                out.0.push(1);
+                schedule.put(out);
+            }
+        }
+    }
+
+    /// Rejects unknown source tags and incomplete names or operations.
+    fn get(read: &mut Reader) -> Option<Self> {
+        match u8::get(read)? {
+            0 => Stored::get(read).map(|(table, operation)| EventSource::Row { table, operation }),
+            1 => Stored::get(read).map(|schedule| EventSource::Schedule { schedule }),
+            _ => None,
+        }
+    }
+}
+
+/// Stores a callback tag or a function tag followed by its name.
+impl Stored for SinkType {
+    /// Writes the sink action and counts any function name in the heap charge.
+    fn put(&self, out: &mut Encoded) {
+        match self {
+            SinkType::Callback => out.0.push(0),
+            SinkType::Function { name } => {
+                out.0.push(1);
+                name.put(out);
+            }
+        }
+    }
+
+    /// Rejects unknown kinds and a function without its name.
+    fn get(read: &mut Reader) -> Option<Self> {
+        match u8::get(read)? {
+            0 => Some(SinkType::Callback),
+            1 => Stored::get(read).map(|name| SinkType::Function { name }),
+            _ => None,
+        }
+    }
+}
+
+/// Stores only the fields that apply to this schedule.
+impl Stored for ScheduleKind {
+    /// Writes the SaveTick tag alone or the Callback tag, name, policy and window.
+    fn put(&self, out: &mut Encoded) {
+        match self {
+            ScheduleKind::SaveTick => out.0.push(0),
+            ScheduleKind::Callback {
+                name,
+                missed_tick_policy,
+                catch_up_within_seconds,
+            } => {
+                out.0.push(1);
+                name.put(out);
+                missed_tick_policy.put(out);
+                catch_up_within_seconds.put(out);
+            }
+        }
+    }
+
+    /// Rejects unknown tags and incomplete TX records.
+    fn get(read: &mut Reader) -> Option<Self> {
+        match u8::get(read)? {
+            0 => Some(ScheduleKind::SaveTick),
+            1 => Stored::get(read).map(|(name, missed_tick_policy, catch_up_within_seconds)| {
+                ScheduleKind::Callback {
+                    name,
+                    missed_tick_policy,
+                    catch_up_within_seconds,
+                }
+            }),
             _ => None,
         }
     }
 }
 
 fields! {
-    TriggerDecl { name, table, event, including_sync, runs }
+    TriggerDecl { name, table, operation, including_sync, trigger_type }
     FunctionDecl { name, text }
-    EventTypeDecl { name, table, event }
-    SinkDecl { name, sink_type, url }
+    EventTypeDecl { name, source }
+    SinkDecl { name, sink_type }
     RouteWhereIn { column, values }
     RouteDecl { name, event_type, sink, where_in }
-    ScheduleDecl { name, every_ms, callback, missed_tick_policy, catch_up_within_seconds }
+    ScheduleDecl { name, every_ms, kind }
 }
 kinds! {
     Kind { Table, Trigger, EventType, Sink, Route, Schedule, Function }
     MissedTickPolicy { SkipAndAudit, CatchUp, FailLoud }
-    TriggerEvent { Insert, Update }
-    EventTypeTrigger { Insert, Update, Delete }
-    SinkType { Callback, Webhook }
+    RowOperation { Insert, Update, Delete }
 }
 pub(super) fn encode_named(event: &ast::NamedDeclaration) -> Encoded {
     use ast::NamedDeclaration::*;

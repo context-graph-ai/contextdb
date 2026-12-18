@@ -13,8 +13,8 @@ fn a_search_returns_the_nearest_rows_the_handle_may_see_and_no_hidden_row() {
     const DIMENSION: usize = 8;
     let db = support::open(&support::folder("visibility-search"));
     support::run(&db, GRANTS);
-    grant(&db, 1, "Agent", "report-reader", acl(1));
-    grant(&db, 2, "Human", "someone-else", acl(2));
+    grant(&db, 1, "agent", "report-reader", acl(1));
+    grant(&db, 2, "human", "someone-else", acl(2));
     support::run(
         &db,
         &format!(

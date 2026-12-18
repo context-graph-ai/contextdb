@@ -7,7 +7,7 @@ use super::{
     search_mode, signed, string, two_idents,
 };
 use crate::sql::ast::*;
-use crate::types::{Error, Result};
+use crate::types::{Error, MissedTickPolicy, Result, RowOperation, ScheduleKind};
 
 /// A clause written twice is refused.
 fn once(written: bool, clause: &str) -> Result<()> {
@@ -417,30 +417,19 @@ pub(super) fn create_index(pair: Pair<'_>) -> CreateIndex {
     index
 }
 
-/// The kind of row change one `INSERT`, `UPDATE` or `DELETE` word names.
-fn event_word(word: &Pair<'_>) -> crate::types::EventTypeTrigger {
-    use crate::types::EventTypeTrigger;
+/// The row operation one `INSERT`, `UPDATE` or `DELETE` word names.
+fn event_word(word: &Pair<'_>) -> RowOperation {
     match word.as_str().to_ascii_uppercase().as_str() {
-        "INSERT" => EventTypeTrigger::Insert,
-        "UPDATE" => EventTypeTrigger::Update,
-        _ => EventTypeTrigger::Delete,
-    }
-}
-
-/// A trigger's change: `INSERT` or `UPDATE`. `DELETE` belongs to event types only.
-fn trigger_event(word: &Pair<'_>) -> Result<crate::types::TriggerEvent> {
-    use crate::types::{EventTypeTrigger, TriggerEvent};
-    match event_word(word) {
-        EventTypeTrigger::Insert => Ok(TriggerEvent::Insert),
-        EventTypeTrigger::Update => Ok(TriggerEvent::Update),
-        EventTypeTrigger::Delete => Err(Error::TriggerEventUnsupported),
+        "INSERT" => RowOperation::Insert,
+        "UPDATE" => RowOperation::Update,
+        _ => RowOperation::Delete,
     }
 }
 
 /// `CREATE TRIGGER`, in either form. The form that runs a function names one change after
 /// `AFTER`: a trigger for two is declared as two triggers.
 fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
-    use crate::types::{TriggerDecl, TriggerRuns};
+    use crate::types::{TriggerDecl, TriggerType};
     let [name, table, function @ ..] = &idents(pair.clone())[..] else {
         unreachable!("a trigger's name and its table")
     };
@@ -449,14 +438,14 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
         return Ok(TriggerDecl {
             name: name.clone(),
             table: table.clone(),
-            event: trigger_event(&word)?,
+            operation: event_word(&word),
             including_sync: has(&pair, Rule::including_sync_clause),
-            runs: TriggerRuns::HostCode,
+            trigger_type: TriggerType::HostCode,
         });
     };
     let [word] = &after.into_inner().collect::<Vec<_>>()[..] else {
         return Err(Error::PlanError(
-            "AFTER INSERT OR UPDATE is not supported: declare one trigger for each change".into(),
+            "AFTER takes one change per trigger".into(),
         ));
     };
     let [function] = function else {
@@ -465,10 +454,75 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
     Ok(TriggerDecl {
         name: name.clone(),
         table: table.clone(),
-        event: trigger_event(word)?,
+        operation: event_word(word),
         including_sync: false,
-        runs: TriggerRuns::Function(function.clone()),
+        trigger_type: TriggerType::Function {
+            name: function.clone(),
+        },
     })
+}
+
+/// `EVERY <n> SECONDS`: a positive whole number of seconds, in milliseconds.
+fn seconds_interval(seconds: &Pair<'_>) -> Result<u64> {
+    let digits = first(seconds.clone());
+    let refused = || {
+        let text = crate::types::excerpt(seconds.as_str());
+        Error::PlanError(format!("invalid schedule interval: {text}"))
+    };
+    let count: u64 = digits.as_str().parse().map_err(|_| refused())?;
+    count
+        .checked_mul(1000)
+        .filter(|ms| *ms > 0)
+        .ok_or_else(refused)
+}
+
+/// `EVERY '<n> <unit>' TX (code) [MISSED_TICK_POLICY '<policy>' [WITHIN <n> SECONDS]]`: the
+/// interval in milliseconds and the Rust code it runs.
+fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<(u64, ScheduleKind)> {
+    let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
+    let words: Vec<_> = text.split_whitespace().collect();
+    let multiplier = match words.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("millisecond" | "milliseconds") => 1,
+        Some("second" | "seconds") => 1000,
+        Some("minute" | "minutes") => 60_000,
+        Some("hour" | "hours") => 3_600_000,
+        _ => 0,
+    };
+    let every_ms = words
+        .first()
+        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|n| *n > 0 && words.len() == 2)
+        .ok_or_else(|| {
+            let text = crate::types::excerpt(&text);
+            Error::PlanError(format!("invalid schedule interval: {text}"))
+        })?;
+    let policy = child(pair.clone(), Rule::missed_tick_clause);
+    let missed_tick_policy = policy
+        .clone()
+        .map(|p| string(&first(p)).trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "skip-and-audit".into());
+    let missed_tick_policy = match missed_tick_policy.as_str() {
+        "skip-and-audit" => MissedTickPolicy::SkipAndAudit,
+        "catch-up" => MissedTickPolicy::CatchUp,
+        "fail-loud" => MissedTickPolicy::FailLoud,
+        _ => {
+            let policy = crate::types::excerpt(&missed_tick_policy);
+            return Err(Error::PlanError(format!(
+                "invalid missed tick policy: {policy}"
+            )));
+        }
+    };
+    let catch_up_within_seconds = policy
+        .and_then(|p| child(p, Rule::integer))
+        .map(|p| number(&p, "catch-up seconds"))
+        .transpose()?;
+    let kind = ScheduleKind::Callback {
+        name: code,
+        missed_tick_policy,
+        catch_up_within_seconds,
+    };
+    Ok((every_ms, kind))
 }
 
 /// `CREATE [OR REPLACE] FUNCTION name [()] AS '<statement>'`. Its text is read when the
@@ -511,17 +565,24 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
         Rule::create_trigger_stmt => Trigger(trigger(pair.clone())?),
         Rule::create_event_type_stmt => EventType(EventTypeDecl {
             name,
-            table: names.next().expect("a table"),
-            event: event(),
+            source: match child(pair.clone(), Rule::schedule_source) {
+                Some(schedule) => EventSource::Schedule {
+                    schedule: first_ident(schedule),
+                },
+                None => EventSource::Row {
+                    table: names.next().expect("a table"),
+                    operation: event(),
+                },
+            },
         }),
         Rule::create_sink_stmt => Sink(SinkDecl {
             name,
-            // With no TYPE, the sink is a callback.
-            sink_type: match child(pair.clone(), Rule::sink_type) {
-                Some(kind) if kind.as_str().eq_ignore_ascii_case("webhook") => SinkType::Webhook,
-                _ => SinkType::Callback,
+            sink_type: match child(pair.clone(), Rule::sink_function) {
+                Some(function) => SinkType::Function {
+                    name: first_ident(function),
+                },
+                None => SinkType::Callback,
             },
-            url: child(pair.clone(), Rule::sink_url_clause).map(|p| string(&first(p))),
         }),
         Rule::create_route_stmt => Route(RouteDecl {
             name,
@@ -533,52 +594,14 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
             }),
         }),
         Rule::create_schedule_stmt => {
-            let text = string(&get(Rule::string));
-            let words: Vec<_> = text.split_whitespace().collect();
-            let multiplier = match words.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
-                Some("millisecond" | "milliseconds") => 1,
-                Some("second" | "seconds") => 1000,
-                Some("minute" | "minutes") => 60_000,
-                Some("hour" | "hours") => 3_600_000,
-                _ => 0,
+            let (every_ms, kind) = match child(pair.clone(), Rule::schedule_seconds) {
+                Some(seconds) => (seconds_interval(&seconds)?, ScheduleKind::SaveTick),
+                None => callback_schedule(&pair, names.next().expect("the code it runs"))?,
             };
-            let every_ms = words
-                .first()
-                .and_then(|s| s.parse::<u64>().ok())
-                .and_then(|n| n.checked_mul(multiplier))
-                .filter(|n| *n > 0 && words.len() == 2)
-                .ok_or_else(|| {
-                    Error::PlanError(format!(
-                        "invalid schedule interval: {}",
-                        crate::types::excerpt(&text)
-                    ))
-                })?;
-            let policy = child(pair.clone(), Rule::missed_tick_clause);
-            let missed_tick_policy = policy
-                .clone()
-                .map(|p| string(&first(p)).trim().to_ascii_lowercase())
-                .unwrap_or_else(|| "skip-and-audit".into());
-            let missed_tick_policy = match missed_tick_policy.as_str() {
-                "skip-and-audit" => MissedTickPolicy::SkipAndAudit,
-                "catch-up" => MissedTickPolicy::CatchUp,
-                "fail-loud" => MissedTickPolicy::FailLoud,
-                _ => {
-                    return Err(Error::PlanError(format!(
-                        "invalid missed tick policy: {}",
-                        crate::types::excerpt(&missed_tick_policy)
-                    )));
-                }
-            };
-            let catch_up_within_seconds = policy
-                .and_then(|p| child(p, Rule::integer))
-                .map(|p| number(&p, "catch-up seconds"))
-                .transpose()?;
             Schedule(ScheduleDecl {
                 name,
                 every_ms,
-                callback: names.next().expect("a callback"),
-                missed_tick_policy,
-                catch_up_within_seconds,
+                kind,
             })
         }
         rule => {

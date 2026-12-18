@@ -581,7 +581,7 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
         let (q, other) = (q(n), q(3 - n));
         for sql in [
             format!("CREATE TABLE {q} (id TEXT PRIMARY KEY)"),
-            format!("CREATE SINK {q} TYPE webhook URL 'https://example.invalid'"),
+            format!("CREATE SINK {q}"),
             format!("CREATE TRIGGER {q} ON {q} WHEN UPDATE"),
             format!("CREATE EVENT TYPE {q} WHEN UPDATE ON {q}"),
             format!("CREATE ROUTE {q} EVENT {other} TO {q}"),

@@ -9,8 +9,8 @@ use super::*;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The text is not SQL this library reads: a syntax error. Returned by every `execute`,
-    /// before anything runs. The text names what was not understood.
+    /// SQL syntax was refused. Invalid CREATE SINK clauses report the location
+    /// without repeating the rejected text.
     ParseError(String),
     /// The statement reads as SQL and cannot be run as written. Returned by every `execute`:
     /// for a statement or clause that only a later version supports (the text names it and
@@ -18,8 +18,6 @@ pub enum Error {
     /// number, arithmetic on a value that is not a number, an integer out of range, or a
     /// division by zero.
     PlanError(String),
-    /// Transactional triggers support INSERT and UPDATE only.
-    TriggerEventUnsupported,
     /// No stored sink has this name.
     SinkNotDeclared { sink_name: String },
     /// `text` is not an event id, `<commit>.<index>`.
@@ -36,6 +34,17 @@ pub enum Error {
     },
     /// A principal-scoped handle cannot register another principal.
     SinkPrincipalMismatch,
+    /// A SQL function already handles this sink's deliveries.
+    /// The attempted callback registration changed nothing.
+    SinkIsSqlFunction {
+        /// The declared sink that runs SQL.
+        sink: String,
+    },
+    /// SQL reached RAISE. A trigger keeps this cause inside TriggerFunctionFailed.
+    Raised {
+        /// The decoded message, displayed without a prefix.
+        message: std::sync::Arc<str>,
+    },
     /// A principal was asked for with an empty issuer or subject, which names no one. Returned
     /// by [`crate::Subject::id`], [`crate::Principal::agent`] and their kind, before any handle,
     /// reader or sink can be given it.
@@ -47,10 +56,9 @@ pub enum Error {
     /// One text, table list, or event count in a saved event exceeded the 32-bit limit the
     /// binary format can hold.
     EventTooLarge,
-    /// The stored trigger or schedule `declaration` has no code named `code` in this open: an
-    /// open that gave none of a saved one's code, a `CREATE TRIGGER` or `CREATE SCHEDULE` whose
-    /// code was not given at open, or, opened with `DatabaseOpenOptions::without_code`, a write
-    /// to a table one of whose triggers has no code. Nothing changes.
+    /// A Rust trigger or TX schedule needs code absent from this open.
+    /// `declaration` identifies the trigger or schedule. `code` is the missing
+    /// registration. The write is refused, including when a SQL sink attempted it.
     CallbackMissing { declaration: String, code: String },
     /// Callback writes exceeded the carried cascade bound; nothing commits.
     TriggerCascadeDepthExceeded { trigger_name: String, depth: u32 },
@@ -465,6 +473,10 @@ impl fmt::Display for Error {
             Error::EventTooLarge => {
                 f.write_str("an event exceeded the 32-bit limit its stored form can hold")
             }
+            Error::SinkIsSqlFunction { sink } => {
+                write!(f, "sink '{sink}' runs a SQL function and cannot accept a callback")
+            }
+            Error::Raised { message } => f.write_str(message),
             Error::SinkPrincipalMismatch => write!(
                 f,
                 "principal-scoped handles cannot register sinks for another principal"
@@ -499,9 +511,6 @@ impl fmt::Display for Error {
                 "callback handle cannot perform {operation} outside its active transaction thread"
             ),
             Error::CallbackReentry { operation } => write!(f, "refused in a callback: {operation}"),
-            Error::TriggerEventUnsupported => {
-                write!(f, "triggers support INSERT and UPDATE, not DELETE")
-            }
             Error::PlanError(detail) => write!(f, "plan error: {detail}"),
             Error::TableNotFound(table) => write!(f, "table not found: {table}"),
             Error::ColumnNotFound { table, column } => {

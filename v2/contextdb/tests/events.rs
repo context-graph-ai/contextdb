@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use contextdb::{
-    ChangeSet, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, InSave, ScopedDatabase,
-    SinkError, SinkEvent, TriggerContext, TriggerEvent, Value, params,
+    ChangeSet, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, InSave, RowOperation,
+    ScopedDatabase, SinkError, SinkEvent, TriggerContext, Value, params,
 };
 use support::*;
 use workev::open_with;
@@ -49,8 +49,8 @@ const RECORDS: [&str; 3] = ["entities", "incidents", "notifications"];
 
 #[test]
 fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
-    for event in [TriggerEvent::Insert, TriggerEvent::Update] {
-        let updating = event == TriggerEvent::Update;
+    for event in [RowOperation::Insert, RowOperation::Update] {
+        let updating = event == RowOperation::Update;
         let outcomes = "commit rollback refused narrowed reentry panic control rewind self overtaken swap reuse";
         for outcome in outcomes.split_whitespace() {
             let probe = matches!(outcome, "swap" | "reuse");
@@ -69,14 +69,14 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             let other: Arc<Mutex<Option<ScopedDatabase>>> = Default::default();
             let (behind, reentering) = (writer.clone(), other.clone());
             let callback = move |host: &InSave<'_>, ctx: &TriggerContext| {
-                let id = ctx.row_values["id"].clone();
-                observed.lock().unwrap().push((ctx.tx, id, ctx.event));
+                let id = ctx.values["id"].clone();
+                observed.lock().unwrap().push((ctx.tx, id, ctx.operation));
                 if ctx.table != "notes" || ctx.trigger_name != "derive" || probe {
                     return Ok(());
                 }
-                assert_eq!(ctx.event, expected_event);
+                assert_eq!(ctx.operation, expected_event);
                 assert_eq!(ctx.depth, 1, "sibling rows start at depth one");
-                assert_eq!(ctx.row_values["payload"], text(&body));
+                assert_eq!(ctx.values["payload"], text(&body));
                 let writer = behind.lock().unwrap().upgrade().unwrap();
                 let refused = std::thread::scope(|s| {
                     s.spawn(|| writer.execute("INSERT INTO parents VALUES (97)", &params! {}))
@@ -95,7 +95,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                         "a callback's own DROP TRIGGER is reentry, as SET: {e}"
                     );
                 }
-                let Value::Int64(pid) = ctx.row_values["pid"] else {
+                let Value::Int64(pid) = ctx.values["pid"] else {
                     panic!("pid is an integer")
                 };
                 let parent = pid + if outcome == "refused" { 100 } else { 0 };
@@ -122,7 +122,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                     "self" => {
                         host.execute(
                             "UPDATE notes SET pid = 0 WHERE id = $id",
-                            &params! { "id" => ctx.row_values["id"].clone() },
+                            &params! { "id" => ctx.values["id"].clone() },
                         )?;
                     }
                     _ => {}
@@ -214,7 +214,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 let calls = seen.lock().unwrap();
                 let counts = |id, op| calls.iter().filter(|c| c.1 == id && c.2 == op).count();
                 let counts = [Value::Int64(1), Value::Int64(2)]
-                    .map(|id| [counts(id.clone(), event), counts(id, TriggerEvent::Update)]);
+                    .map(|id| [counts(id.clone(), event), counts(id, RowOperation::Update)]);
                 let swap = usize::from(outcome == "swap");
                 assert_eq!(counts, [[1, swap], [0, 1]]);
                 assert_eq!(calls.len(), 2 + swap);
@@ -397,7 +397,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
         let mut options = DatabaseOpenOptions::default();
         options.trigger("next", move |host, ctx| {
             observed.lock().unwrap().push(ctx.depth);
-            let Value::Int64(id) = ctx.row_values["id"] else {
+            let Value::Int64(id) = ctx.values["id"] else {
                 panic!("id is an integer")
             };
             assert_eq!(i64::from(ctx.depth), id);
@@ -409,7 +409,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             }
             Ok(())
         });
-        options.trigger("wide", move |host, ctx| match ctx.row_values["id"] {
+        options.trigger("wide", move |host, ctx| match ctx.values["id"] {
             Value::Int64(1100) => host
                 .execute("INSERT INTO chain VALUES (101),(102),(103)", &params! {})
                 .map(drop),
@@ -600,7 +600,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
 #[test]
 fn a_sink_is_delivered_to_once_for_each_event() {
     // Runnable sinks bypass pending work; deletes keep defaults; JSON stays inside the limit.
-    for case in "delivered transient uncertain permanent pending denied dropped webhook replacement
+    for case in "delivered transient uncertain permanent pending denied dropped replacement
                     connected starved settled evolved json json12"
         .split_whitespace()
     {
@@ -619,12 +619,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         let when = ["INSERT", "DELETE"][usize::from(case == "evolved")];
         let sql = format!("CREATE EVENT TYPE added WHEN {when} ON notices");
         run(&db, &sql);
-        let kind = if case == "webhook" {
-            "webhook URL 'https://example.invalid/hook'"
-        } else {
-            "callback"
-        };
-        run(&db, &format!("CREATE SINK outgoing TYPE {kind}"));
+        run(&db, "CREATE SINK outgoing TYPE callback");
         let route = "CREATE ROUTE notify EVENT added TO outgoing WHERE lane IN ('a')";
         run(&db, route);
         if case == "starved" {
@@ -639,7 +634,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             let (sent, received) = std::sync::mpsc::channel();
             let _connected = db
                 .connect_sink("outgoing", None, move |event| {
-                    if event.row_values["id"] != Value::Int64(1) {
+                    if event.values()["id"] != Value::Int64(1) {
                         return Err(SinkError::Permanent("bad".into()));
                     }
                     sent.send(event.event_id).unwrap();
@@ -725,7 +720,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             run(&db, "DROP TABLE notices");
         }
         assert!(attempts.lock().unwrap().is_empty());
-        let success = ["delivered", "webhook", "starved", "evolved"].contains(&case);
+        let success = ["delivered", "starved", "evolved"].contains(&case);
         let pass = db.run_maintenance_cycle().unwrap();
         let ceiling = baseline + bytes as u64 + (1 << 20);
         assert!(!json || charged.lock().unwrap().0 <= ceiling);
@@ -736,10 +731,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         let attempted =
             usize::from(!matches!(case, "pending" | "denied" | "dropped")) * first as usize;
         assert_eq!(attempts.lock().unwrap().len(), attempted);
-        if matches!(
-            case,
-            "pending" | "transient" | "uncertain" | "permanent" | "webhook"
-        ) {
+        if matches!(case, "pending" | "transient" | "uncertain" | "permanent") {
             let metrics = db.sink_metrics("outgoing").unwrap();
             assert_eq!(metrics.queued, u64::from(!success && case != "permanent"));
             assert_eq!(metrics.delivered, u64::from(success));
@@ -769,13 +761,13 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         for (index, event) in calls.iter().enumerate() {
             assert_eq!(event.route, "notify");
             assert_eq!(event.event_type, "added");
-            assert_eq!(event.table, "notices");
+            assert_eq!(event.table(), "notices");
             let default = Value::Text("open".into());
-            assert!(case != "evolved" || event.row_values["status"] == default);
-            assert!(!json || event.row_values["doc"] == doc);
+            assert!(case != "evolved" || event.values()["status"] == default);
+            assert!(!json || event.values()["doc"] == doc);
             let row = if count > 256 { index as i64 + 1 } else { 1 };
-            assert_eq!(event.row_values["id"], Value::Int64(row));
-            assert_eq!(event.at_lsn, commits[row as usize - 1]);
+            assert_eq!(event.values()["id"], Value::Int64(row));
+            assert_eq!(event.tx, commits[row as usize - 1]);
             if retry {
                 assert_eq!(event.event_id, calls[0].event_id, "stable retry identity");
             } else if index > 0 {
@@ -795,7 +787,7 @@ fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
             calls
                 .lock()
                 .unwrap()
-                .push((code, event.row_values["id"].clone()));
+                .push((code, event.values()["id"].clone()));
             Ok(())
         })
         .unwrap()
@@ -882,9 +874,9 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     let calls = seen.clone();
     let _connected = db
         .connect_sink("outgoing", None, move |event| {
-            let id = event.row_values["id"].clone();
+            let id = event.values()["id"].clone();
             let body = "x".repeat(if id == Value::Int64(1) { 2 << 20 } else { 8 });
-            assert_eq!(event.row_values["body"], text(&body));
+            assert_eq!(event.values()["body"], text(&body));
             let delivery = (id, event.event_id, event.route.clone());
             calls.lock().unwrap().push(delivery);
             Ok(())
@@ -906,7 +898,7 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     // Two cycles refused the head for memory; delivery clears the flag and keeps the count.
     let m = || db.sink_metrics("outgoing").unwrap();
     assert_eq!((m().window_refusals, m().window_refused), (2, true));
-    assert_eq!(m().examined, 2, "each event is counted once");
+    assert_eq!(m().entries_examined, 2, "each event is counted once");
     // Each row comes with its own saved event's id, though the second is handed over first.
     let delivery = |row, at: usize| (Value::Int64(row), saved[at], "notify".to_owned());
     assert_eq!(&*seen.lock().unwrap(), &[delivery(2, 1)]);
@@ -961,7 +953,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             run(&db, "PURGE FROM queued WHERE id=1");
             let _connected = db
                 .connect_sink("outgoing", None, |event| {
-                    assert_eq!(event.row_values["id"], Value::Int64(2));
+                    assert_eq!(event.values()["id"], Value::Int64(2));
                     Ok(())
                 })
                 .unwrap();
@@ -972,7 +964,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
             let _connected = db
                 .connect_sink("outgoing", None, move |event| {
                     assert_eq!(event.event_id, tried, "the retry keeps the event's id");
-                    assert_eq!(event.row_values["body"], text(&"x".repeat(1 << 20)));
+                    assert_eq!(event.values()["body"], text(&"x".repeat(1 << 20)));
                     if terminal == "success" {
                         Ok(())
                     } else {
@@ -1072,7 +1064,7 @@ fn the_event_bus_status_is_charged_by_entry_and_given_back() {
     let text: usize = status
         .event_types
         .iter()
-        .map(|e| e.name.len() + e.trigger.len() + e.table.len())
+        .map(|e| e.name.len() + serde_json::to_string(&e.source).unwrap().len())
         .sum::<usize>()
         + status.sinks.iter().map(|s| s.name.len()).sum::<usize>()
         + status
@@ -1157,7 +1149,7 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     assert_eq!(batches[..2], [Some(256); 2], "a cycle delivers one batch");
     assert_eq!(batches[2], Some(88));
     let kept = kept.lock().unwrap();
-    let ids = kept.iter().map(|e| e.row_values["id"].clone());
+    let ids = kept.iter().map(|e| e.values()["id"].clone());
     assert_eq!(
         ids.collect::<Vec<_>>(),
         (1..=600).map(Value::Int64).collect::<Vec<_>>()
@@ -1170,7 +1162,7 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
 
 struct Veto;
 impl DatabasePlugin for Veto {
-    fn pre_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
+    fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
         std::hint::black_box(vec![1_u8; 8 << 20]); // memory the refusal must give back
         Err(Error::PlanError("veto".into()))
     }
@@ -1255,7 +1247,7 @@ fn hidden_events_wait_while_later_visible_events_are_delivered_first() {
     let ids = |kept: &Mutex<Vec<SinkEvent>>| {
         let kept = kept.lock().unwrap();
         kept.iter()
-            .map(|e| e.row_values["id"].clone())
+            .map(|e| e.values()["id"].clone())
             .collect::<Vec<_>>()
     };
     let narrowed = kept_events(
@@ -1276,14 +1268,14 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
     let db = open(&folder);
     run(
         &db,
-        "CREATE TABLE acl_grants (id INTEGER PRIMARY KEY, principal_kind TEXT, \
-         principal_id TEXT, acl_id UUID)",
+        "CREATE TABLE acl_grants (id INTEGER PRIMARY KEY, issuer TEXT, \
+         subject TEXT, acl_id UUID)",
     );
     run(
         &db,
         "CREATE TABLE notices (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES acl_grants(acl_id))",
     );
-    let grant = "INSERT INTO acl_grants VALUES (1, 'Agent', 'a', $acl)";
+    let grant = "INSERT INTO acl_grants VALUES (1, 'agent', 'a', $acl)";
     db.execute(grant, &params! { "acl" => acl(1) })
         .expect("grant access id 1");
     run(&db, "CREATE EVENT TYPE added WHEN INSERT ON notices");
@@ -1302,7 +1294,7 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
     let into = delivered.clone();
     let _connected = db
         .connect_sink("outgoing", Some(agent("a")), move |event| {
-            into.lock().unwrap().push(event.row_values["id"].clone());
+            into.lock().unwrap().push(event.values()["id"].clone());
             Ok(())
         })
         .expect("connect the sink as agent a");
@@ -1319,7 +1311,7 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
     let into = as_host.clone();
     let _connected = db
         .connect_sink("outgoing", Some(contextdb::Principal::HOST), move |event| {
-            into.lock().unwrap().push(event.row_values["id"].clone());
+            into.lock().unwrap().push(event.values()["id"].clone());
             Ok(())
         })
         .expect("connect the sink as the host");
@@ -1381,4 +1373,46 @@ fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
     );
     as_host.disconnect();
     assert_eq!(db.memory_used().expect("memory used"), before_host);
+}
+
+#[test]
+fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let into = seen.clone();
+    let mut options = DatabaseOpenOptions::default();
+    options.trigger("gone", move |_, ctx| {
+        assert_eq!(ctx.operation, RowOperation::Delete);
+        let values = ctx.values.iter().map(|(k, v)| format!("{k}={v:?}"));
+        into.lock()
+            .unwrap()
+            .push(values.collect::<Vec<_>>().join(" "));
+        Ok(())
+    });
+    let db = open_with(&folder("trigger-delete"), options).unwrap();
+    run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    run(&db, "INSERT INTO notes VALUES (1, 'one'), (2, 'two')");
+    run(&db, "ALTER TABLE notes ADD COLUMN lane TEXT DEFAULT 'a'");
+    run(&db, "CREATE TRIGGER gone ON notes WHEN DELETE");
+    // A stored row reads a column added after it as its default; in one write, an edited row
+    // and a row made and removed each fire once with what the delete removed; PURGE fires none.
+    run(&db, "DELETE FROM notes WHERE id = 1");
+    let tx = db.transaction().unwrap();
+    for sql in [
+        "UPDATE notes SET body = 'edited' WHERE id = 2",
+        "DELETE FROM notes WHERE id = 2",
+        "INSERT INTO notes (id, body) VALUES (3, 'brief')",
+        "DELETE FROM notes WHERE id = 3",
+        "INSERT INTO notes (id, body) VALUES (3, 'kept')",
+    ] {
+        run(&tx, sql);
+    }
+    tx.commit().unwrap();
+    run(&db, "PURGE FROM notes WHERE id = 3");
+    let text = |t: &str| format!("Text({t:?})");
+    let row = |id, body: &str| format!("body={} id=Int64({id}) lane={}", text(body), text("a"));
+    let wanted = [row(1, "one"), row(2, "edited"), row(3, "brief")];
+    assert_eq!(*seen.lock().unwrap(), wanted);
 }

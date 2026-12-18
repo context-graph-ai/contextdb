@@ -2,7 +2,7 @@
 use super::*;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use support::{Child, Run, for_each_trial, learned};
+use support::{Child, RowDelivery, Run, for_each_trial, learned};
 
 // Extra setup is SQL; each operation preserves row zero as an unrelated confirmed neighbour.
 const CASES: &[(&str, &str, &str)] = &[
@@ -449,7 +449,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
     type Handed = Arc<Mutex<Vec<[Value; 4]>>>;
-    fn pick(values: &HashMap<String, Value>) -> [Value; 4] {
+    fn pick(values: &std::collections::BTreeMap<String, Value>) -> [Value; 4] {
         ["id", "n", "body", "seen"].map(|column| values[column].clone())
     }
     let (folder, n) = (support::folder("bulk-update"), 2000);
@@ -461,9 +461,9 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         let mut options = DatabaseOpenOptions::default();
         options.memory_limit = limit;
         let (felt, meddle) = (felt.clone(), meddle.clone());
-        options.trigger("touched", move |save, context| {
-            felt.lock().unwrap().push(pick(&context.row_values));
-            if meddle.load(Ordering::SeqCst) && context.row_values["id"] == Value::Int64(1) {
+        let code = move |save: &contextdb::InSave<'_>, context: &contextdb::TriggerContext| {
+            felt.lock().unwrap().push(pick(&context.values));
+            if meddle.load(Ordering::SeqCst) && context.values["id"] == Value::Int64(1) {
                 save.execute("DELETE FROM u WHERE id = 1999", &params! {})?;
                 save.execute(
                     "UPDATE u SET body = 'edited' WHERE id IN (0, 1998)",
@@ -472,7 +472,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
                 save.execute("UPDATE u SET body = 'never' WHERE id = 2000", &params! {})?;
             }
             // Row 1 moved to 5000: a new row 1, inserted and updated, fires as any other.
-            if context.row_values["id"] == Value::Int64(5000) {
+            if context.values["id"] == Value::Int64(5000) {
                 save.execute(
                     "INSERT INTO u VALUES (1, 1, 9001, 'back', NULL, NULL)",
                     &params! {},
@@ -480,7 +480,9 @@ fn a_bulk_update_is_written_through_as_it_matches() {
                 save.execute("UPDATE u SET body = 'again' WHERE id = 1", &params! {})?;
             }
             Ok(())
-        });
+        };
+        options.trigger("gone", code.clone());
+        options.trigger("touched", code);
         support::open_with(&folder, options).expect("open the store for writing")
     };
     // Connects the route's sink, which the seeding open declares; the code stays connected.
@@ -488,7 +490,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         let heard = sent.clone();
         let _connected = db
             .connect_sink("outgoing", None, move |event| {
-                heard.lock().unwrap().push(pick(&event.row_values));
+                heard.lock().unwrap().push(pick(event.values()));
                 Ok(())
             })
             .unwrap();
@@ -678,11 +680,26 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let [_, fired] = once(&db, (1, 2));
     assert_eq!(fired[&1][2], text("again"));
     let tx = db.transaction().unwrap();
-    let held = tx.execute("UPDATE u SET body = $body", &params! {"body" => body});
+    let held = tx.execute(
+        "UPDATE u SET body = $body",
+        &params! {"body" => body.clone()},
+    );
     assert!(
         matches!(held, Err(Error::MemoryLimitExceeded { .. })),
         "{held:?}"
     );
+    drop(tx);
+    // A DELETE written through fires each removed row once, as the statement found it.
+    db.execute(
+        "UPDATE u SET body = $body WHERE id < 2000",
+        &params! {"body" => body.clone()},
+    )
+    .unwrap();
+    once(&db, (1999, 1999));
+    support::run(&db, "CREATE TRIGGER gone ON u WHEN DELETE");
+    support::run(&db, "DELETE FROM u WHERE id < 2000");
+    let [_, fired] = once(&db, (0, 1999));
+    assert!(fired.values().all(|row| row[2] == body), "as found");
 }
 
 /// A state change of `n` rows, each followed by the row that references it, is followed

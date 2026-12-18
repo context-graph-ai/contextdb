@@ -333,7 +333,17 @@ fn function_call(pair: Pair<'_>) -> Result<Expr> {
             _ => expr(arg)?,
         });
     }
-    Ok(Expr::FunctionCall { name, args })
+    if !name.eq_ignore_ascii_case("raise") {
+        return Ok(Expr::FunctionCall { name, args });
+    }
+    let refused = |detail: &str| Err(Error::PlanError(detail.into()));
+    match <[Expr; 1]>::try_from(args) {
+        Ok([Expr::Literal(crate::types::Value::Text(message))]) => Ok(Expr::Raise {
+            message: message.into(),
+        }),
+        Ok(_) => refused("RAISE requires a text literal"),
+        Err(_) => refused("RAISE requires exactly one argument"),
+    }
 }
 
 /// The sort keys of an ORDER BY, in written order.

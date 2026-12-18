@@ -16,10 +16,10 @@ use crate::query::{QueryResult, Reader};
 use crate::schema::{Catalog, RowRead, Table};
 use crate::sql::ast::NamedDeclaration;
 use crate::sql::{Effect, Plan};
-use crate::store::{Key, Read, StagedValues, TableId};
+use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::locked;
 use crate::types::{
-    Error, EventTypeTrigger, Result, ScheduleDecl, TriggerContext, TriggerEvent, TriggerRuns, TxId,
+    Error, Result, RowOperation, ScheduleDecl, ScheduleKind, TriggerContext, TriggerType, TxId,
     Value, heap_bytes,
 };
 
@@ -75,14 +75,18 @@ impl Triggers {
         Ok(triggers)
     }
 
-    /// Refuses a trigger or schedule declaration that runs Rust code this open was not given.
-    /// A trigger that runs a function needs no code given at open and is not asked.
+    /// Checks the Rust code needed to declare a trigger or TX schedule.
+    /// SQL triggers and event schedules require no registration.
     pub(crate) fn require_host_code(&self, declared: &NamedDeclaration) -> Result<()> {
         match declared {
-            NamedDeclaration::Trigger(trigger) if trigger.runs == TriggerRuns::HostCode => {
+            NamedDeclaration::Trigger(trigger) if trigger.trigger_type == TriggerType::HostCode => {
                 self.callback(&trigger.name).map(drop)
             }
-            NamedDeclaration::Schedule(schedule) => self.schedule(schedule).map(drop),
+            NamedDeclaration::Schedule(ScheduleDecl {
+                name,
+                kind: ScheduleKind::Callback { name: code, .. },
+                ..
+            }) => self.schedule_code(name, code).map(drop),
             _ => Ok(()),
         }
     }
@@ -94,7 +98,7 @@ impl Triggers {
         for (event, _) in catalog.named_values() {
             if let NamedDeclaration::Trigger(trigger) = event
                 && trigger.table == table
-                && trigger.runs == TriggerRuns::HostCode
+                && trigger.trigger_type == TriggerType::HostCode
             {
                 self.callback(&trigger.name)?;
             }
@@ -123,11 +127,17 @@ impl Triggers {
             })
     }
 
-    pub(crate) fn schedule(&self, schedule: &ScheduleDecl) -> Result<Arc<ScheduleCode>> {
-        let code = self.code.schedules.get(&schedule.callback).cloned();
+    /// Finds the Rust code registered under `callback` for TX. If absent,
+    /// CallbackMissing names both the schedule and the missing registration.
+    pub(crate) fn schedule_code(
+        &self,
+        schedule: &str,
+        callback: &str,
+    ) -> Result<Arc<ScheduleCode>> {
+        let code = self.code.schedules.get(callback).cloned();
         code.ok_or_else(|| Error::CallbackMissing {
-            declaration: schedule.name.clone(),
-            code: schedule.callback.clone(),
+            declaration: schedule.into(),
+            code: callback.into(),
         })
     }
 }
@@ -233,8 +243,8 @@ enum FiredRun {
     /// The program's code, handed the row.
     Code {
         table: String,
-        event: TriggerEvent,
-        row_values: HashMap<String, Value>,
+        operation: RowOperation,
+        values: BTreeMap<String, Value>,
     },
     /// A function, with the values of the row it reads, each under `table.column`.
     Function {
@@ -250,7 +260,7 @@ struct Dispatch {
     seen: BTreeSet<(String, TableId, Key)>,
     held: Lease,
     /// The event the rows of a set written through fire, each read from its note.
-    through: Option<TriggerEvent>,
+    through: Option<RowOperation>,
 }
 
 /// A write after host code ran on it. The write comes back even when the code failed, so that
@@ -281,13 +291,16 @@ pub(crate) struct HostRun<W> {
 /// The rows it wrote fire triggers one level deeper.
 pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
-    let fires = |op: TriggerEvent| {
-        let op = EventTypeTrigger::from(op);
+    let fires = |op: RowOperation| {
         move |table: &crate::store::ChangedTable| {
             table.written_by.may_include(op) && triggers_on(catalog, table.id, op).next().is_some()
         }
     };
-    let any = [TriggerEvent::Insert, TriggerEvent::Update];
+    let any = [
+        RowOperation::Insert,
+        RowOperation::Update,
+        RowOperation::Delete,
+    ];
     if !any
         .into_iter()
         .any(|op| changes.changed_tables().any(|t| fires(op)(&t)))
@@ -342,18 +355,18 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
             match run {
                 FiredRun::Code {
                     table,
-                    event,
-                    row_values,
+                    operation,
+                    values,
                 } => run_code(
                     open,
                     save,
                     TriggerContext {
                         trigger_name,
                         table,
-                        event,
+                        operation,
                         tx,
                         depth,
-                        row_values,
+                        values,
                     },
                 )?,
                 FiredRun::Function { function, params } => {
@@ -420,20 +433,22 @@ fn run_function(
 }
 
 /// The values of `columns` of a firing row, each under its name as `name` gives it, charged to
-/// `held` with what reading a value stored outside the row takes.
-fn row_values(
+/// `held` with what reading a value stored outside the row takes. A column the stored row has
+/// no cell for reads as the table's stored default.
+fn row_values<Row: Default + Extend<(String, Value)>>(
     columns: impl Iterator<Item = (usize, String)>,
     (values, left): StagedValues<'_>,
-    staged: &Staged,
+    (table, staged): (&Table, &Staged),
     held: &mut Lease,
-) -> Result<HashMap<String, Value>> {
-    let mut row = HashMap::new();
+) -> Result<Row> {
+    let mut row = Row::default();
     for (at, name) in columns {
         let value = match left.iter().find(|(slot, _)| *slot == at) {
-            Some((_, beside)) => staged.changes.load(beside, held)?,
-            None => values[at].clone(),
-        };
-        row.insert(name, value);
+            Some((_, beside)) => Some(staged.changes.load(beside, held)?),
+            None => values.get(at).or_else(|| table.missing.get(at)).cloned(),
+        }
+        .unwrap_or(Value::Null);
+        row.extend([(name, value)]);
     }
     Ok(row)
 }
@@ -446,10 +461,10 @@ fn fired(
     table: &Table,
     row: StagedValues<'_>,
     staged: &Staged,
-    (event, depth): (TriggerEvent, u32),
+    (operation, depth): (RowOperation, u32),
 ) -> Result<(Fired, Lease)> {
-    let reads = match &trigger.runs {
-        TriggerRuns::Function(function) => {
+    let reads = match &trigger.trigger_type {
+        TriggerType::Function { name: function } => {
             let found = staged.catalog.function(function);
             Some(&found.expect("a trigger's function").reads)
         }
@@ -476,7 +491,8 @@ fn fired(
     let mut bytes = (trigger.name.len() + trigger.table.len()) as u64;
     columns(&mut |at, of, name| {
         let named = of.map_or(0, |of| of.len() + 1) + name.len() + 128;
-        bytes += named as u64 + row.0.get(at).map_or(0, heap_bytes);
+        let value = row.0.get(at).or_else(|| table.missing.get(at));
+        bytes += named as u64 + value.map_or(0, heap_bytes);
     })?;
     let mut held = staged.quota.lease(bytes, "trigger row context")?;
     let mut named = Vec::new();
@@ -486,16 +502,16 @@ fn fired(
             of.map_or_else(|| name.to_owned(), |of| format!("{of}.{name}")),
         ));
     })?;
-    let values = row_values(named.into_iter(), row, staged, &mut held)?;
-    let run = match &trigger.runs {
-        TriggerRuns::Function(function) => FiredRun::Function {
+    let named = named.into_iter();
+    let run = match &trigger.trigger_type {
+        TriggerType::Function { name: function } => FiredRun::Function {
             function: function.clone(),
-            params: values,
+            params: row_values(named, row, (table, staged), &mut held)?,
         },
         _ => FiredRun::Code {
             table: trigger.table.clone(),
-            event,
-            row_values: values,
+            operation,
+            values: row_values(named, row, (table, staged), &mut held)?,
         },
     };
     let fired = Fired {
@@ -541,27 +557,51 @@ pub(crate) fn with_bound(
 
 impl Dispatch {
     /// Queues the triggers `rows` fire; a row read from its note fires once and is not remembered.
+    /// A row DELETE removed from beneath the in-memory changes is read from that view.
     fn enqueue<'s>(
         &mut self,
         staged: &'s Staged,
-        rows: impl Iterator<Item = (TableId, &'s Key, StagedValues<'s>, TriggerEvent)>,
+        rows: impl Iterator<Item = (TableId, &'s Key, TriggerRow<'s>)>,
         depth: u32,
     ) -> Result<()> {
         let noted = depth == 1 && self.through.is_some();
-        for (table_id, key, row, event) in rows {
+        let changes = &staged.changes;
+        for (table_id, key, row) in rows {
+            let event = match row {
+                TriggerRow::Staged { operation, .. } => operation,
+                TriggerRow::DeletedFromBase => RowOperation::Delete,
+            };
             let Some(table) = staged.catalog.by_id(table_id) else {
                 continue;
             };
-            // A key with a note and a row in the view the statement left fired from its note.
-            let changes = &staged.changes;
-            if !noted
-                && self.through == Some(event)
-                && changes.noted(b'N', table_id, key, &staged.quota)?
-                && changes.committed().contains(table_id, key)?
+            if triggers_on(&staged.catalog, table_id, event)
+                .next()
+                .is_none()
             {
                 continue;
             }
-            for trigger in triggers_on(&staged.catalog, table_id, event.into()) {
+            // A key the statement wrote through fired from its note: a removed one was there
+            // when the statement began and is gone from the view it left.
+            if !noted
+                && self.through == Some(event)
+                && changes.noted(b'N', table_id, key, &staged.quota)?
+                && from_note(staged, event, table_id, key)?
+            {
+                continue;
+            }
+            let read;
+            let row = match row {
+                TriggerRow::Staged { values, .. } => values,
+                TriggerRow::DeletedFromBase => {
+                    let mut cover = staged.quota.peak_lease("trigger row")?;
+                    let stored = changes.committed().row(table_id, key, &mut cover)?;
+                    let stored = stored
+                        .ok_or_else(|| changes.damaged("a changed row is not where it was"))?;
+                    read = crate::store::split_cells(stored.cells);
+                    (&read.0[..], &read.1[..])
+                }
+            };
+            for trigger in triggers_on(&staged.catalog, table_id, event) {
                 // Charge the identity, temporary lookup key and queue slot before allocating.
                 if !noted {
                     let bytes = (trigger.name.len() + key.as_bytes().len() + 512) as u64;
@@ -592,24 +632,44 @@ impl Dispatch {
             return Ok(());
         };
         let (changes, quota) = (&staged.changes, &staged.quota);
-        let fires = |id| {
-            triggers_on(&staged.catalog, id, event.into())
-                .next()
-                .is_some()
-        };
+        let fires = |id| triggers_on(&staged.catalog, id, event).next().is_some();
         let mut cover = quota.peak_lease("trigger row")?;
         while self.initial.is_empty() && !after.is_empty() {
             let view = changes.committed();
-            match changes.next_written(view, after, &fires, (quota, &mut cover))? {
-                Some((id, key, Some(row))) => {
-                    let (values, left) = crate::store::split_cells(row.cells);
-                    let row = (id, &key, (&values[..], &left[..]), event);
-                    self.enqueue(staged, std::iter::once(row), 1)?;
-                }
-                Some(_) => {}
-                None => after.clear(),
-            }
+            let (id, key, row) =
+                match changes.next_written(view, after, &fires, (quota, &mut cover))? {
+                    // A removed key is read as the statement found it, and only if it was there.
+                    Some((id, key, None)) if event == RowOperation::Delete => {
+                        let row = changes.first().row(id, &key, &mut cover)?;
+                        (id, key, row)
+                    }
+                    Some((id, key, row)) if event != RowOperation::Delete => (id, key, row),
+                    Some(_) => continue,
+                    None => {
+                        after.clear();
+                        continue;
+                    }
+                };
+            let Some(row) = row else { continue };
+            let (values, left) = crate::store::split_cells(row.cells);
+            let values = (&values[..], &left[..]);
+            let row = TriggerRow::Staged {
+                operation: event,
+                values,
+            };
+            self.enqueue(staged, std::iter::once((id, &key, row)), 1)?;
         }
         Ok(())
     }
+}
+
+/// Whether a written-through key fired from its note: a written one is in the view the
+/// statement left, and a removed one was in the view it began with and is not in that view.
+fn from_note(staged: &Staged, event: RowOperation, table: TableId, key: &Key) -> Result<bool> {
+    let changes = &staged.changes;
+    let left = changes.committed().contains(table, key)?;
+    Ok(match event {
+        RowOperation::Delete => !left && changes.first().contains(table, key)?,
+        _ => left,
+    })
 }

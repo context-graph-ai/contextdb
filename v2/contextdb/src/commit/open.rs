@@ -125,6 +125,10 @@ impl Open {
             query::Work::new(&limits, &*self.clock, &self.cancelled, (None, self.verify))
                 .since(generation);
         counted.connected = Some(&connected);
+        let opened_without_code = self.triggers.without_code;
+        counted.status_mode = crate::types::StatusMode::Live {
+            opened_without_code,
+        };
         counted.checkpoint(false)?;
         counted.statements = Some(&self.statements);
         let (result, rows_read) = run(&counted);
@@ -142,7 +146,7 @@ impl Open {
         if let Plan::DeclareNamed(decl, _) = plan {
             self.triggers.require_host_code(decl)?;
         }
-        Ok(())
+        query::check_write_grant_table(plan, &self.newest()?.1, reader)
     }
 
     fn statement(

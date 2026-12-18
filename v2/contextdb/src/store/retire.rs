@@ -317,10 +317,7 @@ impl Owed {
         let StoredEvent::Kept(record) = record else {
             return 0;
         };
-        let routes = record
-            .row_header()
-            .into_iter()
-            .flat_map(|header| header.routes());
+        let routes = record.routes();
         let each = |route: EventRoute<'_>| 2 * Self::STAGED + 2 * route.sink.len() as u64;
         routes
             .map(|route| each(route) + route.route.len() as u64 + 160)
@@ -353,10 +350,7 @@ impl Owed {
         let StoredEvent::Kept(record) = record else {
             return Ok(());
         };
-        let Some(header) = record.row_header() else {
-            return Ok(());
-        };
-        for route in header.routes() {
+        for route in record.routes() {
             let place = match self.places.get_mut(route.sink) {
                 Some(place) => place,
                 None => {

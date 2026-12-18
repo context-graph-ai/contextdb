@@ -44,6 +44,8 @@ pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
 pub(crate) use subquery::tables_read;
 pub(crate) use table::equal;
 pub(crate) use table::{index_place, resumed};
+/// Lets writer admission reject an invalid grant table before removing old events.
+pub(crate) use visible::check_write_grant_table;
 pub(crate) use visible::{Reader, Visible};
 
 use crate::memory::Owned;
@@ -162,6 +164,8 @@ pub(crate) struct Work<'a> {
     pub(crate) verify: Verify,
     /// Whether a sink has code connected, for `SHOW SINKS`; `None` where no writer is known.
     pub(crate) connected: Option<Connected<'a>>,
+    /// Whether a live writer can dispatch schedules for this report.
+    pub(crate) status_mode: crate::types::StatusMode,
 }
 impl<'a> Work<'a> {
     pub(crate) fn new(
@@ -184,6 +188,7 @@ impl<'a> Work<'a> {
             observer,
             verify,
             connected: None,
+            status_mode: crate::types::StatusMode::Offline,
             generation: stop.load(Ordering::Relaxed),
             started: system::now_millis(clock),
         }
@@ -479,6 +484,7 @@ pub(crate) fn run(
         (
             work.map(|work| work.verify),
             work.and_then(|work| work.connected),
+            work.map_or_else(Default::default, |work| work.status_mode),
         ),
         (reader, params, now),
     )? {
@@ -561,8 +567,19 @@ fn collect(
     Ok(QueryResult::answer(columns, rows, held))
 }
 
-/// The values of the SELECTs of one statement, each under the place its text begins.
-pub(crate) type Values = Vec<(usize, sets::List)>;
+/// A prepared subquery's values or a refusal deferred until it is reached.
+pub(crate) enum SubqueryResult {
+    /// The completed scalar or membership values.
+    Values(sets::List),
+    /// A user refusal held until the outer expression reaches this result.
+    Raised {
+        /// The shared decoded message, allocated during parsing and planning.
+        message: std::sync::Arc<str>,
+    },
+}
+
+/// Results keyed by each expression subquery's starting position.
+pub(crate) type Values = Vec<(usize, SubqueryResult)>;
 
 /// Refuses `statement`, by its name, to a handle that declared a narrowing.
 pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {

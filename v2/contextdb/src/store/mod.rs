@@ -76,12 +76,12 @@ use crate::memory::{Lease, PeakLease, Quota};
 pub(crate) use crate::memory::{reader_page_cache_bytes, writer_page_cache_bytes};
 use crate::settings::Declared;
 use crate::system::{Opening::Folder, locked};
-use crate::types::{
-    Error, EventTypeTrigger, Result, SortDirection, TriggerEvent, TxId, Value, heap_bytes,
-};
+use crate::types::{Error, Result, RowOperation, SortDirection, TxId, Value, heap_bytes};
 pub use changes::ChangeSet;
 pub(crate) use changes::ChangedTable;
 pub(crate) use changes::RowGuard;
+/// The transaction's row input for trigger dispatch.
+pub(crate) use changes::TriggerRow;
 use changes::*;
 pub(crate) use disk::{AUDIT, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
 use disk::{Moment, Tables};

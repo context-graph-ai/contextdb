@@ -9,7 +9,7 @@ use super::bind::{bind, kind};
 use super::expression::Scope;
 use super::held::Rows;
 use super::plan::{self, Each, Given, Source};
-use super::{Values, Visible, aggregate, join, sets::List, union};
+use super::{SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
 use crate::memory::Lease;
 use crate::schema::Catalog;
 use crate::sql::ast::Select;
@@ -289,12 +289,13 @@ pub(super) fn values(
         let mut given = Given { ..*given };
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
-        let found = frame(query, 0, depth, &given, pass, single);
+        let found = match frame(query, 0, depth, &given, pass, single) {
+            Ok(found) => SubqueryResult::Values(found),
+            Err(Error::Raised { message }) => SubqueryResult::Raised { message },
+            Err(refused) => return Err(around(outer, query, refused)),
+        };
         pass.lease.room(&mut values, usize::MAX)?;
-        values.push((
-            query.at.0,
-            found.map_err(|refused| around(outer, query, refused))?,
-        ));
+        values.push((query.at.0, found));
     }
     Ok(values)
 }

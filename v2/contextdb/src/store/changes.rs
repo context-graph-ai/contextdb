@@ -70,8 +70,9 @@ pub struct ChangeSet {
     pub(super) copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
     pub(super) made: u64,
-    /// The staging operation, or None when the row leaves its key.
-    pub(crate) operation: Option<TriggerEvent>,
+    /// The statement operation for a trigger. None marks internal work such as
+    /// freeing an old key during UPDATE or removing a row during PURGE.
+    pub(crate) operation: Option<RowOperation>,
     /// Every staging call of a statement in order, each with what it put aside and the bytes it
     /// was counted as, so that the calls after a mark can be undone.
     pub(super) calls: Vec<(Undo, u64)>,
@@ -112,19 +113,20 @@ impl RowOps {
     const UPDATE: u8 = 2;
     const DELETE: u8 = 4;
 
-    fn bit(op: EventTypeTrigger) -> u8 {
+    fn bit(op: RowOperation) -> u8 {
         match op {
-            EventTypeTrigger::Insert => Self::INSERT,
-            EventTypeTrigger::Update => Self::UPDATE,
-            EventTypeTrigger::Delete => Self::DELETE,
+            RowOperation::Insert => Self::INSERT,
+            RowOperation::Update => Self::UPDATE,
+            RowOperation::Delete => Self::DELETE,
         }
     }
 
-    /// Also true for Update when a row was removed and then written again, which the commit
-    /// saves as an update.
-    pub(crate) fn may_include(self, op: EventTypeTrigger) -> bool {
+    /// Whether this operation can be present. A removal followed by an
+    /// insert can leave an update under the same key.
+    pub(crate) fn may_include(self, operation: RowOperation) -> bool {
         let again = Self::INSERT | Self::DELETE;
-        self.0 & Self::bit(op) != 0 || op == EventTypeTrigger::Update && self.0 & again == again
+        self.0 & Self::bit(operation) != 0
+            || operation == RowOperation::Update && self.0 & again == again
     }
 }
 
@@ -141,6 +143,20 @@ pub(crate) struct RowGuard {
     pub table: TableId,
     pub key: Key,
     pub columns: Vec<(usize, Value)>,
+}
+
+/// Where a trigger gets its input for one key.
+pub(crate) enum TriggerRow<'a> {
+    /// Current staged values or previous values retained for rollback by DELETE.
+    Staged {
+        /// The statement that wrote or removed the row.
+        operation: RowOperation,
+        /// Inline values and references to cells kept beside the row.
+        values: StagedValues<'a>,
+    },
+    /// DELETE removed a row with no previous staged replacement.
+    /// Read it from the view beneath the transaction's in-memory changes.
+    DeletedFromBase,
 }
 
 pub(super) struct StagedRow {
@@ -160,7 +176,7 @@ pub(super) struct StagedRow {
 /// What one staging call put aside: the record it changed and what was staged there before,
 /// `None` when nothing was.
 pub(super) enum Undo {
-    Row(u32, Key, Option<StagedRow>, Option<TriggerEvent>),
+    Row(u32, Key, Option<StagedRow>, Option<RowOperation>),
     Entry(u32, Key, Option<Option<Joined>>),
     Count(u32, Option<i64>),
     Kept(u32, Key, Option<i64>),
@@ -335,9 +351,9 @@ impl ChangeSet {
         let rows = self.rows.entry(table.0).or_default();
         let new_key = rows.get(&key).map_or(new_key, |before| before.new_key);
         let op = match (&values, new_key) {
-            (None, _) => EventTypeTrigger::Delete,
-            (Some(_), true) => EventTypeTrigger::Insert,
-            (Some(_), false) => EventTypeTrigger::Update,
+            (None, _) => RowOperation::Delete,
+            (Some(_), true) => RowOperation::Insert,
+            (Some(_), false) => RowOperation::Update,
         };
         let row = StagedRow {
             bytes: size_of::<Row>() as u64
@@ -355,8 +371,7 @@ impl ChangeSet {
         // Held with the table's summary charged above, or by `tallied` for a write in parts.
         let kinds = &mut self.tally.entry(table).or_default().1;
         kinds.ops.0 |= RowOps::bit(op);
-        let statement = self.operation.map_or(0, |by| RowOps::bit(by.into()));
-        kinds.written_by.0 |= RowOps::bit(op) | statement;
+        kinds.written_by.0 |= self.operation.map_or(0, RowOps::bit);
         Ok(())
     }
 
@@ -598,7 +613,7 @@ impl ChangeSet {
     pub(super) fn touched_since(
         &self,
         mark: usize,
-    ) -> impl Iterator<Item = (&u32, &Key, Option<TriggerEvent>)> {
+    ) -> impl Iterator<Item = (&u32, &Key, Option<RowOperation>)> {
         (mark..self.calls.len()).filter_map(move |i| match &self.calls[i].0 {
             Undo::Row(t, k, _, op) => (op.is_none()
                 || self.calls[i + 1..]
@@ -609,14 +624,35 @@ impl ChangeSet {
         })
     }
 
-    /// Rows touched since a mark, with their current values and staging operation.
+    /// Visits trigger inputs since the mark in staging order. DELETE lends
+    /// its previous values even though the key now has no row. An INSERT or
+    /// UPDATE that a later removal of its key supersedes gives no input.
     pub(crate) fn rows_changed_since(
         &self,
         mark: usize,
-    ) -> impl Iterator<Item = (TableId, &Key, StagedValues<'_>, TriggerEvent)> {
-        self.touched_since(mark).filter_map(|(t, k, op)| {
-            let (r, op) = (self.rows.get(t)?.get(k)?, op?);
-            Some((TableId(*t), k, (r.values.as_deref()?, &*r.left), op))
+    ) -> impl Iterator<Item = (TableId, &Key, TriggerRow<'_>)> {
+        (mark..self.calls.len()).filter_map(move |i| {
+            let Undo::Row(t, k, before, Some(operation)) = &self.calls[i].0 else {
+                return None;
+            };
+            let operation = *operation;
+            let row = match (operation, before) {
+                (RowOperation::Delete, None) => TriggerRow::DeletedFromBase,
+                (RowOperation::Delete, Some(before)) => TriggerRow::Staged {
+                    operation,
+                    values: (before.values.as_deref()?, &before.left),
+                },
+                _ => {
+                    let removed = self.calls[i + 1..].iter().any(|(later, _)| {
+                        matches!(later, Undo::Row(a, b, _, by) if a == t && b == k
+                            && matches!(by, None | Some(RowOperation::Delete)))
+                    });
+                    let r = self.rows.get(t)?.get(k).filter(|_| !removed)?;
+                    let values = (r.values.as_deref()?, &*r.left);
+                    TriggerRow::Staged { operation, values }
+                }
+            };
+            Some((TableId(*t), k, row))
         })
     }
 

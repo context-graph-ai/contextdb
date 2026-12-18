@@ -38,7 +38,8 @@ pub(crate) struct Deliveries {
 }
 
 impl Deliveries {
-    /// Connects `deliver` as the sink's code, replacing any, and returns its generation.
+    /// Registers host code for a callback sink and returns its generation.
+    /// Rejects a function sink or a conflict with the handle's declared principal.
     pub(crate) fn register<F>(
         &self,
         (catalog, quota): (&Catalog, &Quota),
@@ -50,7 +51,9 @@ impl Deliveries {
     where
         F: Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync + 'static,
     {
-        catalog.require_sink(name)?;
+        if catalog.require_sink(name)?.sink_type.function().is_some() {
+            return Err(Error::SinkIsSqlFunction { sink: name.into() });
+        }
         // A handle that declared a principal delivers as it, and may not ask for anyone else.
         // Any principal the sink retains (supplied here or inherited from a scoped handle) is
         // charged to this sink's registration lease.
@@ -131,13 +134,16 @@ impl Deliveries {
             .unwrap_or_default()
     }
 
+    /// Lists the catalog's sources and destinations. A live writer opened
+    /// without code pauses only TX schedules. Offline counts come from storage.
     pub(crate) fn status(
         &self,
         view: &View,
         catalog: &Catalog,
         quota: &Quota,
-        (live, paused): (bool, bool),
+        mode: StatusMode,
     ) -> Result<crate::Owned<EventBusStatus>> {
+        let live = matches!(mode, StatusMode::Live { .. });
         // A view a PURGE erased answers nothing, sinks declared or not.
         view.valid()?;
         let mut held = catalog.answering(quota, 1)?;
@@ -152,8 +158,7 @@ impl Deliveries {
             match event {
                 NamedDeclaration::EventType(event) => status.event_types.push(EventTypeStatus {
                     name: event.name.clone(),
-                    trigger: format!("{:?}", event.event).to_uppercase(),
-                    table: event.table.clone(),
+                    source: event.source.clone(),
                 }),
                 NamedDeclaration::Sink(sink) => {
                     let metrics = match live {
@@ -180,7 +185,7 @@ impl Deliveries {
                 }),
                 NamedDeclaration::Schedule(d) => status.schedules.push(ScheduleStatus {
                     name: d.name.clone(),
-                    paused,
+                    state: mode.schedule_state(&d.kind),
                 }),
                 _ => {}
             }

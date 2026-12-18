@@ -9,10 +9,9 @@ use super::table::Source;
 use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
-use crate::sql::ast::{BinOp, ColumnRef};
 use crate::store::Read;
 use crate::types::{
-    AGENT, ContextId, Error, HUMAN, Principal, Result, ScopeLabel, Subject, Uuid, Value,
+    ColumnType, ContextId, Error, Principal, Result, ScopeLabel, Subject, Uuid, Value,
 };
 
 /// Who is asking. Each rule a reader declares narrows what it is shown; `None` declares
@@ -56,18 +55,18 @@ pub(crate) struct Visible<'a> {
     pub(super) cover: PeakLease,
     table: &'a Table,
     reader: &'a Reader,
-    /// The table's access column and the grants its rows are asked for; `None` when no row is
-    /// asked for a grant. The grants are `None` when the catalog has no table of grants with
-    /// the columns a grant is read from: then nobody holds one.
-    acl: Option<(usize, Option<Grants<'a>>)>,
+    /// The table's access column and the grants its rows are asked for; `None` for a reader
+    /// that bypasses grants or a table with no access list.
+    acl: Option<(usize, Grants<'a>)>,
 }
 
 /// The grants of one principal: where they are found, and the ids already looked up.
 struct Grants<'a> {
-    /// The table of grants.
+    /// The table of grants, and the position of its access ID column.
     table: &'a Table,
-    /// What a row of it passes when it grants the access id bound to `$id` to the principal,
-    /// the values bound in it, and the columns it reads.
+    access: usize,
+    /// What a row of it passes when it grants the access ID to the principal's exact issuer
+    /// and subject, the values bound in it, and the columns it reads.
     filter: Expr,
     params: HashMap<String, Value>,
     filtered: Vec<bool>,
@@ -88,70 +87,37 @@ impl<'a> Visible<'a> {
     ) -> Result<Visible<'a>> {
         let cover = lease.peak_lease();
         let mut acl = None;
-        // A reader that declares no rule and no principal sees every row, administrator or not.
-        let declares = reader.contexts.is_some() || reader.scope_labels.is_some();
-        if let Some((column, from, access)) = &table.rules.acl
-            && (declares || reader.principal.is_some())
+        if let Some((from, [access, issuer, subject], (issued_by, name))) =
+            grant_table(table, catalog, reader)?
         {
-            // Grants are held by agents and people, by name: no principal, the host, the engine
-            // and any other issuer's principal hold none.
-            let actor = reader.principal.as_deref().map(Principal::actor);
-            let (kind, name) = match actor {
-                Some(Subject::Id(issued)) if issued.issuer() == AGENT => ("Agent", issued.name()),
-                Some(Subject::Id(issued)) if issued.issuer() == HUMAN => ("Human", issued.name()),
-                None | Some(Subject::Host | Subject::System | Subject::Id(_)) => {
-                    return Err(Error::PrincipalRequired {
-                        table: table.name.clone(),
-                    });
-                }
+            let columns = &from.meta.columns;
+            let named: usize = [access, issuer, subject]
+                .map(|at| columns[at].name.len())
+                .iter()
+                .sum();
+            let text = issued_by.len() + name.len();
+            lease.grow((4 * (named + text) + 1024 + columns.len()) as u64)?;
+            let values = [
+                Value::Uuid(Uuid::nil()),
+                Value::Text(issued_by.to_owned()),
+                Value::Text(name.to_owned()),
+            ];
+            let positions = [access, issuer, subject];
+            let (filter, params) = super::table::equal(from, &positions, &values);
+            let mut filtered = vec![false; columns.len()];
+            reads(&filter, &crate::query::scope(from), &params, &mut filtered)?;
+            lease.grow(ROOM)?;
+            let grants = Grants {
+                table: from,
+                access,
+                filter,
+                params,
+                filtered,
+                lease,
+                known: BTreeMap::new(),
             };
-            // A grant row holds the access id, and the principal's kind and name as text.
-            let column_is = |name: &str, value: Expr| Expr::BinaryOp {
-                left: Box::new(Expr::Column(ColumnRef {
-                    table: None,
-                    column: name.to_owned(),
-                })),
-                op: BinOp::Eq,
-                right: Box::new(value),
-            };
-            let both = |left: Expr, right: Expr| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            };
-            let parameter = |name: &str| Expr::Parameter(name.to_owned());
-            let of_kind = column_is(
-                "principal_kind",
-                Expr::Literal(Value::Text(kind.to_owned())),
-            );
-            let of_name = column_is("principal_id", parameter("name"));
-            let filter = both(column_is(access, parameter("id")), both(of_kind, of_name));
-            let params = HashMap::from([
-                ("id".to_owned(), Value::Uuid(Uuid::nil())),
-                ("name".to_owned(), Value::Text(name.to_owned())),
-            ]);
-            // A table of grants that is missing, or that no grant can be read from, grants
-            // nobody.
-            let grants = catalog.table(from).and_then(|table| {
-                let mut filtered = vec![false; table.meta.columns.len()];
-                reads(&filter, &crate::query::scope(table), &params, &mut filtered).ok()?;
-                Some((table, filtered))
-            });
-            let grants = match grants {
-                Some((table, filtered)) => {
-                    lease.grow(ROOM)?;
-                    Some(Grants {
-                        table,
-                        filter,
-                        params,
-                        filtered,
-                        lease,
-                        known: BTreeMap::new(),
-                    })
-                }
-                None => None,
-            };
-            acl = Some((*column, grants));
+            let column = table.rules.acl.as_ref().map(|(column, ..)| *column);
+            acl = column.map(|column| (column, grants));
         }
         Ok(Visible {
             table,
@@ -209,8 +175,8 @@ impl<'a> Visible<'a> {
             return Ok(Some(refusal));
         }
         if let Some((column, grants)) = &mut self.acl {
-            let held = match (value(*column), grants) {
-                (Some(Value::Uuid(id)), Some(grants)) => grants.holds(*id, reader, read)?,
+            let held = match value(*column) {
+                Some(Value::Uuid(id)) => grants.holds(*id, reader, read)?,
                 _ => false,
             };
             if !held {
@@ -219,6 +185,82 @@ impl<'a> Visible<'a> {
             }
         }
         Ok(None)
+    }
+}
+
+/// A grant table, the positions of its access ID, issuer and subject columns, and the reader's
+/// issuer and subject.
+type GrantTable<'a> = (&'a Table, [usize; 3], (&'a str, &'a str));
+
+/// The grant table a reader looks its grants up in, the positions of its access ID, issuer and
+/// subject columns, and the reader's issuer and subject; `None` for a table with no access
+/// list, or a reader that declares no Context, label or principal, who bypasses grants but
+/// gains no administrative right. Refuses a reader with no issued actor, then a grant table
+/// that is missing or whose columns are missing or of another type, before any row.
+fn grant_table<'a>(
+    table: &Table,
+    catalog: &'a Catalog,
+    reader: &'a Reader,
+) -> Result<Option<GrantTable<'a>>> {
+    let declares = reader.contexts.is_some() || reader.scope_labels.is_some();
+    let Some((column, from, access)) = &table.rules.acl else {
+        return Ok(None);
+    };
+    if !declares && reader.principal.is_none() {
+        return Ok(None);
+    }
+    let Some(Subject::Id(issued)) = reader.principal.as_deref().map(Principal::actor) else {
+        return Err(Error::PrincipalRequired {
+            table: table.name.clone(),
+        });
+    };
+    let invalid = |reason: String| Error::SchemaInvalid { reason };
+    let protected = &table.meta.columns[*column].name;
+    let grants = catalog.table(from).ok_or_else(|| {
+        invalid(format!(
+            "ACL REFERENCES '{from}.{access}' on '{}.{protected}': grant table '{from}' does not exist",
+            table.name
+        ))
+    })?;
+    let column = |role: &str, name: &str, wanted: ColumnType| {
+        let found = grants.meta.columns.iter().position(|c| c.name == name);
+        let at = found.ok_or_else(|| {
+            invalid(format!(
+                "ACL grant table '{from}' is missing {role} column '{name}' (expected {wanted})"
+            ))
+        })?;
+        match grants.meta.columns[at].column_type {
+            actual if actual == wanted => Ok(at),
+            actual => Err(invalid(format!(
+                "ACL grant table '{from}' {role} column '{name}' must be {wanted}, found {actual}"
+            ))),
+        }
+    };
+    let positions = [
+        column("access ID", access, ColumnType::Uuid)?,
+        column("issuer", "issuer", ColumnType::Text)?,
+        column("subject", "subject", ColumnType::Text)?,
+    ];
+    Ok(Some((grants, positions, (issued.issuer(), issued.name()))))
+}
+
+/// Checks the grant columns this reader needs for a standalone write.
+/// Reads only the catalog. Row permissions are checked when the statement runs.
+pub(crate) fn check_write_grant_table(
+    plan: &crate::sql::Plan,
+    catalog: &Catalog,
+    reader: &Reader,
+) -> Result<()> {
+    use crate::sql::Plan::{Delete, Insert, Update};
+    let name = match plan {
+        Insert(insert) => &insert.table,
+        Update(update) => &update.table,
+        Delete(delete) => &delete.table,
+        _ => return Ok(()),
+    };
+    match catalog.table(name) {
+        Some(table) => grant_table(table, catalog, reader).map(drop),
+        None => Ok(()),
     }
 }
 
@@ -277,7 +319,8 @@ impl Grants<'_> {
     /// names the principal and the reader's Contexts and labels let it see the row of the
     /// grant; the access rule of the table of grants itself is not asked.
     fn find(&mut self, id: Uuid, reader: &Reader, read: &dyn Read) -> Result<bool> {
-        self.params.insert("id".to_owned(), Value::Uuid(id));
+        let access = self.table.meta.columns[self.access].name.clone();
+        self.params.insert(access, Value::Uuid(id));
         let seen = Visible {
             cover: self.lease.peak_lease(),
             table: self.table,

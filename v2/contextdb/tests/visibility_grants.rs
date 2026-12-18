@@ -37,15 +37,6 @@ fn seen(on: &impl Run, table: &str) -> Vec<i64> {
     support::rows(on, &sql).iter().map(first).collect()
 }
 
-/// Asserts that a statement is refused for want of a grant on this table.
-fn denied(on: &impl Run, sql: &str, values: &HashMap<String, Value>, table: &str) {
-    match on.run(sql, values) {
-        Err(Error::AclDenied { table: named }) => assert_eq!(named, table, "{sql}"),
-        Err(other) => panic!("{sql}\nwas refused with {other:?}; AclDenied was wanted"),
-        Ok(result) => panic!("{sql}\nwas not refused: {result:?}"),
-    }
-}
-
 // ---- tables of grants and the rows they guard ----
 
 /// Declares a grant table with these columns after the four every grant table here has.
@@ -53,8 +44,8 @@ fn declare_grants(db: &Database, table: &str, more: &str) {
     support::run(
         db,
         &format!(
-            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, principal_kind TEXT, \
-             principal_id TEXT, acl_id UUID{more})"
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, issuer TEXT, \
+             subject TEXT, acl_id UUID{more})"
         ),
     );
 }
@@ -82,8 +73,8 @@ fn declare_guarded(db: &Database, table: &str, grants: &str, under: &[u128]) {
 /// Writes grant row `id` of `table`: this agent holds access id number `n`. `more` names
 /// further columns, each filled from the parameter of its own name in `values`.
 fn grant(db: &Database, table: &str, id: i64, name: &str, n: u128, more: &[(&str, Value)]) {
-    let mut columns = String::from("id, principal_kind, principal_id, acl_id");
-    let mut places = String::from("$id, 'Agent', $name, $acl");
+    let mut columns = String::from("id, issuer, subject, acl_id");
+    let mut places = String::from("$id, 'agent', $name, $acl");
     let mut values = params! { "id" => id, "name" => name, "acl" => acl(n) };
     for (column, value) in more {
         columns.push_str(&format!(", {column}"));
@@ -139,49 +130,117 @@ fn a_grant_row_the_reader_may_not_see_gives_no_access() {
 }
 
 #[test]
-fn a_grant_table_that_is_missing_or_lacks_the_grant_column_grants_nobody() {
-    let folder = support::folder("grants-no-grant-table");
+fn a_broken_grant_table_refuses_a_reader_who_needs_grants_by_its_first_flaw() {
+    let folder = support::folder("grants-broken-table");
     let db = support::open(&folder);
     let reader = agent(&db, "a");
-
-    for (table, grants, remove) in [
-        ("orphans", "gone_grants", "DROP TABLE gone_grants"),
+    let missing = |g: usize, role: &str, column: &str, wanted: &str| {
+        format!("ACL grant table 'g{g}' is missing {role} column '{column}' (expected {wanted})")
+    };
+    let typed = |g: usize, role: &str, column: &str, wanted: &str, found: &str| {
+        format!("ACL grant table 'g{g}' {role} column '{column}' must be {wanted}, found {found}")
+    };
+    let swap = |g, column: &str, kind: &str| {
+        format!(
+            "ALTER TABLE g{g} DROP COLUMN {column}; ALTER TABLE g{g} ADD COLUMN {column} {kind}"
+        )
+    };
+    let gone = "ACL REFERENCES 'g0.acl_id' on 't0.acl_id': grant table 'g0' does not exist";
+    for (g, (change, reason)) in [
+        ("DROP TABLE g0".to_owned(), gone.to_owned()),
         (
-            "strays",
-            "cut_grants",
-            "ALTER TABLE cut_grants DROP COLUMN acl_id",
+            "ALTER TABLE g1 DROP COLUMN acl_id".into(),
+            missing(1, "access ID", "acl_id", "UUID"),
         ),
-    ] {
-        declare_grants(&db, grants, "");
-        declare_guarded(&db, table, grants, &[1, 2]);
-        grant(&db, grants, 1, "a", 1, &[]);
-        assert_eq!(seen(&reader, table), [1], "{table}, while the grant stands");
-
-        support::run(&db, remove);
-        assert_eq!(seen(&reader, table), [0_i64; 0], "{table}, after {remove}");
+        (
+            "ALTER TABLE g2 DROP COLUMN issuer".into(),
+            missing(2, "issuer", "issuer", "TEXT"),
+        ),
+        (
+            "ALTER TABLE g3 DROP COLUMN subject".into(),
+            missing(3, "subject", "subject", "TEXT"),
+        ),
+        (
+            swap(4, "acl_id", "TEXT"),
+            typed(4, "access ID", "acl_id", "UUID", "TEXT"),
+        ),
+        (
+            swap(5, "issuer", "INTEGER"),
+            typed(5, "issuer", "issuer", "TEXT", "INTEGER"),
+        ),
+        (
+            swap(6, "subject", "UUID"),
+            typed(6, "subject", "subject", "TEXT", "UUID"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The protected table is empty: the grant table is checked before any row.
+        declare_grants(&db, &format!("g{g}"), "");
+        declare_guarded(&db, &format!("t{g}"), &format!("g{g}"), &[]);
+        change
+            .split("; ")
+            .for_each(|sql| drop(support::run(&db, sql)));
+        for sql in [
+            format!("SELECT id FROM t{g}"),
+            format!("INSERT INTO t{g} (id, acl_id) VALUES (1, $acl)"),
+            format!("UPDATE t{g} SET payload = 'x'"),
+            format!("DELETE FROM t{g}"),
+        ] {
+            match reader.run(&sql, &params! { "acl" => acl(1) }) {
+                Err(Error::SchemaInvalid { reason: said }) => assert_eq!(said, reason, "{sql}"),
+                other => panic!("{sql}\ngave {other:?}; SchemaInvalid was wanted"),
+            }
+        }
         assert_eq!(
-            seen(&db, table),
-            [1, 2],
-            "{table}, to a reader not narrowed"
-        );
-        let changed = support::run(&reader, &format!("UPDATE {table} SET payload = 'taken'"));
-        assert_eq!(
-            changed.rows_affected(),
-            0,
-            "{table}, an UPDATE of hidden rows"
-        );
-        denied(
-            &reader,
-            &format!("INSERT INTO {table} (id, acl_id, payload) VALUES (3, $acl, 'new')"),
-            &params! { "acl" => acl(1) },
-            table,
-        );
-        assert_eq!(
-            seen(&db, table),
-            [1, 2],
-            "{table}, after the refused writes"
+            seen(&db, &format!("t{g}")),
+            [0_i64; 0],
+            "a reader not narrowed"
         );
     }
+}
+
+#[test]
+fn a_grant_matches_the_access_id_issuer_and_subject_exactly() {
+    let folder = support::folder("grants-exact");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE seats (id INTEGER PRIMARY KEY, issuer TEXT, subject TEXT, seat UUID)",
+    );
+    support::run(
+        &db,
+        "CREATE TABLE desks (id INTEGER PRIMARY KEY, acl_id UUID ACL REFERENCES seats(seat))",
+    );
+    for n in 1..=3 {
+        put(
+            &db,
+            "INSERT INTO desks VALUES ($id, $acl)",
+            &params! { "id" => n, "acl" => acl(n as u128) },
+        );
+    }
+    let sql = "INSERT INTO seats VALUES ($id, $issuer, $subject, $acl)";
+    for (id, issuer, subject, n) in [
+        (1, "agent", "a", 1),
+        (2, "Agent", "a", 2),
+        (3, "agent", "A", 2),
+        (4, "agent", "ä b:%", 3),
+    ] {
+        let values =
+            params! { "id" => id, "issuer" => issuer, "subject" => subject, "acl" => acl(n) };
+        put(&db, sql, &values);
+    }
+    assert_eq!(seen(&agent(&db, "a"), "desks"), [1], "case is kept");
+    assert_eq!(seen(&agent(&db, "ä b:%"), "desks"), [3], "as written");
+    let other = contextdb::Subject::id("iroh".to_owned(), "a".to_owned());
+    let other = Principal::of(other.expect("an issued subject"));
+    let iroh = db.scoped_with_constraints(None, None, Some(other));
+    assert_eq!(
+        seen(&iroh, "desks"),
+        [0_i64; 0],
+        "another issuer holds none"
+    );
 }
 
 #[test]
@@ -222,9 +281,9 @@ fn a_statement_that_writes_its_own_grant_table_sees_the_grants_it_first_looked_u
 
     // The statement takes the reader's only grant away in the first row it changes, and still
     // reaches every row that grant showed it.
-    let changed = support::run(&reader, "UPDATE seats SET principal_id = 'nobody'");
+    let changed = support::run(&reader, "UPDATE seats SET subject = 'nobody'");
     assert_eq!(changed.rows_affected(), 3, "rows the one statement changed");
-    let names = support::rows(&db, "SELECT principal_id FROM seats ORDER BY id");
+    let names = support::rows(&db, "SELECT subject FROM seats ORDER BY id");
     let nobody = vec![Value::Text("nobody".to_owned())];
     assert_eq!(names, vec![nobody; 3], "every row was rewritten");
 

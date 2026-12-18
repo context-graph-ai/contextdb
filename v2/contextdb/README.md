@@ -193,17 +193,19 @@ SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
 SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
-SHOW SINKS;
+SHOW SINKS;   SHOW SCHEDULES;
 SET STATEMENT_STATISTICS_LIMIT count;
-CREATE TRIGGER name ON table WHEN INSERT | UPDATE [INCLUDING SYNC];
-CREATE TRIGGER name AFTER INSERT | UPDATE ON table FOR EACH ROW EXECUTE FUNCTION function();
+CREATE TRIGGER name ON table WHEN INSERT | UPDATE | DELETE [INCLUDING SYNC];
+CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table FOR EACH ROW EXECUTE FUNCTION function();
 CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete';
 DROP FUNCTION [IF EXISTS] name;
 SHOW FUNCTIONS;
 CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table;
-CREATE SINK name [TYPE callback | TYPE webhook URL 'url'];
+CREATE EVENT TYPE name WHEN SCHEDULE schedule;
+CREATE SINK name [TYPE callback | FUNCTION function];
 CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
-CREATE SCHEDULE name EVERY 'n seconds' TX (callback)
+CREATE SCHEDULE name EVERY n SECONDS | 'duration';
+CREATE SCHEDULE name EVERY n SECONDS | 'duration' TX (callback)
   [MISSED_TICK_POLICY 'skip-and-audit' | 'catch-up' | 'fail-loud' [WITHIN n SECONDS]];
 DROP TRIGGER [IF EXISTS] name [ON table];
 DROP ROUTE [IF EXISTS] name;
@@ -214,8 +216,10 @@ DROP SCHEDULE [IF EXISTS] name;
   folded to lower case, as in Postgres; a state or an edge type is a value and is kept as written.
 - A condition or a value is built from column names (`table.column` or `alias.column` when
   tables are joined), literals, `$name` values, `=  !=  <>  <  <=  >  >=`, `AND`, `OR`, `NOT`,
-  `IS NULL`, `IS NOT NULL`, `+  -  *  /  %`, parentheses, `NOW()` and `COALESCE(a, b, ...)`; no
-  other function is read. `%` is the remainder of two whole numbers, with the sign of the
+  `IS NULL`, `IS NOT NULL`, `+  -  *  /  %`, parentheses, `NOW()`, `COALESCE(a, b, ...)` and
+  `RAISE('message')`; no other function is read. `RAISE` refuses the statement with
+  `Raised`, whose display is the message, when it is evaluated: `COALESCE(x, RAISE('x is
+  missing'))` raises only for a NULL `x`, and a WHERE stops at the first row that reaches it. `%` is the remainder of two whole numbers, with the sign of the
   dividend, as in Postgres. A comparison with NULL is not true, as in standard SQL.
   `x LIKE 'a%'` and `NOT LIKE` match text (`%` any run, `_` one character, backslash escapes
   either), and `x BETWEEN a AND b` and `NOT BETWEEN` include both ends. A JSON column is read
@@ -591,18 +595,35 @@ later one.
 ## Event declarations and transactional triggers
 
 Event types, sinks, routes and schedules are persisted declarations.
-`Database::declared_events()` lists triggers, event types, sinks and routes after reopen;
-it does not return schedules in this version. `CREATE SINK name` with no `TYPE` is a callback
-sink. A commit saves one event for each row a route selects, `row.insert`, `row.update` or
-`row.delete`, in the commit's own write; it names every route that selected the row, and a row
-no route selects saves nothing. Each sink keeps its own place in that one log, so a row is
-stored once however many sinks it goes to. Maintenance delivers after commit through the code
-connected with `connect_sink(name, principal, deliver)`, which replaces any code connected to
-that sink. It returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping
-the connection leaves it connected. A sink without connected code keeps its place, and a pass
-does not read what it is owed. Callback and webhook sinks both use the connected host code; the
-host handles HTTP for a webhook URL. The maintenance report counts confirmed deliveries. The
-shell registers no host callbacks.
+`Database::declared_events()` lists triggers, event types, sinks and routes after reopen, for a
+handle that is not narrowed; a narrowed one gets `AdminRequired`. `CREATE SINK name` with no
+`TYPE` is a callback sink. A commit saves one event for each row a route selects, `row.insert`,
+`row.update` or `row.delete`, in the commit's own write; it names every route that selected the
+row, and a row no route selects saves nothing. Each sink keeps its own place in that one log, so
+a row is stored once however many sinks it goes to.
+
+A callback sink delivers after commit through the code connected with
+`connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
+returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the connection
+leaves it connected. A sink without connected code keeps its place, and a pass does not read
+what it is owed. Each `SinkEvent` carries its `tx` and a payload: `SinkPayload::Row` with the
+table, the operation and the row's values by column, or `SinkPayload::ScheduleDue` with the
+schedule's name. A tick goes only to code connected through a handle that is not narrowed.
+
+`CREATE SINK name FUNCTION f` delivers by running the SQL function `f` in its own transaction,
+under the writer's turn, with no host code, so it also works in `contextdb --write`. The function
+reads the saved row as `$table.column` and runs with the engine's full authority, as `system`.
+Its writes and the sink's bookmark commit together: a delivery is done exactly when its effects
+are saved, and a crash before that runs it again. When the function is refused (a broken rule,
+a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
+stays, nothing of the attempt is saved, and `SHOW SINKS` shows `function failed` as the sink's
+last failure, without the SQL or the row; the delivery is tried again in a later cycle, in
+order, and nothing after it passes it. An engine failure, missing Rust code or a memory refusal
+is returned from the cycle instead, with nothing saved. `connect_sink` on a function sink is
+refused with `SinkIsSqlFunction`. A function a sink runs is not dropped (`function 'f' is run
+by sink 's'; replace the sink first`), and a function sink cannot change into a callback sink,
+or back, while deliveries wait for it. The maintenance report counts confirmed deliveries of
+both kinds. The shell registers no host callbacks.
 
 Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
 `SinkEvent::route` together, and one event comes twice when two routes lead to the same sink.
@@ -613,12 +634,14 @@ whose code is away can lose events; `SHOW SINKS` then shows where its loss ends 
 `missed_before`. `seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
 events from that one on, and `seek_sink(name, None)` from the oldest kept; a place before the
 oldest event kept is refused with `HistoryTrimmed`, one past the newest with `EventNotSaved`.
-`SHOW SINKS` prints, for each declared sink, whether code is connected, its next event, the
-deliveries it is still owed, when it last delivered, the attempts of its oldest pending delivery,
-its last failure and `missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
+`SHOW SINKS` prints, for each declared sink, `name`, `type` (`callback` or `function`),
+`connected` (false for a function sink), `next_event`, `waiting` (the deliveries it is still
+owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero with none),
+`last_failure` (`transient`, `uncertain`, `permanent`, `out of memory` or `function failed`) and
+`missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
 own events under, `commit` and those beginning `setting.`, `schema.`, `row.` and `schedule.`,
 with `SchemaInvalid`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under -->
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text -->
 
 
 `DROP TRIGGER`, `DROP ROUTE` and `DROP SCHEDULE` accept `IF EXISTS`;
@@ -626,9 +649,11 @@ with `SchemaInvalid`.
 again under the same name replaces its declaration and resets its first due time.
 <!-- enforced by: declared_events_and_a_create_tables_table_are_read_from_the_store, every_script_gives_its_expected_output -->
 
-Declare `CREATE TRIGGER name ON table WHEN INSERT` (or `UPDATE`) and name its code when the
-store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The code receives
-`(&InSave, &TriggerContext)` and writes through `InSave::execute` inside the firing transaction,
+Declare `CREATE TRIGGER name ON table WHEN INSERT` (or `UPDATE` or `DELETE`) and name its code
+when the store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The code receives
+`(&InSave, &TriggerContext)`, whose `operation` is the change and whose `values` are the row by
+column: as the statement left it, or as the DELETE found it. A row inserted and deleted in one
+transaction fires no DELETE trigger, and `PURGE` fires none. The code writes through `InSave::execute` inside the firing transaction,
 with the writing handle's permissions. It runs before final constraint validation, may supply
 referenced parents, and cascades through `Database::TRIGGER_CASCADE_DEPTH_CAP` (16); an error,
 panic or deeper cascade refuses the complete commit. An open of a store with a trigger whose code
@@ -662,12 +687,26 @@ The row and what the function wrote commit together. When the function's stateme
 the write is refused with `TriggerFunctionFailed`, which names the trigger, the function and the
 statement's own refusal, and nothing of the write is saved; a refusal for memory, for the disk or
 by a cancel comes back as its own kind. `CREATE OR REPLACE FUNCTION` changes what the trigger does
-for rows written afterwards. `AFTER INSERT OR UPDATE` is refused: declare one trigger for each.
-`AFTER DELETE` is refused with `TriggerEventUnsupported`. A function a trigger runs cannot be
-dropped until the trigger is. `SHOW FUNCTIONS` lists each function's `name` and `text`, for a
+for rows written afterwards. `AFTER INSERT OR UPDATE` is refused: AFTER takes one change per
+trigger. An `AFTER DELETE` trigger reads the removed row. A guard function can refuse a write:
+`SELECT RAISE('not allowed') WHERE ...` refuses it with `TriggerFunctionFailed`, whose cause is
+`Raised`. A function a trigger runs cannot be dropped until the trigger is. `SHOW FUNCTIONS` lists each function's `name` and `text`, for a
 handle that is not narrowed. A row inserted and then updated in one transaction fires the
 table's `UPDATE` triggers.
 <!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, an_update_after_an_insert_of_one_key_fires_the_update_trigger, every_script_gives_its_expected_output -->
+
+`CREATE SCHEDULE beat EVERY 60 SECONDS` with no `TX` needs no code. Each time it is due it saves
+one `schedule.due` event, subject the schedule's name, principal `system` and body `{}`, in the
+same commit as its next due time, even when no route selects it; several intervals missed save
+one tick. `CREATE EVENT TYPE beat_due WHEN SCHEDULE beat` lets routes take the tick to a sink,
+and a function sink whose function reads no row runs once for each tick and route. A tick
+reaches sinks in the cycle after it is saved, and the report's `work_remaining` says so. An
+event type names a schedule that exists and has no `TX` (`schedule 's' runs TX and emits no
+schedule event`), a route from a schedule has no `WHERE`, and a schedule an event type uses is
+not dropped. `SHOW SCHEDULES` lists each schedule's `name` and `state` for a handle that is not
+narrowed: `running`, `waiting_for_code` for a `TX` schedule of a writer opened without code, or
+`unknown` with no writer to ask.
+<!-- enforced by: an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it -->
 
 For `CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)`, name its code at open with
 `DatabaseOpenOptions::schedule("advance", code)`, where the code is
@@ -682,16 +721,17 @@ The default `skip-and-audit` policy runs once for the ticks due. `catch-up` runs
 ticks and returns `MissedTicksExceeded`.
 
 `DatabaseOpenOptions::without_code()` opens for an administrative tool that does not own the
-store's code, as `contextdb --write` does: no saved trigger or schedule refuses the open, its
-schedules are paused, with no due tick run, advanced or marked missed, and a write to a table
-with a trigger is refused at its statement with `CallbackMissing`.
+store's code, as `contextdb --write` does: no saved trigger or schedule refuses the open, its `TX`
+schedules wait for code, with no due tick run, advanced or marked missed, its event schedules and
+function sinks still run, and a write to a table with a trigger is refused at its statement with
+`CallbackMissing`.
 <!-- enforced by: a_schedule_runs_its_callback_on_any_handle -->
 
 A host installs `Arc<dyn DatabasePlugin>` in `DatabaseOpenOptions::plugin` (`Some(plugin)`);
-`None` uses `CorePlugin`, whose hooks are no-ops. `pre_commit(&ChangeSet, CommitSource)` sees the
+`None` uses `CorePlugin`, whose hooks are no-ops. `before_commit(&ChangeSet, CommitSource)` sees the
 same change set the trigger callbacks prepared and may refuse it before final validation.
 `ChangeSet::is_empty()` inspects that set; its storage mutators stay private. `commit_failed`
-receives the original refusal. `post_commit` runs after the disk confirms and the commit lock
+receives the original refusal. `after_commit` runs after the disk confirms and the commit lock
 is released; a notification panic cannot turn durable success into a refusal. Hooks cannot
 reenter the same database: its calls return `CallbackReentry`. `on_open` and `on_close`
 follow the shared open's lifetime: `on_close` runs once, when the last handle lets the store
@@ -713,7 +753,9 @@ writer's: on a writer handle, or on a session opened through a writer that is st
 false when they are read from the store. `sink_metrics(name)?` returns that sink's confirmed
 outcome counters for this open and, in `queued`, the deliveries it is still owed, read from its
 saved place, so they remain visible after reopen. The two reports and the two subscription calls are the full handle's; a
-`ScopedDatabase` has none of them. Each schedule's status says whether it is `paused`.
+`ScopedDatabase` has none of them. Each event type's status names its `source` (`row` with the
+table and operation, or `schedule`), and each schedule's `state` is `running`,
+`waiting_for_code` or `unknown`, as `SHOW SCHEDULES` prints it.
 <!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
 
 ## Who may see and write a row
@@ -727,7 +769,8 @@ handle with no declared principal (`None`) acts as `Principal::HOST`, and each c
 events name the principal that made it. The engine's own commits name `system`, which no handle
 may act as: `Principal::try_from` refuses such a saved principal with `Error::PrincipalSystem`. Such a handle is a `ScopedDatabase`, which is never
 administrative: only the full handle `Database::open` gives may run `CREATE`, `ALTER`, `DROP`,
-`SET MEMORY_LIMIT`, `SHOW EVENTS`, `SHOW SINKS`, and the two `SHOW VECTOR_*` statements, and only it has the
+`SET MEMORY_LIMIT`, `SHOW EVENTS`, `SHOW SINKS`, `SHOW FUNCTIONS`, `SHOW SCHEDULES`, and the two
+`SHOW VECTOR_*` statements, and only it has `declared_events` and the
 store's control calls, such as `set_memory_limit` and `run_maintenance_cycle`. `SHOW EVENTS`
 prints each saved commit's events newest first (default `LIMIT 100`, capped at 64 MiB and
 retiring oldest-first under `DISK_LIMIT`). `scoped_with_constraints(None,
@@ -746,9 +789,11 @@ A table opts in by declaring a column:
   rows as well: a handle that holds labels reads the rows whose label is on the read list and
   one it holds, and a row with no label is hidden from it; it writes under the write list.
 - `ACL REFERENCES grants(acl_id)` on a `UUID` column: a row is shown to an agent or a person that
-  holds a grant for its `acl_id`. A grant is a row of the table `grants`, with `principal_kind`
-  (`Agent` or `Human`), `principal_id` (the name) and `acl_id`; the grant row has to be visible
-  to the handle too. Omitting the principal (`None`) with no Contexts or labels skips grants;
+  holds a grant for its `acl_id`. A grant is a row of the table `grants` whose `acl_id`, `issuer`
+  (`agent` or `human`, TEXT) and `subject` (the name, TEXT) equal the row's access ID and the
+  handle's principal exactly; the grant row has to be visible to the handle too. A grant table
+  that is missing or lacks one of those three columns, or has one of the wrong type, refuses a
+  handle that needs grants with `SchemaInvalid` naming the first flaw, for reads and writes alike. Omitting the principal (`None`) with no Contexts or labels skips grants;
   passing `Some(Principal::HOST)` explicitly declares the host (which holds no grants) and is
   refused (`PrincipalRequired`), as is a handle that declares Contexts or labels with no
   principal, or acts as any issuer other than `agent` and `human`.
@@ -801,8 +846,7 @@ use contextdb::{params, ContextId, Database, Principal, Uuid};
 fn main() -> contextdb::Result<()> {
     let db = Database::open("./reports")?;
     db.execute(
-        "CREATE TABLE grants (id INTEGER PRIMARY KEY, principal_kind TEXT, principal_id TEXT,
-                              acl_id UUID)",
+        "CREATE TABLE grants (id INTEGER PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
         &params! {},
     )?;
     db.execute(
@@ -812,7 +856,7 @@ fn main() -> contextdb::Result<()> {
     )?;
     let (mine, theirs, key) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     db.execute(
-        "INSERT INTO grants VALUES (1, 'Agent', 'reader', $key)",
+        "INSERT INTO grants VALUES (1, 'agent', 'reader', $key)",
         &params! { "key" => key },
     )?;
     for (id, context) in [(1_i64, mine), (2, theirs)] {

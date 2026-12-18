@@ -103,11 +103,13 @@ pub enum EventType {
     RowUpdate,
     /// A row a route selected was deleted.
     RowDelete,
+    /// A schedule emitted a durable tick, even if no route selected it.
+    ScheduleDue,
 }
 
 impl EventType {
-    /// Every event type, the ones `from_code` reads.
-    pub(crate) const ALL: [EventType; 8] = [
+    /// The event types that `from_code` decodes from the event log.
+    pub(crate) const ALL: [EventType; 9] = [
         Self::Commit,
         Self::SettingSet,
         Self::SchemaCreate,
@@ -116,6 +118,7 @@ impl EventType {
         Self::RowInsert,
         Self::RowUpdate,
         Self::RowDelete,
+        Self::ScheduleDue,
     ];
 
     /// Whether `name` is kept for the engine's own event types, in any letter case: `commit`,
@@ -141,8 +144,7 @@ impl EventType {
         self.entry().1
     }
 
-    /// The type's stored code and printed name. A code is never reused or renumbered. Code 20
-    /// is kept for `schedule.due`.
+    /// The type's stored code and printed name. A code is never reused or renumbered.
     const fn entry(self) -> (u8, &'static str) {
         match self {
             Self::Commit => (1, "commit"),
@@ -153,6 +155,7 @@ impl EventType {
             Self::RowInsert => (10, "row.insert"),
             Self::RowUpdate => (11, "row.update"),
             Self::RowDelete => (12, "row.delete"),
+            Self::ScheduleDue => (20, "schedule.due"),
         }
     }
 }
@@ -185,7 +188,8 @@ impl SchemaOp {
             | EventType::SettingSet
             | EventType::RowInsert
             | EventType::RowUpdate
-            | EventType::RowDelete => None,
+            | EventType::RowDelete
+            | EventType::ScheduleDue => None,
         }
     }
 }
@@ -481,6 +485,11 @@ pub enum Change<'a> {
     RowUpdate { table: &'a str, row: RowImage<'a> },
     /// A row was deleted: the row as it was before the commit removed it.
     RowDelete { table: &'a str, row: RowImage<'a> },
+    /// A due tick saved with the schedule's next due time.
+    ScheduleDue {
+        /// The name of the schedule that emitted this tick.
+        schedule: &'a str,
+    },
 }
 
 impl Change<'_> {
@@ -493,6 +502,7 @@ impl Change<'_> {
             Self::RowInsert { .. } => EventType::RowInsert,
             Self::RowUpdate { .. } => EventType::RowUpdate,
             Self::RowDelete { .. } => EventType::RowDelete,
+            Self::ScheduleDue { .. } => EventType::ScheduleDue,
         }
     }
 }

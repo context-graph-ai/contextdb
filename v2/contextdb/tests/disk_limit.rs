@@ -387,7 +387,7 @@ impl contextdb::DatabasePlugin for Told {
     fn post_query(&self, _: &str, _: std::time::Duration, _: &contextdb::QueryOutcome) {
         self.0[1].fetch_add(1, Ordering::SeqCst);
     }
-    fn pre_commit(
+    fn before_commit(
         &self,
         _: &contextdb::ChangeSet,
         _: contextdb::CommitSource,
@@ -398,7 +398,7 @@ impl contextdb::DatabasePlugin for Told {
     fn commit_failed(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource, _: &Error) {
         self.0[3].fetch_add(1, Ordering::SeqCst);
     }
-    fn post_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
         self.0[4].fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -1009,7 +1009,7 @@ fn set_disk_limit_charges_its_returned_row_until_dropped() {
 /// Refuses every commit while its switch is on.
 struct Refusing(std::sync::Arc<AtomicBool>);
 impl contextdb::DatabasePlugin for Refusing {
-    fn pre_commit(
+    fn before_commit(
         &self,
         _: &contextdb::ChangeSet,
         _: contextdb::CommitSource,

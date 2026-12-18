@@ -587,16 +587,16 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
 /// row delivered to it, with what `also` takes of the row, in the order they were delivered.
 fn delivered<T: Send + 'static>(
     db: &Database,
-    also: impl Fn(&std::collections::HashMap<String, Value>) -> T + Send + Sync + 'static,
+    also: impl Fn(&std::collections::BTreeMap<String, Value>) -> T + Send + Sync + 'static,
 ) -> Vec<(i64, T)> {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let seen = sent.clone();
     let _connected = db
         .connect_sink("absent", None, move |event| {
-            let Value::Int64(id) = event.row_values["id"] else {
+            let Value::Int64(id) = event.values()["id"] else {
                 panic!("an id")
             };
-            seen.lock().unwrap().push((id, also(&event.row_values)));
+            seen.lock().unwrap().push((id, also(event.values())));
             Ok(())
         })
         .unwrap();

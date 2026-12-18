@@ -29,7 +29,7 @@ pub(crate) struct ReportEntry {
 
 impl Report {
     /// Every `SHOW` report the parser recognises.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::VectorIndexes,
         Self::VectorPartitions,
         Self::ContentSize,
@@ -38,6 +38,7 @@ impl Report {
         Self::Events,
         Self::Sinks,
         Self::Functions,
+        Self::Schedules,
     ];
 
     /// The wording, access rule and allowed clauses for this report.
@@ -51,6 +52,7 @@ impl Report {
             Self::Events => ("SHOW EVENTS", true, [false, true, true]),
             Self::Sinks => ("SHOW SINKS", true, [false; 3]),
             Self::Functions => ("SHOW FUNCTIONS", true, [false; 3]),
+            Self::Schedules => ("SHOW SCHEDULES", true, [false; 3]),
         };
         ReportEntry {
             statement,
@@ -71,17 +73,24 @@ pub(crate) const EVENT_FIELDS: [&str; 7] = [
     "body",
 ];
 
-/// The columns of SHOW SINKS, one row for each declared sink, by name.
-pub(crate) const SINK_FIELDS: [&str; 8] = [
+/// SHOW SINKS lists each sink by name. `type` says callback or function.
+/// `connected` reports a live host connection. `attempts` counts tries on the
+/// oldest pending delivery. With no pending record it is zero, even on
+/// the first SQL failure from the log. `last_failure` is a category, never SQL.
+pub(crate) const SINK_FIELDS: [&str; 9] = [
     "name",
+    "type",
     "connected",
-    "next_event", // "<commit>.<index>", which EventId parses; NULL before its first event
-    "waiting",    // deliveries it is still owed
+    "next_event",
+    "waiting",
     "last_delivered_at",
-    "attempts",      // of its oldest pending delivery, 0 with none
-    "last_failure",  // "transient", "uncertain", "permanent" or "out of memory"
-    "missed_before", // "<commit>.<index>"
+    "attempts",
+    "last_failure",
+    "missed_before",
 ];
+
+/// The columns of SHOW SCHEDULES, one row per declared schedule.
+pub(crate) const SCHEDULE_FIELDS: [&str; 2] = ["name", "state"];
 
 /// The columns of SHOW FUNCTIONS, one row for each function, by name.
 pub(crate) const FUNCTION_FIELDS: [&str; 2] = ["name", "text"];

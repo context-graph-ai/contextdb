@@ -28,7 +28,7 @@ use contextdb::event::EventId;
 use contextdb::{
     Clock, ContextId, Database, DatabaseOpenOptions, Error, Maintenance, Principal, QueryResult,
     ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions, ScopeLabel,
-    ScopedDatabase, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
+    ScopedDatabase, SinkEvent, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
 };
 
 // ---- the camera walkthrough of the docs, as three definitions ----
@@ -56,6 +56,28 @@ CREATE OR REPLACE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes =
 ";
 
 // ---- folders and opening ----
+
+/// The row a host delivery carries: its table and its values in column-name order.
+pub trait RowDelivery {
+    fn values(&self) -> &BTreeMap<String, Value>;
+    fn table(&self) -> &str;
+}
+
+impl RowDelivery for SinkEvent {
+    fn values(&self) -> &BTreeMap<String, Value> {
+        match &self.payload {
+            contextdb::SinkPayload::Row { values, .. } => values,
+            other => panic!("a row delivery, not {other:?}"),
+        }
+    }
+
+    fn table(&self) -> &str {
+        match &self.payload {
+            contextdb::SinkPayload::Row { table, .. } => table,
+            other => panic!("a row delivery, not {other:?}"),
+        }
+    }
+}
 
 /// An empty folder for one test, under the build's temporary directory. It is left behind when
 /// the test ends, so that a failure can be looked at.
@@ -589,8 +611,8 @@ pub fn human(name: &str) -> Principal {
 }
 
 /// The documented grant table.
-pub const GRANTS: &str = "CREATE TABLE acl_grants (id UUID PRIMARY KEY, principal_kind TEXT, \
-                          principal_id TEXT, acl_id UUID)";
+pub const GRANTS: &str = "CREATE TABLE acl_grants (id UUID PRIMARY KEY, issuer TEXT, \
+                          subject TEXT, acl_id UUID)";
 
 /// Grants a principal one access-control id. `number` makes the grant row's own key.
 pub fn grant(db: &Database, number: u128, kind: &str, name: &str, acl_id: Uuid) {
@@ -598,7 +620,7 @@ pub fn grant(db: &Database, number: u128, kind: &str, name: &str, acl_id: Uuid) 
         "id" => Uuid::from_u128(0x0060_0000 + number), "kind" => kind, "name" => name,
         "acl" => acl_id,
     };
-    let sql = "INSERT INTO acl_grants (id, principal_kind, principal_id, acl_id) \
+    let sql = "INSERT INTO acl_grants (id, issuer, subject, acl_id) \
                VALUES ($id, $kind, $name, $acl)";
     if let Err(error) = db.execute(sql, &values) {
         panic!("granting {acl_id} to {kind} {name} was refused: {error:?}");

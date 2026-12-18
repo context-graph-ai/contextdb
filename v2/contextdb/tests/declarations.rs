@@ -222,7 +222,7 @@ fn a_second_text_for_a_consumers_table_is_accepted_in_a_store_of_its_own() {
 /// some it does, each on a table that says little else.
 const EVERY_CLAUSE: &[&str] = &[
     "CREATE TABLE contexts (id UUID PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE acl_grants (id UUID PRIMARY KEY, principal_kind TEXT, principal_id TEXT, \
+    "CREATE TABLE acl_grants (id UUID PRIMARY KEY, issuer TEXT, subject TEXT, \
      acl_id UUID)",
     "CREATE TABLE projects (id UUID PRIMARY KEY, \
      context_id UUID CONTEXT_ID NOT NULL REFERENCES contexts(id), \

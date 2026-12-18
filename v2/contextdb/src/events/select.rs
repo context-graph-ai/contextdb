@@ -5,7 +5,7 @@
 use crate::schema::Catalog;
 use crate::sql::ast::NamedDeclaration;
 use crate::store::TableId;
-use crate::types::{EventTypeDecl, EventTypeTrigger, Kind, RouteDecl, TriggerDecl};
+use crate::types::{EventSource, EventTypeDecl, Kind, RouteDecl, RowOperation, TriggerDecl};
 
 /// A route, with the event type it leads from.
 pub(crate) struct ListeningRoute<'c> {
@@ -13,40 +13,68 @@ pub(crate) struct ListeningRoute<'c> {
     pub(crate) route: &'c RouteDecl,
 }
 
-/// The triggers on `table` for changes of kind `op`, by name.
+/// Triggers listening to this statement operation on this table, in name order.
 pub(crate) fn triggers_on(
     catalog: &Catalog,
     table: TableId,
-    op: EventTypeTrigger,
+    operation: RowOperation,
 ) -> impl Iterator<Item = &TriggerDecl> {
     catalog
         .on(table, Kind::Trigger)
         .filter_map(move |(declared, _)| match declared {
-            NamedDeclaration::Trigger(trigger) if EventTypeTrigger::from(trigger.event) == op => {
-                Some(trigger)
-            }
+            NamedDeclaration::Trigger(trigger) if trigger.operation == operation => Some(trigger),
             _ => None,
         })
 }
 
-/// The routes on `table` for changes of kind `op`, by event type and then by name. A route's
-/// WHERE is not asked here, because it needs the row.
-pub(crate) fn routes_on(
-    catalog: &Catalog,
-    table: TableId,
-    op: EventTypeTrigger,
-) -> impl Iterator<Item = ListeningRoute<'_>> {
+/// What the commit is selecting routes for.
+#[derive(Clone, Copy)]
+pub(crate) enum RouteChange<'a> {
+    /// A net row change on a table.
+    Row {
+        /// The table containing the changed row.
+        table: TableId,
+        /// The net operation selected for the row.
+        operation: RowOperation,
+    },
+    /// The name of the schedule whose tick will be saved.
+    Schedule(&'a str),
+}
+
+/// Yields matching declarations in event-type then route-name order.
+/// The caller tests row predicates against the image being saved.
+pub(crate) fn routes_on<'c>(
+    catalog: &'c Catalog,
+    change: RouteChange<'c>,
+) -> impl Iterator<Item = ListeningRoute<'c>> {
+    let (row, schedule) = match change {
+        RouteChange::Row { table, operation } => (Some((table, operation)), None),
+        RouteChange::Schedule(name) => (None, Some(name)),
+    };
+    // A row's event types and routes are found by its table; a schedule's among all named.
+    let on = move |kind| {
+        row.into_iter()
+            .flat_map(move |(table, _)| catalog.on(table, kind))
+    };
+    let named = move || schedule.into_iter().flat_map(|_| catalog.named_values());
     let types =
-        catalog
-            .on(table, Kind::EventType)
+        on(Kind::EventType)
+            .chain(named())
             .filter_map(move |(declared, _)| match declared {
-                NamedDeclaration::EventType(event_type) if event_type.event == op => {
-                    Some(event_type)
+                NamedDeclaration::EventType(event_type) => {
+                    let selects = match (&event_type.source, row, schedule) {
+                        (EventSource::Row { operation, .. }, Some((_, wanted)), _) => {
+                            *operation == wanted
+                        }
+                        (EventSource::Schedule { schedule }, _, Some(wanted)) => schedule == wanted,
+                        _ => false,
+                    };
+                    selects.then_some(event_type)
                 }
                 _ => None,
             });
     types.flat_map(move |event_type| {
-        let routes = catalog.on(table, Kind::Route);
+        let routes = on(Kind::Route).chain(named());
         routes.filter_map(move |(declared, _)| match declared {
             NamedDeclaration::Route(route) if route.event_type == event_type.name => {
                 Some(ListeningRoute { event_type, route })

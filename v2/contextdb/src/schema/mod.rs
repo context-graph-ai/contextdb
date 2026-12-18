@@ -18,9 +18,9 @@
 
 mod alter;
 mod check;
+mod dependencies;
 mod record;
 mod render;
-pub(crate) use render::name as quote_name;
 mod rules;
 #[cfg(test)]
 mod tests;
@@ -31,6 +31,9 @@ use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 
 pub(crate) use self::alter::{Declared, named};
+pub(crate) use self::dependencies::{
+    check_declared, check_dependencies, check_statement_dependencies,
+};
 pub(crate) use self::rules::{Reference, Rules};
 use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::ast::{IfDeclared, NamedDeclaration};
@@ -42,8 +45,8 @@ use crate::store::{
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
-    ColumnType, Error, FunctionDecl, IndexDecl, Kind, Result, SortDirection, TableMeta,
-    TriggerDecl, TriggerRuns, Value, VectorIndexRef, VectorSearchMode,
+    ColumnType, Error, EventSource, EventTypeDecl, FunctionDecl, IndexDecl, Kind, Result,
+    SortDirection, TableMeta, TriggerDecl, TriggerType, Value, VectorIndexRef, VectorSearchMode,
 };
 
 pub(crate) const SCHEMA: u64 = 64;
@@ -537,27 +540,12 @@ impl Catalog {
         self.functions.get(name).map(|f| &***f)
     }
 
-    /// The triggers that run the function of this name, by trigger name.
-    pub(crate) fn triggers_running<'c>(
-        &'c self,
-        function: &'c str,
-    ) -> impl Iterator<Item = &'c TriggerDecl> {
-        self.named_values()
-            .filter_map(move |(declared, _)| match declared {
-                NamedDeclaration::Trigger(t)
-                    if t.runs == TriggerRuns::Function(function.into()) =>
-                {
-                    Some(t)
-                }
-                _ => None,
-            })
-    }
-
-    /// Refuses a sink that is not declared with `SinkNotDeclared`.
-    pub(crate) fn require_sink(&self, name: &str) -> Result<()> {
-        match self.named.contains_key(&(Kind::Sink, name.to_owned())) {
-            true => Ok(()),
-            false => Err(Error::SinkNotDeclared {
+    /// Returns the declared sink for delivery, registration or seek.
+    /// An unknown name gives SinkNotDeclared.
+    pub(crate) fn require_sink(&self, name: &str) -> Result<&crate::types::SinkDecl> {
+        match self.named_entry(&(Kind::Sink, name.to_owned())) {
+            Some((NamedDeclaration::Sink(sink), _)) => Ok(sink),
+            _ => Err(Error::SinkNotDeclared {
                 sink_name: name.into(),
             }),
         }
@@ -662,9 +650,9 @@ impl Catalog {
             .named_values()
             .filter_map(|(declared, _)| match declared {
                 NamedDeclaration::Trigger(TriggerDecl {
-                    runs: TriggerRuns::Function(f),
+                    trigger_type: TriggerType::Function { name },
                     ..
-                }) => Some(f),
+                }) => Some(name),
                 _ => None,
             });
         if runs.any(|function| catalog.function(function).is_none()) {
@@ -817,9 +805,18 @@ impl Catalog {
         use NamedDeclaration::{EventType, Route, Trigger};
         let table = match decl {
             Trigger(d) => &d.table,
-            EventType(d) => &d.table,
+            EventType(d) => match &d.source {
+                EventSource::Row { table, .. } => table,
+                _ => return Ok(()),
+            },
             Route(d) => match self.named_entry(&(Kind::EventType, d.event_type.clone())) {
-                Some((EventType(d), _)) => &d.table,
+                Some((
+                    EventType(EventTypeDecl {
+                        source: EventSource::Row { table, .. },
+                        ..
+                    }),
+                    _,
+                )) => table,
                 _ => return Ok(()),
             },
             _ => return Ok(()),
@@ -1011,32 +1008,6 @@ fn named_declaration(
     use NamedDeclaration::*;
     let (kind, name) = decl.identity();
     let key = (kind, name.to_owned());
-    let table = match decl {
-        Trigger(d) => Some(&d.table),
-        EventType(d) => Some(&d.table),
-        _ => None,
-    };
-    if let Some(table) = table {
-        catalog
-            .table(table)
-            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
-    }
-    if let Trigger(TriggerDecl {
-        runs: TriggerRuns::Function(f),
-        ..
-    }) = decl
-        && catalog.function(f).is_none()
-    {
-        return Err(check::invalid(format!("function '{f}' does not exist")));
-    }
-    if let Route(d) = decl {
-        for (kind, name) in [(Kind::EventType, &d.event_type), (Kind::Sink, &d.sink)] {
-            if !catalog.named.contains_key(&(kind, name.clone())) {
-                let noun = kind.words().0;
-                return Err(check::invalid(format!("{noun} '{name}' does not exist")));
-            }
-        }
-    }
     let replaced = catalog.named.contains_key(&key);
     if replaced && kind != Kind::Schedule && if_declared == IfDeclared::Refuse {
         let noun = kind.words().0;
@@ -1083,70 +1054,6 @@ fn named_declaration(
     let mut declared = Declared::from(next);
     declared.replaced = replaced;
     Ok(declared)
-}
-
-/// Checks one declaration against the catalog as it leaves it. A statement of SQL is checked
-/// when it runs; a write that replaces things (`OR REPLACE`, a definition) is checked at its
-/// end, so that two declarations that depend on each other are judged together. The caller
-/// asks it of each declaration, and so knows which one was refused. It is the one place these
-/// rules are checked.
-///
-/// A function or a trigger: a trigger that runs a function is on the table whose row the
-/// function reads, or `SchemaInvalid`. A route or an event type: the route's WHERE column, and
-/// that of every route from the event type, is a column of the event type's table, or
-/// `ColumnNotFound`.
-pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
-    use NamedDeclaration::*;
-    let Plan::DeclareNamed(decl, _) = declared else {
-        return Ok(());
-    };
-    let mut triggers: Vec<&TriggerDecl> = Vec::new();
-    let mut routes: Vec<&crate::types::RouteDecl> = Vec::new();
-    let stored = |kind, name: &str| {
-        catalog
-            .named_entry(&(kind, name.to_owned()))
-            .map(|(d, _)| d)
-    };
-    match decl {
-        Trigger(d) => triggers.extend(match stored(Kind::Trigger, &d.name) {
-            Some(Trigger(t)) => Some(t),
-            _ => None,
-        }),
-        Function(d) => triggers.extend(catalog.triggers_running(&d.name)),
-        Route(d) => routes.extend(match stored(Kind::Route, &d.name) {
-            Some(Route(r)) => Some(r),
-            _ => None,
-        }),
-        EventType(d) => routes.extend(catalog.routes_from(&d.name).map(|(route, _)| route)),
-        Sink(_) | Schedule(_) => {}
-    }
-    for trigger in triggers {
-        let TriggerRuns::Function(f) = &trigger.runs else {
-            continue;
-        };
-        let reads = catalog.function(f).map(|function| &function.reads);
-        if let Some(RowRead::Columns { table, .. }) = reads
-            && *table != trigger.table
-        {
-            let on = &trigger.table;
-            return Err(check::invalid(format!(
-                "trigger '{}' on table '{on}' runs function '{f}', which reads a row of table \
-                 '{table}'",
-                trigger.name
-            )));
-        }
-    }
-    for route in routes {
-        let Some(where_in) = &route.where_in else {
-            continue;
-        };
-        let Some(EventType(of)) = stored(Kind::EventType, &route.event_type) else {
-            continue;
-        };
-        let table = catalog.table(&of.table).expect("an event type's table");
-        table.column(&where_in.column)?;
-    }
-    Ok(())
 }
 
 /// What a statement of a definition declares. An index is named with its table, because two
@@ -1379,6 +1286,9 @@ pub(crate) fn declare(
     ) {
         return alter::declare(plan, catalog, changes, now, quota);
     }
+    if matches!(plan, Plan::DeclareNamed(..) | Plan::DropNamed { .. }) {
+        check_dependencies(plan, catalog)?;
+    }
     let mut next = catalog.next(quota)?;
     let mut table = match plan {
         Plan::DeclareNamed(decl, if_declared) => {
@@ -1408,14 +1318,6 @@ pub(crate) fn declare(
                     .unwrap_or_default();
                 return Err(check::invalid(format!(
                     "{noun} '{name}'{on} does not exist"
-                )));
-            }
-            if let Some(trigger) = catalog.triggers_running(name).next()
-                && *kind == Kind::Function
-            {
-                return Err(check::invalid(format!(
-                    "function '{name}' is run by trigger '{}'; drop the trigger first",
-                    trigger.name
                 )));
             }
             next.take_named(&key, quota)?;

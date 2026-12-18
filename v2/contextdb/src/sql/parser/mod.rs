@@ -242,11 +242,31 @@ fn statement(pair: Pair) -> Result<Statement> {
 }
 
 /// The refusal for text the grammar does not read: where it stopped and the word it stopped at.
+/// In a CREATE SINK statement, or when the statement it stopped in is not known, no word is
+/// shown: a sink clause can hold a secret.
 fn syntax_error(text: &str, error: &pest::error::Error<Rule>) -> Error {
     let (LineColLocation::Pos((line, column)) | LineColLocation::Span((line, column), _)) =
         error.line_col;
     let (InputLocation::Pos(at) | InputLocation::Span((at, _))) = error.location;
-    let word = crate::types::excerpt(text[at..].split_whitespace().next().unwrap_or_default());
+    let place = format!("syntax error at line {line}, column {column}");
+    let start = text.get(..at).map(|before| {
+        let prefix = SqlParser::parse(Rule::diagnostic_prefix, before);
+        prefix
+            .ok()
+            .and_then(|mut read| read.next())
+            .map(|read| read.as_span().end())
+    });
+    match start
+        .flatten()
+        .and_then(|start| creates_sink(&text[start..]))
+    {
+        Some(true) => return refuse(format!("{place}: invalid CREATE SINK clause")),
+        None => return refuse(place),
+        Some(false) => {}
+    }
+    let rest = &text[at..];
+    let segment = rest.find(';').map_or(rest, |end| &rest[..=end]);
+    let word = crate::types::excerpt(segment.split_whitespace().next().unwrap_or_default());
     if word.is_empty() {
         refuse(format!(
             "syntax error at line {line}, column {column}: the statement ends too soon"
@@ -255,6 +275,34 @@ fn syntax_error(text: &str, error: &pest::error::Error<Rule>) -> Error {
         refuse(format!(
             "syntax error at line {line}, column {column}: unexpected '{word}'"
         ))
+    }
+}
+
+/// Whether the statement `text` begins with is a CREATE SINK, after any number of EXPLAIN, or
+/// `None` when nothing but comments and space is left to tell.
+fn creates_sink(mut text: &str) -> Option<bool> {
+    let mut word = |word: &str| {
+        text = skip_trivia(text)?;
+        let head = text.as_bytes().get(..word.len());
+        let found = head.is_some_and(|head| head.eq_ignore_ascii_case(word.as_bytes()));
+        text = &text[word.len() * usize::from(found)..];
+        Some(found)
+    };
+    while word("EXPLAIN")? {}
+    Some(word("CREATE")? && word("SINK").unwrap_or(false))
+}
+
+/// `text` after its leading space and comments, or `None` when nothing else is left.
+fn skip_trivia(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim_start();
+        text = if let Some(rest) = text.strip_prefix("--") {
+            rest.split_once('\n')?.1
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            rest.split_once("*/")?.1
+        } else {
+            return (!text.is_empty()).then_some(text);
+        }
     }
 }
 

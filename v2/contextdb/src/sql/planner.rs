@@ -138,7 +138,8 @@ macro_rules! inside {
                     ([Some(& $($mut)? **expr), Some(& $($mut)? **low), Some(& $($mut)? **high)], & $($mut)? [][..], & $($mut)? [][..]),
                 Expr::RowNumber { partition_by, order_by } =>
                     ([None, None, None], & $($mut)? partition_by[..], & $($mut)? order_by[..]),
-                Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) | Expr::Subquery(_) =>
+                Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) | Expr::Subquery(_)
+                | Expr::Raise { .. } =>
                     ([None, None, None], & $($mut)? [][..], & $($mut)? [][..]),
             };
             one.into_iter().flatten().chain(many.$iter()).chain(order.$iter().map(|key| & $($mut)? key.expr))

@@ -8,12 +8,13 @@ CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT);
 CREATE TRIGGER on_note ON notes WHEN INSERT;
 CREATE TRIGGER on_note_edit ON notes WHEN UPDATE INCLUDING SYNC;
 
-# An event type names a change of a table. A sink is a callback, or a webhook kept with its URL.
+# An event type names a change of a table. A sink is a callback, or a SQL function run on the row.
 # A route sends an event type to a sink, for every row or the rows whose column holds a value.
 CREATE EVENT TYPE note_added WHEN INSERT ON notes;
 CREATE EVENT TYPE note_removed WHEN DELETE ON notes;
 CREATE SINK audit TYPE callback;
-CREATE SINK hook TYPE webhook URL 'https://example.invalid/hook';
+CREATE FUNCTION tag_note AS 'INSERT INTO tags (id, label) VALUES ($notes.id, $notes.body)';
+CREATE SINK hook FUNCTION tag_note;
 CREATE ROUTE added_to_audit EVENT note_added TO audit;
 CREATE ROUTE added_to_hook EVENT note_added TO hook WHERE body IN ('urgent', 'late');
 
@@ -39,7 +40,7 @@ CREATE EVENT TYPE note_added WHEN UPDATE ON notes;
 ----
 error: SchemaInvalid
 
-CREATE SINK hook TYPE webhook URL 'https://example.invalid/other';
+CREATE SINK hook TYPE callback;
 ----
 error: SchemaInvalid
 
@@ -68,14 +69,9 @@ CREATE ROUTE bad_column EVENT note_added TO audit WHERE missing IN ('urgent');
 ----
 error: ColumnNotFound
 
-# A trigger fires on an insert or an update, and one on a delete is refused by its kind.
+# A trigger fires on an insert, an update or a delete.
 CREATE TRIGGER on_delete ON notes WHEN DELETE;
-----
-error: TriggerEventUnsupported
-
-CREATE TRIGGER on_delete_sync ON notes WHEN DELETE INCLUDING SYNC;
-----
-error: TriggerEventUnsupported
+CREATE TRIGGER on_delete_sync ON tags WHEN DELETE INCLUDING SYNC;
 
 # An interval is a positive whole number of milliseconds, seconds, minutes or hours, and the
 # policy for missed ticks is skip-and-audit, catch-up or fail-loud.

@@ -17,8 +17,8 @@ const EDGES: &str = "CREATE TABLE edges (id INTEGER PRIMARY KEY, source_id UUID 
 /// A table of nodes, each under a Context.
 const THINGS: &str = "CREATE TABLE things (id UUID PRIMARY KEY, context_id UUID CONTEXT_ID)";
 
-const GRANTS: &str = "CREATE TABLE acl_grants (id UUID PRIMARY KEY, principal_kind TEXT, \
-                      principal_id TEXT, acl_id UUID)";
+const GRANTS: &str = "CREATE TABLE acl_grants (id UUID PRIMARY KEY, issuer TEXT, \
+                      subject TEXT, acl_id UUID)";
 const FILES: &str =
     "CREATE TABLE files (id UUID PRIMARY KEY, acl_id UUID ACL REFERENCES acl_grants(acl_id))";
 
@@ -481,8 +481,8 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
     // Hidden by a grant the principal does not hold: node 11 is granted, node 12 is not.
     let db = store("graph-pinned-grant", &[EDGES, GRANTS, FILES]);
     db.execute(
-        "INSERT INTO acl_grants (id, principal_kind, principal_id, acl_id) \
-         VALUES ($id, 'Agent', 'ann', $acl)",
+        "INSERT INTO acl_grants (id, issuer, subject, acl_id) \
+         VALUES ($id, 'agent', 'ann', $acl)",
         &params! { "id" => node(900), "acl" => node(801) },
     )
     .expect("grant");

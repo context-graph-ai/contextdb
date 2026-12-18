@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use contextdb::{Database, DatabaseOpenOptions, Error, ReadSession, Value, WrapStorage, params};
 
-use support::{Call, Child, Run, count, faulting_before_call, for_each_stop, learned};
+use support::{Call, Child, RowDelivery, Run, count, faulting_before_call, for_each_stop, learned};
 
 #[test]
 fn a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing() {
@@ -1614,7 +1614,7 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     if let Some(role) = support::role() {
         let db = support::open(&role.folder);
         let _connected = db
-            .connect_sink("outgoing", None, |e| match e.row_values["id"] {
+            .connect_sink("outgoing", None, |e| match e.values()["id"] {
                 Value::Int64(2) => {
                     support::say(format!("cut {} {}", e.event_id, e.route));
                     support::wait_to_be_killed("calling 2")
@@ -1652,7 +1652,7 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     let _connected = db
         .connect_sink("outgoing", None, move |e| {
             assert_eq!(
-                e.row_values["id"],
+                e.values()["id"],
                 Value::Int64(2),
                 "only the cut one comes again"
             );

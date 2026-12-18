@@ -38,7 +38,7 @@ fn connect_recording_sink(db: &Database, sink: &str) -> Kept {
 /// The ids of the rows the kept events carry, in the order they came.
 fn ids(kept: &Mutex<Vec<SinkEvent>>) -> Vec<i64> {
     let kept = kept.lock().unwrap();
-    let id = |event: &SinkEvent| match event.row_values["id"] {
+    let id = |event: &SinkEvent| match event.values()["id"] {
         Value::Int64(id) => id,
         ref other => panic!("a row id, not {other:?}"),
     };
@@ -90,7 +90,7 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!((report.delivered, report.deferred), (Some(0), Some(0)));
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.examined, metrics.queued), (0, 0));
+    assert_eq!((metrics.entries_examined, metrics.queued), (0, 0));
     assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
     // The routed table beside it saves its row and delivers it.
     run(&db, "INSERT INTO queued VALUES (1, 'x')");
@@ -258,11 +258,14 @@ fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_
     // The pass read none of the paused sink's backlog, and the active sink's own three alone.
     let paused = db.sink_metrics("paused").unwrap();
     assert_eq!(
-        (paused.examined, paused.queued, paused.delivered),
+        (paused.entries_examined, paused.queued, paused.delivered),
         (0, 10_000, 0)
     );
     let sent = db.sink_metrics("active").unwrap();
-    assert_eq!((sent.examined, sent.queued, sent.delivered), (3, 0, 3));
+    assert_eq!(
+        (sent.entries_examined, sent.queued, sent.delivered),
+        (3, 0, 3)
+    );
     assert_eq!(sink_row(&db, "paused")["waiting"], Value::Int64(10_000));
 }
 
@@ -336,4 +339,70 @@ fn an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under() {
     for name in ["commits", "\"rows.insert\"", "\"schedules\""] {
         run(&db, &format!("CREATE EVENT TYPE {name} WHEN INSERT ON t"));
     }
+}
+
+#[test]
+fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text() {
+    let folder = folder("function-sink");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
+        "CREATE TABLE runs (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE FUNCTION record_run AS 'INSERT INTO runs (id, label) VALUES ($jobs.id, $jobs.label)'",
+        "CREATE EVENT TYPE job_made WHEN INSERT ON jobs",
+        "CREATE SINK runner FUNCTION record_run",
+        "CREATE ROUTE jobs_to_runner EVENT job_made TO runner",
+        "INSERT INTO jobs VALUES (1, 'a')",
+        // The function's insert breaks NOT NULL for this row.
+        "INSERT INTO jobs VALUES (2, NULL)",
+        "INSERT INTO jobs VALUES (3, 'c')",
+    ] {
+        run(&db, sql);
+    }
+    let refused = db.connect_sink("runner", None, |_| Ok(())).err();
+    assert!(
+        matches!(refused, Some(Error::SinkIsSqlFunction { .. })),
+        "{refused:?}"
+    );
+    let dropped = refusal(&db, "DROP FUNCTION record_run");
+    let reason = "function 'record_run' is run by sink 'runner'; replace the sink first";
+    assert!(
+        matches!(&dropped, Error::SchemaInvalid { reason: r } if r == reason),
+        "{dropped:?}"
+    );
+    // The jobs are committed; the runs wait for delivery.
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 0);
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(rows(&db, "SELECT id FROM runs"), [[Value::Int64(1)]]);
+    let shown = sink_row(&db, "runner");
+    let columns: Vec<_> = shown.keys().cloned().collect();
+    assert_eq!(columns.len(), 9);
+    assert_eq!(shown["type"], text("function"));
+    assert_eq!(shown["connected"], Value::Bool(false));
+    assert_eq!(shown["waiting"], Value::Int64(2));
+    assert_eq!(shown["attempts"], Value::Int64(0));
+    assert_eq!(shown["last_failure"], text("function failed"));
+    // A refused delivery is tried again in a later cycle, in order, until the function takes it.
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
+    run(
+        &db,
+        "CREATE OR REPLACE FUNCTION record_run AS \
+         'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, ''none''))'",
+    );
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(2));
+    assert_eq!(report.work_remaining, Some(false));
+    let runs = rows(&db, "SELECT id, label FROM runs ORDER BY id");
+    let row = |id, label: &str| vec![Value::Int64(id), text(label)];
+    assert_eq!(runs, [row(1, "a"), row(2, "none"), row(3, "c")]);
+    let shown = sink_row(&db, "runner");
+    assert_eq!(shown["waiting"], Value::Int64(0));
+    assert_eq!(shown["last_failure"], text("function failed"));
+    // A delivery saved with its effects is never run again.
+    close(db);
+    let db = open(&folder);
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
 }

@@ -35,17 +35,20 @@ use crate::types::event::{Commit, PrincipalRef};
 /// wakes on.
 pub(crate) struct Turn(pub(crate) Mutex<bool>, pub(crate) std::sync::Condvar);
 
-/// Who a commit is for, which decides whether it saves events and whose name they carry.
+/// Whose work is being committed and which events it must save.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitKind {
-    /// A handle's statement, transaction or callback. Its events carry the handle's
-    /// principal, or `Host` when the handle names no one.
+pub(crate) enum CommitKind<'a> {
+    /// A handle's work, stamped with its principal or Host.
     User,
-    /// Rows the engine wrote on its own, such as a schedule's callback. Its events carry the
-    /// `system` principal.
+    /// Engine work such as a SQL delivery or TX callback, stamped System.
     Engine,
-    /// The engine's own bookkeeping, such as moving a schedule's due time. It saves no events.
+    /// Internal progress. Routed rows still require a summary.
     Bookkeeping,
+    /// A System commit that must include a tick even with no listeners.
+    ScheduleDue {
+        /// The schedule whose next due time this write staged.
+        schedule: &'a str,
+    },
 }
 
 /// What `stage_events` staged: the commit's summary, which becomes its notice to subscribers,
@@ -53,9 +56,11 @@ pub(crate) enum CommitKind {
 struct StagedEvents {
     summary: CommitEvent,
     saved_rows: crate::events::SavedRows,
+    /// The deliveries a saved tick owes.
+    tick_routes: usize,
 }
 
-impl CommitKind {
+impl CommitKind<'_> {
     /// Who the commit's events say made it: the handle's principal, borrowed, for a user's
     /// commit (the host for a handle that names no one), and the engine for its own.
     fn principal(self, reader: &query::Reader) -> PrincipalRef<'_> {
@@ -63,7 +68,7 @@ impl CommitKind {
             Self::User => {
                 (reader.principal.as_deref()).map_or(PrincipalRef::HOST, Principal::as_deref)
             }
-            Self::Engine | Self::Bookkeeping => PrincipalRef::SYSTEM,
+            Self::Engine | Self::Bookkeeping | Self::ScheduleDue { .. } => PrincipalRef::SYSTEM,
         }
     }
 }
@@ -192,7 +197,8 @@ impl Stage<'_> {
     }
 
     /// Commits the work through the one commit function of the store whose turn it holds.
-    pub(crate) fn commit(self, kind: CommitKind) -> Result<()> {
+    /// Saves the work and its events in one transaction under the held turn.
+    pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
         let Stage(held, staged) = self;
         held.0
             .commit(held, staged, Open::commit_to_store, kind)
@@ -308,7 +314,7 @@ impl Open {
         held: Held<'_>,
         staged: Staged,
         to_store: ToStore,
-        kind: CommitKind,
+        kind: CommitKind<'_>,
     ) -> Result<Option<DiskMeasurement>> {
         let (mut staged, overtaken) = self.settle_rows(&held, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind);
@@ -365,7 +371,7 @@ impl Open {
         staged: &mut Staged,
         overtaken: Option<View>,
         to_store: ToStore,
-        kind: CommitKind,
+        kind: CommitKind<'_>,
     ) -> Result<Option<Written>> {
         // A PURGE that matches no row still takes what is owed.
         let purge = staged.erasing == Erasure::Purge;
@@ -378,11 +384,12 @@ impl Open {
         let StagedEvents {
             mut summary,
             saved_rows,
+            tick_routes,
         } = self.stage_events(staged, kind)?;
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
         self.adopt(commit, staged.catalog.clone(), vectors.totals);
         summary.lsn = commit;
-        let wake = vectors.wake || saved_rows.count > 0;
+        let wake = vectors.wake || saved_rows.count > 0 || tick_routes > 0;
         let event = summary;
         Ok(Some(Written { event, wake, disk }))
     }
@@ -395,7 +402,7 @@ impl Open {
         for declaration in &staged.declared {
             schema::check_declared(&declaration.plan, catalog)?;
         }
-        self.host(|plugin| plugin.pre_commit(changes, staged.source))?;
+        self.host(|plugin| plugin.before_commit(changes, staged.source))?;
         stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
             if changes.streaming() {
                 stage::written(changes, catalog, quota, each)
@@ -448,7 +455,7 @@ impl Open {
     /// nothing unless a route selects its rows; then it saves them and a summary in the name of
     /// `system`. A setting's commit is held to the memory of one setting, so it retires one
     /// batch at most.
-    fn stage_events(&self, staged: &mut Staged, kind: CommitKind) -> Result<StagedEvents> {
+    fn stage_events(&self, staged: &mut Staged, kind: CommitKind<'_>) -> Result<StagedEvents> {
         let changes = &mut staged.changes;
         let event = crate::events::summary(changes, &staged.catalog, staged.source)?;
         let at = crate::system::now_millis(&*self.clock);
@@ -471,10 +478,18 @@ impl Open {
             false => crate::events::SavedRows { count: 0 },
             true => crate::events::save_rows(changes, commit, &staged.catalog, &staged.quota)?,
         };
+        let tick_routes = match kind {
+            CommitKind::ScheduleDue { schedule } => {
+                let (catalog, quota) = (&staged.catalog, &staged.quota);
+                crate::events::save_schedule_due(changes, commit, catalog, schedule, quota)?
+            }
+            _ => 0,
+        };
         if !policy.saves_summary(saved_rows.count) {
             return Ok(StagedEvents {
                 summary: event,
                 saved_rows,
+                tick_routes,
             });
         }
         crate::events::save_summary(changes, commit, &event)?;
@@ -488,6 +503,7 @@ impl Open {
         Ok(StagedEvents {
             summary: event,
             saved_rows,
+            tick_routes,
         })
     }
 
@@ -727,7 +743,7 @@ struct EventPolicy {
 }
 
 impl EventPolicy {
-    fn of(kind: CommitKind, erasing: Erasure) -> Self {
+    fn of(kind: CommitKind<'_>, erasing: Erasure) -> Self {
         let bookkeeping = kind == CommitKind::Bookkeeping;
         Self {
             statements: !bookkeeping,

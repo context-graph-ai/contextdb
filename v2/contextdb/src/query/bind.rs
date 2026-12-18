@@ -73,6 +73,7 @@ pub(super) fn kind(
     };
     Ok(match expr {
         Expr::Column(column) => Some(scope.one(column)?.1),
+        Expr::Raise { .. } => None,
         Expr::Parameter(name) if scope.open.contains(name) => None,
         Expr::Parameter(name) if !params.contains_key(name) => return Err(unbound(name)),
         Expr::Literal(_) | Expr::Parameter(_) => match constant(expr).unwrap_or(Value::Null) {

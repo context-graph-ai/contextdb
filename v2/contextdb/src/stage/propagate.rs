@@ -107,7 +107,7 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
     if changes.queued == rules.from {
         return Ok(());
     }
-    changes.operation = Some(crate::types::TriggerEvent::Update);
+    changes.operation = Some(crate::types::RowOperation::Update);
     let admin = Reader::admin();
     let narrowed = !rules.given.reader.is_admin();
     // A follower is read as the rows stand, never from the moment the set began at.

@@ -160,7 +160,43 @@ impl Open {
         for stmt in ran.iter().rev() {
             let catalog = &staged.catalog;
             schema::check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
+            self.check_sink_kind(&stored, staged, &stmt.statement.plan)
+                .map_err(|e| stmt.refused(e))?;
         }
         Ok(ran)
+    }
+
+    /// Refuses a sink switched between a callback and a SQL function while deliveries wait for
+    /// it: waiting work keeps the kind it was routed to.
+    fn check_sink_kind(
+        &self,
+        stored: &crate::schema::Catalog,
+        staged: &Staged,
+        plan: &Plan,
+    ) -> Result<()> {
+        let Plan::DeclareNamed(sql::ast::NamedDeclaration::Sink(sink), _) = plan else {
+            return Ok(());
+        };
+        let key = (crate::types::Kind::Sink, sink.name.clone());
+        let kind = |catalog: &crate::schema::Catalog| match catalog.named_entry(&key) {
+            Some((sql::ast::NamedDeclaration::Sink(d), _)) => {
+                Some(d.sink_type.function().is_some())
+            }
+            _ => None,
+        };
+        let (before, after) = (kind(stored), kind(&staged.catalog));
+        if before.is_none() || before == after {
+            return Ok(());
+        }
+        let waiting = staged.changes.staged_position(&sink.name)?;
+        match waiting.is_some_and(|position| position.waiting > 0) {
+            true => Err(Error::SchemaInvalid {
+                reason: format!(
+                    "sink '{}' has waiting deliveries and cannot change delivery kind",
+                    sink.name
+                ),
+            }),
+            false => Ok(()),
+        }
     }
 }

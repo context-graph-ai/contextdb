@@ -108,7 +108,7 @@ pub(crate) fn stage(
             }
             let mut loading = given.quota.lease(0, "removal row")?;
             let row = loaded(&first, &named, |at| cells[at].clone(), &mut loading)?;
-            changes.operation = None;
+            changes.operation = (!purge).then_some(crate::types::RowOperation::Delete);
             rules.remove(changes, None, &mut visible, &key, cells)?;
             changes.add_count(table.id, -1)?;
             match purge {

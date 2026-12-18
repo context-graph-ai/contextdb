@@ -26,7 +26,10 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         "CREATE EVENT TYPE Note_Added WHEN INSERT ON notes",
         "CREATE EVENT TYPE note_removed WHEN DELETE ON notes",
         "CREATE SINK audit TYPE callback",
-        "CREATE SINK hook TYPE webhook URL 'https://example.invalid/hook'",
+        "CREATE FUNCTION note_hook AS 'SELECT id FROM notes WHERE id = $notes.id'",
+        "CREATE SINK hook FUNCTION note_hook",
+        "CREATE SCHEDULE hourly EVERY 3600 SECONDS",
+        "CREATE EVENT TYPE hour_passed WHEN SCHEDULE hourly",
         "CREATE ROUTE to_audit EVENT note_added TO audit WHERE body IN ('urgent', 'late')",
         "CREATE ROUTE to_hook EVENT note_added TO hook",
     ] {
@@ -43,9 +46,9 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         let (triggers, types) = (events.triggers.iter(), events.event_types.iter());
         let routes = events.routes.iter();
         [
-            sorted(triggers.map(|t| (&t.name, &t.table, &t.event, t.including_sync))),
-            sorted(types.map(|e| (&e.name, &e.table, &e.event))),
-            sorted(events.sinks.iter().map(|s| (&s.name, &s.sink_type, &s.url))),
+            sorted(triggers.map(|t| (&t.name, &t.table, &t.operation, t.including_sync))),
+            sorted(types.map(|e| (&e.name, &e.source))),
+            sorted(events.sinks.iter().map(|s| (&s.name, &s.sink_type))),
             sorted(routes.map(|r| {
                 let where_in = r.where_in.as_ref().map(|w| (&w.column, &w.values));
                 (&r.name, &r.event_type, &r.sink, where_in)
@@ -55,8 +58,12 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
     };
     let wanted = [
         r#"[("on_edit", "notes", Update, true), ("on_note", "notes", Insert, false)]"#,
-        r#"[("note_added", "notes", Insert), ("note_removed", "notes", Delete)]"#,
-        r#"[("audit", Callback, None), ("hook", Webhook, Some("https://example.invalid/hook"))]"#,
+        concat!(
+            r#"[("hour_passed", Schedule { schedule: "hourly" }), "#,
+            r#"("note_added", Row { table: "notes", operation: Insert }), "#,
+            r#"("note_removed", Row { table: "notes", operation: Delete })]"#
+        ),
+        r#"[("audit", Callback), ("hook", Function { name: "note_hook" })]"#,
         concat!(
             r#"[("to_audit", "note_added", "audit", Some(("body", ["urgent", "late"]))), "#,
             r#"("to_hook", "note_added", "hook", None)]"#
@@ -66,7 +73,7 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         listed(&db),
         wanted.join("\n"),
         "each declaration is listed by name with its fields, a name folded as a table's is, \
-         and a webhook sink with the URL it was declared with"
+         an event type with the row change or schedule it selects, and a sink with what it runs"
     );
 
     // A name that is not declared is refused unless IF EXISTS is written (`events.sql`), in
@@ -110,11 +117,13 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
     );
 
     // DROP TABLE takes the table's triggers and event types, and the routes from those event
-    // types, out of the store, so a reopen brings none of them back; the sinks stay.
+    // types, out of the store, so a reopen brings none of them back; the sinks and the event
+    // type on a schedule stay.
     support::run(&db, "DROP TABLE notes");
     support::close(db);
     let db = open();
-    assert_eq!(listed(&db), ["[]", "[]", wanted[2], "[]"].join("\n"));
+    let on_schedule = r#"[("hour_passed", Schedule { schedule: "hourly" })]"#;
+    assert_eq!(listed(&db), ["[]", on_schedule, wanted[2], "[]"].join("\n"));
 
     // The table a CREATE TABLE text declares, named as the engine names it; the text is not run.
     for (sql, table) in [

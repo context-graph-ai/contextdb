@@ -167,17 +167,27 @@ pub struct ReadSession {
 /// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
 /// asks it whether each sink has code connected: false when the writer has none for a sink, and
 /// NULL when the writer is not open.
-pub(crate) struct WriterSinks(Option<Arc<crate::events::Deliveries>>);
+pub(crate) struct WriterSinks(Option<(Arc<crate::events::Deliveries>, bool)>);
 
 impl WriterSinks {
-    pub(crate) fn new(live: Option<&Weak<crate::events::Deliveries>>) -> Self {
-        Self(live.and_then(Weak::upgrade))
+    /// The writer's sinks and whether it opened without code, while it is open.
+    pub(crate) fn new(live: Option<&(Weak<crate::events::Deliveries>, bool)>) -> Self {
+        Self(live.and_then(|(deliveries, bare)| Some((deliveries.upgrade()?, *bare))))
     }
 
     /// The question a statement is given, `None` when no writer is open.
     pub(crate) fn connected(&self) -> Option<impl Fn(&str) -> bool + '_> {
-        let deliveries = self.0.as_deref()?;
+        let deliveries = self.0.as_ref()?.0.as_ref();
         Some(move |sink: &str| deliveries.connected(sink))
+    }
+
+    /// Live while the writer is open, with its flag; offline otherwise.
+    pub(crate) fn status_mode(&self) -> crate::types::StatusMode {
+        self.0.as_ref().map_or_else(Default::default, |(_, bare)| {
+            crate::types::StatusMode::Live {
+                opened_without_code: *bare,
+            }
+        })
     }
 }
 
@@ -301,9 +311,10 @@ impl ReadSession {
         )
         .paged(Some(self.store.pages()));
         work.statements = Some(&self.statements);
-        let sinks = WriterSinks::new(self.live.as_ref().map(|(deliveries, _)| deliveries));
+        let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
         work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
+        work.status_mode = sinks.status_mode();
         let (mut seen, mut form) = (None, None);
         let result = (|| {
             work.checkpoint(false)?;
@@ -359,10 +370,15 @@ impl ReadSession {
         admin(&self.reader, Some("event_bus_status"))?;
         let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
-        let live = self.live.as_ref();
-        let live = live.and_then(|(deliveries, bare)| Some((deliveries.upgrade()?, (true, *bare))));
-        let (deliveries, live) = live.unwrap_or_default();
-        let all = deliveries.status(&view, &catalog, &self.quota, live)?;
+        use crate::events::StatusMode;
+        let live = self.live.as_ref().and_then(|(deliveries, bare)| {
+            let mode = StatusMode::Live {
+                opened_without_code: *bare,
+            };
+            Some((deliveries.upgrade()?, mode))
+        });
+        let (deliveries, mode) = live.unwrap_or_else(|| (Default::default(), StatusMode::Offline));
+        let all = deliveries.status(&view, &catalog, &self.quota, mode)?;
         self.fits(all.text_bytes())?;
         Ok(all)
     }

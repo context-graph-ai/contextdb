@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::HashMap;
 
-use contextdb::{Database, Error, Principal, ScopedDatabase, Subject, Uuid, Value, params};
+use contextdb::{Database, Error, Principal, ScopedDatabase, Uuid, Value, params};
 
 use support::{GRANTS, Run, acl, agent, context, context_set, grant, human, ids, in_contexts};
 use support::{label_set, named, with_labels};
@@ -109,8 +109,8 @@ fn notes(name: &str) -> Database {
     let db = support::open(&support::folder(name));
     support::run(&db, GRANTS);
     support::run(&db, NOTES);
-    grant(&db, 1, "Agent", "report-reader", acl(1));
-    grant(&db, 2, "Human", "ana", acl(2));
+    grant(&db, 1, "agent", "report-reader", acl(1));
+    grant(&db, 2, "human", "ana", acl(2));
     for (id, context_number, acl_number) in [
         (1, Some(1), Some(1)),
         (2, Some(1), Some(2)),
@@ -173,7 +173,7 @@ fn a_principal_reads_the_rows_it_holds_a_grant_for_and_no_others() {
 
     // A grant is read when a statement runs: one given later shows its rows to the handle that
     // was made before it, and one taken away hides them again.
-    grant(&db, 3, "Agent", "report-reader", acl(3));
+    grant(&db, 3, "agent", "report-reader", acl(3));
     assert_eq!(ids(&reader, ALL_NOTES), [1, 3, 5, 7]);
     let first_grant = params! { "id" => Uuid::from_u128(0x0060_0001) };
     let taken = db
@@ -247,13 +247,6 @@ fn a_handle_with_a_context_and_a_principal_sees_only_granted_rows_of_its_context
     }
 }
 
-/// A principal of the issuer `iroh`: grants recognize only `agent` and `human` issuers, so no
-/// grant row can name it.
-fn from_iroh() -> Principal {
-    let subject = Subject::id("iroh".to_owned(), "node-1".to_owned());
-    Principal::of(subject.expect("a named subject"))
-}
-
 #[test]
 fn a_narrowed_handle_with_no_principal_that_holds_grants_is_refused_an_access_controlled_table() {
     let db = notes("visibility-principal-required");
@@ -269,10 +262,6 @@ fn a_narrowed_handle_with_no_principal_that_holds_grants_is_refused_an_access_co
         (
             "a Context and a label",
             db.scoped_with_constraints(Some(context_set(&[1])), Some(label_set(&["public"])), None),
-        ),
-        (
-            "a principal no access list grants to",
-            named(&db, from_iroh()),
         ),
         ("the host, declared", named(&db, Principal::HOST)),
         (
@@ -643,8 +632,8 @@ impl Gate {
         let db = support::open(&support::folder(&format!("{name}-{self:?}")));
         if let Gate::Grant = self {
             support::run(&db, GRANTS);
-            grant(&db, 1, "Agent", "report-reader", acl(1));
-            grant(&db, 2, "Human", "someone-else", acl(2));
+            grant(&db, 1, "agent", "report-reader", acl(1));
+            grant(&db, 2, "human", "someone-else", acl(2));
         }
         support::run(
             &db,
@@ -1087,8 +1076,8 @@ fn a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see() 
         let db = support::open(&support::folder(&format!("narrowed-world-{gate:?}")));
         if let Gate::Grant = gate {
             support::run(&db, GRANTS);
-            grant(&db, 1, "Agent", "report-reader", acl(1));
-            grant(&db, 2, "Human", "someone-else", acl(2));
+            grant(&db, 1, "agent", "report-reader", acl(1));
+            grant(&db, 2, "human", "someone-else", acl(2));
         }
         world["world"]
             .iter()
@@ -1457,7 +1446,7 @@ fn twenty_four_thousand_access_ids_are_read_under_a_limit_with_no_room_to_rememb
                 .filter(|n| n % 2 == 0)
                 .map(|n| {
                     let id = Uuid::from_u128(0x0B00_0000_0000 + n as u128);
-                    format!("('{id}', 'Agent', 'reader', '{}')", paper_acl(n))
+                    format!("('{id}', 'agent', 'reader', '{}')", paper_acl(n))
                 })
                 .collect();
             for sql in [
@@ -1466,7 +1455,7 @@ fn twenty_four_thousand_access_ids_are_read_under_a_limit_with_no_room_to_rememb
                     papers.join(", ")
                 ),
                 format!(
-                    "INSERT INTO acl_grants (id, principal_kind, principal_id, acl_id) VALUES {}",
+                    "INSERT INTO acl_grants (id, issuer, subject, acl_id) VALUES {}",
                     grants.join(", ")
                 ),
             ] {

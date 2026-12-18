@@ -4,6 +4,7 @@
 use std::cmp::Ordering::{self, Greater, Less};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
+use super::SubqueryResult;
 use super::expression::{EvalContext, Scope, eval, holds, sort_order};
 use super::sets::List;
 use super::table::as_key;
@@ -61,6 +62,23 @@ pub(super) fn read<'f>(
     columns: &Columns,
     ctx: &EvalContext,
 ) -> Result<Reading<'f>> {
+    // A filter that can reach RAISE is worked out whole, in written order, for every row: no
+    // part of it may be read early or skipped by an index.
+    if let Some(expr) = filter.filter(|expr| super::expression::contains_raise(expr)) {
+        ctx.kept.keep(24)?;
+        let kept = Some("function call in predicate");
+        let parts = vec![Part {
+            expr,
+            columns: Vec::new(),
+            kept,
+        }];
+        let (cases, unbound) = (vec![Vec::new()], Vec::new());
+        return Ok(Reading {
+            parts,
+            cases,
+            unbound,
+        });
+    }
     let (mut top, mut parts) = (Vec::from_iter(filter), Vec::new());
     while let Some(expr) = top.pop() {
         match expr {
@@ -206,8 +224,8 @@ fn said(
             expr: of,
             query,
             negated: false,
-        } if ctx.said.is_none() => match (typed(of, columns), ctx.subquery(query).ok()) {
-            (Some((at, kind)), Some(List::Memory(values))) => values
+        } if ctx.said.is_none() => match (typed(of, columns), ctx.peek_subquery(query)) {
+            (Some((at, kind)), Some(SubqueryResult::Values(List::Memory(values)))) => values
                 .iter()
                 .map(|value| vec![fact(at, kind, value.clone(), BinOp::Eq)])
                 .collect(),

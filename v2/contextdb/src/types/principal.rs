@@ -17,9 +17,9 @@ use std::fmt::{self, Write as _};
 
 use super::{Error, Result};
 
-/// The issuer of the agents' names, and of the people's, that access lists grant to.
-pub(crate) const AGENT: &str = "agent";
-pub(crate) const HUMAN: &str = "human";
+/// The issuers [`Principal::agent`] and [`Principal::human`] name their subjects under.
+const AGENT: &str = "agent";
+const HUMAN: &str = "human";
 
 /// Who acts, and whom they act for when they act for someone else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,5 +1,6 @@
 //! The expression evaluator, and how two values compare and sort.
 
+use super::SubqueryResult;
 use super::sets::List;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -187,7 +188,7 @@ pub(crate) struct EvalContext<'a> {
     pub(super) params: &'a HashMap<String, Value>,
     pub(super) kept: &'a Kept,
     now: i64,
-    subqueries: &'a [(usize, List)],
+    subqueries: &'a [(usize, SubqueryResult)],
     pub(super) said: Option<&'a RefCell<Vec<String>>>,
     pub(super) held: Option<&'a RefCell<Lease>>,
     pub(super) explained: Option<&'a Plan>,
@@ -213,20 +214,70 @@ impl<'a> EvalContext<'a> {
         }
     }
 
-    /// The context of a statement whose subqueries gave these values, each under the place its
-    /// text begins in the statement: one value for each row of each.
-    pub(crate) fn over(self, subqueries: &'a [(usize, List)]) -> Self {
+    /// Uses results prepared once for this statement's expression subqueries.
+    pub(crate) fn over(self, subqueries: &'a [(usize, SubqueryResult)]) -> Self {
         EvalContext { subqueries, ..self }
     }
 
-    /// The values of one subquery of the statement, found by its place, which every copy of
-    /// it keeps.
+    /// Returns a reached subquery's values or its deferred user refusal.
     pub(super) fn subquery(&self, query: &Select) -> Result<&'a List> {
-        let found = self.subqueries.iter().find(|(at, _)| *at == query.at.0);
-        found.map(|(_, values)| values).ok_or_else(|| {
-            Error::PlanError("a subquery has values only where its statement runs it".to_owned())
-        })
+        match self.peek_subquery(query) {
+            Some(SubqueryResult::Values(values)) => Ok(values),
+            Some(SubqueryResult::Raised { message }) => Err(Error::Raised {
+                message: message.clone(),
+            }),
+            None => Err(Error::PlanError(
+                "a subquery has values only where its statement runs it".to_owned(),
+            )),
+        }
     }
+
+    /// Borrows a prepared result without reporting a deferred refusal.
+    pub(super) fn peek_subquery(&self, query: &Select) -> Option<&'a SubqueryResult> {
+        let found = self.subqueries.iter().find(|(at, _)| *at == query.at.0);
+        found.map(|(_, result)| result)
+    }
+}
+
+/// True if this expression or a nested SELECT can reach RAISE.
+pub(super) fn contains_raise(expr: &Expr) -> bool {
+    match expr {
+        Expr::Raise { .. } => true,
+        Expr::Subquery(query) => select_raises(query),
+        Expr::InSubquery { expr, query, .. } => contains_raise(expr) || select_raises(query),
+        _ => crate::sql::inside(expr).any(contains_raise),
+    }
+}
+
+/// True if any expression of `select`, or of a SELECT it holds, can reach RAISE.
+fn select_raises(select: &Select) -> bool {
+    use crate::sql::ast::FromItem;
+    let graphs = (select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|join| &join.item)))
+    .filter_map(|item| match item {
+        FromItem::Graph(graph) => Some(graph),
+        FromItem::Table { .. } => None,
+    });
+    let columns = |columns: &[crate::sql::ast::SelectColumn]| {
+        columns.iter().any(|column| contains_raise(&column.expr))
+    };
+    let exprs = (select
+        .filter
+        .iter()
+        .chain(&select.having)
+        .chain(&select.group_by))
+    .chain(select.joins.iter().filter_map(|join| join.on.as_ref()))
+    .chain(select.order_by.iter().map(|key| &key.expr));
+    columns(&select.columns)
+        || exprs.into_iter().any(contains_raise)
+        || graphs
+            .into_iter()
+            .any(|graph| columns(&graph.columns) || graph.filter.iter().any(contains_raise))
+        || (select.with.iter().map(|(_, inner)| inner))
+            .chain(select.union.iter().map(|(_, inner)| inner))
+            .any(select_raises)
 }
 
 /// Works out one expression against one row. The only expression evaluator in the library.
@@ -267,6 +318,11 @@ fn worked<'a>(
         Ok(value)
     };
     Ok(Cow::Owned(match expr {
+        Expr::Raise { message } => {
+            return Err(Error::Raised {
+                message: message.clone(),
+            });
+        }
         Expr::Column(column) => {
             let (at, _) = scope.find(column)?;
             return row
@@ -373,15 +429,19 @@ fn worked<'a>(
             expr,
             query,
             negated,
-        } => match ctx.subquery(query)? {
-            List::Memory(items) => {
-                let items = items.iter().map(|v| Ok((None, [Cow::Borrowed(v)])));
-                among(&[value(expr)?], items, *negated, expr.sides(), ctx)?
+        } => {
+            // The left side is worked out first: its refusal comes before the list's.
+            let left = value(expr)?;
+            match ctx.subquery(query)? {
+                List::Memory(items) => {
+                    let items = items.iter().map(|v| Ok((None, [Cow::Borrowed(v)])));
+                    among(&[left], items, *negated, expr.sides(), ctx)?
+                }
+                List::Held(list, found) => {
+                    super::sets::member((list, found), left, *negated, expr.sides(), ctx)?
+                }
             }
-            List::Held(list, found) => {
-                super::sets::member((list, found), value(expr)?, *negated, expr.sides(), ctx)?
-            }
-        },
+        }
         // A subquery that found no row is NULL.
         Expr::Subquery(query) => {
             return Ok(Cow::Borrowed(
@@ -625,10 +685,10 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
             each.max().unwrap_or(0)
         }
         Expr::Subquery(query) => {
-            let first = ctx
-                .subquery(query)
-                .ok()
-                .and_then(|found| found.small().ok()?.first());
+            let first = match ctx.peek_subquery(query) {
+                Some(SubqueryResult::Values(found)) => found.small().ok().and_then(|v| v.first()),
+                _ => None,
+            };
             first.map_or(0, heap_bytes)
         }
         // A field is no larger than the JSON value it is taken from.

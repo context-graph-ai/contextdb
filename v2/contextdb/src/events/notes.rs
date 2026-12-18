@@ -21,13 +21,11 @@
 use super::CommitEvent;
 use crate::settings::{Declared, SETTINGS};
 use crate::sql::Plan;
-use crate::sql::ast::NamedDeclaration;
 use crate::store::{ChangeSet, Read as _};
 use crate::types::Result;
 use crate::types::event::{
     Change, Commit, CommitSummary, NameList, SchemaObject, SchemaOp, SettingValue,
 };
-use std::borrow::Cow;
 
 /// A declaration a commit ran, with the statement that made it and whether it took the place
 /// of another declaration of its kind and name.
@@ -47,8 +45,7 @@ pub(crate) fn save_statements<'a>(
 ) -> Result<()> {
     save_settings(changes, &commit)?;
     for ran in declared {
-        let redacted = safe_statement(ran.plan, ran.statement);
-        if let Some(change) = schema_change(ran.plan, &redacted, ran.replaced) {
+        if let Some(change) = schema_change(ran.plan, ran.statement, ran.replaced) {
             changes.put_event(commit, change)?;
         }
     }
@@ -100,18 +97,6 @@ fn setting_value(slot: usize, declared: Declared) -> SettingValue {
         Declared::Unlimited => SettingValue::Unlimited,
         Declared::Value(number) => crate::settings::stored_number(slot, number),
     }
-}
-
-/// A sink's URL can carry a token, so the event keeps the statement without it.
-fn safe_statement<'a>(plan: &Plan, statement: &'a str) -> Cow<'a, str> {
-    if let Plan::DeclareNamed(NamedDeclaration::Sink(sink), _) = plan
-        && sink.url.is_some()
-    {
-        let kind = sink.sink_type.as_str();
-        let name = crate::schema::quote_name(&sink.name);
-        return Cow::Owned(format!("CREATE SINK {name} TYPE {kind} URL '<redacted>'"));
-    }
-    Cow::Borrowed(statement)
 }
 
 /// The change a declaration made, with the `statement` that made it; `None` for a plan that

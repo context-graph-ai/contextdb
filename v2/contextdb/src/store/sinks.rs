@@ -63,14 +63,18 @@ pub(crate) enum DeliveryFailure {
     Uncertain,
     Permanent,
     OutOfMemory,
+    /// A SQL function was refused. SHOW SINKS prints `function failed` without
+    /// quoting SQL or row values. Later success can leave this history in place.
+    Function,
 }
 
 impl DeliveryFailure {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Transient,
         Self::Uncertain,
         Self::Permanent,
         Self::OutOfMemory,
+        Self::Function,
     ];
 
     /// The word `SHOW SINKS` prints.
@@ -93,6 +97,7 @@ impl DeliveryFailure {
             Self::Uncertain => (2, "uncertain"),
             Self::Permanent => (3, "permanent"),
             Self::OutOfMemory => (4, "out of memory"),
+            Self::Function => (5, "function failed"),
         }
     }
 }

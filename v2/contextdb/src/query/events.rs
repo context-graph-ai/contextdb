@@ -309,6 +309,8 @@ fn body_bytes(change: &Change<'_>) -> u64 {
             });
             "row".len() as u64 + JSON_OBJECT + cells.sum::<u64>()
         }
+        // A tick's body is an empty object.
+        Change::ScheduleDue { .. } => return JSON_OBJECT,
     };
     JSON_OBJECT + 2 * JSON_MEMBER + held
 }
@@ -340,9 +342,10 @@ fn body(change: &Change<'_>) -> serde_json::Value {
             ("object", J::from(kind.as_str())),
             ("statement", J::from(*statement)),
         ]),
-        Change::RowInsert { .. } | Change::RowUpdate { .. } | Change::RowDelete { .. } => {
-            J::Object(serde_json::Map::new())
-        }
+        Change::RowInsert { .. }
+        | Change::RowUpdate { .. }
+        | Change::RowDelete { .. }
+        | Change::ScheduleDue { .. } => J::Object(serde_json::Map::new()),
     }
 }
 

@@ -71,7 +71,7 @@ impl Open {
     }
     pub(crate) fn confirmed(&self, changes: &ChangeSet, source: CommitSource, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host(|plugin| plugin.post_commit(changes, source))
+            self.host(|plugin| plugin.after_commit(changes, source))
         }));
         let (subscribers, sent, dropped) = &mut *locked(&self.subscribers.0);
         subscribers.retain(|(tx, _)| {
