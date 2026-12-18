@@ -800,19 +800,27 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
     );
 }
 
-/// The store's clock, which disconnects a sink's code the first time it is read after `armed`
-/// is set.
-struct Disconnecting {
+/// The store's clock, which runs `action` the first time it is read after `armed` is set. A
+/// pass reads it under the writer's turn after choosing a delivery, once a sink's code has
+/// answered.
+#[derive(Default)]
+struct Hooked {
     armed: std::sync::atomic::AtomicBool,
-    connection: Mutex<Option<SinkConnection>>,
+    action: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
-impl contextdb::Clock for Disconnecting {
+impl Hooked {
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl contextdb::Clock for Hooked {
     fn now(&self) -> std::time::SystemTime {
         if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
-            && let Some(connection) = self.connection.lock().unwrap().take()
+            && let Some(action) = self.action.lock().unwrap().as_mut()
         {
-            connection.disconnect();
+            action();
         }
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
     }
@@ -826,10 +834,7 @@ impl contextdb::Clock for Disconnecting {
 #[test]
 fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let folder = folder("disconnected-after-choice");
-    let clock = Arc::new(Disconnecting {
-        armed: false.into(),
-        connection: Mutex::new(None),
-    });
+    let clock = Arc::new(Hooked::default());
     let mut options = contextdb::DatabaseOpenOptions::default();
     options.clock = Some(clock.clone());
     let db = open_with(&folder, options).expect("open");
@@ -854,10 +859,12 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let (into, arm) = (seen.clone(), clock.clone());
     let code = db.connect_sink("out", Some(agent("a")), move |event| {
         into.lock().unwrap().push(event.values()["id"].clone());
-        arm.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        arm.arm();
         Ok(())
     });
-    *clock.connection.lock().unwrap() = Some(code.expect("connect code that reads as agent a"));
+    let mut code = Some(code.expect("connect code that reads as agent a"));
+    let disconnect = move || code.take().map_or((), SinkConnection::disconnect);
+    *clock.action.lock().unwrap() = Some(Box::new(disconnect));
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
@@ -869,5 +876,78 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     assert_eq!(ids(&next.events), [2, 3]);
     drop(next);
+    close(db);
+}
+
+/// Sink `a`'s code answers three rows in one pass, and each answer is saved while sink `b`'s
+/// row waits to be marked; the clock read there connects new code to `b` each time. Code
+/// replaced after `b`'s row was chosen is never called. The pass stops `b` at the first stale
+/// choice and finishes, `b` still owing its row and more work reported. The next cycle, with no
+/// more replacement, hands the row once to the code connected last.
+#[test]
+fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
+    let folder = folder("replaced-after-choice");
+    let clock = Arc::new(Hooked::default());
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.clock = Some(clock.clone());
+    let db = Arc::new(open_with(&folder, options).expect("open"));
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE TABLE u (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made_t WHEN INSERT ON t",
+        "CREATE EVENT TYPE made_u WHEN INSERT ON u",
+        "CREATE SINK a TYPE callback",
+        "CREATE SINK b TYPE callback",
+        "CREATE ROUTE to_a EVENT made_t TO a",
+        "CREATE ROUTE to_b EVENT made_u TO b",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        run(&*db, sql);
+    }
+    // Each call to `b`'s code records which connection it was, counted from 0.
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let mut connect_b = {
+        let (db, called) = (Arc::downgrade(&db), called.clone());
+        let mut made = 0;
+        move || {
+            let (into, number) = (called.clone(), made);
+            made += 1;
+            let code = move |_: &SinkEvent| {
+                into.lock().unwrap().push(number);
+                Ok(())
+            };
+            let db = db.upgrade().expect("the store is open");
+            drop(db.connect_sink("b", None, code).expect("connect code to b"));
+        }
+    };
+    connect_b();
+    *clock.action.lock().unwrap() = Some(Box::new(connect_b));
+    let arm = clock.clone();
+    let a = db.connect_sink("a", None, move |_| {
+        arm.arm();
+        Ok(())
+    });
+    let a = a.expect("connect code to a");
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(3), "only `a` is delivered");
+    assert_eq!(report.work_remaining, Some(true), "`b` still owes its row");
+    assert!(
+        called.lock().unwrap().is_empty(),
+        "no replaced code is called"
+    );
+    assert_eq!(sink_row(&db, "b")["waiting"], Value::Int64(1));
+    // `a` is answered, so the clock is armed no more and `b` keeps its last code.
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(
+        *called.lock().unwrap(),
+        [3],
+        "once, by the code connected last"
+    );
+    assert_eq!(sink_row(&db, "b")["waiting"], Value::Int64(0));
+    a.disconnect();
+    clock.action.lock().unwrap().take();
+    let db = Arc::into_inner(db).expect("the only handle");
     close(db);
 }

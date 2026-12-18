@@ -277,8 +277,10 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                         pass.confirm(open, &last);
                     }
                     if admitted.reconnected {
-                        // Chosen for code no longer connected: choose again from the saved place.
+                        // Chosen for code no longer connected: the sink goes back to its saved
+                        // place and waits for the next pass, which runs the code connected then.
                         pass.reselect(open)?;
+                        pass.sinks[at].done = true;
                         continue;
                     }
                     let Some(marked) = admitted.marked else {
