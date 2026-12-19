@@ -327,14 +327,18 @@ pub(crate) fn event_bill(value: &[u8]) -> u64 {
     }
 }
 
-/// The place of a row's body kept in slices, when the record is one.
+/// The place of a row's body kept in slices, when the record is one. A body so long that the
+/// event's bill would overflow 64 bits is no body any store holds: the record is damaged, and
+/// it reads as none.
 fn sliced(value: &[u8]) -> Option<Beside> {
     if !matches!(value.first(), Some(&(SLICED | SLICED_PACKED))) {
         return None;
     }
     let place = value.last_chunk::<16>()?;
+    let bytes = u64::from_le_bytes(place[..8].try_into().ok()?);
+    (EVENT_KEY_BYTES + value.len() as u64).checked_add(bytes)?;
     Some(Beside {
-        bytes: u64::from_le_bytes(place[..8].try_into().ok()?),
+        bytes,
         place: u64::from_le_bytes(place[8..].try_into().ok()?),
     })
 }

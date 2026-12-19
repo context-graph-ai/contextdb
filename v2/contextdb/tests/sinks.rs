@@ -4,7 +4,7 @@
 //! and sees where each one is with `SHOW SINKS`, and an erased row leaves no payload behind.
 mod support;
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 
 use contextdb::event::EventId;
 use contextdb::{Database, Error, SinkConnection, SinkEvent, Value, params};
@@ -804,6 +804,40 @@ impl contextdb::Clock for Hooked {
     }
 }
 
+/// A store opened with `options` whose notes each name an ACL list, every new note routed to
+/// callback sink `out`, grant 1 giving agent `a` list 1, `more` declared, and `notes` saved as
+/// (id, list).
+fn store_with_grants(
+    folder: &std::path::Path,
+    options: contextdb::DatabaseOpenOptions,
+    more: &[&str],
+    notes: &[(i64, u128)],
+) -> Database {
+    let db = open_with(folder, options).expect("open");
+    let declared = [
+        "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
+        "CREATE TABLE notes (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES grants(acl_id))",
+        "CREATE EVENT TYPE made WHEN INSERT ON notes",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE to_out EVENT made TO out",
+    ];
+    for sql in declared.iter().chain(more) {
+        run(&db, sql);
+    }
+    grant(&db, 1);
+    for &(id, list) in notes {
+        let insert = "INSERT INTO notes VALUES ($id, $acl)";
+        (db.execute(insert, &params! { "id" => id, "acl" => acl(list) })).unwrap();
+    }
+    db
+}
+
+/// Gives agent `a` ACL list 1 by grant `id`.
+fn grant(db: &Database, id: i64) {
+    let grant = "INSERT INTO grants VALUES ($id, 'agent', 'a', $acl)";
+    (db.execute(grant, &params! { "id" => id, "acl" => acl(1) })).unwrap();
+}
+
 /// A pass chooses a sink's next delivery, passing over a row its code may not see, and takes
 /// the writer's turn to mark it in flight. The code is disconnected in between, when the clock
 /// is read under that turn. The disconnected code is not called again: the pass chooses afresh
@@ -815,24 +849,8 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let clock = Arc::new(Hooked::default());
     let mut options = contextdb::DatabaseOpenOptions::default();
     options.clock = Some(clock.clone());
-    let db = open_with(&folder, options).expect("open");
-    for sql in [
-        "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
-        "CREATE TABLE notes (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES grants(acl_id))",
-        "CREATE EVENT TYPE made WHEN INSERT ON notes",
-        "CREATE SINK out TYPE callback",
-        "CREATE ROUTE to_out EVENT made TO out",
-    ] {
-        run(&db, sql);
-    }
-    let grant = "INSERT INTO grants VALUES (1, 'agent', 'a', $acl)";
-    db.execute(grant, &params! { "acl" => acl(1) }).unwrap();
     // Agent `a` may see rows 1 and 3; row 2 is passed over.
-    for (id, list) in [(1_i64, 1), (2, 2), (3, 1)] {
-        let insert = "INSERT INTO notes VALUES ($id, $acl)";
-        db.execute(insert, &params! { "id" => id, "acl" => acl(list) })
-            .unwrap();
-    }
+    let db = store_with_grants(&folder, options, &[], &[(1, 1), (2, 2), (3, 1)]);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (into, arm) = (seen.clone(), clock.clone());
     let code = db.connect_sink("out", Some(agent("a")), move |event| {
@@ -854,6 +872,59 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     assert_eq!(row_ids(&next.events), [2, 3]);
     drop(next);
+    close(db);
+}
+
+/// A pass chooses a row its sink's code may see, then waits for the writer's turn to mark it,
+/// while a DELETE of the grant that lets the code see it holds the turn inside its trigger. The
+/// pass's wait lets the trigger go on, and the DELETE commits before the pass takes the turn.
+/// The row is not handed over, since its grant is gone, and it stays owed: given the grant
+/// again, the code gets it.
+#[test]
+fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_over() {
+    let folder = folder("grant-gone-before-mark");
+    let clock = Arc::new(Hooked::default());
+    // The trigger meets row 1's call holding the turn, then the pass's wait for the turn.
+    let (inside, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let (meet, wait) = (inside.clone(), go.clone());
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.clock = Some(clock.clone());
+    options.trigger("revoking", move |_, _| {
+        _ = (meet.wait(), wait.wait());
+        Ok(())
+    });
+    let revoking = ["CREATE TRIGGER revoking ON grants WHEN DELETE"];
+    let db = store_with_grants(&folder, options, &revoking, &[(1, 1), (2, 1)]);
+    // Row 1's call starts the DELETE and returns once it holds the turn. The pass then chooses
+    // row 2, and its next clock read is made waiting for the turn the trigger holds.
+    *clock.action.lock().unwrap() = Some(Box::new(move || _ = go.wait()));
+    let (seen, (start, started)) = (Arc::new(Mutex::new(Vec::new())), mpsc::channel());
+    let (into, arm) = (seen.clone(), clock.clone());
+    let code = db.connect_sink("out", Some(agent("a")), move |event| {
+        into.lock().unwrap().push(event.values()["id"].clone());
+        if event.values()["id"] == Value::Int64(1) {
+            start.send(()).unwrap();
+            inside.wait();
+            arm.arm();
+        }
+        Ok(())
+    });
+    let code = code.expect("connect code that reads as agent a");
+    std::thread::scope(|scope| {
+        let db = &db;
+        let revoking = scope.spawn(move || {
+            started.recv().unwrap();
+            run(db, "DELETE FROM grants WHERE id = 1");
+        });
+        assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+        revoking.join().unwrap();
+    });
+    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1)], "row 2 waits");
+    assert_eq!(db.sink_metrics("out").unwrap().queued, 1);
+    grant(&db, 2);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1), Value::Int64(2)]);
+    code.disconnect();
     close(db);
 }
 
@@ -1209,20 +1280,36 @@ fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// A place kept in the store for a sink that is not declared is damage to `verify`.
+/// A place kept in the store for a sink that is not declared is damage to `verify`. Two sinks
+/// with no code connected whose places count more deliveries waiting together than a count
+/// holds are damage to the delivery pass, which adds up what they are owed.
 #[test]
-fn a_place_kept_for_a_sink_not_declared_is_damage() {
-    let folder = folder("place-without-sink");
+fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
     let clock = Arc::new(Hooked::default());
-    close(Arc::into_inner(store_with_one_sink(&folder, &clock)).expect("the only handle"));
-    raw::copy_sink_place(&folder, "out", "ghost");
-    let db = open(&folder);
-    let damage = db.verify().map(drop);
-    assert!(
-        matches!(&damage, Err(error) if error.to_string().contains("sink ghost, which is not declared")),
-        "{damage:?}"
-    );
-    close(db);
+    type Meets = fn(&Database) -> contextdb::Result<()>;
+    let damaged = |name, places, change: fn(&mut [u8]), (meets, said): (Meets, &str)| {
+        let folder = folder(name);
+        let db = store_with_one_sink(&folder, &clock);
+        run(&*db, "CREATE SINK spare TYPE callback");
+        run(&*db, "CREATE ROUTE b EVENT made TO spare");
+        run(&*db, "INSERT INTO t VALUES (3)");
+        close(Arc::into_inner(db).expect("the only handle"));
+        raw::copy_sink_place(&folder, places, change);
+        let db = open(&folder);
+        let damage = meets(&db);
+        assert!(
+            matches!(&damage, Err(Error::StoreCorrupted { reason, .. }) if reason.contains(said)),
+            "{name}: {damage:?}"
+        );
+        close(db);
+    };
+    let verified: Meets = |db| db.verify().map(drop);
+    let ghost = (verified, "sink ghost, which is not declared");
+    damaged("place-without-sink", ("out", "ghost"), |_| {}, ghost);
+    let delivered: Meets = |db| db.run_maintenance_cycle().map(drop);
+    let most = |place: &mut [u8]| place[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+    let counted = (delivered, "inconsistent sink position");
+    damaged("place-past-a-count", ("out", "out"), most, counted);
 }
 
 /// A transaction that drops an event type no route uses is refused at its commit when another
@@ -1292,8 +1379,9 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
         run(&*db, sql);
     }
     let returned = Arc::new(Mutex::new(None));
-    let guard = DropsSpareWhenLetGo {
+    let guard = RunsWhenLetGo {
         db: Arc::downgrade(&db),
+        sql: "DROP SINK spare",
         returned: returned.clone(),
     };
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -1352,18 +1440,19 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
 /// What a `DROP SINK spare` run by a destructor returned, and the thread it ran on.
 type Returned = Option<(contextdb::Result<()>, std::thread::ThreadId)>;
 
-/// Runs `DROP SINK spare` on the store when it is let go, and keeps what that returned and the
-/// thread it ran on.
-struct DropsSpareWhenLetGo {
+/// Runs `sql` on the store when it is let go, and keeps what that returned and the thread it ran
+/// on.
+struct RunsWhenLetGo {
     db: std::sync::Weak<Database>,
+    sql: &'static str,
     returned: Arc<Mutex<Returned>>,
 }
 
-impl Drop for DropsSpareWhenLetGo {
+impl Drop for RunsWhenLetGo {
     fn drop(&mut self) {
         if let Some(db) = self.db.upgrade() {
-            let dropped = db.execute("DROP SINK spare", &params! {}).map(drop);
-            *self.returned.lock().unwrap() = Some((dropped, std::thread::current().id()));
+            let ran = db.execute(self.sql, &params! {}).map(drop);
+            *self.returned.lock().unwrap() = Some((ran, std::thread::current().id()));
         }
     }
 }
@@ -1378,8 +1467,9 @@ fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentr
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "CREATE SINK spare TYPE callback");
     let returned = Arc::new(Mutex::new(None));
-    let guard = DropsSpareWhenLetGo {
+    let guard = RunsWhenLetGo {
         db: Arc::downgrade(&db),
+        sql: "DROP SINK spare",
         returned: returned.clone(),
     };
     let own: Arc<Mutex<Option<SinkConnection>>> = Arc::new(Mutex::new(None));
@@ -1405,10 +1495,82 @@ fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentr
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// A store whose sinks the listed names are, each a callback sent every row of `t` by its own
-/// route, with `rows` rows saved.
-fn store_with_sinks(folder: &std::path::Path, sinks: &[String], rows: i64) -> Database {
-    let db = open(folder);
+/// Code connected while a pass holds the writer's turn to mark a delivery chosen for other code,
+/// and disconnected at once on another thread, is let go on that thread and never by the pass,
+/// which compares connections under its turn without taking a hold on any code. What the code
+/// holds writes a row when it is let go; the write waits for the turn and commits. The pass
+/// hands nothing to the code it chose for, now replaced, and the row stays owed.
+#[test]
+fn code_disconnected_while_a_pass_holds_the_turn_is_let_go_by_the_disconnect() {
+    let folder = folder("let-go-by-disconnect");
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
+    run(&*db, "CREATE TABLE gone (id INT PRIMARY KEY)");
+    let returned = Arc::new(Mutex::new(None));
+    let (hand, handed) = mpsc::channel::<SinkConnection>();
+    let replace = {
+        let (db, returned) = (Arc::downgrade(&db), returned.clone());
+        move || {
+            let (sql, returned) = ("INSERT INTO gone VALUES (1)", returned.clone());
+            let guard = RunsWhenLetGo {
+                db: db.clone(),
+                sql,
+                returned,
+            };
+            let open = db.upgrade().expect("the store is open");
+            let code = open.connect_sink("out", None, move |_| {
+                let _guard = &guard;
+                Ok(())
+            });
+            hand.send(code.expect("connect the replacement")).unwrap();
+        }
+    };
+    *clock.action.lock().unwrap() = Some(Box::new(replace));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (into, arm) = (seen.clone(), clock.clone());
+    let first = db.connect_sink("out", None, move |event| {
+        into.lock().unwrap().push(event.values()["id"].clone());
+        arm.arm();
+        Ok(())
+    });
+    let first = first.expect("connect the code the pass chooses for");
+    let disconnected = std::thread::scope(|scope| {
+        let disconnecting = scope.spawn(move || {
+            handed.recv().expect("the code is replaced").disconnect();
+            std::thread::current().id()
+        });
+        db.run_maintenance_cycle().unwrap();
+        // Lets go of the sender, so a disconnect that was never handed its code ends.
+        drop(clock.action.lock().unwrap().take());
+        disconnecting.join().unwrap()
+    });
+    let returned = returned.lock().unwrap().take();
+    assert!(
+        matches!(&returned, Some((Ok(()), on)) if *on == disconnected),
+        "{returned:?}"
+    );
+    assert_eq!(rows(&*db, "SELECT id FROM gone"), [[Value::Int64(1)]]);
+    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1)]);
+    assert_eq!(db.sink_metrics("out").unwrap().queued, 1);
+    first.disconnect();
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// One cycle of `rotation`: its report's delivered and deferred counts, and its calls in order.
+type Pass = ((Option<u64>, Option<u64>), Vec<(String, i64)>);
+
+/// Runs `passes` maintenance cycles over a store whose `sinks` are callback sinks each sent rows
+/// 1 to `rows` of `t` by its own route. Every sink's code asks to retry each call `ready` does
+/// not accept, given the sink, the row and how many times that sink was called for it before.
+/// `between` runs before each cycle after the first. Answers each cycle, and the store with its
+/// code disconnected.
+fn rotation(
+    name: &str,
+    (sinks, rows): (&[String], i64),
+    ready: fn(&str, i64, usize) -> bool,
+    (passes, between): (usize, fn(&Database, usize)),
+) -> (Database, Vec<Pass>) {
+    let db = open(&folder(name));
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
     run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
     for sink in sinks {
@@ -1417,123 +1579,115 @@ fn store_with_sinks(folder: &std::path::Path, sinks: &[String], rows: i64) -> Da
     }
     let values: Vec<String> = (1..=rows).map(|id| format!("({id})")).collect();
     run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
-    db
-}
-
-/// Every call a sink gets, by row id, and whether it was asked to retry.
-type Calls = Arc<Mutex<Vec<(String, i64)>>>;
-
-/// Connects code to `sink` that notes each call and asks to retry every row but `ready`.
-fn retrying(db: &Database, sink: &str, ready: Option<i64>, calls: &Calls) -> SinkConnection {
-    let (name, calls) = (sink.to_owned(), calls.clone());
-    let code = db.connect_sink(sink, None, move |event| {
-        let Value::Int64(id) = event.values()["id"] else {
-            panic!("a row id");
-        };
-        calls.lock().unwrap().push((name.clone(), id));
-        match Some(id) == ready {
-            true => Ok(()),
-            false => Err(contextdb::SinkError::Transient("later".into())),
+    let calls: Arc<Mutex<Vec<(String, i64)>>> = Arc::default();
+    let codes: Vec<SinkConnection> = (sinks.iter())
+        .map(|sink| {
+            let (name, calls) = (sink.clone(), calls.clone());
+            let code = db.connect_sink(sink, None, move |event| {
+                let Value::Int64(id) = event.values()["id"] else {
+                    panic!("a row id");
+                };
+                let mut calls = calls.lock().unwrap();
+                let before = calls.iter().filter(|c| c.0 == name && c.1 == id).count();
+                calls.push((name.clone(), id));
+                match ready(&name, id, before) {
+                    true => Ok(()),
+                    false => Err(contextdb::SinkError::Transient("later".into())),
+                }
+            });
+            code.expect("connect code that retries")
+        })
+        .collect();
+    let mut made = Vec::new();
+    for pass in 0..passes {
+        if pass > 0 {
+            between(&db, pass);
         }
-    });
-    code.expect("connect code that retries")
+        let before = calls.lock().unwrap().len();
+        let report = db.run_maintenance_cycle().unwrap();
+        let called = calls.lock().unwrap()[before..].to_vec();
+        made.push(((report.delivered, report.deferred), called));
+    }
+    codes.into_iter().for_each(SinkConnection::disconnect);
+    (db, made)
 }
 
-/// A callback whose first 256 deliveries keep asking to retry still gets its 257th: the next
-/// pass begins after the delivery the capped pass called last, and then gives the retries their
-/// turn again.
+/// A pass makes at most 256 calls, and none it leaves undone waits for good:
+///
+/// - a callback whose first 256 deliveries keep asking to retry gets its 257th, since the next
+///   pass begins after the call the capped pass made last and then gives the retries their turn;
+/// - of 257 callback sinks owed one delivery each, the last gets its delivery although the 256
+///   before it keep asking to retry, since the next pass begins at the sink the last stopped at;
+/// - of three sinks owed 100 deliveries each, all retrying but the middle sink's row 86, that
+///   row is delivered: the next pass begins at the sink after the last caller, each where the
+///   capped pass left it;
+/// - row 1, asking to retry once while 256 new rows are saved before every pass, gets its second
+///   call: a sink resumed partway takes at most half a pass's calls from the log before it goes
+///   back for the retries left behind.
 #[test]
-fn a_ready_delivery_after_a_full_pass_of_retries_is_made_by_the_next_pass() {
-    let folder = folder("resume-within-sink");
-    let db = store_with_sinks(&folder, &["out".to_owned()], 257);
-    let calls: Calls = Arc::default();
-    let code = retrying(&db, "out", Some(257), &calls);
-    let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!((first.delivered, first.deferred), (Some(0), Some(256)));
-    assert_eq!(calls.lock().unwrap().len(), 256, "a pass makes 256 calls");
-    calls.lock().unwrap().clear();
-    let second = db.run_maintenance_cycle().unwrap();
-    assert_eq!(second.delivered, Some(1));
-    let calls = calls.lock().unwrap().clone();
+fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
+    let out = ["out".to_owned()];
+    let ready = |_: &str, id: i64, _: usize| id == 257;
+    let (db, made) = rotation("resume-within-sink", (&out, 257), ready, (2, |_, _| {}));
+    assert_eq!(made[0].0, (Some(0), Some(256)));
+    assert_eq!(made[0].1.len(), 256, "a pass makes 256 calls");
+    assert_eq!(made[1].0.0, Some(1));
     assert_eq!(
-        calls[0],
+        made[1].1[0],
         ("out".to_owned(), 257),
-        "the next pass begins after the last call"
+        "it begins after the last call"
     );
     assert_eq!(
-        calls[1..].iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+        made[1].1[1..].iter().map(|(_, id)| *id).collect::<Vec<_>>(),
         (1..=255).collect::<Vec<_>>(),
         "then the retries get their turn, from the first"
     );
     assert_eq!(db.sink_metrics("out").unwrap().queued, 256);
-    code.disconnect();
     close(db);
-}
 
-/// Of 257 callback sinks owed one delivery each, the last by name gets its delivery although the
-/// 256 before it keep asking to retry: the next pass begins at the sink the capped pass stopped
-/// at.
-#[test]
-fn a_ready_sink_after_a_full_pass_of_retrying_sinks_is_reached_by_the_next_pass() {
-    let folder = folder("resume-across-sinks");
     let sinks: Vec<String> = (0..257).map(|at| format!("s{at:03}")).collect();
-    let db = store_with_sinks(&folder, &sinks, 1);
-    let calls: Calls = Arc::default();
-    let codes: Vec<SinkConnection> = (sinks.iter())
-        .map(|sink| retrying(&db, sink, (sink == "s256").then_some(1), &calls))
-        .collect();
-    let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!(first.delivered, Some(0));
-    assert_eq!(calls.lock().unwrap().len(), 256, "a pass makes 256 calls");
-    let second = db.run_maintenance_cycle().unwrap();
-    assert_eq!(second.delivered, Some(1));
-    assert_eq!(db.sink_metrics("s256").unwrap().delivered, 1);
-    assert_eq!(db.sink_metrics("s256").unwrap().queued, 0);
-    for code in codes {
-        code.disconnect();
-    }
+    let ready = |sink: &str, _: i64, _: usize| sink == "s256";
+    let (db, made) = rotation("resume-across-sinks", (&sinks, 1), ready, (2, |_, _| {}));
+    assert_eq!((made[0].0.0, made[0].1.len()), (Some(0), 256));
+    assert_eq!(made[1].0.0, Some(1));
+    let s256 = db.sink_metrics("s256").unwrap();
+    assert_eq!((s256.delivered, s256.queued), (1, 0));
     close(db);
-}
 
-/// Of three callback sinks owed 100 deliveries each, where every call asks to retry but the
-/// middle sink's row 86, the middle sink gets that row although the pass's 256 calls run out
-/// before it: the capped pass keeps where it left each sink, and the next pass begins at the
-/// sink after the one that made the last call and goes on from there for each.
-#[test]
-fn every_sink_left_partway_by_a_capped_pass_goes_on_from_where_it_was_left() {
-    let folder = folder("resume-each-sink");
     let sinks = ["a", "b", "c"].map(str::to_owned);
-    let db = store_with_sinks(&folder, &sinks, 100);
-    let calls: Calls = Arc::default();
-    let codes: Vec<SinkConnection> = (sinks.iter())
-        .map(|sink| retrying(&db, sink, (sink == "b").then_some(86), &calls))
-        .collect();
-    let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!(first.delivered, Some(0));
-    let each = |calls: &[(String, i64)], sink: &str| calls.iter().filter(|c| c.0 == sink).count();
-    let made = calls.lock().unwrap().clone();
+    let ready = |sink: &str, id: i64, _: usize| (sink, id) == ("b", 86);
+    let (db, made) = rotation("resume-each-sink", (&sinks, 100), ready, (2, |_, _| {}));
+    assert_eq!(made[0].0.0, Some(0));
+    let each = |sink: &str| made[0].1.iter().filter(|c| c.0 == sink).count();
+    assert_eq!([each("a"), each("b"), each("c")], [86, 85, 85], "in turn");
+    assert_eq!(made[1].0.0, Some(1));
     assert_eq!(
-        [each(&made, "a"), each(&made, "b"), each(&made, "c")],
-        [86, 85, 85],
-        "one call for each sink in turn, until 256"
-    );
-    calls.lock().unwrap().clear();
-    let second = db.run_maintenance_cycle().unwrap();
-    assert_eq!(second.delivered, Some(1));
-    let made = calls.lock().unwrap().clone();
-    assert_eq!(
-        made[..3],
-        [
-            ("b".to_owned(), 86),
-            ("c".to_owned(), 86),
-            ("a".to_owned(), 87)
-        ],
+        made[1].1[..3],
+        [("b", 86), ("c", 86), ("a", 87)].map(|(sink, id)| (sink.to_owned(), id)),
         "the next pass begins at the sink after the last caller, each where it was left"
     );
     assert_eq!(db.sink_metrics("b").unwrap().delivered, 1);
-    for code in codes {
-        code.disconnect();
-    }
+    close(db);
+
+    let ready = |_: &str, id: i64, before: usize| id != 1 || before > 0;
+    let more = |db: &Database, pass: usize| {
+        let first = 256 * pass as i64 + 1;
+        let values: Vec<String> = (first..first + 256).map(|id| format!("({id})")).collect();
+        run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    };
+    let (db, made) = rotation("retry-among-new-rows", (&out, 256), ready, (3, more));
+    assert_eq!(made[0].1.len(), 256, "the first pass makes all its calls");
+    let again = made[1].1.iter().position(|call| call.1 == 1);
+    assert_eq!(
+        again,
+        Some(128),
+        "half the calls from the log, then the retry"
+    );
+    assert_eq!(
+        db.sink_metrics("out").unwrap().retried,
+        1,
+        "row 1, on its second call"
+    );
     close(db);
 }
 

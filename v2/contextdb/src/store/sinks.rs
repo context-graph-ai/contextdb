@@ -340,7 +340,8 @@ impl ChangeSet {
     }
 
     /// Adds `deliveries` to what the sink waits for. `first` is where a sink with no record starts.
-    /// A count past what its number holds is damage.
+    /// If `waiting` would overflow its integer type, the stored position must be corrupt, and the
+    /// write is refused as damaged.
     pub(crate) fn add_waiting(
         &mut self,
         sink: &str,

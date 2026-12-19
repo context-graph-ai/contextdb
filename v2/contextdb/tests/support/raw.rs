@@ -274,8 +274,9 @@ pub fn remove_events_and_update_retention_metadata(
 }
 
 /// Copies the saved place of sink `from` in the closed store in `folder` to a place for sink
-/// `to`, through the storage library, so the store holds a place for a sink of that name.
-pub fn copy_sink_place(folder: &Path, from: &str, to: &str) {
+/// `to`, changed by `change`, through the storage library, so the store holds that place for a
+/// sink of that name. A place's bytes 12 to 19 are the count of deliveries waiting.
+pub fn copy_sink_place(folder: &Path, (from, to): (&str, &str), change: impl FnOnce(&mut [u8])) {
     let key = |sink: &str| [&SINK_POSITION[..], sink.as_bytes()].concat();
     let file = redb::Database::open(folder.join("data")).unwrap();
     let write = file.begin_write().unwrap();
@@ -284,7 +285,8 @@ pub fn copy_sink_place(folder: &Path, from: &str, to: &str) {
             .open_table(TableDefinition::<&[u8], &[u8]>::new("vectors"))
             .unwrap();
         let place = records.get(key(from).as_slice()).unwrap();
-        let place = place.unwrap().value().to_vec();
+        let mut place = place.unwrap().value().to_vec();
+        change(&mut place);
         records
             .insert(key(to).as_slice(), place.as_slice())
             .unwrap();

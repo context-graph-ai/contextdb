@@ -239,6 +239,14 @@ impl Deliveries {
         locked(&self.callbacks).contains_key(name)
     }
 
+    /// Whether the sink's code is the connection of `generation`. Takes no hold on the code.
+    pub(crate) fn connected_as(&self, name: &str, generation: u64) -> bool {
+        let callbacks = locked(&self.callbacks);
+        callbacks
+            .get(name)
+            .is_some_and(|entry| entry.generation == generation)
+    }
+
     /// Runs `change` on the sink's counters, making empty ones the first time and counting their
     /// memory against the memory limit.
     pub(crate) fn with_or_create_sink_counters<T>(

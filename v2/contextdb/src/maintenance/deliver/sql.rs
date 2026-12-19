@@ -125,14 +125,11 @@ fn save_refused_delivery(
             failed.join(" and ")
         ));
     }
-    if is_memory_or_missing_code(&error) {
-        return Err(error);
-    }
-    if let Some(cleanup) = rollback.or(deleting_old_events) {
-        return Err(*cleanup);
-    }
-    if !is_function_refusal(&error) {
-        return Err(error);
+    match (refused(&error), rollback.or(deleting_old_events)) {
+        (Refused::MemoryOrMissingCode, _) => return Err(error),
+        (_, Some(cleanup)) => return Err(*cleanup),
+        (Refused::Engine, None) => return Err(error),
+        (Refused::Function, None) => {}
     }
     let now = crate::system::now_millis(&*open.clock);
     // Saved only while the same sink and function still owe the same delivery.
@@ -153,23 +150,26 @@ fn save_refused_delivery(
     Ok(())
 }
 
-/// Whether `error` is the function's own refusal: a statement error, a broken rule, a veto. An
-/// engine error, missing Rust code or a memory refusal is not, even inside a trigger's failure.
-fn is_function_refusal(error: &Error) -> bool {
-    match error {
-        Error::CallbackMissing { .. } => false,
-        Error::TriggerFunctionFailed { error, .. } => is_function_refusal(error),
-        error => !error.is_engine_error(),
-    }
+/// What refused a SQL delivery, looked at through any trigger failures around it.
+enum Refused {
+    /// A memory refusal or missing Rust code, returned as it is ahead of any failure to clean
+    /// up after it.
+    MemoryOrMissingCode,
+    /// An engine error.
+    Engine,
+    /// The function's own refusal: a statement error, a broken rule, a veto.
+    Function,
 }
 
-/// Whether `error` is returned as it is, ahead of any failure to clean up after it: a memory
-/// refusal or missing Rust code, even inside a trigger's failure.
-fn is_memory_or_missing_code(error: &Error) -> bool {
+/// What refused a SQL delivery with `error`.
+fn refused(error: &Error) -> Refused {
     match error {
-        Error::MemoryLimitExceeded { .. } | Error::CallbackMissing { .. } => true,
-        Error::TriggerFunctionFailed { error, .. } => is_memory_or_missing_code(error),
-        _ => false,
+        Error::MemoryLimitExceeded { .. } | Error::CallbackMissing { .. } => {
+            Refused::MemoryOrMissingCode
+        }
+        Error::TriggerFunctionFailed { error, .. } => refused(error),
+        error if error.is_engine_error() => Refused::Engine,
+        _ => Refused::Function,
     }
 }
 
@@ -222,12 +222,8 @@ fn stage_sql_delivered(
     selected: &Selected,
     now: i64,
 ) -> Result<()> {
-    let id = selected.id.borrowed();
-    if selected.source == Source::Log {
-        let to = (id.sink, id.event.following());
-        advance_sink_and_save_pending(changes, held, to, Some(id))?;
-    }
-    let record = selected.source.saved_record();
+    advance_past(changes, held, selected)?;
+    let (id, record) = (selected.id.borrowed(), selected.source.saved_record());
     stage_outcome(changes, id, record, DeliveryOutcome::Delivered, now)
 }
 

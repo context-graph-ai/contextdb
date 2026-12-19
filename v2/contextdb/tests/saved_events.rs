@@ -29,29 +29,59 @@ fn store_with_saved_events(name: &str) -> std::path::PathBuf {
     folder
 }
 
+/// A closed store whose one row event keeps its body in slices: the row `sliced-row` of
+/// 4,096 letters that do not compress, routed to a sink.
+fn store_with_a_sliced_row_event(name: &str) -> std::path::PathBuf {
+    let folder = support::folder(name);
+    let db = support::open(&folder);
+    for sql in [
+        "CREATE TABLE wide (id TEXT PRIMARY KEY, note TEXT)",
+        "CREATE EVENT TYPE made WHEN INSERT ON wide",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE r EVENT made TO out",
+    ] {
+        support::run(&db, sql);
+    }
+    let letter = |at: u32| char::from(b'a' + (at.wrapping_mul(2_654_435_761) >> 24) as u8 % 26);
+    let note: String = (0..4096).map(letter).collect();
+    let insert = "INSERT INTO wide VALUES ('sliced-row', $note)";
+    let params = [("note".to_owned(), Value::Text(note))].into();
+    db.execute(insert, &params).expect("insert the row");
+    support::close(db);
+    folder
+}
+
 #[test]
 fn a_damaged_saved_event_is_reported_as_damage_by_verify() {
-    let folder = store_with_saved_events("saved-events-damaged");
-    // Cut the last byte off the setting's saved event, through the storage library itself so
-    // that its page checks still pass and the damage is the event's alone.
-    support::raw::change_saved_event(&folder, b"statement_statistics_limit", |bytes| {
-        bytes.pop();
-    });
-
-    let db = support::open(&folder);
-    match db.verify().map(drop) {
-        Err(Error::StoreCorrupted { path, reason }) => {
-            assert_eq!(path, folder);
-            assert!(
-                reason.contains("event"),
-                "the damage is named as the saved event's: {reason}"
-            );
+    // The setting's saved event with its last byte cut off; and a row event whose body is kept
+    // in slices, the length it records of the body made 2^64 - 1 bytes, more than a count of the
+    // event's bytes holds. Each is changed through the storage library itself, so that its page
+    // checks still pass and the damage is the event's alone.
+    let damaged = |folder: std::path::PathBuf, text: &[u8], change: fn(&mut Vec<u8>)| {
+        support::raw::change_saved_event(&folder, text, change);
+        let db = support::open(&folder);
+        match db.verify().map(drop) {
+            Err(Error::StoreCorrupted { path, reason }) => {
+                assert_eq!(path, folder);
+                assert!(
+                    reason.contains("event"),
+                    "the damage is named as the saved event's: {reason}"
+                );
+            }
+            other => panic!(
+                "a saved event whose bytes are damaged must be reported as damage by verify, \
+                 but verify gave {other:?}"
+            ),
         }
-        other => panic!(
-            "a saved event whose bytes are damaged must be reported as damage by verify, \
-             but verify gave {other:?}"
-        ),
-    }
+    };
+    let cut = store_with_saved_events("saved-events-damaged");
+    let last_cut = |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() - 1);
+    damaged(cut, b"statement_statistics_limit", last_cut);
+    let sliced = store_with_a_sliced_row_event("saved-events-sliced-past-a-count");
+    damaged(sliced, b"sliced-row", |bytes| {
+        let at = bytes.len() - 16;
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    });
 }
 
 #[test]

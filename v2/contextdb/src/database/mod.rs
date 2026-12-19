@@ -10,7 +10,7 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{Erasure, Open};
+use crate::commit::{CommitKind, Erasure, Open};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
@@ -845,10 +845,10 @@ impl<A> Database<A> {
                     staging => staging?,
                 };
                 let quota = staged.quota.clone();
-                let dropping = dropping
-                    .as_ref()
-                    .map(|(name, dropped)| (name.as_str(), dropped));
-                let (committed, detached) = staged.commit_statement(dropping);
+                let (committed, detached) = match &dropping {
+                    Some((name, dropped)) => staged.commit_dropping_sink((name, dropped)),
+                    None => (staged.commit(CommitKind::User), None),
+                };
                 released = detached;
                 committed?;
                 Ok(result.measured(&quota, &self.inner.reader))

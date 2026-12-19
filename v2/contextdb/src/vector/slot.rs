@@ -224,11 +224,14 @@ pub(crate) struct Reduced {
 }
 
 impl Reduced {
-    /// The reduced form nearest `vector`; `None` for a vector of zeros or of no number, or one
-    /// whose largest number is so near the 32-bit limit that its scale times 127 is past it, and
-    /// the codes would give back no number: each is kept as it is. `scale` begins as the largest size among the numbers over 127 and is
-    /// moved until `(scale * 127.0) / 127.0` gives it back in 32-bit arithmetic; each code is
-    /// its number over the scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit. The
+    /// The reduced form nearest `vector`. Answers `None`, and the vector is kept unreduced, in
+    /// two cases: it has no number other than zero, or its largest number is so close to
+    /// `f32::MAX` that `scale * 127` overflows to infinity. In that second case decoding the
+    /// codes would give infinity or NaN instead of the original numbers.
+    ///
+    /// `scale` begins as the largest size among the numbers over 127 and is moved until
+    /// `(scale * 127.0) / 127.0` gives it back in 32-bit arithmetic; each code is its number
+    /// over the scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit. The
     /// caller has reserved a byte for each number before it calls.
     pub(crate) fn of(vector: &[f32]) -> Option<Reduced> {
         let largest = vector.iter().fold(0.0_f32, |most, x| most.max(x.abs()));

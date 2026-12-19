@@ -21,7 +21,7 @@ use crate::commit::{Open, Refusal};
 use crate::events::{ConnectedSink, Resume, Stop};
 use crate::memory::{Lease, Owned};
 use crate::query::{Reader, Visible};
-use crate::schema::{Catalog, Function, Named, RowRead};
+use crate::schema::{Catalog, Function, Named, RowRead, Table};
 use crate::store::{
     ChangeSet, DeliveryFailure, OwnedPendingId, PendingDelivery, PendingId, PendingState,
     Read as _, SinkPosition, StoredEvent, View,
@@ -29,7 +29,7 @@ use crate::store::{
 use crate::system::{locked, try_locked};
 use crate::types::event::EventId;
 use crate::types::{
-    Error, MaintenanceReport, Result, RowOperation, SinkError, SinkEvent, SinkPayload, Value,
+    Error, MaintenanceReport, Result, RowOperation, SinkError, SinkEvent, SinkPayload, TxId, Value,
 };
 use sql::{admit_code, run_sql_delivery};
 use std::collections::{BTreeMap, HashMap};
@@ -39,6 +39,11 @@ use std::sync::{Arc, Weak};
 
 /// The most host calls and SQL attempts one pass makes.
 const PASS_CALLS: usize = 256;
+
+/// The most deliveries a sink resumed partway through its pending ones takes from the log in one
+/// pass while pending ones wait before where it resumed, before it goes back for them. So a
+/// retry left behind is tried in every pass however fast new rows arrive.
+const LOG_SHARE: usize = PASS_CALLS / 2;
 
 /// Work confirmed by a delivery pass and work left for the next cycle.
 pub(crate) struct PassReport {
@@ -286,18 +291,30 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                     run_sql_delivery(open, (&runner, function), next, pass)?;
                 }
                 Runner::Callback(callback) => {
+                    let from_log = next.source == Source::Log;
                     // The outcome stays in `last` until the commit that saves it succeeds.
-                    let admitted = admit_delivery(open, &runner, pass.last.as_ref(), next)?;
+                    let runs = (&*runner, &callback.reader);
+                    let admitted = admit_delivery(open, runs, pass.last.as_ref(), next)?;
                     if let Some(last) = pass.last.take().filter(|_| admitted.last_saved) {
                         pass.count_saved_outcome(open, &last);
                     }
-                    if admitted.reconnected {
+                    match admitted.admission {
                         // Chosen for a callback no longer connected: the sink goes back to its
                         // saved position and waits for the next pass, which runs the callback
                         // connected then.
-                        pass.reselect(open)?;
-                        pass.sinks[at].done = true;
-                        continue;
+                        Admission::Reconnected => {
+                            pass.reselect(open)?;
+                            pass.sinks[at].done = true;
+                            continue;
+                        }
+                        // Skipped as the choice skips a row its reader may not see: one from
+                        // the log is saved as pending when the pass next saves.
+                        Admission::Hidden => {
+                            pass.sinks[at].skipped |= from_log;
+                            pass.report.deferred += 1;
+                            continue;
+                        }
+                        Admission::Gone | Admission::Marked => {}
                     }
                     let Some(marked) = admitted.marked else {
                         continue;
@@ -369,6 +386,8 @@ struct SinkState {
     in_log: bool,
     /// The first event the scan has not looked at.
     scan: EventId,
+    /// The deliveries this pass took from the log for the sink.
+    from_log: usize,
     /// Whether this pass began partway through this sink's pending deliveries, where the last
     /// pass that made all its calls left it, and so must go back for the ones before that point
     /// once the log is done.
@@ -392,8 +411,9 @@ struct SinkState {
 enum Wrap {
     /// The pass began at the first pending delivery: there is nothing to go back for.
     No,
-    /// The pass began after this pending delivery. Once the log is done, it goes back to the
-    /// first pending delivery.
+    /// The pass began after this pending delivery. Once the log is done, or has given
+    /// `LOG_SHARE` deliveries while pending ones wait up to this one, it goes back to the first
+    /// pending delivery.
     AfterLog(EventId, String),
     /// The pass has gone back to the first pending delivery. It takes the pending deliveries up
     /// to and including this one, then stops.
@@ -441,7 +461,8 @@ fn owed_sinks(open: &Open, held: &mut Lease, deferred: &mut u64) -> Result<Vec<S
         };
         let runnable = sink.sink_type.function().is_some() || open.deliveries.connected(&sink.name);
         if !runnable || position.waiting == 0 {
-            *deferred += position.waiting;
+            let total = deferred.checked_add(position.waiting);
+            *deferred = total.ok_or_else(|| view.damaged("inconsistent sink position"))?;
             continue;
         }
         let scan = open.deliveries.kept_scan(&sink.name);
@@ -455,6 +476,7 @@ fn owed_sinks(open: &Open, held: &mut Lease, deferred: &mut u64) -> Result<Vec<S
             pending_after: None,
             in_log: false,
             scan: scan.map_or(position.next, |scan| scan.max(position.next)),
+            from_log: 0,
             wrap: Wrap::No,
             skipped: false,
             memory_refused: false,
@@ -805,7 +827,7 @@ fn next_candidate(
             Ok(())
         })?;
         if let Load::Ready { event, held } = load {
-            let source = Source::Pending(record);
+            let source = (Source::Pending(record), view.commit());
             return Selected::new(id, event, source, held).map(Candidate::Selected);
         }
         let memory_refused = MemoryRefusal::of(&load, event, route, &mut probe);
@@ -814,7 +836,28 @@ fn next_candidate(
     loop {
         probe.shrink(probe.bytes() - named);
         let mut found = None;
-        view.events_oldest_first((Included(state.scan), Unbounded), &mut |event, bytes| {
+        // Once the log has given its share, a sink resumed partway goes back for the pending
+        // deliveries it left behind, if any wait; with none, the log goes on.
+        let behind = match &state.wrap {
+            Wrap::AfterLog(last, route) if state.from_log == LOG_SHARE => {
+                let mut behind = false;
+                view.pending_deliveries(&name, None, &mut |id, _| {
+                    behind = (id.event, id.route) <= (*last, route.as_str());
+                    Ok(false)
+                })?;
+                Some(behind)
+            }
+            _ => None,
+        };
+        if behind == Some(false) {
+            state.wrap = Wrap::No;
+        }
+        let spent = behind == Some(true);
+        let range = (Included(state.scan), Unbounded);
+        view.events_oldest_first(range, &mut |event, bytes| {
+            if spent {
+                return Ok(false);
+            }
             state.scan = event.following();
             // The record is read here, once: its routes are looked at, and a delivery is built
             // from it while it is lent.
@@ -861,7 +904,9 @@ fn next_candidate(
         if let Load::Ready { event, held } = load {
             // Its other routes, pending once it is marked, are looked at next.
             state.in_log = false;
-            return Selected::new(id, event, Source::Log, held).map(Candidate::Selected);
+            state.from_log += 1;
+            let seen = view.commit();
+            return Selected::new(id, event, (Source::Log, seen), held).map(Candidate::Selected);
         }
         state.skipped = true;
         let memory_refused = MemoryRefusal::of(&load, event, route, &mut probe);
@@ -954,16 +999,7 @@ fn sink_event(
     let values = match runner {
         Runner::Callback(callback) => {
             let values = record.row_values(view, held, |_| true)?;
-            let mut seeing = held.split(0);
-            let seen = match Visible::new(table, catalog, &callback.reader, &mut seeing) {
-                Ok(mut visible) => visible.sees(view, |at| {
-                    let column = &table.meta.columns[at].name;
-                    values.get(column).or_else(|| table.missing.get(at))
-                })?,
-                Err(Error::PrincipalRequired { .. }) => false,
-                Err(error) => return Err(error),
-            };
-            if !seen {
+            if !sees((view, catalog), table, &callback.reader, &values, held)? {
                 return Ok(None);
             }
             values
@@ -987,38 +1023,103 @@ fn sink_event(
     })))
 }
 
+/// Whether `reader` may see the row of `table` whose values are `values`, as `view` and
+/// `catalog` have the tables, grants and labels.
+fn sees(
+    (view, catalog): (&View, &Catalog),
+    table: &Table,
+    reader: &Reader,
+    values: &BTreeMap<String, Value>,
+    held: &mut Lease,
+) -> Result<bool> {
+    let mut seeing = held.split(0);
+    match Visible::new(table, catalog, reader, &mut seeing) {
+        Ok(mut visible) => visible.sees(view, |at| {
+            let column = &table.meta.columns[at].name;
+            values.get(column).or_else(|| table.missing.get(at))
+        }),
+        Err(Error::PrincipalRequired { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// In one commit, saves the last call's outcome and marks `next` in flight, so each delivery
-/// costs one sync. Under the writer's turn it first looks again whether `next` is still owed. An
-/// outcome for a delivery deleted meanwhile changes neither `waiting` nor a pending record.
-/// When `next` is no longer owed, the sink is not called and the pass chooses again.
+/// costs one sync. Under the writer's turn it first looks again whether the same callback runs
+/// the sink, whether its reader still sees the row when a write committed since the choice, and
+/// whether `next` is still owed. An outcome for a delivery deleted meanwhile changes neither
+/// `waiting` nor a pending record. A delivery not marked is not called, and the pass chooses
+/// again.
 fn admit_delivery(
     open: &Open,
-    runner: &Runner,
+    (runner, reader): (&Runner, &Reader),
     last: Option<&CallOutcome>,
     next: Selected,
 ) -> Result<Admitted> {
     let saved = with_outcome_saved(open, last, |changes, held| {
         if !same_runner(open, runner, &next.id.sink)? {
-            return Ok(None);
+            return Ok(Admission::Reconnected);
         }
-        advance_sink_and_mark_in_flight(changes, held, &next).map(Some)
+        if !still_seen(open, (changes.base(), reader), &next, held)? {
+            return Ok(Admission::Hidden);
+        }
+        let marked = advance_sink_and_mark_in_flight(changes, held, &next)?;
+        Ok(if marked {
+            Admission::Marked
+        } else {
+            Admission::Gone
+        })
     })?;
+    let admission = saved.stage_result;
     Ok(Admitted {
         last_saved: saved.last_saved,
-        reconnected: saved.stage_result.is_none(),
-        marked: (saved.stage_result == Some(true)).then_some(Marked(next)),
+        marked: (admission == Admission::Marked).then_some(Marked(next)),
+        admission,
     })
+}
+
+/// Whether the callback's `reader` still sees the row `selected` hands over, as `view` holds the
+/// store under the writer's turn. Looked at again only when a write committed since the choice:
+/// it may have taken away a grant or a label the choice relied on.
+fn still_seen(
+    open: &Open,
+    (view, reader): (&View, &Reader),
+    selected: &Selected,
+    held: &mut Lease,
+) -> Result<bool> {
+    let SinkPayload::Row { table, values, .. } = &selected.event.payload else {
+        return Ok(true);
+    };
+    if view.commit() == selected.seen {
+        return Ok(true);
+    }
+    let catalog = open.newest()?.1;
+    let Some(table) = catalog.table(table) else {
+        return Ok(false);
+    };
+    sees((view, &catalog), table, reader, values, held)
 }
 
 /// What `admit_delivery` committed.
 struct Admitted {
     /// The last call's outcome was saved against its delivery.
     last_saved: bool,
-    /// The sink's callback was disconnected or replaced after the delivery was chosen, so
-    /// nothing was marked.
-    reconnected: bool,
-    /// The next delivery, marked in flight; `None` when it is no longer owed.
+    admission: Admission,
+    /// The next delivery, marked in flight.
     marked: Option<Marked>,
+}
+
+/// What admission found of the chosen delivery under the writer's turn.
+#[derive(PartialEq, Eq)]
+enum Admission {
+    /// The sink's callback was disconnected or replaced after the choice.
+    Reconnected,
+    /// A write committed since the choice hides the row from the callback's reader. The
+    /// delivery stays owed.
+    Hidden,
+    /// It is no longer owed.
+    Gone,
+    /// It is marked in flight.
+    Marked,
 }
 
 /// What `with_outcome_saved` committed.
@@ -1090,10 +1191,10 @@ fn stage_outcome(
 
 /// The sink's position after a delivery ended with `outcome`, and its pending record. `record` is
 /// the record as the delivery was chosen, `None` for one taken from the log that has none. A
-/// finished delivery leaves `waiting`, and `None` is answered if nothing was waiting, or if the
-/// record has counted all the attempts its number holds: either is damage. One
-/// delivered sets the time of the last delivery. A failed SQL function keeps the delivery owed
-/// and counts one more attempt only on a record it already has.
+/// finished delivery takes one off `waiting`. If `waiting` is already zero, or the attempts
+/// counter is at its maximum and cannot count one more, the store is damaged and `None` is
+/// answered. A delivered one also sets the time of the last delivery. A failed SQL function
+/// keeps the delivery owed and counts one more attempt only on a record it already has.
 fn after_outcome(
     mut position: SinkPosition,
     record: Option<PendingDelivery>,
@@ -1147,17 +1248,25 @@ fn advance_sink_and_mark_in_flight(
     if !still_owed(changes, next)? {
         return Ok(false);
     }
+    advance_past(changes, held, next)?;
     let id = next.id.borrowed();
-    if next.source == Source::Log {
-        let to = (id.sink, id.event.following());
-        advance_sink_and_save_pending(changes, held, to, Some(id))?;
-    }
     let marked = PendingDelivery {
         attempts: next.source.record_or_fresh().attempts,
         state: PendingState::InFlight,
     };
     changes.put_pending(id, marked)?;
     Ok(true)
+}
+
+/// Moves the sink's `next` past `selected` when it was chosen from the log. Every other delivery
+/// the move passes, the event's other routes to the sink among them, is saved as pending.
+fn advance_past(changes: &mut ChangeSet, held: &mut Lease, selected: &Selected) -> Result<()> {
+    if selected.source != Source::Log {
+        return Ok(());
+    }
+    let id = selected.id.borrowed();
+    let to = (id.sink, id.event.following());
+    advance_sink_and_save_pending(changes, held, to, Some(id))
 }
 
 /// Whether `selected` is still owed and its sink still run by `runner`, as the store is now.
@@ -1170,10 +1279,22 @@ fn still_bound(open: &Open, runner: &Runner, selected: &Selected) -> Result<bool
 }
 
 /// Whether `sink` is still run by `runner`: the same connection, or the same declaration and
-/// function.
+/// function. Asked under the writer's turn, so it takes no hold on any code: code another thread
+/// disconnects meanwhile is let go there, never by a holder of the turn.
 fn same_runner(open: &Open, runner: &Runner, sink: &str) -> Result<bool> {
-    let now = Runner::of(open, sink)?;
-    Ok(now.is_some_and(|now| runner.identity().is(&now)))
+    let (sink_entry, function) = match runner {
+        Runner::Callback(callback) => {
+            return Ok(open.deliveries.connected_as(sink, callback.generation));
+        }
+        Runner::Function { sink, function } => (sink, function),
+    };
+    let catalog = open.newest()?.1;
+    let Some((entry, declared)) = catalog.sink(sink) else {
+        return Ok(false);
+    };
+    let now = declared.sink_type.function();
+    let now = now.and_then(|name| catalog.function_entry(name));
+    Ok(Arc::ptr_eq(entry, sink_entry) && now.is_some_and(|now| Arc::ptr_eq(now, function)))
 }
 
 /// Whether `next` is still owed: its event is kept and still routed to the sink by its route,
@@ -1284,6 +1405,8 @@ struct Selected {
     id: OwnedPendingId,
     event: Box<SinkEvent>,
     source: Source,
+    /// The commit of the view it was chosen from.
+    seen: TxId,
     /// Charges the names in `id`, which outlive the event as a call's outcome.
     identity: Lease,
     _held: Lease,
@@ -1292,7 +1415,12 @@ struct Selected {
 impl Selected {
     /// The event is boxed, its box charged to `held`, so a Marked moves as a pointer. The sink's
     /// name and the route are charged before they are copied.
-    fn new(id: PendingId<'_>, event: SinkEvent, source: Source, mut held: Lease) -> Result<Self> {
+    fn new(
+        id: PendingId<'_>,
+        event: SinkEvent,
+        (source, seen): (Source, TxId),
+        mut held: Lease,
+    ) -> Result<Self> {
         let names = (id.sink.len() + id.route.len()) as u64;
         held.grow(std::mem::size_of::<SinkEvent>() as u64 + names)?;
         let identity = held.split(names);
@@ -1300,6 +1428,7 @@ impl Selected {
             id: id.owned(),
             event: Box::new(event),
             source,
+            seen,
             identity,
             _held: held,
         })
