@@ -179,9 +179,9 @@ pub(super) fn kind(
             })
         }
         // What a subquery gives is known once its own statement is bound.
-        Expr::Subquery(query) => query.gives.0.get().copied(),
+        Expr::Subquery(query) => query.output_type().get().copied(),
         Expr::InSubquery { expr, query, .. } => {
-            let gives = query.gives.0.get().copied();
+            let gives = query.output_type().get().copied();
             comparable(read(expr, gives, expr)?, gives)?;
             Some(ColumnType::Boolean)
         }

@@ -1,6 +1,6 @@
 //! A statement as it was written: what `parse` returns and `plan` reads.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub use crate::types::{
     ColumnType as DataType, ConflictPolicy, EdgeDiscard, EdgePropagation, History, KeptCounts,
@@ -96,9 +96,14 @@ pub struct Select {
     pub offset_name: Option<String>,
     /// Where its text begins in the statement: what a SELECT inside an expression is found by.
     pub at: Note<usize>,
-    /// The type of its one column, kept from the first time a SELECT inside an expression is
-    /// framed.
-    pub gives: Note<OnceLock<DataType>>,
+    /// A cached plan has no slot yet. Bindings share one slot per occurrence within a run.
+    pub gives: Note<OnceLock<Arc<OnceLock<DataType>>>>,
+}
+
+impl Select {
+    pub(crate) fn output_type(&self) -> &Arc<OnceLock<DataType>> {
+        self.gives.0.get_or_init(Arc::default)
+    }
 }
 
 /// What is kept on a statement but is no part of what it says: printed as nothing, so the same

@@ -378,22 +378,27 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
     ));
 
     for part in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let refusal = tx.execute(
-            "SELECT [0, 0] <=> $v",
-            &contextdb::params! { "v" => vec![part, 1.0] },
-        );
-        assert!(
-            matches!(refusal, Err(Error::PlanError(msg)) if msg == "<=> needs finite vector components")
-        );
+        let params = contextdb::params! { "v" => vec![part, 1.0] };
+        let refusal = tx.execute("SELECT [0, 0] <=> $v", &params);
+        let reason = "<=> needs finite vector components";
+        assert!(matches!(refusal, Err(Error::PlanError(msg)) if msg == reason));
     }
-    let rows = tx.execute(
-        "WITH parts AS (SELECT 1 AS id, $a AS v UNION ALL SELECT 2, $b UNION ALL SELECT 3, $c) SELECT id FROM parts ORDER BY v",
-        &contextdb::params! { "a" => vec![-0.0_f32, 1.0], "b" => vec![0.0_f32, 0.0], "c" => vec![-0.0_f32, f32::NAN] },
-    ).expect("sort finite vectors and NaN by their components");
-    assert_eq!(
-        rows.rows(),
-        &[[Value::Int64(2)], [Value::Int64(1)], [Value::Int64(3)]]
-    );
+    let parts =
+        "WITH parts AS (SELECT 1 AS id, $a AS v UNION ALL SELECT 2, $b UNION ALL SELECT 3, $c)";
+    let vectors = contextdb::params! { "a" => vec![-0.0_f32, 1.0], "b" => vec![0.0_f32, 0.0], "c" => vec![-0.0_f32, f32::NAN] };
+    let expected = [2, 1, 3].map(|id| vec![Value::Int64(id)]);
+    for (order, n) in [("v", 3), ("COALESCE(v, '') LIMIT 1", 1)] {
+        let sql = format!("{parts} SELECT id FROM parts ORDER BY {order}");
+        let rows = tx.execute(&sql, &vectors).unwrap();
+        assert_eq!(rows.rows(), &expected[..n]);
+    }
+
+    for value in [Value::from(1.0), Value::from(1_i64)] {
+        let sql = "SELECT COALESCE(1, (SELECT $v)) AS k ORDER BY k";
+        let params = contextdb::params! { "v" => value.clone() };
+        let rows = tx.execute(sql, &params).unwrap();
+        assert_eq!(rows.rows(), &[[value]]);
+    }
 
     // All refusals leave the transaction able to keep its rows and commit another.
     support::assert_rows_are(&tx, 1..=2);

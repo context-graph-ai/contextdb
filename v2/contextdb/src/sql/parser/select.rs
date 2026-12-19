@@ -64,7 +64,7 @@ pub(super) fn select(pair: Pair<'_>) -> Result<Select> {
     // there a name is never the first SELECT's expression.
     if whole.union.is_empty() {
         for key in &mut whole.order_by {
-            key.expr = resolve_output_alias(&key.expr, &whole.columns)?;
+            resolve_output_alias(&mut key.expr, &whole.columns)?;
         }
     }
     Ok(whole)
@@ -72,20 +72,21 @@ pub(super) fn select(pair: Pair<'_>) -> Result<Select> {
 
 /// Reads a bare ORDER BY name as a name of the result first, as Postgres does: the expression
 /// of the items the result calls by that name is sorted by in its place, and two items of that
-/// name that differ make it ambiguous. A qualified name, and one no item has, is left as written.
-fn resolve_output_alias(expr: &Expr, columns: &[SelectColumn]) -> Result<Expr> {
+/// name that differ make it ambiguous. A cloned expression shares subquery type slots.
+fn resolve_output_alias(expr: &mut Expr, columns: &[SelectColumn]) -> Result<()> {
     let Expr::Column(name @ ColumnRef { table: None, .. }) = expr else {
-        return Ok(expr.clone());
+        return Ok(());
     };
     let mut items = columns.iter().filter(|item| item.name() == name.column);
     let Some(item) = items.next() else {
-        return Ok(expr.clone());
+        return Ok(());
     };
     if items.any(|other| other.expr != item.expr) {
         let why = format!("ORDER BY \"{}\" is ambiguous", name.column);
         return Err(Error::PlanError(why));
     }
-    Ok(item.expr.clone())
+    *expr = item.expr.clone();
+    Ok(())
 }
 
 /// One clause of those that stand after the last SELECT of a statement.
