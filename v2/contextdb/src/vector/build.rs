@@ -488,7 +488,8 @@ pub(super) fn usable(read: &dyn Read, p: &Partition, pending: u64, column: &Vect
         Some(ivf) if read.committed().marked(column.id, ivf.number) => false,
         None => out < column.index_at().saturating_mul(2),
         Some(ivf) => column.compaction().is_none_or(|(change, _)| {
-            let due = (100 * column.grouped_from()).max(u64::from(change) * ivf.slots);
+            let minimum = column.grouped_from().saturating_mul(100);
+            let due = minimum.max(u64::from(change) * ivf.slots);
             out.saturating_mul(100) < due.saturating_mul(2)
         }),
     }

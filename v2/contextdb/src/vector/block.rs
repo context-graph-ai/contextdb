@@ -16,7 +16,7 @@ pub(super) const BLOCK_BYTES: usize = (256 << 10) - 64;
 
 const NUMBER: usize = 4;
 
-/// An oversized block holds one slot. Otherwise each needs a header, a code and a key end.
+/// Each slot needs a header, at least one code byte, and a key end.
 pub(super) const MIN_SLOT_BYTES: u64 = (super::slot::SLOT_HEADER + 1 + NUMBER) as u64;
 pub(super) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES;
 
@@ -24,13 +24,13 @@ pub(super) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES
 pub(super) const BROKEN: &str = "a block of the vector part does not hold what it counts";
 
 /// How many of `keys`, in their order, a block of `bytes` bytes takes within [`BLOCK_BYTES`],
-/// and the bytes of those keys together. A block with no slot takes one key of any length.
+/// and the bytes of those keys together.
 pub(super) fn takes(dimension: usize, bytes: usize, keys: &[Key]) -> (usize, usize) {
     let (mut count, mut key_bytes) = (0, 0);
     for key in keys {
         let more = key_bytes + key.as_bytes().len();
         let with = bytes + (count + 1) * (slot_len(dimension) + NUMBER) + more;
-        if with > BLOCK_BYTES && (bytes > NUMBER || count > 0) {
+        if with > BLOCK_BYTES {
             break;
         }
         (count, key_bytes) = (count + 1, more);
@@ -117,7 +117,7 @@ impl<'a> BlockReader<'a> {
             return false;
         };
         let count = u32::from_le_bytes(*count) as usize;
-        if count == 0 || (count > 1 && self.bytes.len() > BLOCK_BYTES) {
+        if count == 0 || self.bytes.len() > BLOCK_BYTES {
             return false;
         }
         let keys_at = count

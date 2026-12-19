@@ -132,7 +132,7 @@ impl Ivf {
                 && starts[0] == Place::default()
                 && starts.is_sorted()
                 && starts.iter().all(Place::fits)
-                && (last == Place::default() || last.blocks() == grouped.blocks)
+                && last.blocks() == grouped.blocks
                 && reach_holds(&reach, grouped.groups);
             Ok(agrees.then_some(Ivf {
                 gap,

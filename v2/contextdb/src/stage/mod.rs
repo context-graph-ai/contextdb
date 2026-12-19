@@ -593,12 +593,17 @@ impl<'a> Rules<'a> {
         Ok(count)
     }
 
-    /// A write that changes a column reads every column of each index, count and partition
-    /// group that column is in.
+    /// A write reads each affected index, count and partition key, including the excluding
+    /// state. A partition's previous vector is needed here only when the write assigns it.
     fn needs(&self, changed: &[usize], needed: &mut [bool]) {
-        let indexes = self.indexes.iter().map(|index| &index.columns);
-        let groups = indexes.chain(self.partitions.iter().map(|(columns, _)| columns));
-        let touched = groups.filter(|group| group.iter().any(|at| changed.contains(at)));
+        let indexes = self.indexes.iter().map(|index| index.columns.as_slice());
+        let partitions = self.partitions.iter().map(|(group, _)| {
+            let skip_vector = !changed.contains(&group[0]);
+            &group[usize::from(skip_vector)..]
+        });
+        let touched = indexes
+            .chain(partitions)
+            .filter(|group| group.iter().any(|at| changed.contains(at)));
         for &at in touched.flatten() {
             needed[at] = true;
         }
@@ -855,8 +860,10 @@ impl<'a> Rules<'a> {
         };
         if new_key || self.partitions.iter().any(|(group, _)| differs(group)) {
             for (group, end) in &self.partitions {
-                if row[group[0]] != Value::Null {
-                    let vector = || table.meta.columns[group[0]].name.clone();
+                let at = group[0];
+                let present = row[at] != Value::Null || left.iter().any(|(slot, _)| *slot == at);
+                if present && (new_key || differs(group)) {
+                    let vector = || table.meta.columns[at].name.clone();
                     self.identity(vector, &pick(&group[1..*end], &row), &[])?;
                 }
             }

@@ -92,6 +92,9 @@ fn a_reduced_value_that_would_expand_past_the_limit_is_refused_by_name() {
             numbers,
             &format!("{REDUCED} PARTITION_KEY (ctx)"),
         );
+        if pending == 0 {
+            support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+        }
         support::load_docs(&db, 1..=1, "a", |n| written(n, numbers));
         let query = "SELECT id FROM docs WHERE ctx = 'b' ORDER BY v <=> $v LIMIT 1";
         let q = contextdb::params! { "v" => kept(&db, 1) };
@@ -99,24 +102,20 @@ fn a_reduced_value_that_would_expand_past_the_limit_is_refused_by_name() {
             if step == "update" {
                 support::run(&db, "UPDATE docs SET ctx = 'b' WHERE id = 1");
             }
-            if pending == 0 {
-                assert_eq!(support::seal_all(&db), 1);
-            }
             let part = support::the_partition(&db);
             assert_eq!(support::whole(&part, "pending_tuples"), pending, "{step}");
         }
-        assert_eq!(
-            db.execute(query, &q).unwrap().rows(),
-            &[vec![Value::Int64(1)]]
-        );
-        db.set_memory_limit((support::opening::open_floor() + (384 << 10)) as u64)
-            .expect("384 KiB beyond what an open sets aside");
-        match support::refusal(&db, "SELECT v, v FROM docs WHERE id = 1") {
-            Error::MemoryLimitExceeded { .. } => {}
+        let nearest = db.execute(query, &q).unwrap();
+        assert_eq!(nearest.rows(), &[[Value::Int64(1)]]);
+        assert_eq!(kept(&db, 1).len(), numbers);
+        support::close(db);
+        let db = support::open_limited(&folder, support::opening::open_floor() + spare);
+        match support::refusal(&db, "SELECT v FROM docs WHERE id = 1") {
+            Error::MemoryLimitExceeded {
+                requested_bytes, ..
+            } if requested_bytes == 4 * numbers as u64 => {}
             other => panic!("a value that expands past the limit was refused as {other:?}"),
         }
-        support::run(&db, "SET MEMORY_LIMIT 256M");
-        assert_eq!(kept(&db, 1).len(), numbers, "the same read under no limit");
         support::close(db);
         let room = support::opening::reader_charge(&folder, None) + spare;
         let reader = support::open_reader(&folder, Some(room));

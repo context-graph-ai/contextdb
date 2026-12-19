@@ -153,12 +153,8 @@ impl Partition {
             || partition.assigned > partition.sealed
             || partition.tail_room as usize > BLOCK_BYTES - 4
             || pending * MIN_SLOT_BYTES > partition.pending_bytes
-            || partition.pending_bytes
-                > match pending {
-                    0 => 0,
-                    1 => u64::from(u32::MAX) + crate::store::KEY_LIMIT as u64 + MIN_SLOT_BYTES - 1,
-                    _ => BLOCK_BYTES as u64 - 4,
-                }
+            || (pending == 0 && partition.pending_bytes != 0)
+            || partition.pending_bytes > BLOCK_BYTES as u64 - 4
             || partition.building.is_some_and(|b| b.1 > read.commit().0)
         {
             return Err(read.damaged("a partition record of the vector part disagrees with itself"));

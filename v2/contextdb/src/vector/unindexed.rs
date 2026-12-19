@@ -182,13 +182,10 @@ pub(crate) fn track_unindexed(
         };
         let seal =
             |changes: &mut ChangeSet, entered: &mut Partition, pending: &mut u64| -> Result<()> {
-                changes.put_vector(
-                    VectorRecord::Partition(moved.vector, tuple),
-                    entered.encode(),
-                )?;
+                let record = VectorRecord::Partition(moved.vector, tuple);
+                changes.put_vector(record, entered.encode())?;
                 changes.put_vector_number(VectorNumber::Pending, *pending)?;
-                let bytes = (super::block::BLOCK_BYTES as u64).max(more + 4);
-                let mut sealing = quota.lease(bytes, "maintenance")?;
+                let mut sealing = quota.lease(super::block::BLOCK_BYTES as u64, "maintenance")?;
                 let (done, ..) = seal::seal_partition(
                     changes,
                     catalog,
@@ -214,11 +211,10 @@ pub(crate) fn track_unindexed(
         let unindexed = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
         changes.put_vector(unindexed, moved.slot.clone())?;
         pending = plus(changes, pending, 1)?;
-        if more + 4 > super::block::BLOCK_BYTES as u64
-            || changes
-                .setting(UnindexedVectorLimit as usize)?
-                .number()
-                .is_some_and(|n| u64::from(entered.unindexed) >= n)
+        if changes
+            .setting(UnindexedVectorLimit as usize)?
+            .number()
+            .is_some_and(|n| u64::from(entered.unindexed) >= n)
         {
             seal(changes, entered, &mut pending)?;
         }
@@ -807,10 +803,10 @@ fn regroup(
                 starts[group] = starts[group + 1];
             }
         }
-        // The first groups that are empty begin, with the first that is not, at the start.
+        // Empty groups start together. Keep the final block boundary even if all are empty.
         let first =
             (0..groups).position(|group| !empty[group] && starts[group] != starts[group + 1]);
-        starts[..=first.unwrap_or(groups)].fill(Place::default());
+        starts[..=first.unwrap_or(groups - 1)].fill(Place::default());
         let bytes = (12 + 8 * starts.len()) as u64;
         room.grow(bytes)?;
         let value = ivf.encode();

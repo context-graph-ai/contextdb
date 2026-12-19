@@ -206,13 +206,10 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     for (key, vector) in &pushed[..15] {
         at_once.push(key, vector);
     }
-    assert!(
-        second == at_once.finish(),
-        "a block written in two goes is the same block"
-    );
+    assert_eq!(second, at_once.finish(), "same block in two writes");
 
     let long = Key::from_values(&[Value::Text("k".repeat(BLOCK_BYTES))], &[]).expect("a key");
-    assert_eq!(takes(DIMENSION, 4, &[long]).0, 1);
+    assert_eq!(takes(DIMENSION, 4, &[long]).0, 0);
 }
 
 const COLUMN: VectorId = VectorId(3);
@@ -917,10 +914,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         };
         db.close().expect("close");
         let before = counts(&folder);
-        let empty = before[..6]
-            .iter()
-            .map(|count| *count == 0)
-            .collect::<Vec<_>>();
+        let empty: Vec<_> = before[..6].iter().map(|count| *count == 0).collect();
         assert_eq!(
             empty,
             [false, true, false, false, false, false],
@@ -1573,7 +1567,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
         ("entry, first block past closed", entry(with(&e, 16, 5))),
         ("entry, closed block past last", entry(with(&e, 20, 7))),
         ("entry, IVF of no group", entry(with(&e, 49, 0))),
-        ("live wraps on insert", Live),
+        ("live exceeds the slots and pending rows", Live),
         ("pending bytes overflow", huge(with(&e, 73, 1), 77)),
         ("sealed passes its blocks", huge(e.clone(), 32)),
         ("IVF slot count overflow", huge(e.clone(), 53)),
@@ -1791,25 +1785,41 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
     let wanted = sum.finish();
     assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6));
     drop((view, store, quota, column));
+    let db = opened(&folder);
+    run(&db, "INSERT INTO docs (id, v) VALUES ($id, $v)", 126, 126);
+    run(&db, "PURGE FROM docs WHERE id < $id", 126, 0);
+    db.verify().expect("the tail survives an emptied IVF");
+    db.close().unwrap();
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
 }
 
 #[test]
 fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
     let (f, b) = (fresh("work-order"), Quota::new(Ceiling::Unlimited).unwrap());
-    let (db, p) = (opened(&f), crate::params! { "v" => gathered(1) });
+    let (db, p) = (opened(&f), crate::params! { "v" => vector(1, 256) });
     let run = |s| drop(db.execute(s, &p).unwrap());
-    run("CREATE TABLE d (id INT PRIMARY KEY, c INT NOT NULL, \
-         v VECTOR(16) PARTITION_KEY (c) INDEXING_THRESHOLD 4)");
-    run("INSERT INTO d VALUES (1,1,$v),(2,1,$v),(3,2,$v),(4,2,$v)");
+    run(
+        "CREATE TABLE d (id INT PRIMARY KEY, c INT NOT NULL, v VECTOR(256) \
+         PARTITION_KEY (c) INDEXING_THRESHOLD 4, state TEXT DEFAULT 'open') \
+         STATE MACHINE (state: open -> archived) PROPAGATE ON STATE archived EXCLUDE VECTOR",
+    );
+    run("INSERT INTO d (id,c,v) VALUES (1,1,$v),(2,1,$v),(3,2,$v),(4,2,$v)");
     while db.run_maintenance_cycle().unwrap().work_remaining == Some(true) {}
-    run("INSERT INTO d VALUES (5,1,$v),(6,2,$v),(7,4,$v)");
-    db.close().unwrap();
-    let s = Store::open_for_writing(&f, &b, &Default::default())
-        .and_then(Store::publish_new_file)
-        .unwrap();
+    run("INSERT INTO d (id,c,v) VALUES (5,1,$v),(6,2,$v),(7,4,$v)");
+    let s = crate::store::ReadStore::open(&f, &b, None, None).unwrap();
+    let catalog = Catalog::load(&s.view().unwrap(), &b).unwrap();
+    let (table, mut cover) = (catalog.table("d").unwrap().id, b.peak_lease("row").unwrap());
+    let mut kept = || {
+        let view = s.view().unwrap();
+        let mut row = view.row(table, &key(1), &mut cover).unwrap().unwrap();
+        row.cells.swap_remove(2)
+    };
+    let before = kept();
+    assert!(matches!(before, Cell::Beside(_)));
+    run("UPDATE d SET state = 'archived' WHERE id = 1");
+    assert_eq!(kept(), before, "a state-only update keeps the vector slice");
     let (v, h) = (s.view().unwrap(), &mut b.lease(0, "q").unwrap());
-    let w = unindexed_work(&v, &Catalog::load(&v, &b).unwrap(), h, &Default::default()).unwrap();
+    let w = unindexed_work(&v, &catalog, h, &Default::default()).unwrap();
     let got: Vec<_> = w.iter().map(|w| &w.tuple).collect();
     assert_eq!(got, [&key(4), &key(1), &key(2)]);
 }

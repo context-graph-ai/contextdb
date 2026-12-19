@@ -215,104 +215,93 @@ fn multi_partition_search_returns_one_global_answer() {
 
 #[test]
 fn vector_partition_identity_is_typed_sql_equality() {
-    const DIMENSION: usize = 8;
-    let folder = support::folder("partition-identity");
-    let db = support::open(&folder);
-    declare_notes(&db, DIMENSION, "MAX_PARTITIONS 5");
-    // Five key tuples that a careless comparison takes for fewer: three texts that differ in
-    // the case of a letter or in a space at the end, and two tuples that print alike when
-    // their values are written one after the other.
-    let ab = "ab".repeat(550);
-    let (case, space) = (format!("A{}", &ab[1..]), format!("{ab} "));
-    let tuples: [(&str, i64); 5] = [(&ab, 1), (&case, 1), (&space, 1), ("1", 11), ("11", 1)];
-    let tx = db.transaction().expect("begin");
-    for n in 1..=100 {
-        let (ctx, kind) = tuples[(n % 5) as usize];
-        insert_note(&tx, n, ctx, kind, support::vector(n, DIMENSION));
-    }
-    tx.commit().expect("commit");
-    // They are five partitions and the limit is five: a sixth tuple is refused.
-    let sixth = db.execute(
-        "INSERT INTO notes (id, ctx, kind, v) VALUES ($id, $ctx, $kind, $v)",
-        &params! {
-            "id" => 101_i64, "ctx" => ab.to_uppercase(), "kind" => 1_i64,
-            "v" => support::vector(101, DIMENSION),
-        },
-    );
-    match sixth {
-        Err(Error::VectorPartitionLimitExceeded {
-            max_partitions: 5, ..
-        }) => {}
-        other => panic!("a sixth key tuple under MAX_PARTITIONS 5 got {other:?}"),
-    }
-    let listed = support::shown(&db, "SHOW VECTOR_PARTITIONS");
-    let key = |row: &support::Shown| format!("{:?}", support::field(row, "partition_key"));
-    let keys: std::collections::HashSet<_> = listed.iter().map(key).collect();
-    assert!(keys.len() == 5 && listed.len() == 5, "a key per tuple");
-
-    let queries = [
-        support::vector(81_001, DIMENSION),
-        support::vector(81_002, DIMENSION),
-    ];
-    // A search of one tuple returns that tuple's rows and no other's. While nothing is sealed
-    // it reads the twenty vectors of its own partition and each row it returns once more.
-    let each_alone = |on: &dyn Run, pending: Option<u64>, state: &str| {
-        let stored = support::stored(&on, NOTES);
-        for (ctx, kind) in tuples {
-            let filter = format!("ctx = '{ctx}' AND kind = {kind}");
-            for query in &queries {
-                let wanted = stored.nearest(|row| under(row, ctx, kind), query, 1000);
+    const DIMENSION: usize = 256;
+    for repeat in [1, 550] {
+        let folder = support::folder(&format!("partition-identity-{repeat}"));
+        let db = support::open(&folder);
+        declare_notes(&db, DIMENSION, "MAX_PARTITIONS 5");
+        // Case, trailing space and tuple boundaries each distinguish keys.
+        let ab = "ab".repeat(repeat);
+        let (case, space) = (format!("A{}", &ab[1..]), format!("{ab} "));
+        let tuples: [(&str, i64); 5] = [(&ab, 1), (&case, 1), (&space, 1), ("1", 11), ("11", 1)];
+        let tx = db.transaction().expect("begin");
+        for n in 1..=100 {
+            let (ctx, kind) = tuples[(n % 5) as usize];
+            insert_note(&tx, n, ctx, kind, support::vector(n, DIMENSION));
+        }
+        tx.commit().expect("commit");
+        let sixth = db.execute(
+            "INSERT INTO notes (id, ctx, kind, v) VALUES ($id, $ctx, $kind, $v)",
+            &params! {
+                "id" => 101_i64, "ctx" => ab.to_uppercase(), "kind" => 1_i64,
+                "v" => support::vector(101, DIMENSION),
+            },
+        );
+        match sixth {
+            Err(Error::VectorPartitionLimitExceeded {
+                max_partitions: 5, ..
+            }) => {}
+            other => panic!("a sixth key tuple under MAX_PARTITIONS 5 got {other:?}"),
+        }
+        let listed = support::shown(&db, "SHOW VECTOR_PARTITIONS");
+        let key = |row: &support::Shown| format!("{:?}", support::field(row, "partition_key"));
+        let keys: std::collections::HashSet<_> = listed.iter().map(key).collect();
+        assert_eq!((keys.len(), listed.len()), (5, 5), "a key per tuple");
+        let queries = [81_001, 81_002].map(|seed| support::vector(seed, DIMENSION));
+        let each_alone = |on: &dyn Run, unsealed: bool, state: &str| {
+            let stored = support::stored(&on, NOTES);
+            for (ctx, kind) in tuples {
+                let filter = format!("ctx = '{ctx}' AND kind = {kind}");
                 let sql = support::nearest_sql("notes", "v", Some(&filter), 1000);
                 let what = format!("{state}, ({ctx:?}, {kind})");
-                let result = support::assert_nearest(&on, &sql, query, &wanted, &what);
-                if let Some(pending) = pending {
-                    assert_eq!(wanted.len(), 20, "{what}");
-                    assert_eq!(result.rows_examined(), pending + 20, "{what}");
+                for query in &queries {
+                    let wanted = stored.nearest(|row| under(row, ctx, kind), query, 1000);
+                    let result = support::assert_nearest(&on, &sql, query, &wanted, &what);
+                    if unsealed {
+                        assert_eq!((wanted.len(), result.rows_examined()), (20, 40), "{what}");
+                    }
                 }
             }
-        }
-    };
-    each_alone(&db, Some(20), "unsealed");
-    support::run(&db, "UPDATE notes SET tag = 1 WHERE id = 5");
-    assert_eq!(support::shown(&db, "SHOW VECTOR_PARTITIONS"), listed);
-    support::seal_all(&db);
-    each_alone(&db, None, "sealed");
+        };
+        each_alone(&db, true, "unsealed");
+        support::run(&db, "UPDATE notes SET tag = 1 WHERE id = 5");
+        assert_eq!(support::shown(&db, "SHOW VECTOR_PARTITIONS"), listed);
+        support::seal_all(&db);
+        each_alone(&db, false, "sealed");
 
-    // An UPDATE of a key column moves row 5's vector between two large text keys.
-    let found_under = |on: &dyn Run, (current, absent): (&str, &str), state: &str| {
-        let stored = support::stored(&on, NOTES);
-        let query = support::vector(5, DIMENSION);
-        for (ctx, found) in [(current, true), (absent, false)] {
-            let wanted = stored.nearest(|row| under(row, ctx, 1), &query, 1000);
-            let filter = format!("ctx = '{ctx}' AND kind = 1");
-            let sql = support::nearest_sql("notes", "v", Some(&filter), 1000);
-            support::assert_nearest(&on, &sql, &query, &wanted, state);
-            assert_eq!(ids(&wanted).contains(&5), found, "{state}");
+        let found_under = |on: &dyn Run, (current, absent): (&str, &str), state: &str| {
+            let stored = support::stored(&on, NOTES);
+            let query = support::vector(5, DIMENSION);
+            for (ctx, found) in [(current, true), (absent, false)] {
+                let wanted = stored.nearest(|row| under(row, ctx, 1), &query, 1000);
+                let filter = format!("ctx = '{ctx}' AND kind = 1");
+                let sql = support::nearest_sql("notes", "v", Some(&filter), 1000);
+                support::assert_nearest(&on, &sql, &query, &wanted, state);
+                assert_eq!(ids(&wanted).contains(&5), found, "{state}");
+            }
+        };
+        let old = (ab.as_str(), case.as_str());
+        let new = (old.1, old.0);
+        let move_to = |ctx| format!("UPDATE notes SET ctx = '{ctx}' WHERE id = 5");
+        let reader = support::open_reader(&folder, None);
+        let tx = db.transaction().expect("begin");
+        found_under(&db, old, "before the move");
+        support::run(&tx, &move_to(&case));
+        found_under(&tx, new, "inside the moving transaction");
+        for on in [&db as &dyn Run, &reader as &dyn Run] {
+            found_under(on, old, "beside the moving transaction");
         }
-    };
-    let old = (ab.as_str(), case.as_str());
-    let new = (old.1, old.0);
-    let reader = support::open_reader(&folder, None);
-    let tx = db.transaction().expect("begin");
-    found_under(&db, old, "before the move");
-    support::run(
-        &tx,
-        &format!("UPDATE notes SET ctx = '{case}' WHERE id = 5"),
-    );
-    found_under(&tx, new, "inside the moving transaction");
-    for on in [&db as &dyn Run, &reader as &dyn Run] {
-        found_under(on, old, "beside the moving transaction");
+        tx.commit().expect("commit");
+        for on in [&db as &dyn Run, &reader as &dyn Run] {
+            found_under(on, new, "after the move");
+        }
+        each_alone(&db, false, "after the move, the moved vector pending");
+        support::seal_all(&db);
+        each_alone(&db, false, "after the move, everything sealed");
+        support::run(&db, &move_to(&ab));
+        found_under(&db, old, "after the move back");
+        each_alone(&db, false, "after the move back");
     }
-    tx.commit().expect("commit");
-    for on in [&db as &dyn Run, &reader as &dyn Run] {
-        found_under(on, new, "after the move");
-    }
-    each_alone(&db, None, "after the move, the moved vector pending");
-    support::seal_all(&db);
-    each_alone(&db, None, "after the move, everything sealed");
-    support::run(&db, &format!("UPDATE notes SET ctx = '{ab}' WHERE id = 5"));
-    found_under(&db, old, "after the move back");
-    each_alone(&db, None, "after the move back");
 }
 
 /// The column the limit refusals of the next test name.
