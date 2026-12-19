@@ -273,10 +273,10 @@ pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
 }
 pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<()> {
     let slot = at as usize;
-    let fits_peer = match (SETTINGS[slot].1, declared) {
-        (Ratio(other), Declared::Value(next)) => {
+    let fits_peer = match SETTINGS[slot].1 {
+        Ratio(other) => {
             let peer = f64::from_bits(values[other as usize].number().unwrap_or(other.default()));
-            let next = f64::from_bits(next);
+            let next = f64::from_bits(declared.number().unwrap_or(at.default()));
             if at == CompactionStart {
                 next > peer
             } else {
@@ -294,8 +294,7 @@ pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<
     Ok(())
 }
 
-/// Checks a declaration's stored value. Resetting a ratio can cross its peer, so the
-/// relationship between the ratios is checked only when setting an explicit value.
+/// Checks a single stored declaration without its peer.
 pub(crate) fn stored(slot: usize, declared: Declared) -> Option<Declared> {
     use Declared::{Default, Unlimited, Value};
     let valid = match (SETTINGS[slot].1, declared) {
@@ -315,5 +314,6 @@ pub(crate) fn load(mut get: impl FnMut(usize) -> Result<Declared>) -> Result<Val
     for (at, value) in values.iter_mut().enumerate() {
         *value = get(at)?;
     }
+    check(CompactionStart, values[CompactionStart as usize], &values)?;
     Ok(values)
 }

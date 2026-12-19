@@ -156,7 +156,8 @@ impl<'a> Held<'a> {
     pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
         let mut stage = self.begin()?;
         let (open, staged) = (stage.0.0, &mut stage.1);
-        (staged.number, staged.reader) = (open.number(), reader.clone());
+        staged.number = open.execution_number(staged.changes.base())?;
+        staged.reader = reader.clone();
         staged.changes.set_number(staged.number);
         if through {
             open.store.through(&mut staged.changes);
@@ -761,12 +762,13 @@ impl Open {
     /// turn, the caller gets that refusal.
     fn rolled_back(&self, _held: &Held<'_>, mut audit: AuditQueue, error: &Error) -> Result<()> {
         if !audit.0.0.is_empty() {
-            crate::events::rolled_back(&mut audit, error)?;
             let (view, catalog) = self.newest()?;
+            let number = self.execution_number(&view)?;
+            crate::events::rolled_back(&mut audit, error)?;
             let mut changes = ChangeSet::new(view, &self.quota)?;
             // Written through, a long write's firings leave in parts as the set fills.
             self.store.through(&mut changes);
-            changes.set_number(self.number());
+            changes.set_number(number);
             crate::events::write_audit(
                 &mut changes,
                 &audit,

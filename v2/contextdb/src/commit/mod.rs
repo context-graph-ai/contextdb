@@ -562,7 +562,7 @@ impl Open {
     ) -> Result<Arc<Open>> {
         let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
-        let settings = crate::settings::load(|at| view.setting(at))?;
+        let settings = view.settings()?;
         // With none named, the limit is the one the store remembers, or the default.
         if options.memory_limit.is_default() {
             let remembered = settings[MemoryLimit as usize];

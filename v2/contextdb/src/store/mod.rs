@@ -409,6 +409,12 @@ pub(crate) type StagedValues<'a> = (&'a [Value], &'a [(usize, Beside)]);
 pub(crate) trait Read {
     fn committed(&self) -> &View;
     fn setting(&self, at: usize) -> Result<Declared>;
+    fn settings(&self) -> Result<crate::settings::Values> {
+        crate::settings::load(|at| self.setting(at)).map_err(|error| match error {
+            Error::PlanError(reason) => self.damaged(&reason),
+            other => other,
+        })
+    }
     fn valid(&self) -> Result<()> {
         Ok(())
     }

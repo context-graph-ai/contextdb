@@ -1161,6 +1161,7 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     use crate::settings::Setting::{CompactionStart, MaintenancePollInterval};
     for (setting, bad) in [
         (CompactionStart, f64::NAN.to_bits()),
+        (CompactionStart, crate::settings::CompactionStop.default()),
         (MaintenancePollInterval, 0),
     ] {
         let slot = super::disk::setting_key(setting as usize);
@@ -1285,6 +1286,8 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     });
     let db = crate::Database::open(&folder).unwrap();
     assert_damage(&folder, db.transaction().map(drop));
+    let insert = db.execute("INSERT INTO absent VALUES (1)", &crate::params! {});
+    assert_damage(&folder, insert);
     drop(db);
     assert_damage(&folder, try_commit(&folder, |_| Ok(())));
     tamper(&folder, NUMBERS, |t| drop(t.insert(0, u64::MAX).unwrap()));
@@ -1843,6 +1846,22 @@ fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record_bytes() {
     // A key: the EVENT tag, the commit's number and the index, both big-endian.
     let key = super::events::key(EventId::new(TxId(5), 2)).0;
     assert_eq!(key, [13, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2]);
+    let rejected = |key: &[u8], value: &[u8]| super::read_record(key, value).is_none();
+    let last = EventId::new(TxId(5), u32::MAX - 1);
+    assert_eq!(last.following(), EventId::new(TxId(6), 0));
+    let mut position = [0; 42];
+    position[20] = 2; // missed_before is present.
+    for (field, at) in [("next", 8), ("missed_before", 37)] {
+        let mut bytes = position;
+        bytes[at..at + 4].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        assert!(!rejected(b"\x0ePs", &bytes), "valid {field}");
+        bytes[at] = 0xFF;
+        assert!(rejected(b"\x0ePs", &bytes), "reserved {field}");
+    }
+    let mut pending = *b"\x0eQ\0\0\0\x01s\0\0\0\0\0\0\0\x01\xff\xff\xff\xfer";
+    assert!(!rejected(&pending, &[0; 9]));
+    pending[18] = 0xFF;
+    assert!(rejected(&pending, &[0; 9]), "pending event index");
     // A summary: form, type, at and who made it, here the id an agent was given: its tag, the
     // issuer and the name; then the rows, the table count and each name.
     let names = ["t".to_owned()];

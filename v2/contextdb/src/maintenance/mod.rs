@@ -324,7 +324,7 @@ pub(crate) fn compact(
     report: &mut MaintenanceReport,
 ) -> Result<bool> {
     let (view, _) = open.newest()?;
-    let settings = crate::settings::load(|at| view.setting(at))?;
+    let settings = view.settings()?;
     let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);

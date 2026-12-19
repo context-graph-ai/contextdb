@@ -49,8 +49,11 @@ impl EventId {
         self.index
     }
 
-    /// Where a walk goes on after a saved event. The final index is reserved for this cursor.
+    /// A persisted sink cursor cannot use the reserved index at the end of a commit.
     pub(crate) const fn following(self) -> Self {
+        if self.index == u32::MAX - 1 && self.commit.0 < u64::MAX {
+            return Self::new(TxId(self.commit.0 + 1), 0);
+        }
         Self::new(self.commit, self.index + 1)
     }
 }

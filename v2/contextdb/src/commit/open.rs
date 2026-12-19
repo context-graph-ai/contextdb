@@ -75,13 +75,7 @@ impl Open {
 
     pub(crate) fn transaction_stage(&self, reader: &query::Reader) -> Result<turn::Draft> {
         let mut staged = self.begin()?;
-        staged.number = self.number();
-        if staged.number.0 == u64::MAX {
-            return Err(staged
-                .changes
-                .base()
-                .damaged("the store has exhausted its transaction numbers"));
-        }
+        staged.number = self.execution_number(staged.changes.base())?;
         staged.source = CommitSource::User;
         staged.reader = reader.clone();
         Ok(turn::Draft(
@@ -91,11 +85,13 @@ impl Open {
         ))
     }
 
-    /// The next transaction's number, or MAX when numbering is exhausted. MAX cannot commit.
-    pub(crate) fn number(&self) -> TxId {
+    pub(super) fn execution_number(&self, view: &View) -> Result<TxId> {
         let mut last = locked(&self.numbered);
-        *last = last.saturating_add(1);
-        TxId(*last)
+        if *last >= u64::MAX - 1 {
+            return Err(view.damaged("the store has exhausted its transaction numbers"));
+        }
+        *last += 1;
+        Ok(TxId(*last))
     }
 
     /// Runs one planned statement inside a transaction. A refusal may leave part of the
@@ -466,7 +462,7 @@ impl Open {
         // The value is refused before anything commits: the drain below may delete saved events.
         let memory_limit = {
             let current = self.newest()?.0;
-            crate::settings::check(at, n, &crate::settings::load(|at| current.setting(at))?)?;
+            crate::settings::check(at, n, &current.settings()?)?;
             match at == MemoryLimit {
                 true => {
                     let next = memory_ceiling(n, || current.file_bytes())?;

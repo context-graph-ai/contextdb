@@ -188,12 +188,13 @@ fn pending_id<'k>(sink: &'k str, key: &'k [u8]) -> Option<PendingId<'k>> {
     let rest = key.get(pending_prefix(sink).len()..)?;
     let (commit, rest) = rest.split_first_chunk::<8>()?;
     let (index, route) = rest.split_first_chunk::<4>()?;
-    let event = EventId::new(
-        TxId(u64::from_be_bytes(*commit)),
-        u32::from_be_bytes(*index),
-    );
+    let index = u32::from_be_bytes(*index);
     let route = std::str::from_utf8(route).ok()?;
-    Some(PendingId { sink, event, route })
+    (index < u32::MAX).then_some(PendingId {
+        sink,
+        event: EventId::new(TxId(u64::from_be_bytes(*commit)), index),
+        route,
+    })
 }
 
 fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
@@ -201,7 +202,7 @@ fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
     let at = |from: usize| u64::from_le_bytes(bytes[from..from + 8].try_into().unwrap());
     let index = |from: usize| u32::from_le_bytes(bytes[from..from + 4].try_into().unwrap());
     let flags = bytes[20];
-    if flags > 7 {
+    if flags > 7 || index(8) == u32::MAX || (flags & 2 != 0 && index(37) == u32::MAX) {
         return None;
     }
     let failure = match flags & 4 {
