@@ -1,8 +1,5 @@
-# A similarity search: ORDER BY the cosine distance (`<=>`) from a VECTOR column to a vector, with
-# a LIMIT. The nearest rows come first, and rows at one distance come in primary-key order.
-# From [1, 0, 0, 0]: rows 1 and 2 point the same way (distance 0), row 5 lies between, rows 3 and
-# 7 are at a right angle (1), row 8 is all zeros (1, by rule), row 4 points the opposite way (2)
-# and row 6 has no vector. The rows are written out of key order.
+# Cosine search sorts by distance and then primary key, even when inserts arrive out of order.
+# From [1, 0, 0, 0], rows 1 and 2 have distance 0, row 5 is between, rows 3, 7 and 8 have 1, and row 4 has 2.
 
 CREATE TABLE points (id INTEGER PRIMARY KEY, tag TEXT, v VECTOR(4));
 INSERT INTO points (id, tag, v)
@@ -39,8 +36,7 @@ id  (read 6, compared 10)
 2
 5
 
-# The distance is the same expression in the select list, under the name the statement gives it:
-# a REAL, lower for a nearer row. ORDER BY takes that name or the expression, with ASC or without.
+# Sort by the REAL distance expression or its alias.
 SELECT id, v <=> '[1,0,0,0]' AS distance FROM points ORDER BY distance LIMIT 7;
 ----
 id | distance  (read 14, compared 7)
@@ -87,8 +83,7 @@ id | ?column?  (read 4, compared 9)
 1 | 0.0
 2 | 0.0
 
-# A search returns the columns the statement asks for and nothing more: no distance from
-# SELECT * and none from a list that does not write one.
+# SELECT * includes only the table's columns.
 SELECT * FROM points ORDER BY v <=> '[1,0,0,0]' LIMIT 2;
 ----
 id | tag | v  (read 4, compared 9)
@@ -101,8 +96,7 @@ id | tag  (read 4, compared 9)
 1 | red
 2 | red
 
-# Every row with a vector is at distance 1 from this one, so the answer is in key order. The
-# distance from or to a vector of all zeros is 1 as well.
+# All distances tie at 1, including distances to or from a zero vector.
 SELECT id, v <=> [0.0, 0.0, 0.0, 1.0] AS distance FROM points ORDER BY distance LIMIT 4;
 ----
 id | distance  (read 11, compared 14)
@@ -117,8 +111,7 @@ id | distance  (read 9, compared 14)
 1 | 1.0
 2 | 1.0
 
-# A row with no vector is never returned, so a LIMIT above the table gives the seven rows that
-# have one. LIMIT 0 gives none.
+# A large LIMIT gives every row with a vector. LIMIT 0 gives none.
 SELECT id FROM points ORDER BY v <=> '[1,0,0,0]' LIMIT 100;
 ----
 id  (read 14, compared 7)
@@ -134,8 +127,7 @@ SELECT id FROM points ORDER BY v <=> '[1,0,0,0]' LIMIT 0;
 ----
 id  (read 0, compared 0)
 
-# WHERE is applied first: the nearest of the rows it passes, not the rows it passes among the
-# nearest. The two nearest rows of the table are red.
+# WHERE selects the candidates before LIMIT. The two nearest rows overall are red.
 SELECT id, v <=> '[1,0,0,0]' AS distance FROM points WHERE tag = 'blue' ORDER BY distance LIMIT 2;
 ----
 id | distance  (read 8, compared 9)
@@ -152,8 +144,7 @@ SELECT id FROM points WHERE tag = 'green' ORDER BY v <=> '[1,0,0,0]' LIMIT 5;
 ----
 id  (read 7, compared 7)
 
-# Two VECTOR columns of one table, each of its own dimension, are searched each by its own name.
-# Row 4 has a vector in one of them only.
+# Each VECTOR column is searched by name. Row 4 has only a vision vector.
 CREATE TABLE media (id INTEGER PRIMARY KEY, vector_text VECTOR(2), vector_vision VECTOR(3) WITH (quantization = 'SQ8'));
 INSERT INTO media (id, vector_text, vector_vision)
 VALUES (1, [1.0, 0.0], [0.0, 0.0, 1.0]),
@@ -184,13 +175,8 @@ media | vector_text | 2 | F32 | 3 | * | * | * | * | * | * | * | * | * | * | * | 
 media | vector_vision | 3 | SQ8 | 4 | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | *
 points | v | 4 | F32 | 7 | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | * | *
 
-# A table may leave the rows in some states out of every search: `PROPAGATE ON STATE x EXCLUDE
-# VECTOR`. Such a row stays a row, and a plain SELECT still returns it; a similarity search does
-# not. A row moved into an excluded state by an UPDATE, or by propagation from the row it
-# references, is out of the next search, EXACT or INDEXED, and out of what SHOW counts; moved
-# back to a state the table does not exclude, it is found again. From [1, 0] the order is 1, 2,
-# 5, 3, 4: the rows left out are the nearest, so a search that cut its list before leaving
-# them out would come back short.
+# EXCLUDE VECTOR leaves rows visible to SELECT and omits them from EXACT, INDEXED and SHOW.
+# UPDATE or propagation can exclude the nearest rows before LIMIT. Reverting state restores them.
 CREATE TABLE sources (id INTEGER PRIMARY KEY, status TEXT NOT NULL)
 STATE MACHINE (status: active -> [archived]);
 CREATE TABLE claims (
@@ -281,8 +267,15 @@ SELECT id FROM decisions ORDER BY v <=> [1.0, 0.0] LIMIT 10;
 id  (read 2, compared 1)
 00000000-0000-0000-0000-000000000003
 
-# A distance is a value of the row: <=> stands wherever an expression may. No LIMIT orders every
-# row with a vector (row 6 has none and is in no answer):
+SELECT [1e39, 1.0] <=> [1.0, 0.0];
+----
+error: ParseError | parse error: a vector component is out of range
+
+SELECT [0.0, 0.0] <=> '[NaN, 1]';
+----
+error: PlanError | plan error: <=> needs finite vector components
+
+# A distance is a row value. Without LIMIT, every row with a vector is sorted.
 SELECT id FROM points WHERE id > 3 ORDER BY v <=> '[1,0,0,0]';
 ----
 id  (read 5, compared 0)
@@ -291,8 +284,7 @@ id  (read 5, compared 0)
 8
 4
 
-# in a WHERE beside a search; in the select list; farthest first; with a second sort key at one
-# distance (rows 1 and 2 are both 0); between two columns.
+# Distances can filter, project, sort in reverse, break ties and compare two columns.
 SELECT id FROM points WHERE v <=> '[1,0,0,0]' < 1.5 ORDER BY v <=> '[1,0,0,0]' LIMIT 4;
 ----
 id  (read 10, compared 13)

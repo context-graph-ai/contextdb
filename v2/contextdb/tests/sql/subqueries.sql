@@ -16,13 +16,11 @@ SELECT name FROM items WHERE id NOT IN (SELECT item_id FROM tags) ORDER BY id;
 name  (read 6, compared 0)
 c
 
-# The SELECT after IN gives one column.
 SELECT name FROM items WHERE id IN (SELECT item_id, label FROM tags);
 ----
 error: PlanError
 
-# A SELECT in parentheses that gives one row of one column is that value, wherever a value may
-# stand; one that gives no row is NULL.
+# A scalar SELECT gives one value, or NULL when no row matches.
 SELECT name FROM items WHERE id = (SELECT MAX(item_id) FROM tags);
 ----
 name  (read 4, compared 0)
@@ -37,7 +35,6 @@ SELECT name FROM items WHERE id = (SELECT item_id FROM tags WHERE label = 'none'
 ----
 name  (read 6, compared 0)
 
-# More than one row or column is not one value.
 SELECT name FROM items WHERE id = (SELECT item_id FROM tags);
 ----
 error: PlanError
@@ -55,8 +52,7 @@ SELECT name FROM items WHERE EXISTS (SELECT id FROM tags);
 ----
 error: SubqueryNotSupported
 
-# A SELECT as a value has that value wherever the expression is worked out: beside an aggregate,
-# in HAVING, and beside a window function.
+# A scalar SELECT works beside an aggregate, in HAVING and beside a window.
 SELECT COUNT(*) AS n, (SELECT 10) AS k FROM items;
 ----
 n | k  (read 0, compared 0)
@@ -83,10 +79,15 @@ label | row_number  (read 4, compared 0)
 x | 1
 x | 2
 
-# A subquery in FROM is a table of the statement under its alias, as Postgres reads it: its
-# columns are the names its SELECT gives, a column it does not give is missing, and its own
-# filter reads its own rows (the 2 items of id <= 2). Joined to a table, each of its rows reaches
-# the table by key, as a WITH does: the 3 tags and the 2 items they name.
+# The ORDER BY alias uses the subquery's REAL type too, rounding two keys to one value.
+SELECT id, COALESCE(9007199254740994 - id, (SELECT 0.5)) AS k FROM items ORDER BY k, id;
+----
+id | k  (read 3, compared 0)
+3 | 9007199254740991.0
+1 | 9007199254740992.0
+2 | 9007199254740992.0
+
+# A derived table supplies its own columns and filters, and joins by key.
 SELECT x.label FROM (SELECT id, name AS label FROM items WHERE id <= 2) AS x ORDER BY x.id DESC;
 ----
 label  (read 2, compared 0)

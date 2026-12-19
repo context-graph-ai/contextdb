@@ -1,7 +1,4 @@
-//! A SELECT that reads more than one relation of its own: its WITH names, then the values of
-//! the SELECTs written inside its expressions, each worked out once before its first row, and
-//! then the statement itself over them. What such a statement borrows lives while its rows
-//! are read, so it is bound once when it is planned and put together when it is run.
+//! Binds and runs WITH queries and subqueries before reading the SELECT that uses them.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -47,7 +44,7 @@ impl<'a> Whole<'a> {
     /// SELECT inside it, which needs nothing put together.
     pub(super) fn of(select: &'a SelectPlan, given: &'a Given<'a>) -> Option<Whole<'a>> {
         let alone = select.with.is_empty() && select.union.is_empty() && select.joins.is_empty();
-        (!alone || !subqueries(select).is_empty()).then_some(Whole {
+        (!alone || !subqueries(select, |_, _| {}).is_empty()).then_some(Whole {
             select,
             given,
             depth: 0,
@@ -135,10 +132,8 @@ impl<'a> Named<'a> {
     }
 }
 
-/// Puts `select` together from its WITH name at `at` on and hands it to `then`: each name in
-/// written order, the SELECTs of its UNION, the values of its subqueries and its own source
-/// over them; what names and values hold goes back when `then` is done. `depth` statements and
-/// joins hold it; one more for it and each of its joins past the limit of nesting is refused.
+/// Binds the remaining WITH names, UNION arms and subqueries and lends their source to `then`.
+/// The nesting limit counts enclosing statements and joins.
 pub(super) fn frame<R>(
     select: &SelectPlan,
     at: usize,
@@ -207,7 +202,14 @@ pub(super) fn frame<R>(
     }
 
     let outer: Vec<_> = relations(select).collect();
-    let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
+    let mut aliases = Vec::new();
+    let found = subqueries(select, |copy, original| aliases.push((copy, original)));
+    let values = values(&found, &outer, depth, given, pass, false)?;
+    for (copy, original) in aliases {
+        if let Some(kind) = original.gives.0.get() {
+            let _ = copy.gives.0.set(*kind);
+        }
+    }
     let taken = pass.lease.bytes() - start;
     let given = Given {
         ctx: given.ctx.over(&values),
@@ -237,8 +239,7 @@ pub(super) fn frame<R>(
     framed
 }
 
-/// Works out each SELECT of `found`, written inside a statement whose relations FROM names
-/// `outer`, `depth` statements deep: its values, under the place its text begins.
+/// Evaluates the subqueries of `outer` at `depth`, keeping their values by source position.
 pub(super) fn values(
     found: &[(&Select, Purpose)],
     outer: &[&String],
@@ -341,7 +342,7 @@ pub(super) fn count_names(plan: &Plan) -> Vec<&String> {
         for inner in with.chain(select.union.iter().map(|(_, inner)| inner)) {
             of(inner, names);
         }
-        for (inner, _) in subqueries(select) {
+        for (inner, _) in subqueries(select, |_, _| {}) {
             of(inner, names);
         }
     }
@@ -456,19 +457,18 @@ fn select_tables(
     {
         found.insert(rank.policy.table.clone());
     }
-    for inner in select
-        .union
-        .iter()
-        .map(|(_, inner)| inner)
-        .chain(subqueries(select).into_iter().map(|(inner, _)| inner))
-    {
+    let arms = select.union.iter().map(|(_, inner)| inner);
+    let expressions = subqueries(select, |_, _| {});
+    for inner in arms.chain(expressions.into_iter().map(|(inner, _)| inner)) {
         select_tables(inner, &scope, catalog, allowed, found);
     }
 }
 
-/// The SELECTs written inside the expressions of `select` itself, each once, with whether it
-/// stands for one value and not for the list after IN.
-fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
+/// The SELECTs inside expressions, each once. ORDER BY aliases can copy the same occurrence.
+fn subqueries<'s>(
+    select: &'s SelectPlan,
+    mut alias: impl FnMut(&'s Select, &'s Select),
+) -> Vec<(&'s Select, Purpose)> {
     let mut found = Vec::new();
     let columns = select.columns.iter().map(|column| &column.expr);
     let joins = select.joins.iter().filter_map(|join| join.on.as_ref());
@@ -478,28 +478,33 @@ fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
         .from
         .iter()
         .chain(select.joins.iter().map(|join| &join.item));
-    let patterns = patterns
-        .filter_map(|item| match item {
-            FromItem::Graph(pattern) => Some(pattern),
-            FromItem::Table { .. } => None,
-        })
-        .flat_map(|pattern| {
+    columns
+        .chain(joins)
+        .chain(rest)
+        .chain(order)
+        .for_each(|expr| gather(expr, &mut found));
+    let held = found.len();
+    for item in patterns {
+        if let FromItem::Graph(pattern) = item {
+            let columns = pattern.columns.iter().map(|column| &column.expr);
             pattern
                 .filter
                 .iter()
-                .chain(pattern.columns.iter().map(|column| &column.expr))
-        });
-    for expr in columns.chain(joins).chain(rest).chain(order) {
-        gather(expr, &mut found);
+                .chain(columns)
+                .for_each(|expr| gather(expr, &mut found));
+        }
     }
-    let held = found.len();
-    patterns.for_each(|expr| gather(expr, &mut found));
-    found[held..]
-        .iter_mut()
-        .filter(|(_, purpose)| *purpose == Purpose::Membership)
-        .for_each(|(_, purpose)| *purpose = Purpose::Held);
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|(query, _)| seen.insert(query.at.0));
+    for (_, purpose) in &mut found[held..] {
+        if *purpose == Purpose::Membership {
+            *purpose = Purpose::Held;
+        }
+    }
+    let mut seen = HashMap::new();
+    found.retain(|&(query, _)| {
+        seen.insert(query.at.0, query)
+            .map(|previous| alias(query, previous))
+            .is_none()
+    });
     found
 }
 
@@ -515,8 +520,7 @@ pub(super) fn gather<'s>(expr: &'s Expr, found: &mut Vec<(&'s Select, Purpose)>)
     }
 }
 
-/// How many FROM items and joins name `name` in the WITH SELECTs of `select` from `from` on, in
-/// `select` itself, and in the SELECTs of its UNION and inside its expressions, at any depth.
+/// How often a WITH name is read by this SELECT and its remaining queries.
 fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
     let items = select
         .from
@@ -526,7 +530,8 @@ fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
         items.filter(|item| matches!(item, FromItem::Table { name: read, .. } if read == name));
     let with = select.with.iter().skip(from).map(|(_, select)| select);
     let inner = with.chain(select.union.iter().map(|(_, select)| select));
-    let inner = inner.chain(subqueries(select).into_iter().map(|(select, _)| select));
+    let expressions = subqueries(select, |_, _| {});
+    let inner = inner.chain(expressions.into_iter().map(|(select, _)| select));
     own.count() + inner.map(|select| reads(select, 0, name)).sum::<usize>()
 }
 

@@ -409,7 +409,8 @@ fn indexes(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     for (table, column) in columns(from.catalog, None, from.allowed)? {
         let parts = vector::partitions(read, column, table.dimension(column), 0, None, held)?;
-        push(index_row(table, column, &parts, from.wait))?;
+        let row = index_row(table, column, &parts, from.wait);
+        push(row.ok_or_else(|| read.damaged("vector index totals overflow"))?)?;
     }
     Ok(())
 }
@@ -568,6 +569,7 @@ fn key_object(column: &VectorColumn, tuple: &Key) -> String {
                 Value::Bool(value) => json!(value),
                 Value::Int64(value) | Value::Timestamp(value) => json!(value),
                 Value::Float64(value) => json!(value),
+                Value::TxId(value) => json!(value.get()),
                 Value::Text(value) => json!(value),
                 Value::Uuid(value) => json!(value.to_string()),
                 _ => serde_json::Value::Null,
@@ -578,8 +580,13 @@ fn key_object(column: &VectorColumn, tuple: &Key) -> String {
 }
 
 /// The row of `SHOW VECTOR_INDEXES` for one column, from all its partitions.
-fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected], wait: &str) -> Vec<Value> {
-    let sum = |of: fn(&Inspected) -> u64| parts.iter().map(of).sum::<u64>();
+fn index_row(
+    table: &Table,
+    column: &VectorColumn,
+    parts: &[Inspected],
+    wait: &str,
+) -> Option<Vec<Value>> {
+    let sum = |of: fn(&Inspected) -> u64| parts.iter().map(of).try_fold(0_u64, u64::checked_add);
     let count = |of: fn(&Inspected) -> bool| parts.iter().filter(|part| of(part)).count() as u64;
     let optional = |number: Option<u64>| number.map_or(Value::Null, whole);
     let percent = |number: Option<u8>| optional(number.map(u64::from));
@@ -591,10 +598,10 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected], wait: &s
     let in_force = column.compaction();
     let state = parts.iter().map(|part| part.state).max();
     let state = state.unwrap_or(State::Idle);
-    let (slot_bytes, index_bytes) = (sum(|part| part.slot_bytes), sum(|part| part.index_bytes));
-    let (total, done) = (sum(|part| part.total), sum(|part| part.done));
+    let (slot_bytes, index_bytes) = (sum(|part| part.slot_bytes)?, sum(|part| part.index_bytes)?);
+    let (total, done) = (sum(|part| part.total)?, sum(|part| part.done)?);
     let unavailable = count(|part| !part.usable);
-    vec![
+    Some(vec![
         text(&table.name),
         text(&column.column),
         whole(table.dimension(column) as u64),
@@ -602,8 +609,8 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected], wait: &s
             Quantization::F32 => "F32",
             Quantization::Sq8 => "SQ8",
         }),
-        whole(sum(|part| part.live)),
-        whole(slot_bytes + index_bytes),
+        whole(sum(|part| part.live)?),
+        whole(slot_bytes.checked_add(index_bytes)?),
         text(&key_columns(column)),
         optional(column.limit().map(u64::from)),
         whole(count(|part| part.live > 0)),
@@ -617,8 +624,8 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected], wait: &s
         text(in_force.map_or("NONE", |_| "PERCENT")),
         percent(in_force.map(|(change, _)| change)),
         percent(in_force.map(|(_, tombstone)| tombstone)),
-        whole(sum(|part| part.pending)),
-        whole(sum(|part| part.stale)),
+        whole(sum(|part| part.pending)?),
+        whole(sum(|part| part.stale)?),
         whole(slot_bytes),
         whole(index_bytes),
         Value::Bool(unavailable == 0),
@@ -630,7 +637,7 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected], wait: &s
         whole(count(|part| part.state >= State::Stalled)),
         text("fan_out"),
         text(recovery(state, wait)),
-    ]
+    ])
 }
 
 /// The row of `SHOW VECTOR_PARTITIONS` for one partition of a column.

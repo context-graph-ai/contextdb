@@ -725,7 +725,7 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
     type Case<'a> = (&'a str, fn(i64, i64) -> bool, usize, bool, u64);
     // The filter, the rows it passes by id and tag, the rows asked for, whether every mode
     // answers it whole, and the entries its path reaches where the rows read are bounded by them.
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("tag < 45", |_, tag| tag < 45, 10, false, 0),
         (
             "tag = 7 AND id <= 600",
@@ -750,6 +750,7 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
         ),
         ("", |_, _| true, 5000, true, 0),
         ("tag = 99", |_, _| false, 10, true, 0),
+        ("tag = 7", |_, tag| tag == 7, isize::MAX as usize, true, 0),
         ("id = 102", |id, _| id == 102, 10, true, 0),
         (far, |_, tag| tag < 20 && tag % 2 == 0, 10, false, 400),
         (&one, |id, _| id == 102, 10, true, 400),
@@ -799,9 +800,8 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
                     plan.contains("filter_route: walk"),
                     "{what}: INDEXED keeps to the walk:\n{plan}"
                 );
-                let ranked = filter != Some("id = 102") || evaluations > groups as u64;
                 assert!(
-                    ranked,
+                    filter != Some("id = 102") || evaluations > groups as u64,
                     "{what}: one passing row is found through the ranked centres"
                 );
             }

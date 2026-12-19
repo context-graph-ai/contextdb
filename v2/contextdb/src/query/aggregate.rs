@@ -9,7 +9,7 @@ use std::ops::Bound;
 use super::bind::{bind, kind};
 use super::counts::{names, undeclared, used};
 use super::expression::{
-    Arithmetic, EvalContext, Scope, arithmetic, compare, eval, most_bytes, reads,
+    Arithmetic, EvalContext, Scope, arithmetic, compare, eval, mark, most_bytes,
 };
 use super::filter::{self, Columns};
 use super::held::Keyed;
@@ -26,15 +26,12 @@ use crate::store::{self, CountId, Read};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Error, Result, SortDirection, Value};
 
-/// How a grouped statement is answered: what its rows are grouped by, the aggregates it
-/// writes, and its HAVING, ORDER BY and select list written over a row of one group, which
-/// holds the grouping values and then the answer of each aggregate.
+/// A grouped statement's keys, aggregates and expressions over the resulting rows.
 pub(super) struct Groups {
     keys: Vec<Expr>,
     /// For each grouping value, whether its groups leave greatest first.
     descending: Vec<bool>,
     calls: Vec<Call>,
-    /// The columns of a group's row. Each is found by its name; no type of theirs is read.
     columns: Vec<ColumnDef>,
     having: Option<Expr>,
     order: Vec<SortKey>,
@@ -58,20 +55,27 @@ enum Function {
 }
 
 impl Function {
-    /// The aggregate called `name`, from the one list of them the planner has.
-    fn named(name: &str) -> Option<Function> {
-        let mut names = AGGREGATES.iter();
-        let at = names.position(|known| known.eq_ignore_ascii_case(name))?;
-        let functions = [Self::Count, Self::Sum, Self::Min, Self::Max, Self::Avg];
-        Some(functions[at])
+    /// Whether `expr` calls one of the planner's aggregates.
+    fn of(expr: &Expr) -> Option<Function> {
+        let Expr::FunctionCall { name, .. } = expr else {
+            return None;
+        };
+        let at = AGGREGATES
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(name))?;
+        Some([Self::Count, Self::Sum, Self::Min, Self::Max, Self::Avg][at])
     }
 }
 
 /// A column that a stage makes for the stages above it, and the expression that reads it.
 pub(super) fn made(table: Option<&str>, name: &str) -> (ColumnDef, Expr) {
+    made_as(table, name, ColumnType::Integer)
+}
+
+fn made_as(table: Option<&str>, name: &str, column_type: ColumnType) -> (ColumnDef, Expr) {
     let column = ColumnDef {
         name: name.to_owned(),
-        column_type: ColumnType::Integer,
+        column_type,
         nullable: true,
         primary_key: false,
         unique: false,
@@ -85,13 +89,8 @@ pub(super) fn made(table: Option<&str>, name: &str) -> (ColumnDef, Expr) {
 }
 
 impl Groups {
-    /// The grouping of a SELECT that has GROUP BY, HAVING or an aggregate; `None` for any
-    /// other. Everything it names is bound against `scope`, the columns of the rows it reads,
-    /// and each column it reads is marked in `wanted`. An item that is neither a grouping
-    /// expression nor inside an aggregate is refused here, whatever rows there are.
-    ///
-    /// Groups leave in the order of their grouping values, each going up unless a count list
-    /// of `table` declares that column DESC, NULL last.
+    /// Binds a SELECT with GROUP BY, HAVING or aggregates, marking the columns it reads.
+    /// Groups leave in key order, descending where a count list declares DESC.
     pub(super) fn of(
         select: &SelectPlan,
         scope: &Scope,
@@ -109,7 +108,10 @@ impl Groups {
             list: select.columns.clone(),
         };
         for key in &groups.keys {
-            reads(key, scope, params, wanted)?;
+            let column_type = kind(key, scope, params)?.unwrap_or(ColumnType::Text);
+            mark(key, scope, wanted);
+            let name = groups.columns.len().to_string();
+            groups.columns.push(made_as(None, &name, column_type).0);
             let at = match key {
                 Expr::Column(column) => Some(scope.find(column)?.0),
                 _ => None,
@@ -129,9 +131,10 @@ impl Groups {
         // What stands outside every group is refused only once the statement is known to be
         // grouped: an aggregate may be written after it.
         let mut outside = None;
+        let given = (scope, params);
         let mut over = |expr: &mut Expr| {
-            let calls = &mut groups.calls;
-            over_group(expr, &written, calls, (scope, params), wanted, &mut outside)
+            let output = (&mut groups.calls, &mut groups.columns);
+            over_group(expr, &written, output, given, wanted, &mut outside)
         };
         groups.having.iter_mut().try_for_each(&mut over)?;
         let order = groups.order.iter_mut().map(|key| &mut key.expr);
@@ -151,8 +154,6 @@ impl Groups {
             typed(&mut expr);
             bind(&expr, scope, params)?;
         }
-        let width = groups.keys.len() + groups.calls.len();
-        groups.columns = (0..width).map(|at| made(None, &at.to_string()).0).collect();
         Ok(Some(groups))
     }
 
@@ -163,23 +164,17 @@ impl Groups {
         self.keys.is_empty() && every_row && !self.calls.is_empty()
     }
 
-    /// The kept count of `table` that holds one record for each group, when there is one and
-    /// its records are the answer: every aggregate is `COUNT(*)`, the grouping expressions are
-    /// the last columns of the count's list, and `filter` gives one value that is not NULL for
-    /// each column before them and says nothing else.
-    ///
-    /// `None` when the rows have to be read: for a reader that is not shown every row, for a
-    /// table the transaction has staged a row of, and for a list that declares a column DESC,
-    /// whose records do not give their values back.
-    pub(super) fn kept<'a>(
+    /// A kept count can supply grouping keys and COUNT(*) for a whole-store reader when the
+    /// filter pins its leading columns and the remaining columns are the grouping keys.
+    /// The count's keys must be ascending so their values can be read back.
+    pub(super) fn kept(
         &self,
         table: &Table,
         scope: &Scope,
         filter: Option<&Expr>,
         reader: &Reader,
         ctx: &EvalContext,
-        read: &'a dyn Read,
-    ) -> Result<Option<Kept<'a>>> {
+    ) -> Result<Option<Kept>> {
         let counted = self.calls.iter().all(|call| call.of.is_none());
         if self.keys.is_empty() || !counted || !reader.is_admin() {
             return Ok(None);
@@ -225,7 +220,6 @@ impl Groups {
             if let (Some(values), Some(places), true, true) = (values, places, ascending, pinned) {
                 say(&|| used(table, columns));
                 return Ok(Some(Kept {
-                    read,
                     count: count.id,
                     given: store::Key::from_values(&values, &[])?,
                     places: places.into_iter().map(|at| given_for + at).collect(),
@@ -239,8 +233,7 @@ impl Groups {
 }
 
 /// The records of a kept count that are the groups of a statement.
-pub(super) struct Kept<'a> {
-    read: &'a dyn Read,
+pub(super) struct Kept {
     count: CountId,
     /// What every record of these groups begins with: the values the filter gives.
     given: store::Key,
@@ -261,10 +254,7 @@ pub(super) fn spelled(expr: &Expr, scope: &Scope) -> String {
 /// Puts in place of each aggregate inside `expr` something of the type of its answer, so that
 /// what is written over the groups binds as any expression does.
 pub(super) fn typed(expr: &mut Expr) {
-    let function = match expr {
-        Expr::FunctionCall { name, .. } => Function::named(name),
-        _ => None,
-    };
+    let function = Function::of(expr);
     *expr = match (function, &mut *expr) {
         (Some(Function::Count), _) => Expr::Literal(Value::Int64(0)),
         (Some(Function::Avg), _) => Expr::Literal(Value::Float64(0.0)),
@@ -274,25 +264,22 @@ pub(super) fn typed(expr: &mut Expr) {
 }
 
 /// Writes `expr` over a group's row: a grouping expression becomes the column of its value,
-/// and an aggregate, which joins `calls`, the column of its answer. `AVG` is the sum of the
-/// values as REALs over the count of those that are not NULL. The refusal of the first thing
-/// that is neither, a column or a window, becomes `outside`.
+/// and an aggregate, which joins `calls`, the column of its answer. The refusal of a column or
+/// window outside a group becomes `outside`.
 fn over_group(
     expr: &mut Expr,
     keys: &[String],
-    calls: &mut Vec<Call>,
-    (scope, params): (&Scope, &HashMap<String, Value>),
+    (calls, columns): (&mut Vec<Call>, &mut Vec<ColumnDef>),
+    given: (&Scope, &HashMap<String, Value>),
     wanted: &mut [bool],
     outside: &mut Option<Error>,
 ) -> Result<()> {
+    let (scope, params) = given;
     if let Some(at) = keys.iter().position(|key| *key == spelled(expr, scope)) {
         *expr = made(None, &at.to_string()).1;
         return Ok(());
     }
-    let function = match expr {
-        Expr::FunctionCall { name, .. } => Function::named(name),
-        _ => None,
-    };
+    let function = Function::of(expr);
     let (function, name, args) = match (function, &mut *expr) {
         (Some(function), Expr::FunctionCall { name, args }) => (function, name, args),
         (_, Expr::Column(column)) => {
@@ -311,10 +298,9 @@ fn over_group(
             return Ok(());
         }
         (_, other) => {
-            let mut inner = inside_mut(other);
-            let given = (scope, params);
-            return inner
-                .try_for_each(|inner| over_group(inner, keys, calls, given, wanted, outside));
+            return inside_mut(other).try_for_each(|inner| {
+                over_group(inner, keys, (calls, columns), given, wanted, outside)
+            });
         }
     };
     let [of] = args.as_slice() else {
@@ -322,60 +308,57 @@ fn over_group(
     };
     let every_row =
         function == Function::Count && matches!(of, Expr::Column(column) if column.column == "*");
-    if !every_row {
-        reads(of, scope, params, wanted)?;
-    }
-    // A SUM over a column that does not hold numbers is refused whatever rows there are.
-    if let (Function::Sum | Function::Avg, Expr::Column(column)) = (function, of)
-        && !matches!(
-            scope.find(column)?.1,
-            ColumnType::Integer | ColumnType::Real
-        )
-    {
-        return Err(Error::PlanError(format!(
-            "{} needs numbers, and the column {} holds none",
-            name.to_uppercase(),
-            column.column
-        )));
-    }
-    if let Function::Min | Function::Max = function
-        && let Some(ColumnType::Vector(_)) = kind(of, scope, params)?
-    {
-        let refused = format!("function {}(vector) does not exist", name.to_lowercase());
-        return Err(Error::PlanError(refused));
-    }
-    let of = (!every_row).then(|| of.clone());
-    let mut call = |function, of| {
-        calls.push(Call { function, of });
-        made(None, &(keys.len() + calls.len() - 1).to_string()).1
+    let column_type = if every_row {
+        None
+    } else {
+        let kind = kind(of, scope, params)?;
+        mark(of, scope, wanted);
+        kind
     };
-    *expr = match function {
-        Function::Avg => {
-            let operator = |name: &str, args| Expr::FunctionCall {
-                name: name.to_owned(),
-                args,
-            };
-            let real = |of| operator("__mul", vec![of, Expr::Literal(Value::Float64(1.0))]);
-            let sum = call(Function::Sum, of.clone().map(real));
-            operator("__div", vec![sum, call(Function::Count, of)])
+    let column_type = match (function, of, column_type) {
+        (Function::Sum | Function::Avg, Expr::Column(column), kind)
+            if !matches!(kind, Some(ColumnType::Integer | ColumnType::Real)) =>
+        {
+            return Err(Error::PlanError(format!(
+                "{} needs numbers, and the column {} holds none",
+                name.to_uppercase(),
+                column.column
+            )));
         }
-        function => call(function, of),
+        (Function::Min | Function::Max, _, Some(ColumnType::Vector(_))) => {
+            return Err(Error::PlanError(format!(
+                "function {}(vector) does not exist",
+                name.to_lowercase()
+            )));
+        }
+        (Function::Count, _, _) => ColumnType::Integer,
+        (Function::Avg, _, _) => ColumnType::Real,
+        (_, _, kind) => kind.unwrap_or(ColumnType::Text),
+    };
+    let (column, read) = made_as(None, &columns.len().to_string(), column_type);
+    columns.push(column);
+    calls.push(Call {
+        function,
+        of: (!every_row).then(|| of.clone()),
+    });
+    *expr = match (function, of) {
+        (Function::Count | Function::Avg, _) => read,
+        (_, Expr::Literal(Value::Null)) => Expr::Literal(Value::Null),
+        _ => read,
     };
     Ok(())
 }
 
-/// The rows of a grouped statement: its input, whose columns are `scope`, taken into one entry
-/// for each group, then HAVING, ORDER BY and the select list over the groups. Reads every row
-/// of its input and holds the row it is taking in and, for each group, its grouping values and
-/// each aggregate's answer so far. With `counted`, the number of rows the input has, or `kept`,
-/// the count records that are its groups, the input is not read.
+/// HAVING, ORDER BY and projection read one entry per group. A stored total or kept
+/// count supplies those entries without reading the input rows.
 pub(super) struct Grouped<'a> {
     pub(super) input: Box<dyn Source + 'a>,
     pub(super) scope: Scope<'a>,
     pub(super) groups: Groups,
     pub(super) ctx: &'a EvalContext<'a>,
+    pub(super) read: &'a dyn Read,
     pub(super) counted: Option<u64>,
-    pub(super) kept: Option<Kept<'a>>,
+    pub(super) kept: Option<Kept>,
     /// How many rows can leave, as [`Sort`](super::sort::Sort) has it.
     pub(super) most: usize,
 }
@@ -386,10 +369,9 @@ impl Source for Grouped<'_> {
         let (scope, ctx) = (Scope::of("", &groups.columns), self.ctx);
         let mut rows: Box<dyn Source + '_> = Box::new(Entries(self));
         if let Some(filter) = &groups.having {
-            let scope = scope.clone();
             rows = Box::new(Filter {
                 input: rows,
-                scope,
+                scope: scope.clone(),
                 filter,
                 ctx,
             });
@@ -405,15 +387,9 @@ struct Entries<'s, 'a>(&'s Grouped<'a>);
 
 impl Source for Entries<'_, '_> {
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
-        let Grouped {
-            input,
-            scope,
-            groups,
-            ctx,
-            counted,
-            kept,
-            ..
-        } = self.0;
+        let grouped = self.0;
+        let (groups, scope) = (&grouped.groups, &grouped.scope);
+        let (ctx, read) = (grouped.ctx, grouped.read);
         // A group's entry: the grouping values as its first row had them, then for each
         // aggregate the rows that took part and the answer so far. What it holds before any
         // answer: its key and its entry, and their place.
@@ -433,36 +409,28 @@ impl Source for Entries<'_, '_> {
         let mut held = Keyed::new(lease, disk, (&groups.descending, "group"));
         let as_is = |_: &mut Vec<Value>, bytes, _: &mut Lease| Ok(bytes);
         let done = (|| {
-            if let Some(kept) = kept {
-                let damaged = || {
-                    kept.read
-                        .damaged("a kept count's record does not hold its values")
-                };
+            if let Some(kept) = &grouped.kept {
+                let damaged = || read.damaged("a kept count's record does not hold its values");
                 let end = kept.given.prefix_end();
                 let end = end.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
-                for record in kept
-                    .read
-                    .kept(kept.count, Bound::Included(&kept.given), end)?
-                {
+                for record in read.kept(kept.count, Bound::Included(&kept.given), end)? {
                     let (key, rows) = record?;
                     let values = key.values().ok_or_else(damaged)?;
-                    let places = kept.places.iter();
-                    let values: Option<Vec<Value>> =
-                        places.map(|at| values.get(*at).cloned()).collect();
-                    let key = Key(values.ok_or_else(damaged)?, &groups.descending, ());
-                    held.change(lease, key, fresh(rows as i64), as_is)?;
+                    let found: Option<Vec<_>> = kept
+                        .places
+                        .iter()
+                        .map(|&at| values.get(at).cloned())
+                        .collect();
+                    let key = Key(found.ok_or_else(damaged)?, &groups.descending, ());
+                    held.change(lease, key, fresh(sql_count(read, rows)?), as_is)?;
                 }
-            } else if counted.is_none() {
-                input.rows(lease, &mut |row, bytes, lease| {
-                    let keys = groups.keys.iter();
-                    let most = keys
-                        .map(|key| most_bytes(key, scope, &row, ctx))
-                        .sum::<u64>();
+            } else if grouped.counted.is_none() {
+                grouped.input.rows(lease, &mut |row, bytes, lease| {
+                    let estimate = |key| most_bytes(key, scope, &row, ctx);
+                    let most = groups.keys.iter().map(estimate).sum();
                     lease.grow(most)?;
-                    let keys = groups.keys.iter();
-                    let values = keys
-                        .map(|key| eval(key, scope, &row, ctx).map(std::borrow::Cow::into_owned))
-                        .collect::<Result<Vec<_>>>()?;
+                    let value = |key| Ok(eval(key, scope, &row, ctx)?.into_owned());
+                    let values = groups.keys.iter().map(value).collect::<Result<_>>()?;
                     let key = Key(values, &groups.descending, ());
                     held.change(lease, key, fresh(0), |entry, held, lease| {
                         let running = entry[width..].chunks_exact_mut(2);
@@ -482,17 +450,17 @@ impl Source for Entries<'_, '_> {
             // Without GROUP BY every row is in the one group, which is there with no row too.
             if groups.keys.is_empty() && held.len() == 0 {
                 let key = Key(Vec::new(), &[], ());
-                held.change(lease, key, fresh(counted.unwrap_or(0) as i64), as_is)?;
+                let rows = sql_count(read, grouped.counted.unwrap_or(0))?;
+                held.change(lease, key, fresh(rows), as_is)?;
             }
             Ok(())
         })();
         held.drain(done, lease, &mut |mut entry, bytes, lease| {
-            let mut running = entry.split_off(width).into_iter();
-            for call in &groups.calls {
-                let (seen, answer) = (running.next(), running.next());
-                let count = matches!(call.function, Function::Count);
-                entry.extend(if count { seen } else { answer });
+            for (at, call) in groups.calls.iter().enumerate() {
+                let answer = width + 2 * at + usize::from(call.function != Function::Count);
+                entry.swap(width + at, answer);
             }
+            entry.truncate(width + calls);
             each(entry, bytes, lease)
         })
     }
@@ -522,22 +490,47 @@ fn add(
         return Ok((0, 0));
     }
     *seen += 1;
-    let first = *so_far == Value::Null;
     let better = match call.function {
-        Function::Count | Function::Avg => None,
-        Function::Sum => {
-            let before = if first { &Value::Int64(0) } else { &*so_far };
-            Some(arithmetic(Arithmetic::Add, before, &value)?)
+        Function::Count => return Ok((0, 0)),
+        Function::Avg => {
+            let value = arithmetic(Arithmetic::Mul, &value, &Value::Float64(1.0))?;
+            match (&*so_far, value) {
+                (Value::Float64(mean), Value::Float64(value)) => {
+                    Value::Float64(average(*mean, value, *seen as f64))
+                }
+                (_, first) => first,
+            }
         }
-        Function::Min | Function::Max if first => Some(value),
-        Function::Min => (compare(&value, so_far) == Some(Ordering::Less)).then_some(value),
-        Function::Max => (compare(&value, so_far) == Some(Ordering::Greater)).then_some(value),
-    };
-    let Some(better) = better else {
-        return Ok((0, 0));
+        Function::Sum => {
+            let before = if *so_far == Value::Null {
+                &Value::Int64(0)
+            } else {
+                &*so_far
+            };
+            arithmetic(Arithmetic::Add, before, &value)?
+        }
+        Function::Min | Function::Max if *so_far == Value::Null => value,
+        Function::Min if compare(&value, so_far) == Some(Ordering::Less) => value,
+        Function::Max if compare(&value, so_far) == Some(Ordering::Greater) => value,
+        Function::Min | Function::Max => return Ok((0, 0)),
     };
     let (after, before) = (heap_bytes(&better), heap_bytes(so_far));
     lease.grow(after.saturating_sub(before))?;
     *so_far = better;
     Ok((after.saturating_sub(before), before.saturating_sub(after)))
+}
+
+fn average(mean: f64, value: f64, count: f64) -> f64 {
+    if !mean.is_finite() || !value.is_finite() {
+        mean + value
+    } else if mean.is_sign_positive() == value.is_sign_positive() {
+        mean + (value - mean) / count
+    } else {
+        // With opposite signs, subtracting first can overflow or lose the smaller difference.
+        (mean - mean / count) + value / count
+    }
+}
+
+fn sql_count(read: &dyn Read, rows: u64) -> Result<i64> {
+    i64::try_from(rows).map_err(|_| read.damaged("a row count exceeds the range of INTEGER"))
 }

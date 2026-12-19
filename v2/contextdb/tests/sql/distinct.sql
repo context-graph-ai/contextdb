@@ -11,7 +11,6 @@ a
 b
 NULL
 
-# Rows are the same when every column is, and two NULLs are the same here.
 SELECT DISTINCT ctx, conn FROM hits ORDER BY ctx, conn;
 ----
 ctx | conn  (read 6, compared 0)
@@ -20,25 +19,23 @@ a | y
 b | x
 NULL | NULL
 
-# LIMIT counts the rows that are left.
 SELECT DISTINCT conn FROM hits ORDER BY conn LIMIT 2;
 ----
 conn  (read 6, compared 0)
 x
 y
 
-# A vector column, and a number column with a NULL: each different value once, NULL one value.
 CREATE TABLE marks (id INTEGER PRIMARY KEY, v VECTOR(3), x INTEGER);
 INSERT INTO marks (id, v, x)
 VALUES (0, [1.0, 0.0, 0.0], 1), (1, [0.0, 1.0, 0.0], 2), (2, NULL, NULL),
-       (3, [1.0, 0.0, 0.0], 1), (4, [0.0, 1.0, 0.0], 2), (5, NULL, NULL);
+       (3, [1.0, -0.0, 0.0], 1), (4, [-0.0, 1.0, 0.0], 2), (5, NULL, NULL);
 
 SELECT DISTINCT v FROM marks;
 ----
 v  (read 6, compared 0)
-*
-*
-*
+[1.0, 0.0, 0.0]
+[0.0, 1.0, 0.0]
+NULL
 
 SELECT DISTINCT x FROM marks ORDER BY x;
 ----
@@ -47,7 +44,6 @@ x  (read 6, compared 0)
 2
 NULL
 
-# Vectors are values: equal ones group and partition together, and sort by their numbers.
 SELECT COUNT(*) AS n FROM marks GROUP BY v ORDER BY n;
 ----
 n  (read 6, compared 0)
@@ -78,14 +74,12 @@ SELECT DISTINCT x FROM marks ORDER BY id DESC;
 ----
 error: PlanError
 
-# Equal vectors are equal: = matches every row that holds them.
 SELECT id FROM marks WHERE v = [1.0, 0.0, 0.0] ORDER BY id;
 ----
 id  (read 6, compared 0)
 0
 3
 
-# A name the select list gives under a qualifier is that item: it may be sorted by.
 SELECT DISTINCT marks.x FROM marks ORDER BY x;
 ----
 x  (read 6, compared 0)
@@ -93,9 +87,20 @@ x  (read 6, compared 0)
 2
 NULL
 
-# The same SELECT written twice is one expression: it is in the select list, so it may be sorted by.
-# (Postgres matches the two by structure; not shown in its pages, believed from its source.)
+# Matching subqueries count as the same DISTINCT expression.
 SELECT DISTINCT (SELECT 1) AS k FROM marks ORDER BY (SELECT 1);
 ----
 k  (read 6, compared 0)
 1
+
+# A UUID and its text spelling are different sort keys. Three keys used to form a cycle.
+CREATE TABLE mixed (id INTEGER PRIMARY KEY, u UUID, t TEXT);
+INSERT INTO mixed VALUES (1, 'b0000000-0000-0000-0000-000000000000', NULL), (2, NULL, 'C0000000-0000-0000-0000-000000000000'),
+                         (3, NULL, 'a0000000-0000-0000-0000-000000000000'), (4, NULL, 'b0000000-0000-0000-0000-000000000000');
+SELECT DISTINCT COALESCE(u, t) AS k FROM mixed ORDER BY k;
+----
+k  (read 4, compared 0)
+C0000000-0000-0000-0000-000000000000
+a0000000-0000-0000-0000-000000000000
+b0000000-0000-0000-0000-000000000000
+b0000000-0000-0000-0000-000000000000

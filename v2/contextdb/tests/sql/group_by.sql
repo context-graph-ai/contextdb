@@ -1,21 +1,14 @@
-# GROUP BY: one row for each set of grouping values, in the order of those values, NULL last.
-# `plain` and `kept` hold the same rows; `kept` keeps the number of its rows for each ctx and
-# for each ctx and conn, and every statement gives the same answer over either.
+# GROUP BY returns one row per key, in key order with NULL last. Only `kept` maintains counts.
 
-CREATE TABLE plain (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, conn TEXT, bytes INTEGER);
-CREATE TABLE kept (
-  id INTEGER PRIMARY KEY,
-  ctx TEXT NOT NULL,
-  conn TEXT,
-  bytes INTEGER,
-  UNIQUE (ctx, conn, id)
-) MAINTAIN COUNT (ctx), (ctx, conn);
-INSERT INTO plain (id, ctx, conn, bytes)
-VALUES (1, 'a', 'x', 10), (2, 'a', 'y', 20), (3, 'a', 'x', 30), (4, 'b', 'x', 40),
+CREATE TABLE plain (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, conn TEXT, bytes INTEGER,
+                    j JSON DEFAULT '{"a":"p"}', r REAL DEFAULT 1.25);
+CREATE TABLE kept (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, conn TEXT, bytes INTEGER,
+                   UNIQUE (ctx, conn, id)) MAINTAIN COUNT (ctx), (ctx, conn);
+INSERT INTO plain (id, ctx, conn, bytes) VALUES
+       (1, 'a', 'x', 10), (2, 'a', 'y', 20), (3, 'a', 'x', 30), (4, 'b', 'x', 40),
        (5, 'b', NULL, NULL), (6, 'c', 'y', 60);
-INSERT INTO kept (id, ctx, conn, bytes)
-VALUES (1, 'a', 'x', 10), (2, 'a', 'y', 20), (3, 'a', 'x', 30), (4, 'b', 'x', 40),
-       (5, 'b', NULL, NULL), (6, 'c', 'y', 60);
+INSERT INTO kept VALUES (1, 'a', 'x', 10), (2, 'a', 'y', 20), (3, 'a', 'x', 30), (4, 'b', 'x', 40),
+                        (5, 'b', NULL, NULL), (6, 'c', 'y', 60);
 
 # A grouped COUNT(*) with and without a kept count: the same groups in the same order.
 SELECT ctx, COUNT(*) FROM plain GROUP BY ctx;
@@ -78,16 +71,16 @@ a | 3 | 60 | 10 | 30 | 20.0
 b | 1 | 40 | 40 | 40 | 40.0
 c | 1 | 60 | 60 | 60 | 60.0
 
-# Any expression groups.
-SELECT bytes / 30 AS thirds, COUNT(*) AS n FROM plain GROUP BY bytes / 30;
+# The grouping expression keeps its INTEGER, JSON and REAL types.
+SELECT bytes / 30 AS thirds, COUNT(*) AS n, COALESCE(1, j ->> 'a') AS k, COALESCE(1, r) AS promoted
+FROM plain GROUP BY bytes / 30, j, r;
 ----
-thirds | n  (read 6, compared 0)
-0 | 2
-1 | 2
-2 | 1
-NULL | 1
+thirds | n | k | promoted  (read 6, compared 0)
+0 | 2 | 1 | 1.0
+1 | 2 | 1 | 1.0
+2 | 1 | 1 | 1.0
+NULL | 1 | 1 | 1.0
 
-# HAVING keeps the groups it holds for.
 SELECT ctx, COUNT(*) AS n FROM plain GROUP BY ctx HAVING COUNT(*) > 1;
 ----
 ctx | n  (read 6, compared 0)
@@ -132,8 +125,7 @@ SELECT AVG(bytes) FROM plain WHERE id = 5;
 avg  (read 1, compared 0)
 NULL
 
-# A select item that is neither grouped nor an aggregate is refused when the statement is
-# planned.
+# An ungrouped column outside an aggregate is refused during planning.
 SELECT ctx, conn, COUNT(*) FROM plain GROUP BY ctx;
 ----
 error: PlanError
@@ -169,8 +161,7 @@ SELECT a, COUNT(*) AS n FROM pair GROUP BY a, a;
 a | n  (read 2, compared 0)
 x | 2
 
-# A grouping expression of unlike types keeps its values apart: the text 'never' is a group of
-# its own, not part of a timestamp's.
+# The text 'never' and the timestamp form separate groups.
 CREATE TABLE stamps (id INTEGER PRIMARY KEY, ts TIMESTAMP);
 INSERT INTO stamps (id, ts) VALUES (1, '2026-01-01T00:00:00Z'), (2, NULL), (3, NULL);
 SELECT COUNT(*) AS n FROM stamps GROUP BY COALESCE(ts, 'never') ORDER BY n;
@@ -192,13 +183,19 @@ SELECT COUNT(*) AS n FROM plain GROUP BY 1;
 ----
 error: PlanError
 
-# AVG is a REAL from its first value, so a sum past 64 bits is answered.
-CREATE TABLE big (id INTEGER PRIMARY KEY, x INTEGER);
-INSERT INTO big (id, x) VALUES (1, 5000000000000000000), (2, 5000000000000000000);
-SELECT AVG(x) FROM big;
+# AVG stays finite when a sum or a difference of the inputs would overflow.
+CREATE TABLE big (id INTEGER PRIMARY KEY, x INTEGER, r REAL, s REAL, a REAL, b REAL);
+INSERT INTO big VALUES (1, 5000000000000000000, 1e308, 1e308, 1e16, -9999999999999998.0),
+                       (2, 5000000000000000000, 1e308, -1e308, -9999999999999998.0, 1e16);
+SELECT AVG(x) AS whole, AVG(r) AS same, AVG(s) AS opposite, AVG(a), AVG(b) FROM big;
 ----
-avg  (read 2, compared 0)
-5e18
+whole | same | opposite | avg | avg  (read 2, compared 0)
+5e18 | 1e308 | 0.0 | 1.0 | 1.0
+
+SELECT COALESCE(MIN(NULL), 1, 0.5) / 2 AS promoted FROM big;
+----
+promoted  (read 2, compared 0)
+0.5
 
 # The same SELECT written twice in a grouped statement is one expression.
 SELECT bytes + (SELECT 1) AS y FROM plain WHERE id <= 2 GROUP BY bytes + (SELECT 1) ORDER BY y;
@@ -207,7 +204,6 @@ y  (read 2, compared 0)
 11
 21
 
-# An unaliased function is named after the function, and ORDER BY may use that name.
 SELECT ctx, COUNT(*) FROM plain GROUP BY ctx ORDER BY count DESC, ctx;
 ----
 ctx | count  (read 6, compared 0)

@@ -388,6 +388,8 @@ fn assert_refused_by_the_memory_limit(db: &Database, sql: &str) {
 
 #[test]
 fn distinct_holds_one_entry_for_each_different_value() {
+    use Value::{Float64, Int64, Text};
+
     // 384 rows of 64 KiB are 24 MiB in each store, under a limit of 16 MiB.
     const ROWS: i64 = 384;
     const LEN: usize = 64 << 10;
@@ -395,13 +397,13 @@ fn distinct_holds_one_entry_for_each_different_value() {
         padded(n % 10, LEN)
     });
     let found = support::rows(&few, "SELECT DISTINCT c FROM t");
-    let mut heads: Vec<String> = found
+    let mut heads: Vec<_> = found
         .iter()
         .map(|row| match row.as_slice() {
-            [Value::Text(text)] if text.len() == LEN => text[..6].to_owned(),
-            other => panic!(
-                "a row of {} values, not one text of {LEN} bytes",
-                other.len()
+            [Text(text)] if text.len() == LEN => &text[..6],
+            _ => panic!(
+                "a row of {} values, expected one {LEN}-byte text",
+                row.len()
             ),
         })
         .collect();
@@ -413,27 +415,29 @@ fn distinct_holds_one_entry_for_each_different_value() {
     let all = loaded("distinct-of-every-value", 16 * MIB, "c", ROWS, |n| {
         padded(n, LEN)
     });
-    // The whole answer is 24 MiB, handed back whole by `execute`.
     assert_refused_by_the_memory_limit(&all, "SELECT DISTINCT c FROM t");
-    // The offset skips rows of the answer; the entries the dedup holds go to disk, through a
-    // DISTINCT, a UNION, and a DISTINCT over groups.
+    // OFFSET skips the rows whose DISTINCT, UNION or groups spill.
     for sql in [
         "SELECT DISTINCT c FROM t OFFSET 383",
+        "SELECT c FROM t GROUP BY c ORDER BY COALESCE(AVG(id), 0) LIMIT 1 OFFSET 383",
         "SELECT c FROM t UNION SELECT c FROM t OFFSET 383",
         "SELECT DISTINCT MAX(c) AS c FROM t GROUP BY id OFFSET 383",
     ] {
         let last = support::rows(&all, sql);
+        let [row] = last.as_slice() else {
+            panic!("{sql}: expected one row")
+        };
         assert!(
-            matches!(&last[..], [row] if matches!(&row[..], [Value::Text(c)] if c.starts_with("000384"))),
+            matches!(row.as_slice(), [Text(c)] if c.starts_with("000384")),
             "{sql}"
         );
     }
-    // 384 groups of 64 KiB, each group's entry read back and written again for its second row.
+    // Each 64 KiB group is read back from disk for its second row.
     let grouped = "WITH twice AS (SELECT id, c FROM t UNION ALL SELECT id + 1000 AS id, c FROM t) \
-                   SELECT COUNT(*) AS n, MAX(id) AS last FROM twice GROUP BY c \
-                   ORDER BY last LIMIT 2";
-    let pairs = [1001, 1002].map(|last| vec![Value::Int64(2), Value::Int64(last)]);
-    assert_eq!(support::rows(&all, grouped), pairs);
+                   SELECT COUNT(*) AS n, MAX(id) AS last, COALESCE(1, AVG(id)), AVG(1e308) \
+                   FROM twice GROUP BY c ORDER BY last LIMIT 2";
+    let rows = [1001, 1002].map(|last| [Int64(2), Int64(last), Float64(1.0), Float64(1e308)]);
+    assert_eq!(support::rows(&all, grouped), rows);
     let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("distinct-of-every-value");
     assert!(
         support::listing(&work.join("work")).is_empty(),
@@ -930,8 +934,6 @@ fn an_in_subquery_preserves_order_and_distinct_across_ram_and_spill() {
         "INSERT INTO mixed (id, t, j) VALUES (42, 'match', NULL)",
     );
 
-    // DISTINCT COALESCE(t, v) holding text '[1]' then vector [1.0]: SQL treats them as equal,
-    // so DISTINCT keeps only text '[1]'. Probing text '[1.0]' against '[1]' is FALSE (NOT IN TRUE).
     support::run(
         &db,
         "CREATE TABLE tv (id INTEGER PRIMARY KEY, t TEXT, v VECTOR(1))",
@@ -952,28 +954,23 @@ fn an_in_subquery_preserves_order_and_distinct_across_ram_and_spill() {
             "SELECT 'match' NOT IN (SELECT COALESCE(t, j) FROM mixed ORDER BY id DESC)",
             Value::Bool(false),
         ),
-        (
-            "SELECT '[1.0]' IN (SELECT DISTINCT COALESCE(t, v) FROM tv)",
-            Value::Bool(false),
-        ),
-        (
-            "SELECT '[1.0]' NOT IN (SELECT DISTINCT COALESCE(t, v) FROM tv)",
-            Value::Bool(true),
-        ),
-        // Same DISTINCT COALESCE(t, v) combined with large padding rows so the IN list itself
-        // spills to work/ under the 16 MiB reader.
-        (
-            "SELECT '[1.0]' IN (SELECT DISTINCT COALESCE(t, v) FROM tv \
-             UNION ALL SELECT t FROM mixed WHERE id BETWEEN 2 AND 41)",
-            Value::Bool(false),
-        ),
-        (
-            "SELECT '[1.0]' NOT IN (SELECT DISTINCT COALESCE(t, v) FROM tv \
-             UNION ALL SELECT t FROM mixed WHERE id BETWEEN 2 AND 41)",
-            Value::Bool(true),
-        ),
     ];
-    for (sql, expected) in cases {
+    // DISTINCT retains the vector as well as the text. Only the vector matches '[1.0]'.
+    let distinct = "SELECT DISTINCT COALESCE(t, v) FROM tv";
+    let padded = format!("{distinct} UNION ALL SELECT t FROM mixed WHERE id BETWEEN 2 AND 41");
+    let probes = [distinct, &padded].map(|rows| {
+        [
+            format!("SELECT '[1.0]' IN ({rows})"),
+            format!("SELECT '[1.0]' NOT IN ({rows})"),
+        ]
+    });
+    let probes = probes.iter().flat_map(|[yes, no]| {
+        [
+            (yes.as_str(), Value::Bool(true)),
+            (no.as_str(), Value::Bool(false)),
+        ]
+    });
+    for (sql, expected) in cases.into_iter().chain(probes) {
         for reader in &readers {
             let direct = reader.execute(sql, &params! {}).unwrap().rows().to_vec();
             assert_eq!(direct, [[expected.clone()]], "direct: {sql}");

@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Write};
 
 use serde_json::{Number, Value as Json};
 
@@ -459,7 +458,13 @@ fn worked<'a>(
         Expr::Distance { left, right } => {
             match (numbers(&*value(left)?)?, numbers(&*value(right)?)?) {
                 (Some(left), Some(right)) if left.clone().count() == right.clone().count() => {
-                    Value::Float64(crate::vector::distance(left, right))
+                    let distance = crate::vector::distance(left, right);
+                    if !distance.is_finite() {
+                        return Err(Error::PlanError(
+                            "<=> needs finite vector components".to_owned(),
+                        ));
+                    }
+                    Value::Float64(distance)
                 }
                 (Some(_), Some(_)) => {
                     return Err(Error::PlanError(
@@ -598,8 +603,7 @@ pub(super) fn holds(expr: &Expr, is: fn(&Expr) -> bool) -> bool {
     is(expr) || inner.into_iter().any(|inner| holds(inner, is))
 }
 
-/// The numbers of a side of `<=>`: a vector, or a text that spells one, such as '[1, 0]'; `None`
-/// for NULL. Anything else is refused.
+/// A vector or its text spelling, with `None` for NULL.
 pub(super) fn numbers(value: &Value) -> Result<Option<impl Iterator<Item = f32> + Clone + '_>> {
     let (vector, text) = match value {
         Value::Null => return Ok(None),
@@ -837,17 +841,11 @@ fn truth(value: &Value) -> Option<bool> {
     }
 }
 
-/// How two values compare, or `None` when either is NULL or their types do not compare.
-///
-/// A REAL has one rule for `=`, ORDER BY and the bytes of a key: the two zeros are one value,
-/// and every NaN is one value, equal to itself and above positive infinity. A whole number
-/// compares with a REAL by exact value, and a UUID, a TIMESTAMP or a JSON value with the text that
-/// spells one; two JSON values compare as [`json`] says. Two vectors compare number by number,
-/// the shorter first when it is the other's beginning, as pgvector compares them; a vector
-/// compares with the text that spells one.
+/// SQL comparison, or `None` for NULL or incompatible values. Integers compare to REAL by
+/// exact value. REAL equates both zeros and all NaNs, with NaN above infinity. UUID, TIMESTAMP
+/// and VECTOR can compare with their text spelling. Vectors compare lexicographically.
 pub(super) fn compare(left: &Value, right: &Value) -> Option<Ordering> {
-    // Each pair of two types is written one way round; the other way round is its reverse.
-    ordered(left, right).or_else(|| Some(ordered(right, left)?.reverse()))
+    ordered(left, right).or_else(|| ordered(right, left).map(Ordering::reverse))
 }
 
 fn ordered(left: &Value, right: &Value) -> Option<Ordering> {
@@ -922,42 +920,32 @@ fn json(left: &Json, right: &Json) -> Ordering {
     }
 }
 
-/// How two values sort going up: as they compare, with NULL after every value. Going down is
-/// the reverse, which puts NULL first. Two values that do not compare are the same only when
-/// they are equal; any others are told apart by how each is written, so two different values
-/// never sort as one.
+/// The order of working keys, independent of SQL's cross-type conversions. Integers and reals
+/// share a numeric rank, and NULL sorts last.
 pub(crate) fn sort_order(left: &Value, right: &Value) -> Ordering {
-    match (left, right) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Greater,
-        (_, Value::Null) => Ordering::Less,
-        _ => compare(left, right).unwrap_or_else(|| match left == right {
-            true => Ordering::Equal,
-            false => spelling(left).cmp(spelling(right)),
-        }),
-    }
-}
-
-/// Full Debug spelling for vectors; other kinds differ within the bounded prefix.
-fn spelling(value: &Value) -> impl Iterator<Item = u8> + '_ {
-    let mut prefix = Cursor::new([0; 16]);
-    let _ = write!(prefix, "{value:?}");
-    let vector = match value {
-        Value::Vector(vector) => Some(vector),
-        _ => None,
+    let rank = |value: &Value| match value {
+        Value::Bool(_) => 1,
+        Value::Int64(_) | Value::Float64(_) => 2,
+        Value::Json(_) => 3,
+        Value::Text(_) => 4,
+        Value::Timestamp(_) => 5,
+        Value::TxId(_) => 6,
+        Value::Uuid(_) => 7,
+        Value::Vector(_) => 8,
+        Value::Null => 0xFE,
     };
-    let len = vector.map_or(prefix.position() as usize, |_| 8);
-    let tail = vector.into_iter().flat_map(|vector| {
-        vector
-            .iter()
-            .enumerate()
-            .flat_map(|(at, n)| {
-                let mut text = Cursor::new([0; 64]);
-                let _ = write!(text, "{}{n:?}", if at == 0 { "" } else { ", " });
-                let len = text.position() as usize;
-                text.into_inner().into_iter().take(len)
-            })
-            .chain([b']', b')'])
-    });
-    prefix.into_inner().into_iter().take(len).chain(tail)
+    rank(left)
+        .cmp(&rank(right))
+        .then_with(|| match (left, right) {
+            (Value::Vector(left), Value::Vector(right)) => {
+                // Like REAL keys, vectors equate both zeros and sort all NaNs together, last.
+                let canonical = |n: &f32| if n.is_nan() { f32::NAN } else { n + 0.0 };
+                left.iter()
+                    .zip(right)
+                    .map(|(l, r)| canonical(l).total_cmp(&canonical(r)))
+                    .find(|order| order.is_ne())
+                    .unwrap_or_else(|| left.len().cmp(&right.len()))
+            }
+            _ => compare(left, right).unwrap_or(Ordering::Equal),
+        })
 }

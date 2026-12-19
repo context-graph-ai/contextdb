@@ -160,6 +160,11 @@ impl Source for Search<'_> {
         let (rank, score) = (self.rank, [made(None, "vector_score").0]);
         let rank = rank.map(|at| Rank::of(table, at, &score, given, &mut looking, &mut its));
         let rank = rank.transpose()?;
+        let order = |a: &Value, b: &Value| match (a, b) {
+            (Value::Null, _) | (_, Value::Null) => sort_order(a, b),
+            _ if rank.is_some() => sort_order(b, a),
+            _ => sort_order(a, b),
+        };
         let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
         let asked = table::Source::new(table, filter, ctx, given.read, visible);
         let asked = asked.named(self.qualifier).counted(given.examined);
@@ -260,9 +265,9 @@ impl Source for Search<'_> {
             }
             let by = match &rank {
                 None => Value::Float64(distance),
-                Some(rank) => rank.order(row, distance, given, kept)?,
+                Some(rank) => rank.score(row, distance, given, kept)?,
             };
-            keep(best, (want, ties.get()), (by, key), kept)?;
+            keep(best, (want, ties.get()), (by, key), kept, order)?;
             Ok::<_, Error>(Some(distance))
         };
         // The countable paths read directly: the partitions decided so, and the walked ones
@@ -282,9 +287,11 @@ impl Source for Search<'_> {
                 let doubling = !matches!(how, (VectorSearchMode::Indexed, ..))
                     && !matches!(how, (VectorSearchMode::Exact, _, true))
                     && walked.iter().all(|decided| decided.path.is_some());
-                let crossed = walked.iter().map(|decided| decided.crossing).sum::<u64>();
+                let crossed = walked
+                    .iter()
+                    .fold(0_u64, |sum, d| sum.saturating_add(d.crossing));
                 let next = Cell::new(if doubling {
-                    2 * crossed.max(1)
+                    crossed.max(1).saturating_mul(2)
                 } else {
                     u64::MAX
                 });
@@ -293,9 +300,13 @@ impl Source for Search<'_> {
                 let mut distance_of = |key: &Key| -> Result<Option<f64>> {
                     read.set(read.get() + 1);
                     if read.get() == next.get() {
-                        let mut reached = 0;
+                        let mut reached = 0_u64;
                         for path in walked.iter().filter_map(|decided| decided.path.as_ref()) {
-                            reached += asked.entries(path, next.get().saturating_add(1), false)?;
+                            reached = reached.saturating_add(asked.entries(
+                                path,
+                                next.get().saturating_add(1),
+                                false,
+                            )?);
                         }
                         if reached <= next.get() {
                             doubled.set(true);
@@ -352,7 +363,7 @@ impl Source for Search<'_> {
         // Every row was compared when no partition left is walked through its index: the
         // direct ones were taken out of `planned` as they were decided or at a doubling.
         let exact = !walks || planned.iter().all(|planned| planned.route == Route::Exact);
-        let tied = matches!(best.get(..want), Some([.., (last, ..), (after, ..)]) if last == after);
+        let tied = matches!(best.get(..want), Some([.., (last, ..), (after, ..)]) if order(last, after).is_eq());
         if further && tied && exact {
             asked.walk(path, &mut kept, |key, row, bytes, kept| {
                 kept.shrink(bytes);
@@ -363,8 +374,7 @@ impl Source for Search<'_> {
         // The lookahead pair, or a pair after it, is answered only when it ties the LIMIT's
         // cutoff: one farther is past the LIMIT whatever the later ORDER BY keys say.
         let cut = self.most.checked_sub(1).and_then(|last| best.get(last));
-        let within =
-            |(by, _): &&(Value, Key)| cut.is_none_or(|(cut, _)| sort_order(cut, by).is_ge());
+        let within = |(by, _): &&(Value, Key)| cut.is_none_or(|(cut, _)| order(cut, by).is_ge());
         for (by, key) in best.iter().take_while(within) {
             if !answer(key, by, lease)? {
                 break;
@@ -471,7 +481,7 @@ pub(super) fn decide(
 
 /// `a * b / c`, worked in 128 bits and at most `u64::MAX`, so no LIMIT or size overflows it.
 fn per(a: u128, b: u64, c: u64) -> u64 {
-    u64::try_from(a * u128::from(b) / u128::from(c)).unwrap_or(u64::MAX)
+    u64::try_from(a.saturating_mul(u128::from(b)) / u128::from(c)).unwrap_or(u64::MAX)
 }
 
 /// The most entries a partition's path may reach and be read directly: the largest `m` with
@@ -479,16 +489,14 @@ fn per(a: u128, b: u64, c: u64) -> u64 {
 /// rows read for each of `k` rows asked where one row in `live / m` passes. Compared without
 /// dividing.
 fn crossing(fixed: u64, live: u64, k: u64) -> u64 {
-    let fits = |m: u64| {
-        let m = u128::from(m);
-        m * m <= u128::from(fixed) * m + 3 * u128::from(k) * u128::from(live)
-    };
+    let cost = (u128::from(k) * u128::from(live)).saturating_mul(3);
+    let fits = |m: u64| u128::from(m) * u128::from(m.saturating_sub(fixed)) <= cost;
     let (f, c) = (fixed as f64, 3.0 * k as f64 * live as f64);
     let mut m = ((f + (f * f + 4.0 * c).sqrt()) / 2.0) as u64;
     while !fits(m) {
         m -= 1;
     }
-    while fits(m + 1) {
+    while m < u64::MAX && fits(m + 1) {
         m += 1;
     }
     m
@@ -510,26 +518,21 @@ pub(super) fn refusal(
     unserved.then_some(Error::VectorIndexedFilterUnindexed { index })
 }
 
-/// Offers a pair to `best`, which holds in order the `most` least pairs offered: by value as
-/// ORDER BY puts values going up, NULL last, then by key. With `ties` it holds besides every
-/// pair offered whose value is that of the `ties`-th, the cutoff, so that a later sort on
-/// other keys sees each of them as pgvector's does; only pairs beyond the cutoff are dropped.
-/// A key `best` holds is not offered again: the same row comes with the same value, so it is
-/// where the pair would go. What a pair holds is taken from `lease` while it is held.
-/// The room `best` grows to is taken as it grows and kept until `best` is dropped, since a
-/// pair let go leaves that room allocated. Pairs held for ties are let go by [`let_go`] when
-/// ties are no longer held.
+/// Keeps the best pairs by distance or rank, breaking ties by key. Hold all cutoff ties
+/// while a later sort can still use them. A dropped pair releases its key immediately,
+/// and the list keeps its capacity until `let_go`.
 pub(super) fn keep(
     best: &mut Vec<(Value, Key)>,
     (most, ties): (usize, Option<usize>),
     (value, key): (Value, &Key),
     lease: &mut Lease,
+    order: impl Fn(&Value, &Value) -> std::cmp::Ordering,
 ) -> Result<()> {
     let bytes = |key: &Key| key.as_bytes().len() as u64;
-    let before = |(held, by): &(_, Key)| sort_order(held, &value).then(by.cmp(key)).is_lt();
+    let before = |(held, by): &(_, Key)| order(held, &value).then(by.cmp(key)).is_lt();
     let beyond = |best: &[(Value, Key)], value: &Value| {
         let cutoff = ties.and_then(|ties| best.get(ties.checked_sub(1)?));
-        cutoff.is_none_or(|(held, _)| sort_order(held, value).is_lt())
+        cutoff.is_none_or(|(held, _)| order(held, value).is_lt())
     };
     let trim = |best: &mut Vec<(Value, Key)>, lease: &mut Lease| {
         while best.len() > most

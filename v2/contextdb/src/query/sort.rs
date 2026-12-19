@@ -14,28 +14,23 @@ use crate::sql::ast::SortDirection;
 use crate::sql::plan::SortKey;
 use crate::types::{ColumnType, Result, Value};
 
-/// The one type a key's values are proven to have, whose bytes on disk order and find them as
-/// SQL does; `None` when that is not known: a value of no known type, a COALESCE whose values
-/// may be of two types, or a computed vector, which may hold NaN.
+/// A single storage type for a key. Mixed expressions and computed vectors may lack one.
 fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
-    if let Expr::FunctionCall { name, args } = expr
-        && let Some(Scalar::Coalesce) = scalar(name)
-    {
-        let given = args
-            .iter()
-            .filter(|arg| !matches!(arg, Expr::Literal(Value::Null)));
-        let mut of = given.map(|arg| proven(arg, scope, ctx));
-        let first = of.next()??;
-        return of.all(|of| of == Some(first)).then_some(first);
-    }
-    // An aggregate over a group's rows: a count or sum is a number, a least or greatest its own.
-    if let Expr::FunctionCall { name, args } = expr
-        && let [of] = &args[..]
-    {
-        match name.to_ascii_lowercase().as_str() {
-            "min" | "max" => return proven(of, scope, ctx),
-            "count" | "sum" | "avg" => return Some(ColumnType::Real),
-            _ => {}
+    if let Expr::FunctionCall { name, args } = expr {
+        if matches!(scalar(name), Some(Scalar::Coalesce)) {
+            let mut types = args
+                .iter()
+                .filter(|arg| !matches!(arg, Expr::Literal(Value::Null)))
+                .map(|arg| proven(arg, scope, ctx));
+            let first = types.next()??;
+            return types.all(|of| of == Some(first)).then_some(first);
+        }
+        if let [arg] = &args[..] {
+            match name.to_ascii_lowercase().as_str() {
+                "min" | "max" => return proven(arg, scope, ctx),
+                "count" | "sum" | "avg" => return Some(ColumnType::Real),
+                _ => {}
+            }
         }
     }
     if let Expr::UnaryOp {
@@ -50,6 +45,7 @@ fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
         return None;
     }
     match bind::kind(expr, scope, ctx.params).ok().flatten() {
+        Some(ColumnType::Integer) => Some(ColumnType::Real),
         Some(ColumnType::Vector(_)) if !matches!(expr, Expr::Column(_)) => None,
         of => of,
     }
@@ -71,13 +67,7 @@ pub(super) fn proven_types<'e>(
     scope: &Scope,
     ctx: &EvalContext,
 ) -> Option<Vec<ColumnType>> {
-    keys.map(|key| {
-        proven(key, scope, ctx).map(|of| match of {
-            ColumnType::Integer => ColumnType::Real,
-            other => other,
-        })
-    })
-    .collect()
+    keys.map(|key| proven(key, scope, ctx)).collect()
 }
 
 /// Whether evaluating `expr` on any bound row cannot raise a runtime error.
@@ -184,9 +174,7 @@ impl Source for Sort<'_> {
     }
 }
 
-/// Values in the order of the keys they were worked out for, each greatest first where the flag
-/// beside it says so (going up where no flag is), and what rides with them, which takes no part
-/// in the order. Values that no key tells apart are equal, as two NULLs are.
+/// The keys, their descending flags and a payload excluded from comparison.
 #[derive(Clone)]
 pub(crate) struct Key<'s, T>(pub(super) Vec<Value>, pub(super) &'s [bool], pub(super) T);
 
@@ -195,12 +183,12 @@ impl<T> Ord for Key<'_, T> {
         let flags = self.1.iter().chain(std::iter::repeat(&false));
         let values = self.0.iter().zip(&other.0).zip(flags);
         let mut orders = values.map(|((left, right), descending)| match descending {
-            true => sort_order(left, right).reverse(),
+            true => sort_order(right, left),
             false => sort_order(left, right),
         });
         orders
             .find(|order| order.is_ne())
-            .unwrap_or(Ordering::Equal)
+            .unwrap_or_else(|| self.0.len().cmp(&other.0.len()))
     }
 }
 

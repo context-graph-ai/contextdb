@@ -291,19 +291,17 @@ pub(super) fn one<'a>(
         )));
     }
 
-    // A count of every row is answered with no row read when a kept number gives it.
-    let mut counted = match (table, &groups) {
+    // A query may be answered by one kept count or by one count per group.
+    let (mut counted, kept) = match (table, &groups) {
         (Some((table, _)), Some(groups)) if groups.counts_every_row() => {
-            counts::count_without_rows(table, &scope, filter, given.reader, ctx, given.read)?
+            let count =
+                counts::count_without_rows(table, &scope, filter, given.reader, ctx, given.read)?;
+            (count, None)
         }
-        _ => None,
-    };
-    // A grouped count is answered from one record for each group when a kept count has them.
-    let kept = match (table, &groups) {
         (Some((table, _)), Some(groups)) => {
-            groups.kept(table, &scope, filter, given.reader, ctx, given.read)?
+            (None, groups.kept(table, &scope, filter, given.reader, ctx)?)
         }
-        _ => None,
+        _ => (None, None),
     };
     let cut = |input| -> Box<dyn Source + 'a> {
         Box::new(Cut {
@@ -404,6 +402,7 @@ pub(super) fn one<'a>(
             scope,
             groups,
             ctx,
+            read: given.read,
             counted,
             kept,
             most,

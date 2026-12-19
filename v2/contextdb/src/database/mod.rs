@@ -1139,20 +1139,17 @@ impl Transaction<'_> {
     ) -> Result<bool> {
         let open = self.db.opened()?;
         let staged = &mut *self.staged.borrow_mut();
-        let catalog = staged.catalog.clone();
-        let missing = || Error::TableNotFound(table.to_owned());
-        let found = catalog.table(table).ok_or_else(missing)?;
+        let found = staged
+            .catalog
+            .table(table)
+            .ok_or_else(|| Error::TableNotFound(table.to_owned()))?;
         let columns = &found.meta.columns;
         let mut needed = vec![false; columns.len()];
         let mut held = Vec::new();
         for (name, value) in predicates {
-            let at = columns.iter().position(|column| column.name == *name);
-            let at = at.ok_or_else(|| Error::ColumnNotFound {
-                table: table.to_owned(),
-                column: name.clone(),
-            })?;
+            let at = found.column(name)?;
             needed[at] = true;
-            held.push((at, value.clone()));
+            held.push((at, crate::types::typed(table, &columns[at], value.clone())?));
         }
         let filter = Expr::BinaryOp {
             left: Box::new(Expr::Column(ColumnRef {
@@ -1174,19 +1171,21 @@ impl Transaction<'_> {
             examined: None,
             ctx: query::EvalContext::new(&params, 0, &kept),
         };
-        let rows = query::rows_for_write(&asked, None, &catalog, &staged.changes, &open.quota)?;
-        locked(&open.work).rows_read += staged.changes.rows_read.get() - staged.counted;
-        *staged.work().counted = staged.changes.rows_read.get();
+        let id = found.id;
+        let rows =
+            query::rows_for_write(&asked, None, &staged.catalog, &staged.changes, &open.quota)?;
+        let read = staged.changes.rows_read.get();
+        locked(&open.work).rows_read += read - std::mem::replace(staged.work().counted, read);
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
             return Ok(false);
         };
         if held
             .iter()
-            .any(|(at, value)| !matches!(&cells[*at], Cell::Here(holds) if holds == value))
+            .any(|(at, value)| !matches!(&cells[*at], Cell::Here(holds) if query::sort_order(holds, value).is_eq()))
         {
             return Ok(false);
         }
-        staged.work().changes.guard_row(found.id, key, held)?;
+        staged.work().changes.guard_row(id, key, held)?;
         Ok(true)
     }
 

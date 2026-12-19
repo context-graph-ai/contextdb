@@ -183,78 +183,84 @@ fn of_two_transactions_changing_one_row_the_first_commits_and_the_second_is_refu
     support::declare(&db);
     support::insert(&db, 1..=3);
 
-    // Two updates of one row. The second transaction also adds a row, and loses that too.
-    let row_4 = "INSERT INTO t (id, name, tag) VALUES (4, 'row-0000004', 4)";
-    assert_overtaken(
-        race(&db, "UPDATE t SET tag = 7 WHERE id = 1", &[UPDATE_1, row_4]),
-        "an update of a row that another commit updated",
-    );
-    assert_tags(&db, &[(1, 7), (2, 2), (3, 3)], "after two updates of row 1");
-    // The refusal is one to try again after: the same statements in a new transaction, which
-    // begins after the winner's commit, commit.
-    let again = db.transaction().expect("begin");
-    support::run(&again, UPDATE_1);
-    support::insert(&again, 4..=4);
-    again
-        .commit()
-        .expect("the refused transaction commits when it is run again");
-    assert_tags(
-        &db,
-        &[(1, 8), (2, 2), (3, 3), (4, 4)],
-        "after the second update was run again",
-    );
-
-    // An update, then a delete of the same row.
-    assert_overtaken(
-        race(
-            &db,
+    let cases = [
+        (
+            "UPDATE t SET tag = 7 WHERE id = 1",
+            &[
+                UPDATE_1,
+                "INSERT INTO t (id, name, tag) VALUES (4, 'row-0000004', 4)",
+            ][..],
+            &[(1, 7), (2, 2), (3, 3)][..],
+            &[(1, 8), (2, 2), (3, 3), (4, 4)][..],
+            &[1, 1][..],
+        ),
+        (
             "UPDATE t SET tag = 9 WHERE id = 2",
-            &["DELETE FROM t WHERE id = 2"],
+            &["DELETE FROM t WHERE id = 2"][..],
+            &[(1, 8), (2, 9), (3, 3), (4, 4)][..],
+            &[(1, 8), (3, 3), (4, 4)][..],
+            &[1][..],
         ),
-        "a delete of a row that another commit updated",
-    );
-    assert_tags(
+        (
+            "DELETE FROM t WHERE id = 3",
+            &["UPDATE t SET tag = 5 WHERE id = 3"][..],
+            &[(1, 8), (4, 4)][..],
+            &[(1, 8), (4, 4)][..],
+            &[0][..],
+        ),
+    ];
+    for (winner, loser, committed, retried, counts) in cases {
+        assert_overtaken(race(&db, winner, loser), loser[0]);
+        assert_tags(&db, committed, winner);
+        let retry = db.transaction().expect("begin");
+        for (sql, count) in loser.iter().zip(counts) {
+            assert_eq!(support::run(&retry, sql).rows_affected(), *count, "{sql}");
+        }
+        retry
+            .commit()
+            .expect("the refused transaction commits on retry");
+        assert_tags(&db, retried, loser[0]);
+    }
+
+    support::run(
         &db,
-        &[(1, 8), (2, 9), (3, 3), (4, 4)],
-        "after an update and a delete of row 2",
+        "CREATE TABLE guarded (id INTEGER PRIMARY KEY, j JSON, tag INTEGER, at TXID NOT NULL, v VECTOR(1) PARTITION_KEY (at))",
     );
-    let again = db.transaction().expect("begin");
-    support::run(&again, "DELETE FROM t WHERE id = 2");
-    again
-        .commit()
-        .expect("the refused delete commits when it is run again");
-    assert_tags(
-        &db,
-        &[(1, 8), (3, 3), (4, 4)],
-        "after the delete was run again",
+    let mut partitions = Vec::new();
+    for id in 1..=2_i64 {
+        let tx = db.transaction().unwrap();
+        let at = tx.id();
+        tx.execute(
+            "INSERT INTO guarded VALUES ($id, '1', 0, $at, [1])",
+            &contextdb::params! { "id" => id, "at" => Value::TxId(at) },
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        partitions.push(Value::Text(format!("{{\"at\":{}}}", at.get())));
+    }
+    let actual = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR guarded.v");
+    assert_eq!(
+        actual
+            .iter()
+            .map(|row| &row["partition_key"])
+            .collect::<Vec<_>>(),
+        partitions.iter().collect::<Vec<_>>()
     );
 
-    // A delete, then an update of the same row.
-    assert_overtaken(
-        race(
-            &db,
-            "DELETE FROM t WHERE id = 3",
-            &["UPDATE t SET tag = 5 WHERE id = 3"],
-        ),
-        "an update of a row that another commit deleted",
-    );
-    assert_tags(
-        &db,
-        &[(1, 8), (4, 4)],
-        "after a delete and an update of row 3",
-    );
-    // Run again, the update finds no row to change, and commits that.
-    let again = db.transaction().expect("begin");
-    let changed = support::run(&again, "UPDATE t SET tag = 5 WHERE id = 3");
-    assert_eq!(changed.rows_affected(), 0);
-    again
-        .commit()
-        .expect("the refused update commits when it is run again");
-    assert_tags(
-        &db,
-        &[(1, 8), (4, 4)],
-        "after the update of a deleted row was run again",
-    );
+    let guard = |tx: &contextdb::Transaction<'_>, value| {
+        tx.guard_row_conditions("guarded", "id", &Value::Int64(1), &[("j".into(), value)])
+            .unwrap()
+    };
+    let tx = db.transaction().unwrap();
+    assert!(guard(&tx, Value::Json(contextdb::serde_json::json!(1))));
+    assert!(guard(&tx, Value::from("1.0")));
+    support::run(&db, "UPDATE guarded SET j = '1.0', tag = 1 WHERE id = 1");
+    tx.commit()
+        .expect("both guards still hold after a separate column changes");
+    let tx = db.transaction().unwrap();
+    assert!(guard(&tx, Value::from("1")));
+    support::run(&db, "UPDATE guarded SET j = '2' WHERE id = 1");
+    assert_overtaken(tx.commit(), "a guarded value changed");
 }
 
 /// The statement that the second of the two updates of row 1 runs.
@@ -298,11 +304,7 @@ fn assert_tags(db: &Database, wanted: &[(i64, i64)], when: &str) {
             row
         })
         .collect();
-    support::assert_same_rows(
-        &support::rows(db, support::SCAN),
-        &rows,
-        &format!("the rows of t {when}"),
-    );
+    support::assert_same_rows(&support::rows(db, support::SCAN), &rows, when);
     assert_eq!(
         support::int(db, "SELECT COUNT(*) FROM t"),
         wanted.len() as i64,
@@ -314,15 +316,8 @@ fn assert_tags(db: &Database, wanted: &[(i64, i64)], when: &str) {
             .filter(|row| row.1 == tag)
             .map(|row| [Value::Int64(row.0)])
             .collect();
-        let found = support::rows(
-            db,
-            &format!("SELECT id FROM t WHERE tag = {tag} ORDER BY id"),
-        );
-        support::assert_same_rows(
-            &found,
-            &ids,
-            &format!("the rows the index gives for tag {tag} {when}"),
-        );
+        let sql = format!("SELECT id FROM t WHERE tag = {tag} ORDER BY id");
+        support::assert_same_rows(&support::rows(db, &sql), &ids, &format!("{sql} {when}"));
     }
 }
 
@@ -352,38 +347,29 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
         support::assert_rows_are(&db, 1..=1);
     }
 
-    // A key that is taken, by a committed row and by a row of this transaction.
     for taken in [1, 2] {
         let sql = format!("INSERT INTO t (id, name, tag) VALUES ({taken}, 'again', 0)");
-        match support::refusal(&tx, &sql) {
-            Error::UniqueViolation { table, column, .. } => {
-                assert_eq!((table.as_str(), column.as_str()), ("t", "id"));
-            }
-            other => panic!("a taken key was refused as {other:?}"),
-        }
+        let error = support::refusal(&tx, &sql);
+        assert!(
+            matches!(&error, Error::UniqueViolation { table, column, .. } if table == "t" && column == "id"),
+            "{error:?}"
+        );
     }
-    // No value where one is required, on the way in and in a change to a stored row.
     for sql in [
         "INSERT INTO t (id, name, tag) VALUES (3, NULL, 3)",
         "UPDATE t SET name = NULL WHERE id = 1",
     ] {
-        match support::refusal(&tx, sql) {
-            Error::ColumnNotNullable { table, column } => {
-                assert_eq!((table.as_str(), column.as_str()), ("t", "name"));
-            }
-            other => panic!("{sql}\nwas refused as {other:?}"),
-        }
+        let error = support::refusal(&tx, sql);
+        assert!(
+            matches!(&error, Error::ColumnNotNullable { table, column } if table == "t" && column == "name"),
+            "{error:?}"
+        );
     }
-    // A value of another type than the column's.
-    match support::refusal(
-        &tx,
-        "INSERT INTO t (id, name, tag) VALUES (3, 'row-0000003', 'three')",
-    ) {
-        Error::ColumnTypeMismatch { table, column, .. } => {
-            assert_eq!((table.as_str(), column.as_str()), ("t", "tag"));
-        }
-        other => panic!("text for an INTEGER column was refused as {other:?}"),
-    }
+    let error = support::refusal(&tx, "INSERT INTO t VALUES (3, 'row-0000003', 'three')");
+    assert!(
+        matches!(&error, Error::ColumnTypeMismatch { table, column, .. } if table == "t" && column == "tag"),
+        "{error:?}"
+    );
     // One bad row refuses the whole statement: its good first row is not kept.
     let sql = "INSERT INTO t (id, name, tag) VALUES (3, 'row-0000003', 3), (1, 'again', 0)";
     assert!(matches!(
@@ -391,7 +377,25 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
         Error::UniqueViolation { .. }
     ));
 
-    // The transaction holds what it held before the refusals, takes more, and commits.
+    for part in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let refusal = tx.execute(
+            "SELECT [0, 0] <=> $v",
+            &contextdb::params! { "v" => vec![part, 1.0] },
+        );
+        assert!(
+            matches!(refusal, Err(Error::PlanError(msg)) if msg == "<=> needs finite vector components")
+        );
+    }
+    let rows = tx.execute(
+        "WITH parts AS (SELECT 1 AS id, $a AS v UNION ALL SELECT 2, $b UNION ALL SELECT 3, $c) SELECT id FROM parts ORDER BY v",
+        &contextdb::params! { "a" => vec![-0.0_f32, 1.0], "b" => vec![0.0_f32, 0.0], "c" => vec![-0.0_f32, f32::NAN] },
+    ).expect("sort finite vectors and NaN by their components");
+    assert_eq!(
+        rows.rows(),
+        &[[Value::Int64(2)], [Value::Int64(1)], [Value::Int64(3)]]
+    );
+
+    // All refusals leave the transaction able to keep its rows and commit another.
     support::assert_rows_are(&tx, 1..=2);
     support::insert(&tx, 3..=3);
     tx.commit().expect("commit after refused statements");

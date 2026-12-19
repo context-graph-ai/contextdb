@@ -79,11 +79,8 @@ impl<'a> Rank<'a> {
         })
     }
 
-    /// The rank of a row at `distance` as an answer is put in order going up: its negation, so
-    /// that highest rank comes first and a NULL rank after every other. The joined row is of
-    /// lowest key among those
-    /// the reader may see; with none, its columns are NULL. A BOOLEAN is 1 or 0.
-    pub(super) fn order(
+    /// The formula reads the visible joined row with the lowest key, or NULLs if absent.
+    pub(super) fn score(
         &self,
         row: &[Value],
         distance: f64,
@@ -114,12 +111,10 @@ impl<'a> Rank<'a> {
                 value => value,
             })
             .collect();
-        let order = match eval(&self.formula, &self.scope, &values, &given.ctx)?.as_ref() {
-            Value::Int64(i64::MIN) => Value::Float64(2f64.powi(63)),
-            Value::Int64(rank) => Value::Int64(-rank),
-            Value::Float64(rank) => Value::Float64(-rank),
+        let score = eval(&self.formula, &self.scope, &values, &given.ctx)?;
+        Ok(match *score {
+            Value::Int64(_) | Value::Float64(_) => score.into_owned(),
             _ => Value::Null,
-        };
-        Ok(order)
+        })
     }
 }

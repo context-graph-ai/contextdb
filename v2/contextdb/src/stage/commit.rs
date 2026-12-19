@@ -231,10 +231,8 @@ pub(crate) fn check_provenance(changes: &ChangeSet, before: &View, quota: &Quota
     Ok(())
 }
 
-/// True when a guarded row is not as its guard found it: another commit removed it, or changed
-/// a value the guard holds. `before` is the moment the guard was asked over and `now` the one
-/// the commit is laid over. A row that is at both moments what it was, whatever its
-/// transaction itself has done to it since, is as its guard found it.
+/// Whether a guard lost its row or a guarded value between `before` and `now`.
+/// A row unchanged between those views keeps the guard, including its own staged writes.
 fn lost(guard: &RowGuard, before: &View, now: &View, quota: &Quota) -> Result<bool> {
     let mut cover = quota.peak_lease("guard row")?;
     if before.same_row(now, guard.table, &guard.key, quota, same)? {
@@ -248,8 +246,8 @@ fn lost(guard: &RowGuard, before: &View, now: &View, quota: &Quota) -> Result<bo
         // A position the row has no cell at is a column added after the row was written: the
         // row reads there what it read when the guard was asked.
         let kept = match row.cells.get(*cell) {
-            Some(Cell::Here(held)) => held == value,
-            Some(Cell::Beside(beside)) => now.load(beside, &mut loaded)? == *value,
+            Some(Cell::Here(held)) => same(held, value),
+            Some(Cell::Beside(beside)) => same(&now.load(beside, &mut loaded)?, value),
             None => true,
         };
         if !kept {

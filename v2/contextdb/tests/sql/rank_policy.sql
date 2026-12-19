@@ -1,22 +1,14 @@
-# USE RANK orders a search by the column's formula, before the LIMIT. From [1, 0]: task 1 ranks 1
-# (result 10), task 2 ranks 5 (no result), task 3 ranks 3 (result 11, failure), task 4 ranks 1.5
-# (results 12 and 13: the lowest key, 12, is used), task 5 ranks 1 (no result), task 6 has none.
+# Tasks 1 through 6 rank 1, 5, 3, 1.5, 1 and NULL from [1, 0]. Task 4 uses result 12, the lower key.
 CREATE TABLE results (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, success BOOLEAN NOT NULL);
 CREATE INDEX results_task_id_idx ON results (task_id);
-CREATE TABLE tasks (
-  id INTEGER PRIMARY KEY,
-  confidence REAL,
-  v VECTOR(2) RANK_POLICY (
+CREATE TABLE tasks (id INTEGER PRIMARY KEY, confidence REAL, v VECTOR(2) RANK_POLICY (
     JOIN results ON task_id,
     FORMULA '{confidence} + {vector_score} * coalesce({success}, 1.0)',
-    SORT_KEY effective_confidence
-  )
-);
+    SORT_KEY effective_confidence));
 INSERT INTO tasks (id, confidence, v)
 VALUES (6, NULL, [0.0, 1.0]), (3, 3.0, [-1.0, 0.0]), (5, 1.0, [0.0, 1.0]),
        (1, 0.0, [1.0, 0.0]), (4, 0.5, [2.0, 0.0]), (2, 5.0, [0.0, 1.0]);
-INSERT INTO results (id, task_id, success)
-VALUES (13, 4, FALSE), (12, 4, TRUE), (11, 3, FALSE), (10, 1, TRUE);
+INSERT INTO results VALUES (13, 4, FALSE), (12, 4, TRUE), (11, 3, FALSE), (10, 1, TRUE);
 ALTER TABLE results ADD COLUMN vector_score REAL;
 UPDATE results SET vector_score = 1000.0 * id;
 
@@ -48,7 +40,6 @@ id  (read 14, compared 6)
 4
 1
 
-# No rank or score column is added.
 SELECT * FROM tasks ORDER BY v <=> [1.0, 0.0] USE RANK effective_confidence LIMIT 1;
 ----
 id | confidence | v  (read 11, compared 6)
@@ -118,13 +109,20 @@ CREATE TABLE rp3 (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN results 
 ----
 error: ParseError
 
-CREATE TABLE pn (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, v VECTOR(2) RANK_POLICY (JOIN results ON id, FORMULA '({n} + {vector_score}) * 2', SORT_KEY s));
-INSERT INTO pn (id, n, v) VALUES (1, 0, [1.0, 0.0]), (2, 3, [-1.0, 0.0]);
-SELECT id FROM pn ORDER BY v <=> [1.0, 0.0] USE RANK s LIMIT 2;
+# NaN outranks positive infinity and equal NaNs leave in key order.
+CREATE TABLE pn (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, r REAL, v VECTOR(2) RANK_POLICY (
+  JOIN results ON id, FORMULA '({n} + {vector_score}) * ({r} * 2)', SORT_KEY s));
+INSERT INTO pn VALUES (1, 0, 1.0, [1.0, 0.0]), (2, 3, 1.0, [-1.0, 0.0]), (3, 0, 1e308, [1.0, 0.0]),
+                      (5, 0, 1e308, [0.0, 1.0]), (4, 0, 1e308, [0.0, 1.0]), (6, 0, NULL, [1.0, 0.0]);
+SELECT id FROM pn ORDER BY v <=> [1.0, 0.0] USE RANK s LIMIT 6;
 ----
-*
+id  (read 12, compared 6)
+4
+5
+3
 2
 1
+6
 
 SELECT success FROM results WHERE id IN (10, 13) ORDER BY id;
 ----
