@@ -76,20 +76,8 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
         .remove(&summary)
         .unwrap();
     let damage = verified_after(&folder, "event-final-index", |at| {
-        let key = [
-            &[13][..],
-            &summary.commit().get().to_be_bytes(),
-            &[u8::MAX; 4],
-        ]
-        .concat();
-        let data = redb::Database::open(at.join("data")).unwrap();
-        let write = data.begin_write().unwrap();
-        write
-            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("vectors"))
-            .unwrap()
-            .insert(key.as_slice(), record.as_slice())
-            .unwrap();
-        write.commit().unwrap();
+        let reserved = EventId::new(summary.commit(), u32::MAX);
+        support::raw::insert_saved_event(at, reserved, &record);
         let db = support::open(at);
         assert!(
             matches!(db.execute("SHOW EVENTS", &params! {}), Err(Error::StoreCorrupted { reason, .. }) if reason == "an invalid event key")

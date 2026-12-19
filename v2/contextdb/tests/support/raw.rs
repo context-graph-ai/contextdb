@@ -214,6 +214,19 @@ fn saved_event_key(id: EventId) -> Vec<u8> {
     .concat()
 }
 
+/// Inserts an event in a closed store without changing its retention metadata.
+pub fn insert_saved_event(folder: &Path, id: EventId, record: &[u8]) {
+    let file = redb::Database::open(folder.join("data")).unwrap();
+    let write = file.begin_write().unwrap();
+    let vectors = TableDefinition::<&[u8], &[u8]>::new("vectors");
+    let mut records = write.open_table(vectors).unwrap();
+    records
+        .insert(saved_event_key(id).as_slice(), record)
+        .unwrap();
+    drop(records);
+    write.commit().unwrap();
+}
+
 /// The oldest-event mark and the bytes counted to write in place of a store's own, by their
 /// keys in `SAVED_EVENT_NUMBERS`: a number `numbers` gives, and without bytes given, the count
 /// `counted` less the `removed` bytes.
