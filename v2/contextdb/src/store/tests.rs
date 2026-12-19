@@ -1243,18 +1243,17 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
         ("vector length", InRow, bad_vector),
         ("index entry, its row gone", counted_row, Gone),
         ("row, its index entry gone", Declared("index", 1), Gone),
+        ("uncut index entry, only three bytes", Entry(0), three),
+        ("uncut index entry, one extra byte", Entry(0), longer),
+        ("uncut index entry, no bytes", Entry(0), none),
+        ("uncut index entry, eight extra bytes", Entry(0), eight),
+        ("cut index entry, only three bytes", Entry(1), three),
+        ("cut index entry, one extra byte", Entry(1), longer),
+        ("cut index entry, no bytes", Entry(1), none),
+        ("cut index entry, eight extra bytes", Entry(1), eight),
     ];
-    let entries = [0, 1].into_iter().flat_map(|cut| {
-        [
-            ("three bytes", three),
-            ("byte more", longer),
-            ("no bytes", none),
-            ("eight bytes more", eight),
-        ]
-        .map(|(what, fault)| (what, Entry(cut), fault))
-    });
     let mut failures = Vec::new();
-    for (at, (what, sound, fault)) in rows.into_iter().chain(entries).enumerate() {
+    for (at, (what, sound, fault)) in rows.into_iter().enumerate() {
         let folder = fresh_folder(&format!("damaged-{at}"));
         plant(&folder, sound);
         read(&folder, sound, Some(64 << 10)).unwrap_or_else(|error| panic!("{what}: {error:?}"));
@@ -1422,24 +1421,26 @@ fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
     tamper(&folder, BESIDE, |t| {
         assert!(t.iter().unwrap().next().is_none())
     });
-    let version_mark = mark(VERSIONS, &[0, 0, 0, 1]);
+    let version = |id: &[u8]| mark(VERSIONS, id);
     let cursor = [&[0; 11][..], &[1], &[0xFF; 9]].concat();
-    for (key, value) in [
-        (vec![super::OWED], vec![0; 8]),
-        (mark(VECTOR, &[0xFF; 4]), vec![0; 8]),
-        (slice_mark(1), vec![0; 8]),
-        (slice_mark(0), vec![255; 8]),
-        (mark(VERSIONS, &[0, 0, 0, 1, 2]), vec![0; 8]),
-        (slice_mark(0), vec![0; 7]),
-        (version_mark, cursor),
+    let verify = || crate::Database::open(&folder)?.verify().map(drop);
+    for (what, key, value) in [
+        ("missing owed record kind", vec![super::OWED], vec![0; 8]),
+        ("reserved vector ID", mark(VECTOR, &[0xFF; 4]), vec![0; 8]),
+        ("reversed slice range", slice_mark(1), vec![0; 8]),
+        ("slice end out of range", slice_mark(0), vec![255; 8]),
+        ("long version key", version(&[0, 0, 0, 1, 2]), vec![0; 8]),
+        ("short slice end", slice_mark(0), vec![0; 7]),
+        ("invalid version cursor", version(&[0, 0, 0, 1]), cursor),
     ] {
         write_record(&folder, vectors, &key, &value);
-        assert_damage(
-            &folder,
-            crate::Database::open(&folder).and_then(|db| db.verify()),
-        );
-        assert_damage(&folder, reclaim());
-        assert_eq!(records(&folder, vectors), [(key.clone(), value)]);
+        for (reader, result) in [("verify", verify()), ("reclaim", reclaim().map(drop))] {
+            match result {
+                Err(Error::StoreCorrupted { path, .. }) => assert_eq!(path, folder, "{what}"),
+                other => panic!("{reader} on {what}: {other:?}"),
+            }
+        }
+        assert_eq!(records(&folder, vectors), [(key, value)], "{what}");
         tamper(&folder, vectors, |t| drop(t.pop_first().unwrap()));
     }
     std::fs::remove_dir_all(&folder).unwrap();
@@ -1675,36 +1676,6 @@ fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
     .unwrap();
     assert!(temp.writer(&quota, &Default::default()).is_err());
     assert_eq!(std::fs::metadata(around.join("target")).unwrap().len(), 0);
-}
-
-#[test]
-fn a_damaged_row_in_work_is_refused_and_never_read_on() {
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(
-        super::perishable::batch_length(1_usize << 32),
-        [0, 0, 0, 1, 0, 0, 0, 0],
-    );
-    let mut lease = Quota::new(Ceiling::Unlimited)
-        .unwrap()
-        .lease(0, "query")
-        .unwrap();
-    let mut good = 7_u64.to_be_bytes().to_vec();
-    let values = [Value::Int64(1), Value::Text("two".into())];
-    let first = good.len() + record::value_len(&values[0]);
-    values
-        .iter()
-        .for_each(|value| record::put_value(&mut good, value));
-    let mut read = |bytes: &[u8]| super::perishable::row(bytes, 2, &mut lease).unwrap();
-    assert_eq!(read(&good), Some((values.to_vec(), 7)));
-    let unknown = [&good[..], &[0xFF]].concat();
-    for damaged in [
-        &good[..5],
-        &good[..first],
-        &good[..good.len() - 1],
-        &unknown,
-    ] {
-        assert_eq!(read(damaged), None);
-    }
 }
 
 // ---- saved events: the record each is stored as, and bytes that are no record ----

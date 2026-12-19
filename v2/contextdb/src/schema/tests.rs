@@ -2,9 +2,6 @@
 //! vector column's index clauses give: no declaration writes such a record, so these tests write
 //! one through the store itself. What a declaration is stored as and printed back as is proved
 //! through the public calls in `tests/declarations.rs`.
-//!
-//! Every table is declared through the public calls, in a store of its own, and then read as
-//! `schema` reads it: `Catalog::load` over the newest commit.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::{Catalog, Table, render};
 use crate::memory::Quota;
 use crate::store::{ChangeSet, Store};
-use crate::types::{Ceiling, Error, Result};
+use crate::types::{Ceiling, Error};
 use crate::{Database, DatabaseOpenOptions};
 
 /// An empty folder for one test's store.
@@ -43,21 +40,19 @@ fn declare(folder: &Path, statements: &[&str]) {
     db.close().expect("close");
 }
 
-/// The tables of the store in a folder, as `schema` reads them from its newest commit.
-fn load(folder: &Path) -> Result<Catalog> {
-    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
-    let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+fn writable(folder: &Path, quota: &Quota) -> Store {
+    Store::open_for_writing(folder, quota, &DatabaseOpenOptions::default())
         .and_then(Store::publish_new_file)
-        .expect("open the store");
-    let view = store.view().expect("the newest commit");
-    Catalog::load(&view, &quota)
+        .expect("open the store")
 }
 
 /// One table of the store in a folder.
 fn table(folder: &Path, name: &str) -> Table {
-    let catalog = load(folder).expect("the tables");
-    let table = catalog.table(name);
-    table.unwrap_or_else(|| panic!("no table {name}")).clone()
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = writable(folder, &quota);
+    let catalog = Catalog::load(&store.view().unwrap(), &quota).expect("the tables");
+    let found = catalog.table(name);
+    found.unwrap_or_else(|| panic!("no table {name}")).clone()
 }
 
 #[test]
@@ -88,12 +83,19 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
             "CREATE INDEX z_by_owner ON z_rules ((doc -> 'owner'))",
         ],
     );
-    let mut original = table(&folder, "z_rules");
-    let record = super::record::encode(&mut original);
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
-    let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
-        .and_then(Store::publish_new_file)
-        .expect("open the store");
+    let store = writable(&folder, &quota);
+    let view = store.view().unwrap();
+    let catalog = Catalog::load(&view, &quota).unwrap();
+    let original = catalog.table("z_rules").unwrap();
+    // The records are in name order, so z_rules is last.
+    let mut record = Vec::new();
+    let keep = |bytes: &[u8]| {
+        record = bytes.to_vec();
+        Ok(())
+    };
+    view.each_schema(keep).unwrap();
+    drop(view);
     assert!(record.len() > 200, "a record of {} bytes", record.len());
     // What `schema` reads once the store alone has written this record for `z_rules`.
     let load_with = |record: Vec<u8>| {
@@ -114,82 +116,69 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
         start + pattern.len() - 1
     };
     let last = |pattern: &[u8], byte| splice(locate(pattern), 1, &[byte]);
-    let default = locate(b"doc\x04\0\0\0\0\x01\0\0\x01\x01\x04");
-    let illegal = [
-        [&[7][..], &7_u64.to_le_bytes(), br#"{"x":0}"#].concat(),
-        [&[8][..], &4_u64.to_le_bytes(), &1_f32.to_le_bytes()].concat(),
-        [
-            &[0x88][..],
-            &1_u64.to_le_bytes(),
-            &1_f32.to_le_bytes(),
-            &[1],
-        ]
-        .concat(),
-    ];
-    let mut invalid: Vec<_> = illegal
-        .iter()
-        .map(|value| splice(default, 11, value))
-        .collect();
-    let dimension = locate(b"v\x08\x04\0\0\0") - 3;
-    invalid.extend([0_u32, 65_537].map(|n| splice(dimension, 4, &n.to_le_bytes())));
+    let default_at = locate(b"doc\x04\0\0\0\0\x01\0\0\x01\x01\x04");
+    let default = |bytes: &[u8]| splice(default_at, 11, bytes);
+    let dimension = |n: u32| splice(locate(b"v\x08\x04\0\0\0") - 3, 4, &n.to_le_bytes());
     let real = locate(b"confidence\x01\0\0\0\0\x01\0\0\x01\x01\x03") + 1;
-    invalid.push(splice(real, 8, &f64::INFINITY.to_le_bytes()));
-    for damage in [
-        (|t: &mut Table| t.rules.retain_since = None) as fn(&mut Table),
-        |t| t.vectors[0].id.0 = u32::MAX,
-        |t| t.index_ids[0].0 = u32::MAX,
-        |t| t.rules.counts[0].id.0 = u32::MAX,
-    ] {
+    let infinity = f64::INFINITY.to_le_bytes();
+    let json = b"\x07\x07\0\0\0\0\0\0\0{\"x\":0}";
+    let vector = b"\x08\x04\0\0\0\0\0\0\0\0\0\x80\x3f";
+    let reduced = b"\x88\x01\0\0\0\0\0\0\0\0\0\x80\x3f\x01";
+    let partition = b"v\x01\0\0\0\x0a\0\0\0context_id";
+    let state = b"\0\x01\x06\0\0\0status";
+    let status = b"status\x02\0\0\0\0\0\0\0\x01\x01\x04";
+    let fields = [
+        ("JSON literal default", default(json)),
+        ("vector literal default", default(vector)),
+        ("reduced vector literal default", default(reduced)),
+        ("zero vector dimensions", dimension(0)),
+        ("vector dimensions over the limit", dimension(65_537)),
+        ("infinite real default", splice(real, 8, &infinity)),
+        ("next schema version", splice(0, 1, &[record[0] + 1])),
+        ("schema version 255", splice(0, 1, &[0xFF])),
+        ("unknown PARTITION_KEY column", last(partition, b'x')),
+        ("unknown STATE MACHINE column", last(state, b'x')),
+        ("wrong text default type", last(status, 6)),
+    ];
+    type Damage = fn(&mut Table);
+    let rules: [(&str, Damage); 4] = [
+        ("missing retention column", |t| t.rules.retain_since = None),
+        ("reserved vector ID", |t| t.vectors[0].id.0 = u32::MAX),
+        ("reserved index ID", |t| t.index_ids[0].0 = u32::MAX),
+        ("reserved count ID", |t| t.rules.counts[0].id.0 = u32::MAX),
+    ];
+    let rules = rules.map(|(what, damage)| {
         let mut table = original.clone();
         damage(&mut table);
-        invalid.push(super::record::encode(&mut table));
-    }
-    invalid.extend([
-        splice(0, 1, &[record[0] + 1]),
-        splice(0, 1, &[0xFF]),
-        last(b"v\x01\0\0\0\x0a\0\0\0context_id", b'x'),
-        last(b"\0\x01\x06\0\0\0status", b'x'),
-        last(b"status\x02\0\0\0\0\0\0\0\x01\x01\x04", 6),
-    ]);
-    let rows = [
-        ("with an invalid field", true, invalid),
-        (
-            "cut short",
-            true,
-            (0..record.len()).map(|n| record[..n].to_vec()).collect(),
-        ),
-        (
-            "with a byte made 255",
-            false,
-            (0..record.len()).map(|at| splice(at, 1, &[0xFF])).collect(),
-        ),
-    ];
-    for (what, always, records) in rows {
-        let mut damaged = 0;
-        for (at, changed) in records.into_iter().enumerate() {
-            match load_with(changed) {
-                Err(Error::StoreCorrupted { path, reason }) => {
-                    assert!(
-                        path == folder && !reason.is_empty(),
-                        "{what} ({at}): {reason}"
-                    );
-                    damaged += 1;
-                }
-                Err(other) => panic!("a record {what} ({at}) was read as {other:?}"),
-                Ok(catalog) => {
-                    assert!(!always, "a record {what} ({at}) was read as tables");
-                    for table in catalog.tables() {
-                        assert!(
-                            render::declaration(table).starts_with("CREATE TABLE "),
-                            "{what} ({at})"
-                        );
-                    }
-                }
-            }
+        (what, super::record::encode(&mut table))
+    });
+    let check = |what, at, bytes, must_fail: bool| match load_with(bytes) {
+        Err(Error::StoreCorrupted { path, reason }) => {
+            assert_eq!(path, folder, "{what} ({at})");
+            assert!(!reason.is_empty(), "{what} ({at})");
+            true
         }
-        // A record holds lengths, kinds and column numbers, so some of the changes are damage.
-        assert!(damaged > 0, "no record {what} was damage");
+        Ok(catalog) if !must_fail => {
+            for table in catalog.tables() {
+                let sql = render::declaration(table);
+                assert!(sql.starts_with("CREATE TABLE "), "{what} ({at}): {sql}");
+            }
+            false
+        }
+        Err(other) => panic!("{what} ({at}) was read as {other:?}"),
+        Ok(_) => panic!("{what} ({at}) was read as tables"),
+    };
+    for (at, (what, bytes)) in fields.into_iter().chain(rules).enumerate() {
+        check(what, at, bytes, true);
     }
+    for at in 0..record.len() {
+        check("truncated record", at, record[..at].to_vec(), true);
+    }
+    let mut damaged = false;
+    for at in 0..record.len() {
+        damaged |= check("byte set to 255", at, splice(at, 1, &[0xFF]), false);
+    }
+    assert!(damaged, "no byte set to 255 caused damage");
     let view = store.view().unwrap();
     for bytes in [&[1, 255][..], &[0, 1][..]] {
         let mut held = quota.lease(0, "schema damage fixture").expect("a lease");
@@ -197,8 +186,7 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
         let decoded = super::record::decode_named(bytes, &view, &mut held, &mut cover);
         assert!(matches!(decoded, Err(Error::StoreCorrupted { .. })));
     }
-    drop(view);
-    drop(store);
+    drop((view, store));
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
 }
 
@@ -295,9 +283,7 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
     ];
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     {
-        let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
-            .and_then(Store::publish_new_file)
-            .expect("open the store");
+        let store = writable(&folder, &quota);
         let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
         for record in &records[1..] {
             changes.put_vector(*record, vec![0; 8]).expect("stage");
@@ -317,9 +303,7 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
     tx.rollback();
     db.close().unwrap();
     declare(&folder, &["ALTER TABLE t DROP COLUMN v"]);
-    let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
-        .and_then(Store::publish_new_file)
-        .expect("open the store");
+    let store = writable(&folder, &quota);
     let view = store.view().expect("the newest commit");
     let mut left = Vec::new();
     for start in records {

@@ -10,6 +10,9 @@
 //! truncates older stores under the readers gate, which each step holds shared.
 //! Nothing is synced or recovered. The last holder drops the store and gives back its room.
 //! The disk limit counts `data` and `work/` together.
+#[cfg(test)]
+mod tests;
+
 use super::failure::Failed;
 use super::folder::{DataFile, Plain, Room};
 use super::*;
@@ -442,11 +445,7 @@ impl Perishable {
 
 /// A row of `width` values as it was put and its bytes, charged to `lease`; `None` when the
 /// bytes are no row.
-pub(super) fn row(
-    value: &[u8],
-    width: usize,
-    lease: &mut Lease,
-) -> Result<Option<(Vec<Value>, u64)>> {
+fn row(value: &[u8], width: usize, lease: &mut Lease) -> Result<Option<(Vec<Value>, u64)>> {
     let Some((bytes, mut cells)) = value.split_first_chunk() else {
         return Ok(None);
     };
@@ -607,7 +606,7 @@ fn found(opened: io::Result<File>) -> io::Result<Option<File>> {
 }
 
 /// The length before each key and row in a batch.
-pub(super) fn batch_length(bytes: usize) -> [u8; LENGTH_BYTES] {
+fn batch_length(bytes: usize) -> [u8; LENGTH_BYTES] {
     (bytes as u64).to_be_bytes()
 }
 
