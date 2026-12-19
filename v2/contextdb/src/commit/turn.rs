@@ -114,9 +114,8 @@ impl Draft {
                 false => open.declarations_still_valid(&staged),
             })?
         };
-        open.commit(held, staged, Open::commit_to_store, CommitKind::User)
-            .map_err(Refusal::into_error)
-            .map(|_| ())
+        let (committed, _none) = open.commit(held, staged, Open::commit_to_store, None);
+        committed.map_err(Refusal::into_error).map(|_| ())
     }
 
     /// The parts a statement changes.
@@ -172,15 +171,6 @@ impl Stage<'_> {
         self.1.alone = alone;
     }
 
-    /// Marks the work as the DROP SINK of `name`, which removes the declaration `dropped`.
-    pub(crate) fn dropping_sink(
-        &mut self,
-        name: &str,
-        dropped: Weak<crate::memory::Owned<schema::Named>>,
-    ) {
-        self.1.dropping_sink = Some((name.to_owned(), dropped));
-    }
-
     /// The work let go and begun again, under the same turn.
     pub(crate) fn again(&mut self) -> Result<()> {
         self.1 = self.0.0.begin()?;
@@ -226,18 +216,39 @@ impl Stage<'_> {
     /// kept apart from any error of cleaning up after it.
     pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
         let Stage(held, staged) = self;
-        held.0
-            .commit(held, staged, Open::commit_to_store, kind)
-            .map(|_| ())
+        let open = held.0;
+        let (committed, _none) = open.commit_as(held, staged, Open::commit_to_store, kind, None);
+        committed.map(|_| ())
+    }
+
+    /// Commits a user's statement as [`Self::commit`] does. For the DROP SINK of `dropping`, the
+    /// sink's code connected to the dropped declaration and its counters are taken away under
+    /// the turn once the drop is saved, so a sink declared again under the name starts
+    /// disconnected and counts from nothing; the code comes back beside the result, for the
+    /// statement to let go once it holds no lock.
+    pub(crate) fn commit_statement(
+        self,
+        dropping: Option<DroppingSink<'_>>,
+    ) -> (Result<()>, Detached) {
+        let Stage(held, staged) = self;
+        let open = held.0;
+        let (committed, detached) = open.commit_as(
+            held,
+            staged,
+            Open::commit_to_store,
+            CommitKind::User,
+            dropping,
+        );
+        (committed.map(|_| ()).map_err(Refusal::into_error), detached)
     }
 
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
         let Stage(held, staged) = self;
-        held.0
-            .commit(held, staged, Open::commit_measuring_disk, CommitKind::User)
-            .map_err(Refusal::into_error)
+        let open = held.0;
+        let (committed, _none) = open.commit(held, staged, Open::commit_measuring_disk, None);
+        committed.map_err(Refusal::into_error)
     }
 
     /// Lets the refused write's staged work go and, still holding the writer's turn, deletes the
@@ -378,21 +389,49 @@ impl Open {
         Ok(held)
     }
 
-    /// Commits a write under the turn it holds, in the five steps the module doc lists, writing
-    /// it to the store with `to_store`. Answers the disk `to_store` measured, if it does.
+    /// Commits a user's write as [`Self::commit_as`] does.
     fn commit(
         &self,
         held: Held<'_>,
         staged: Staged,
         to_store: ToStore,
+        dropping: Option<DroppingSink<'_>>,
+    ) -> (
+        std::result::Result<Option<DiskMeasurement>, Refusal>,
+        Detached,
+    ) {
+        self.commit_as(held, staged, to_store, CommitKind::User, dropping)
+    }
+
+    /// Commits a write under the turn it holds, in the five steps the module doc lists, writing
+    /// it to the store with `to_store`. Answers the disk `to_store` measured, if it does, and
+    /// beside it the code the DROP SINK of `dropping` took away: none when `dropping` is none.
+    fn commit_as(
+        &self,
+        held: Held<'_>,
+        staged: Staged,
+        to_store: ToStore,
         kind: CommitKind<'_>,
-    ) -> std::result::Result<Option<DiskMeasurement>, Refusal> {
-        let (mut staged, overtaken) = self.settle_rows(&held, staged)?;
+        dropping: Option<DroppingSink<'_>>,
+    ) -> (
+        std::result::Result<Option<DiskMeasurement>, Refusal>,
+        Detached,
+    ) {
+        let (mut staged, overtaken) = match self.settle_rows(&held, staged) {
+            Ok(settled) => settled,
+            Err(refusal) => return (Err(refusal), None),
+        };
         let written = self.write(&mut staged, overtaken, to_store, kind);
         locked(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
-            Ok(written) => Ok(self.after_commit(held, staged, written)?),
-            Err(error) => Err(self.refuse_write(&held, staged, error)),
+            Ok(written) => {
+                let (finished, detached) = self.after_commit(held, staged, written, dropping);
+                (finished.map_err(Refusal::from), detached)
+            }
+            Err(error) => (
+                Err(self.delete_old_events_and_record_rollback(&held, staged, error)),
+                None,
+            ),
         }
     }
 
@@ -434,7 +473,7 @@ impl Open {
         } = super::fire(self, staged);
         match result.and_then(|()| part(&mut staged)) {
             Ok(()) => Ok((staged, overtaken)),
-            Err(error) => Err(self.refuse_write(held, staged, error)),
+            Err(error) => Err(self.delete_old_events_and_record_rollback(held, staged, error)),
         }
     }
 
@@ -473,10 +512,7 @@ impl Open {
     /// the write was rebased, its original snapshot is used to detect concurrent changes.
     fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog, quota) = (&staged.changes, &staged.catalog, &staged.quota);
-        // A write that replaced two things that depend on each other is judged as a whole.
-        for declaration in &staged.declared {
-            schema::check_declared(&declaration.plan, catalog)?;
-        }
+        check_declarations(&staged.declared, catalog)?;
         self.host(|plugin| plugin.before_commit(changes, staged.source))?;
         stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
             if changes.streaming() {
@@ -649,7 +685,7 @@ impl Open {
     ///
     /// 1. A `PURGE` publishes the moment it erased to.
     /// 2. A DROP SINK takes away the sink's code and counters, so a sink declared again under
-    ///    its name starts disconnected and counts from nothing.
+    ///    its name starts disconnected and counts from nothing. The code is handed back.
     /// 3. The turn is let go.
     /// 4. The plug-in and subscribers hear of the commit, and maintenance or delivery is woken
     ///    when there is work for it.
@@ -664,18 +700,20 @@ impl Open {
     fn after_commit(
         &self,
         held: Held<'_>,
-        mut staged: Staged,
+        staged: Staged,
         written: Option<Written>,
-    ) -> Result<Option<DiskMeasurement>> {
+        dropping: Option<DroppingSink<'_>>,
+    ) -> (Result<Option<DiskMeasurement>>, Detached) {
         let purged = written.is_some() && staged.erasing == Erasure::Purge;
         let published = if purged {
             self.publish(&held).map(drop)
         } else {
             Ok(())
         };
-        if let (Some(_), Some((name, dropped))) = (&written, staged.dropping_sink.take()) {
-            self.deliveries.forget(&name, &dropped);
-        }
+        let detached = match (&written, dropping) {
+            (Some(_), Some((name, dropped))) => self.deliveries.forget(name, dropped),
+            _ => None,
+        };
         drop(held);
         let raised = written.is_some() && staged.raise.is_some();
         let drain = raised.then(|| staged.changes.first().commit());
@@ -688,17 +726,24 @@ impl Open {
         }
         drop(staged);
         let drained = match drain {
-            Some(last) => self.delete_old_events_over_cap(&self.turn()?, Some(last)),
+            Some(last) => {
+                (self.turn()).and_then(|held| self.delete_old_events_over_cap(&held, Some(last)))
+            }
             None => Ok(()),
         };
-        published.and(drained).map(|()| reply)
+        (published.and(drained).map(|()| reply), detached)
     }
 
     /// Answers a refused write. The plug-in hears of the failure. Then the write is let go,
     /// its storage transaction and its memory with it, the oldest saved events are deleted when
     /// that makes room for it to run again, and the firings it made are stored as rolled back
     /// in a commit of their own.
-    fn refuse_write(&self, held: &Held<'_>, staged: Staged, error: Error) -> Refusal {
+    fn delete_old_events_and_record_rollback(
+        &self,
+        held: &Held<'_>,
+        staged: Staged,
+        error: Error,
+    ) -> Refusal {
         self.failed(&staged.changes, staged.source, &error);
         // The write's storage transaction would hold the pages that deleting old events frees,
         // so the write is let go before any event is deleted.
@@ -810,6 +855,16 @@ struct Written {
     event: CommitEvent,
     wake: bool,
     disk: Option<DiskMeasurement>,
+}
+
+/// Refuses `declared`, a write's declarations, when `catalog`, the catalog they make together,
+/// refuses one: a write that replaced two things that depend on each other is judged as a
+/// whole.
+pub(super) fn check_declarations(declared: &[Declaration], catalog: &Catalog) -> Result<()> {
+    for declaration in declared {
+        schema::check_declared(&declaration.plan, catalog)?;
+    }
+    Ok(())
 }
 
 /// How a commit's changes go to the store: `Open::commit_to_store`, or

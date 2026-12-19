@@ -758,13 +758,7 @@ impl View {
         bytes: &'a [u8],
         sink: &'s str,
     ) -> Result<impl Iterator<Item = EventRoute<'a>> + use<'a, 's>> {
-        let record = match self.read_event(bytes)? {
-            StoredEvent::Kept(record) => Some(record),
-            StoredEvent::Erased => None,
-        };
-        Ok(record
-            .into_iter()
-            .flat_map(move |record| record.routes_to(sink)))
+        Ok(self.read_event(bytes)?.routes_to(sink))
     }
 
     /// How many routes of the stored event `bytes` lead to `sink`, by `route` when one is named.
@@ -943,6 +937,21 @@ pub(crate) enum StoredEvent<'a> {
     Kept(EventRecord<'a>),
     /// One byte, where a row event was.
     Erased,
+}
+
+impl<'a> StoredEvent<'a> {
+    /// Every saved route to this sink. An erased event has none.
+    pub(crate) fn routes_to<'s>(
+        &self,
+        sink: &'s str,
+    ) -> impl Iterator<Item = EventRoute<'a>> + use<'a, 's> {
+        let kept = match *self {
+            StoredEvent::Kept(record) => Some(record),
+            StoredEvent::Erased => None,
+        };
+        kept.into_iter()
+            .flat_map(move |record| record.routes_to(sink))
+    }
 }
 
 /// A saved event's record, read in place. Its header is read and checked at once; its body is

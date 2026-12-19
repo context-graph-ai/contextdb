@@ -189,7 +189,9 @@ pub(super) fn asked_sink(open: &super::Open, sink: &str) -> Result<Option<Weak<O
 
 /// Moves the position of the sink declared as `asked` to `to`, with delivery and the writer's
 /// turn held. A sink a DROP SINK removed while this waited is refused, even when one was
-/// declared again under its name, and no position is made or moved.
+/// declared again under its name, and no position is made or moved. The write goes through to
+/// the data file in parts, so removing a backlog of any length holds a bounded part of it in
+/// memory, and still commits once.
 pub(super) fn seek_declared(
     open: &super::Open,
     sink: &str,
@@ -197,7 +199,7 @@ pub(super) fn seek_declared(
     to: Option<EventId>,
 ) -> Result<()> {
     let _pass = locked(&open.deliveries.active);
-    let mut staged = open.turn()?.begin()?;
+    let mut staged = open.turn()?.stage(true, &crate::query::Reader::admin())?;
     let current = staged
         .catalog
         .sink(sink)

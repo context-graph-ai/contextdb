@@ -340,6 +340,7 @@ impl ChangeSet {
     }
 
     /// Adds `deliveries` to what the sink waits for. `first` is where a sink with no record starts.
+    /// A count past what its number holds is damage.
     pub(crate) fn add_waiting(
         &mut self,
         sink: &str,
@@ -349,7 +350,8 @@ impl ChangeSet {
         let mut position = self
             .staged_position(sink)?
             .unwrap_or(SinkPosition::new(first));
-        position.waiting += deliveries;
+        position.waiting = (position.waiting.checked_add(deliveries))
+            .ok_or_else(|| self.damaged("inconsistent sink position"))?;
         self.put_sink_position(sink, &position)
     }
 

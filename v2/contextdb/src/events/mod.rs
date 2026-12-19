@@ -8,7 +8,7 @@ mod notes;
 mod rows;
 mod select;
 mod summary;
-pub(crate) use delivery::{ConnectedSink, Deliveries, Resume};
+pub(crate) use delivery::{ConnectedSink, Deliveries, Resume, Stop};
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
 pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
 /// Stages a due schedule in the commit that advances its clock.

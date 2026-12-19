@@ -154,6 +154,54 @@ fn full(name: &str) -> (PathBuf, Database) {
     (folder, db)
 }
 
+/// A transaction drops an event type, another write then routes it, and the store is then
+/// filled until a write is refused at its disk limit. The transaction's commit is refused for
+/// the route it would leave dangling and deletes no saved event: every saved event stays, and
+/// the route stays on its event type and sink. (Its own snapshot holds the pages a deletion
+/// would free, so no write deletes for room while it is open; the case where its writing turn
+/// would delete is the log past its cap, in `at_the_cap`.)
+#[test]
+fn a_transaction_whose_drop_another_write_overtook_is_refused_at_its_disk_limit_and_deletes_nothing()
+ {
+    let folder = support::folder("full-disk-refused-drop-deletes-nothing");
+    let db = support::open(&folder);
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+    ] {
+        support::run(&db, sql);
+    }
+    let dropping = db.transaction().unwrap();
+    support::run(&dropping, "DROP EVENT TYPE made");
+    support::run(&db, "CREATE ROUTE b EVENT made TO out");
+    db.set_disk_limit(support::data_file(&folder)).unwrap();
+    for id in 0.. {
+        match db.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id)) {
+            Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
+            Err(Error::DiskLimitExceeded { .. }) => break,
+            Err(other) => panic!("a fill row failed for another reason: {other:?}"),
+        }
+    }
+    let saved = support::saved_events(&db);
+    let refused = dropping.commit().map(drop);
+    assert!(
+        matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        support::saved_events(&db),
+        saved,
+        "the refusal deleted nothing"
+    );
+    let status = db.event_bus_status().unwrap();
+    let route = status.routes.iter().find(|route| route.name == "b");
+    let route = route.expect("route b stays");
+    assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+    support::close(db);
+}
+
 #[test]
 fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
     let (folder, db) = full("events-give-way-for-a-refused-write");

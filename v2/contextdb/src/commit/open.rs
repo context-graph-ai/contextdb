@@ -70,7 +70,6 @@ impl Open {
             memory_limit: None,
             raise: None,
             alone: false,
-            dropping_sink: None,
         })
     }
 
@@ -356,19 +355,30 @@ impl Open {
             true => staged.catalog.clone(),
             false => {
                 let mut changes = ChangeSet::new(view, &staged.quota)?;
-                let mut catalog = newest;
-                for declaration in &staged.declared {
-                    let (plan, now) = (&declaration.plan, declaration.now);
-                    let declared = Self::declare(plan, &catalog, &mut changes, &staged.quota, now)?;
-                    catalog = Arc::new(declared.catalog);
-                }
-                catalog
+                let again = staged.declared.iter().map(|d| (&d.plan, d.now, None));
+                Self::declare_again(again, newest, &mut changes, &staged.quota)?
             }
         };
-        for declaration in &staged.declared {
-            schema::check_declared(&declaration.plan, &catalog)?;
+        turn::check_declarations(&staged.declared, &catalog)
+    }
+
+    /// Runs declarations again, in order, over `catalog`, staging what they stage in `changes`,
+    /// and answers the catalog they make. Each declaration's effect on the catalog is written
+    /// where one is named. A refusal of any one refuses them all.
+    fn declare_again<'d>(
+        declared: impl Iterator<Item = (&'d Plan, i64, Option<&'d mut CatalogEffect>)>,
+        mut catalog: Arc<Catalog>,
+        changes: &mut ChangeSet,
+        quota: &Quota,
+    ) -> Result<Arc<Catalog>> {
+        for (plan, now, effect) in declared {
+            let declared = Self::declare(plan, &catalog, changes, quota, now)?;
+            if let Some(effect) = effect {
+                *effect = declared.effect;
+            }
+            catalog = Arc::new(declared.catalog);
         }
-        Ok(())
+        Ok(catalog)
     }
 
     /// Lays a transaction over the newest moment when another commit overtook it, that is when
@@ -410,12 +420,10 @@ impl Open {
                         .to_owned(),
                 });
             }
-            *catalog = tables;
-            for declaration in declared {
-                let (plan, now) = (&declaration.plan, declaration.now);
-                let declared = Self::declare(plan, catalog, changes, quota, now)?;
-                (*catalog, declaration.effect) = (Arc::new(declared.catalog), declared.effect);
-            }
+            let again = declared
+                .iter_mut()
+                .map(|d| (&d.plan, d.now, Some(&mut d.effect)));
+            *catalog = Self::declare_again(again, tables, changes, quota)?;
             stage::check_provenance(changes, &before, quota)?;
             overtaken = Some(before);
         }

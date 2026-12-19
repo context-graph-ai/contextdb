@@ -220,7 +220,7 @@ impl Open {
     /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/old_events.rs`)
     /// counted. The callers are a refused commit (`commit/turn.rs`), a statement refused while it
     /// stages a part (`Database::execute` in `database/mod.rs`) and a function sink's delivery
-    /// refused for room (`maintenance/deliver.rs`).
+    /// refused for room (`maintenance/deliver/sql.rs`).
     pub(crate) fn delete_old_events_for_missing_room(
         &self,
         held: &turn::Held<'_>,
@@ -354,7 +354,7 @@ fn no_room(usage: crate::store::DiskUsage, hint: &'static str) -> Error {
     Error::DiskLimitExceeded {
         operation: "write",
         current_bytes: usage.used_bytes,
-        limit_bytes: usage.limit.bytes().unwrap_or(u64::MAX),
+        limit_bytes: usage.limit_bytes,
         hint,
     }
 }

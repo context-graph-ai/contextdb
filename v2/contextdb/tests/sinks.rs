@@ -1267,7 +1267,10 @@ impl contextdb::DatabasePlugin for PausedHook {
 
 /// A sink declared again while the DROP SINK of its name is still telling its plug-in starts
 /// with no code connected and counts from nothing: the drop took the old code and counters
-/// away before it let the writer's turn go.
+/// away before it let the writer's turn go. The code taken away is the dropping statement's
+/// alone: the statement declaring the sink again never lets it go, and the drop lets it go on
+/// its own thread once it holds no lock, so a destructor of what the code captured that runs a
+/// DROP SINK runs it.
 #[test]
 fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and_clean() {
     let folder = folder("declared-again-during-drop-hook");
@@ -1277,55 +1280,90 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
     });
     let mut options = contextdb::DatabaseOpenOptions::default();
     options.plugin = Some(paused.clone());
-    let db = open_with(&folder, options).expect("open");
+    let db = Arc::new(open_with(&folder, options).expect("open"));
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE EVENT TYPE made WHEN INSERT ON t",
         "CREATE SINK out TYPE callback",
+        "CREATE SINK spare TYPE callback",
         "CREATE ROUTE a EVENT made TO out",
         "INSERT INTO t VALUES (1)",
     ] {
-        run(&db, sql);
+        run(&*db, sql);
     }
-    let old = connect(&db, "out");
+    let returned = Arc::new(Mutex::new(None));
+    let guard = DropsSpareWhenLetGo {
+        db: Arc::downgrade(&db),
+        returned: returned.clone(),
+    };
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let into = kept.clone();
+    let code = db.connect_sink("out", None, move |event| {
+        let _guard = &guard;
+        into.lock().unwrap().push(event.clone());
+        Ok(())
+    });
+    // Dropping the connection leaves the code connected: the sink's registry is its only hold.
+    drop(code.expect("connect code that runs a drop when let go"));
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(db.sink_metrics("out").unwrap().delivered, 1);
-    run(&db, "DROP ROUTE a");
+    run(&*db, "DROP ROUTE a");
     paused
         .armed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (connected, delivered) = std::thread::scope(|scope| {
-        let dropping = scope.spawn(|| run(&db, "DROP SINK out"));
+    let (connected, delivered, during, dropper) = std::thread::scope(|scope| {
+        let dropping = scope.spawn(|| run(&*db, "DROP SINK out"));
         // The drop is saved and its plug-in is being told; the writer's turn is free.
         paused.meet.wait();
-        run(&db, "CREATE SINK out TYPE callback");
+        run(&*db, "CREATE SINK out TYPE callback");
         let connected = sink_row(&db, "out")["connected"].clone();
         let delivered = db.sink_metrics("out").unwrap().delivered;
+        let during = returned.lock().unwrap().is_some();
+        let dropper = dropping.thread().id();
         paused.meet.wait();
         dropping.join().expect("the drop's thread");
-        (connected, delivered)
+        (connected, delivered, during, dropper)
     });
     assert_eq!(
         (connected, delivered),
         (Value::Bool(false), 0),
         "the sink declared again has neither the old code nor the old counts"
     );
-    assert_eq!(row_ids(&old.events), [1]);
-    old.connection.disconnect();
-    close(db);
+    assert!(
+        !during,
+        "the statement declaring the sink again let go of no code"
+    );
+    let returned = returned.lock().unwrap().take();
+    assert!(
+        matches!(&returned, Some((Ok(()), on)) if *on == dropper),
+        "the drop let its code go on its own thread, with no lock held: {returned:?}"
+    );
+    assert!(
+        db.event_bus_status()
+            .unwrap()
+            .sinks
+            .iter()
+            .all(|sink| sink.name != "spare")
+    );
+    assert_eq!(row_ids(&kept), [1]);
+    close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// Runs `DROP SINK spare` on the store when it is let go, and keeps what that returned.
+/// What a `DROP SINK spare` run by a destructor returned, and the thread it ran on.
+type Returned = Option<(contextdb::Result<()>, std::thread::ThreadId)>;
+
+/// Runs `DROP SINK spare` on the store when it is let go, and keeps what that returned and the
+/// thread it ran on.
 struct DropsSpareWhenLetGo {
     db: std::sync::Weak<Database>,
-    returned: Arc<Mutex<Option<contextdb::Result<()>>>>,
+    returned: Arc<Mutex<Returned>>,
 }
 
 impl Drop for DropsSpareWhenLetGo {
     fn drop(&mut self) {
         if let Some(db) = self.db.upgrade() {
             let dropped = db.execute("DROP SINK spare", &params! {}).map(drop);
-            *self.returned.lock().unwrap() = Some(dropped);
+            *self.returned.lock().unwrap() = Some((dropped, std::thread::current().id()));
         }
     }
 }
@@ -1360,7 +1398,7 @@ fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentr
     db.run_maintenance_cycle().expect("maintenance returns");
     let returned = returned.lock().unwrap().take();
     assert!(
-        matches!(&returned, Some(Err(Error::CallbackReentry { .. }))),
+        matches!(&returned, Some((Err(Error::CallbackReentry { .. }), _))),
         "{returned:?}"
     );
     assert_eq!(sink_row(&db, "spare")["name"], text("spare"));
@@ -1457,63 +1495,102 @@ fn a_ready_sink_after_a_full_pass_of_retrying_sinks_is_reached_by_the_next_pass(
     close(db);
 }
 
-/// A seek and a DROP SINK of a sink with a long backlog of pending deliveries, refused for
-/// memory, leave its position and every pending delivery as they were; with room enough, each
-/// removes them all in one write.
+/// Of three callback sinks owed 100 deliveries each, where every call asks to retry but the
+/// middle sink's row 86, the middle sink gets that row although the pass's 256 calls run out
+/// before it: the capped pass keeps where it left each sink, and the next pass begins at the
+/// sink after the one that made the last call and goes on from there for each.
 #[test]
-fn a_seek_or_drop_of_a_long_backlog_refused_for_memory_leaves_the_sink_as_it_was() {
-    let folder = folder("long-backlog-drop");
-    let db = store_with_sinks(&folder, &["out".to_owned()], 1024);
+fn every_sink_left_partway_by_a_capped_pass_goes_on_from_where_it_was_left() {
+    let folder = folder("resume-each-sink");
+    let sinks = ["a", "b", "c"].map(str::to_owned);
+    let db = store_with_sinks(&folder, &sinks, 100);
     let calls: Calls = Arc::default();
-    let code = retrying(&db, "out", None, &calls);
-    for _ in 0..4 {
-        db.run_maintenance_cycle().unwrap();
+    let codes: Vec<SinkConnection> = (sinks.iter())
+        .map(|sink| retrying(&db, sink, (sink == "b").then_some(86), &calls))
+        .collect();
+    let first = db.run_maintenance_cycle().unwrap();
+    assert_eq!(first.delivered, Some(0));
+    let each = |calls: &[(String, i64)], sink: &str| calls.iter().filter(|c| c.0 == sink).count();
+    let made = calls.lock().unwrap().clone();
+    assert_eq!(
+        [each(&made, "a"), each(&made, "b"), each(&made, "c")],
+        [86, 85, 85],
+        "one call for each sink in turn, until 256"
+    );
+    calls.lock().unwrap().clear();
+    let second = db.run_maintenance_cycle().unwrap();
+    assert_eq!(second.delivered, Some(1));
+    let made = calls.lock().unwrap().clone();
+    assert_eq!(
+        made[..3],
+        [
+            ("b".to_owned(), 86),
+            ("c".to_owned(), 86),
+            ("a".to_owned(), 87)
+        ],
+        "the next pass begins at the sink after the last caller, each where it was left"
+    );
+    assert_eq!(db.sink_metrics("b").unwrap().delivered, 1);
+    for code in codes {
+        code.disconnect();
     }
-    code.disconnect();
-    assert_eq!(calls.lock().unwrap().len(), 1024, "each row was tried once");
-    run(&db, "DROP ROUTE r_out");
-    let position = sink_row(&db, "out");
     close(db);
-    let pending = raw::pending_deliveries(&folder);
-    assert_eq!(pending.len(), 1024);
-    type Removal = fn(&Database) -> contextdb::Result<()>;
-    let seek: Removal = |db| db.seek_sink("out", None);
-    let drop_sink: Removal = |db| db.execute("DROP SINK out", &params! {}).map(drop);
-    for (name, removal) in [("seek", seek), ("drop", drop_sink)] {
-        let mut refused = 0;
-        let removed = (1 << 20..64 << 20).step_by(64 << 10).find(|&limit| {
-            let copy = support::folder("long-backlog-drop-copy");
+}
+
+/// A seek and a DROP SINK of a sink owed a backlog of pending deliveries each remove the whole
+/// backlog in one write, under one fixed memory limit however long the backlog is.
+#[test]
+fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
+    let limit = (support::opening::open_floor() + (2 << 20)) as u64;
+    for rows in [1_000, 4_000, 16_000] {
+        let folder = folder(&format!("backlog-under-one-limit-{rows}"));
+        let db = open(&folder);
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, c UUID CONTEXT_ID)",
+            "CREATE EVENT TYPE made WHEN INSERT ON t",
+            "CREATE SINK out TYPE callback",
+            "CREATE ROUTE r_out EVENT made TO out",
+        ] {
+            run(&db, sql);
+        }
+        let other = context(2);
+        for first in (0..rows).step_by(1_000) {
+            let values: Vec<String> = (first..first + 1_000)
+                .map(|id| format!("({id}, '{other}')"))
+                .collect();
+            run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+        }
+        // Code that may see no row of the backlog: one pass passes over every row and saves it
+        // as pending.
+        let narrowed = in_contexts(&db, &[1]);
+        let code = narrowed.connect_sink("out", None, |_| Ok(()));
+        db.run_maintenance_cycle().unwrap();
+        code.expect("connect code narrowed to another Context")
+            .disconnect();
+        drop(narrowed);
+        run(&db, "DROP ROUTE r_out");
+        close(db);
+        assert_eq!(raw::pending_deliveries(&folder).len(), rows as usize);
+        type Removal = fn(&Database) -> contextdb::Result<()>;
+        let seek: Removal = |db| db.seek_sink("out", None);
+        let drop_sink: Removal = |db| db.execute("DROP SINK out", &params! {}).map(drop);
+        for (name, removal) in [("seek", seek), ("drop", drop_sink)] {
+            let copy = support::folder("backlog-under-one-limit-copy");
             std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
             let mut options = contextdb::DatabaseOpenOptions::default();
             options.memory_limit = contextdb::MemoryLimit::Bytes(limit);
-            let Ok(db) = open_with(&copy, options) else {
-                return false;
-            };
-            let done = removal(&db);
-            drop(db);
-            match done {
-                Err(Error::MemoryLimitExceeded { .. }) => {
-                    refused += 1;
-                    assert_eq!(raw::pending_deliveries(&copy), pending, "{name} at {limit}");
-                    let db = open(&copy);
-                    assert_eq!(sink_row(&db, "out"), position, "{name} at {limit}");
-                    close(db);
-                    false
-                }
-                Err(other) => panic!("{name} at {limit} failed for another reason: {other:?}"),
-                Ok(()) => {
-                    assert!(
-                        raw::pending_deliveries(&copy).is_empty(),
-                        "{name} at {limit}"
-                    );
-                    true
-                }
-            }
-        });
-        assert!(
-            removed.is_some() && refused > 0,
-            "{name}: refused {refused} times"
-        );
+            let db = open_with(&copy, options).expect("open under the limit");
+            let removed = removal(&db);
+            close(db);
+            assert!(
+                removed.is_ok(),
+                "{name} of {rows} under {limit}: {removed:?}"
+            );
+            assert!(
+                raw::pending_deliveries(&copy).is_empty(),
+                "{name} of {rows}"
+            );
+        }
     }
 }
 

@@ -21,11 +21,12 @@ pub(crate) struct DiskMeasurement {
     pub(crate) free_bytes: u64,
 }
 
-/// The bytes `data` uses and the disk limit it is held to.
+/// The bytes `data` uses and the disk limit, in bytes, it is held to: a write waits for room
+/// only under a limit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiskUsage {
     pub(crate) used_bytes: u64,
-    pub(crate) limit: Ceiling,
+    pub(crate) limit_bytes: u64,
 }
 
 /// Where recovery stands and the disk `data` is held to.
@@ -79,24 +80,21 @@ impl Store {
             used_bytes: bytes,
             limit,
         } = self.recovery_state()?;
-        // Recovery borrows only from the declared disk; a small limit is all reserve.
-        let room = match limit {
-            Ceiling::Bytes(limit) => {
-                let reserve = match finding {
-                    Some(_) => {
-                        limit.min((limit / RECOVERY_RESERVE_DIVISOR).max(RECOVERY_RESERVE_MIN))
-                    }
-                    None => 0,
-                };
-                limit.saturating_sub(reserve).saturating_sub(bytes)
-            }
-            Ceiling::Unlimited => u64::MAX,
+        let room_enough = DiskRoom {
+            wait_usage: None,
+            below_target: false,
         };
+        let Ceiling::Bytes(limit) = limit else {
+            return Ok(room_enough);
+        };
+        // Recovery borrows only from the declared disk; a small limit is all reserve.
+        let reserve = match finding {
+            Some(_) => limit.min((limit / RECOVERY_RESERVE_DIVISOR).max(RECOVERY_RESERVE_MIN)),
+            None => 0,
+        };
+        let room = limit.saturating_sub(reserve).saturating_sub(bytes);
         if room >= RECOVERY_FREE_MIN.max(pages * super::PAGE_BYTES) {
-            return Ok(DiskRoom {
-                wait_usage: None,
-                below_target: false,
-            });
+            return Ok(room_enough);
         }
         // A write first releases freed pages no reader holds, probing up to 16 pages for them.
         let (free, _, waiting, ..) =
@@ -105,7 +103,7 @@ impl Store {
         let below = finding.is_none() && room / super::PAGE_BYTES + free + waiting < pages;
         let usage = DiskUsage {
             used_bytes: bytes,
-            limit,
+            limit_bytes: limit,
         };
         Ok(DiskRoom {
             wait_usage: wait.then_some(usage),

@@ -366,10 +366,15 @@ pub(crate) struct Staged {
     /// Set only for a statement run alone with delivery held, the one place a statement that
     /// [`crate::sql::Plan::runs_alone`] names may run.
     pub(crate) alone: bool,
-    /// The sink a DROP SINK removes, by name and by the declaration it removes. Once the drop is
-    /// saved, its code and counters are taken away before the writer's turn is let go.
-    pub(crate) dropping_sink: Option<(String, Weak<crate::memory::Owned<schema::Named>>)>,
 }
+
+/// The sink a DROP SINK removes: its name and the declaration it removes.
+pub(crate) type DroppingSink<'a> = (&'a str, &'a Weak<crate::memory::Owned<schema::Named>>);
+
+/// The code a DROP SINK took away from its sink, handed back to the statement that ran the drop
+/// so that it lets the code go once it holds no lock: what the code holds may run a statement
+/// that needs one.
+pub(crate) type Detached = Option<Arc<crate::events::ConnectedSink>>;
 
 /// One declaration a transaction ran. It is kept so that a commit another commit overtook can
 /// run it again over the newest catalog, and so that the commit can save its event.

@@ -1,6 +1,6 @@
 //! The sinks' code connected in this open, and the counters a delivery pass keeps for each.
 //! What a sink is owed is in the store: `store/sinks.rs` keeps its position in the log and its
-//! pending deliveries, and `maintenance/deliver.rs` hands the events over.
+//! pending deliveries, and `maintenance/deliver/` hands the events over.
 use super::*;
 use crate::memory::Owned;
 use crate::query::Reader;
@@ -45,36 +45,57 @@ pub(crate) struct Deliveries {
     /// dropped. A pass remembers which deliveries it tried and left owed. If this count has
     /// changed since the pass began, that list may be out of date and is ignored.
     passes_and_seeks: std::sync::atomic::AtomicU64,
-    /// Where the last pass that made all its calls stopped, for the next pass to begin at.
+    /// Where the last pass that made all its calls left its sinks, for the next pass to go on
+    /// from.
     resume: Mutex<Option<Resume>>,
-    /// The code a DROP SINK took away, kept until the statement holds no lock. A DROP SINK runs
-    /// alone, with `active` held, so it holds the code of one sink at most.
-    detached: Mutex<Option<Arc<ConnectedSink>>>,
 }
 
-/// Where the last delivery pass that made all its calls stopped: the sink, and for a callback
-/// sink the pending delivery it called last, so that the next pass begins there and the
-/// deliveries after it get their turn.
+/// Where the last delivery pass that made all its calls left each of its sinks, and which sink
+/// made its last call, so that the next pass goes on from there: every sink's deliveries get
+/// their turn however many calls the ones before them use.
 pub(crate) struct Resume {
-    pub(crate) sink: String,
-    pub(crate) after: Option<(EventId, String)>,
+    /// Every sink of the pass, in the order the pass took them.
+    stops: Vec<Stop>,
+    /// The sink of `stops` that made the pass's last call.
+    caller: usize,
+    /// Charges `stops`, moved from the pass that made them.
     _held: Lease,
 }
 
+/// Where a pass that made all its calls left one sink.
+pub(crate) struct Stop {
+    pub(crate) sink: String,
+    /// For a callback sink left partway through its pending deliveries, the one it called or
+    /// looked at last there: the next pass takes the ones after it first.
+    pub(crate) after: Option<(EventId, String)>,
+}
+
 impl Resume {
-    /// Where a pass stopped, its names charged before they are copied.
-    pub(crate) fn new(
-        quota: &Quota,
-        sink: &str,
-        after: Option<&(EventId, String)>,
-    ) -> Result<Self> {
-        let route = after.map_or(0, |(_, route)| route.len());
-        let held = quota.lease((sink.len() + route + 64) as u64, "delivery resume")?;
-        Ok(Self {
-            sink: sink.to_owned(),
-            after: after.cloned(),
+    /// Where a pass left `stops`, with `caller` the one that made its last call, and the lease
+    /// that charges them.
+    pub(crate) fn new(stops: Vec<Stop>, caller: usize, held: Lease) -> Self {
+        Self {
+            stops,
+            caller,
             _held: held,
-        })
+        }
+    }
+
+    /// Every sink of the pass, in its order.
+    pub(crate) fn stops(&self) -> &[Stop] {
+        &self.stops
+    }
+
+    /// The sink that made the pass's last call: the next pass begins at the sink after it.
+    pub(crate) fn caller(&self) -> Option<&str> {
+        self.stops.get(self.caller).map(|stop| stop.sink.as_str())
+    }
+
+    /// Forgets where the pass left `sink`, which a seek moved or a drop removed.
+    fn reset(&mut self, sink: &str) {
+        for stop in self.stops.iter_mut().filter(|stop| stop.sink == sink) {
+            stop.after = None;
+        }
     }
 }
 
@@ -150,9 +171,13 @@ impl Deliveries {
     /// Forgets a dropped sink, under the turn of the commit that dropped it: the code connected
     /// to the declaration `dropped`, and the sink's counters, so a sink declared again under the
     /// name starts disconnected and counts from nothing. A pass or readiness check that began
-    /// before sees the sinks moved. The code taken away is kept for
-    /// [`Self::take_detached`], since what it holds may run code that needs a lock held here.
-    pub(crate) fn forget(&self, name: &str, dropped: &Weak<Owned<Named>>) {
+    /// before sees the sinks moved. The code taken away is returned for the caller to let go
+    /// once it holds no lock, since what it holds may run code that needs one.
+    pub(crate) fn forget(
+        &self,
+        name: &str,
+        dropped: &Weak<Owned<Named>>,
+    ) -> Option<Arc<ConnectedSink>> {
         let mut callbacks = locked(&self.callbacks);
         let ours = callbacks
             .get(name)
@@ -160,13 +185,9 @@ impl Deliveries {
         let removed = ours.then(|| callbacks.remove(name)).flatten();
         drop(callbacks);
         locked(&self.counters).remove(name);
-        self.moved();
-        *locked(&self.detached) = removed;
-    }
-
-    /// The code the last DROP SINK took away, for its statement to let go once it holds no lock.
-    pub(crate) fn take_detached(&self) -> Option<Arc<ConnectedSink>> {
-        locked(&self.detached).take()
+        self.forget_stop(name);
+        self.bump_passes_and_seeks();
+        removed
     }
 
     /// A seek moved the sink: the next pass scans it from its new position, and every pass
@@ -175,12 +196,20 @@ impl Deliveries {
         if let Some(counters) = locked(&self.counters).get_mut(sink) {
             counters.scan = None;
         }
-        self.moved();
+        self.forget_stop(sink);
+        self.bump_passes_and_seeks();
+    }
+
+    /// Forgets where the last pass left `sink`, which a seek moved or a drop removed.
+    fn forget_stop(&self, sink: &str) {
+        if let Some(resume) = locked(&self.resume).as_mut() {
+            resume.reset(sink);
+        }
     }
 
     /// Counts a pass begun, and answers the count of passes and seeks it begins at.
     pub(crate) fn begin_pass(&self) -> u64 {
-        self.moved()
+        self.bump_passes_and_seeks()
     }
 
     /// The count of passes begun and sinks moved so far.
@@ -190,18 +219,18 @@ impl Deliveries {
     }
 
     /// Adds one to the count of passes and seeks, and answers the new count.
-    fn moved(&self) -> u64 {
+    fn bump_passes_and_seeks(&self) -> u64 {
         self.passes_and_seeks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
     }
 
-    /// Takes where the last pass that made all its calls stopped.
+    /// Takes where the last pass that made all its calls left its sinks.
     pub(crate) fn take_resume(&self) -> Option<Resume> {
         locked(&self.resume).take()
     }
 
-    /// Keeps where a pass stopped, `None` for one that did not make all its calls.
+    /// Keeps where a pass left its sinks, `None` for one that did not make all its calls.
     pub(crate) fn keep_resume(&self, resume: Option<Resume>) {
         *locked(&self.resume) = resume;
     }

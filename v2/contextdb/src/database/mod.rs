@@ -799,16 +799,15 @@ impl<A> Database<A> {
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
                 staged.alone(alone.is_some());
-                if let Plan::DropNamed {
-                    kind: crate::types::Kind::Sink,
-                    name,
-                    ..
-                } = &plan
-                    && let Some((dropped, _)) = staged.catalog.sink(name)
-                {
-                    let dropped = Arc::downgrade(dropped);
-                    staged.dropping_sink(name, dropped);
-                }
+                let dropping = match &plan {
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Sink,
+                        name,
+                        ..
+                    } => (staged.catalog.sink(name))
+                        .map(|(dropped, _)| (name, Arc::downgrade(dropped))),
+                    _ => None,
+                };
                 let quota = &staged.quota;
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
@@ -846,8 +845,11 @@ impl<A> Database<A> {
                     staging => staging?,
                 };
                 let quota = staged.quota.clone();
-                let committed = staged.commit(crate::commit::CommitKind::User);
-                released = open.deliveries.take_detached();
+                let dropping = dropping
+                    .as_ref()
+                    .map(|(name, dropped)| (name.as_str(), dropped));
+                let (committed, detached) = staged.commit_statement(dropping);
+                released = detached;
                 committed?;
                 Ok(result.measured(&quota, &self.inner.reader))
             } else {
