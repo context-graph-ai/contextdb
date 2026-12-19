@@ -20,7 +20,7 @@ use super::ivf::{
     nearest as nearest_groups, put_centroids, put_mean,
 };
 use super::seal::seal;
-use super::slot::{Screen, distance, slot_len, write_slot};
+use super::slot::{Reduced, Screen, distance, slot_len, write_slot};
 use super::train::{Mean, Round, first_centroids, groups_for, nearest, product, sampled};
 use super::unindexed::track_unindexed;
 use crate::memory::{Lease, Quota};
@@ -1810,4 +1810,22 @@ fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
     let w = unindexed_work(&v, &Catalog::load(&v, &b).unwrap(), h, &Default::default()).unwrap();
     let got: Vec<_> = w.iter().map(|w| &w.tuple).collect();
     assert_eq!(got, [&key(4), &key(1), &key(2)]);
+}
+
+/// A vector whose largest number is at the 32-bit limit is kept as it is: its scale times 127 is
+/// past the limit, so its codes would give back no number. One whose largest number is below
+/// the limit is reduced, and every number it gives back is a number.
+#[test]
+fn a_vector_at_the_32_bit_limit_is_kept_whole_and_never_reduced_to_no_number() {
+    for vector in [vec![f32::MAX], vec![-f32::MAX, 1.0], vec![0.5, f32::MAX]] {
+        assert!(Reduced::of(&vector).is_none(), "{vector:?} is kept whole");
+    }
+    for largest in [f32::MAX / 2.0, 1.0e38, 3.0e37] {
+        let reduced = Reduced::of(&[largest, -1.0]).expect("reduced below the limit");
+        let numbers = reduced.numbers();
+        assert!(
+            numbers.iter().all(|n| n.is_finite()),
+            "{largest}: {numbers:?}"
+        );
+    }
 }

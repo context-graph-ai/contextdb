@@ -224,8 +224,9 @@ pub(crate) struct Reduced {
 }
 
 impl Reduced {
-    /// The reduced form nearest `vector`; `None` for a vector of zeros or of no number, which
-    /// is kept as it is. `scale` begins as the largest size among the numbers over 127 and is
+    /// The reduced form nearest `vector`; `None` for a vector of zeros or of no number, or one
+    /// whose largest number is so near the 32-bit limit that its scale times 127 is past it, and
+    /// the codes would give back no number: each is kept as it is. `scale` begins as the largest size among the numbers over 127 and is
     /// moved until `(scale * 127.0) / 127.0` gives it back in 32-bit arithmetic; each code is
     /// its number over the scale, rounded. `Reduced::of(&r.numbers())` is `r` to the bit. The
     /// caller has reserved a byte for each number before it calls.
@@ -242,7 +243,7 @@ impl Reduced {
             };
             moves = (moves + 1) % 5;
         }
-        if scale == 0.0 {
+        if scale == 0.0 || !(scale * 127.0).is_finite() {
             return None;
         }
         let code = |x: &f32| (x / scale).round().clamp(-127.0, 127.0) as i8;
