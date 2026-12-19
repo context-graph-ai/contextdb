@@ -269,8 +269,9 @@ fn stages(
         remaining_partitions: Some(partitions),
         stalled_partitions: Some(stalled),
     };
-    let deferred = report.deferred.unwrap_or(0);
-    report.deferred = Some(deferred + delivery_deferred);
+    let mut deferred = report.deferred.unwrap_or(0);
+    deliver::defer(open, &mut deferred, delivery_deferred)?;
+    report.deferred = Some(deferred);
     // Recovery leaves vector work and compaction for the following cycle, even
     // when this step classified the final page; delivery and removal still run. A delivery
     // ready now asks for another cycle even when this one made no progress.

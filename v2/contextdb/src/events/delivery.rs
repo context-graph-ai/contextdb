@@ -10,6 +10,9 @@ use crate::types::event::EventId;
 use crate::types::{Principal, SinkError, SinkEvent};
 use std::sync::Weak;
 
+#[cfg(test)]
+mod tests;
+
 type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
 
 /// A sink's code, the reader it connected with, and the generation of its connection.
@@ -21,6 +24,14 @@ pub(crate) struct ConnectedSink {
     /// the declaration it dropped, never code connected to one declared again since.
     declared: Weak<Owned<Named>>,
     _held: Lease,
+}
+
+impl ConnectedSink {
+    /// Whether this is the connection of `generation`. It is lent, never held: a caller under the
+    /// writer's turn that compares connections never becomes the last holder of the code.
+    pub(crate) fn is(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
 }
 
 /// A sink's counters in this open and, in memory, how far its scan of the log went, so an idle
@@ -68,6 +79,8 @@ pub(crate) struct Stop {
     /// For a callback sink left partway through its pending deliveries, the one it called or
     /// looked at last there: the next pass takes the ones after it first.
     pub(crate) after: Option<(EventId, String)>,
+    /// The deliveries it took from the log since it last went back for its older pending ones.
+    pub(crate) from_log: usize,
 }
 
 impl Resume {
@@ -94,7 +107,7 @@ impl Resume {
     /// Forgets where the pass left `sink`, which a seek moved or a drop removed.
     fn reset(&mut self, sink: &str) {
         for stop in self.stops.iter_mut().filter(|stop| stop.sink == sink) {
-            stop.after = None;
+            (stop.after, stop.from_log) = (None, 0);
         }
     }
 }
@@ -162,8 +175,10 @@ impl Deliveries {
     /// owed stays in the store. The code is let go with no lock held.
     pub(crate) fn disconnect(&self, name: &str, generation: u64) {
         let mut callbacks = locked(&self.callbacks);
-        let current = callbacks.get(name).map(|entry| entry.generation);
-        let removed = (current == Some(generation)).then(|| callbacks.remove(name));
+        let current = callbacks
+            .get(name)
+            .is_some_and(|entry| entry.is(generation));
+        let removed = current.then(|| callbacks.remove(name));
         drop(callbacks);
         drop(removed);
     }
@@ -239,12 +254,13 @@ impl Deliveries {
         locked(&self.callbacks).contains_key(name)
     }
 
-    /// Whether the sink's code is the connection of `generation`. Takes no hold on the code.
+    /// Whether the sink's code is the connection of `generation`. Takes no hold on the code: the
+    /// registry's entry is only lent to [`ConnectedSink::is`].
     pub(crate) fn connected_as(&self, name: &str, generation: u64) -> bool {
         let callbacks = locked(&self.callbacks);
         callbacks
             .get(name)
-            .is_some_and(|entry| entry.generation == generation)
+            .is_some_and(|entry| entry.is(generation))
     }
 
     /// Runs `change` on the sink's counters, making empty ones the first time and counting their

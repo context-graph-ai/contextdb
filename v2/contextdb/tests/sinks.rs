@@ -1280,9 +1280,9 @@ fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// A place kept in the store for a sink that is not declared is damage to `verify`. Two sinks
-/// with no code connected whose places count more deliveries waiting together than a count
-/// holds are damage to the delivery pass, which adds up what they are owed.
+/// A place kept in the store for a sink that is not declared is damage to `verify`. A sink with
+/// no code whose place counts the most deliveries waiting a count holds, beside a sink whose
+/// code asks to retry, is damage to the delivery pass, which adds up what it leaves owed.
 #[test]
 fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
     let clock = Arc::new(Hooked::default());
@@ -1306,7 +1306,12 @@ fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
     let verified: Meets = |db| db.verify().map(drop);
     let ghost = (verified, "sink ghost, which is not declared");
     damaged("place-without-sink", ("out", "ghost"), |_| {}, ghost);
-    let delivered: Meets = |db| db.run_maintenance_cycle().map(drop);
+    // `out`, with no code, is owed the most a count holds; `spare` asks to retry its row.
+    let delivered: Meets = |db| {
+        let retry = |_: &SinkEvent| Err(contextdb::SinkError::Transient("later".into()));
+        let _code = db.connect_sink("spare", None, retry)?;
+        db.run_maintenance_cycle().map(drop)
+    };
     let most = |place: &mut [u8]| place[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
     let counted = (delivered, "inconsistent sink position");
     damaged("place-past-a-count", ("out", "out"), most, counted);
@@ -1417,10 +1422,7 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
         (Value::Bool(false), 0),
         "the sink declared again has neither the old code nor the old counts"
     );
-    assert!(
-        !during,
-        "the statement declaring the sink again let go of no code"
-    );
+    assert!(!during, "the CREATE let no code go");
     let returned = returned.lock().unwrap().take();
     assert!(
         matches!(&returned, Some((Ok(()), on)) if *on == dropper),
@@ -1559,11 +1561,9 @@ fn code_disconnected_while_a_pass_holds_the_turn_is_let_go_by_the_disconnect() {
 /// One cycle of `rotation`: its report's delivered and deferred counts, and its calls in order.
 type Pass = ((Option<u64>, Option<u64>), Vec<(String, i64)>);
 
-/// Runs `passes` maintenance cycles over a store whose `sinks` are callback sinks each sent rows
-/// 1 to `rows` of `t` by its own route. Every sink's code asks to retry each call `ready` does
-/// not accept, given the sink, the row and how many times that sink was called for it before.
-/// `between` runs before each cycle after the first. Answers each cycle, and the store with its
-/// code disconnected.
+/// Runs `passes` cycles over callback sinks `sinks`, each sent rows 1 to `rows` of `t`, whose code
+/// asks to retry each call `ready` refuses, given the sink, the row and its calls before;
+/// `between` runs before each cycle after the first. Answers each cycle, and the store.
 fn rotation(
     name: &str,
     (sinks, rows): (&[String], i64),
@@ -1577,8 +1577,7 @@ fn rotation(
         run(&db, &format!("CREATE SINK {sink} TYPE callback"));
         run(&db, &format!("CREATE ROUTE r_{sink} EVENT made TO {sink}"));
     }
-    let values: Vec<String> = (1..=rows).map(|id| format!("({id})")).collect();
-    run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    insert_rows(&db, 1..rows + 1);
     let calls: Arc<Mutex<Vec<(String, i64)>>> = Arc::default();
     let codes: Vec<SinkConnection> = (sinks.iter())
         .map(|sink| {
@@ -1612,18 +1611,18 @@ fn rotation(
     (db, made)
 }
 
-/// A pass makes at most 256 calls, and none it leaves undone waits for good:
-///
-/// - a callback whose first 256 deliveries keep asking to retry gets its 257th, since the next
-///   pass begins after the call the capped pass made last and then gives the retries their turn;
-/// - of 257 callback sinks owed one delivery each, the last gets its delivery although the 256
-///   before it keep asking to retry, since the next pass begins at the sink the last stopped at;
-/// - of three sinks owed 100 deliveries each, all retrying but the middle sink's row 86, that
-///   row is delivered: the next pass begins at the sink after the last caller, each where the
-///   capped pass left it;
-/// - row 1, asking to retry once while 256 new rows are saved before every pass, gets its second
-///   call: a sink resumed partway takes at most half a pass's calls from the log before it goes
-///   back for the retries left behind.
+/// Saves the rows `ids` of `t`.
+fn insert_rows(db: &Database, ids: std::ops::Range<i64>) {
+    let values: Vec<String> = ids.map(|id| format!("({id})")).collect();
+    run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+}
+
+/// A pass makes at most 256 calls, and none it leaves undone waits for good. The next pass
+/// begins at the sink after the last caller, each sink after the call it made last there, then
+/// gives the retries before that their turn; and a sink so resumed takes at most 128 deliveries
+/// from the log, counted across passes, before it goes back for them. So a 257th delivery behind
+/// 256 retries, a 257th sink behind 256 retrying ones, one ready row among three retrying sinks,
+/// and a retry among two sinks given 128 new rows each before every pass are all made.
 #[test]
 fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     let out = ["out".to_owned()];
@@ -1632,16 +1631,9 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     assert_eq!(made[0].0, (Some(0), Some(256)));
     assert_eq!(made[0].1.len(), 256, "a pass makes 256 calls");
     assert_eq!(made[1].0.0, Some(1));
-    assert_eq!(
-        made[1].1[0],
-        ("out".to_owned(), 257),
-        "it begins after the last call"
-    );
-    assert_eq!(
-        made[1].1[1..].iter().map(|(_, id)| *id).collect::<Vec<_>>(),
-        (1..=255).collect::<Vec<_>>(),
-        "then the retries get their turn, from the first"
-    );
+    let ids: Vec<i64> = made[1].1.iter().map(|(_, id)| *id).collect();
+    let expected: Vec<i64> = [257].into_iter().chain(1..=255).collect();
+    assert_eq!(ids, expected, "after the last call, then the first retry");
     assert_eq!(db.sink_metrics("out").unwrap().queued, 256);
     close(db);
 
@@ -1669,25 +1661,16 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     assert_eq!(db.sink_metrics("b").unwrap().delivered, 1);
     close(db);
 
-    let ready = |_: &str, id: i64, before: usize| id != 1 || before > 0;
+    let sinks = ["a", "b"].map(str::to_owned);
+    let ready = |sink: &str, id: i64, before: usize| (sink, id) != ("a", 1) || before > 0;
     let more = |db: &Database, pass: usize| {
-        let first = 256 * pass as i64 + 1;
-        let values: Vec<String> = (first..first + 256).map(|id| format!("({id})")).collect();
-        run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+        insert_rows(db, 128 * pass as i64 + 1..128 * (pass as i64 + 1) + 1)
     };
-    let (db, made) = rotation("retry-among-new-rows", (&out, 256), ready, (3, more));
-    assert_eq!(made[0].1.len(), 256, "the first pass makes all its calls");
-    let again = made[1].1.iter().position(|call| call.1 == 1);
-    assert_eq!(
-        again,
-        Some(128),
-        "half the calls from the log, then the retry"
-    );
-    assert_eq!(
-        db.sink_metrics("out").unwrap().retried,
-        1,
-        "row 1, on its second call"
-    );
+    let (db, made) = rotation("retry-among-new-rows", (&sinks, 128), ready, (3, more));
+    assert_eq!(made[0].1.len(), 256, "each sink makes 128 calls a pass");
+    assert_eq!(made[1].1.len(), 256, "new rows only");
+    assert_eq!(made[2].1[0], ("a".to_owned(), 1), "the retry first");
+    assert_eq!(db.sink_metrics("a").unwrap().retried, 1);
     close(db);
 }
 
@@ -1736,13 +1719,10 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
             let db = open_with(&copy, options).expect("open under the limit");
             let removed = removal(&db);
             close(db);
+            let left = raw::pending_deliveries(&copy).len();
             assert!(
-                removed.is_ok(),
-                "{name} of {rows} under {limit}: {removed:?}"
-            );
-            assert!(
-                raw::pending_deliveries(&copy).is_empty(),
-                "{name} of {rows}"
+                removed.is_ok() && left == 0,
+                "{name} of {rows}: {removed:?}, {left} left"
             );
         }
     }

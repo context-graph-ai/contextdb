@@ -143,7 +143,7 @@ fn save_refused_delivery(
     pass.reselect(open)?;
     if saved {
         pass.sinks[pass.at].done = true;
-        pass.report.deferred += 1;
+        defer(open, &mut pass.report.deferred, 1)?;
         pass.report
             .note_tried_and_owed(selected.id.borrowed(), runner)?;
     }

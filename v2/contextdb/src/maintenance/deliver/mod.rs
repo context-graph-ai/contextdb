@@ -40,9 +40,10 @@ use std::sync::{Arc, Weak};
 /// The most host calls and SQL attempts one pass makes.
 const PASS_CALLS: usize = 256;
 
-/// The most deliveries a sink resumed partway through its pending ones takes from the log in one
-/// pass while pending ones wait before where it resumed, before it goes back for them. So a
-/// retry left behind is tried in every pass however fast new rows arrive.
+/// The most deliveries a sink resumed partway through its pending ones takes from the log, in
+/// this pass and the passes before it, while pending ones wait before where it resumed, before
+/// it goes back for them. So a retry left behind is tried again however fast new rows arrive
+/// and however few calls each pass leaves the sink.
 const LOG_SHARE: usize = PASS_CALLS / 2;
 
 /// Work confirmed by a delivery pass and work left for the next cycle.
@@ -311,7 +312,7 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                         // the log is saved as pending when the pass next saves.
                         Admission::Hidden => {
                             pass.sinks[at].skipped |= from_log;
-                            pass.report.deferred += 1;
+                            defer(open, &mut pass.report.deferred, 1)?;
                             continue;
                         }
                         Admission::Gone | Admission::Marked => {}
@@ -322,7 +323,7 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                     calls += 1;
                     pass.report.progressed = true;
                     pass.last = Some(invoke_sink(open, callback, marked));
-                    pass.note_call_outcome(&runner)?;
+                    pass.note_call_outcome(open, &runner)?;
                 }
             }
             pass.capped = calls == PASS_CALLS;
@@ -386,7 +387,8 @@ struct SinkState {
     in_log: bool,
     /// The first event the scan has not looked at.
     scan: EventId,
-    /// The deliveries this pass took from the log for the sink.
+    /// The deliveries the sink took from the log while resumed partway, since it last went back
+    /// for the pending ones it left behind; kept from pass to pass.
     from_log: usize,
     /// Whether this pass began partway through this sink's pending deliveries, where the last
     /// pass that made all its calls left it, and so must go back for the ones before that point
@@ -437,6 +439,7 @@ fn resume_where_left(sinks: &mut [SinkState], resume: &Resume) -> Result<()> {
             sink.set_pending_after(*event, route)?;
             sink.held.grow(route.len() as u64)?;
             sink.wrap = Wrap::AfterLog(*event, route.clone());
+            sink.from_log = stop.from_log;
         }
     }
     if let Some(caller) = resume.caller() {
@@ -461,8 +464,7 @@ fn owed_sinks(open: &Open, held: &mut Lease, deferred: &mut u64) -> Result<Vec<S
         };
         let runnable = sink.sink_type.function().is_some() || open.deliveries.connected(&sink.name);
         if !runnable || position.waiting == 0 {
-            let total = deferred.checked_add(position.waiting);
-            *deferred = total.ok_or_else(|| view.damaged("inconsistent sink position"))?;
+            defer(open, deferred, position.waiting)?;
             continue;
         }
         let scan = open.deliveries.kept_scan(&sink.name);
@@ -541,7 +543,7 @@ impl PassState {
 
     /// Notes the outcome in `last` before it is saved: the sink's position among its pending
     /// deliveries moves past it, and one to be tried again is deferred and left out of readiness.
-    fn note_call_outcome(&mut self, runner: &Runner) -> Result<()> {
+    fn note_call_outcome(&mut self, open: &Open, runner: &Runner) -> Result<()> {
         let Some(called) = &self.last else {
             return Ok(());
         };
@@ -555,7 +557,7 @@ impl PassState {
             called.outcome,
             DeliveryOutcome::Retry | DeliveryOutcome::Uncertain
         ) {
-            self.report.deferred += 1;
+            defer(open, &mut self.report.deferred, 1)?;
             self.report.note_tried_and_owed(id, runner)?;
         }
         Ok(())
@@ -652,9 +654,11 @@ impl PassState {
                 sink.held.give(&mut held, sink.held.bytes());
                 let partway = sink.callback && !sink.done;
                 let after = sink.pending_after.filter(|_| partway);
+                let from_log = if partway { sink.from_log } else { 0 };
                 Stop {
                     sink: sink.name,
                     after,
+                    from_log,
                 }
             });
             Resume::new(stops.collect(), at, held)
@@ -735,8 +739,18 @@ fn select_delivery(
             let (sink, event, route) = (&state.name, refusal.event, &refusal.route);
             pass.note_tried_and_owed(PendingId { sink, event, route }, runner)?;
         }
-        pass.deferred += 1;
+        defer(open, &mut pass.deferred, 1)?;
     }
+}
+
+/// Adds `count` deliveries to the `total` a pass or a cycle defers. Each is a delivery the
+/// store owes, so a total past a 64-bit count comes only from a damaged sink position.
+pub(super) fn defer(open: &Open, total: &mut u64, count: u64) -> Result<()> {
+    let Some(sum) = total.checked_add(count) else {
+        return Err(open.newest()?.0.damaged("inconsistent sink position"));
+    };
+    *total = sum;
+    Ok(())
 }
 
 /// Whether the sink has a delivery ready now, found as a pass would find it. A delivery in
@@ -839,7 +853,7 @@ fn next_candidate(
         // Once the log has given its share, a sink resumed partway goes back for the pending
         // deliveries it left behind, if any wait; with none, the log goes on.
         let behind = match &state.wrap {
-            Wrap::AfterLog(last, route) if state.from_log == LOG_SHARE => {
+            Wrap::AfterLog(last, route) if state.from_log >= LOG_SHARE => {
                 let mut behind = false;
                 view.pending_deliveries(&name, None, &mut |id, _| {
                     behind = (id.event, id.route) <= (*last, route.as_str());
@@ -887,6 +901,7 @@ fn next_candidate(
             state.clear_pending_after();
             state.in_log = false;
             state.wrap = Wrap::UpTo(last, last_route);
+            state.from_log = 0;
             return next_candidate(looked, runner, state, skip);
         };
         let Some(load) = load else {
@@ -904,7 +919,7 @@ fn next_candidate(
         if let Load::Ready { event, held } = load {
             // Its other routes, pending once it is marked, are looked at next.
             state.in_log = false;
-            state.from_log += 1;
+            state.from_log += usize::from(matches!(state.wrap, Wrap::AfterLog(..)));
             let seen = view.commit();
             return Selected::new(id, event, (Source::Log, seen), held).map(Candidate::Selected);
         }
