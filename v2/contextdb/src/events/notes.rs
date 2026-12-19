@@ -21,13 +21,11 @@
 //! deletes the oldest; `query/events.rs` prints them for `SHOW EVENTS`.
 
 use super::CommitEvent;
-use crate::settings::{Declared, SETTINGS};
+use crate::settings::{SETTINGS, event_value};
 use crate::sql::Plan;
 use crate::store::{ChangeSet, Read as _};
 use crate::types::Result;
-use crate::types::event::{
-    Change, Commit, CommitSummary, NameList, SchemaObject, SchemaOp, SettingValue,
-};
+use crate::types::event::{Change, Commit, CommitSummary, NameList, SchemaObject, SchemaOp};
 
 /// A declaration a commit ran, with the statement that made it and whether it took the place
 /// of another declaration of its kind and name.
@@ -73,32 +71,15 @@ fn save_settings(changes: &mut ChangeSet, commit: &Commit<'_>) -> Result<()> {
             continue;
         };
         let from = changes.base().setting(slot)?;
-        let name = setting_name(statement);
+        let name = statement[4..].replace(' ', "_").to_ascii_lowercase();
         let change = Change::Setting {
             name: &name,
-            from: setting_value(slot, from),
-            to: setting_value(slot, to),
+            from: event_value(slot, from),
+            to: event_value(slot, to),
         };
         changes.put_event(*commit, change)?;
     }
     Ok(())
-}
-
-/// A setting's name as events print it: `SET STORAGE_COMPACTION MIN_INTERVAL` is
-/// `storage_compaction_min_interval`.
-fn setting_name(statement: &str) -> String {
-    let words = statement.strip_prefix("SET ").unwrap_or(statement);
-    words.replace(' ', "_").to_ascii_lowercase()
-}
-
-/// A setting's declared value as an event keeps it: a ratio as its fraction, any other number
-/// as a whole number.
-fn setting_value(slot: usize, declared: Declared) -> SettingValue {
-    match declared {
-        Declared::Default => SettingValue::Default,
-        Declared::Unlimited => SettingValue::Unlimited,
-        Declared::Value(number) => crate::settings::stored_number(slot, number),
-    }
 }
 
 /// The change a declaration made, with the `statement` that made it; `None` for a plan that

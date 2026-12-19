@@ -75,7 +75,14 @@ impl Open {
 
     pub(crate) fn transaction_stage(&self, reader: &query::Reader) -> Result<turn::Draft> {
         let mut staged = self.begin()?;
-        (staged.number, staged.source) = (self.number(), CommitSource::User);
+        staged.number = self.number();
+        if staged.number.0 == u64::MAX {
+            return Err(staged
+                .changes
+                .base()
+                .damaged("the store has exhausted its transaction numbers"));
+        }
+        staged.source = CommitSource::User;
         staged.reader = reader.clone();
         Ok(turn::Draft(
             self.this.clone(),
@@ -84,10 +91,10 @@ impl Open {
         ))
     }
 
-    /// The next transaction's number: one past every number given out and every commit.
+    /// The next transaction's number, or MAX when numbering is exhausted. MAX cannot commit.
     pub(crate) fn number(&self) -> TxId {
         let mut last = locked(&self.numbered);
-        *last += 1;
+        *last = last.saturating_add(1);
         TxId(*last)
     }
 

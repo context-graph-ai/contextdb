@@ -1,13 +1,7 @@
 //! The change set: what one transaction means to change, staged in memory until commit.
 use super::*;
 
-/// The change set to write with: everything one transaction means to change, held in memory
-/// until it is committed or dropped.
-///
-/// Its memory is charged to the quota it was made with, and every `put` refuses with
-/// `MemoryLimitExceeded` rather than grow past the limit. Dropping it discards the changes.
-/// `write` decides which index entries and count changes go with a row; this type records them
-/// and nothing more.
+/// Staged changes and their quota charges. Dropping the set discards its work.
 pub struct ChangeSet {
     pub(crate) rows_read: Counter<u64>,
     pub(super) base: View,
@@ -303,17 +297,9 @@ impl ChangeSet {
             .shrink(((capacity - self.calls.capacity()) * size_of::<(Undo, u64)>()) as u64);
     }
 
-    /// Stages a row, new or replacing the row with this key. Large text, JSON and vector values
-    /// are kept beside the row when it is written; the caller does not split them. A
-    /// [`Cell::Beside`] is a value this row holds already, handed back as it was read: it is
-    /// written as the same place and none of its bytes is read or written.
-    ///
-    /// `compact` names the vector cells to keep in one byte a number, each with its scale and
-    /// codes: such a cell is written as the tag `0x88`, its count of numbers, the scale and one
-    /// signed byte a number, and every other vector as its numbers.
-    ///
-    /// `new_key` says the transaction found no row at this key. The answer given the first
-    /// time a key is staged is the one kept, and [`ChangeSet::rows_changed`] hands it back.
+    /// Stages a row. Large inline values are sliced at commit and existing beside cells keep
+    /// their slices. `compact` supplies reduced vector cells. The first stage for a key records
+    /// whether the transaction originally found a row there.
     pub(crate) fn put_row(
         &mut self,
         table: TableId,
@@ -322,19 +308,8 @@ impl ChangeSet {
         compact: Vec<Compact>,
         new_key: bool,
     ) -> Result<()> {
-        let mut left = Vec::new();
-        let values = cells
-            .into_iter()
-            .enumerate()
-            .map(|(slot, cell)| match cell {
-                Cell::Here(value) => value,
-                Cell::Beside(kept) => {
-                    left.push((slot, kept));
-                    Value::Null
-                }
-            });
-        let values = Some(values.collect());
-        self.stage_row(table, key, values, left, compact, new_key)
+        let (values, left) = record::split_cells(cells);
+        self.stage_row(table, key, Some(values), left, compact, new_key)
     }
 
     /// Stages the removal of a row and of the values kept beside it. A key first staged here
@@ -570,9 +545,9 @@ impl ChangeSet {
         self.put_number(disk::LAST_AUDIT, value)
     }
 
-    /// Exactly the number disk::write stores, after set_number and rebase.
+    /// The commit number after numbering and rebase. The writer refuses MAX.
     pub(crate) fn commit_number(&self) -> TxId {
-        TxId(self.number.0.max(self.base.commit().0 + 1))
+        TxId(self.number.0.max(self.base.commit().0.saturating_add(1)))
     }
 
     /// Stages one of the numbers kept for the vector part.

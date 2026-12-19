@@ -1,29 +1,15 @@
 //! The store a statement moves its working rows to when they do not fit in its memory.
 //!
-//! A sort, a GROUP BY, a DISTINCT, the right side of a join, a WITH name, an IN list, a graph
-//! walk and a cursor's answer each hold rows while a statement runs. When memory runs short, a
-//! holder writes its rows to a store in the database's `work/` folder. A statement has at most one
-//! such store open at a time: the first holder to move opens it, overlapping holders share it
-//! (each in a table of its own), and its folder and opening charge (page cache, page maps of its
-//! first 4 GiB, and a 64 KiB batch: about 1.06 MiB) are released when the last active holder
-//! drops. While it stays open, each additional holder pays only its own 64 KiB batch. A holder
-//! reads its table a bounded piece at a time and keeps no read open between pieces, so one table
-//! can be read while another is written.
+//! Sorts, groups, DISTINCT, joins, WITH names, IN lists, graph walks and cursors share one
+//! spill store per statement. Each active holder takes a table and a 64 KiB batch. The first
+//! holder also pays for the page cache and the maps of the first 4 GiB (about 1.06 MiB total).
+//! Reads hold no range between batches, so another table can write.
 //!
-//! The store is the folder `work/<commit>-<pid>-<seq>/`, holding a `data` file and a `lock`:
-//! - `<commit>` is the commit the statement reads. A purge cuts the `data` of every store made
-//!   at an older commit to no bytes, so purged rows do not live on in `work/`.
-//! - `<pid>` is the process that made it. Its `lock` is held while the statement runs; a folder
-//!   whose `lock` nobody holds was left by a process that died, and the next store opened, or
-//!   the next writer open, removes it.
-//! - `<seq>` counts the stores the process has opened, so statements and cursors running at the
-//!   same time in one process each have their own folder.
-//!
-//! Normal lifecycle: nothing in `work/` is flushed to disk (no fsync) or recovered after a crash;
-//! Rust ownership (`Drop`) removes the folder automatically when its last table drops (when the
-//! statement ends, or when a cursor closes or finishes). External override: a concurrent writer
-//! running `PURGE` truncates still-open older `work/` files so erased rows never survive on disk;
-//! each table holds its own readers-gate lock shared so `PURGE` never meets a write half done. The disk limit counts `data` and `work/` together in `room`.
+//! The store lives in `work/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
+//! A live store holds its `lock`; open and spill sweep folders without a live owner. A PURGE
+//! truncates older stores under the readers gate, which each step holds shared.
+//! Nothing is synced or recovered. The last holder drops the store and gives back its room.
+//! The disk limit counts `data` and `work/` together.
 use super::failure::Failed;
 use super::folder::{DataFile, Plain, Room};
 use super::*;
@@ -31,13 +17,10 @@ use crate::system::{self, Opening};
 use redb::ReadableTable as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
 
-/// The page cache, charged to the owner's session, and the bytes of a batch of rows.
-/// Page-cache budget (256 KiB, one per statement spill store) and flush/scan batch target
-/// (64 KiB, one per holder; large rows and `put_new` still write singly). Guesstimate: small
-/// enough that spilling does not consume the RAM it is trying to free, large enough to batch
-/// small rows.
+/// The page cache per statement and the batch target per holder. Larger rows write singly.
 const CACHE: u64 = 256 * crate::types::KIB;
 const WRITE: usize = (64 * crate::types::KIB) as usize;
+const LENGTH_BYTES: usize = size_of::<u64>();
 /// What a store takes to open and write its first batch: its page cache, the page maps of its
 /// first 4 GiB, and the batch.
 pub(crate) const OPENING: u64 = CACHE + super::writer_file_index_bytes(0) + WRITE as u64;
@@ -160,9 +143,7 @@ pub(crate) struct Perishable {
 }
 
 impl Store {
-    /// A store of its own in `work/` of the folder `view` holds open, made under the readers
-    /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
-    /// charged to `lease`'s quota. A refusal names `operation`.
+    /// Opens a statement's store under the shared readers gate, charging its cache and page maps.
     fn open(view: &View, lease: &mut Lease, operation: &'static str) -> Result<Store> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut lease = lease.split(0);
@@ -238,7 +219,7 @@ impl Perishable {
         let (batch, width) = (&mut self.batch.0, row.len());
         let (at, cells) = (batch.len(), row.iter().map(value_len).sum::<usize>() + 8);
         let [form, scratch] = keys::working_len(key);
-        let need = (at + 8 + form + cells).max(WRITE);
+        let need = (at + 2 * LENGTH_BYTES + form + cells).max(WRITE);
         if need > batch.capacity() {
             self.lease.grow((need - batch.capacity()) as u64)?;
             batch.reserve_exact(need - at);
@@ -246,16 +227,17 @@ impl Perishable {
         // The lists JSON objects' pairs are ordered in while the key is written, then freed.
         let mut sorting = self.lease.split(0);
         sorting.grow(scratch as u64)?;
-        batch.extend([0; 4]);
+        batch.extend([0; LENGTH_BYTES]);
         let ordered = working(batch, key, &self.descending);
         drop(sorting);
         if !ordered {
             batch.truncate(at);
             return Err(unordered());
         }
-        let len = (batch.len() - at - 4) as u32;
-        batch[at..at + 4].copy_from_slice(&len.to_be_bytes());
-        batch.extend_from_slice(&(cells as u32).to_be_bytes());
+        let start = at + LENGTH_BYTES;
+        let len = batch_length(batch.len() - start);
+        batch[at..start].copy_from_slice(&len);
+        batch.extend_from_slice(&batch_length(cells));
         batch.extend_from_slice(&bytes.to_be_bytes());
         row.iter().for_each(|value| put_value(batch, value));
         self.width = width;
@@ -624,10 +606,15 @@ fn found(opened: io::Result<File>) -> io::Result<Option<File>> {
     })
 }
 
+/// The length before each key and row in a batch.
+pub(super) fn batch_length(bytes: usize) -> [u8; LENGTH_BYTES] {
+    (bytes as u64).to_be_bytes()
+}
+
 /// The next of the parts of a batch, each written after its length.
 fn take<'b>(rest: &mut &'b [u8]) -> &'b [u8] {
-    let (len, more) = rest.split_at(4);
-    let (part, more) = more.split_at(u32::from_be_bytes(len.try_into().unwrap()) as usize);
+    let (len, more) = rest.split_first_chunk().unwrap();
+    let (part, more) = more.split_at(u64::from_be_bytes(*len) as usize);
     *rest = more;
     part
 }

@@ -65,13 +65,9 @@ impl Store {
         })
     }
 
-    /// Measures the room a write has under the disk limit, against a target of `pages` pages.
-    /// It is asked under the writer's turn, so nothing else of this process grows `data`.
-    ///
-    /// The folder is counted again first when its count is not the length of `data`, and the
-    /// storage library's limit is taken from it. The pages a write can take are the growth left
-    /// under the limit, the free pages, and the pages earlier commits freed that no reader holds.
-    /// While recovery is still finding free pages, no write is counted as below its target.
+    /// Measures room under the writer's turn. A write can take unused room under the disk limit,
+    /// free pages and pages earlier commits freed that no reader holds. While recovery is still
+    /// finding pages, no write is counted as below its target.
     pub(crate) fn measure_write_room(&self, pages: u64) -> Result<DiskRoom> {
         self.recount();
         self.fit();
@@ -134,15 +130,12 @@ impl Store {
     /// from the files, so a growth a dead sort asked for and never made is let go. A count it
     /// cannot make leaves the one there.
     fn recount(&self) {
-        let Some(backend) = self.held.backend.upgrade() else {
+        let Some((room, backend)) = self.room.get().zip(self.held.backend.upgrade()) else {
             return;
         };
-        let Ok(len) = backend.len() else {
+        if !backend.len().is_ok_and(|len| len != room.numbers().0) {
             return;
-        };
-        let Some(room) = self.room.get().filter(|room| room.numbers().0 != len) else {
-            return;
-        };
+        }
         if let Ok(gate) = self.dir.open("readers".as_ref(), Folder)
             && gate.try_lock().is_ok()
         {
@@ -168,7 +161,9 @@ impl Store {
             .upgrade()
             .and_then(|b| b.len().ok())
             .unwrap_or(used);
-        let left = (limit.bytes()).map(|limit| (len + limit.saturating_sub(used)).min(limit));
+        let left = limit
+            .bytes()
+            .map(|limit| limit - used.min(limit).saturating_sub(len));
         self.data.set_file_size_limit(left);
     }
 }

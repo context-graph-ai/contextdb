@@ -1,4 +1,5 @@
 //! Declared settings: one slot, reader and check for every policy.
+use crate::types::event::SettingValue;
 use crate::types::{Ceiling, MemoryLimit};
 use crate::{Error, Result};
 
@@ -37,13 +38,13 @@ impl Declared {
 fn ratio(at: usize, number: u64) -> Option<f64> {
     matches!(SETTINGS[at].1, Ratio(_)).then(|| f64::from_bits(number))
 }
-/// The number the setting at `at` stores, read by its kind: a ratio as its fraction, any other
-/// as the whole number.
-pub(crate) fn stored_number(at: usize, number: u64) -> crate::types::event::SettingValue {
-    ratio(at, number).map_or(
-        crate::types::event::SettingValue::Whole(number),
-        crate::types::event::SettingValue::Ratio,
-    )
+/// The declared value a setting change records.
+pub(crate) fn event_value(at: usize, declared: Declared) -> SettingValue {
+    match declared {
+        Declared::Default => SettingValue::Default,
+        Declared::Unlimited => SettingValue::Unlimited,
+        Declared::Value(n) => ratio(at, n).map_or(SettingValue::Whole(n), SettingValue::Ratio),
+    }
 }
 /// The number the setting at `at` stores, as users read it.
 pub(crate) fn value(at: usize, number: u64) -> crate::types::Value {
@@ -271,37 +272,44 @@ pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     n.map(Declared::Value)
 }
 pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<()> {
-    let Declared::Value(next) = declared else {
-        return Ok(());
-    };
-    let valid = match SETTINGS[at as usize].1 {
-        // Stored values stay below the `RESET` and `UNLIMITED` markers.
-        Bytes => next < RESET,
-        Ratio(other) => {
-            let n = f64::from_bits(next);
-            let peer = values[other as usize].number().unwrap_or(other.default());
-            let peer = f64::from_bits(peer);
-            (0.0..=1.0).contains(&n)
-                && if at == CompactionStart {
-                    n > peer
-                } else {
-                    n < peer
-                }
+    let slot = at as usize;
+    let fits_peer = match (SETTINGS[slot].1, declared) {
+        (Ratio(other), Declared::Value(next)) => {
+            let peer = f64::from_bits(values[other as usize].number().unwrap_or(other.default()));
+            let next = f64::from_bits(next);
+            if at == CompactionStart {
+                next > peer
+            } else {
+                next < peer
+            }
         }
-        // The compaction interval may be set to zero; a poll interval of zero is refused.
-        Seconds => (next > 0 || at == CompactionInterval) && next < RESET,
-        Count => next > 0 && next <= u32::MAX as u64,
-        Many => next <= u32::MAX as u64,
+        _ => true,
     };
-    if valid {
-        Ok(())
-    } else {
-        Err(Error::PlanError(format!(
+    if !fits_peer || stored(slot, declared).is_none() {
+        return Err(Error::PlanError(format!(
             "{} is out of range or crosses the other ratio",
             SETTINGS[at as usize].0
-        )))
+        )));
     }
+    Ok(())
 }
+
+/// Checks a declaration's stored value. Resetting a ratio can cross its peer, so the
+/// relationship between the ratios is checked only when setting an explicit value.
+pub(crate) fn stored(slot: usize, declared: Declared) -> Option<Declared> {
+    use Declared::{Default, Unlimited, Value};
+    let valid = match (SETTINGS[slot].1, declared) {
+        (_, Default) | (Bytes, Unlimited) => true,
+        (_, Unlimited) => false,
+        (Bytes, Value(n)) => n < RESET,
+        (Ratio(_), Value(n)) => (0.0..=1.0).contains(&f64::from_bits(n)),
+        (Seconds, Value(n)) => (n > 0 || slot == CompactionInterval as usize) && n < RESET,
+        (Count, Value(n)) => (1..=u32::MAX as u64).contains(&n),
+        (Many, Value(n)) => n <= u32::MAX as u64,
+    };
+    valid.then_some(declared)
+}
+
 pub(crate) fn load(mut get: impl FnMut(usize) -> Result<Declared>) -> Result<Values> {
     let mut values = [Declared::Default; 8];
     for (at, value) in values.iter_mut().enumerate() {

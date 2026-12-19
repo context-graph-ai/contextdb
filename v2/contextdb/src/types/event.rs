@@ -49,10 +49,9 @@ impl EventId {
         self.index
     }
 
-    /// The next index in the same commit, whether or not an event has it: where a walk that
-    /// has looked at this event goes on.
+    /// Where a walk goes on after a saved event. The final index is reserved for this cursor.
     pub(crate) const fn following(self) -> Self {
-        Self::new(self.commit, self.index.saturating_add(1))
+        Self::new(self.commit, self.index + 1)
     }
 }
 

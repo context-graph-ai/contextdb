@@ -143,7 +143,7 @@ fn stages(
     let totals = locked(&open.live).clone();
     let work = vector::unindexed_work(&view, &catalog, &mut listed, &totals)?;
     drop((view, catalog));
-    let (mut done, mut remaining, mut partitions, mut stalled) = (0, 0, 0, 0);
+    let mut done = 0;
     // Partitions whose step was refused for disk room, each stamped in a writer turn at the
     // committed state the refused attempt began from, and not if a commit came between, with
     // whether the disk was full; the cycle goes on to the others.
@@ -249,7 +249,8 @@ fn stages(
         changed |= more_compaction;
     }
     let (view, catalog) = open.newest()?;
-    remaining += view.vector_number(VectorNumber::Pending)?;
+    let mut remaining = view.vector_number(VectorNumber::Pending)?;
+    let (mut partitions, mut stalled) = (0, 0);
     for item in &work {
         let (vectors, waiting, blocked) = vector::progress(
             item,
@@ -258,7 +259,9 @@ fn stages(
             &mut listed,
             locked(&open.live).live(item.vector),
         )?;
-        remaining += vectors;
+        remaining = remaining.checked_add(vectors).ok_or_else(|| {
+            view.damaged("maintenance vectors remaining exceed their largest count")
+        })?;
         partitions += waiting;
         stalled += blocked;
     }
@@ -269,9 +272,7 @@ fn stages(
         remaining_partitions: Some(partitions),
         stalled_partitions: Some(stalled),
     };
-    let mut deferred = report.deferred.unwrap_or(0);
-    deliver::defer(open, &mut deferred, delivery_deferred)?;
-    report.deferred = Some(deferred);
+    deliver::defer(open, report.deferred.get_or_insert(0), delivery_deferred)?;
     // Recovery leaves vector work and compaction for the following cycle, even
     // when this step classified the final page; delivery and removal still run. A delivery
     // ready now asks for another cycle even when this one made no progress.
@@ -416,8 +417,9 @@ pub(crate) fn compact(
                 RefusalAction::Stop { terminal } => {
                     drop(held);
                     refused(report, readers);
+                    let terminal = terminal || k == u32::MAX;
                     open.store
-                        .remember(|space| space.retry = (mark, k + 1, terminal));
+                        .remember(|space| space.retry = (mark, k.saturating_add(1), terminal));
                     (report.compaction_advanced, report.compaction_pages_read) =
                         (Some(!terminal), Some(read));
                     return Ok(false);

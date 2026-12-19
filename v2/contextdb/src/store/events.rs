@@ -71,9 +71,8 @@ pub(super) fn event_id(key: &[u8]) -> Option<EventId> {
         return None;
     };
     let (commit, index) = rest.split_first_chunk::<8>()?;
-    let index = <[u8; 4]>::try_from(index).ok()?;
-    let commit = TxId(u64::from_be_bytes(*commit));
-    Some(EventId::new(commit, u32::from_be_bytes(index)))
+    let index = u32::from_be_bytes(index.try_into().ok()?);
+    (index < u32::MAX).then_some(EventId::new(TxId(u64::from_be_bytes(*commit)), index))
 }
 
 // The layout of a record. Every number is little-endian and every text is its length in four
@@ -286,13 +285,12 @@ impl ChangeSet {
         self.stage_event(event.id(), encoded, charge)
     }
 
-    /// The id the commit's next event takes. Refused when the commit already holds as many
-    /// events as an index counts.
+    /// The id the next event takes, reserving the last index for an end-of-commit cursor.
     fn next_event(&self, commit: Commit<'_>) -> Result<EventId> {
-        self.next_event_index
-            .checked_add(1)
-            .ok_or(Error::EventTooLarge)?;
-        Ok(EventId::new(commit.id(), self.next_event_index))
+        let index = self.next_event_index;
+        (index < u32::MAX)
+            .then_some(EventId::new(commit.id(), index))
+            .ok_or(Error::EventTooLarge)
     }
 
     /// Stages `encoded` as event `id`, charged `charge`, and moves to the next index. The
@@ -752,6 +750,9 @@ impl View {
         let Some(found) = found else {
             return Ok(false);
         };
+        if id.index() == u32::MAX {
+            return Err(self.damaged("an invalid event key"));
+        }
         each(found.value())?;
         Ok(true)
     }
@@ -839,9 +840,9 @@ impl View {
         let range = first.0.as_slice()..=last.0.as_slice();
         let summary = self.told(self.tables.vectors.range(range))?.next_back();
         let missing = || self.damaged("a saved commit does not end in its summary");
-        let (_, value) = self.told(summary.ok_or_else(missing)?)?;
-        let summary = match read_event(value.value()) {
-            Some(StoredEvent::Kept(record)) => record.commit_layer(),
+        let (key, value) = self.told(summary.ok_or_else(missing)?)?;
+        let summary = match (event_id(key.value()), read_event(value.value())) {
+            (Some(_), Some(StoredEvent::Kept(record))) => record.commit_layer(),
             _ => None,
         };
         let (at, principal) = summary.ok_or_else(missing)?;
@@ -1321,8 +1322,8 @@ impl<'a> EventRecord<'a> {
             return Ok(None);
         };
         let names = row_body.names;
-        held.room(values, names.len())?;
-        values.reserve_exact(names.len());
+        held.grow(names.len() as u64 * size_of::<Value>() as u64)?;
+        *values = Vec::with_capacity(names.len());
         if !read_row_values(row_body, held, &|_| true, |_, value| values.push(value))? {
             return Ok(None);
         }

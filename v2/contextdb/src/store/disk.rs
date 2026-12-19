@@ -151,11 +151,25 @@ pub(super) fn save_slices(
     bytes: &[u8],
     write: &redb::WriteTransaction,
 ) -> Stored<u64> {
+    save_slices_accounted(beside, free, bytes, write, &mut 0)
+}
+
+fn save_slices_accounted(
+    beside: &mut redb::Table<'_, u64, &'static [u8]>,
+    free: &mut u64,
+    bytes: &[u8],
+    write: &redb::WriteTransaction,
+    unwritten: &mut u64,
+) -> Stored<u64> {
     let first = *free;
-    for slice in bytes.chunks(SLICE) {
-        beside.insert_discard(*free, slice)?;
+    *free = first
+        .checked_add(bytes.len().div_ceil(SLICE) as u64)
+        .ok_or_else(unsound)?;
+    for (place, slice) in (first..*free).zip(bytes.chunks(SLICE)) {
+        beside.insert_discard(place, slice).inspect_err(|_| {
+            *unwritten = bytes.len() as u64 - (place - first) * SLICE as u64;
+        })?;
         checkpoint(write)?;
-        *free += 1;
     }
     Ok(first)
 }
@@ -257,7 +271,8 @@ pub(super) fn declared(stored: Option<u64>) -> Declared {
 
 /// The stored setting: absent or `DEFAULT`, explicit `UNLIMITED`, or a number.
 fn setting(numbers: &impl ReadableTable<u64, u64>, at: usize) -> Stored<Declared> {
-    Ok(declared(numbers.get(setting_key(at))?.map(|n| n.value())))
+    let value = declared(numbers.get(setting_key(at))?.map(|n| n.value()));
+    crate::settings::stored(at, value).ok_or_else(unsound)
 }
 
 /// The memory limit explicitly remembered by the newest commit.
@@ -353,6 +368,9 @@ impl CommittedTables {
             Tables::Read(read, _) => (read.commit_id(), TxId(number(&numbers, COMMIT)?)),
             Tables::Write(_, first) => (first.physical, first.commit),
         };
+        if commit.0 == u64::MAX {
+            return Err(unsound());
+        }
         Ok(CommittedTables {
             physical,
             rows: read.open_table(ROWS)?,
@@ -778,9 +796,13 @@ impl View {
 
     /// The bound of the owed range `source` names at `named`, when one is marked.
     pub(crate) fn owed(&self, source: u8, named: &[u8]) -> Result<Option<u64>> {
-        let m = &*self.tables;
-        let mark = self.told(m.vectors.get(drop::mark(source, named).as_slice()))?;
-        Ok(mark.and_then(|v| v.value().first_chunk().map(|n| u64::from_le_bytes(*n))))
+        let key = drop::mark(source, named);
+        let bound = || -> Stored<_> {
+            let mark = self.tables.vectors.get(key.as_slice())?;
+            mark.map(|value| Ok(drop::read_mark(&key, value.value())?.bound))
+                .transpose()
+        };
+        self.told(bound())
     }
 
     /// The commit at and below which a version of the stored row `key` of `table` is owed: its
@@ -896,7 +918,13 @@ impl View {
         self.pairs(|kind, key, value| {
             let bytes = (key.len() + value.len()) as u64;
             match kind {
-                Owed => return Ok(()),
+                Owed => {
+                    let mark = self.told(drop::read_mark(key, value))?;
+                    if mark.source == drop::SLICES && mark.bound > self.number(NEXT_PLACE)? {
+                        return Err(self.damaged("owed slices exceed allocated places"));
+                    }
+                    return Ok(());
+                }
                 Events => return f(self.runtime_record(key, value)?, bytes),
                 _ => {}
             }
@@ -904,7 +932,8 @@ impl View {
             let vector = matches!(kind, Blocks | Vectors);
             let at = usize::from(vector);
             let id = key
-                .get(at..at + 4)
+                .get(at..)
+                .and_then(<[u8]>::first_chunk::<4>)
                 .ok_or_else(|| m.damaged("a record key lacks its owner"))?;
             let source = match kind {
                 Index => drop::INDEX,
@@ -925,13 +954,10 @@ impl View {
                 if keys::vector(record) != key || keys::with_blocks(key[0]) != (kind == Blocks) {
                     return Err(m.damaged("a vector record is under the wrong key"));
                 }
-                let id = VectorId(u32::from_be_bytes(std::array::from_fn(|i| key[i + 1])));
+                let id = VectorId(u32::from_be_bytes(*id));
                 f(Record::Vector(id, kind == Blocks, record, value), bytes)?;
                 return Ok(());
             }
-            let id = key
-                .first_chunk::<4>()
-                .ok_or_else(|| m.damaged("a record key lacks its owner"))?;
             let id = u32::from_be_bytes(*id);
             let key = Key(key[4..].to_vec());
             let record = match kind {
@@ -1090,16 +1116,12 @@ impl View {
 
     /// Whether an owed range still has its mark.
     pub(crate) fn any_owed(&self) -> Result<bool> {
-        let range = (
-            Bound::Included(&[OWED][..]),
-            Bound::Excluded(&[OWED + 1][..]),
-        );
-        let mut any = false;
-        self.runtime_records(range, &mut |_, _| {
-            any = true;
-            Ok(false)
-        })?;
-        Ok(any)
+        let mut marks = self.told(self.tables.vectors.range(&[OWED][..]..&[OWED + 1][..]))?;
+        let Some((key, value)) = self.told(marks.next_lent())? else {
+            return Ok(false);
+        };
+        self.told(drop::read_mark(key, value))?;
+        Ok(true)
     }
 
     /// Lends the records of `VECTORS` in `range`, such as saved events, sinks' records and
@@ -1161,10 +1183,8 @@ pub(super) fn write(
     changes: &mut ChangeSet,
     surplus: &std::sync::Mutex<Option<u64>>,
 ) -> Stored<u64> {
-    // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
-    // kill skip its repair. It is not used: with it every commit rewrites the library's whole
-    // free-page table, about 133 KB for each GiB of file. So an open after a kill reads every
-    // page in use, while an open after a clean close reads almost nothing.
+    // Skipping repair after a kill would cost a rewrite of the free-page table at each commit
+    // (about 133 KB per GiB). A clean reopen already reads almost nothing.
     let mut write = match changes.data {
         Some(_) => changes.writing()?,
         None => begin(data, changes)?,
@@ -1175,8 +1195,7 @@ pub(super) fn write(
     *fewest = Some(fewest.map_or(low, |fewest| fewest.min(low)));
     drop(fewest);
     put(&write, changes)?;
-    // A key whose last write removed its row from a table that keeps no removed row's
-    // versions takes its versions with it, as it would have in one part.
+    // Write-through deletes remove versions at commit when the table keeps no deleted rows.
     if changes.data.is_some() && changes.keeps.values().any(|removed| !removed) {
         let mut cover = changes.reserved.peak_lease();
         let (mut versions, mut beside) = (write.open_table(VERSIONS)?, write.open_table(BESIDE)?);
@@ -1211,8 +1230,11 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
         if base != newest {
             return Err(io::Error::other("staged on an older commit; nothing was written").into());
         }
-        // The transaction's own number, unless a commit has taken it or a higher one.
-        numbers.insert_discard(COMMIT, changes.number.0.max(newest + 1))?;
+        let commit = changes.commit_number().0;
+        if commit == u64::MAX {
+            return Err(unsound());
+        }
+        numbers.insert_discard(COMMIT, commit)?;
     }
     Ok(write)
 }
@@ -1245,13 +1267,12 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
         let (mut blocks, mut vectors) = (write.open_table(BLOCKS)?, write.open_table(VECTORS)?);
         let first_free = number(&numbers, NEXT_PLACE)?;
         let mut free = first_free;
-        let commit = changes.commit_number().0.to_be_bytes();
+        let commit = changes.commit_number().0;
         for (table, staged) in &changes.rows {
             let keeps = changes.keeps.get(table).filter(|_| !changes.erasing);
             for (key, row) in staged {
                 let key = stored(*table, &key.0);
-                // Written through, each row leaves its key's note written (see `WRITTEN`); a
-                // key taken but not yet written is written for the first time here.
+                // A write-through note distinguishes this key's first write from later parts.
                 let again = match &mut notes {
                     Some(notes) => {
                         use super::through::{ERASED, WRITTEN};
@@ -1266,7 +1287,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                 if notes.is_some() && !again {
                     changes.tally.entry(TableId(*table)).or_default().0 += 1;
                 }
-                let at = [key.as_slice(), &commit].concat();
+                let at = [key.as_slice(), &commit.to_be_bytes()].concat();
                 match rows.get(key.as_slice())? {
                     // The transaction's own earlier write: the first decided the version, so
                     // only the slices neither it nor the new row holds are given back.
@@ -1288,21 +1309,23 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                     {
                         versions.insert_discard(at.as_slice(), old.value())?;
                     }
-                    Some(old) => {
-                        let old = record::decode_record(old.value(), &mut cover)?;
-                        let after: Vec<_> = row.left.iter().map(|left| left.1.clone()).collect();
+                    // An erased key whose row was deleted earlier still has versions to release.
+                    old if old.is_some() || changes.erasing => {
+                        let (before, after) = match old {
+                            Some(old) => (
+                                record::decode_record(old.value(), &mut cover)?,
+                                row.left
+                                    .iter()
+                                    .map(|left| left.1.clone())
+                                    .collect::<Vec<_>>(),
+                            ),
+                            None => (Row::default(), Vec::new()),
+                        };
                         let tables = (&mut versions, &mut beside, &mut vectors);
-                        let erasing = (u64::from_be_bytes(commit), changes.erasing);
-                        release(tables, &key, (old, &after), erasing, &mut cover, write)?;
+                        let erasing = (commit, changes.erasing);
+                        release(tables, &key, (before, &after), erasing, &mut cover, write)?;
                     }
-                    // An erased key whose row was deleted earlier: its kept versions go.
-                    None if changes.erasing => {
-                        let tables = (&mut versions, &mut beside, &mut vectors);
-                        let erasing = (u64::from_be_bytes(commit), true);
-                        let gone = (Row::default(), &[][..]);
-                        release(tables, &key, gone, erasing, &mut cover, write)?;
-                    }
-                    None => {}
+                    _ => {}
                 }
                 match &row.values {
                     Some(values) => {
@@ -1314,16 +1337,15 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                             |large| -> Stored<u64> {
                                 // The compressor's buffer is counted until the value is written.
                                 let room = record::compress(large, &mut changes.reserved);
-                                let first = free;
-                                for (n, slice) in large.chunks(SLICE).enumerate() {
-                                    let rest = (large.len() - n * SLICE) as u64;
-                                    let unwritten = |_: &_| changes.unwritten = rest;
-                                    beside.insert_discard(free, slice).inspect_err(unwritten)?;
-                                    checkpoint(write)?;
-                                    free += 1;
-                                }
+                                let saved = save_slices_accounted(
+                                    &mut beside,
+                                    &mut free,
+                                    large,
+                                    write,
+                                    &mut changes.unwritten,
+                                );
                                 changes.reserved.shrink(room);
-                                Ok(first)
+                                saved
                             },
                         )?;
                         let room = record::pack(&mut bytes, &mut changes.reserved);
@@ -1382,7 +1404,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             checkpoint(write)?;
         }
         if !changes.schema.is_empty() {
-            numbers.insert_discard(SCHEMA_COMMIT, changes.commit_number().0)?;
+            numbers.insert_discard(SCHEMA_COMMIT, commit)?;
         }
 
         if free != first_free {

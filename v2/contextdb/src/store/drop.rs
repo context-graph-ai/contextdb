@@ -1,9 +1,6 @@
-//! Dropping: what a transaction stages to remove whole, and how what nothing can read any more
-//! leaves. A dropped table, index, kept count or VECTOR column, the versions a table no longer
-//! keeps and the rest of a large value a batch had no room for are owed ranges: a mark in the
-//! vector part's table names each, and a batch of the removal loop takes their records, the keys
-//! first and then the deletes. A drop that fits one batch leaves nothing behind. One cell goes
-//! from every row of a table, one row in memory at a time.
+//! Owed marks name records to delete in batches when a table, index, kept count or vector
+//! column is dropped, versions retire, or large slices remain. A dropped cell is removed
+//! one row at a time.
 
 use std::ops::Bound::{Excluded, Included};
 use std::ops::Range;
@@ -37,10 +34,7 @@ pub(crate) enum Dropped {
     Versions(TableId),
 }
 
-/// What an owed range holds, the byte after [`OWED`] in its mark, before the number it names: a
-/// VECTOR column's records, an index's entries, a kept count's records, a table's versions and
-/// then its rows, versions up to the commit the mark holds (of a table, or of one row's stored
-/// key), and the slices of a large value from a place to the end the mark holds.
+/// The kind byte after [`OWED`] and before the owner or slice place.
 pub(crate) const VECTOR: u8 = 0;
 pub(crate) const INDEX: u8 = 1;
 pub(crate) const KEPT: u8 = 2;
@@ -48,13 +42,50 @@ pub(crate) const ROWS: u8 = 3;
 pub(crate) const VERSIONS: u8 = 4;
 pub(crate) const SLICES: u8 = 5;
 
-/// The records one batch of the removal loop removes at most: rows, versions, index entries,
-/// vector records and slices of large values.
+/// The most records and marks one removal batch can examine.
 pub(crate) const BATCH: u64 = 1024;
 
 /// The key of the mark of an owed range.
 pub(super) fn mark(source: u8, named: &[u8]) -> Vec<u8> {
     [&[OWED, source][..], named].concat()
+}
+
+pub(super) struct Owed<'a> {
+    pub(super) source: u8,
+    named: &'a [u8],
+    pub(super) bound: u64,
+    after: &'a [u8],
+}
+
+/// Reads a mark before it can hide records or supply a range to delete.
+pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<Owed<'a>> {
+    let [OWED, source, named @ ..] = key else {
+        return Err(failure::unsound());
+    };
+    let (bound, after) = value.split_first_chunk().ok_or_else(failure::unsound)?;
+    let bound = u64::from_le_bytes(*bound);
+    let source = *source;
+    match (source, named, after) {
+        (SLICES, start, [])
+            if start
+                .try_into()
+                .is_ok_and(|start| u64::from_be_bytes(start) <= bound) => {}
+        (VECTOR | INDEX | KEPT, [_, _, _, _], []) if named != [0xFF; 4] => {}
+        (ROWS | VERSIONS, [_, _, _, _], []) => {}
+        (VERSIONS, [_, _, _, _], [_, _, _, _, first, ..])
+            if after.starts_with(named) && after.len() >= 12 && *first != 0xFF => {}
+        (VERSIONS, [_, _, _, _, _, ..], _)
+            if keys::decode(&named[4..]).is_some()
+                && (after.is_empty()
+                    || (after.starts_with(named) && after.len() == named.len() + 8)) => {}
+        _ => return Err(failure::unsound()),
+    }
+    Ok(Owed {
+        source,
+        named,
+        bound,
+        after,
+    })
 }
 
 /// What one batch of the removal loop did: the records it removed, how many of those were
@@ -71,8 +102,7 @@ pub(crate) struct Reclaim {
 pub(super) type Tables<'a, 't> = [&'a mut ByteTable<'t>; 6];
 type Slices<'t> = Table<'t, u64, &'static [u8]>;
 
-/// One batch: what it may still examine, what it did, and the marks it wrote less those it
-/// removed.
+/// The batch's remaining allowance, results and memory lease.
 struct Batch<'a> {
     left: u64,
     done: Reclaim,
@@ -88,38 +118,42 @@ impl Batch<'_> {
         all: Range<u64>,
         write: &Write,
     ) -> Stored<()> {
-        let end = all.end.min(all.start.saturating_add(self.left));
+        let count = (all.end - all.start).min(self.left);
+        let end = all.start + count;
         if end < all.end {
             let rest = mark(SLICES, &end.to_be_bytes());
             t[4].insert_discard(rest.as_slice(), &all.end.to_le_bytes()[..])?;
         }
         for place in all.start..end {
-            slices.remove(place)?;
+            slices.remove(place)?.ok_or_else(failure::unsound)?;
             disk::checkpoint(write)?;
         }
-        self.left -= end - all.start;
-        self.done.removed += end - all.start;
+        self.left -= count;
+        self.done.removed += count;
         Ok(())
     }
 
-    /// Reads the keys of `range` in `table` while the allowance lasts, closing the range before
-    /// any is deleted, and whether the range held no more.
-    fn keys(
+    /// Deletes what fits of a range, inspecting its values before deletion.
+    fn clear(
         &mut self,
-        table: &ByteTable,
+        table: &mut ByteTable,
         (from, end): (Vec<u8>, Vec<u8>),
-    ) -> Stored<(Vec<Vec<u8>>, bool)> {
+        mut inspect: impl FnMut(&[u8]) -> Stored<()>,
+        write: &Write,
+    ) -> Stored<bool> {
         let mut found = Vec::new();
-        for pair in table.range(from.as_slice()..end.as_slice())? {
-            if self.left == 0 {
-                return Ok((found, false));
-            }
-            let key = pair?.0.value().to_vec();
-            self.held.grow(64 + key.len() as u64)?;
-            found.push(key);
+        let mut records = table.range(from.as_slice()..end.as_slice())?;
+        for pair in records.by_ref().take(self.left as usize) {
+            let (key, value) = pair?;
+            self.held.grow(64 + key.value().len() as u64)?;
+            inspect(value.value())?;
+            found.push(key.value().to_vec());
             self.left -= 1;
         }
-        Ok((found, true))
+        let whole = records.next().transpose()?.is_none();
+        drop(records);
+        self.delete(table, found, write)?;
+        Ok(whole)
     }
 
     /// Deletes `found` from `table` with the library's ordinary delete.
@@ -136,8 +170,7 @@ impl Batch<'_> {
 
 type Write = redb::WriteTransaction;
 
-/// Removes what one owed range gives up within the batch's allowance: `None` when that is all
-/// it held, or else the mark's value to go on from.
+/// Reclaims one mark within the allowance and returns any resume value.
 fn take(
     (t, slices): (&mut Tables, &mut Slices),
     (key, value): (&[u8], &[u8]),
@@ -145,16 +178,18 @@ fn take(
     cover: &mut PeakLease,
     write: &Write,
 ) -> Stored<Option<Vec<u8>>> {
-    let (source, named) = (key[1], &key[2..]);
-    let bound = value.first_chunk().map(|v| u64::from_le_bytes(*v));
-    let bound = bound.ok_or_else(failure::unsound)?;
+    let Owed {
+        source,
+        named,
+        bound,
+        after,
+    } = read_mark(key, value)?;
     if source == SLICES {
-        // With no allowance left the mark stays as it is, for the next batch.
         if b.left == 0 {
             return Ok(Some(value.to_vec()));
         }
-        let from = named.try_into().map_err(|_| failure::unsound())?;
-        b.free(t, slices, u64::from_be_bytes(from)..bound, write)?;
+        let start = named.try_into().map_err(|_| failure::unsound())?;
+        b.free(t, slices, u64::from_be_bytes(start)..bound, write)?;
         return Ok(None);
     }
     let id = u32::from_be_bytes(*named.first_chunk().ok_or_else(failure::unsound)?);
@@ -167,23 +202,16 @@ fn take(
             for kind in keys::kinds() {
                 let range = [id, id + 1].map(|at| [&[kind][..], &at.to_be_bytes()].concat());
                 let table = if keys::with_blocks(kind) { 3 } else { 4 };
-                let (found, whole) = b.keys(t[table], range.into())?;
-                done &= whole;
-                b.delete(t[table], found, write)?;
+                done &= b.clear(t[table], range.into(), |_| Ok(()), write)?;
             }
         }
-        INDEX | KEPT => {
-            let table = usize::from(source);
-            let found;
-            (found, done) = b.keys(t[table], all(id))?;
-            b.delete(t[table], found, write)?;
-        }
+        INDEX | KEPT => done = b.clear(t[usize::from(source)], all(id), |_| Ok(()), write)?,
         _ => {
             let (from, end) = match named.len() {
                 4 => all(id),
                 _ => ([named, &[0; 8]].concat(), [named, &[0xFF; 9]].concat()),
             };
-            let from = from.max([&value[8..], &[0]].concat());
+            let from = from.max([after, &[0]].concat());
             let (mut taken, mut last) = (Vec::<(Vec<u8>, Vec<Beside>)>::new(), None);
             for pair in t[5].range(from.as_slice()..end.as_slice())? {
                 if b.left == 0 {
@@ -192,6 +220,9 @@ fn take(
                 }
                 let (key, version) = pair?;
                 let key = key.value().to_vec();
+                if named.len() > 4 && key.len() != named.len() + 8 {
+                    return Err(failure::unsound());
+                }
                 let commit = key.last_chunk().map(|c| u64::from_be_bytes(*c));
                 if commit.ok_or_else(failure::unsound)? <= bound {
                     b.held.grow(64 + key.len() as u64)?;
@@ -223,19 +254,11 @@ fn take(
             b.done.versions += taken.len() as u64;
             b.delete(t[5], taken.into_iter().map(|(key, _)| key).collect(), write)?;
             if source == ROWS && done {
-                let mut rows = Vec::new();
-                for pair in t[0].range(all(id).0.as_slice()..all(id).1.as_slice())? {
-                    if b.left == 0 {
-                        done = false;
-                        break;
-                    }
-                    let (key, row) = pair?;
-                    rows.push(key.value().to_vec());
-                    b.held.grow(64 + rows[rows.len() - 1].len() as u64)?;
-                    gone.extend(besides(row.value(), cover)?);
-                    b.left -= 1;
-                }
-                b.delete(t[0], rows, write)?;
+                let mut inspect = |row: &[u8]| {
+                    gone.extend(besides(row, cover)?);
+                    Ok(())
+                };
+                done = b.clear(t[0], all(id), &mut inspect, write)?;
             }
             for kept in gone {
                 b.free(t, slices, disk::places(&kept)?, write)?;
@@ -248,9 +271,7 @@ fn take(
     Ok((!done).then(|| value.to_vec()))
 }
 
-/// Removes one batch of at most [`BATCH`] records and marks examined: from the ranges `given`,
-/// or else from the first mark on, going on to the next mark while the allowance lasts. A range
-/// not finished keeps its place in its mark; a finished one loses its mark.
+/// Reclaims at most [`BATCH`] records and marks. An unfinished range keeps its cursor.
 pub(super) fn reclaim(
     given: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     (t, slices): (&mut Tables, &mut Slices),
@@ -308,9 +329,7 @@ impl ChangeSet {
     }
 }
 
-/// Marks what `changes` drops as owed, in the order it was staged, and gives those ranges one
-/// batch; a dropped object's row count and vector numbers go now. Without a drop it runs the
-/// batch the change set asks for. A dropped cell's rewrite counts a row's packing too.
+/// Marks new drops, removes their counters and performs the requested reclamation.
 pub(super) fn write(
     changes: &mut ChangeSet,
     t: &mut Tables,

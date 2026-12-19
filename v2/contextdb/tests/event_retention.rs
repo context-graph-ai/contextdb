@@ -37,73 +37,68 @@ fn verified_after(folder: &Path, name: &str, change: impl FnOnce(&Path)) -> cont
 
 #[test]
 fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
-    // A store that never saved an event counts none, and is sound.
     let fresh = support::folder("event-counts-fresh");
-    support::close(support::open(&fresh));
+    let db = support::open(&fresh);
+    db.verify().expect("a store with no saved event is sound");
+    support::close(db);
     assert_eq!(
         support::raw::saved_event_numbers(&fresh),
         (support::event_id(0, 0), 0)
     );
-    let db = support::open(&fresh);
-    db.verify().expect("a store with no saved event is sound");
-    support::close(db);
     let (folder, saved) = store_with_events("event-counts");
     let (oldest, bytes) = support::raw::saved_event_numbers(&folder);
     assert_eq!((saved.len(), oldest), (9, saved[0]));
     assert!(verified_after(&folder, "event-counts-sound", |_| ()).is_ok());
-    // Retirement stopped part-way into the oldest commit, whose summary is kept with what is
-    // left of it; and every event retired, the oldest-event mark one past the newest.
-    let newest = saved[8];
-    let past = support::event_id(newest.commit().get(), u64::from(newest.index()) + 1);
-    for (name, gone, oldest) in [
-        ("part-way", &saved[..1], saved[1]),
-        ("retired", &saved[..], past),
+    let summary = saved[8];
+    let past = EventId::new(summary.commit(), summary.index() + 1);
+    for (name, gone, marks, sound) in [
+        ("part-way", &saved[..1], (Some(saved[1]), None), true),
+        ("retired", &saved[..], (Some(past), None), true),
+        ("missing", &saved[7..8], (None, None), false),
+        ("no-summary", &saved[8..9], (None, None), false),
+        ("stale-oldest", &saved[..1], (None, None), false),
+        ("late-oldest", &[][..], (Some(saved[1]), None), false),
+        ("bill", &[][..], (None, Some(bytes + 1)), false),
+        ("empty-bill", &saved[..], (None, Some(bytes + 1)), false),
     ] {
-        let change = |at: &Path| {
-            support::raw::remove_events_and_update_retention_metadata(
-                at,
-                gone,
-                (Some(oldest), None),
-            )
-        };
-        let verified = verified_after(&folder, &format!("event-counts-{name}"), change);
-        assert!(verified.is_ok(), "{name}: {verified:?}");
-    }
-    // The CREATE INDEX's commit, the last, holds its schema event, then its summary.
-    let (create, summary) = (saved[7], saved[8]);
-    let damaged = [
-        // An event missing inside a commit, and a commit missing its summary.
-        ("missing", vec![create], None),
-        ("no-summary", vec![summary], None),
-        // The oldest counted is not the oldest kept.
-        ("stale-oldest", vec![saved[0]], None),
-        ("late-oldest", vec![], Some(saved[1])),
-    ];
-    for (name, gone, oldest) in damaged {
-        let change = |at: &Path| {
-            support::raw::remove_events_and_update_retention_metadata(at, &gone, (oldest, None))
-        };
-        let verified = verified_after(&folder, &format!("event-counts-{name}"), change);
+        let verified = verified_after(&folder, &format!("event-counts-{name}"), |at| {
+            support::raw::remove_events_and_update_retention_metadata(at, gone, marks)
+        });
         assert!(
-            matches!(verified, Err(Error::StoreCorrupted { .. })),
+            matches!(
+                (&verified, sound),
+                (Ok(()), true) | (Err(Error::StoreCorrupted { .. }), false)
+            ),
             "{name}: {verified:?}"
         );
     }
-    // The bytes counted are not the bytes kept, with events kept or with none.
-    for (name, gone) in [("bill", &[][..]), ("empty-bill", &saved[..])] {
-        let change = |at: &Path| {
-            support::raw::remove_events_and_update_retention_metadata(
-                at,
-                gone,
-                (None, Some(bytes + 1)),
-            )
-        };
-        let verified = verified_after(&folder, &format!("event-counts-{name}"), change);
+    let record = support::raw::saved_event_records(&folder)
+        .remove(&summary)
+        .unwrap();
+    let damage = verified_after(&folder, "event-final-index", |at| {
+        let key = [
+            &[13][..],
+            &summary.commit().get().to_be_bytes(),
+            &[u8::MAX; 4],
+        ]
+        .concat();
+        let data = redb::Database::open(at.join("data")).unwrap();
+        let write = data.begin_write().unwrap();
+        write
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new("vectors"))
+            .unwrap()
+            .insert(key.as_slice(), record.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        let db = support::open(at);
         assert!(
-            matches!(verified, Err(Error::StoreCorrupted { .. })),
-            "{name}: {verified:?}"
+            matches!(db.execute("SHOW EVENTS", &params! {}), Err(Error::StoreCorrupted { reason, .. }) if reason == "an invalid event key")
         );
-    }
+        support::close(db);
+    });
+    assert!(
+        matches!(damage, Err(Error::StoreCorrupted { reason, .. }) if reason == "an invalid event key")
+    );
 }
 
 #[test]

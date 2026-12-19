@@ -153,7 +153,7 @@ impl ChangeSet {
         let through = last.map_or(before_own, |last| last.min(before_own));
         let range_end = Included(EventId::new(through, u32::MAX));
         let mut retained = counted.checked_sub(deleted_so_far).ok_or_else(damaged)?;
-        let (mut bytes, mut count) = (deleted_so_far, 0);
+        let mut count = 0;
         let (mut first, mut newest) = (None, None);
         // The sinks' changes are collected during the walk and staged only once it has chosen
         // which events go.
@@ -181,9 +181,9 @@ impl ChangeSet {
                     return Ok(false);
                 }
                 sinks.drop_deliveries_of_old_event(self, id, record)?;
-                let bill = event_bill(value);
-                retained = retained.checked_sub(bill).ok_or_else(damaged)?;
-                bytes += bill;
+                retained = retained
+                    .checked_sub(event_bill(value))
+                    .ok_or_else(damaged)?;
                 count += 1;
                 first = first.or(Some(id));
                 newest = Some(id);
@@ -192,7 +192,7 @@ impl ChangeSet {
         Ok(first.zip(newest).map(|(first, last)| OldestBatch {
             first,
             last,
-            bytes,
+            bytes: counted - retained,
             count,
             sinks,
         }))
@@ -230,10 +230,14 @@ impl ChangeSet {
         let Some(bill) = bill else {
             return Ok(());
         };
+        let erased = self
+            .erased_event_bytes
+            .checked_add(bill - (EVENT_KEY_BYTES + 1))
+            .ok_or_else(|| self.damaged("erased event bytes overflow"))?;
         sinks.stage(self)?;
-        let bytes = self.counted(&at, 1)?;
-        self.stage_record(at, Some(vec![ERASED]), bytes)?;
-        self.erased_event_bytes += bill - (EVENT_KEY_BYTES + 1);
+        let charge = self.counted(&at, 1)?;
+        self.stage_record(at, Some(vec![ERASED]), charge)?;
+        self.erased_event_bytes = erased;
         Ok(())
     }
 
