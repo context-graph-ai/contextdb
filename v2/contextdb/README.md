@@ -258,6 +258,8 @@ DROP SCHEDULE [IF EXISTS] name;
 - **A whole number and a REAL** are compared by exact value, not as two doubles: a stored
   9007199254740992.0 is not equal to 9007199254740993, which Postgres calls equal. The two differ only
   past 2^53, and equality stays transitive across `UNION`, `GROUP BY` and `DISTINCT`.
+  Text quoted into a `UUID` or `TIMESTAMP` column is read as one, and any other comparison of unlike
+  types is refused when the statement is read, whatever the table holds.
   `DISTINCT`, `GROUP BY` and `ORDER BY` compare by type first, with `INTEGER` and `REAL`
   sharing a numeric type for this comparison. A `UUID` and its text spelling stay distinct
   there even when `=` or `IN` matches them.
