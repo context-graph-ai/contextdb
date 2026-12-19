@@ -29,8 +29,8 @@ env:
   # only when a planned stage of the work ends, never inside a fix (v2/AGENTS.md). Neither size
   # ever passes 150,000 lines or 1,000 tests.
   SHIPPED_LINES: 55500
-  TESTS: 740
-  TEST_LINES: 66500
+  TESTS: 745
+  TEST_LINES: 66700
 
 jobs:
   lint:

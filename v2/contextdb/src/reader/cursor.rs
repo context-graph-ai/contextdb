@@ -61,7 +61,7 @@ impl Cursor {
             session.admit(&plan, None)?;
             // A frozen session's moment, protected again for this cursor alone; otherwise the
             // newest commit, with a file of the cursor's own.
-            let (view, catalog) = match &session.moment {
+            let (view, catalog) = match &session.pinned {
                 Some(moment) => {
                     let (view, catalog) = moment.clone().newest(&**store, quota)?;
                     (view.held_again(store)?, catalog)

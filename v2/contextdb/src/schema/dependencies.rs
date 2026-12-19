@@ -8,47 +8,50 @@ use crate::sql::Plan;
 use crate::sql::ast::NamedDeclaration;
 use crate::types::{Error, EventSource, EventTypeDecl, Kind, Result, ScheduleKind};
 
-/// Refuses a missing function or schedule required by a named declaration,
-/// or a DROP that would leave a trigger, sink, event type or route without its target.
-/// Reads only the catalog supplied by the caller.
+/// Refuses a declaration whose table, function, schedule, event type or sink is missing, or
+/// whose schedule runs `TX`, and a DROP that would leave a user without its target: a function
+/// a trigger or sink runs, a schedule an event type uses, or a sink or event type a route
+/// names. A DROP of a route, a trigger or a table, which no declaration here depends on, looks
+/// at nothing. Reads only the catalog supplied by the caller.
 pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
     use NamedDeclaration::*;
-    match plan {
-        Plan::DeclareNamed(decl, _) => check_targets(decl, catalog),
-        Plan::DropNamed { kind, name, .. } => {
-            let mut values = catalog.named_values().map(|(declared, _)| declared);
-            let user = values.find_map(|declared| match (kind, declared) {
-                (Kind::Function, Trigger(d)) if d.trigger_type.function() == Some(name) => {
-                    Some(format!(
-                        "function '{name}' is run by trigger '{}'; drop the trigger first",
-                        d.name
-                    ))
-                }
-                _ => None,
-            });
-            let mut values = catalog.named_values().map(|(declared, _)| declared);
-            let user = user.or_else(|| values.find_map(|declared| match (kind, declared) {
-                (Kind::Function, Sink(d)) if d.sink_type.function() == Some(name) => {
-                    Some(format!("function '{name}' is run by sink '{}'; replace the sink first", d.name))
-                }
-                (Kind::Schedule, EventType(d)) if d.source.schedule() == Some(name) => Some(format!(
-                    "schedule '{name}' is used by event type '{}'; replace the event type first",
-                    d.name
-                )),
-                (Kind::Sink, Route(d)) if d.sink == *name => Some(format!(
-                    "sink '{name}' is the target of route '{}'; drop the route first",
-                    d.name
-                )),
-                (Kind::EventType, Route(d)) if d.event_type == *name => Some(format!(
-                    "event type '{name}' is used by route '{}'; drop the route first",
-                    d.name
-                )),
-                _ => None,
-            }));
-            user.map_or(Ok(()), |reason| Err(check::invalid(reason)))
-        }
-        _ => Ok(()),
+    let (kind, name) = match plan {
+        Plan::DeclareNamed(decl, _) => return check_targets(decl, catalog),
+        Plan::DropNamed { kind, name, .. } => (kind, name),
+        _ => return Ok(()),
+    };
+    if !matches!(
+        kind,
+        Kind::Function | Kind::Schedule | Kind::Sink | Kind::EventType
+    ) {
+        return Ok(());
     }
+    // The catalog is in kind order, so a trigger is found before a sink.
+    let mut values = catalog.named_values().map(|(declared, _)| declared);
+    let user = values.find_map(|declared| match (kind, declared) {
+        (Kind::Function, Trigger(d)) if d.trigger_type.function() == Some(name) => Some(format!(
+            "function '{name}' is run by trigger '{}'; drop the trigger first",
+            d.name
+        )),
+        (Kind::Function, Sink(d)) if d.sink_type.function() == Some(name) => Some(format!(
+            "function '{name}' is run by sink '{}'; drop or replace the sink first",
+            d.name
+        )),
+        (Kind::Schedule, EventType(d)) if d.source.schedule() == Some(name) => Some(format!(
+            "schedule '{name}' is used by event type '{}'; drop or replace the event type first",
+            d.name
+        )),
+        (Kind::Sink, Route(d)) if d.sink == *name => Some(format!(
+            "sink '{name}' is the target of route '{}'; drop the route first",
+            d.name
+        )),
+        (Kind::EventType, Route(d)) if d.event_type == *name => Some(format!(
+            "event type '{name}' is used by route '{}'; drop the route first",
+            d.name
+        )),
+        _ => None,
+    });
+    user.map_or(Ok(()), |reason| Err(check::invalid(reason)))
 }
 
 /// Checks that every stored declaration's table, function, schedule and endpoints exist and
@@ -227,6 +230,10 @@ fn check_pairing(
             )));
         }
     }
+    // A trigger touches no route.
+    if matches!(decl, Trigger(_)) {
+        return Ok(());
+    }
     if let Schedule(d) = decl
         && d.kind != ScheduleKind::SaveTick
         && catalog.named_values().any(|(declared, _)| {
@@ -239,14 +246,16 @@ fn check_pairing(
         Some(Sink(d)) => d.sink_type.function(),
         _ => None,
     };
+    // A route is checked alone: its own event type and sink are looked up by name.
     let own = match decl {
         Route(route) => Some(route),
         _ => None,
     };
     let routes = catalog
         .named_values()
+        .take(if own.is_some() { 0 } else { usize::MAX })
         .filter_map(|(declared, _)| match declared {
-            Route(route) if own.is_none_or(|own| own.name != route.name) => Some(route),
+            Route(route) => Some(route),
             _ => None,
         });
     for route in routes.chain(own) {

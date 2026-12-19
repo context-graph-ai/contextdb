@@ -168,7 +168,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
             assert_eq!(erased(status), "AuthoritativeErasure");
         }
         let event = events.try_recv().unwrap();
-        assert_eq!(event.lsn.get(), primary);
+        assert_eq!(event.commit.get(), primary);
         assert_eq!(event.row_count, ROWS as usize);
         assert_eq!(event.tables_changed(), ["t"]);
         if !turn.is_empty() {

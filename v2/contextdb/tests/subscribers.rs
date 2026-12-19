@@ -85,7 +85,7 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
             if outcome == "commit" {
                 let event = rx.try_recv().expect("confirmed commit");
                 assert_eq!(event.source, CommitSource::User);
-                assert_eq!(event.lsn, watermark(&db));
+                assert_eq!(event.commit, watermark(&db));
                 assert_eq!(event.tables_changed(), ["notes"]);
                 assert_eq!(event.row_count, 2);
             }
@@ -193,8 +193,8 @@ fn a_plug_in_hears_statements_and_commit_sources_while_a_full_subscriber_only_lo
     tx.commit().expect("a notice never refuses its commit");
     let notice = first.try_recv().expect("the last commit is heard");
     assert_eq!(notice.tables_changed(), ["notes"]);
-    assert_eq!(notice.lsn, watermark(&db));
-    assert!(full.try_recv().unwrap().lsn < notice.lsn && full.try_recv() == Err(Empty));
+    assert_eq!(notice.commit, watermark(&db));
+    assert!(full.try_recv().unwrap().commit < notice.commit && full.try_recv() == Err(Empty));
     let health = db.subscription_health().unwrap();
     assert_eq!([health.events_sent, health.events_dropped], [2, 1]);
     assert_eq!(health.active_channels, 2);
@@ -208,7 +208,9 @@ fn a_plug_in_hears_statements_and_commit_sources_while_a_full_subscriber_only_lo
     let db = open_limited(&folder("observers-summary"), 16 << 20);
     let hear = db.subscribe_with_capacity(1).unwrap();
     run(&db, "CREATE TABLE more (id INT PRIMARY KEY)");
-    let empty = hear.try_recv().map(|e| (e.lsn, e.tables_changed().len()));
+    let empty = hear
+        .try_recv()
+        .map(|e| (e.commit, e.tables_changed().len()));
     assert_eq!(empty, Ok((watermark(&db), 0)), "no row, no table named");
 }
 #[test]

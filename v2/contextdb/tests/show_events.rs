@@ -12,22 +12,13 @@ use contextdb::event::EventId;
 use contextdb::{Error, ReadLimits, ReadSession, Value, params};
 use support::{Run, Shown};
 
-/// The ids of the events a statement prints, in its order.
-fn event_ids(rows: &[Vec<Value>]) -> Vec<EventId> {
-    rows.iter()
-        .map(|row| support::listed_event_id(row))
-        .collect()
-}
-
-/// Every event a statement's condition keeps, newest first.
+/// Every event a statement's condition, with `params` bound, keeps, newest first.
 fn events(on: &impl Run, filter: &str, params: &HashMap<String, Value>) -> Vec<Shown> {
     let sql = format!("SHOW EVENTS WHERE {filter} LIMIT 100000");
     let result = on
         .run(&sql, params)
         .unwrap_or_else(|error| panic!("{sql}\nwas refused: {error:?}"));
-    let names = result.columns();
-    let named = |row: &Vec<Value>| names.iter().cloned().zip(row.iter().cloned()).collect();
-    result.rows().iter().map(named).collect()
+    support::shown_rows(&result)
 }
 
 #[test]
@@ -43,7 +34,7 @@ fn without_limit_the_newest_hundred_and_limit_one_stops_before_an_older_failing_
         122,
         "a CREATE TABLE's two events and 120 commits"
     );
-    let mut oldest_first = event_ids(&all);
+    let mut oldest_first = support::listed_event_ids(&all);
     oldest_first.reverse();
     let mut sorted = oldest_first.clone();
     sorted.sort();
@@ -108,7 +99,8 @@ fn where_is_the_condition_a_select_takes() {
             "statement": "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         })
     );
-    let tables = events(&db, "type = 'commit' AND body->>'rows' = '1'", &params! {});
+    let sql = "SHOW EVENTS WHERE type = 'commit' AND body->>'rows' = '1' LIMIT 100000";
+    let tables = support::shown(&db, sql);
     let [row] = tables.as_slice() else {
         panic!("one commit of one row: {tables:?}")
     };
@@ -210,7 +202,7 @@ fn paged(session: &contextdb::ReadSession, sql: &str, page: usize) -> Vec<EventI
             fetched.rows().len() <= page,
             "a page holds at most what it asked"
         );
-        ids.extend(event_ids(fetched.rows()));
+        ids.extend(support::listed_event_ids(fetched.rows()));
     }
     ids
 }
@@ -224,9 +216,9 @@ fn a_cursor_gives_the_rows_a_statement_gives_and_runs_the_conditions_subqueries(
     }
     let session = db.read_session(ReadLimits::default()).unwrap();
     // 102 events are saved; without LIMIT both give the newest 100, in the one order.
-    let all = event_ids(&support::rows(&session, "SHOW EVENTS LIMIT 1000"));
+    let all = support::listed_event_ids(&support::rows(&session, "SHOW EVENTS LIMIT 1000"));
     assert_eq!(all.len(), 102);
-    let ids = event_ids(&support::rows(&session, "SHOW EVENTS"));
+    let ids = support::listed_event_ids(&support::rows(&session, "SHOW EVENTS"));
     assert_eq!(ids, all[..100]);
     assert_eq!(
         paged(&session, "SHOW EVENTS", 7),
@@ -252,10 +244,14 @@ fn a_cursor_gives_the_rows_a_statement_gives_and_runs_the_conditions_subqueries(
         let sql = format!("SHOW EVENTS WHERE {condition} LIMIT 1");
         let bound = params! {"id" => 1_i64};
         let direct = session.execute(&sql, &bound).unwrap();
-        assert_eq!(event_ids(direct.rows()), wanted, "{sql}");
+        assert_eq!(support::listed_event_ids(direct.rows()), wanted, "{sql}");
         let mut cursor = session.open_cursor(&sql, &bound).unwrap();
         let fetched = cursor.fetch(None).unwrap();
-        assert_eq!(event_ids(fetched.rows()), wanted, "{sql} in a cursor");
+        assert_eq!(
+            support::listed_event_ids(fetched.rows()),
+            wanted,
+            "{sql} in a cursor"
+        );
     }
 }
 
@@ -379,7 +375,7 @@ fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_an
             .unwrap();
     }
     let sql = "SHOW EVENTS WHERE subject IN (SELECT note FROM secret)";
-    let wanted = event_ids(&support::rows(
+    let wanted = support::listed_event_ids(&support::rows(
         &db,
         "SHOW EVENTS WHERE subject IN ('t', 'u') LIMIT 100000",
     ));
@@ -412,7 +408,7 @@ fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_an
     let direct = small
         .execute(sql, &params! {})
         .unwrap_or_else(|error| panic!("directly, the list moves to work: {error:?}"));
-    assert_eq!(event_ids(direct.rows()), wanted, "directly");
+    assert_eq!(support::listed_event_ids(direct.rows()), wanted, "directly");
     drop(direct);
     assert_eq!(
         paged(&small, sql, 1),

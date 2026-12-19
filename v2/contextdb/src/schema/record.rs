@@ -453,7 +453,7 @@ impl Stored for KeptCounts {
 impl Stored for TriggerType {
     fn put(&self, out: &mut Encoded) {
         match self {
-            TriggerType::HostCode => out.0.push(0),
+            TriggerType::Callback => out.0.push(0),
             TriggerType::Function { name } => {
                 out.0.push(1);
                 name.put(out);
@@ -463,7 +463,7 @@ impl Stored for TriggerType {
 
     fn get(read: &mut Reader) -> Option<Self> {
         match u8::get(read)? {
-            0 => Some(TriggerType::HostCode),
+            0 => Some(TriggerType::Callback),
             1 => Stored::get(read).map(|name| TriggerType::Function { name }),
             _ => None,
         }

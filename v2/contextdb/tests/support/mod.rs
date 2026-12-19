@@ -469,6 +469,49 @@ pub fn listed_event_id(row: &[Value]) -> EventId {
     event_id(number(&row[0]), number(&row[1]))
 }
 
+/// The ids of the events the `SHOW EVENTS` rows `rows` list, in their order.
+pub fn listed_event_ids(rows: &[Vec<Value>]) -> Vec<EventId> {
+    rows.iter().map(|row| listed_event_id(row)).collect()
+}
+
+/// How many saved events of type `kind` the store lists.
+pub fn listed(on: &impl Run, kind: &str) -> usize {
+    rows(
+        on,
+        &format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000000"),
+    )
+    .len()
+}
+
+/// Code connected to a sink that keeps every event it is given, and its connection.
+pub struct RecordingSink {
+    pub events: Arc<Mutex<Vec<contextdb::SinkEvent>>>,
+    pub connection: contextdb::SinkConnection,
+}
+
+/// Connects code to `sink` on `on` that takes every event it is given and keeps it. Dropping
+/// the connection leaves the code connected.
+pub fn connect<A>(on: &Database<A>, sink: &str) -> RecordingSink {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let into = events.clone();
+    let connection = on.connect_sink(sink, None, move |event| {
+        into.lock().unwrap().push(event.clone());
+        Ok(())
+    });
+    let connection = connection.expect("connect code that keeps its events");
+    RecordingSink { events, connection }
+}
+
+/// The ids of the rows the kept events carry, in the order they came.
+pub fn row_ids(kept: &Mutex<Vec<contextdb::SinkEvent>>) -> Vec<i64> {
+    let kept = kept.lock().unwrap();
+    let id = |event: &contextdb::SinkEvent| match event.values()["id"] {
+        Value::Int64(id) => id,
+        ref other => panic!("a row id, not {other:?}"),
+    };
+    kept.iter().map(id).collect()
+}
+
 /// The ids of the saved events, oldest first: the newest-first `SHOW EVENTS` rows reversed.
 pub fn saved_events(on: &impl Run) -> Vec<EventId> {
     let rows = rows(on, "SHOW EVENTS LIMIT 1000000");
@@ -1444,9 +1487,13 @@ pub fn assert_indexed_refused(outcome: contextdb::Result<QueryResult>, what: &st
 /// One row of an inspection statement: each column's name with its value.
 pub type Shown = BTreeMap<String, Value>;
 
-/// The rows of `SHOW VECTOR_INDEXES` or `SHOW VECTOR_PARTITIONS`.
+/// The rows of any statement, each column's name with its value.
 pub fn shown(on: &impl Run, sql: &str) -> Vec<Shown> {
-    let result = run(on, sql);
+    shown_rows(&run(on, sql))
+}
+
+/// The rows of an answer, each column's name with its value.
+pub fn shown_rows(result: &QueryResult) -> Vec<Shown> {
     let names = result.columns();
     let named = |row: &Vec<Value>| names.iter().cloned().zip(row.iter().cloned()).collect();
     result.rows().iter().map(named).collect()

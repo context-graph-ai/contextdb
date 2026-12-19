@@ -289,8 +289,9 @@ pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
     Ok(())
 }
 
-/// One committed moment: the eight tables as one read of the storage library shows them.
-pub(crate) struct Moment {
+/// The store's tables opened read-only as of one commit, with that commit's number, the
+/// folder, and the pin that keeps its pages from reuse.
+pub(crate) struct CommittedTables {
     pub(super) physical: u64,
     rows: ReadOnlyTable<&'static [u8], &'static [u8]>,
     index: ReadOnlyTable<&'static [u8], &'static [u8]>,
@@ -319,7 +320,7 @@ enum Walk {
 
 pub(super) enum Tables<'a> {
     Read(&'a ReadTransaction, (Lease, Lease)),
-    Write(&'a redb::WriteTransaction, &'a Moment),
+    Write(&'a redb::WriteTransaction, &'a CommittedTables),
 }
 impl Tables<'_> {
     fn open_table<K: redb::Key + 'static, V: redb::Value + 'static>(
@@ -337,7 +338,7 @@ impl Tables<'_> {
     }
 }
 
-impl Moment {
+impl CommittedTables {
     pub(super) fn open(
         mut read: Tables<'_>,
         (folder, dir, backend): (
@@ -346,13 +347,13 @@ impl Moment {
             std::sync::Weak<dyn super::StorageBackend>,
         ),
         pin: Option<super::Pin>,
-    ) -> Stored<Moment> {
+    ) -> Stored<CommittedTables> {
         let numbers = read.open_table(NUMBERS)?;
         let (physical, commit) = match &read {
             Tables::Read(read, _) => (read.commit_id(), TxId(number(&numbers, COMMIT)?)),
             Tables::Write(_, first) => (first.physical, first.commit),
         };
-        Ok(Moment {
+        Ok(CommittedTables {
             physical,
             rows: read.open_table(ROWS)?,
             index: read.open_table(INDEX)?,
@@ -515,7 +516,7 @@ impl Moment {
     }
 }
 
-/// What an index record holds beside its entry: see [`Moment::joined`].
+/// What an index record holds beside its entry: see [`CommittedTables::joined`].
 fn entry_of(joined: &[u8], record: &[u8]) -> Option<Joined> {
     let number = |at: usize| Some(u32::from_le_bytes(*record.get(at..)?.first_chunk()?) as usize);
     let length = number(0)?;
@@ -532,10 +533,10 @@ impl Read for View {
         self
     }
     fn setting(&self, at: usize) -> Result<Declared> {
-        self.told(setting(&self.moment.numbers, at))
+        self.told(setting(&self.tables.numbers, at))
     }
     fn valid(&self) -> Result<()> {
-        self.moment.valid()?;
+        self.tables.valid()?;
         let Some(hold) = &self.hold else {
             // A writer's own view, or the store's lock held shared: nothing a purge revokes.
             return Ok(());
@@ -547,11 +548,11 @@ impl Read for View {
         }
     }
     fn commit(&self) -> TxId {
-        self.moment.commit
+        self.tables.commit
     }
 
     fn row(&self, table: TableId, key: &Key, cover: &mut PeakLease) -> Result<Option<Row>> {
-        let row = self.told(self.moment.row(table.0, key, cover))?;
+        let row = self.told(self.tables.row(table.0, key, cover))?;
         self.tally(u64::from(row.is_some()));
         Ok(row)
     }
@@ -565,14 +566,14 @@ impl Read for View {
         cover: &'a mut PeakLease,
     ) -> Result<RowIter<'a>> {
         let span = keys::span(from, to);
-        let rows = self.moment.rows(table.0, &span, back, cover)?;
+        let rows = self.tables.rows(table.0, &span, back, cover)?;
         Ok(Box::new(
             rows.inspect(|row| self.tally(u64::from(row.is_ok()))),
         ))
     }
 
     fn counted(&self, of: Keys, from: Bound<&Key>, to: Bound<&Key>) -> Result<UnitIter<'_>> {
-        let (moment, span) = (&*self.moment, keys::span(from, to));
+        let (moment, span) = (&*self.tables, keys::span(from, to));
         let (records, id, index) = match of {
             Keys::Table(table) => (&moment.rows, table.0, false),
             Keys::Index(index) => (&moment.index, index.0, true),
@@ -598,18 +599,18 @@ impl Read for View {
         to: Bound<&Key>,
         back: bool,
     ) -> Result<EntryIter<'_>> {
-        let joined = self.moment.joined(index.0, &keys::span(from, to), back)?;
+        let joined = self.tables.joined(index.0, &keys::span(from, to), back)?;
         Ok(Box::new(joined.map(split)))
     }
 
     fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
-        let kept = self.moment.kept(count.0, &keys::span(from, to))?;
+        let kept = self.tables.kept(count.0, &keys::span(from, to))?;
         Ok(Box::new(kept))
     }
 
     fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
         let found = || -> Stored<u64> {
-            let record = self.moment.counts.get(stored(count.0, &key.0).as_slice())?;
+            let record = self.tables.counts.get(stored(count.0, &key.0).as_slice())?;
             record.map_or(Ok(0), |record| {
                 counts::read(record.value()).ok_or_else(unsound)
             })
@@ -640,7 +641,7 @@ impl Read for View {
         from: VectorRecord<'_>,
         each: &mut dyn FnMut(VectorRecord<'_>, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let moment = &*self.moment;
+        let moment = &*self.tables;
         // Every key of a kind begins with the kind's byte, so the kind ends before the next.
         let start = keys::vector(from);
         let end = [start[0] + 1];
@@ -668,7 +669,7 @@ impl Read for View {
     }
 
     fn damaged(&self, reason: &str) -> Error {
-        self.mark(self.moment.damaged(reason))
+        self.mark(self.tables.damaged(reason))
     }
 }
 thread_local!(static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
@@ -694,7 +695,7 @@ pub(crate) enum Record<'a> {
 impl View {
     /// Reserves first, then gathers a large value or an event's body with one slice range.
     pub(super) fn gather(&self, kept: &Beside, lease: &mut Lease) -> Result<Vec<u8>> {
-        let m = &*self.moment;
+        let m = &*self.tables;
         let places = self.told(places(kept))?;
         if places.end > self.number(NEXT_PLACE)? || kept.bytes > isize::MAX as u64 {
             return Err(m.damaged("a large value's address or length is outside the store"));
@@ -715,7 +716,7 @@ impl View {
         let stored = self.gather(kept, lease)?;
         // A record its own bytes do not support is damage.
         let loaded = record::load(stored, lease)?;
-        loaded.map_err(|reason| self.moment.damaged(reason))
+        loaded.map_err(|reason| self.tables.damaged(reason))
     }
 
     /// `read`, once this view's moment and its own protection still hold: every read of a
@@ -727,7 +728,7 @@ impl View {
 
     /// One of the numbers the store keeps; zero when it was never put.
     pub(crate) fn number(&self, at: u64) -> Result<u64> {
-        self.told(number(&self.moment.numbers, at))
+        self.told(number(&self.tables.numbers, at))
     }
 
     /// `Hold::stamp` on a cursor's own reader file.
@@ -749,7 +750,7 @@ impl View {
             [&key.0[..], &[0; 8]].concat(),
             [&key.0[..], &[0xFF; 9]].concat(),
         );
-        let m = &*self.moment;
+        let m = &*self.tables;
         // A version at or below an owed mark of its table or its key is gone to every reader.
         let gone = self.retired(&table.0.to_be_bytes(), &stored(table.0, &key.0))?;
         let gone = gone.unwrap_or(0);
@@ -767,7 +768,7 @@ impl View {
         &self,
         table: TableId,
     ) -> Result<impl Iterator<Item = Result<Key>> + use<>> {
-        let m = &*self.moment;
+        let m = &*self.tables;
         let all = keys::span(Bound::Unbounded, Bound::Unbounded);
         m.scan(&m.versions, table.0, &all, false, |key, _| {
             let length = key.len().checked_sub(8).ok_or_else(unsound)?;
@@ -777,7 +778,7 @@ impl View {
 
     /// The bound of the owed range `source` names at `named`, when one is marked.
     pub(crate) fn owed(&self, source: u8, named: &[u8]) -> Result<Option<u64>> {
-        let m = &*self.moment;
+        let m = &*self.tables;
         let mark = self.told(m.vectors.get(drop::mark(source, named).as_slice()))?;
         Ok(mark.and_then(|v| v.value().first_chunk().map(|n| u64::from_le_bytes(*n))))
     }
@@ -791,7 +792,7 @@ impl View {
 
     /// `error`; when it is damage met by the writer's process, [`READING`] is marked.
     fn mark(&self, error: Error) -> Error {
-        match (READING.take(), &error, &self.moment._pin) {
+        match (READING.take(), &error, &self.tables._pin) {
             (Some(at), Error::StoreCorrupted { .. }, Some((.., marks))) => locked(marks).insert(at),
             _ => false,
         };
@@ -799,14 +800,14 @@ impl View {
     }
     /// True when the writer's process met damage in the IVF `number` of `vector`.
     pub(crate) fn marked(&self, vector: VectorId, number: u32) -> bool {
-        matches!(&self.moment._pin, Some((.., marks)) if locked(marks).contains(&(vector, number)))
+        matches!(&self.tables._pin, Some((.., marks)) if locked(marks).contains(&(vector, number)))
     }
     pub(crate) fn folder(&self) -> &Path {
-        &self.moment.folder
+        &self.tables.folder
     }
     pub(crate) fn page_slack(&self) -> Result<f64> {
         use redb::ReadableTableMetadata as _;
-        let m = &self.moment;
+        let m = &self.tables;
         let a = [
             m.rows.stats(),
             m.index.stats(),
@@ -825,14 +826,14 @@ impl View {
     }
     /// The folder's `space` file, read through the folder this view opened.
     pub(crate) fn space(&self) -> super::Space {
-        super::Space::read(&self.moment.dir)
+        super::Space::read(&self.tables.dir)
     }
     /// The bytes of `data`, from the active backend when held, else read through this view's folder.
     pub(crate) fn file_bytes(&self) -> Result<u64> {
-        if let Some(backend) = self.moment.backend.upgrade() {
+        if let Some(backend) = self.tables.backend.upgrade() {
             return backend.len().map_err(|e| failed(self.folder(), "read", e));
         }
-        let (dir, read) = (&self.moment.dir, crate::system::Opening::Read);
+        let (dir, read) = (&self.tables.dir, crate::system::Opening::Read);
         let data = crate::system::open_in(dir, "data".as_ref(), read, false);
         let bytes = data.and_then(|data| Ok(data.metadata()?.len()));
         bytes.map_err(|e| failed(self.folder(), "read", e))
@@ -840,13 +841,13 @@ impl View {
     /// The bytes the store folder holds, measured: `data` and every store in `work/`.
     pub(crate) fn folder_bytes(&self) -> Result<u64> {
         use super::perishable::{Sweep, sweep};
-        let work = sweep(&self.moment.dir, None, Sweep::Measure);
+        let work = sweep(&self.tables.dir, None, Sweep::Measure);
         Ok(self.file_bytes()? + work.map_err(|e| failed(self.folder(), "read", e))?)
     }
     pub(crate) fn free_bytes(&self) -> Result<u64> {
         // The disk `data` is on, which is another than the folder's when `data` is a link.
         let data = crate::system::open_in(
-            &self.moment.dir,
+            &self.tables.dir,
             "data".as_ref(),
             crate::system::Opening::Read,
             false,
@@ -863,8 +864,8 @@ impl View {
         eq: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool> {
         let stored = super::keys::stored(table.0, key.as_bytes());
-        let a = self.told(self.moment.rows.get(stored.as_slice()))?;
-        let b = other.told(other.moment.rows.get(stored.as_slice()))?;
+        let a = self.told(self.tables.rows.get(stored.as_slice()))?;
+        let b = other.told(other.tables.rows.get(stored.as_slice()))?;
         if a.as_ref().map(|v| v.value()) == b.as_ref().map(|v| v.value()) {
             return Ok(true);
         }
@@ -890,7 +891,7 @@ impl View {
         mut f: impl FnMut(Record<'_>, u64) -> Result<()>,
     ) -> Result<()> {
         let mut cover = quota.peak_lease("verify row")?;
-        let m = &*self.moment;
+        let m = &*self.tables;
         let mut lent = Key(Vec::new());
         self.pairs(|kind, key, value| {
             let bytes = (key.len() + value.len()) as u64;
@@ -967,7 +968,7 @@ impl View {
 
     /// The lent byte-table walk shared by inspection and record copying.
     fn pairs(&self, mut each: impl FnMut(Walked, &[u8], &[u8]) -> Result<()>) -> Result<()> {
-        let m = &*self.moment;
+        let m = &*self.tables;
         let tables = [Rows, Index, Counts, Blocks, Vectors, Versions];
         let at = [
             &m.rows,
@@ -993,7 +994,7 @@ impl View {
 
     /// Preserves physical framing while using the existing staging methods and writer.
     pub(super) fn copy_to(&self, dest: &super::Store, quota: &super::Quota) -> Result<u64> {
-        let m = &*self.moment;
+        let m = &*self.tables;
         let mut changes = ChangeSet::new(dest.view()?, quota)?;
         let mut records = 0;
         let mut key = Key(Vec::new());
@@ -1108,7 +1109,7 @@ impl View {
         range: (Bound<&[u8]>, Bound<&[u8]>),
         each: &mut impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let m = &*self.moment;
+        let m = &*self.tables;
         let mut records = self.told(m.vectors.range(range))?;
         while let Some((key, value)) = self.told(records.next_lent())? {
             if !each(key, value)? {
@@ -1120,7 +1121,7 @@ impl View {
 
     /// Lends each stored declaration until its callback returns.
     pub(crate) fn each_schema(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        for entry in self.told(self.moment.schema.iter())? {
+        for entry in self.told(self.tables.schema.iter())? {
             let entry = self.told(entry)?;
             f(entry.1.value())?;
         }
@@ -1206,7 +1207,7 @@ pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::
     {
         let mut numbers = write.open_table(NUMBERS)?;
         let newest = number(&numbers, COMMIT)?;
-        let base = changes.base.moment.commit.0;
+        let base = changes.base.tables.commit.0;
         if base != newest {
             return Err(io::Error::other("staged on an older commit; nothing was written").into());
         }
@@ -1444,7 +1445,7 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
         }
         checkpoint(write)?;
     }
-    super::events::retire_events_and_update_log_metadata(
+    super::events::delete_old_events_and_update_log_metadata(
         (&mut vectors, &mut beside),
         &mut numbers,
         changes,

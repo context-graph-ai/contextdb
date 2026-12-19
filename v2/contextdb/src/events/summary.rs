@@ -9,15 +9,15 @@ use crate::schema::Catalog;
 use crate::store::ChangeSet;
 use crate::types::{CommitSource, Result, TxId};
 
-/// A durable commit's summary, as subscribers receive it live after the commit; `lsn` is the
-/// commit's number. The saved log keeps its own records of commits (`types::event`).
+/// A durable commit's summary, as subscribers receive it live after the commit. The saved log
+/// keeps its own records of commits (`types::event`).
 ///
 /// Receivers keep its memory charge until the last copy is dropped. Its private lease keeps
 /// queued bytes charged; instances come from subscriptions.
 #[derive(Clone)]
 pub struct CommitEvent {
     pub source: CommitSource,
-    pub lsn: TxId,
+    pub commit: TxId,
     pub row_count: usize,
     tables_changed: Option<Arc<Named>>,
 }
@@ -36,7 +36,7 @@ impl std::fmt::Debug for CommitEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommitEvent")
             .field("source", &self.source)
-            .field("lsn", &self.lsn)
+            .field("commit", &self.commit)
             .field("tables_changed", &self.tables_changed())
             .field("row_count", &self.row_count)
             .finish()
@@ -45,7 +45,7 @@ impl std::fmt::Debug for CommitEvent {
 
 impl PartialEq for CommitEvent {
     fn eq(&self, other: &Self) -> bool {
-        let fields = |e: &Self| (e.source, e.lsn, e.row_count);
+        let fields = |e: &Self| (e.source, e.commit, e.row_count);
         fields(self) == fields(other) && self.tables_changed() == other.tables_changed()
     }
 }
@@ -71,7 +71,7 @@ pub(crate) fn summary(
     }
     let mut event = CommitEvent {
         source,
-        lsn: TxId(0),
+        commit: TxId(0),
         row_count,
         tables_changed: None,
     };

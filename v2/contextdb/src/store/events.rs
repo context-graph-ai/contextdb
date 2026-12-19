@@ -4,32 +4,33 @@
 //! The records live in the `VECTORS` table under the first byte `EVENT` (13), beside the store's
 //! other records that are not rows. `events/notes.rs` and `events/rows.rs` make the events a
 //! commit saves, `query/events.rs` prints them for `SHOW EVENTS`, `maintenance/verify.rs` checks
-//! them, and `commit/disk_control.rs` decides when the oldest retire for room.
+//! them, and `commit/disk_control.rs` decides when the oldest are deleted for room.
 //!
 //! Each event's key is its commit's number and its index inside the commit, so the log is in
 //! commit order. A commit saves its setting changes and declarations first, then its routed
-//! rows, and its summary last. The summary carries the commit layer: when the commit happened
-//! and who made it.
+//! rows, then a schedule's tick, and its summary last. The summary carries the commit layer:
+//! when the commit happened and who made it.
 //!
 //! A record starts with a header that is never compressed: the record's form, its event type
 //! and the few fields a reader filters on. For the summary these are the time and the
 //! principal; for a setting, its name; for a declaration, the kind and name of what it
-//! declared; for a row, its table, its key and the routes that selected it. The body comes after
-//! the header. It holds the rest of the change: the commit's rows and tables, the setting's
-//! values, the declaration's statement, or the row's values. A body of 256 bytes or more is kept
+//! declared; for a row, its table, its key and the routes that selected it; for a tick, the
+//! schedule's name and the routes that selected it. The body comes after the header. It holds
+//! the rest of the change: the commit's rows and tables, the setting's values, the
+//! declaration's statement, or the row's values; a tick's body is empty. A body of 256 bytes or more is kept
 //! as one LZ4 block when that saves an eighth of it. A row's body that still takes more than
 //! 1 KiB is kept in slices beside the log, as a large value is beside its row.
 //!
 //! A `PURGE` or a `DROP TABLE` erases the row events of the rows it takes: the record becomes one
 //! byte, so its id stays and the ids kept stay without a gap.
 //!
-//! The oldest events are removed first, and never the events of the commit being written. This
-//! happens past `EVENT_LOG_MAX`, and when a write needs room at the disk limit. Removing the
+//! The oldest events are deleted first, and never the events of the commit being written. This
+//! happens past `EVENT_LOG_MAX`, and when a write needs room at the disk limit. Deleting the
 //! oldest keys first means a commit's summary is always the last of its events to go, so an
 //! event that is kept can always find its commit layer.
 //!
 //! This file encodes, saves and reads saved events, and keeps the count of their bytes.
-//! `retire.rs` selects the oldest events to delete. For `PURGE` and `DROP TABLE`, it replaces
+//! `old_events.rs` selects the oldest events to delete. For `PURGE` and `DROP TABLE`, it replaces
 //! each event they reach with a one-byte tombstone under the same key.
 
 use std::io;
@@ -44,7 +45,7 @@ use super::disk::{
     EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, number, remove_slices, save_slices,
 };
 use super::failure::Stored;
-use super::retire::Retiring;
+use super::old_events::DeletingOldEvents;
 use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record, staged_bytes};
 use crate::memory::Lease;
 use crate::types::event::{
@@ -619,13 +620,13 @@ fn pack_body(mut record: Vec<u8>, head: usize, lease: &mut Lease) -> EncodedEven
 
 // Saved: what the commit's write does to the saved events.
 
-/// Writes what a commit does to the saved events: removes the events it retires, adds the bytes
-/// of its own, and moves the oldest-event mark to the first event kept. With no event left, the
-/// mark goes just past the last one retired.
+/// Writes what a commit does to the saved events: deletes the old events it chose, adds the
+/// bytes of its own, and moves the oldest-event mark to the first event kept. With no event
+/// left, the mark goes just past the last one deleted.
 ///
-/// A commit written through calls this once for each part it writes. The retirement goes with
+/// A commit written through calls this once for each part it writes. The deletion goes with
 /// the first part; each part adds the bytes of the events it carries.
-pub(super) fn retire_events_and_update_log_metadata(
+pub(super) fn delete_old_events_and_update_log_metadata(
     (vectors, beside): (&mut redb::Table<&[u8], &[u8]>, &mut Slices<'_>),
     numbers: &mut redb::Table<u64, u64>,
     changes: &mut ChangeSet,
@@ -633,8 +634,8 @@ pub(super) fn retire_events_and_update_log_metadata(
 ) -> Stored<()> {
     let added = changes.new_event_bytes();
     let erased = std::mem::take(&mut changes.erased_event_bytes);
-    let retiring = changes.retiring.take();
-    if added == 0 && erased == 0 && retiring.is_none() {
+    let deleting = changes.deleting_old_events.take();
+    if added == 0 && erased == 0 && deleting.is_none() {
         return Ok(());
     }
     let mut retained = number(numbers, EVENT_BYTES)?
@@ -643,16 +644,11 @@ pub(super) fn retire_events_and_update_log_metadata(
             redb::Error::Corrupted("saved events erased past their count of bytes".to_owned())
         })?;
     // The oldest event moves when old events go, or when the log was empty before this part.
-    let oldest_moves = retained == 0 || retiring.is_some();
-    let mut past_retired = None;
-    if let Some(Retiring {
-        first,
-        last,
-        bytes: retired,
-    }) = retiring
-    {
+    let oldest_moves = retained == 0 || deleting.is_some();
+    let mut past_deleted = None;
+    if let Some(DeletingOldEvents { first, last, bytes }) = deleting {
         let (from, to) = (key(first), key(last));
-        // A retired row's body kept in slices goes with it, found one at a time so that no
+        // A deleted row's body kept in slices goes with it, found one at a time so that no
         // read of the log is open while its slices are removed.
         let mut after = Included(from.0.clone());
         loop {
@@ -672,12 +668,12 @@ pub(super) fn retire_events_and_update_log_metadata(
             after = Excluded(key);
         }
         vectors.retain_in(from.0.as_slice()..=to.0.as_slice(), |_, _| false)?;
-        retained = retained.checked_sub(retired).ok_or_else(|| {
-            redb::Error::Corrupted("saved events retired past their count of bytes".to_owned())
+        retained = retained.checked_sub(bytes).ok_or_else(|| {
+            redb::Error::Corrupted("saved events deleted past their count of bytes".to_owned())
         })?;
-        past_retired = Some(last.following());
+        past_deleted = Some(last.following());
     }
-    if oldest_moves && let Some(oldest) = first_saved(vectors)?.or(past_retired) {
+    if oldest_moves && let Some(oldest) = first_saved(vectors)?.or(past_deleted) {
         numbers.insert_discard(OLDEST_EVENT_COMMIT, oldest.commit().get())?;
         numbers.insert_discard(OLDEST_EVENT_INDEX, u64::from(oldest.index()))?;
     }
@@ -718,7 +714,7 @@ impl View {
     /// The newest saved event, `None` when none is kept.
     pub(crate) fn newest_saved_event(&self) -> Result<Option<EventId>> {
         let range = [EVENT].as_slice()..[EVENT + 1].as_slice();
-        let Some(newest) = self.told(self.moment.vectors.range(range))?.next_back() else {
+        let Some(newest) = self.told(self.tables.vectors.range(range))?.next_back() else {
             return Ok(None);
         };
         let (newest, _) = self.told(newest)?;
@@ -731,10 +727,29 @@ impl View {
     pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<u64> {
         let mut deliveries = 0;
         self.events_oldest_first((Included(from), Unbounded), &mut |_, bytes| {
-            deliveries += self.routes_to(bytes, sink, None)?;
+            deliveries += self.count_routes_to(bytes, sink, None)?;
             Ok(true)
         })?;
         Ok(deliveries)
+    }
+
+    /// Reads the stored record `bytes` of a saved event. A record that does not read is damage.
+    pub(crate) fn read_event<'a>(&self, bytes: &'a [u8]) -> Result<StoredEvent<'a>> {
+        read_event(bytes).ok_or_else(|| self.damaged("an invalid event record"))
+    }
+
+    /// Lends `each` the stored record of event `id`, and answers whether the store keeps one.
+    pub(crate) fn with_event(
+        &self,
+        id: EventId,
+        each: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let found = self.told(self.tables.vectors.get(key(id).0.as_slice()))?;
+        let Some(found) = found else {
+            return Ok(false);
+        };
+        each(found.value())?;
+        Ok(true)
     }
 
     /// Routes from a saved row or tick to this sink. Erased events have none.
@@ -743,8 +758,7 @@ impl View {
         bytes: &'a [u8],
         sink: &'s str,
     ) -> Result<impl Iterator<Item = EventRoute<'a>> + use<'a, 's>> {
-        let record = read_event(bytes).ok_or_else(|| self.damaged("an invalid event record"))?;
-        let record = match record {
+        let record = match self.read_event(bytes)? {
             StoredEvent::Kept(record) => Some(record),
             StoredEvent::Erased => None,
         };
@@ -754,7 +768,12 @@ impl View {
     }
 
     /// How many routes of the stored event `bytes` lead to `sink`, by `route` when one is named.
-    pub(crate) fn routes_to(&self, bytes: &[u8], sink: &str, route: Option<&str>) -> Result<u64> {
+    pub(crate) fn count_routes_to(
+        &self,
+        bytes: &[u8],
+        sink: &str,
+        route: Option<&str>,
+    ) -> Result<u64> {
         let routes = self.routes_to_sink(bytes, sink)?;
         Ok(routes
             .filter(|r| route.is_none_or(|route| r.route == route))
@@ -788,12 +807,11 @@ impl View {
         let bounds = KeyBounds::new(Unbounded, below.map_or(Unbounded, Excluded));
         let range = bounds.range();
         let mut layer = CommitLayer::default();
-        for stored in self.told(self.moment.vectors.range(range))?.rev() {
+        for stored in self.told(self.tables.vectors.range(range))?.rev() {
             let (key, value) = self.told(stored)?;
             let id = event_id(key.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
-            let record = read_event(value.value());
             // An erased event is passed over: it keeps its id and nothing to show.
-            let record = match record.ok_or_else(|| self.damaged("an invalid event record"))? {
+            let record = match self.read_event(value.value())? {
                 StoredEvent::Kept(record) => record,
                 StoredEvent::Erased => continue,
             };
@@ -821,7 +839,7 @@ impl View {
     ) -> Result<()> {
         let (first, last) = (key(EventId::new(id, 0)), key(EventId::new(id, u32::MAX)));
         let range = first.0.as_slice()..=last.0.as_slice();
-        let summary = self.told(self.moment.vectors.range(range))?.next_back();
+        let summary = self.told(self.tables.vectors.range(range))?.next_back();
         let missing = || self.damaged("a saved commit does not end in its summary");
         let (_, value) = self.told(summary.ok_or_else(missing)?)?;
         let summary = match read_event(value.value()) {
@@ -1033,7 +1051,7 @@ enum Body<'a> {
 /// Reads a saved event's header and finds its body; `None` when the bytes are not a record:
 /// an unknown form, type, kind or subject, an empty issuer or name, an actor acting for one
 /// who acts for another, a cut text, or text that is not UTF-8.
-pub(crate) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
+pub(super) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
     if bytes == [ERASED] {
         return Some(StoredEvent::Erased);
     }
@@ -1258,10 +1276,12 @@ impl<'a> EventRecord<'a> {
             .plain_body(view, &mut buffer, &mut body_lease)?
             .ok_or_else(damaged)?;
         let row_body = split_row_body(body).ok_or_else(damaged)?;
-        let kept = || row_body.names.iter().filter(|name| wanted(name));
-        let name_bytes: usize = kept().map(str::len).sum();
+        let kept = row_body.names.iter().filter(|name| wanted(name));
+        let (count, name_bytes) = kept.fold((0, 0), |(count, bytes), name| {
+            (count + 1, bytes + name.len())
+        });
         let entry = crate::memory::node::<(String, Value)>();
-        lease.grow(kept().count() as u64 * entry + name_bytes as u64)?;
+        lease.grow(count * entry + name_bytes as u64)?;
         let mut row = BTreeMap::new();
         let sound = read_row_values(row_body, lease, &wanted, |name, value| {
             row.insert(name.to_owned(), value);

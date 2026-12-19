@@ -5,20 +5,10 @@
 mod support;
 
 use contextdb::serde_json::json;
-use contextdb::{Error, QueryResult, Value};
+use contextdb::{Error, Value};
 
 /// Every event the store's commits saved, newest first.
 const SAVED: &str = "SHOW EVENTS LIMIT 100000";
-
-/// The value of the field `name` in row `at` of a `SHOW EVENTS` answer.
-fn field(answer: &QueryResult, at: usize, name: &str) -> Value {
-    let column = answer
-        .columns()
-        .iter()
-        .position(|column| column == name)
-        .unwrap_or_else(|| panic!("SHOW EVENTS has no field {name}"));
-    answer.rows()[at][column].clone()
-}
 
 /// A closed store whose commits saved six events: the `CREATE TABLE`'s commit and schema event,
 /// an `INSERT`'s commit, a `SET`'s commit and setting event, and a transaction's commit.
@@ -113,12 +103,12 @@ fn a_setting_event_shows_a_ratio_as_its_fraction_and_default_and_unlimited_by_na
     support::run(&db, "SET STORAGE_COMPACTION START_RATIO DEFAULT");
     support::run(&db, "SET MEMORY_LIMIT UNLIMITED");
     support::run(&db, "SET MEMORY_LIMIT 1G");
-    let saved = support::run(&db, "SHOW EVENTS WHERE type = 'setting.set' LIMIT 10");
-    let changes: Vec<_> = (0..saved.rows().len())
+    let saved = support::shown(&db, "SHOW EVENTS WHERE type = 'setting.set' LIMIT 10");
+    let changes: Vec<_> = (saved.iter())
         .map(
-            |at| match (field(&saved, at, "subject"), field(&saved, at, "body")) {
+            |row| match (support::field(row, "subject"), support::field(row, "body")) {
                 (Value::Text(name), Value::Json(body)) => {
-                    (name, body["from"].clone(), body["to"].clone())
+                    (name.clone(), body["from"].clone(), body["to"].clone())
                 }
                 other => panic!("a setting event names its setting and holds JSON: {other:?}"),
             },

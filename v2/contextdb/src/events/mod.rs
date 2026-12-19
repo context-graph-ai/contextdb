@@ -1,6 +1,6 @@
 //! Transactional callbacks prepare related rows before the one commit's final validation.
-//! A commit saves the rows its routes select as events in its own write; maintenance delivers
-//! them afterwards.
+//! A commit saves the rows its routes select, and a schedule's tick, as events in its own write;
+//! maintenance delivers them afterwards.
 
 mod delivery;
 mod erase;
@@ -8,7 +8,7 @@ mod notes;
 mod rows;
 mod select;
 mod summary;
-pub(crate) use delivery::{ConnectedSink, Deliveries};
+pub(crate) use delivery::{ConnectedSink, Deliveries, Resume};
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
 pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
 /// Stages a due schedule in the commit that advances its clock.

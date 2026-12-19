@@ -84,6 +84,7 @@
 //! system. Several machines share a store's data by sync or by snapshots in an object store,
 //! never by mounting one folder.
 
+use crate::types::Ceiling;
 use std::borrow::Borrow;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
@@ -560,6 +561,14 @@ pub(super) fn write_reserve(limit: u64) -> u64 {
     }
 }
 
+/// The limit a page or the storage library encodes, where `u64::MAX` is none.
+pub(super) fn ceiling(encoded: u64) -> Ceiling {
+    match encoded {
+        u64::MAX => Ceiling::Unlimited,
+        bytes => Ceiling::Bytes(bytes),
+    }
+}
+
 /// Where each number is on the page: a mark, written last, that says the numbers were counted;
 /// the limit, `u64::MAX` for none; and the bytes used.
 const COUNTED: usize = 0;
@@ -626,9 +635,10 @@ impl Room {
             .map_err(|used| io::Error::other(redb::FileSizeLimit(used, limit)))
     }
 
-    /// `used` and the limit this mapping grows under, `u64::MAX` for none.
-    pub(super) fn numbers(&self) -> (u64, u64) {
-        (self.0.number(USED).load(Ordering::Acquire), self.in_force())
+    /// `used` and the limit this mapping grows under.
+    pub(super) fn numbers(&self) -> (u64, Ceiling) {
+        let used = self.0.number(USED).load(Ordering::Acquire);
+        (used, ceiling(self.in_force()))
     }
 
     /// The page's limit, or this mapping's own higher one while it has one.
@@ -638,9 +648,9 @@ impl Room {
     }
 
     /// Sets this mapping's own limit, never the page's; `None` takes it away.
-    pub(super) fn raise(&self, limit: Option<u64>) {
-        self.1
-            .store(limit.map_or(0, |limit| limit.max(1)), Ordering::Release);
+    pub(super) fn raise(&self, limit: Option<Ceiling>) {
+        let encoded = limit.map_or(0, |limit| limit.bytes().unwrap_or(u64::MAX).max(1));
+        self.1.store(encoded, Ordering::Release);
     }
 
     pub(super) fn give(&self, n: u64) {

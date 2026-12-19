@@ -166,7 +166,7 @@ impl ReadStore {
         let read = self.lines.begun(read, |read| read, &self.held.folder);
         drop(fixing);
         let read = read.map_err(|e| failure::failed(&self.held.folder, "read", e))?;
-        Ok(read.commit_id() > view.moment.physical)
+        Ok(read.commit_id() > view.tables.physical)
     }
 
     /// The store format its lines name now.
@@ -276,7 +276,7 @@ impl View {
         let left = (|| -> Stored<Hold> {
             let gate = Locked::shared(&fixing.gate)?;
             let left: Stored<Hold> = (self.valid().map_err(Into::into))
-                .and_then(|()| Ok(Hold::leave(&fixing.gate, self.moment.physical)?));
+                .and_then(|()| Ok(Hold::leave(&fixing.gate, self.tables.physical)?));
             gate.release()?;
             left
         })();

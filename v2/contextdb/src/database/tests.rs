@@ -406,8 +406,7 @@ fn a_declaration_whose_answer_is_refused_keeps_nothing() {
         text: sql.into(),
         _parsing: free.lease(0, "parse").unwrap(),
         now: 0,
-        changed: true,
-        replaced: false,
+        effect: crate::commit::CatalogEffect::Changed,
     };
     let refused = staged.keep_declaration(catalog, vec!["t_tag".into()], kept);
     assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));

@@ -1,7 +1,7 @@
 use super::{Store, failure};
 use super::{folder::Locked, perishable::Sweep, perishable::sweep};
 use crate::system::Opening::Folder;
-use crate::types::Result;
+use crate::types::{Ceiling, Result};
 
 /// Recovery's own disk reserve, applied only during active recovery under a finite disk limit
 /// and separate from the spill write reserve in `store/folder.rs`:
@@ -25,7 +25,18 @@ pub(crate) struct DiskMeasurement {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiskUsage {
     pub(crate) used_bytes: u64,
-    pub(crate) limit_bytes: u64,
+    pub(crate) limit: Ceiling,
+}
+
+/// Where recovery stands and the disk `data` is held to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiskState {
+    /// While recovery is still finding free pages, how far it has to go.
+    pub(crate) finding: Option<u64>,
+    /// The bytes `data` uses.
+    pub(crate) used_bytes: u64,
+    /// The disk limit in force.
+    pub(crate) limit: Ceiling,
 }
 
 /// The room a write has under the disk limit.
@@ -43,8 +54,14 @@ impl Store {
             .map_err(|e| failure::failed(&self.held.folder, "recovery", e))
     }
 
-    pub(crate) fn recovery_state(&self) -> Result<(Option<u64>, u64, u64)> {
-        (self.data.recovery_state()).map_err(|e| failure::failed(&self.held.folder, "recovery", e))
+    pub(crate) fn recovery_state(&self) -> Result<DiskState> {
+        let (finding, used_bytes, limit) = (self.data.recovery_state())
+            .map_err(|e| failure::failed(&self.held.folder, "recovery", e))?;
+        Ok(DiskState {
+            finding,
+            used_bytes,
+            limit: super::folder::ceiling(limit),
+        })
     }
 
     /// Measures the room a write has under the disk limit, against a target of `pages` pages.
@@ -57,14 +74,24 @@ impl Store {
     pub(crate) fn measure_write_room(&self, pages: u64) -> Result<DiskRoom> {
         self.recount();
         self.fit();
-        let (finding, bytes, limit) = self.recovery_state()?;
+        let DiskState {
+            finding,
+            used_bytes: bytes,
+            limit,
+        } = self.recovery_state()?;
         // Recovery borrows only from the declared disk; a small limit is all reserve.
-        let reserve = if finding.is_some() && limit != u64::MAX {
-            limit.min((limit / RECOVERY_RESERVE_DIVISOR).max(RECOVERY_RESERVE_MIN))
-        } else {
-            0
+        let room = match limit {
+            Ceiling::Bytes(limit) => {
+                let reserve = match finding {
+                    Some(_) => {
+                        limit.min((limit / RECOVERY_RESERVE_DIVISOR).max(RECOVERY_RESERVE_MIN))
+                    }
+                    None => 0,
+                };
+                limit.saturating_sub(reserve).saturating_sub(bytes)
+            }
+            Ceiling::Unlimited => u64::MAX,
         };
-        let room = limit.saturating_sub(reserve).saturating_sub(bytes);
         if room >= RECOVERY_FREE_MIN.max(pages * super::PAGE_BYTES) {
             return Ok(DiskRoom {
                 wait_usage: None,
@@ -78,7 +105,7 @@ impl Store {
         let below = finding.is_none() && room / super::PAGE_BYTES + free + waiting < pages;
         let usage = DiskUsage {
             used_bytes: bytes,
-            limit_bytes: limit,
+            limit,
         };
         Ok(DiskRoom {
             wait_usage: wait.then_some(usage),
@@ -100,7 +127,7 @@ impl Store {
     /// it away. Other programs, and this writer's stores in `work/`, keep the saved limit.
     pub(crate) fn raise_disk_ceiling_for_commit(&self, ceiling: Option<crate::types::Ceiling>) {
         if let Some(room) = self.room.get() {
-            room.raise(ceiling.map(|ceiling| ceiling.bytes().unwrap_or(u64::MAX)));
+            room.raise(ceiling);
         }
         self.fit();
     }
@@ -143,7 +170,7 @@ impl Store {
             .upgrade()
             .and_then(|b| b.len().ok())
             .unwrap_or(used);
-        let left = (limit != u64::MAX).then(|| (len + limit.saturating_sub(used)).min(limit));
+        let left = (limit.bytes()).map(|limit| (len + limit.saturating_sub(used)).min(limit));
         self.data.set_file_size_limit(left);
     }
 }

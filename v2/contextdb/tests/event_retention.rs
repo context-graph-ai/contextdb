@@ -513,6 +513,47 @@ mod at_the_cap {
     }
 
     #[test]
+    fn a_transaction_whose_drop_another_write_overtook_is_refused_before_any_event_is_deleted() {
+        // A transaction drops an event type; another write then routes it. The log is then
+        // past the cap, so the transaction's writing turn would delete the oldest events before
+        // its commit. The drop is refused first, and every saved event stays.
+        let (folder, db) = begun("cap-refused-drop-deletes-nothing");
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY)",
+            "CREATE EVENT TYPE made WHEN INSERT ON t",
+            "CREATE SINK out TYPE callback",
+        ] {
+            support::run(&db, sql);
+        }
+        let dropping = db.transaction().unwrap();
+        support::run(&dropping, "DROP EVENT TYPE made");
+        support::run(&db, "CREATE ROUTE b EVENT made TO out");
+        let past_cap = db.transaction().unwrap();
+        for i in 0..2200 {
+            support::run(&past_cap, &schema_statement(i, 32 << 10));
+        }
+        past_cap.commit().unwrap();
+        let saved = support::saved_events(&db);
+        let refused = dropping.commit().map(drop);
+        assert!(
+            matches!(&refused, Err(contextdb::Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            support::saved_events(&db),
+            saved,
+            "the refusal deleted nothing"
+        );
+        let status = db.event_bus_status().unwrap();
+        let route = status.routes.iter().find(|route| route.name == "b");
+        let route = route.expect("route b stays");
+        assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+        support::close(db);
+        let (_, bytes) = support::raw::saved_event_numbers(&folder);
+        assert!(bytes > CAP, "the log is still past the cap: {bytes}");
+    }
+
+    #[test]
     fn at_the_smallest_memory_a_disk_limit_change_ends_a_store_past_the_cap_inside_it() {
         // Once a new DISK_LIMIT is saved, the oldest saved events are deleted, in as many
         // batches as it takes, until the events kept fit under the 64 MiB cap. This holds even

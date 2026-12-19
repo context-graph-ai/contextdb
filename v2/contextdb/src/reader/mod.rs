@@ -163,7 +163,7 @@ pub struct ReadSession {
     observer: Option<Arc<dyn ReadProgressObserver>>,
     stop: Arc<AtomicU64>,
     /// The one moment every read answers from, once `into_one_moment` has taken it.
-    moment: Option<Core>,
+    pinned: Option<Core>,
 }
 /// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
 /// asks it whether each sink has code connected: false when the writer has none for a sink, and
@@ -267,7 +267,7 @@ impl ReadSession {
             writer: None,
             catalog: Mutex::new(None),
             stop: Arc::new(AtomicU64::new(0)),
-            moment: None,
+            pinned: None,
         })
     }
     pub(crate) fn live(
@@ -290,8 +290,8 @@ impl ReadSession {
     /// commit now, or from the moment an earlier call took; `export_snapshot` still takes its
     /// own.
     pub fn into_one_moment(mut self) -> Result<Self> {
-        if self.moment.is_none() {
-            self.moment = Some(self.newest()?);
+        if self.pinned.is_none() {
+            self.pinned = Some(self.newest()?);
         }
         Ok(self)
     }
@@ -505,7 +505,7 @@ impl ReadSession {
         Ok(())
     }
     fn newest(&self) -> Result<Core> {
-        if let Some(core) = &self.moment {
+        if let Some(core) = &self.pinned {
             return Ok(core.clone());
         }
         self.writer.as_ref().map_or(Ok(()), Health::valid)?;

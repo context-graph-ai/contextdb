@@ -170,7 +170,7 @@ error: SchemaInvalid | schema invalid: event type 'note_added' is used by route 
 
 DROP FUNCTION tag_note;
 ----
-error: SchemaInvalid | schema invalid: function 'tag_note' is run by sink 'hook'; replace the sink first
+error: SchemaInvalid | schema invalid: function 'tag_note' is run by sink 'hook'; drop or replace the sink first
 
 DROP ROUTE added_to_audit;
 DROP SINK HOOK;

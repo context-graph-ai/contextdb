@@ -608,7 +608,8 @@ A callback sink delivers after commit through the code connected with
 `connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
 returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the connection
 leaves it connected. A sink without connected code keeps its place, and a pass does not read
-what it is owed. Each `SinkEvent` carries its `tx` and a payload: `SinkPayload::Row` with the
+what it is owed. Each `SinkEvent` carries its `event_id`, whose `commit()` is the commit that saved it, and a
+payload: `SinkPayload::Row` with the
 table, the operation and the row's values by column, or `SinkPayload::ScheduleDue` with the
 schedule's name. A tick goes only to code connected through a handle that is not narrowed.
 
@@ -616,7 +617,7 @@ schedule's name. A tick goes only to code connected through a handle that is not
 under the writer's turn, with no host code, so it also works in `contextdb --write`. The function
 reads the saved row as `$table.column` and runs with the engine's full authority, as `system`;
 only the saved values it reads are decoded.
-Its writes and the sink's bookmark commit together: a delivery is done exactly when its effects
+Its writes and the sink's position commit together: a delivery is done exactly when its effects
 are saved, and a crash before that runs it again. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
 stays, nothing of the attempt is saved, and `SHOW SINKS` shows `function failed` as the sink's
@@ -626,7 +627,8 @@ is returned from the cycle instead, with nothing saved: a store opened without c
 delivery whose function writes a table with a Rust trigger with `CallbackMissing`, before any
 event is deleted for room, and the delivery stays owed. `connect_sink` on a function sink is
 refused with `SinkIsSqlFunction`. A function a sink runs is not dropped (`function 'f' is run
-by sink 's'; replace the sink first`), and a function sink cannot change into a callback sink,
+by sink 's'; drop or replace the sink first`) until the sink is dropped or runs another
+function, and a function sink cannot change into a callback sink,
 or back, while deliveries wait for it, and `CREATE OR REPLACE FUNCTION` that would read a row its
 routes or triggers do not supply is refused before any event is deleted for room. The maintenance
 report counts confirmed deliveries of both kinds: a host answer counts once it is saved against
@@ -668,7 +670,10 @@ with `SchemaInvalid`.
 `IF EXISTS`; `DROP TRIGGER ... ON table` checks that the trigger belongs to that table. A sink a
 route sends to, or an event type a route sends, is refused with `SchemaInvalid` (`sink 's' is the
 target of route 'r'; drop the route first`) until the route is dropped, and the refusal deletes
-no saved event for room. Dropping an event type leaves the events it saved in the log. A schedule declared
+no saved event for room, also when it comes at the commit of a transaction that another write
+overtook with a new route. A schedule an event type uses is refused the same way (`schedule 'b'
+is used by event type 'e'; drop or replace the event type first`). Dropping an event type leaves
+the events it saved in the log. A schedule declared
 again under the same name replaces its declaration and resets its first due time.
 <!-- enforced by: declared_events_and_a_create_tables_table_are_read_from_the_store, every_script_gives_its_expected_output -->
 
@@ -765,7 +770,7 @@ and `plugin_describe()` return the host's health and description.
 
 `db.subscribe()?` returns `std::sync::mpsc::Receiver<CommitEvent>` with capacity 1,024;
 `db.subscribe_with_capacity(n)?` chooses its capacity (zero means one). Each event has `source`
-(`CommitSource::User` for a transaction or `AutoCommit` for an implicit commit), `lsn` (the
+(`CommitSource::User` for a transaction or `AutoCommit` for an implicit commit), `commit` (the
 confirmed lean `TxId`), sorted `tables_changed` and `row_count`. Delivery is best-effort: a full
 channel or exhausted notification allowance drops the notification and never blocks the commit.
 Receivers should use it to wake and re-query, rather than as a durable event log. A queued

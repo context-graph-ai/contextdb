@@ -30,27 +30,6 @@ fn note(db: &contextdb::Database, id: i64) -> Value {
     found.rows()[0][0].clone()
 }
 
-/// How many saved events of `kind` the store lists.
-fn listed(on: &impl Run, kind: &str) -> usize {
-    rows(
-        on,
-        &format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000000"),
-    )
-    .len()
-}
-
-/// Code connected to `sink` that keeps the ids of the rows it is given.
-fn kept(db: &contextdb::Database, sink: &str) -> Arc<Mutex<Vec<Value>>> {
-    let kept = Arc::new(Mutex::new(Vec::new()));
-    let into = kept.clone();
-    let connection = db.connect_sink(sink, None, move |event| {
-        into.lock().unwrap().push(event.values()["id"].clone());
-        Ok(())
-    });
-    std::mem::forget(connection.expect("connect code that keeps its rows"));
-    kept
-}
-
 #[test]
 fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
     // The table alone: the row is kept as written and no row event is saved.
@@ -96,13 +75,13 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
         "the note is part of the insert"
     );
     // Each sink reads from its own place: the audit log's reading leaves the alert desk owed.
-    let audit = kept(&db, "audit_log");
+    let audit = connect(&db, "audit_log").events;
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(*audit.lock().unwrap(), [Value::Int64(7)]);
+    assert_eq!(row_ids(&audit), [7]);
     // A seek sends the audit log back to its oldest kept event, and it is handed row 7 again.
     db.seek_sink("audit_log", None).unwrap();
     db.run_maintenance_cycle().unwrap();
-    assert_eq!(*audit.lock().unwrap(), [Value::Int64(7), Value::Int64(7)]);
+    assert_eq!(row_ids(&audit), [7, 7]);
     let desk = shown(&db, "SHOW SINKS");
     let desk = desk
         .iter()
@@ -121,13 +100,13 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
         ],
     );
     let db = db.unwrap();
-    let alerts = kept(&db, "alert_desk");
+    let alerts = connect(&db, "alert_desk").events;
     assert_eq!(
         db.run_maintenance_cycle().unwrap().delivered,
         Some(1),
         "caught up after a restart"
     );
-    assert_eq!(*alerts.lock().unwrap(), [Value::Int64(7)]);
+    assert_eq!(row_ids(&alerts), [7]);
     run(
         &db,
         "INSERT INTO camera_checks (id, missed_checks) VALUES (8, 3)",
@@ -418,12 +397,12 @@ fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
     assert_eq!(ids(&db, "SELECT id FROM camera_checks"), [7]);
     // The refused write saved no row event, so neither sink is handed anything of it.
     assert_eq!(listed(&db, "row.insert"), 1);
-    let (audit, desk) = (kept(&db, "audit_log"), kept(&db, "alert_desk"));
-    db.run_maintenance_cycle().unwrap();
-    assert_eq!(
-        (&*audit.lock().unwrap(), &*desk.lock().unwrap()),
-        (&vec![Value::Int64(7)], &vec![Value::Int64(7)])
+    let (audit, desk) = (
+        connect(&db, "audit_log").events,
+        connect(&db, "alert_desk").events,
     );
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!((row_ids(&audit), row_ids(&desk)), (vec![7], vec![7]));
 }
 
 #[test]
@@ -595,5 +574,37 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     assert_eq!(&page[..8], b"counted1");
     let used = u64::from_ne_bytes(page[16..24].try_into().unwrap());
     assert_eq!(used, data_file(&path), "the bytes of the new `data`");
+    close(db);
+}
+
+/// A declaration in a transaction of a handle that may not run it is refused before the
+/// plug-in's `on_ddl` hears it; one the handle may run reaches `on_ddl` once. `on_query` hears
+/// each statement.
+#[test]
+fn a_plug_in_never_hears_a_declaration_the_handle_may_not_run() {
+    let path = folder("definitions-plug-in-authority");
+    let heard = Arc::new(Heard::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(heard.clone());
+    let db = open_with(&path, options).unwrap();
+    let scoped = named(&db, agent("a"));
+    let tx = scoped.transaction().unwrap();
+    let denied = tx.execute("CREATE SINK denied TYPE callback", &params! {});
+    assert!(
+        matches!(&denied, Err(Error::AdminRequired { .. })),
+        "{denied:?}"
+    );
+    drop(tx);
+    let tx = db.transaction().unwrap();
+    tx.execute("CREATE SINK allowed TYPE callback", &params! {})
+        .unwrap();
+    tx.commit().unwrap();
+    let heard = heard.0.lock().unwrap().clone();
+    assert_eq!(
+        heard,
+        ["query CREATE", "query CREATE", "ddl CREATE SINK allowed"],
+        "the denied declaration never reaches on_ddl"
+    );
+    drop(scoped);
     close(db);
 }

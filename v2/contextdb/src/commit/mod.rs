@@ -12,7 +12,7 @@ pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::active;
 pub use triggers::InSave;
-pub(crate) use triggers::{HostRun, Triggers, fire, running, running_here, with_bound};
+pub(crate) use triggers::{HostRun, Triggers, fire, running_here, set_firing, with_bound};
 pub(crate) use turn::{CommitKind, Draft, Refusal, Turn};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
@@ -366,6 +366,9 @@ pub(crate) struct Staged {
     /// Set only for a statement run alone with delivery held, the one place a statement that
     /// [`crate::sql::Plan::runs_alone`] names may run.
     pub(crate) alone: bool,
+    /// The sink a DROP SINK removes, by name and by the declaration it removes. Once the drop is
+    /// saved, its code and counters are taken away before the writer's turn is let go.
+    pub(crate) dropping_sink: Option<(String, Weak<crate::memory::Owned<schema::Named>>)>,
 }
 
 /// One declaration a transaction ran. It is kept so that a commit another commit overtook can
@@ -378,11 +381,20 @@ pub(crate) struct Declaration {
     pub(crate) _parsing: Lease,
     /// The time the declaration read, read again when it runs again.
     pub(crate) now: i64,
-    /// Whether its last run changed the catalog. One that changed nothing, such as `CREATE
-    /// TABLE IF NOT EXISTS` on a table that exists, saves no event.
-    pub(crate) changed: bool,
-    /// Whether its last run took the place of a declaration of its kind and name.
-    pub(crate) replaced: bool,
+    /// What its last run did to the catalog. One that changed nothing, such as `CREATE TABLE
+    /// IF NOT EXISTS` on a table that exists, saves no event.
+    pub(crate) effect: CatalogEffect,
+}
+
+/// What one run of a declaration did to the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogEffect {
+    /// Nothing: it stages no schema record and saves no event.
+    Unchanged,
+    /// It changed the catalog without taking the place of a declaration of its kind and name.
+    Changed,
+    /// It took the place of a declaration of its kind and name.
+    Replaced,
 }
 
 /// A matching committed view and catalog. Writers publish it under their commit lock;
@@ -607,11 +619,11 @@ impl Open {
         drop(open.turn()?);
         if open.rehearse(&listed)? {
             // The maintenance worker is not started yet, so the turn waits for no cycle.
-            let turn = open.take_writing_turn_at_open()?;
+            let turn = open.turn()?.delete_old_events_without_waiting()?;
             open.define(turn, listed)?;
         }
         unnamed.publish_new_file(&open.store)?;
-        if open.store.recovery_state()?.0.is_some() {
+        if open.store.recovery_state()?.finding.is_some() {
             open.signal.wake();
         }
         Ok(open)

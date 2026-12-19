@@ -10,41 +10,6 @@ use contextdb::event::EventId;
 use contextdb::{Database, Error, SinkConnection, SinkEvent, Value, params};
 use support::*;
 
-type Kept = Arc<Mutex<Vec<SinkEvent>>>;
-
-/// Code connected to a sink that keeps every event it is given.
-struct RecordingSink {
-    events: Kept,
-    connection: SinkConnection,
-}
-
-/// Connects code to `sink` that takes every event it is given and keeps it.
-fn connect(db: &Database, sink: &str) -> RecordingSink {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let into = events.clone();
-    let connection = db.connect_sink(sink, None, move |event| {
-        into.lock().unwrap().push(event.clone());
-        Ok(())
-    });
-    let connection = connection.expect("connect code that keeps its events");
-    RecordingSink { events, connection }
-}
-
-/// The events of code connected to `sink`, which stays connected.
-fn connect_recording_sink(db: &Database, sink: &str) -> Kept {
-    connect(db, sink).events
-}
-
-/// The ids of the rows the kept events carry, in the order they came.
-fn ids(kept: &Mutex<Vec<SinkEvent>>) -> Vec<i64> {
-    let kept = kept.lock().unwrap();
-    let id = |event: &SinkEvent| match event.values()["id"] {
-        Value::Int64(id) => id,
-        ref other => panic!("a row id, not {other:?}"),
-    };
-    kept.iter().map(id).collect()
-}
-
 /// The row of `SHOW SINKS` for `sink`.
 fn sink_row(db: &Database, sink: &str) -> Shown {
     let rows = shown(db, "SHOW SINKS");
@@ -60,18 +25,12 @@ fn row_events(db: &Database) -> Vec<Shown> {
     saved.into_iter().filter(row).collect()
 }
 
-/// How many saved events of type `kind` the store lists.
-fn listed(db: &Database, kind: &str) -> usize {
-    let sql = format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000000");
-    rows(db, &sql).len()
-}
-
 #[test]
 fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
     let path = folder("sinks-unrouted");
     let db = delivery_queue(&path, 0, 0);
     run(&db, "CREATE TABLE quiet(id INTEGER PRIMARY KEY, body TEXT)");
-    let kept = connect_recording_sink(&db, "outgoing");
+    let kept = connect(&db, "outgoing").events;
     let commits = listed(&db, "commit");
     let tx = db.transaction().unwrap();
     for id in 1..=1000 {
@@ -96,7 +55,7 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
     run(&db, "INSERT INTO queued VALUES (1, 'x')");
     assert_eq!(row_events(&db).len(), 1);
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(ids(&kept), [1]);
+    assert_eq!(row_ids(&kept), [1]);
 }
 
 #[test]
@@ -127,10 +86,10 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     assert_eq!(unseen["connected"], Value::Bool(false));
     assert_eq!(unseen["attempts"], Value::Int64(0));
     assert_eq!(unseen["missed_before"], Value::Null);
-    let early = connect_recording_sink(&db, "early");
+    let early = connect(&db, "early").events;
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!((report.delivered, report.deferred), (Some(3), Some(3)));
-    assert_eq!(ids(&early), [1, 2, 3]);
+    assert_eq!(row_ids(&early), [1, 2, 3]);
     let delivered: Vec<_> = early.lock().unwrap().iter().map(|e| e.event_id).collect();
     assert!(
         early
@@ -170,7 +129,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         connection,
     } = connect(&db, "late");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(3));
-    assert_eq!(ids(&late), [1, 2, 3]);
+    assert_eq!(row_ids(&late), [1, 2, 3]);
     // Refusals name what is wrong: a sink not declared, and a place past the newest event kept.
     let missing = db.seek_sink("nowhere", None);
     assert!(
@@ -192,7 +151,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     // `missed_before` for the sink with no code connected that was still owed some of them, and
     // a seek before the oldest event left is refused with HistoryTrimmed.
     connection.disconnect();
-    assert_eq!(ids(&late), [1, 2, 3]);
+    assert_eq!(row_ids(&late), [1, 2, 3]);
     db.execute("INSERT INTO notes VALUES (4, 'n')", &params! {})
         .unwrap();
     db.set_disk_limit(data_file(&path)).unwrap();
@@ -247,14 +206,14 @@ fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_
             .unwrap();
     }
     tx.commit().unwrap();
-    let active = connect_recording_sink(&db, "active");
+    let active = connect(&db, "active").events;
     for id in 1..=3 {
         db.execute("INSERT INTO small VALUES ($id)", &params! { "id" => id })
             .unwrap();
     }
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!((report.delivered, report.deferred), (Some(3), Some(10_000)));
-    assert_eq!(ids(&active), [1, 2, 3]);
+    assert_eq!(row_ids(&active), [1, 2, 3]);
     // The pass read none of the paused sink's backlog, and the active sink's own three alone.
     let paused = db.sink_metrics("paused").unwrap();
     assert_eq!(
@@ -365,7 +324,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         "{refused:?}"
     );
     let dropped = refusal(&db, "DROP FUNCTION record_run");
-    let reason = "function 'record_run' is run by sink 'runner'; replace the sink first";
+    let reason = "function 'record_run' is run by sink 'runner'; drop or replace the sink first";
     assert!(
         matches!(&dropped, Error::SchemaInvalid { reason: r } if r == reason),
         "{dropped:?}"
@@ -659,14 +618,14 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
         matches!(failed, Err(Error::SchemaInvalid { .. })),
         "{failed:?}"
     );
-    assert_eq!(ids(&first.events), [1]);
+    assert_eq!(row_ids(&first.events), [1]);
     assert_eq!(sink_row(&db, "first")["waiting"], Value::Int64(0));
     drop(narrowed);
     let second = connect(&db, "second");
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(report.delivered, Some(1));
-    assert_eq!(ids(&first.events), [1], "the first sink is called once");
-    assert_eq!(ids(&second.events), [1]);
+    assert_eq!(row_ids(&first.events), [1], "the first sink is called once");
+    assert_eq!(row_ids(&second.events), [1]);
     drop((first, second));
     close(db);
 }
@@ -893,7 +852,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     assert_eq!(report.delivered, Some(1));
     let next = connect(&db, "out");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    assert_eq!(ids(&next.events), [2, 3]);
+    assert_eq!(row_ids(&next.events), [2, 3]);
     drop(next);
     close(db);
 }
@@ -1054,7 +1013,7 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
     let next = connect(&db, "out");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(
-        ids(&next.events),
+        row_ids(&next.events),
         [3],
         "only what was saved after it was declared again"
     );
@@ -1267,7 +1226,8 @@ fn a_place_kept_for_a_sink_not_declared_is_damage() {
 }
 
 /// A transaction that drops an event type no route uses is refused at its commit when another
-/// write has since routed that event type, and the route stays.
+/// write has since routed that event type, and the route stays, still from that event type to
+/// its sink. (`event_retention`'s cap tests show the refusal deletes no saved event.)
 #[test]
 fn a_dropped_event_type_another_write_routed_since_is_refused_at_commit() {
     let folder = folder("drop-event-type-overtaken");
@@ -1282,7 +1242,370 @@ fn a_dropped_event_type_another_write_routed_since_is_refused_at_commit() {
         matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
         "{refused:?}"
     );
-    let routes = rows(&*db, "SHOW EVENTS WHERE type = 'schema.create' LIMIT 100");
-    assert!(!routes.is_empty());
+    let status = db.event_bus_status().unwrap();
+    let route = status.routes.iter().find(|route| route.name == "b");
+    let route = route.expect("route b stays");
+    assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// Holds the first commit it is told of once armed: the commit's thread waits at the barrier
+/// until the test has done its work and meets it there again.
+struct PausedHook {
+    armed: std::sync::atomic::AtomicBool,
+    meet: std::sync::Barrier,
+}
+
+impl contextdb::DatabasePlugin for PausedHook {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.meet.wait();
+            self.meet.wait();
+        }
+    }
+}
+
+/// A sink declared again while the DROP SINK of its name is still telling its plug-in starts
+/// with no code connected and counts from nothing: the drop took the old code and counters
+/// away before it let the writer's turn go.
+#[test]
+fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and_clean() {
+    let folder = folder("declared-again-during-drop-hook");
+    let paused = Arc::new(PausedHook {
+        armed: std::sync::atomic::AtomicBool::new(false),
+        meet: std::sync::Barrier::new(2),
+    });
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.plugin = Some(paused.clone());
+    let db = open_with(&folder, options).expect("open");
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE a EVENT made TO out",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        run(&db, sql);
+    }
+    let old = connect(&db, "out");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.sink_metrics("out").unwrap().delivered, 1);
+    run(&db, "DROP ROUTE a");
+    paused
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (connected, delivered) = std::thread::scope(|scope| {
+        let dropping = scope.spawn(|| run(&db, "DROP SINK out"));
+        // The drop is saved and its plug-in is being told; the writer's turn is free.
+        paused.meet.wait();
+        run(&db, "CREATE SINK out TYPE callback");
+        let connected = sink_row(&db, "out")["connected"].clone();
+        let delivered = db.sink_metrics("out").unwrap().delivered;
+        paused.meet.wait();
+        dropping.join().expect("the drop's thread");
+        (connected, delivered)
+    });
+    assert_eq!(
+        (connected, delivered),
+        (Value::Bool(false), 0),
+        "the sink declared again has neither the old code nor the old counts"
+    );
+    assert_eq!(row_ids(&old.events), [1]);
+    old.connection.disconnect();
+    close(db);
+}
+
+/// Runs `DROP SINK spare` on the store when it is let go, and keeps what that returned.
+struct DropsSpareWhenLetGo {
+    db: std::sync::Weak<Database>,
+    returned: Arc<Mutex<Option<contextdb::Result<()>>>>,
+}
+
+impl Drop for DropsSpareWhenLetGo {
+    fn drop(&mut self) {
+        if let Some(db) = self.db.upgrade() {
+            let dropped = db.execute("DROP SINK spare", &params! {}).map(drop);
+            *self.returned.lock().unwrap() = Some(dropped);
+        }
+    }
+}
+
+/// A callback that disconnects itself during its call leaves the delivery pass the last hold on
+/// it. What it captured is let go as a sink call is, so a destructor that runs `DROP SINK` is
+/// refused `CallbackReentry`, and maintenance returns.
+#[test]
+fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentry() {
+    let folder = folder("callback-destructor-drops-sink");
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
+    run(&*db, "CREATE SINK spare TYPE callback");
+    let returned = Arc::new(Mutex::new(None));
+    let guard = DropsSpareWhenLetGo {
+        db: Arc::downgrade(&db),
+        returned: returned.clone(),
+    };
+    let own: Arc<Mutex<Option<SinkConnection>>> = Arc::new(Mutex::new(None));
+    let slot = own.clone();
+    let code = db.connect_sink("out", None, move |_| {
+        let _guard = &guard;
+        if let Some(connection) = slot.lock().unwrap().take() {
+            connection.disconnect();
+        }
+        Ok(())
+    });
+    *own.lock().unwrap() = Some(code.expect("connect code that disconnects itself"));
+    // The connection holds the code, and the code holds its own slot: let go of the test's
+    // hold so the code's only other hold is the delivery pass's.
+    drop(own);
+    db.run_maintenance_cycle().expect("maintenance returns");
+    let returned = returned.lock().unwrap().take();
+    assert!(
+        matches!(&returned, Some(Err(Error::CallbackReentry { .. }))),
+        "{returned:?}"
+    );
+    assert_eq!(sink_row(&db, "spare")["name"], text("spare"));
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// A store whose sinks the listed names are, each a callback sent every row of `t` by its own
+/// route, with `rows` rows saved.
+fn store_with_sinks(folder: &std::path::Path, sinks: &[String], rows: i64) -> Database {
+    let db = open(folder);
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    for sink in sinks {
+        run(&db, &format!("CREATE SINK {sink} TYPE callback"));
+        run(&db, &format!("CREATE ROUTE r_{sink} EVENT made TO {sink}"));
+    }
+    let values: Vec<String> = (1..=rows).map(|id| format!("({id})")).collect();
+    run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    db
+}
+
+/// Every call a sink gets, by row id, and whether it was asked to retry.
+type Calls = Arc<Mutex<Vec<(String, i64)>>>;
+
+/// Connects code to `sink` that notes each call and asks to retry every row but `ready`.
+fn retrying(db: &Database, sink: &str, ready: Option<i64>, calls: &Calls) -> SinkConnection {
+    let (name, calls) = (sink.to_owned(), calls.clone());
+    let code = db.connect_sink(sink, None, move |event| {
+        let Value::Int64(id) = event.values()["id"] else {
+            panic!("a row id");
+        };
+        calls.lock().unwrap().push((name.clone(), id));
+        match Some(id) == ready {
+            true => Ok(()),
+            false => Err(contextdb::SinkError::Transient("later".into())),
+        }
+    });
+    code.expect("connect code that retries")
+}
+
+/// A callback whose first 256 deliveries keep asking to retry still gets its 257th: the next
+/// pass begins after the delivery the capped pass called last, and then gives the retries their
+/// turn again.
+#[test]
+fn a_ready_delivery_after_a_full_pass_of_retries_is_made_by_the_next_pass() {
+    let folder = folder("resume-within-sink");
+    let db = store_with_sinks(&folder, &["out".to_owned()], 257);
+    let calls: Calls = Arc::default();
+    let code = retrying(&db, "out", Some(257), &calls);
+    let first = db.run_maintenance_cycle().unwrap();
+    assert_eq!((first.delivered, first.deferred), (Some(0), Some(256)));
+    assert_eq!(calls.lock().unwrap().len(), 256, "a pass makes 256 calls");
+    calls.lock().unwrap().clear();
+    let second = db.run_maintenance_cycle().unwrap();
+    assert_eq!(second.delivered, Some(1));
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[0],
+        ("out".to_owned(), 257),
+        "the next pass begins after the last call"
+    );
+    assert_eq!(
+        calls[1..].iter().map(|(_, id)| *id).collect::<Vec<_>>(),
+        (1..=255).collect::<Vec<_>>(),
+        "then the retries get their turn, from the first"
+    );
+    assert_eq!(db.sink_metrics("out").unwrap().queued, 256);
+    code.disconnect();
+    close(db);
+}
+
+/// Of 257 callback sinks owed one delivery each, the last by name gets its delivery although the
+/// 256 before it keep asking to retry: the next pass begins at the sink the capped pass stopped
+/// at.
+#[test]
+fn a_ready_sink_after_a_full_pass_of_retrying_sinks_is_reached_by_the_next_pass() {
+    let folder = folder("resume-across-sinks");
+    let sinks: Vec<String> = (0..257).map(|at| format!("s{at:03}")).collect();
+    let db = store_with_sinks(&folder, &sinks, 1);
+    let calls: Calls = Arc::default();
+    let codes: Vec<SinkConnection> = (sinks.iter())
+        .map(|sink| retrying(&db, sink, (sink == "s256").then_some(1), &calls))
+        .collect();
+    let first = db.run_maintenance_cycle().unwrap();
+    assert_eq!(first.delivered, Some(0));
+    assert_eq!(calls.lock().unwrap().len(), 256, "a pass makes 256 calls");
+    let second = db.run_maintenance_cycle().unwrap();
+    assert_eq!(second.delivered, Some(1));
+    assert_eq!(db.sink_metrics("s256").unwrap().delivered, 1);
+    assert_eq!(db.sink_metrics("s256").unwrap().queued, 0);
+    for code in codes {
+        code.disconnect();
+    }
+    close(db);
+}
+
+/// A seek and a DROP SINK of a sink with a long backlog of pending deliveries, refused for
+/// memory, leave its position and every pending delivery as they were; with room enough, each
+/// removes them all in one write.
+#[test]
+fn a_seek_or_drop_of_a_long_backlog_refused_for_memory_leaves_the_sink_as_it_was() {
+    let folder = folder("long-backlog-drop");
+    let db = store_with_sinks(&folder, &["out".to_owned()], 1024);
+    let calls: Calls = Arc::default();
+    let code = retrying(&db, "out", None, &calls);
+    for _ in 0..4 {
+        db.run_maintenance_cycle().unwrap();
+    }
+    code.disconnect();
+    assert_eq!(calls.lock().unwrap().len(), 1024, "each row was tried once");
+    run(&db, "DROP ROUTE r_out");
+    let position = sink_row(&db, "out");
+    close(db);
+    let pending = raw::pending_deliveries(&folder);
+    assert_eq!(pending.len(), 1024);
+    type Removal = fn(&Database) -> contextdb::Result<()>;
+    let seek: Removal = |db| db.seek_sink("out", None);
+    let drop_sink: Removal = |db| db.execute("DROP SINK out", &params! {}).map(drop);
+    for (name, removal) in [("seek", seek), ("drop", drop_sink)] {
+        let mut refused = 0;
+        let removed = (1 << 20..64 << 20).step_by(64 << 10).find(|&limit| {
+            let copy = support::folder("long-backlog-drop-copy");
+            std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
+            let mut options = contextdb::DatabaseOpenOptions::default();
+            options.memory_limit = contextdb::MemoryLimit::Bytes(limit);
+            let Ok(db) = open_with(&copy, options) else {
+                return false;
+            };
+            let done = removal(&db);
+            drop(db);
+            match done {
+                Err(Error::MemoryLimitExceeded { .. }) => {
+                    refused += 1;
+                    assert_eq!(raw::pending_deliveries(&copy), pending, "{name} at {limit}");
+                    let db = open(&copy);
+                    assert_eq!(sink_row(&db, "out"), position, "{name} at {limit}");
+                    close(db);
+                    false
+                }
+                Err(other) => panic!("{name} at {limit} failed for another reason: {other:?}"),
+                Ok(()) => {
+                    assert!(
+                        raw::pending_deliveries(&copy).is_empty(),
+                        "{name} at {limit}"
+                    );
+                    true
+                }
+            }
+        });
+        assert!(
+            removed.is_some() && refused > 0,
+            "{name}: refused {refused} times"
+        );
+    }
+}
+
+/// Refuses the first commit once armed, and arms its clock when it hears that refusal.
+#[derive(Default)]
+struct RefusesOnce {
+    armed: std::sync::atomic::AtomicBool,
+    clock: Arc<AfterRefusal>,
+}
+
+impl contextdb::DatabasePlugin for RefusesOnce {
+    fn before_commit(
+        &self,
+        _: &contextdb::ChangeSet,
+        _: contextdb::CommitSource,
+    ) -> contextdb::Result<()> {
+        match self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            true => Err(Error::PlanError("refused by the host".into())),
+            false => Ok(()),
+        }
+    }
+
+    fn commit_failed(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource, _: &Error) {
+        self.clock
+            .refused
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A clock that runs its action at the first reading after a refusal is heard.
+#[derive(Default)]
+struct AfterRefusal {
+    refused: std::sync::atomic::AtomicBool,
+    action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl contextdb::Clock for AfterRefusal {
+    fn now(&self) -> std::time::SystemTime {
+        if self
+            .refused
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+            && let Some(action) = self.action.lock().unwrap().take()
+        {
+            action();
+        }
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)
+    }
+}
+
+/// A function replaced after its delivery was refused and before the refusal is saved leaves
+/// the sink clean: nothing is saved for the old function, and the replacement takes the
+/// delivery in the same pass.
+#[test]
+fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean() {
+    let folder = folder("function-replaced-during-refusal");
+    let plugin = Arc::new(RefusesOnce::default());
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.plugin = Some(plugin.clone());
+    options.clock = Some(plugin.clock.clone());
+    let db = Arc::new(open_with(&folder, options).expect("open"));
+    for sql in [
+        "CREATE TABLE jobs (id INT PRIMARY KEY)",
+        "CREATE TABLE runs (id INT PRIMARY KEY)",
+        "CREATE FUNCTION record_run AS 'INSERT INTO runs (id) VALUES ($jobs.id)'",
+        "CREATE EVENT TYPE job_made WHEN INSERT ON jobs",
+        "CREATE SINK runner FUNCTION record_run",
+        "CREATE ROUTE jobs_to_runner EVENT job_made TO runner",
+        "INSERT INTO jobs VALUES (1)",
+    ] {
+        run(&*db, sql);
+    }
+    let (handle, replaced) = (Arc::downgrade(&db), Arc::new(Mutex::new(None)));
+    let into = replaced.clone();
+    *plugin.clock.action.lock().unwrap() = Some(Box::new(move || {
+        let db = handle.upgrade().expect("the store is open");
+        let sql = "CREATE OR REPLACE FUNCTION record_run AS \
+                   'INSERT INTO runs (id) VALUES ($jobs.id + 100)'";
+        *into.lock().unwrap() = Some(db.execute(sql, &params! {}).map(drop));
+    }));
+    plugin
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = db.run_maintenance_cycle().unwrap();
+    let replaced = replaced.lock().unwrap().take();
+    assert!(matches!(replaced, Some(Ok(()))), "{replaced:?}");
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(rows(&*db, "SELECT id FROM runs"), [[Value::Int64(101)]]);
+    let shown = sink_row(&db, "runner");
+    assert_eq!(
+        (&shown["waiting"], &shown["last_failure"]),
+        (&Value::Int64(0), &Value::Null),
+        "the old function's refusal is not saved on the sink"
+    );
     close(Arc::into_inner(db).expect("the only handle"));
 }

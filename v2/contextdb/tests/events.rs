@@ -22,29 +22,6 @@ fn reopen(db: contextdb::Database, folder: &std::path::Path) -> contextdb::Datab
     open(folder)
 }
 
-/// The ids of the saved `row.insert` events, oldest first.
-fn inserted_event_ids(on: &impl Run) -> Vec<contextdb::event::EventId> {
-    let saved = rows(on, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000");
-    let id = |row: &Vec<Value>| match (&row[0], &row[1]) {
-        (Value::Int64(commit), Value::Int64(index)) => format!("{commit}.{index}").parse().unwrap(),
-        other => panic!("SHOW EVENTS places an event: {other:?}"),
-    };
-    saved.iter().rev().map(id).collect()
-}
-
-/// Registers `sink` on `on` to take every event it is given and keep it.
-fn kept_events<A>(on: &contextdb::Database<A>, sink: &str) -> Arc<Mutex<Vec<SinkEvent>>> {
-    let kept = Arc::new(Mutex::new(Vec::new()));
-    let into = kept.clone();
-    let _connected = on
-        .connect_sink(sink, None, move |event| {
-            into.lock().unwrap().push(event.clone());
-            Ok(())
-        })
-        .expect("register a sink that keeps its events");
-    kept
-}
-
 const RECORDS: [&str; 3] = ["entities", "incidents", "notifications"];
 
 #[test]
@@ -186,7 +163,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             run(&tx, &format!("CREATE TRIGGER other ON notes WHEN {when}"));
             run(&tx, "CREATE EVENT TYPE edited WHEN UPDATE ON notes");
             tx.commit().unwrap();
-            let delivered = kept_events(&db, "audit");
+            let delivered = connect(&db, "audit").events;
             let refused = db
                 .connect_sink("undeclared", None, |_| Ok(()))
                 .err()
@@ -767,7 +744,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             assert!(!json || event.values()["doc"] == doc);
             let row = if count > 256 { index as i64 + 1 } else { 1 };
             assert_eq!(event.values()["id"], Value::Int64(row));
-            assert_eq!(event.tx, commits[row as usize - 1]);
+            assert_eq!(event.event_id.commit(), commits[row as usize - 1]);
             if retry {
                 assert_eq!(event.event_id, calls[0].event_id, "stable retry identity");
             } else if index > 0 {
@@ -888,7 +865,10 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     );
     run(&db, "INSERT INTO points VALUES(1,[1,0])");
     // Read before the limit is lowered: listing an event reads its 2 MiB body.
-    let saved = inserted_event_ids(&db);
+    let saved: Vec<_> = {
+        let inserted = rows(&db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000");
+        listed_event_ids(&inserted).into_iter().rev().collect()
+    };
     db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
         .unwrap();
     let first = db.run_maintenance_cycle().unwrap();
@@ -906,6 +886,56 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(seen.lock().unwrap()[1], delivery(1, 0));
     assert_eq!((m().window_refusals, m().window_refused), (2, false));
+}
+/// A backlog of rows too large for memory, then one small row: the pass skips each large row
+/// without a call, counting it refused and deferred, and delivers the small one; once memory
+/// allows, the large rows follow.
+#[test]
+fn a_backlog_of_rows_too_large_for_memory_lets_a_small_row_through() {
+    let path = folder("oversized-backlog");
+    let db = open(&path);
+    for sql in [
+        "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE EVENT TYPE added WHEN INSERT ON queued",
+        "CREATE SINK outgoing TYPE callback",
+        "CREATE ROUTE notify EVENT added TO outgoing",
+    ] {
+        run(&db, sql);
+    }
+    let large = 4;
+    for id in 1..=large + 1 {
+        let body = "x".repeat(if id <= large { 2 << 20 } else { 8 });
+        let sql = "INSERT INTO queued VALUES ($id,$body)";
+        db.execute(sql, &params! {"id"=>id,"body"=>body}).unwrap();
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let _connected = db
+        .connect_sink("outgoing", None, move |event| {
+            calls.lock().unwrap().push(event.values()["id"].clone());
+            Ok(())
+        })
+        .unwrap();
+    db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
+        .unwrap();
+    let first = db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        (first.delivered, first.deferred),
+        (Some(1), Some(large as u64))
+    );
+    assert_eq!(&*seen.lock().unwrap(), &[Value::Int64(large + 1)]);
+    let m = || db.sink_metrics("outgoing").unwrap();
+    assert_eq!(
+        (m().window_refusals, m().queued),
+        (large as u64, large as u64)
+    );
+    db.set_memory_limit(256 << 20).unwrap();
+    assert_eq!(
+        db.run_maintenance_cycle().unwrap().delivered,
+        Some(large as u64)
+    );
+    assert_eq!(seen.lock().unwrap().len(), large as usize + 1);
+    assert_eq!(m().queued, 0);
 }
 #[test]
 fn retry_keeps_body_and_slice_cleanup_is_atomic() {
@@ -1141,10 +1171,13 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     let db = reopen(db, &path);
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 600);
     assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
-    let saved = inserted_event_ids(&db);
+    let saved: Vec<_> = {
+        let inserted = rows(&db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000");
+        listed_event_ids(&inserted).into_iter().rev().collect()
+    };
     let limit = support::opening::open_floor() + (2 << 20);
     db.set_memory_limit(limit as u64).unwrap();
-    let kept = kept_events(&db, "outgoing");
+    let kept = connect(&db, "outgoing").events;
     let batches = [0; 3].map(|_| db.run_maintenance_cycle().unwrap().delivered);
     assert_eq!(batches[..2], [Some(256); 2], "a cycle delivers one batch");
     assert_eq!(batches[2], Some(88));
@@ -1208,7 +1241,7 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
             "{outcome}: {closed:?}"
         );
         let db = open(&path);
-        let heard = kept_events(&db, "outgoing");
+        let heard = connect(&db, "outgoing").events;
         db.run_maintenance_cycle().unwrap();
         let metrics = db.sink_metrics("outgoing").unwrap();
         let rows = int(&db, "SELECT COUNT(*) FROM queued");
@@ -1244,22 +1277,16 @@ fn hidden_events_wait_while_later_visible_events_are_delivered_first() {
         db.execute("INSERT INTO notes VALUES ($id, $c, $label)", &values)
             .unwrap();
     }
-    let ids = |kept: &Mutex<Vec<SinkEvent>>| {
-        let kept = kept.lock().unwrap();
-        kept.iter()
-            .map(|e| e.values()["id"].clone())
-            .collect::<Vec<_>>()
-    };
-    let narrowed = kept_events(
+    let narrowed = connect(
         &with_labels(&in_contexts(&db, &[1]), &["public"]),
         "outgoing",
     );
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(ids(&narrowed), [Value::Int64(3)]);
+    assert_eq!(row_ids(&narrowed.events), [3]);
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 2);
-    let whole = kept_events(&db, "outgoing");
+    let whole = connect(&db, "outgoing");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    assert_eq!(ids(&whole), [Value::Int64(1), Value::Int64(2)]);
+    assert_eq!(row_ids(&whole.events), [1, 2]);
 }
 
 #[test]

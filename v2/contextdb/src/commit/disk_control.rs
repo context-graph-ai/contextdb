@@ -1,5 +1,5 @@
 //! A write needs free disk space to complete. When the database is close to
-//! its disk limit, we make room by removing the oldest saved events.
+//! its disk limit, we make room by deleting the oldest saved events.
 //!
 //! # Before a write
 //!
@@ -7,8 +7,8 @@
 //! commit and its event. If an earlier write was refused for room, the target
 //! also covers the pages it missed.
 //!
-//! When too few pages are free, we remove the oldest events in batches. Each
-//! batch removes the events that fill the pages needed. We check the free
+//! When too few pages are free, we delete the oldest events in batches. Each
+//! batch deletes the events that fill the pages needed. We check the free
 //! space after each batch, and stop when the space is there or no event is
 //! left.
 //!
@@ -21,26 +21,26 @@
 //!
 //! # Pages a reader holds
 //!
-//! The pages that removed events free stay in use while a reader started
-//! before the removal is still open. The write's own transaction is such a
-//! reader. So a reader can stop the removal at two points only. Before the
-//! first batch, removing would free nothing the write could use yet. Once the
-//! events removed fill the pages needed, the pages exist, and the write's
+//! The pages that deleted events free stay in use while a reader started
+//! before the deletion is still open. The write's own transaction is such a
+//! reader. So a reader can stop the deletion at two points only. Before the
+//! first batch, deleting would free nothing the write could use yet. Once the
+//! events deleted fill the pages needed, the pages exist, and the write's
 //! retry gets them when its transaction ends.
 //!
 //! # After a refusal
 //!
 //! A write can run out of space after it starts. The store then refuses it
-//! and names the pages it missed. We remove, in one batch, the oldest events
+//! and names the pages it missed. We delete, in one batch, the oldest events
 //! that fill those pages and the eight kept for any write, and keep them as
-//! the target until they are free. If any event was removed, the refusal tells the
+//! the target until they are free. If any event was deleted, the refusal tells the
 //! caller to run the write again. We never retry the write ourselves.
 //!
 //! # The size limit of the log
 //!
-//! Saved events also have their own size limit, `EVENT_LOG_MAX`. We remove
+//! Saved events also have their own size limit, `EVENT_LOG_MAX`. We delete
 //! the events past it before each write. When the caller raises the disk
-//! limit, we save the new limit first, so the removal can use the new space.
+//! limit, we save the new limit first, so the deletion can use the new space.
 
 use super::*;
 use std::num::NonZeroU64;
@@ -51,23 +51,14 @@ const ROOM_PAGES: u64 = 8;
 const EVENTS_DELETED: &str =
     "the oldest saved events were deleted to free the room it missed; run it again";
 
-/// What reclaiming saved events' pages for a write found: the disk usage when the write must
-/// wait for room, and whether any event was retired.
-pub(super) struct Reclaimed {
+/// What deleting old events for a write's room found: the disk usage when the write must wait
+/// for room, and whether any event was deleted.
+pub(super) struct DeletedForRoom {
     wait_usage: Option<crate::store::DiskUsage>,
-    retired: bool,
+    deleted_any: bool,
 }
 
 impl Open {
-    /// Takes the writer's turn for a host write. Before handing it over, it deletes the oldest
-    /// saved events, in commits of their own, while the disk is short of room or the log is
-    /// past `EVENT_LOG_MAX`. If there is still no room, the writer gives up the turn, wakes
-    /// maintenance and waits for it to finish a cycle, then takes the turn and looks again. If
-    /// that cycle freed nothing, the write is refused.
-    pub(crate) fn take_writing_turn_and_delete_old_events(&self) -> Result<turn::Held<'_>> {
-        self.writing_turn(self.maintenance == Maintenance::Engine, &|| Ok(()))
-    }
-
     /// Refuses `plan` when it no longer passes against the declarations as they are now: what
     /// it names must exist, a function it declares must read what its sinks and triggers
     /// supply, and `reader` must hold its write grants.
@@ -81,34 +72,24 @@ impl Open {
         crate::query::check_write_grant_table(plan, &catalog, reader)
     }
 
-    /// Like [`Self::take_writing_turn_and_delete_old_events`], but runs `still_valid` each time
-    /// it gets the writer's turn and before it deletes any old events to make room. The turn may
-    /// be taken more than once while waiting for maintenance, and the declarations can change in
-    /// between. If `still_valid` fails, its error is returned and nothing is deleted.
-    pub(crate) fn take_writing_turn_and_delete_old_events_if(
+    /// Takes the writer's turn for a host write. Each time it gets the turn it runs `check`, and
+    /// then, before handing the turn over, deletes the oldest saved events, in commits of their
+    /// own, while the disk is short of room or the log is past `EVENT_LOG_MAX`. If `check`
+    /// fails, its error is returned and nothing is deleted. If there is still no room and the
+    /// engine runs maintenance, the writer gives up the turn, wakes maintenance and waits for it
+    /// to finish a cycle, then takes the turn and looks again; the declarations can change in
+    /// between, which is why `check` runs again. If that cycle freed nothing, or the caller runs
+    /// maintenance, the write is refused.
+    pub(crate) fn writing_turn_with_room(
         &self,
-        still_valid: &dyn Fn() -> Result<()>,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<turn::Held<'_>> {
-        self.writing_turn(self.maintenance == Maintenance::Engine, still_valid)
-    }
-
-    /// [`Self::take_writing_turn_and_delete_old_events`] for the open's own commit, made before
-    /// the maintenance worker is started: with still no room once the oldest events are
-    /// deleted, it refuses at once, as it does when the caller runs maintenance, and waits for
-    /// no cycle.
-    pub(crate) fn take_writing_turn_at_open(&self) -> Result<turn::Held<'_>> {
-        self.writing_turn(false, &|| Ok(()))
-    }
-
-    /// Takes the turn as those do; `wait` says whether a write with no room waits for the
-    /// maintenance worker's next cycle, and `check` runs under each take of the turn, before any
-    /// event is deleted.
-    fn writing_turn(&self, wait: bool, check: &dyn Fn() -> Result<()>) -> Result<turn::Held<'_>> {
+        let wait = self.maintenance == Maintenance::Engine;
         let mut waited = false;
         loop {
             let held = self.turn()?;
             check()?;
-            let Some(usage) = self.make_room(&held)? else {
+            let Some(usage) = self.delete_old_events_before_write(&held)? else {
                 return Ok(held);
             };
             if !wait {
@@ -137,11 +118,11 @@ impl Open {
 
     /// Under the turn, deletes the oldest saved events while the disk is short of room or the
     /// log is past `EVENT_LOG_MAX`. Answers the disk usage when there is still no room.
-    pub(super) fn make_room(
+    pub(super) fn delete_old_events_before_write(
         &self,
         held: &turn::Held<'_>,
     ) -> Result<Option<crate::store::DiskUsage>> {
-        let Some(usage) = self.reclaim_event_pages(held)?.wait_usage else {
+        let Some(usage) = self.delete_old_events_until_room(held)?.wait_usage else {
             self.delete_old_events_over_cap(held, None)?;
             return Ok(None);
         };
@@ -151,7 +132,7 @@ impl Open {
     /// The error for a write refused at `usage` that does not wait for maintenance: free space
     /// is still being found, and maintenance should be run, or else nothing more can be freed.
     pub(super) fn no_room_now(&self, usage: crate::store::DiskUsage) -> Result<Error> {
-        if self.store.recovery_state()?.0.is_some() {
+        if self.store.recovery_state()?.finding.is_some() {
             let hint = "free space is being found; run maintenance";
             return Ok(no_room(usage, hint));
         }
@@ -190,17 +171,20 @@ impl Open {
     ///
     /// The extra free-space target is cleared once enough pages are free, a reader holds enough
     /// pages freed by deleting events, or no saved events remain.
-    pub(super) fn reclaim_event_pages(&self, held: &turn::Held<'_>) -> Result<Reclaimed> {
+    pub(super) fn delete_old_events_until_room(
+        &self,
+        held: &turn::Held<'_>,
+    ) -> Result<DeletedForRoom> {
         let need = self.extra_room_target.load(Relaxed).max(ROOM_PAGES);
         let filling = crate::store::events_filling(need);
-        let mut retired_bytes = 0;
+        let mut deleted_bytes = 0;
         loop {
             let room = self.store.measure_write_room(need)?;
             let readers_hold = || self.store.readers_hold();
-            let step = reclaim_step(room.below_target, retired_bytes, filling, readers_hold)?;
+            let step = room_step(room.below_target, deleted_bytes, filling, readers_hold)?;
             let batch = match step {
-                ReclaimStep::DeleteBatch => self.delete_oldest_events(held, filling)?,
-                ReclaimStep::Stop { clear_target } => {
+                RoomStep::DeleteBatch => self.delete_oldest_events(held, filling)?,
+                RoomStep::Stop { clear_target } => {
                     if clear_target {
                         self.extra_room_target.store(0, Relaxed);
                     }
@@ -208,16 +192,16 @@ impl Open {
                 }
             };
             if batch == 0 {
-                if step == ReclaimStep::DeleteBatch {
+                if step == RoomStep::DeleteBatch {
                     // Nothing was left to delete.
                     self.extra_room_target.store(0, Relaxed);
                 }
-                return Ok(Reclaimed {
+                return Ok(DeletedForRoom {
                     wait_usage: room.wait_usage,
-                    retired: retired_bytes > 0,
+                    deleted_any: deleted_bytes > 0,
                 });
             }
-            retired_bytes += batch;
+            deleted_bytes += batch;
         }
     }
 
@@ -227,41 +211,43 @@ impl Open {
     /// is not trusted here: the write's missing pages, plus the `ROOM_PAGES` kept for any
     /// write, become the extra free-space target. One batch deletes the oldest events whose
     /// bytes fill that target, and the target stays set until its pages are free, so the next
-    /// write's own reclaim keeps deleting toward it.
+    /// write's own deletion keeps deleting toward it.
     ///
     /// Only a refusal with missing pages sets a target. The store leaves them unset for a
     /// refusal caused by a reader and for a write that would not fit even with every event
     /// deleted, and a refused raise of the disk limit clears them; a hook's refusal has none.
     ///
-    /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/retire.rs`) counted.
-    /// The callers are a refused commit (`commit/turn.rs`) and a statement refused while it
-    /// stages a part (`Database::execute` in `database/mod.rs`).
+    /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/old_events.rs`)
+    /// counted. The callers are a refused commit (`commit/turn.rs`), a statement refused while it
+    /// stages a part (`Database::execute` in `database/mod.rs`) and a function sink's delivery
+    /// refused for room (`maintenance/deliver.rs`).
     pub(crate) fn delete_old_events_for_missing_room(
         &self,
         held: &turn::Held<'_>,
         missing_pages: Option<NonZeroU64>,
         error: &mut Error,
     ) -> Result<()> {
-        if let Some(target) = reclaim_target(error, missing_pages) {
-            let retired_bytes =
+        if let Some(target) = room_target(error, missing_pages) {
+            let deleted_bytes =
                 self.delete_oldest_events(held, crate::store::events_filling(target))?;
             self.extra_room_target.fetch_max(target, Relaxed);
-            let retired = self.reclaim_event_pages(held)?.retired || retired_bytes > 0;
-            if let (true, Error::DiskLimitExceeded { hint, .. }) = (retired, error) {
+            let deleted_any =
+                self.delete_old_events_until_room(held)?.deleted_any || deleted_bytes > 0;
+            if let (true, Error::DiskLimitExceeded { hint, .. }) = (deleted_any, error) {
                 *hint = EVENTS_DELETED;
             }
         }
         Ok(())
     }
 
-    /// Retires the oldest saved events in one commit, until `bytes` of them are gone or
-    /// `RETIRE_ROOM_KEYS` events have gone. Answers the bytes removed, zero when no event is
+    /// Deletes the oldest saved events in one commit, until `bytes` of them are gone or
+    /// `DELETE_ROOM_KEYS` events have gone. Answers the bytes deleted, zero when no event is
     /// left.
     fn delete_oldest_events(&self, held: &turn::Held<'_>, bytes: u64) -> Result<u64> {
         let retained = self.newest()?.0.saved_event_bytes()?;
         let (keep, keys) = (
             retained.saturating_sub(bytes),
-            crate::store::RETIRE_ROOM_KEYS,
+            crate::store::DELETE_ROOM_KEYS,
         );
         if !self.delete_oldest_batch(held, keep, keys, None)? {
             return Ok(0);
@@ -269,10 +255,10 @@ impl Open {
         Ok(retained - self.newest()?.0.saved_event_bytes()?)
     }
 
-    /// Retires the oldest saved events, at most `keys` of them, until the events kept take
-    /// `keep` bytes. The retirement is a commit of its own, synced so that the next write can
-    /// reuse the pages it freed. When `last` is given, no event of a later commit is retired.
-    /// Answers false when there was nothing to retire.
+    /// Deletes the oldest saved events, at most `keys` of them, until the events kept take
+    /// `keep` bytes. The deletion is a commit of its own, synced so that the next write can
+    /// reuse the pages it freed. When `last` is given, no event of a later commit is deleted.
+    /// Answers false when there was nothing to delete.
     ///
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
     /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
@@ -290,8 +276,8 @@ impl Open {
         }
         let commit = loop {
             let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
-            let cap = crate::store::RetireCap::Events(keys);
-            let done = match changes.stage_event_retirement(keep, cap, last) {
+            let cap = crate::store::DeleteCap::Events(keys);
+            let done = match changes.stage_old_events_deletion(keep, cap, last) {
                 Ok(false) => return Ok(false),
                 Ok(true) => self.store.commit(&mut changes),
                 Err(refused) => Err(refused),
@@ -309,15 +295,15 @@ impl Open {
         Ok(true)
     }
 
-    /// Keeps the saved events within `EVENT_LOG_MAX` before a write under the turn: retires the
-    /// oldest in commits of their own, `RETIRE_BATCH_KEYS` at a time, none of a commit after
+    /// Keeps the saved events within `EVENT_LOG_MAX` before a write under the turn: deletes the
+    /// oldest in commits of their own, `DELETE_BATCH_KEYS` at a time, none of a commit after
     /// `last` when it is given.
     pub(crate) fn delete_old_events_over_cap(
         &self,
         held: &turn::Held<'_>,
         last: Option<TxId>,
     ) -> Result<()> {
-        let (keep, keys) = (crate::store::EVENT_LOG_MAX, crate::store::RETIRE_BATCH_KEYS);
+        let (keep, keys) = (crate::store::EVENT_LOG_MAX, crate::store::DELETE_BATCH_KEYS);
         while self.delete_oldest_batch(held, keep, keys, last)? {}
         Ok(())
     }
@@ -325,16 +311,16 @@ impl Open {
 
 /// The free pages a write refused for room should leave behind: `None` when deleting events
 /// cannot help, which the store says by leaving `missing_pages` unset.
-fn reclaim_target(error: &Error, missing_pages: Option<NonZeroU64>) -> Option<u64> {
+fn room_target(error: &Error, missing_pages: Option<NonZeroU64>) -> Option<u64> {
     let for_room = matches!(error, Error::DiskLimitExceeded { .. });
     missing_pages
         .filter(|_| for_room)
         .map(|pages| ROOM_PAGES + pages.get())
 }
 
-/// What `reclaim_event_pages` does next.
+/// What `delete_old_events_until_room` does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReclaimStep {
+enum RoomStep {
     /// Delete another batch of the oldest events.
     DeleteBatch,
     /// Stop; `clear_target` clears the extra free-space target.
@@ -345,22 +331,22 @@ enum ReclaimStep {
 /// deleted so far and the bytes that fill the pages needed. A reader holding the freed pages
 /// stops the deletion before the first batch, and once the deleted bytes fill the pages; only
 /// then is `readers_hold` asked.
-fn reclaim_step(
+fn room_step(
     below_target: bool,
-    retired_bytes: u64,
+    deleted_bytes: u64,
     filling: u64,
     readers_hold: impl FnOnce() -> Result<bool>,
-) -> Result<ReclaimStep> {
+) -> Result<RoomStep> {
     if !below_target {
-        return Ok(ReclaimStep::Stop { clear_target: true });
+        return Ok(RoomStep::Stop { clear_target: true });
     }
-    let filled = retired_bytes >= filling;
-    if (retired_bytes == 0 || filled) && readers_hold()? {
-        return Ok(ReclaimStep::Stop {
+    let filled = deleted_bytes >= filling;
+    if (deleted_bytes == 0 || filled) && readers_hold()? {
+        return Ok(RoomStep::Stop {
             clear_target: filled,
         });
     }
-    Ok(ReclaimStep::DeleteBatch)
+    Ok(RoomStep::DeleteBatch)
 }
 
 /// Builds the error returned when a write does not fit under the disk limit.
@@ -368,7 +354,7 @@ fn no_room(usage: crate::store::DiskUsage, hint: &'static str) -> Error {
     Error::DiskLimitExceeded {
         operation: "write",
         current_bytes: usage.used_bytes,
-        limit_bytes: usage.limit_bytes,
+        limit_bytes: usage.limit.bytes().unwrap_or(u64::MAX),
         hint,
     }
 }

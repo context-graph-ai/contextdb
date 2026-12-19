@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::commit::CommitKind::{Bookkeeping, Engine, ScheduleDue};
-use crate::commit::{Open, running};
+use crate::commit::{Open, set_firing};
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{Read, VectorNumber};
 use crate::system::locked;
@@ -57,7 +57,12 @@ pub(crate) fn cycle(
 ) -> Result<(MaintenanceReport, bool)> {
     let mut report = MaintenanceReport::default();
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let length = || open.store.recovery_state().ok().map(|(_, bytes, _)| bytes);
+        let length = || {
+            open.store
+                .recovery_state()
+                .ok()
+                .map(|state| state.used_bytes)
+        };
         let before = length();
         let result = stages(open, state, partial, &mut report);
         report.reclaimed_bytes = before.zip(length()).map(|(was, is)| was.saturating_sub(is));
@@ -89,7 +94,7 @@ pub(crate) fn publish(open: &Open, report: MaintenanceReport) {
 /// One step of the free-page recovery a crash left owed, recorded in `report`: the pages left
 /// to it, or `None` when none was owed. Until it ends no tidy-up step runs.
 pub(crate) fn recover(open: &Open, report: &mut MaintenanceReport) -> Result<Option<u64>> {
-    let recovery = if open.store.recovery_state()?.0.is_some() {
+    let recovery = if open.store.recovery_state()?.finding.is_some() {
         let held = crate::commit::Turn::take(open)?;
         let result = open.store.recovery_step(4096);
         drop(held);
@@ -328,11 +333,12 @@ pub(crate) fn compact(
     let held = open.turn()?;
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.
-    let (_, bytes, limit) = open.store.recovery_state()?;
-    let forced = asked || limit.saturating_sub(bytes) < 4096;
+    let disk = open.store.recovery_state()?;
+    let left = (disk.limit.bytes()).map(|limit| limit.saturating_sub(disk.used_bytes));
+    let forced = asked || left.is_some_and(|left| left < 4096);
     // With no disk limit a refused step met only the tidy-up's own rule that it never lengthens
     // the file, which is no disk refusal and owes no smaller move.
-    let unlimited = limit == u64::MAX;
+    let unlimited = disk.limit == crate::types::Ceiling::Unlimited;
     let refused = |report: &mut MaintenanceReport, readers: bool| match readers {
         true => report.compaction_waiting_on = Some(WaitingOn::Readers),
         false if unlimited => {}
@@ -551,7 +557,8 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 catch_up_within_seconds,
             } = &schedule.kind
             else {
-                // An event schedule saves one tick for every interval elapsed.
+                // An event schedule saves one tick, and moves its due time past every interval
+                // elapsed.
                 let saved = after(ticks).and_then(|next| {
                     let mut catalog = staged.catalog.next(&staged.quota)?;
                     catalog.advance_schedule(name, next, staged.work().changes)?;
@@ -581,7 +588,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let advance = (if catching { first + 1 } else { ticks }).min(ticks);
             let next = after(advance)?;
             let missed = *missed_tick_policy == FailLoud && ticks > 1;
-            let callback = open.triggers.schedule_code(name, code)?;
+            let callback = open.triggers.schedule_callback(name, code)?;
             let mut catalog = staged.catalog.next(&staged.quota)?;
             catalog.advance_schedule(name, next, staged.work().changes)?;
             *staged.work().catalog = Arc::new(catalog);
@@ -589,7 +596,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 write: staged,
                 result,
             } = staged.bound(|save| {
-                running(open, Some(name.clone()), true);
+                set_firing(open, Some(name.clone()), true);
                 if missed {
                     return Err(Error::MissedTicksExceeded {
                         ticks: ticks.min(u64::from(u32::MAX)) as u32,

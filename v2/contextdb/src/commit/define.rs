@@ -177,12 +177,9 @@ impl Open {
         let Plan::DeclareNamed(sql::ast::NamedDeclaration::Sink(sink), _) = plan else {
             return Ok(());
         };
-        let key = (crate::types::Kind::Sink, sink.name.clone());
-        let kind = |catalog: &crate::schema::Catalog| match catalog.named_entry(&key) {
-            Some((sql::ast::NamedDeclaration::Sink(d), _)) => {
-                Some(d.sink_type.function().is_some())
-            }
-            _ => None,
+        let kind = |catalog: &crate::schema::Catalog| {
+            let (_, declared) = catalog.sink(&sink.name)?;
+            Some(declared.sink_type.function().is_some())
         };
         let (before, after) = (kind(stored), kind(&staged.catalog));
         if before.is_none() || before == after {

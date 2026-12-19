@@ -17,8 +17,8 @@ mod counts;
 mod disk;
 mod events;
 mod layers;
+mod old_events;
 mod perishable;
-mod retire;
 mod sinks;
 mod through;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
@@ -84,11 +84,10 @@ pub(crate) use changes::RowGuard;
 pub(crate) use changes::TriggerRow;
 use changes::*;
 pub(crate) use disk::{AUDIT, LAST_AUDIT, OWED, READERS, Record, SCHEDULE, reading};
-use disk::{Moment, Tables};
+use disk::{CommittedTables, Tables};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     ChangedRow, EventRecord, EventRoute, EventScratch, RowHeader, Saved, StoredEvent, event_bill,
-    read_event,
 };
 use failure::Stored;
 pub use folder::Create;
@@ -97,17 +96,17 @@ pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel
 pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
 use layers::{overlay, staged_in};
+pub(crate) use old_events::{
+    DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, DeleteCap, EVENT_LOG_MAX, events_filling,
+};
 pub(crate) use perishable::{Perishable, Working, form};
 pub(crate) use reader::ReadStore;
 pub(crate) use record::{
     Length, most, put_value, read_value, split_cells, value_len, value_prefix,
 };
-pub(crate) use retire::{
-    EVENT_LOG_MAX, RETIRE_BATCH_KEYS, RETIRE_ROOM_KEYS, RetireCap, events_filling,
-};
 pub(crate) use sinks::{
-    DeliveryFailure, PendingDelivery, PendingId, PendingState, SinkPosition, SinkRecord,
-    read_record,
+    DeliveryFailure, OwnedPendingId, PendingDelivery, PendingId, PendingState, SinkPosition,
+    SinkRecord, read_record,
 };
 pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
 
@@ -167,7 +166,7 @@ pub(crate) const DRAIN_BYTES: usize = WriteTransaction::DRAIN_BYTES;
 pub(crate) const SETTING_COMMIT_BYTES: u64 = DRAIN_BYTES as u64
     + 12 * size_of::<(Undo, u64)>() as u64
     + 2 * (STAGED_BYTES + 2 * events::EVENT_KEY_BYTES + 256)
-    + retire::retire_bill(RETIRE_BATCH_KEYS);
+    + old_events::delete_bill(DELETE_BATCH_KEYS);
 
 /// What a refusal names when the memory limit cannot hold the page cache.
 const CACHE_NEEDED: &str = "page cache needed to open the store";
@@ -518,7 +517,7 @@ pub(crate) trait Read {
 /// has a file of its own.
 #[derive(Clone)]
 pub(crate) struct View {
-    pub(crate) moment: Arc<Moment>,
+    pub(crate) tables: Arc<CommittedTables>,
     /// The rows read through this copy, when a statement counts the reads it makes beside its
     /// change set.
     read: Option<Arc<AtomicU64>>,
@@ -662,12 +661,12 @@ impl Held {
             let (fresh, named) = (&self.quota, "pinned view");
             let roots = (standing.lease(0, named)?, fresh.lease(0, named)?);
             let place = (self.folder.clone(), self.dir.clone(), self.backend.clone());
-            let moment = Moment::open(Tables::Read(&read, roots), place, pin)?;
+            let moment = CommittedTables::open(Tables::Read(&read, roots), place, pin)?;
             Ok((moment, hold))
         });
         let (moment, hold) = opened.map_err(|e| failure::failed(&self.folder, "read", e))?;
         Ok(View {
-            moment: Arc::new(moment),
+            tables: Arc::new(moment),
             read: None,
             hold,
         })
@@ -833,7 +832,7 @@ impl Store {
     }
 
     pub(crate) fn cut_off(&self, before: Option<&View>) -> Result<()> {
-        let before = before.map_or(0, |view| view.moment.physical);
+        let before = before.map_or(0, |view| view.tables.physical);
         for (_, pin) in locked(&self.pins).range(..before) {
             if let Some(pin) = pin.upgrade() {
                 pin.store(true, AtomicOrdering::Release);
@@ -857,7 +856,7 @@ impl Store {
         let temp = Export::beside(dest).map_err(failed)?;
         let store = temp.writer(quota, &Default::default())?;
         let readers = crate::system::open_in(
-            &view.moment.dir,
+            &view.tables.dir,
             "readers".as_ref(),
             crate::system::Opening::Folder,
             true,
@@ -921,7 +920,7 @@ impl Store {
                     && let Some((used, limit)) = self.room.get().map(folder::Room::numbers)
                 {
                     *current_bytes = used;
-                    if limit != u64::MAX {
+                    if let crate::types::Ceiling::Bytes(limit) = limit {
                         *limit_bytes = limit;
                     }
                 }

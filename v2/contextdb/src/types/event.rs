@@ -8,8 +8,8 @@
 //! row's table and its values under their column names.
 //!
 //! An event is identified by its commit's number and its index inside that commit. A commit
-//! saves its setting changes first, then its declarations, then its routed rows, and last the
-//! commit's own summary.
+//! saves its setting changes first, then its declarations, then its routed rows, then a
+//! schedule's tick, and last the commit's own summary.
 //!
 //! Every stored code is written down in one table beside its type. The order of a Rust enum
 //! never decides a stored byte.
@@ -225,9 +225,9 @@ impl SchemaObject {
         Self::Function,
     ];
 
-    /// The code the log stores for this kind.
+    /// The code the log stores for this kind: its catalog kind's, and 7 for an index.
     pub(crate) fn code(self) -> u8 {
-        self.entry().0
+        self.kind().map_or(7, |kind| kind as u8)
     }
 
     /// The kind a stored code names; `None` for a code no kind has.
@@ -237,21 +237,20 @@ impl SchemaObject {
 
     /// The word `SHOW EVENTS` prints, such as `event type`.
     pub fn as_str(self) -> &'static str {
-        self.entry().1
+        self.kind().map_or("index", |kind| kind.words().0)
     }
 
-    /// The kind's stored code and printed word. Each code but an index's is the one the catalog
-    /// stores for its kind of declaration; an index has no catalog kind of its own and takes 7.
-    const fn entry(self) -> (u8, &'static str) {
+    /// The catalog's kind of this declaration; `None` for an index, which has none.
+    fn kind(self) -> Option<Kind> {
         match self {
-            Self::Table => (1, "table"),
-            Self::Trigger => (2, "trigger"),
-            Self::EventType => (3, "event type"),
-            Self::Sink => (4, "sink"),
-            Self::Route => (5, "route"),
-            Self::Schedule => (6, "schedule"),
-            Self::Index => (7, "index"),
-            Self::Function => (8, "function"),
+            Self::Table => Some(Kind::Table),
+            Self::Trigger => Some(Kind::Trigger),
+            Self::EventType => Some(Kind::EventType),
+            Self::Sink => Some(Kind::Sink),
+            Self::Route => Some(Kind::Route),
+            Self::Schedule => Some(Kind::Schedule),
+            Self::Index => None,
+            Self::Function => Some(Kind::Function),
         }
     }
 }
@@ -463,7 +462,7 @@ impl<'a> Commit<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Change<'a> {
-    /// The commit's own summary, saved last in every commit.
+    /// The commit's own summary, saved last in every commit that saves events.
     CommitSummary(CommitSummary<'a>),
     /// A setting changed, named as `SHOW EVENTS` prints it, such as `disk_limit`.
     Setting {

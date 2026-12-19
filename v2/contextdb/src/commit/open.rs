@@ -29,12 +29,11 @@ impl Staged {
 }
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
-/// CASCADE` dropped, and whether it changed the catalog at all.
+/// CASCADE` dropped, and what it did to the catalog.
 struct DeclarationResult {
     catalog: Catalog,
     dropped: Vec<String>,
-    changed: bool,
-    replaced: bool,
+    effect: CatalogEffect,
 }
 
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
@@ -71,6 +70,7 @@ impl Open {
             memory_limit: None,
             raise: None,
             alone: false,
+            dropping_sink: None,
         })
     }
 
@@ -145,7 +145,7 @@ impl Open {
     pub(crate) fn admit_statement(&self, plan: &Plan, reader: &query::Reader) -> Result<()> {
         admin(reader, plan.admin_only())?;
         if let Plan::DeclareNamed(decl, _) = plan {
-            self.triggers.require_host_code(decl)?;
+            self.triggers.require_callback(decl)?;
         }
         query::check_write_grant_table(plan, &self.newest()?.1, reader)
     }
@@ -194,8 +194,7 @@ impl Open {
                     text: text.into(),
                     _parsing: parsing,
                     now,
-                    changed: declared.changed,
-                    replaced: declared.replaced,
+                    effect: declared.effect,
                 };
                 match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
                     None => Ok(QueryResult::affected(0, 0).measured(&staged.quota, reader)),
@@ -297,7 +296,7 @@ impl Open {
 
     /// Stages one declaration, with the entries of each index and the records of each kept
     /// count it makes for the rows already there. Returns the tables as they will be, the names
-    /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and whether the catalog changed.
+    /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and what it did to the catalog.
     fn declare(
         plan: &Plan,
         catalog: &Catalog,
@@ -308,7 +307,11 @@ impl Open {
         let mark = changes.mark();
         let declared = schema::declare(plan, catalog, changes, now, quota)?;
         // A declaration that changes the catalog stages its schema record; a no-op stages none.
-        let changed = changes.mark() > mark;
+        let effect = match (changes.mark() > mark, declared.replaced) {
+            (false, _) => CatalogEffect::Unchanged,
+            (true, false) => CatalogEffect::Changed,
+            (true, true) => CatalogEffect::Replaced,
+        };
         for vector in &declared.dropped_vectors {
             let pending = vector::pending_count(changes, vector)?;
             changes.stage_drop(crate::store::Dropped::Vectors(vector.id, pending))?;
@@ -339,9 +342,33 @@ impl Open {
         Ok(DeclarationResult {
             catalog,
             dropped: declared.dropped,
-            changed,
-            replaced: declared.replaced,
+            effect,
         })
+    }
+
+    /// Refuses a transaction's declarations that its commit would refuse, judged against the
+    /// newest declarations with the transaction's own run again over them in order, so a
+    /// refusal comes before any old event is deleted for room. When no declaration has been
+    /// committed since the transaction began, its own catalog is that catalog already.
+    pub(crate) fn declarations_still_valid(&self, staged: &Staged) -> Result<()> {
+        let (view, newest) = self.newest()?;
+        let catalog = match view.schema_commit()? == staged.changes.base().schema_commit()? {
+            true => staged.catalog.clone(),
+            false => {
+                let mut changes = ChangeSet::new(view, &staged.quota)?;
+                let mut catalog = newest;
+                for declaration in &staged.declared {
+                    let (plan, now) = (&declaration.plan, declaration.now);
+                    let declared = Self::declare(plan, &catalog, &mut changes, &staged.quota, now)?;
+                    catalog = Arc::new(declared.catalog);
+                }
+                catalog
+            }
+        };
+        for declaration in &staged.declared {
+            schema::check_declared(&declaration.plan, &catalog)?;
+        }
+        Ok(())
     }
 
     /// Lays a transaction over the newest moment when another commit overtook it, that is when
@@ -387,8 +414,7 @@ impl Open {
             for declaration in declared {
                 let (plan, now) = (&declaration.plan, declaration.now);
                 let declared = Self::declare(plan, catalog, changes, quota, now)?;
-                (*catalog, declaration.changed) = (Arc::new(declared.catalog), declared.changed);
-                declaration.replaced = declared.replaced;
+                (*catalog, declaration.effect) = (Arc::new(declared.catalog), declared.effect);
             }
             stage::check_provenance(changes, &before, quota)?;
             overtaken = Some(before);
@@ -442,7 +468,7 @@ impl Open {
             .filter(|next| *next > *locked(&self.disk));
         if raise.is_none() {
             self.delete_old_events_over_cap(&held, None)?;
-            self.reclaim_event_pages(&held)?;
+            self.delete_old_events_until_room(&held)?;
         }
         let mut staged = held.begin()?;
         staged.1.memory_limit = memory_limit;

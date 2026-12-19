@@ -43,6 +43,8 @@ pub(crate) struct Triggers {
     /// Opened without code: schedules are paused and a write to a table whose triggers have no
     /// code is refused when its statement is admitted.
     pub(crate) without_code: bool,
+    /// What is firing now, on which thread: a SQL trigger function, a Rust trigger or a
+    /// schedule's callback.
     firing: Mutex<Option<ActiveCallback>>,
     pub(crate) running: Mutex<()>,
 }
@@ -69,7 +71,7 @@ impl Triggers {
         };
         if !triggers.without_code {
             for (event, _) in catalog.named_values() {
-                triggers.require_host_code(event)?;
+                triggers.require_callback(event)?;
             }
         }
         Ok(triggers)
@@ -77,16 +79,16 @@ impl Triggers {
 
     /// Checks the Rust code needed to declare a trigger or TX schedule.
     /// SQL triggers and event schedules require no registration.
-    pub(crate) fn require_host_code(&self, declared: &NamedDeclaration) -> Result<()> {
+    pub(crate) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
         match declared {
-            NamedDeclaration::Trigger(trigger) if trigger.trigger_type == TriggerType::HostCode => {
-                self.callback(&trigger.name).map(drop)
+            NamedDeclaration::Trigger(trigger) if trigger.trigger_type == TriggerType::Callback => {
+                self.trigger_callback(&trigger.name).map(drop)
             }
             NamedDeclaration::Schedule(ScheduleDecl {
                 name,
                 kind: ScheduleKind::Callback { name: code, .. },
                 ..
-            }) => self.schedule_code(name, code).map(drop),
+            }) => self.schedule_callback(name, code).map(drop),
             _ => Ok(()),
         }
     }
@@ -98,9 +100,9 @@ impl Triggers {
         for (event, _) in catalog.named_values() {
             if let NamedDeclaration::Trigger(trigger) = event
                 && trigger.table == table
-                && trigger.trigger_type == TriggerType::HostCode
+                && trigger.trigger_type == TriggerType::Callback
             {
-                self.callback(&trigger.name)?;
+                self.trigger_callback(&trigger.name)?;
             }
         }
         Ok(())
@@ -110,13 +112,13 @@ impl Triggers {
         matches!(&*locked(&self.firing), Some((on, ..)) if *on == std::thread::current().id())
     }
 
-    pub(crate) fn running_elsewhere(&self) -> Option<(String, bool)> {
+    pub(crate) fn firing_elsewhere(&self) -> Option<(String, bool)> {
         let here = std::thread::current().id();
         let on = locked(&self.firing).clone();
         on.filter(|on| on.0 != here).map(|on| (on.1, on.2))
     }
 
-    pub(crate) fn callback(&self, name: &str) -> Result<Arc<TriggerCode>> {
+    pub(crate) fn trigger_callback(&self, name: &str) -> Result<Arc<TriggerCode>> {
         self.code
             .triggers
             .get(name)
@@ -129,7 +131,7 @@ impl Triggers {
 
     /// Finds the Rust code registered under `callback` for TX. If absent,
     /// CallbackMissing names both the schedule and the missing registration.
-    pub(crate) fn schedule_code(
+    pub(crate) fn schedule_callback(
         &self,
         schedule: &str,
         callback: &str,
@@ -205,6 +207,8 @@ impl InSave<'_> {
         let open = self.open;
         open.observed(sql, || {
             if matches!(plan.effect(), Effect::Declares) {
+                // A declaration the trigger's reader may not run never reaches the plug-in.
+                crate::query::admin(self.reader, plan.admin_only())?;
                 open.host(|plugin| plugin.on_ddl(sql))?;
             }
             let staged = &mut *self.staged.borrow_mut();
@@ -226,7 +230,7 @@ impl InSave<'_> {
 struct Firing<'a>(&'a Open);
 impl Drop for Firing<'_> {
     fn drop(&mut self) {
-        running(self.0, None, false);
+        set_firing(self.0, None, false);
     }
 }
 
@@ -259,7 +263,7 @@ struct Dispatch {
     pending: VecDeque<(Fired, Lease)>,
     seen: BTreeSet<(String, TableId, Key)>,
     held: Lease,
-    /// The event the rows of a set written through fire, each read from its note.
+    /// The row operation the rows of a set written through fire, each read from its note.
     through: Option<RowOperation>,
 }
 
@@ -278,12 +282,13 @@ pub(crate) struct HostRun<W> {
 /// A trigger fires once for each table and key, however often the row was staged. A row written
 /// by a trigger's code is looked at after that code returns, one level deeper. Past 16 levels the
 /// whole write is refused with `TriggerCascadeDepthExceeded`. Written through, the statement's
-/// rows are read one at a time from their notes, as it left them.
+/// rows are read one at a time from their notes, as the statement left them, or, for a DELETE,
+/// as the statement found them.
 ///
 /// A trigger that runs a function runs the catalog's plan of it inside the firing transaction,
 /// by the part of `InSave::execute` that runs a planned statement. Only the columns the
 /// statement names are read from the firing row and bound as `$table.column`, each with the
-/// value the commit would save. A large value stored outside the row is read only when it is
+/// value as the statement left it, or, for a DELETE, as the statement found it. A large value stored outside the row is read only when it is
 /// named. The function's plan is borrowed from the catalog, not copied; its text and the bound
 /// values are charged to the write before the statement runs and let go when it returns. The
 /// statement's answer is thrown away. Its refusal refuses the write with
@@ -370,7 +375,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                     },
                 )?,
                 FiredRun::Function { function, params } => {
-                    running(open, Some(trigger_name.clone()), false);
+                    set_firing(open, Some(trigger_name.clone()), false);
                     run_function(save, trigger_name, function, &params)?;
                 }
             }
@@ -392,8 +397,8 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
 
 /// Runs the program's code for one row; a panic of it refuses the write.
 fn run_code(open: &Open, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
-    let callback = open.triggers.callback(&context.trigger_name)?;
-    running(open, Some(context.trigger_name.clone()), false);
+    let callback = open.triggers.trigger_callback(&context.trigger_name)?;
+    set_firing(open, Some(context.trigger_name.clone()), false);
     catch_unwind(AssertUnwindSafe(|| callback(save, &context))).or_else(|payload| {
         let text = crate::system::panic_text(&*payload);
         // The engine's copy is charged to the write's firings, before it is made.
@@ -499,7 +504,7 @@ fn fired(
     columns(&mut |at, of, name| {
         named.push((
             at,
-            of.map_or_else(|| name.to_owned(), |of| format!("{of}.{name}")),
+            of.map_or_else(|| name.to_owned(), |of| crate::schema::param_name(of, name)),
         ));
     })?;
     let named = named.into_iter();
@@ -523,7 +528,9 @@ fn fired(
     Ok((fired, held))
 }
 
-pub(crate) fn running(open: &Open, name: Option<String>, schedule: bool) {
+/// Sets what is firing on this thread, `None` once it returns, under the commit lock, and wakes
+/// the threads waiting on that lock.
+pub(crate) fn set_firing(open: &Open, name: Option<String>, schedule: bool) {
     let _turn = locked(&open.committing.0);
     let on = std::thread::current().id();
     *locked(&open.triggers.firing) = name.map(|name| (on, name, schedule));
@@ -568,7 +575,7 @@ impl Dispatch {
         let noted = depth == 1 && self.through.is_some();
         let changes = &staged.changes;
         for (table_id, key, row) in rows {
-            let event = match row {
+            let operation = match row {
                 TriggerRow::Staged { operation, .. } | TriggerRow::Read { operation, .. } => {
                     operation
                 }
@@ -577,7 +584,7 @@ impl Dispatch {
             let Some(table) = staged.catalog.by_id(table_id) else {
                 continue;
             };
-            if triggers_on(&staged.catalog, table_id, event)
+            if triggers_on(&staged.catalog, table_id, operation)
                 .next()
                 .is_none()
             {
@@ -587,9 +594,9 @@ impl Dispatch {
             // Skip it so they don't run twice. For a delete, that means the row existed before
             // the statement and is gone now.
             if !noted
-                && self.through == Some(event)
+                && self.through == Some(operation)
                 && changes.noted(b'N', table_id, key, &staged.quota)?
-                && from_note(staged, event, table_id, key)?
+                && from_note(staged, operation, table_id, key)?
             {
                 continue;
             }
@@ -607,7 +614,7 @@ impl Dispatch {
                     ((&read.0[..], &read.1[..]), changes.committed())
                 }
             };
-            for trigger in triggers_on(&staged.catalog, table_id, event) {
+            for trigger in triggers_on(&staged.catalog, table_id, operation) {
                 // Charge the identity, temporary lookup key and queue slot before allocating.
                 if !noted {
                     let bytes = (trigger.name.len() + key.as_bytes().len() + 512) as u64;
@@ -620,7 +627,7 @@ impl Dispatch {
                         continue;
                     }
                 }
-                let fired = fired(trigger, table, row, staged, (event, depth))?;
+                let fired = fired(trigger, table, row, staged, (operation, depth))?;
                 let queue = match depth {
                     1 => &mut self.initial,
                     _ => &mut self.pending,
@@ -634,22 +641,24 @@ impl Dispatch {
 
     /// Queues the firings of the next noted row whose table fires, while none initial wait.
     fn noted(&mut self, staged: &Staged, after: &mut Vec<u8>) -> Result<()> {
-        let (Some(event), false) = (self.through, after.is_empty()) else {
+        let (Some(operation), false) = (self.through, after.is_empty()) else {
             return Ok(());
         };
         let (changes, quota) = (&staged.changes, &staged.quota);
-        let fires = |id| triggers_on(&staged.catalog, id, event).next().is_some();
+        let fires = |id| triggers_on(&staged.catalog, id, operation).next().is_some();
         let mut cover = quota.peak_lease("trigger row")?;
         while self.initial.is_empty() && !after.is_empty() {
             let view = changes.committed();
             let (id, key, row, from) =
                 match changes.next_written(view, after, &fires, (quota, &mut cover))? {
                     // A removed key is read as the statement found it, and only if it was there.
-                    Some((id, key, None)) if event == RowOperation::Delete => {
+                    Some((id, key, None)) if operation == RowOperation::Delete => {
                         let row = changes.first().row(id, &key, &mut cover)?;
                         (id, key, row, changes.first())
                     }
-                    Some((id, key, row)) if event != RowOperation::Delete => (id, key, row, view),
+                    Some((id, key, row)) if operation != RowOperation::Delete => {
+                        (id, key, row, view)
+                    }
                     Some(_) => continue,
                     None => {
                         after.clear();
@@ -660,7 +669,7 @@ impl Dispatch {
             let (values, left) = crate::store::split_cells(row.cells);
             let values = (&values[..], &left[..]);
             let row = TriggerRow::Read {
-                operation: event,
+                operation,
                 values,
                 from,
             };
@@ -674,10 +683,10 @@ impl Dispatch {
 /// Those keys already fired their triggers when the note was taken, so we must not fire them
 /// again. An inserted or updated key counts as already fired if its row exists after the
 /// statement. A deleted key counts if its row existed before the statement and is gone after.
-fn from_note(staged: &Staged, event: RowOperation, table: TableId, key: &Key) -> Result<bool> {
+fn from_note(staged: &Staged, operation: RowOperation, table: TableId, key: &Key) -> Result<bool> {
     let changes = &staged.changes;
     let left = changes.committed().contains(table, key)?;
-    Ok(match event {
+    Ok(match operation {
         RowOperation::Delete => !left && changes.first().contains(table, key)?,
         _ => left,
     })

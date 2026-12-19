@@ -53,8 +53,8 @@ pub struct ChangeSet {
     pub(super) vectors: BTreeMap<Key, Option<Vec<u8>>>,
     /// Staged numbers of the vector part, by their place among the store's numbers.
     pub(super) numbers: BTreeMap<u64, u64>,
-    /// The saved events the commit retires.
-    pub(super) retiring: Option<super::retire::Retiring>,
+    /// The oldest saved events the commit deletes.
+    pub(super) deleting_old_events: Option<super::old_events::DeletingOldEvents>,
     /// The bytes `EVENT_BYTES` loses because this commit replaced older events with tombstones.
     pub(super) erased_event_bytes: u64,
     /// The index the commit's next saved event takes. It lives outside the staged records, so
@@ -63,7 +63,7 @@ pub struct ChangeSet {
     /// The bytes of the large value a refused write left unwritten.
     pub(super) unwritten: u64,
     /// The extra pages a write refused at the disk limit needs to run again.
-    /// `ChangeSet::record_write_shortfall` in `store/retire.rs` sets it when deleting saved
+    /// `ChangeSet::record_write_shortfall` in `store/old_events.rs` sets it when deleting saved
     /// events can help; `None` when it cannot.
     pub(crate) missing_pages: Option<std::num::NonZeroU64>,
     /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
@@ -235,7 +235,7 @@ impl ChangeSet {
             reclaim: None,
             vectors: BTreeMap::new(),
             numbers: BTreeMap::new(),
-            retiring: None,
+            deleting_old_events: None,
             erased_event_bytes: 0,
             next_event_index: 0,
             unwritten: 0,
@@ -539,7 +539,7 @@ impl ChangeSet {
         self.remember((Undo::Vector(key, before), bytes))
     }
 
-    /// A named runtime cursor uses the same charged record journal as a sink's place.
+    /// A named runtime cursor uses the same charged record journal as a sink's position.
     pub(crate) fn put_schedule(&mut self, name: &str, due: Option<u64>) -> Result<()> {
         let bytes = STAGED_BYTES + 2 * (name.len() + 1) as u64 + 8;
         self.write_room(bytes)?;

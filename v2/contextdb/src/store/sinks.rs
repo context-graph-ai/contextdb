@@ -2,7 +2,7 @@
 //! A sink scans the log in order. An event it cannot finish stays behind as a small pending
 //! record, and the scan goes on. Neither record holds any of the row's values.
 //!
-//! Both records are in `VECTORS` under the byte `SINK_POS` (14). A sink's place is under `P` and
+//! Both records are in `VECTORS` under the byte `SINK_POS` (14). A sink's position is under `P` and
 //! its name. A pending delivery is under `Q`, the length of the sink's name in four big-endian
 //! bytes, the name, the event's commit and index, big-endian, and the route's name, so a sink's
 //! pending deliveries are in event order and then route order. Every number of a value is
@@ -20,7 +20,7 @@ use crate::types::{Result, TxId};
 
 const POSITION: u8 = b'P';
 const PENDING: u8 = b'Q';
-/// The bytes of a sink's place: `next` (12), `waiting` (8), flags (1), the time of the last
+/// The bytes of a sink's position: `next` (12), `waiting` (8), flags (1), the time of the last
 /// delivery (8), `missed_before` (12) and the last failure (1). The flags say which of the last
 /// three are there.
 const POSITION_BYTES: usize = 42;
@@ -34,17 +34,17 @@ pub(crate) struct SinkPosition {
     /// looked at and not finished is pending.
     pub(crate) next: EventId,
     /// The deliveries the sink is still owed, one for each event and route: those pending, and
-    /// those from `next` on. Every commit that adds, finishes, removes or erases one changes the
+    /// those from `next` on. Every commit that adds, finishes, deletes or erases one changes the
     /// count with it, so it is read without looking at an event.
     pub(crate) waiting: u64,
     pub(crate) last_delivered_at_ms: Option<i64>,
-    /// Events for this sink older than this one were removed before it finished them.
+    /// Events for this sink older than this one were deleted before it finished them.
     pub(crate) missed_before: Option<EventId>,
     pub(crate) last_failure: Option<DeliveryFailure>,
 }
 
 impl SinkPosition {
-    /// The place of a sink no event was saved for yet: its first will be `next`.
+    /// The position of a sink no event was saved for yet: its first will be `next`.
     pub(crate) const fn new(next: EventId) -> Self {
         Self {
             next,
@@ -103,11 +103,40 @@ impl DeliveryFailure {
 }
 
 /// One delivery a sink is owed: the event and the route that led it there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PendingId<'a> {
     pub(crate) sink: &'a str,
     pub(crate) event: EventId,
     pub(crate) route: &'a str,
+}
+
+impl PendingId<'_> {
+    /// The same delivery, holding its own names.
+    pub(crate) fn owned(self) -> OwnedPendingId {
+        OwnedPendingId {
+            sink: self.sink.to_owned(),
+            event: self.event,
+            route: self.route.to_owned(),
+        }
+    }
+}
+
+/// [`PendingId`] holding its own names, for a delivery kept past the record it was read from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct OwnedPendingId {
+    pub(crate) sink: String,
+    pub(crate) event: EventId,
+    pub(crate) route: String,
+}
+
+impl OwnedPendingId {
+    pub(crate) fn borrowed(&self) -> PendingId<'_> {
+        PendingId {
+            sink: &self.sink,
+            event: self.event,
+            route: &self.route,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +145,19 @@ pub(crate) struct PendingDelivery {
     pub(crate) state: PendingState,
 }
 
+impl PendingDelivery {
+    /// A delivery no call has been made for yet.
+    pub(crate) const FRESH: Self = Self {
+        attempts: 0,
+        state: PendingState::Idle,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingState {
-    /// Hidden from the sink's reader, refused for memory, or to be tried again.
-    Waiting,
+    /// No call in flight and none uncertain: hidden from the sink's reader, refused for memory,
+    /// or to be tried again.
+    Idle,
     /// The sink's code was called and its answer is not saved yet.
     InFlight,
     /// An earlier call may have acted. It is tried again under the same id.
@@ -182,7 +220,7 @@ fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
 fn decode_pending(bytes: &[u8]) -> Option<PendingDelivery> {
     let (attempts, state) = bytes.split_first_chunk::<8>()?;
     let state = match state {
-        [0] => PendingState::Waiting,
+        [0] => PendingState::Idle,
         [1] => PendingState::InFlight,
         [2] => PendingState::Uncertain,
         _ => return None,
@@ -226,7 +264,7 @@ impl View {
         let short = (2 + sink.len() as u64).saturating_sub(lease.bytes());
         lease.grow(short)?;
         let key = position_key(sink);
-        let found = self.told(self.moment.vectors.get(key.0.as_slice()))?;
+        let found = self.told(self.tables.vectors.get(key.0.as_slice()))?;
         let Some(found) = found else {
             return Ok(None);
         };
@@ -263,7 +301,7 @@ impl View {
     /// The pending delivery `id`, when there is one.
     pub(crate) fn pending(&self, id: PendingId<'_>) -> Result<Option<PendingDelivery>> {
         let key = pending_key(id);
-        let found = self.told(self.moment.vectors.get(key.0.as_slice()))?;
+        let found = self.told(self.tables.vectors.get(key.0.as_slice()))?;
         let found = found.map(|found| decode_pending(found.value()));
         found.map_or(Ok(None), |found| {
             found
@@ -273,8 +311,11 @@ impl View {
     }
 }
 
+/// How many pending deliveries' keys removing a sink's pending deliveries holds at once.
+const PENDING_BATCH: usize = 256;
+
 impl ChangeSet {
-    /// The sink's place as this change set leaves it.
+    /// The sink's position as this change set leaves it.
     pub(crate) fn staged_position(&self, sink: &str) -> Result<Option<SinkPosition>> {
         match self.vectors.get(&position_key(sink)) {
             Some(Some(staged)) => decode_position(staged)
@@ -312,46 +353,78 @@ impl ChangeSet {
         self.put_sink_position(sink, &position)
     }
 
-    /// Removes the sink's place in the log and every pending delivery of it, so a sink declared
-    /// again under the name starts with neither.
-    pub(crate) fn remove_sink_place(&mut self, sink: &str) -> Result<()> {
+    /// Removes the sink's position in the log and every pending delivery of it, so a sink
+    /// declared again under the name starts with neither.
+    pub(crate) fn remove_sink_position(&mut self, sink: &str) -> Result<()> {
         self.remove_pending_of(sink)?;
         let key = position_key(sink);
         let bytes = self.counted(&key, 0)?;
         self.stage_record(key, None, bytes)
     }
 
-    /// Removes every pending delivery of the sink.
+    /// Removes every pending delivery of the sink, in one write, holding the keys of at most
+    /// `PENDING_BATCH` deliveries at a time: first those this write staged, then the stored
+    /// ones it has not staged over.
     pub(crate) fn remove_pending_of(&mut self, sink: &str) -> Result<()> {
-        let mut held = self.reserved.split(0);
-        for key in self.pending_keys_of(sink, &mut held)? {
-            self.remove_pending_key(key)?;
-        }
-        Ok(())
-    }
-
-    /// The keys of the sink's pending deliveries as this write sees them: the ones it staged,
-    /// and the stored ones it has not staged over. Each is charged to `held`.
-    fn pending_keys_of(&self, sink: &str, held: &mut Lease) -> Result<Vec<Key>> {
-        let prefix = pending_prefix(sink);
-        let mut keys = Vec::new();
-        let staged = self.vectors.range(Key(prefix.clone())..);
-        let staged = staged.take_while(|(key, _)| key.0.starts_with(&prefix));
-        for (key, _) in staged.filter(|(_, value)| value.is_some()) {
-            held.grow(staged_bytes(key, 0))?;
-            held.room(&mut keys, usize::MAX)?;
-            keys.push(key.clone());
-        }
-        self.base.pending_deliveries(sink, None, &mut |id, _| {
-            let key = pending_key(id);
-            if !self.vectors.contains_key(&key) {
-                held.grow(staged_bytes(&key, 0))?;
-                held.room(&mut keys, usize::MAX)?;
-                keys.push(key);
+        let prefix = Key(pending_prefix(sink));
+        let mut from = Included(prefix.clone());
+        loop {
+            let mut held = self.reserved.split(0);
+            let mut keys = Vec::new();
+            let staged = self.vectors.range((from.clone(), Unbounded));
+            let staged = staged.take_while(|(key, _)| key.0.starts_with(&prefix.0));
+            for (key, _) in staged.filter(|(_, value)| value.is_some()) {
+                held.grow(staged_bytes(key, 0))?;
+                held.room(&mut keys, PENDING_BATCH)?;
+                keys.push(key.clone());
+                if keys.len() == PENDING_BATCH {
+                    break;
+                }
             }
-            Ok(true)
-        })?;
-        Ok(keys)
+            let Some(last) = keys.last() else {
+                break;
+            };
+            from = Excluded(last.clone());
+            for key in keys {
+                self.remove_pending_key(key)?;
+            }
+        }
+        // Where the next batch of stored deliveries begins: after this one, its route charged.
+        let mut after: Option<((EventId, String), Lease)> = None;
+        loop {
+            let mut held = self.reserved.split(0);
+            let (mut keys, mut full) = (Vec::new(), None);
+            let from = after.as_ref().map(|((event, route), _)| PendingId {
+                sink,
+                event: *event,
+                route,
+            });
+            self.base.pending_deliveries(sink, from, &mut |id, _| {
+                let key = pending_key(id);
+                if !self.vectors.contains_key(&key) {
+                    held.grow(staged_bytes(&key, 0))?;
+                    held.room(&mut keys, PENDING_BATCH)?;
+                    keys.push(key);
+                }
+                if keys.len() < PENDING_BATCH {
+                    return Ok(true);
+                }
+                held.grow(id.route.len() as u64)?;
+                full = Some((id.event, id.route.to_owned()));
+                Ok(false)
+            })?;
+            let next = full.map(|(event, route)| {
+                let charged = held.split(route.len() as u64);
+                ((event, route), charged)
+            });
+            for key in keys {
+                self.remove_pending_key(key)?;
+            }
+            let Some(next) = next else {
+                return Ok(());
+            };
+            after = Some(next);
+        }
     }
 
     /// Saves `delivery` as the pending record of `id`, reserving staging space, two copies of
@@ -386,7 +459,7 @@ impl ChangeSet {
 
 fn encode_pending(delivery: PendingDelivery) -> Vec<u8> {
     let state = match delivery.state {
-        PendingState::Waiting => 0,
+        PendingState::Idle => 0,
         PendingState::InFlight => 1,
         PendingState::Uncertain => 2,
     };

@@ -107,7 +107,7 @@ impl<'v> Working<'v> {
         };
         *open = Arc::downgrade(&store);
         // A gate of its own: a table's step may run inside another's, whose lock it must keep.
-        let gate = at(&self.view.moment.dir, "readers", Folder);
+        let gate = at(&self.view.tables.dir, "readers", Folder);
         Ok(Perishable {
             gate: gate.map_err(|e| failure::failed(self.view.folder(), operation, e))?,
             table: store
@@ -167,12 +167,12 @@ impl Store {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut lease = lease.split(0);
         let made = (|| -> Stored<Store> {
-            let dir = &view.moment.dir;
+            let dir = &view.tables.dir;
             let (gate, room) = (at(dir, "readers", Folder)?, Room::shared(dir)?);
             // What programs that died left goes first, when no step of any program is running.
             if gate.try_lock().is_ok() {
                 let alone = Locked::taken(&gate);
-                let backend = view.moment.backend.upgrade();
+                let backend = view.tables.backend.upgrade();
                 sweep(dir, Some(&room), Sweep::Dead(backend.as_deref()))?;
                 alone.release()?;
             }
@@ -185,7 +185,7 @@ impl Store {
             }
             let work = at(dir, "work", Folder)?;
             let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
-            let name = format!("{}-{}-{n}", view.moment.physical, std::process::id());
+            let name = format!("{}-{}-{n}", view.tables.physical, std::process::id());
             system::create_dir_in(&work, name.as_ref(), 0o700)?;
             let removed = Removed::within(work.try_clone()?, name.as_ref(), true);
             let made = at(&work, &name, Folder)?;

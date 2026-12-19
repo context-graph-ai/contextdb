@@ -333,7 +333,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         ),
         (
             "DROP SCHEDULE beat",
-            "schedule 'beat' is used by event type 'also_due'; replace the event type first",
+            "schedule 'beat' is used by event type 'also_due'; drop or replace the event type first",
         ),
         (
             "CREATE SCHEDULE beat EVERY '1 minute' TX (advance)",

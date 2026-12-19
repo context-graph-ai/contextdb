@@ -9,7 +9,7 @@ use crate::schema::Named;
 use crate::store::{AUDIT, LAST_AUDIT, Read, SinkPosition, View};
 use crate::system::locked;
 use crate::types::event::EventId;
-use crate::types::{Error, Kind, Principal, Result, SinkError, SinkEvent};
+use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
@@ -99,9 +99,9 @@ impl Database {
     /// # Errors
     ///
     /// `CallbackReentry` inside a sink's code, and `SinkNotDeclared` for an unknown sink. A `to`
-    /// before the place where the log begins returns `HistoryTrimmed`, and a `to` past the newest
-    /// saved event returns `EventNotSaved`. With the log empty, every `to` at or past the place
-    /// where it begins returns `EventNotSaved`.
+    /// before where the log begins returns `HistoryTrimmed`, and a `to` past the newest saved
+    /// event returns `EventNotSaved`. With the log empty, every `to` at or past where it begins
+    /// returns `EventNotSaved`.
     pub fn seek_sink(&self, sink: &str, to: Option<EventId>) -> Result<()> {
         let open = self.opened()?;
         if open.deliveries.in_sink_call() {
@@ -180,13 +180,16 @@ fn audit(
 
 /// The sink's declaration in force as a seek is asked for: the sink the seek is to move.
 pub(super) fn asked_sink(open: &super::Open, sink: &str) -> Result<Option<Weak<Owned<Named>>>> {
-    let key = (Kind::Sink, sink.to_owned());
-    Ok(open.newest()?.1.named.get(&key).map(Arc::downgrade))
+    Ok(open
+        .newest()?
+        .1
+        .sink(sink)
+        .map(|(entry, _)| Arc::downgrade(entry)))
 }
 
-/// Moves the place of the sink declared as `asked` to `to`, with delivery and the writer's turn
-/// held. A sink a DROP SINK removed while this waited is refused, even when one was declared
-/// again under its name, and no place is made or moved.
+/// Moves the position of the sink declared as `asked` to `to`, with delivery and the writer's
+/// turn held. A sink a DROP SINK removed while this waited is refused, even when one was
+/// declared again under its name, and no position is made or moved.
 pub(super) fn seek_declared(
     open: &super::Open,
     sink: &str,
@@ -195,9 +198,11 @@ pub(super) fn seek_declared(
 ) -> Result<()> {
     let _pass = locked(&open.deliveries.active);
     let mut staged = open.turn()?.begin()?;
-    staged.catalog.require_sink(sink)?;
-    let current = staged.catalog.named.get(&(Kind::Sink, sink.to_owned()));
-    if asked.map(Weak::as_ptr) != current.map(Arc::as_ptr) {
+    let current = staged
+        .catalog
+        .sink(sink)
+        .map(|(entry, _)| Arc::as_ptr(entry));
+    if current.is_none() || asked.map(Weak::as_ptr) != current {
         return Err(Error::SinkNotDeclared {
             sink_name: sink.into(),
         });
@@ -213,12 +218,7 @@ pub(super) fn seek_declared(
     changes.remove_pending_of(sink)?;
     changes.put_sink_position(sink, &position)?;
     staged.commit(Bookkeeping)?;
-    // The next pass scans from the new place. A sink with no counters has no scan to reset.
-    if let Some(counters) = locked(&open.deliveries.counters).get_mut(sink) {
-        counters.scan = None;
-    }
-    let moved = &open.deliveries.passes_and_seeks;
-    moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    open.deliveries.sink_moved(sink);
     open.signal.wake();
     Ok(())
 }

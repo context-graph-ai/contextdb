@@ -6,9 +6,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::schema::Table;
-use crate::store::{
-    ChangeSet, EventRecord, Key, Read as _, RowHeader, StoredEvent, TableId, View, read_event,
-};
+use crate::store::{ChangeSet, EventRecord, Key, Read as _, RowHeader, StoredEvent, TableId, View};
 use crate::types::event::EventId;
 use crate::types::{Result, Value};
 
@@ -46,9 +44,7 @@ fn erase_where(
         let base = changes.base().clone();
         base.events_oldest_first((after, Unbounded), &mut |id, bytes| {
             last = Some(id);
-            let record =
-                read_event(bytes).ok_or_else(|| base.damaged("an invalid event record"))?;
-            let header = match record {
+            let header = match base.read_event(bytes)? {
                 StoredEvent::Kept(record) => record.row_header(),
                 StoredEvent::Erased => None,
             };
@@ -84,8 +80,7 @@ pub(crate) fn erase_gone(
     let first = slot.borrow().first().clone();
     let mut cover = quota.peak_lease("purge event row")?;
     first.events_oldest_first((Unbounded, Unbounded), &mut |id, bytes| {
-        let record = read_event(bytes).ok_or_else(|| first.damaged("an invalid event record"))?;
-        let StoredEvent::Kept(record) = record else {
+        let StoredEvent::Kept(record) = first.read_event(bytes)? else {
             return Ok(true);
         };
         let given = (&first, table, reach);

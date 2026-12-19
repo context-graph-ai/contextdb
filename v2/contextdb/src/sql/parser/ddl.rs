@@ -440,7 +440,7 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
             table: table.clone(),
             operation: event_word(&word),
             including_sync: has(&pair, Rule::including_sync_clause),
-            trigger_type: TriggerType::HostCode,
+            trigger_type: TriggerType::Callback,
         });
     };
     let [word] = &after.into_inner().collect::<Vec<_>>()[..] else {

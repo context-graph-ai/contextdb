@@ -20,11 +20,16 @@ use crate::system::locked;
 use crate::types::Result;
 
 /// What one `SHOW` report needs: its SQL wording, whether only an unnarrowed handle may run it,
-/// and which clauses it takes: `FOR table.column`, `WHERE`, and `LIMIT` with `OFFSET`.
+/// and which clauses it takes.
 pub(crate) struct ReportEntry {
     pub(crate) statement: &'static str,
     pub(crate) admin_only: bool,
-    pub(crate) clauses: [bool; 3],
+    /// It takes `FOR table.column`.
+    pub(crate) for_column: bool,
+    /// It takes `WHERE`.
+    pub(crate) filter: bool,
+    /// It takes `LIMIT`, with `OFFSET`.
+    pub(crate) limit: bool,
 }
 
 impl Report {
@@ -54,10 +59,13 @@ impl Report {
             Self::Functions => ("SHOW FUNCTIONS", true, [false; 3]),
             Self::Schedules => ("SHOW SCHEDULES", true, [false; 3]),
         };
+        let [for_column, filter, limit] = clauses;
         ReportEntry {
             statement,
             admin_only,
-            clauses,
+            for_column,
+            filter,
+            limit,
         }
     }
 }

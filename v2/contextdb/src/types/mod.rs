@@ -591,13 +591,12 @@ pub enum ColumnDefault {
 #[repr(u8)]
 pub(crate) enum Kind {
     Table = 1,
-    Trigger,
-    EventType,
-    Sink,
-    Route,
-    Schedule,
-    /// Code 7 is an index's in the event log (`event::SchemaObject::Index`), which has no
-    /// catalog kind, so a function takes 8.
+    Trigger = 2,
+    EventType = 3,
+    Sink = 4,
+    Route = 5,
+    Schedule = 6,
+    /// 7 is an index's code in the event log, and an index has no catalog kind.
     Function = 8,
 }
 impl Kind {
@@ -745,8 +744,9 @@ impl SinkType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TriggerType {
-    /// The Rust code the program gave for this trigger's name when it opened the store.
-    HostCode,
+    /// The callback, Rust code, the program gave for this trigger's name when it opened the
+    /// store: SQL `TYPE callback`.
+    Callback,
     /// The SQL function of this name, declared with `CREATE FUNCTION`.
     Function {
         /// The declared function run for each matching key.
@@ -755,11 +755,11 @@ pub enum TriggerType {
 }
 
 impl TriggerType {
-    /// The SQL function the trigger runs; `None` for host code.
+    /// The SQL function the trigger runs; `None` for a callback.
     pub(crate) fn function(&self) -> Option<&str> {
         match self {
             Self::Function { name } => Some(name),
-            Self::HostCode => None,
+            Self::Callback => None,
         }
     }
 }
@@ -1092,8 +1092,6 @@ pub struct SinkEvent {
     pub event_type: String,
     /// The data available to this receiver.
     pub payload: SinkPayload,
-    /// The commit that saved the event.
-    pub tx: TxId,
 }
 /// The host's acknowledgement of an external action.
 #[derive(Debug, Clone, PartialEq, Eq)]

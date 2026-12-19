@@ -14,7 +14,7 @@
 //! - A vector record agrees with its column (`vector::verify_record`).
 //! - The saved events follow each other with no gap: their indexes rise by one inside a commit,
 //!   and every commit ends with its summary. An erased event keeps its place and is never a
-//!   summary. Only the oldest event kept may start part-way into its commit, where retiring the
+//!   summary. Only the oldest event kept may start part-way into its commit, where deleting the
 //!   oldest events stopped. The large body of a kept event loads from its slices.
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
@@ -29,8 +29,7 @@ use crate::memory::{Lease, PeakLease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{
     Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row, SinkRecord,
-    StoredEvent, TableId, VectorId, VectorRecord, View, event_bill, read_event, read_record,
-    reading,
+    StoredEvent, TableId, VectorId, VectorRecord, View, event_bill, read_record, reading,
 };
 use crate::types::event::{EventId, EventType};
 use crate::types::{ContentSize, Kind, Result, Value, VerifyReport};
@@ -68,7 +67,7 @@ struct Walk<'a> {
     /// For each vector column: its table, the column, and the owners of its partitions.
     vectors: BTreeMap<VectorId, (usize, &'a VectorColumn, Owners)>,
     events: EventsMet,
-    /// For each sink with a place in the log: its next event, its `waiting`, and the pending
+    /// For each sink with a position in the log: its next event, its `waiting`, and the pending
     /// deliveries met.
     sinks: BTreeMap<String, (EventId, u64, u64)>,
 }
@@ -408,10 +407,9 @@ impl<'a> Walk<'a> {
                 let bad = || view.damaged("a pending delivery names no saved event for its sink");
                 let (next, _, pending) = place.ok_or_else(bad)?;
                 let mut routed = 0;
-                let span = (Included(id.event), Included(id.event));
-                view.events_oldest_first(span, &mut |_, bytes| {
-                    routed = view.routes_to(bytes, id.sink, Some(id.route))?;
-                    Ok(false)
+                view.with_event(id.event, |bytes| {
+                    routed = view.count_routes_to(bytes, id.sink, Some(id.route))?;
+                    Ok(())
                 })?;
                 // A delivery is uncertain only once a call was made.
                 let uncertain = delivery.state == PendingState::Uncertain;
@@ -449,13 +447,13 @@ impl EventsMet {
     /// the event before it. Inside a commit the indexes rise by one; a commit ends with its
     /// summary, and the next commit starts at index 0. A commit with no events in between is
     /// one that saved none. Only the first event kept may start part-way into its commit,
-    /// where the retirement of the oldest events stopped.
+    /// where the deletion of the oldest events stopped.
     fn meet(&mut self, view: &View, id: EventId, value: &[u8], lease: &mut Lease) -> Result<()> {
         let invalid = || view.damaged("an invalid event record");
         if id.commit() == crate::types::TxId(0) || id.commit() > view.commit() {
             return Err(invalid());
         }
-        let summary = match read_event(value).ok_or_else(invalid)? {
+        let summary = match view.read_event(value)? {
             StoredEvent::Kept(record) => {
                 let mut scratch = EventScratch::new(lease.split(0));
                 record.change(view, &mut scratch)?.ok_or_else(invalid)?;
@@ -488,8 +486,8 @@ impl EventsMet {
             (Some(first), Some((_, ended))) => {
                 ended && first == view.oldest_event_mark()? && self.bytes == bytes
             }
-            // With every event retired, the oldest-event mark points past the last one
-            // retired, so validate the mark is well-formed and the byte bill is zero.
+            // With every event deleted, the oldest-event mark points past the last one
+            // deleted, so validate the mark is well-formed and the byte bill is zero.
             _ => {
                 view.oldest_event_mark()?;
                 bytes == 0

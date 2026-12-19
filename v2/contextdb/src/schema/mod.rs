@@ -410,6 +410,12 @@ pub(crate) enum RowRead {
     Columns { table: String, columns: Vec<String> },
 }
 
+/// The parameter name a function's statement reads column `column` of the firing row by,
+/// `table.column`: `table.len() + 1 + column.len()` bytes, charged before it is made.
+pub(crate) fn param_name(table: &str, column: &str) -> String {
+    format!("{table}.{column}")
+}
+
 /// A function as the catalog keeps it. The plan is made when the function is declared and when
 /// the store is opened, and is charged with the entry, so a firing plans nothing.
 pub(crate) struct Function {
@@ -546,15 +552,23 @@ impl Catalog {
         self.functions.get(name)
     }
 
+    /// The declared sink of this name, with its shared entry, whose identity changes when it is
+    /// declared again.
+    pub(crate) fn sink(&self, name: &str) -> Option<(&Arc<Owned<Named>>, &crate::types::SinkDecl)> {
+        let entry = self.named.get(&(Kind::Sink, name.to_owned()))?;
+        match &***entry {
+            (NamedDeclaration::Sink(sink), _) => Some((entry, sink)),
+            _ => None,
+        }
+    }
+
     /// Returns the declared sink for delivery, registration or seek.
     /// An unknown name gives SinkNotDeclared.
     pub(crate) fn require_sink(&self, name: &str) -> Result<&crate::types::SinkDecl> {
-        match self.named_entry(&(Kind::Sink, name.to_owned())) {
-            Some((NamedDeclaration::Sink(sink), _)) => Ok(sink),
-            _ => Err(Error::SinkNotDeclared {
-                sink_name: name.into(),
-            }),
-        }
+        let sink = self.sink(name).map(|(_, sink)| sink);
+        sink.ok_or_else(|| Error::SinkNotDeclared {
+            sink_name: name.into(),
+        })
     }
 
     /// The table with this number.
@@ -1022,11 +1036,11 @@ fn named_declaration(
     // A route is ON the table of its event type: a moved event type takes its routes along.
     // Their copies are charged what the catalog charges them before they are made.
     let moving = matches!(decl, EventType(_)) && replaced;
-    let moved_bytes = (next.routes_from(name).map(|(_, charged)| charged)).sum::<u64>();
-    let _moved = quota.lease(
-        if moving { moved_bytes } else { 0 },
-        "a moved event type's routes",
-    )?;
+    let moved_bytes = match moving {
+        true => (next.routes_from(name).map(|(_, charged)| charged)).sum::<u64>(),
+        false => 0,
+    };
+    let _moved = quota.lease(moved_bytes, "a moved event type's routes")?;
     let routes = match moving {
         true => next
             .routes_from(name)
@@ -1333,7 +1347,7 @@ pub(crate) fn declare(
                 changes.put_schedule(name, None)?;
             }
             if *kind == Kind::Sink {
-                changes.remove_sink_place(name)?;
+                changes.remove_sink_position(name)?;
             }
             changes.delete_schema(&kind.key(name))?;
             return Ok(next.into());

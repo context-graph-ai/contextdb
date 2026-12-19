@@ -1,12 +1,11 @@
 //! The sinks' code connected in this open, and the counters a delivery pass keeps for each.
-//! What a sink is owed is in the store: `store/sinks.rs` keeps its place in the log and its
+//! What a sink is owed is in the store: `store/sinks.rs` keeps its position in the log and its
 //! pending deliveries, and `maintenance/deliver.rs` hands the events over.
 use super::*;
 use crate::memory::Owned;
 use crate::query::Reader;
 use crate::schema::Named;
 use crate::store::{PendingState, Read as _, View};
-use crate::types::Kind;
 use crate::types::event::EventId;
 use crate::types::{Principal, SinkError, SinkEvent};
 use std::sync::Weak;
@@ -39,17 +38,48 @@ pub(crate) struct Deliveries {
     pub(crate) active: Mutex<()>,
     /// The thread currently inside one of this store's host sink callbacks, if any.
     active_thread: Mutex<Option<std::thread::ThreadId>>,
-    pub(crate) counters: Mutex<BTreeMap<String, SinkCounters>>,
+    counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
     next: std::sync::atomic::AtomicU64,
-    /// Goes up by one each time a delivery pass begins or a sink is moved by a seek. A pass
-    /// remembers which deliveries it tried and left owed. If this count has changed since the
-    /// pass began, that list may be out of date and is ignored.
-    pub(crate) passes_and_seeks: std::sync::atomic::AtomicU64,
+    /// Goes up by one each time a delivery pass begins, or a sink is moved by a seek or
+    /// dropped. A pass remembers which deliveries it tried and left owed. If this count has
+    /// changed since the pass began, that list may be out of date and is ignored.
+    passes_and_seeks: std::sync::atomic::AtomicU64,
+    /// Where the last pass that made all its calls stopped, for the next pass to begin at.
+    resume: Mutex<Option<Resume>>,
+    /// The code a DROP SINK took away, kept until the statement holds no lock. A DROP SINK runs
+    /// alone, with `active` held, so it holds the code of one sink at most.
+    detached: Mutex<Option<Arc<ConnectedSink>>>,
+}
+
+/// Where the last delivery pass that made all its calls stopped: the sink, and for a callback
+/// sink the pending delivery it called last, so that the next pass begins there and the
+/// deliveries after it get their turn.
+pub(crate) struct Resume {
+    pub(crate) sink: String,
+    pub(crate) after: Option<(EventId, String)>,
+    _held: Lease,
+}
+
+impl Resume {
+    /// Where a pass stopped, its names charged before they are copied.
+    pub(crate) fn new(
+        quota: &Quota,
+        sink: &str,
+        after: Option<&(EventId, String)>,
+    ) -> Result<Self> {
+        let route = after.map_or(0, |(_, route)| route.len());
+        let held = quota.lease((sink.len() + route + 64) as u64, "delivery resume")?;
+        Ok(Self {
+            sink: sink.to_owned(),
+            after: after.cloned(),
+            _held: held,
+        })
+    }
 }
 
 impl Deliveries {
-    /// Registers host code for a callback sink and returns its generation.
+    /// Registers a callback for a callback sink and returns its generation.
     /// Rejects a function sink or a conflict with the handle's declared principal.
     ///
     /// `newest` is read while the registry is held, so a DROP SINK published before the read
@@ -67,20 +97,15 @@ impl Deliveries {
     {
         let mut callbacks = locked(&self.callbacks);
         let catalog = newest()?;
-        let declared = catalog.named.get(&(Kind::Sink, name.to_owned()));
-        let sink_name = || name.to_owned();
-        match declared.map(|entry| &entry.0) {
-            Some(NamedDeclaration::Sink(sink)) if sink.sink_type.function().is_none() => {}
-            Some(NamedDeclaration::Sink(_)) => {
-                return Err(Error::SinkIsSqlFunction { sink: sink_name() });
-            }
-            _ => {
+        let declared = match catalog.sink(name) {
+            Some((entry, sink)) if sink.sink_type.function().is_none() => Arc::downgrade(entry),
+            Some(_) => return Err(Error::SinkIsSqlFunction { sink: name.into() }),
+            None => {
                 return Err(Error::SinkNotDeclared {
-                    sink_name: sink_name(),
+                    sink_name: name.into(),
                 });
             }
-        }
-        let declared = declared.map_or_else(Weak::new, Arc::downgrade);
+        };
         // A handle that declared a principal delivers as it, and may not ask for anyone else.
         // Any principal the sink retains (supplied here or inherited from a scoped handle) is
         // charged to this sink's registration lease.
@@ -122,15 +147,12 @@ impl Deliveries {
         drop(removed);
     }
 
-    /// Forgets a dropped sink: the code connected to the declaration `dropped`, and the sink's
-    /// counters. A pass or readiness check that began before sees the sinks moved. Answers the
-    /// code taken away, for the caller to let go once it holds no lock, since what the code
-    /// holds may run code that needs one.
-    pub(crate) fn forget(
-        &self,
-        name: &str,
-        dropped: &Weak<Owned<Named>>,
-    ) -> Option<Arc<ConnectedSink>> {
+    /// Forgets a dropped sink, under the turn of the commit that dropped it: the code connected
+    /// to the declaration `dropped`, and the sink's counters, so a sink declared again under the
+    /// name starts disconnected and counts from nothing. A pass or readiness check that began
+    /// before sees the sinks moved. The code taken away is kept for
+    /// [`Self::take_detached`], since what it holds may run code that needs a lock held here.
+    pub(crate) fn forget(&self, name: &str, dropped: &Weak<Owned<Named>>) {
         let mut callbacks = locked(&self.callbacks);
         let ours = callbacks
             .get(name)
@@ -138,9 +160,50 @@ impl Deliveries {
         let removed = ours.then(|| callbacks.remove(name)).flatten();
         drop(callbacks);
         locked(&self.counters).remove(name);
+        self.moved();
+        *locked(&self.detached) = removed;
+    }
+
+    /// The code the last DROP SINK took away, for its statement to let go once it holds no lock.
+    pub(crate) fn take_detached(&self) -> Option<Arc<ConnectedSink>> {
+        locked(&self.detached).take()
+    }
+
+    /// A seek moved the sink: the next pass scans it from its new position, and every pass
+    /// running sees the sinks moved. A sink with no counters has no scan to reset.
+    pub(crate) fn sink_moved(&self, sink: &str) {
+        if let Some(counters) = locked(&self.counters).get_mut(sink) {
+            counters.scan = None;
+        }
+        self.moved();
+    }
+
+    /// Counts a pass begun, and answers the count of passes and seeks it begins at.
+    pub(crate) fn begin_pass(&self) -> u64 {
+        self.moved()
+    }
+
+    /// The count of passes begun and sinks moved so far.
+    pub(crate) fn passes_and_seeks(&self) -> u64 {
         self.passes_and_seeks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        removed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Adds one to the count of passes and seeks, and answers the new count.
+    fn moved(&self) -> u64 {
+        self.passes_and_seeks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    /// Takes where the last pass that made all its calls stopped.
+    pub(crate) fn take_resume(&self) -> Option<Resume> {
+        locked(&self.resume).take()
+    }
+
+    /// Keeps where a pass stopped, `None` for one that did not make all its calls.
+    pub(crate) fn keep_resume(&self, resume: Option<Resume>) {
+        *locked(&self.resume) = resume;
     }
 
     pub(crate) fn connected(&self, name: &str) -> bool {
@@ -194,15 +257,32 @@ impl Deliveries {
     /// The sink's metrics: this open's counters, and what the store says it is owed.
     pub(crate) fn metrics(&self, quota: &Quota, view: &View, sink: &str) -> Result<SinkMetrics> {
         let mut key = quota.lease(0, "sink metrics")?;
-        stored_metrics(view, sink, self.live_metrics(sink), &mut key)
+        self.sink_metrics(view, sink, true, &mut key)
     }
 
-    fn live_metrics(&self, sink: &str) -> SinkMetrics {
-        let counters = locked(&self.counters);
-        counters
-            .get(sink)
-            .map(|counters| counters.metrics.clone())
-            .unwrap_or_default()
+    /// The sink's metrics: with `live`, this open's counters, and otherwise none; and what the
+    /// store says it is owed: `queued` is its `waiting`, and `uncertain` is at least its pending
+    /// deliveries that may have acted. The key its position is read under is charged to `key`.
+    fn sink_metrics(
+        &self,
+        view: &View,
+        sink: &str,
+        live: bool,
+        key: &mut Lease,
+    ) -> Result<SinkMetrics> {
+        let counters = live.then(|| locked(&self.counters));
+        let kept = counters.as_ref().and_then(|counters| counters.get(sink));
+        let mut metrics = kept.map(|kept| kept.metrics.clone()).unwrap_or_default();
+        drop(counters);
+        let position = view.sink_position(sink, key)?;
+        metrics.queued = position.map_or(0, |position| position.waiting);
+        let mut uncertain = 0;
+        view.pending_deliveries(sink, None, &mut |_, delivery| {
+            uncertain += u64::from(delivery.state != PendingState::Idle);
+            Ok(true)
+        })?;
+        metrics.uncertain = metrics.uncertain.max(uncertain);
+        Ok(metrics)
     }
 
     /// Lists the catalog's sources and destinations. A live writer opened
@@ -232,14 +312,10 @@ impl Deliveries {
                     source: event.source.clone(),
                 }),
                 NamedDeclaration::Sink(sink) => {
-                    let metrics = match live {
-                        true => self.live_metrics(&sink.name),
-                        false => SinkMetrics::default(),
-                    };
-                    // The key the sink's place is read under is lent from the answer's charge,
-                    // which holds the sink's name already.
+                    // The key the sink's position is read under is lent from the answer's
+                    // charge, which holds the sink's name already.
                     let mut key = held.split((2 + sink.name.len() as u64).min(held.bytes()));
-                    let metrics = stored_metrics(view, &sink.name, metrics, &mut key);
+                    let metrics = self.sink_metrics(view, &sink.name, live, &mut key);
                     let lent = key.bytes();
                     key.give(&mut held, lent);
                     status.sinks.push(SinkStatus {
@@ -265,26 +341,6 @@ impl Deliveries {
     }
 }
 
-/// `metrics` with what the store says the sink is owed: `queued` is its `waiting`, and
-/// `uncertain` is at least its pending deliveries that may have acted. The key its place is read
-/// under is charged to `key`.
-fn stored_metrics(
-    view: &View,
-    sink: &str,
-    mut metrics: SinkMetrics,
-    key: &mut Lease,
-) -> Result<SinkMetrics> {
-    let position = view.sink_position(sink, key)?;
-    metrics.queued = position.map_or(0, |position| position.waiting);
-    let mut uncertain = 0;
-    view.pending_deliveries(sink, None, &mut |_, delivery| {
-        uncertain += u64::from(delivery.state != PendingState::Waiting);
-        Ok(true)
-    })?;
-    metrics.uncertain = metrics.uncertain.max(uncertain);
-    Ok(metrics)
-}
-
 impl Deliveries {
     /// Whether this thread is inside one of this store's host sink callbacks.
     pub(crate) fn in_sink_call(&self) -> bool {
@@ -298,5 +354,13 @@ impl Deliveries {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         *locked(&self.active_thread) = earlier;
         ran
+    }
+
+    /// Lets go of `held`, which may be the last hold on a sink's callback, as a sink call is
+    /// made: what the callback captured is dropped with this thread inside a sink call, so a
+    /// destructor that runs a statement needing the delivery lock the caller holds is refused
+    /// `CallbackReentry` instead of waiting on its own thread. A destructor's panic is caught.
+    pub(crate) fn release<T>(&self, held: T) {
+        let _ = self.during_sink_call(move || drop(held));
     }
 }

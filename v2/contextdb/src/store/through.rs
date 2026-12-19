@@ -119,8 +119,8 @@ impl ChangeSet {
             self.reserved
                 .shrink(self.reserved.bytes().saturating_sub(drain));
         }
-        let first = &self.first().moment;
-        let moment = Moment::open(
+        let first = &self.first().tables;
+        let moment = CommittedTables::open(
             Tables::Write(&write, first),
             (
                 first.folder.clone(),
@@ -132,7 +132,7 @@ impl ChangeSet {
         let moment = moment.map_err(|e| failure::failed(self.first().folder(), "put", e))?;
         (self.base, self.write) = (
             View {
-                moment: Arc::new(moment),
+                tables: Arc::new(moment),
                 read: None,
                 hold: None,
             },
@@ -344,7 +344,7 @@ impl Read for ChangeSet {
         cover: &'a mut PeakLease,
     ) -> Result<RowIter<'a>> {
         let span = keys::span(from, to);
-        let stored = self.base.moment.rows(table.0, &span, back, cover)?;
+        let stored = self.base.tables.rows(table.0, &span, back, cover)?;
         let staged = staged_in(&self.rows, table.0, span, back);
         let mut staged_cover = self.reserved.peak_lease();
         let staged = staged.map(move |(key, row)| (key, shown(row, &mut staged_cover)));
@@ -363,7 +363,7 @@ impl Read for ChangeSet {
         Ok(match of {
             Keys::Table(table) if self.rows.contains_key(&table.0) => {
                 let span = keys::span(from, to);
-                let stored = self.base.moment.row_keys(table.0, &span)?;
+                let stored = self.base.tables.row_keys(table.0, &span)?;
                 let staged = staged_in(&self.rows, table.0, span, false)
                     .map(|(key, row)| (key, row.values.as_ref().map(|_| ())));
                 Box::new(
@@ -387,7 +387,7 @@ impl Read for ChangeSet {
         back: bool,
     ) -> Result<EntryIter<'_>> {
         let span = keys::span(from, to);
-        let stored = self.base.moment.joined(index.0, &span, back)?;
+        let stored = self.base.tables.joined(index.0, &span, back)?;
         let staged = staged_in(&self.index, index.0, span, back);
         let staged = staged.map(|(joined, entry)| (joined, *entry));
         Ok(Box::new(

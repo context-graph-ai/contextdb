@@ -724,7 +724,7 @@ pub(crate) fn check_function(
     let mut params = HashMap::new();
     if let RowRead::Columns { table, columns } = &function.reads {
         for column in columns {
-            params.insert(format!("{table}.{column}"), Value::Null);
+            params.insert(crate::schema::param_name(table, column), Value::Null);
         }
     }
     for name in subquery::count_names(&function.plan) {

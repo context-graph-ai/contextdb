@@ -44,15 +44,15 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
             })
         }
         Statement::ShowReport(show) => {
-            let [column, filter, limit] = show.report.entry().clauses;
+            let takes = show.report.entry();
             let refused = |clause| Error::ParseError(format!("this report accepts no {clause}"));
-            if !column && show.column.is_some() {
+            if !takes.for_column && show.column.is_some() {
                 return Err(refused("FOR"));
             }
-            if !filter && show.filter.is_some() {
+            if !takes.filter && show.filter.is_some() {
                 return Err(refused("WHERE"));
             }
-            if !limit && (show.limit.is_some() || show.offset != 0) {
+            if !takes.limit && (show.limit.is_some() || show.offset != 0) {
                 return Err(refused("LIMIT or OFFSET"));
             }
             show.filter.iter().try_for_each(|filter| {

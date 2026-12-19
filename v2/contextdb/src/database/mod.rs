@@ -460,9 +460,9 @@ impl Database {
     ///
     /// A higher limit is in force for its own commit, so raising the limit of a store full at
     /// the old one succeeds without deleting a row. If the commit fails, the old limit stays in
-    /// force. Once committed, the raise retires the saved events past their size limit, which
-    /// a full store could not retire before. If that retirement fails, the raise stays
-    /// committed, the failure is returned, and the next write retires those events.
+    /// force. Once committed, the raise deletes the saved events past their size limit, which
+    /// a full store could not delete before. If that deletion fails, the raise stays
+    /// committed, the failure is returned, and the next write deletes those events.
     ///
     /// A lower limit takes effect only once its commit, made under the limit in force,
     /// succeeds. A limit smaller than the file's current size is accepted: the file keeps its
@@ -550,10 +550,11 @@ impl Database {
     pub fn compact_now(&self) -> Result<MaintenanceReport> {
         let (open, state) = (self.opened()?, &self.inner.writer.state);
         let mut report = MaintenanceReport::default();
-        let before = open.store.recovery_state()?.1;
+        let before = open.store.recovery_state()?.used_bytes;
         let more = maintenance::recover(open, &mut report)?.is_some()
             || maintenance::compact(open, state, true, &mut report)?;
-        report.reclaimed_bytes = Some(before.saturating_sub(open.store.recovery_state()?.1));
+        report.reclaimed_bytes =
+            Some(before.saturating_sub(open.store.recovery_state()?.used_bytes));
         report.work_remaining = Some(more || report.compaction_waiting_on.is_some());
         Ok(report)
     }
@@ -792,25 +793,22 @@ impl<A> Database<A> {
                 }
                 let _delivery = alone.map(|_| locked(&open.deliveries.active));
                 let reader = &self.inner.reader;
-                let held = open.take_writing_turn_and_delete_old_events_if(&|| {
-                    open.statement_still_valid(&plan, reader)
-                })?;
+                let held =
+                    open.writing_turn_with_room(&|| open.statement_still_valid(&plan, reader))?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
                 staged.alone(alone.is_some());
-                let dropped_sink = match &plan {
-                    Plan::DropNamed {
-                        kind: crate::types::Kind::Sink,
-                        name,
-                        ..
-                    } => staged
-                        .catalog
-                        .named
-                        .get(&(crate::types::Kind::Sink, name.clone())),
-                    _ => None,
+                if let Plan::DropNamed {
+                    kind: crate::types::Kind::Sink,
+                    name,
+                    ..
+                } = &plan
+                    && let Some((dropped, _)) = staged.catalog.sink(name)
+                {
+                    let dropped = Arc::downgrade(dropped);
+                    staged.dropping_sink(name, dropped);
                 }
-                .map(Arc::downgrade);
                 let quota = &staged.quota;
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
@@ -839,8 +837,8 @@ impl<A> Database<A> {
                     staged.run(&plan, (sql, parse, form), params, generation)
                 };
                 // A part refused for room: the failed change set is dropped to let go of its
-                // pages, and the writing turn is kept while the room is reclaimed, so no other
-                // write takes that room first.
+                // pages, and the writing turn is kept while old events are deleted for room, so
+                // no other write takes that room first.
                 let result = match staging {
                     Err(error) if staged.changes.missing_pages.is_some() => {
                         return Err(staged.release_and_delete_old_events(error).into_error());
@@ -848,10 +846,9 @@ impl<A> Database<A> {
                     staging => staging?,
                 };
                 let quota = staged.quota.clone();
-                staged.commit(crate::commit::CommitKind::User)?;
-                if let (Some(dropped), Plan::DropNamed { name, .. }) = (dropped_sink, &plan) {
-                    released = open.deliveries.forget(name, &dropped);
-                }
+                let committed = staged.commit(crate::commit::CommitKind::User);
+                released = open.deliveries.take_detached();
+                committed?;
                 Ok(result.measured(&quota, &self.inner.reader))
             } else {
                 // A statement that stages nothing has nothing to commit. A read is checked
@@ -1059,6 +1056,8 @@ impl Transaction<'_> {
             let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
             reads = plan.effect() == Effect::Reads;
             if matches!(plan.effect(), Effect::Declares) {
+                // A declaration the handle may not run never reaches the plug-in.
+                query::admin(&self.staged.borrow().reader, plan.admin_only())?;
                 open.host(|plugin| plugin.on_ddl(sql))?;
             }
             let draft = &mut *self.staged.borrow_mut();

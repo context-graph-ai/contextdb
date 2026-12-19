@@ -1,22 +1,24 @@
-//! A commit that a user's statement, transaction or callback made saves its events in its own
-//! write to `data`, so they exist exactly when the commit does.
+//! A commit that a user's statement, transaction or callback made, and a commit the engine makes
+//! itself (a function sink's delivery, a schedule's tick), saves its events in its own write to
+//! `data`, so they exist exactly when the commit does.
 //!
 //! The events are saved in this order, each with the next index of the commit:
 //!
 //! 1. one for each setting the commit changed, with its value before and after;
 //! 2. one for each declaration that changed the catalog, with its statement;
 //! 3. one for each row a route selected, saved by `events/rows.rs`;
-//! 4. last, the commit's summary: how many rows it changed and in which tables.
+//! 4. a schedule's tick, `schedule.due`, also saved by `events/rows.rs`;
+//! 5. last, the commit's summary: how many rows it changed and in which tables.
 //!
 //! The summary carries the commit layer, when the commit happened and who made it, which every
 //! other event of the commit shares. Saving it last keeps it until the last of its commit's
-//! events is retired, because the oldest events are retired first.
+//! events is deleted, because the oldest events are deleted first.
 //!
 //! A declaration that changed nothing, such as `CREATE TABLE IF NOT EXISTS` on a table that
 //! exists, saves no event: the caller hands on only the declarations that changed the catalog.
 //!
 //! The settings are the rows of `settings::SETTINGS`. `store/events.rs` stores the events and
-//! retires the oldest; `query/events.rs` prints them for `SHOW EVENTS`.
+//! deletes the oldest; `query/events.rs` prints them for `SHOW EVENTS`.
 
 use super::CommitEvent;
 use crate::settings::{Declared, SETTINGS};

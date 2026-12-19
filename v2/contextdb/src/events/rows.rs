@@ -1,6 +1,7 @@
-//! Saves one event for each row of a commit that a route selects, in the commit's own write.
-//! The event names every route that selected the row, so a later DROP ROUTE does not take a
-//! delivery back. A row that no route selects saves nothing.
+//! Saves, in the commit's own write, one event for each row of a commit that a route selects,
+//! and a schedule's tick, whether or not a route takes it. The event names every route that
+//! selected it, so a later DROP ROUTE does not take a delivery back. A row that no route selects
+//! saves nothing.
 
 use std::collections::BTreeMap;
 

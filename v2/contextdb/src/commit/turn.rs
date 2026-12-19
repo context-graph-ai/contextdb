@@ -11,14 +11,15 @@
 //! 2. Check the rows against the table rules and the plug-in.
 //! 3. Stage what the rows imply: retention stamps, vector bookkeeping, deliveries, and, for a
 //!    `PURGE`, the erasure.
-//! 4. Stage the commit's events: its summary, its audit records, its saved events, and the
-//!    retirement of older events that make way for them.
+//! 4. Stage the commit's events: its summary, its audit records and its saved events, deleting
+//!    the oldest saved events first when the disk limit needs room.
 //! 5. Write it all to `data` in one storage commit and publish the new moment. Then let go of
 //!    the turn, and only after that tell the plug-in and subscribers.
 //!
-//! When any step is refused, the write is let go first, and the oldest saved events may make
-//! room for it to run again (see `disk_control.rs`). Firings it had already made are stored as
-//! rolled back.
+//! When any step is refused, the write's storage transaction is ended first, since it holds the
+//! pages that deleting the oldest saved events would free; then those events are deleted when
+//! that gives the write room to run again (see `disk_control.rs`). Firings it had already made
+//! are stored as rolled back.
 //!
 //! Who the commit is for decides whether it saves events and whose name they carry. The file
 //! ends with the pieces a commit uses: ending a part of a long write, the derived passes, and a
@@ -27,7 +28,7 @@
 use super::*;
 use crate::events::AuditQueue;
 use crate::settings::DiskLimit;
-use crate::store::{DiskMeasurement, EVENT_LOG_MAX, RETIRE_BATCH_KEYS, RetireCap};
+use crate::store::{DELETE_BATCH_KEYS, DeleteCap, DiskMeasurement, EVENT_LOG_MAX};
 use crate::types::Principal;
 use crate::types::event::{Commit, PrincipalRef};
 
@@ -102,12 +103,16 @@ impl Draft {
         let open = open
             .upgrade()
             .expect("a transaction's handle holds its store");
-        // An empty transaction still checks its row guards under the turn, without triggering
-        // event retirement as a writing turn would.
+        // An empty transaction still checks its row guards under the turn, without deleting old
+        // events as a writing turn would. A writing turn first judges the transaction's
+        // declarations against the newest ones, so one its commit would refuse deletes nothing.
         let held = if staged.changes.is_empty() && staged.erasing != Erasure::Purge {
             open.turn()?
         } else {
-            open.take_writing_turn_and_delete_old_events()?
+            open.writing_turn_with_room(&|| match staged.declared.is_empty() {
+                true => Ok(()),
+                false => open.declarations_still_valid(&staged),
+            })?
         };
         open.commit(held, staged, Open::commit_to_store, CommitKind::User)
             .map_err(Refusal::into_error)
@@ -165,6 +170,15 @@ impl Stage<'_> {
     /// Marks the work as a statement run alone with delivery held.
     pub(crate) fn alone(&mut self, alone: bool) {
         self.1.alone = alone;
+    }
+
+    /// Marks the work as the DROP SINK of `name`, which removes the declaration `dropped`.
+    pub(crate) fn dropping_sink(
+        &mut self,
+        name: &str,
+        dropped: Weak<crate::memory::Owned<schema::Named>>,
+    ) {
+        self.1.dropping_sink = Some((name.to_owned(), dropped));
     }
 
     /// The work let go and begun again, under the same turn.
@@ -243,7 +257,7 @@ impl Held<'_> {
     /// maintenance, and otherwise answers this same turn.
     pub(crate) fn delete_old_events_without_waiting(self) -> Result<Self> {
         let open = self.0;
-        match open.make_room(&self)? {
+        match open.delete_old_events_before_write(&self)? {
             None => Ok(self),
             Some(usage) => Err(open.no_room_now(usage)?),
         }
@@ -255,7 +269,7 @@ pub(crate) struct Refusal {
     /// What refused the write.
     pub(crate) error: Error,
     /// Deleting old events for the room the write missed failed with this.
-    pub(crate) reclaim: Option<Box<Error>>,
+    pub(crate) deleting_old_events: Option<Box<Error>>,
     /// Storing the write's firings as rolled back failed with this.
     pub(crate) rollback: Option<Box<Error>>,
 }
@@ -264,7 +278,7 @@ impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         Self {
             error,
-            reclaim: None,
+            deleting_old_events: None,
             rollback: None,
         }
     }
@@ -276,7 +290,7 @@ impl Refusal {
     /// error suggests. Otherwise the write's own error is returned.
     pub(crate) fn into_error(self) -> Error {
         self.rollback
-            .or(self.reclaim)
+            .or(self.deleting_old_events)
             .map_or(self.error, |cleanup| *cleanup)
     }
 }
@@ -301,7 +315,7 @@ impl Turn {
         let this = &open.committing;
         let (mut taken, mut first) = (locked(&this.0), None);
         while *taken {
-            let Some((callback, schedule)) = open.triggers.running_elsewhere() else {
+            let Some((callback, schedule)) = open.triggers.firing_elsewhere() else {
                 first = None;
                 taken = this.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
                 continue;
@@ -378,7 +392,7 @@ impl Open {
         locked(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
             Ok(written) => Ok(self.after_commit(held, staged, written)?),
-            Err(error) => Err(self.retire_events_and_record_rollback(&held, staged, error)),
+            Err(error) => Err(self.refuse_write(&held, staged, error)),
         }
     }
 
@@ -408,8 +422,8 @@ impl Open {
             Err(error) => {
                 // Nothing has fired yet, so there is nothing to store as rolled back.
                 self.failed(&staged.changes, staged.source, &error);
-                // The write's storage transaction would hold the pages that retired events
-                // free, so the write is let go before any event retires.
+                // The write's storage transaction would hold the pages that deleting old events
+                // frees, so the write is let go before any event is deleted.
                 let (missing_pages, _nothing_fired) = staged.release();
                 return Err(self.delete_old_events_after_refusal(held, missing_pages, error));
             }
@@ -420,7 +434,7 @@ impl Open {
         } = super::fire(self, staged);
         match result.and_then(|()| part(&mut staged)) {
             Ok(()) => Ok((staged, overtaken)),
-            Err(error) => Err(self.retire_events_and_record_rollback(held, staged, error)),
+            Err(error) => Err(self.refuse_write(held, staged, error)),
         }
     }
 
@@ -449,7 +463,7 @@ impl Open {
         } = self.stage_events(staged, kind)?;
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
         self.adopt(commit, staged.catalog.clone(), vectors.totals);
-        summary.lsn = commit;
+        summary.commit = commit;
         let wake = vectors.wake || saved_rows.count > 0 || tick_routes > 0;
         let event = summary;
         Ok(Some(Written { event, wake, disk }))
@@ -512,10 +526,10 @@ impl Open {
     /// Stages the commit's events. One summary of what the commit changed serves its
     /// own event and its notice to subscribers. The audit records of its firings go in too.
     /// The commit saves its statements, then the rows its routes select, unless it is a
-    /// `PURGE`, then its summary, and older events make way for them. A bookkeeping commit saves
-    /// nothing unless a route selects its rows; then it saves them and a summary in the name of
-    /// `system`. A setting's commit is held to the memory of one setting, so it retires one
-    /// batch at most.
+    /// `PURGE`, then a schedule's tick, then its summary, and the oldest saved events past
+    /// `EVENT_LOG_MAX` are deleted. A bookkeeping commit saves nothing unless a route selects its
+    /// rows; then it saves them and a summary in the name of `system`. A setting's commit is
+    /// held to the memory of one setting, so it deletes one batch of old events at most.
     fn stage_events(&self, staged: &mut Staged, kind: CommitKind<'_>) -> Result<StagedEvents> {
         let changes = &mut staged.changes;
         let event = crate::events::summary(changes, &staged.catalog, staged.source)?;
@@ -527,11 +541,11 @@ impl Open {
             let declared = staged
                 .declared
                 .iter()
-                .filter(|declaration| declaration.changed);
+                .filter(|declaration| declaration.effect != CatalogEffect::Unchanged);
             let declared = declared.map(|declaration| crate::events::RanDeclaration {
                 plan: &declaration.plan,
                 statement: &declaration.text,
-                replaced: declaration.replaced,
+                replaced: declaration.effect == CatalogEffect::Replaced,
             });
             crate::events::save_statements(changes, commit, declared)?;
         }
@@ -557,10 +571,10 @@ impl Open {
         let setting =
             (0..crate::settings::SETTINGS.len()).any(|at| changes.changed_setting(at).is_some());
         let cap = match setting {
-            true => RetireCap::Events(RETIRE_BATCH_KEYS),
-            false => RetireCap::Unlimited,
+            true => DeleteCap::Events(DELETE_BATCH_KEYS),
+            false => DeleteCap::Unlimited,
         };
-        changes.stage_event_retirement(EVENT_LOG_MAX, cap, None)?;
+        changes.stage_old_events_deletion(EVENT_LOG_MAX, cap, None)?;
         Ok(StagedEvents {
             summary: event,
             saved_rows,
@@ -634,21 +648,23 @@ impl Open {
     /// Finishes a commit once it is written to `data`:
     ///
     /// 1. A `PURGE` publishes the moment it erased to.
-    /// 2. The turn is let go.
-    /// 3. The plug-in and subscribers hear of the commit, and maintenance or delivery is woken
+    /// 2. A DROP SINK takes away the sink's code and counters, so a sink declared again under
+    ///    its name starts disconnected and counts from nothing.
+    /// 3. The turn is let go.
+    /// 4. The plug-in and subscribers hear of the commit, and maintenance or delivery is woken
     ///    when there is work for it.
-    /// 4. The commit's own memory is given back.
-    /// 5. If the commit raised the disk limit, the saved events past their size limit are
-    ///    retired, the oldest first. Only events saved before the raise are retired.
+    /// 5. The commit's own memory is given back.
+    /// 6. If the commit raised the disk limit, the saved events past their size limit are
+    ///    deleted, the oldest first. Only events saved before the raise are deleted.
     ///
-    /// By the time the events retire, the raised disk limit is committed. It stays committed if
-    /// the retirement fails. The failure is returned to the caller. The next write retires
-    /// those events before it goes in, as it does after a crash
-    /// (`take_writing_turn_and_delete_old_events` and `set`).
+    /// By the time those events are deleted, the raised disk limit is committed. It stays
+    /// committed if the deletion fails. The failure is returned to the caller. The next write
+    /// deletes those events before it goes in, as it does after a crash
+    /// (`writing_turn_with_room` and `set`).
     fn after_commit(
         &self,
         held: Held<'_>,
-        staged: Staged,
+        mut staged: Staged,
         written: Option<Written>,
     ) -> Result<Option<DiskMeasurement>> {
         let purged = written.is_some() && staged.erasing == Erasure::Purge;
@@ -657,6 +673,9 @@ impl Open {
         } else {
             Ok(())
         };
+        if let (Some(_), Some((name, dropped))) = (&written, staged.dropping_sink.take()) {
+            self.deliveries.forget(&name, &dropped);
+        }
         drop(held);
         let raised = written.is_some() && staged.raise.is_some();
         let drain = raised.then(|| staged.changes.first().commit());
@@ -679,20 +698,18 @@ impl Open {
     /// its storage transaction and its memory with it, the oldest saved events are deleted when
     /// that makes room for it to run again, and the firings it made are stored as rolled back
     /// in a commit of their own.
-    fn retire_events_and_record_rollback(
-        &self,
-        held: &Held<'_>,
-        staged: Staged,
-        error: Error,
-    ) -> Refusal {
+    fn refuse_write(&self, held: &Held<'_>, staged: Staged, error: Error) -> Refusal {
         self.failed(&staged.changes, staged.source, &error);
-        // The write's storage transaction would hold the pages that retired events free, so
-        // the write is let go before any event retires.
+        // The write's storage transaction would hold the pages that deleting old events frees,
+        // so the write is let go before any event is deleted.
         let (missing_pages, audit) = staged.release();
         let mut refusal = self.delete_old_events_after_refusal(held, missing_pages, error);
         // The firings are stored as rolled back before any refusal returns, with the error the
         // caller would otherwise see.
-        let reason = refusal.reclaim.as_deref().unwrap_or(&refusal.error);
+        let reason = refusal
+            .deleting_old_events
+            .as_deref()
+            .unwrap_or(&refusal.error);
         refusal.rollback = self.rolled_back(held, audit, reason).err().map(Box::new);
         refusal
     }
@@ -705,10 +722,10 @@ impl Open {
         missing_pages: Option<std::num::NonZeroU64>,
         mut error: Error,
     ) -> Refusal {
-        let reclaim = self.delete_old_events_for_missing_room(held, missing_pages, &mut error);
+        let deleted = self.delete_old_events_for_missing_room(held, missing_pages, &mut error);
         Refusal {
             error,
-            reclaim: reclaim.err().map(Box::new),
+            deleting_old_events: deleted.err().map(Box::new),
             rollback: None,
         }
     }
@@ -829,7 +846,7 @@ impl EventPolicy {
 }
 
 /// The hint of a raised disk limit refused for room. The commit that saves the raise does not
-/// fit even under the higher limit, and no saved event is retired to make it fit.
+/// fit even under the higher limit, and no saved event is deleted to make it fit.
 pub(crate) const RAISE_REFUSED: &str =
     "saving the higher disk limit needs more room than it gives; raise it further or remove data";
 

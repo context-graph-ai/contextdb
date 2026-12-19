@@ -1,46 +1,44 @@
-//! Removes the oldest saved events, to keep the log within `EVENT_LOG_MAX` or to free room at
+//! Deletes the oldest saved events, to keep the log within `EVENT_LOG_MAX` or to free room at
 //! the disk limit. `PURGE` and `DROP TABLE` instead replace each row event they reach with a
 //! one-byte tombstone, keeping its id. When a write is refused for room, this works out whether
-//! removing saved events could make it fit. The events themselves are in `events.rs`.
+//! deleting saved events could make it fit. The events themselves are in `events.rs`.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ops::Bound::{Excluded, Included};
 
-use super::events::{
-    ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, key, read_event,
-};
-use super::sinks::{PendingId, SinkPosition};
+use super::events::{ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, key};
+use super::sinks::{OwnedPendingId, PendingId, SinkPosition};
 use super::{ChangeSet, Read as _, STAGED_BYTES, TableId};
 use crate::memory::Lease;
 use crate::types::event::EventId;
 use crate::types::{Error, MIB, Result, TxId};
 
-// Retired: the oldest saved events are chosen to go, and what removing them takes.
+// Deleting old events: the oldest saved events are chosen to go, and what deleting them takes.
 
 /// The most bytes of saved events `data` keeps (counted as `EVENT_BYTES` counts them); the
-/// oldest are retired past it. A guesstimate: months of commits of a busy store.
+/// oldest are deleted past it. A guesstimate: months of commits of a busy store.
 pub(crate) const EVENT_LOG_MAX: u64 = 64 * MIB;
-/// The most saved events one commit retires before a write, or in a setting's commit: each
+/// The most saved events one commit deletes before a write, or in a setting's commit: each
 /// adds at most a page number to the storage library's list of freed pages, so the memory a
 /// batch takes is bounded however large its events. A guesstimate; one at the least.
-pub(crate) const RETIRE_BATCH_KEYS: u64 = 64;
-/// The most saved events one commit retires to make room for a write at the disk limit: as
+pub(crate) const DELETE_BATCH_KEYS: u64 = 64;
+/// The most saved events one commit deletes to make room for a write at the disk limit: as
 /// many as keep the storage library's list of freed pages within the 8,192 that `DRAIN_BYTES`
-/// already charges (see [`retire_bill`]). Some 1,900 of the smallest events fill about 19
+/// already charges (see [`delete_bill`]). Some 1,900 of the smallest events fill about 19
 /// pages, more than the room a write is given.
-pub(crate) const RETIRE_ROOM_KEYS: u64 = (8_192 - 4_095 - 2 * TREE_DEPTH) / 2;
-/// How many saved events one retirement may take.
+pub(crate) const DELETE_ROOM_KEYS: u64 = (8_192 - 4_095 - 2 * TREE_DEPTH) / 2;
+/// How many saved events one commit may delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetireCap {
+pub(crate) enum DeleteCap {
     /// At most this many.
     Events(u64),
     /// As many as bring the events kept down to their byte target.
     Unlimited,
 }
 
-impl RetireCap {
-    /// Whether `count` retired events is all this cap allows.
+impl DeleteCap {
+    /// Whether `count` deleted events is all this cap allows.
     const fn reached(self, count: u64) -> bool {
         matches!(self, Self::Events(most) if count == most)
     }
@@ -51,10 +49,10 @@ const PAGE_NUMBER: u64 = 12;
 /// The storage library's deepest tree (its `MAX_BTREE_DEPTH`), whose path a removal rewrites.
 const TREE_DEPTH: u64 = 128;
 
-/// The memory the storage library takes to remove `keys` saved events, worked out from how it
+/// The memory the storage library takes to delete `keys` saved events, worked out from how it
 /// keeps freed pages.
 ///
-/// Removing the events frees at most `freed_pages` pages: a leaf and a branch for each key,
+/// Deleting the events frees at most `freed_pages` pages: a leaf and a branch for each key,
 /// plus the two paths from the root to the ends of the range. The library notes each freed
 /// page's number in a list of its own. That list doubles as it grows, so it can hold room for
 /// up to three times `freed_pages` numbers.
@@ -63,7 +61,7 @@ const TREE_DEPTH: u64 = 128;
 /// reaches 4,096, so it holds at most 4,095 between writes, and `DRAIN_BYTES` already charges
 /// room for 8,192. Only when the pending pages, 4,095 plus `freed_pages`, are more than that
 /// does the shared list grow, to the next power of two, and that growth is charged here too.
-pub(crate) const fn retire_bill(keys: u64) -> u64 {
+pub(crate) const fn delete_bill(keys: u64) -> u64 {
     let freed_pages = 2 * keys + 2 * TREE_DEPTH;
     let total_pending_pages = 4_095 + freed_pages;
     let shared = if total_pending_pages > 8_192 {
@@ -74,55 +72,56 @@ pub(crate) const fn retire_bill(keys: u64) -> u64 {
     PAGE_NUMBER * (3 * freed_pages + shared)
 }
 
-/// The bytes of saved events whose retirement frees at least `pages` pages. A leaf holds at
-/// most a page of them, and the two leaves at the ends of the range removed may keep some of
+/// The bytes of saved events whose deletion frees at least `pages` pages. A leaf holds at
+/// most a page of them, and the two leaves at the ends of the range deleted may keep some of
 /// theirs, so two more pages' worth are counted.
 pub(crate) const fn events_filling(pages: u64) -> u64 {
     (pages + 2) * super::PAGE_BYTES
 }
 
-/// The saved events a commit retires: the first and the last, and the retired bytes of all of
-/// them.
-pub(super) struct Retiring {
+/// The oldest saved events a commit deletes: the first and the last, and the deleted bytes of
+/// all of them.
+pub(super) struct DeletingOldEvents {
     pub(super) first: EventId,
     pub(super) last: EventId,
     pub(super) bytes: u64,
 }
 
 impl ChangeSet {
-    /// Retires the oldest saved events, one at a time, until the retained events take at most
-    /// `keep` bytes or `cap` is reached. Answers whether any event was retired.
+    /// Deletes the oldest saved events, one at a time, until the retained events take at most
+    /// `keep` bytes or `cap` is reached. Answers whether any event was deleted.
     ///
     /// It reads `self.base`, the moment the commit's current part sits on, because the count and
-    /// the records it walks are that moment's. (`refused` reads `first()`, the moment the write
-    /// began, because only events saved before the write can be retired for it.)
+    /// the records it walks are that moment's. (`record_write_shortfall` reads `first()`, the
+    /// moment the write began, because only events saved before the write can be deleted for it.)
     ///
-    /// It never retires this commit's own events, nor any event of a commit after `last` when
-    /// `last` is given. For each event it retires, a sink still owed it loses its pending record,
+    /// It never deletes this commit's own events, nor any event of a commit after `last` when
+    /// `last` is given. For each event it deletes, a sink still owed it loses its pending record,
     /// has it taken off `waiting`, and gets `missed_before`, in this same commit. A sink that had
     /// finished it, or that no route of it names, is left alone. A batch ends early when the
-    /// sinks' records would not fit the memory left. The retired events form one range, which
-    /// the commit removes whole; the storage library's memory for that removal is charged
+    /// sinks' records would not fit the memory left. The deleted events form one range, which
+    /// the commit deletes whole; the storage library's memory for that deletion is charged
     /// first. The retained bytes start from the store's count. A count too large to add this
-    /// commit's events to, an event that takes more bytes than the count still has, or a record
-    /// that cannot be read is damage, refused as `StoreCorrupted`.
-    pub(crate) fn stage_event_retirement(
+    /// commit's events to, an event that takes more bytes than the count still has, a sink owed
+    /// a delivery that counts nothing waiting, or a record that cannot be read is damage,
+    /// refused as `StoreCorrupted`.
+    pub(crate) fn stage_old_events_deletion(
         &mut self,
         keep: u64,
-        cap: RetireCap,
+        cap: DeleteCap,
         last: Option<TxId>,
     ) -> Result<bool> {
         let held = self.reserved.split(0);
-        let Some(chosen) = self.choose_retirement((keep, cap, last), held)? else {
+        let Some(chosen) = self.choose_old_events((keep, cap, last), held)? else {
             return Ok(false);
         };
         chosen.sinks.stage(self)?;
-        self.write_room(retire_bill(chosen.count))?;
+        self.write_room(delete_bill(chosen.count))?;
         let first = self
-            .retiring
+            .deleting_old_events
             .as_ref()
-            .map_or(chosen.first, |retiring| retiring.first);
-        self.retiring = Some(Retiring {
+            .map_or(chosen.first, |deleting| deleting.first);
+        self.deleting_old_events = Some(DeletingOldEvents {
             first,
             last: chosen.last,
             bytes: chosen.bytes,
@@ -130,13 +129,13 @@ impl ChangeSet {
         Ok(true)
     }
 
-    /// Selects the oldest events to remove. Collects the updated sink positions and the pending
+    /// Selects the oldest events to delete. Collects the updated sink positions and the pending
     /// records to delete, charging both collections to `held`. Stages nothing: the caller does.
-    fn choose_retirement(
+    fn choose_old_events(
         &self,
-        (keep, cap, last): (u64, RetireCap, Option<TxId>),
+        (keep, cap, last): (u64, DeleteCap, Option<TxId>),
         held: Lease,
-    ) -> Result<Option<Chosen>> {
+    ) -> Result<Option<OldestBatch>> {
         let damaged = || {
             self.base
                 .damaged("saved events take a number of bytes their count cannot hold")
@@ -145,20 +144,20 @@ impl ChangeSet {
             .checked_add(self.new_event_bytes())
             .and_then(|counted| counted.checked_sub(self.erased_event_bytes))
             .ok_or_else(damaged)?;
-        // An earlier call in this commit may have retired events already: carry on after them.
-        let (range_start, retired_so_far) = match &self.retiring {
-            Some(retiring) => (Excluded(retiring.last), retiring.bytes),
+        // An earlier call in this commit may have deleted events already: carry on after them.
+        let (range_start, deleted_so_far) = match &self.deleting_old_events {
+            Some(deleting) => (Excluded(deleting.last), deleting.bytes),
             None => (Included(self.base.oldest_event_mark()?), 0),
         };
         let before_own = TxId(self.commit_number().0 - 1);
         let through = last.map_or(before_own, |last| last.min(before_own));
         let range_end = Included(EventId::new(through, u32::MAX));
-        let mut retained = counted.checked_sub(retired_so_far).ok_or_else(damaged)?;
-        let (mut bytes, mut count) = (retired_so_far, 0);
+        let mut retained = counted.checked_sub(deleted_so_far).ok_or_else(damaged)?;
+        let (mut bytes, mut count) = (deleted_so_far, 0);
         let (mut first, mut newest) = (None, None);
         // The sinks' changes are collected during the walk and staged only once it has chosen
         // which events go.
-        let mut sinks = Owed::new(held);
+        let mut sinks = SinkChanges::new(held);
         let room = self.reserved.free();
         self.base
             .events_oldest_first((range_start, range_end), &mut |id, value| {
@@ -171,16 +170,17 @@ impl ChangeSet {
                     Some(Some(staged)) => staged.as_slice(),
                     _ => value,
                 };
-                let record = read_event(value)
-                    .ok_or_else(|| self.base.damaged("an invalid event record"))?;
-                if count > 0 && sinks.staging() + Owed::most(record) > room {
+                let record = self.base.read_event(value)?;
+                if count > 0
+                    && sinks.staging_bytes() + SinkChanges::most_staging_bytes(record) > room
+                {
                     // The sinks' records would not fit: the batch ends before this event. The
                     // first event is always taken, so a batch whose first event's records do not
                     // fit is refused for memory when they are staged, never answered as nothing
                     // to delete.
                     return Ok(false);
                 }
-                sinks.lose_to_retirement(self, id, record)?;
+                sinks.drop_deliveries_of_old_event(self, id, record)?;
                 let bill = event_bill(value);
                 retained = retained.checked_sub(bill).ok_or_else(damaged)?;
                 bytes += bill;
@@ -189,7 +189,7 @@ impl ChangeSet {
                 newest = Some(id);
                 Ok(true)
             })?;
-        Ok(first.zip(newest).map(|(first, last)| Chosen {
+        Ok(first.zip(newest).map(|(first, last)| OldestBatch {
             first,
             last,
             bytes,
@@ -209,21 +209,20 @@ impl ChangeSet {
 
     /// Erases one row event: its values, its slices and its pending deliveries. Sinks still owed
     /// it wait for one less, with no `missed_before`. `EVENT_BYTES` loses what the erased record
-    /// no longer takes. A removal for room later in this commit counts the event at its erased
+    /// no longer takes. Deleting old events later in this commit counts the event at its erased
     /// size.
     pub(crate) fn erase_event(&mut self, id: EventId) -> Result<()> {
         let at = key(id);
-        let mut sinks = Owed::new(self.reserved.split(0));
+        let mut sinks = SinkChanges::new(self.reserved.split(0));
         // The record is read where it is, staged or stored, and not copied.
         let bill = match self.vectors.get(&at) {
-            Some(Some(staged)) => self.lose_to_erasure(id, staged, &mut sinks)?,
+            Some(Some(staged)) => self.drop_deliveries_of_erased(id, staged, &mut sinks)?,
             Some(None) => None,
             None => {
                 let mut bill = None;
-                let range = (Included(at.0.as_slice()), Included(at.0.as_slice()));
-                self.base.runtime_records(range, &mut |_, stored| {
-                    bill = self.lose_to_erasure(id, stored, &mut sinks)?;
-                    Ok(false)
+                self.base.with_event(id, |stored| {
+                    bill = self.drop_deliveries_of_erased(id, stored, &mut sinks)?;
+                    Ok(())
                 })?;
                 bill
             }
@@ -240,43 +239,47 @@ impl ChangeSet {
 
     /// What erasing the saved event `stored` takes from the sinks, collected in `sinks`, and its
     /// bytes as `EVENT_BYTES` counts them; `None` when it is erased already.
-    fn lose_to_erasure(&self, id: EventId, stored: &[u8], sinks: &mut Owed) -> Result<Option<u64>> {
-        match read_event(stored) {
-            None => Err(self.base.damaged("an invalid event record")),
-            Some(StoredEvent::Erased) => Ok(None),
-            Some(record) => {
-                sinks.lose(self, id, record, |_| {})?;
+    fn drop_deliveries_of_erased(
+        &self,
+        id: EventId,
+        stored: &[u8],
+        sinks: &mut SinkChanges,
+    ) -> Result<Option<u64>> {
+        match self.base.read_event(stored)? {
+            StoredEvent::Erased => Ok(None),
+            record => {
+                sinks.drop_deliveries(self, id, record, |_| {})?;
                 Ok(Some(event_bill(stored)))
             }
         }
     }
 }
 
-/// The first and last event selected in this batch and how many there are, the bytes retired so
+/// The first and last event selected in this batch and how many there are, the bytes deleted so
 /// far in this commit (earlier batches included), and the sink updates for this batch.
-struct Chosen {
+struct OldestBatch {
     first: EventId,
     last: EventId,
     bytes: u64,
     count: u64,
-    sinks: Owed,
+    sinks: SinkChanges,
 }
 
-/// The sink positions and pending records that change when events are removed or erased,
+/// The sink positions and pending records that change when events are deleted or erased,
 /// collected before they are staged. The memory of both lists is charged as they grow.
-struct Owed {
-    places: BTreeMap<String, Place>,
-    gone: Vec<(String, EventId, String)>,
+struct SinkChanges {
+    positions: BTreeMap<String, PositionDraft>,
+    gone: Vec<OwnedPendingId>,
     held: Lease,
 }
 
-/// A sink's position as it was read, or as the removal changed it. Only a changed one is staged.
-enum Place {
+/// A sink's position as it was read, or as the deletion changed it. Only a changed one is staged.
+enum PositionDraft {
     Read(SinkPosition),
     Changed(SinkPosition),
 }
 
-impl Place {
+impl PositionDraft {
     fn position(&self) -> &SinkPosition {
         match self {
             Self::Read(position) | Self::Changed(position) => position,
@@ -284,7 +287,7 @@ impl Place {
     }
 
     /// The position to change, marked so it is staged with the other sink updates.
-    fn change(&mut self) -> &mut SinkPosition {
+    fn edit(&mut self) -> &mut SinkPosition {
         if let Self::Read(position) = *self {
             *self = Self::Changed(position);
         }
@@ -294,26 +297,26 @@ impl Place {
     }
 }
 
-impl Owed {
+impl SinkChanges {
     /// What a staged record of a sink's takes, with its two entries in the undo list.
     const STAGED: u64 = STAGED_BYTES + 2 * 64 + 2 * size_of::<(super::Undo, u64)>() as u64;
 
     fn new(held: Lease) -> Self {
         Self {
-            places: BTreeMap::new(),
+            positions: BTreeMap::new(),
             gone: Vec::new(),
             held,
         }
     }
 
     /// The memory needed to stage the positions and pending removals collected so far.
-    fn staging(&self) -> u64 {
-        let records = self.places.len() + self.gone.len();
+    fn staging_bytes(&self) -> u64 {
+        let records = self.positions.len() + self.gone.len();
         records as u64 * Self::STAGED + self.held.bytes()
     }
 
     /// The most memory the sinks' records of the saved event `record` can add, staged.
-    fn most(record: StoredEvent<'_>) -> u64 {
+    fn most_staging_bytes(record: StoredEvent<'_>) -> u64 {
         let StoredEvent::Kept(record) = record else {
             return 0;
         };
@@ -324,23 +327,25 @@ impl Owed {
             .sum()
     }
 
-    /// Event `id` is removed for room. Each sink still owed it waits for one less, loses its
-    /// pending record of it, and has `missed_before` moved past it.
-    fn lose_to_retirement(
+    /// Event `id` is deleted as one of the oldest. Each sink still owed it waits for one less,
+    /// loses its pending record of it, and has `missed_before` moved past it.
+    fn drop_deliveries_of_old_event(
         &mut self,
         changes: &ChangeSet,
         id: EventId,
         record: StoredEvent<'_>,
     ) -> Result<()> {
-        self.lose(changes, id, record, |position| {
+        self.drop_deliveries(changes, id, record, |position| {
             let after = id.following();
             position.missed_before = Some(position.missed_before.map_or(after, |m| m.max(after)));
         })
     }
 
     /// For each delivery of event `id` a sink has not finished, takes it off the sink's
-    /// `waiting`, notes its pending record for removal, and applies `also` to the position.
-    fn lose(
+    /// `waiting`, notes its pending record for removal, and applies `also` to the position. A
+    /// sink that no longer has a position was dropped and is skipped; one owed the delivery
+    /// that counts nothing waiting is damage.
+    fn drop_deliveries(
         &mut self,
         changes: &ChangeSet,
         id: EventId,
@@ -351,15 +356,15 @@ impl Owed {
             return Ok(());
         };
         for route in record.routes() {
-            let place = match self.places.get_mut(route.sink) {
-                Some(place) => place,
+            let draft = match self.positions.get_mut(route.sink) {
+                Some(draft) => draft,
                 None => {
                     let Some(position) = changes.staged_position(route.sink)? else {
                         continue;
                     };
                     self.held.grow(route.sink.len() as u64 + 96)?;
-                    let entry = self.places.entry(route.sink.to_owned());
-                    entry.or_insert(Place::Read(position))
+                    let entry = self.positions.entry(route.sink.to_owned());
+                    entry.or_insert(PositionDraft::Read(position))
                 }
             };
             let pending_id = PendingId {
@@ -368,19 +373,19 @@ impl Owed {
                 route: route.route,
             };
             let is_pending = changes.staged_pending(pending_id)?.is_some();
-            if !is_pending && id < place.position().next {
+            if !is_pending && id < draft.position().next {
                 // Finished: nothing changes for this sink.
                 continue;
             }
-            let position = place.change();
-            position.waiting = position.waiting.saturating_sub(1);
+            let position = draft.edit();
+            position.waiting = (position.waiting.checked_sub(1))
+                .ok_or_else(|| changes.base().damaged("inconsistent sink position"))?;
             also(position);
             if is_pending {
                 self.held
                     .grow((route.sink.len() + route.route.len()) as u64 + 64)?;
                 self.held.room(&mut self.gone, usize::MAX)?;
-                let names = (route.sink.to_owned(), route.route.to_owned());
-                self.gone.push((names.0, id, names.1));
+                self.gone.push(pending_id.owned());
             }
         }
         Ok(())
@@ -388,16 +393,11 @@ impl Owed {
 
     /// Stages the pending removals and the changed positions.
     fn stage(self, changes: &mut ChangeSet) -> Result<()> {
-        for (sink, event, route) in &self.gone {
-            let id = PendingId {
-                sink,
-                event: *event,
-                route,
-            };
-            changes.remove_pending(id)?;
+        for id in &self.gone {
+            changes.remove_pending(id.borrowed())?;
         }
-        for (sink, place) in &self.places {
-            if let Place::Changed(position) = place {
+        for (sink, draft) in &self.positions {
+            if let PositionDraft::Changed(position) = draft {
                 changes.put_sink_position(sink, position)?;
             }
         }
@@ -407,9 +407,9 @@ impl Owed {
 
 // A write refused for room: what the saved events can do for it.
 
-/// The hint of a write refused for room that retiring every saved event cannot make fit.
+/// The hint of a write refused for room that deleting every saved event cannot make fit.
 pub(crate) const NEVER_FITS: &str =
-    "the write needs more room than retiring every saved event makes; raise the disk limit";
+    "the write needs more room than deleting every saved event makes; raise the disk limit";
 
 impl ChangeSet {
     /// Records how far a write refused for room fell short, and adds to the refusal what the
