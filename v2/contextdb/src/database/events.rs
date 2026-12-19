@@ -7,7 +7,7 @@ use crate::events::{CASCADE_DEPTH_CAP, Deliveries, retained};
 use crate::store::{AUDIT, LAST_AUDIT, Read, SinkPosition, View};
 use crate::system::locked;
 use crate::types::event::EventId;
-use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
+use crate::types::{Error, Kind, Principal, Result, SinkError, SinkEvent};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
@@ -106,11 +106,20 @@ impl Database {
             let operation = "seek_sink inside a sink".into();
             return Err(Error::CallbackReentry { operation });
         }
+        // The sink as declared when the seek is asked for. Compared only with delivery and the
+        // writer's turn held, so a sink a DROP SINK removed meanwhile is refused, even when one
+        // was declared again under its name, and no place is made or moved.
+        let key = (Kind::Sink, sink.to_owned());
+        let asked = open.newest()?.1.named.get(&key).map(Arc::downgrade);
         let _pass = locked(&open.deliveries.active);
         let mut staged = open.turn()?.begin()?;
-        // Looked up only with delivery and the writer's turn held, so a sink a DROP SINK removed
-        // meanwhile is refused, and no place is made for it.
         staged.catalog.require_sink(sink)?;
+        let current = staged.catalog.named.get(&key).map(Arc::as_ptr);
+        if asked.as_ref().map(Weak::as_ptr) != current {
+            return Err(Error::SinkNotDeclared {
+                sink_name: sink.into(),
+            });
+        }
         let changes = &mut *staged.work().changes;
         let base = changes.base().clone();
         let next = start_at(&base, to)?;

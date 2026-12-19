@@ -638,8 +638,9 @@ sink's code with `CallbackReentry`. It waits for a delivery pass under way, remo
 place and pending deliveries in its own commit, and disconnects its code, so its function may
 then be dropped, and a sink declared again under the name starts at the next event saved for it
 with no attempts or failure left over. A `seek_sink` that waits behind the drop is then refused
-with `SinkNotDeclared`, code connected while the drop runs goes with it and is never connected to
-the sink declared again, and a place kept for a sink not declared is damage to `verify`.
+with `SinkNotDeclared`, even when a sink was declared again under the name meanwhile. Code
+connected while the drop runs goes with it and is never connected to the sink declared again,
+and a place kept for a sink not declared is damage to `verify`.
 
 Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
 `SinkEvent::route` together, and one event comes twice when two routes lead to the same sink,

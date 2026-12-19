@@ -1126,8 +1126,18 @@ fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
 
 /// A store whose sink `out` is owed two rows by route `a`, opened with `clock`.
 fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Hooked>) -> Arc<Database> {
+    store_with_one_sink_heard(folder, clock, None)
+}
+
+/// [`store_with_one_sink`], with `plugin` hearing its commits.
+fn store_with_one_sink_heard(
+    folder: &std::path::Path,
+    clock: &Arc<Hooked>,
+    plugin: Option<Arc<dyn contextdb::DatabasePlugin>>,
+) -> Arc<Database> {
     let mut options = contextdb::DatabaseOpenOptions::default();
     options.clock = Some(clock.clone());
+    options.plugin = plugin;
     let db = Arc::new(open_with(folder, options).expect("open"));
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY)",
@@ -1141,14 +1151,29 @@ fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Hooked>) -> Arc<Dat
     db
 }
 
+/// Runs its action once, after the first commit it hears once armed.
+#[derive(Default)]
+struct AfterCommit(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl contextdb::DatabasePlugin for AfterCommit {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        let action = self.0.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
 /// A seek of a sink begun while a DROP SINK of it holds delivery waits for the drop and is then
-/// refused, so no place is made for the dropped sink. The store verifies, and a sink declared
-/// again under the name can be sent back like any other.
+/// refused, even when a sink was declared again under the name, routed, before the seek runs:
+/// no place is made for the dropped sink and the new sink's place stays where it starts. The
+/// store verifies, and the new sink can be sent back like any other.
 #[test]
 fn a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place() {
     let folder = folder("seek-during-drop");
     let clock = Arc::new(Hooked::default());
-    let db = store_with_one_sink(&folder, &clock);
+    let heard = Arc::new(AfterCommit::default());
+    let db = store_with_one_sink_heard(&folder, &clock, Some(heard.clone()));
     run(&*db, "DROP ROUTE a");
     // The drop, holding delivery and the writer's turn, waits until the seek is about to begin.
     let ((held, holding), (seeking, seek_begins)) = (mpsc::channel(), mpsc::channel());
@@ -1158,6 +1183,19 @@ fn a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place() {
     };
     *clock.action.lock().unwrap() = Some(Box::new(wait));
     clock.arm_at(2);
+    // Once the drop has committed and let the writer's turn go, but still holds delivery, the
+    // sink is declared again and routed.
+    let handle = Arc::downgrade(&db);
+    *heard.0.lock().unwrap() = Some(Box::new(move || {
+        let db = handle.upgrade().expect("the store is open");
+        std::thread::scope(|scope| {
+            let declare = || {
+                run(&*db, "CREATE SINK out TYPE callback");
+                run(&*db, "CREATE ROUTE b EVENT made TO out");
+            };
+            scope.spawn(declare).join().unwrap();
+        });
+    }));
     let seek = std::thread::scope(|scope| {
         let dropping = scope.spawn(|| run(&*db, "DROP SINK out"));
         holding.recv().unwrap();
@@ -1170,10 +1208,16 @@ fn a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place() {
         matches!(&seek, Err(Error::SinkNotDeclared { sink_name }) if sink_name == "out"),
         "{seek:?}"
     );
+    let waiting = &sink_row(&db, "out")["waiting"];
+    assert_eq!(
+        waiting,
+        &Value::Int64(0),
+        "the new sink starts at the next event"
+    );
     drop(db.verify().expect("no place is kept for the dropped sink"));
-    run(&*db, "CREATE SINK out TYPE callback");
     db.seek_sink("out", None)
         .expect("the sink declared again is sent back");
+    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(2));
     drop(db.verify().expect("its place is sound"));
     close(Arc::into_inner(db).expect("the only handle"));
 }
