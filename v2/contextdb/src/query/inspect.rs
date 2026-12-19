@@ -568,6 +568,9 @@ fn key_object(column: &VectorColumn, tuple: &Key) -> String {
             let value = match value {
                 Value::Bool(value) => json!(value),
                 Value::Int64(value) | Value::Timestamp(value) => json!(value),
+                Value::Float64(f64::INFINITY) => json!("Infinity"),
+                Value::Float64(f64::NEG_INFINITY) => json!("-Infinity"),
+                Value::Float64(value) if value.is_nan() => json!("NaN"),
                 Value::Float64(value) => json!(value),
                 Value::TxId(value) => json!(value.get()),
                 Value::Text(value) => json!(value),

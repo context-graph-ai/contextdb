@@ -9,7 +9,7 @@ use std::ops::Bound;
 use super::bind::{bind, kind};
 use super::counts::{names, undeclared, used};
 use super::expression::{
-    Arithmetic, EvalContext, Scope, arithmetic, compare, eval, mark, most_bytes,
+    Arithmetic, EvalContext, Scope, arithmetic, compare, eval, mark, most_bytes, real,
 };
 use super::filter::{self, Columns};
 use super::held::Keyed;
@@ -390,9 +390,8 @@ impl Source for Entries<'_, '_> {
         let grouped = self.0;
         let (groups, scope) = (&grouped.groups, &grouped.scope);
         let (ctx, read) = (grouped.ctx, grouped.read);
-        // A group's entry: the grouping values as its first row had them, then for each
-        // aggregate the rows that took part and the answer so far. What it holds before any
-        // answer: its key and its entry, and their place.
+        // An entry holds the group's first key values, then a count and a value per aggregate.
+        // Charge for both the key and the entry.
         let (width, calls) = (groups.keys.len(), groups.calls.len());
         let place = row_overhead(width) + row_overhead(width + 2 * calls) + 64;
         let fresh = |seen: i64| {
@@ -457,6 +456,15 @@ impl Source for Entries<'_, '_> {
         })();
         held.drain(done, lease, &mut |mut entry, bytes, lease| {
             for (at, call) in groups.calls.iter().enumerate() {
+                let pair = &mut entry[width + 2 * at..];
+                if call.function == Function::Avg
+                    && let [Value::Int64(n), sum, ..] = pair
+                {
+                    *sum = match *sum {
+                        Value::Int64(x) if x % *n == 0 => Value::Float64((x / *n) as f64),
+                        _ => arithmetic(Arithmetic::Div, sum, &Value::Float64(*n as f64))?,
+                    };
+                }
                 let answer = width + 2 * at + usize::from(call.function != Function::Count);
                 entry.swap(width + at, answer);
             }
@@ -466,20 +474,18 @@ impl Source for Entries<'_, '_> {
     }
 }
 
-/// Takes one row into an aggregate's rows that took part and its answer so far, `running`,
-/// and answers the bytes the answer grew by, charged to `lease`, and the bytes it shrank by. A NULL takes no part in any
-/// aggregate but `COUNT(*)`. A count of nothing is zero, every other aggregate of nothing NULL.
+/// Adds one row to the aggregate, returning bytes charged and released. Only COUNT(*) counts NULLs.
 fn add(
     call: &Call,
     (scope, row, ctx): (&Scope, &[Value], &EvalContext),
     running: &mut [Value],
     lease: &mut Lease,
 ) -> Result<(u64, u64)> {
-    let [Value::Int64(seen), so_far] = running else {
+    let [count, so_far] = running else {
         unreachable!("a group's entry holds a count and an answer for each aggregate")
     };
     let Some(of) = &call.of else {
-        *seen += 1;
+        *count = arithmetic(Arithmetic::Add, count, &Value::Int64(1))?;
         return Ok((0, 0));
     };
     let most = most_bytes(of, scope, row, ctx);
@@ -489,26 +495,19 @@ fn add(
     if value == Value::Null {
         return Ok((0, 0));
     }
-    *seen += 1;
+    let before = match *so_far {
+        Value::Null => &Value::Int64(0),
+        _ => &*so_far,
+    };
     let better = match call.function {
-        Function::Count => return Ok((0, 0)),
-        Function::Avg => {
-            let value = arithmetic(Arithmetic::Mul, &value, &Value::Float64(1.0))?;
-            match (&*so_far, value) {
-                (Value::Float64(mean), Value::Float64(value)) => {
-                    Value::Float64(average(*mean, value, *seen as f64))
-                }
-                (_, first) => first,
+        Function::Count | Function::Avg => {
+            *count = arithmetic(Arithmetic::Add, count, &Value::Int64(1))?;
+            if call.function == Function::Count {
+                return Ok((0, 0));
             }
+            average(before, &value, count)?
         }
-        Function::Sum => {
-            let before = if *so_far == Value::Null {
-                &Value::Int64(0)
-            } else {
-                &*so_far
-            };
-            arithmetic(Arithmetic::Add, before, &value)?
-        }
+        Function::Sum => arithmetic(Arithmetic::Add, before, &value)?,
         Function::Min | Function::Max if *so_far == Value::Null => value,
         Function::Min if compare(&value, so_far) == Some(Ordering::Less) => value,
         Function::Max if compare(&value, so_far) == Some(Ordering::Greater) => value,
@@ -520,15 +519,31 @@ fn add(
     Ok((after.saturating_sub(before), before.saturating_sub(after)))
 }
 
-fn average(mean: f64, value: f64, count: f64) -> f64 {
-    if !mean.is_finite() || !value.is_finite() {
-        mean + value
-    } else if mean.is_sign_positive() == value.is_sign_positive() {
-        mean + (value - mean) / count
-    } else {
-        // With opposite signs, subtracting first can overflow or lose the smaller difference.
-        (mean - mean / count) + value / count
+// Keep an integer sum while it fits. Only a REAL sum that overflows needs a running
+// mean. Its divisor is stored as a REAL so a spilled mean is never divided again.
+fn average(total: &Value, value: &Value, count: &mut Value) -> Result<Value> {
+    use Value::{Float64, Int64};
+    if let (Int64(a), Int64(b)) = (total, value)
+        && let Some(sum) = a.checked_add(*b)
+    {
+        return Ok(Int64(sum));
     }
+    let (mut mean, x, n) = (real(total)?, real(value)?, real(count)?);
+    let sum = mean + x;
+    let adding = matches!(count, Int64(_));
+    if !mean.is_finite() || !x.is_finite() || (adding && sum.is_finite()) {
+        return Ok(Float64(sum));
+    }
+    if adding {
+        mean /= n - 1.0;
+        *count = Float64(n);
+    }
+    let next = if mean.is_sign_positive() == x.is_sign_positive() {
+        mean + (x - mean) / n
+    } else {
+        (mean - mean / n) + x / n
+    };
+    Ok(Float64(next))
 }
 
 fn sql_count(read: &dyn Read, rows: u64) -> Result<i64> {

@@ -275,6 +275,10 @@ SELECT [0.0, 0.0] <=> '[NaN, 1]';
 ----
 error: PlanError | plan error: <=> needs finite vector components
 
+SELECT id FROM media ORDER BY vector_text <=> '[1e39, 0.0]' LIMIT 1;
+----
+error: PlanError | plan error: <=> needs finite vector components
+
 # A distance is a row value. Without LIMIT, every row with a vector is sorted.
 SELECT id FROM points WHERE id > 3 ORDER BY v <=> '[1,0,0,0]';
 ----

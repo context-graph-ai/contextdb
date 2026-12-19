@@ -64,12 +64,12 @@ x | 2
 y | 1
 
 # Every aggregate, each skipping NULL. AVG is a REAL.
-SELECT ctx, COUNT(bytes), SUM(bytes), MIN(bytes), MAX(bytes), AVG(bytes) FROM plain GROUP BY ctx;
+SELECT ctx, COUNT(bytes), SUM(bytes), MIN(bytes), MAX(bytes), AVG(bytes), AVG(1 + 2 * (id / 3)) AS ratio FROM plain GROUP BY ctx;
 ----
-ctx | count | sum | min | max | avg  (read 6, compared 0)
-a | 3 | 60 | 10 | 30 | 20.0
-b | 1 | 40 | 40 | 40 | 40.0
-c | 1 | 60 | 60 | 60 | 60.0
+ctx | count | sum | min | max | avg | ratio  (read 6, compared 0)
+a | 3 | 60 | 10 | 30 | 20.0 | 1.6666666666666667
+b | 1 | 40 | 40 | 40 | 40.0 | 3.0
+c | 1 | 60 | 60 | 60 | 60.0 | 5.0
 
 # The grouping expression keeps its INTEGER, JSON and REAL types.
 SELECT bytes / 30 AS thirds, COUNT(*) AS n, COALESCE(1, j ->> 'a') AS k, COALESCE(1, r) AS promoted
@@ -115,10 +115,10 @@ a | 2
 b | 1
 
 # Without GROUP BY an aggregate is over every row the statement reaches. AVG of no value is NULL.
-SELECT AVG(bytes) FROM plain;
+SELECT AVG(bytes), AVG(9007199254740990) AS large FROM plain;
 ----
-avg  (read 6, compared 0)
-32.0
+avg | large  (read 6, compared 0)
+32.0 | 9007199254740990.0
 
 SELECT AVG(bytes) FROM plain WHERE id = 5;
 ----

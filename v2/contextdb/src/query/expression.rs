@@ -460,9 +460,7 @@ fn worked<'a>(
                 (Some(left), Some(right)) if left.clone().count() == right.clone().count() => {
                     let distance = crate::vector::distance(left, right);
                     if !distance.is_finite() {
-                        return Err(Error::PlanError(
-                            "<=> needs finite vector components".to_owned(),
-                        ));
+                        return Err(Error::PlanError(NONFINITE_VECTOR.to_owned()));
                     }
                     Value::Float64(distance)
                 }
@@ -603,7 +601,9 @@ pub(super) fn holds(expr: &Expr, is: fn(&Expr) -> bool) -> bool {
     is(expr) || inner.into_iter().any(|inner| holds(inner, is))
 }
 
-/// A vector or its text spelling, with `None` for NULL.
+const NONFINITE_VECTOR: &str = "<=> needs finite vector components";
+
+/// A vector or its finite text spelling, with `None` for NULL.
 pub(super) fn numbers(value: &Value) -> Result<Option<impl Iterator<Item = f32> + Clone + '_>> {
     let (vector, text) = match value {
         Value::Null => return Ok(None),
@@ -611,16 +611,17 @@ pub(super) fn numbers(value: &Value) -> Result<Option<impl Iterator<Item = f32> 
         Value::Text(text) => (None, vector_numbers(text)),
         _ => (None, None),
     };
-    if vector.is_none()
-        && text
-            .as_ref()
-            .is_none_or(|it| it.clone().any(|n| n.is_none()))
-    {
-        return Err(Error::PlanError("<=> needs a vector on both sides: write [1.0, 0.0], its text '[1, 0]', or a $name bound to a vector".to_owned()));
+    let invalid = text
+        .as_ref()
+        .and_then(|it| it.clone().find(|n| n.is_none_or(|n| !n.is_finite())));
+    if vector.is_none() && (text.is_none() || invalid.is_some()) {
+        return Err(Error::PlanError(match invalid {
+            Some(Some(_)) => NONFINITE_VECTOR.to_owned(),
+            _ => "<=> needs a vector on both sides: write [1.0, 0.0], its text '[1, 0]', or a $name bound to a vector".to_owned(),
+        }));
     }
-    Ok(Some(vector.into_iter().flatten().copied().chain(
-        text.into_iter().flatten().map(|n| n.unwrap_or_default()),
-    )))
+    let vector = vector.unwrap_or_default().iter().copied();
+    Ok(Some(vector.chain(text.into_iter().flatten().flatten())))
 }
 
 /// The values of one side of IN: those of a row value, or the one value of anything else.
@@ -804,11 +805,7 @@ pub(super) fn arithmetic(op: Arithmetic, left: &Value, right: &Value) -> Result<
             .ok_or_else(out_of_range)?,
         ),
         _ => {
-            let (Some(left), Some(right)) = (real(left), real(right)) else {
-                return Err(Error::PlanError(
-                    "arithmetic needs numbers on both sides".to_owned(),
-                ));
-            };
+            let (left, right) = (real(left)?, real(right)?);
             Value::Float64(match op {
                 Arithmetic::Add => left + right,
                 Arithmetic::Sub => left - right,
@@ -825,11 +822,13 @@ pub(super) fn arithmetic(op: Arithmetic, left: &Value, right: &Value) -> Result<
     })
 }
 
-fn real(value: &Value) -> Option<f64> {
+pub(super) fn real(value: &Value) -> Result<f64> {
     match value {
-        Value::Int64(value) => Some(*value as f64),
-        Value::Float64(value) => Some(*value),
-        _ => None,
+        Value::Int64(value) => Ok(*value as f64),
+        Value::Float64(value) => Ok(*value),
+        _ => Err(Error::PlanError(
+            "arithmetic needs numbers on both sides".to_owned(),
+        )),
     }
 }
 
