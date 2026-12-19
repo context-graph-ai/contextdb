@@ -209,6 +209,8 @@ CREATE SCHEDULE name EVERY n SECONDS | 'duration' TX (callback)
   [MISSED_TICK_POLICY 'skip-and-audit' | 'catch-up' | 'fail-loud' [WITHIN n SECONDS]];
 DROP TRIGGER [IF EXISTS] name [ON table];
 DROP ROUTE [IF EXISTS] name;
+DROP SINK [IF EXISTS] name;
+DROP EVENT TYPE [IF EXISTS] name;
 DROP SCHEDULE [IF EXISTS] name;
 ```
 
@@ -630,7 +632,12 @@ routes or triggers do not supply is refused before any event is deleted for room
 report counts confirmed deliveries of both kinds: a host answer counts once it is saved against
 its delivery, and not when the event was erased while the code ran. An answer is saved even when
 the cycle then stops on an error, so the code is not called again for it. The shell registers no
-host callbacks.
+host callbacks. `DROP SINK` runs only as a statement of its own: inside a transaction or a
+trigger's save it is refused with `RequiresStandaloneExecution`, as `PURGE` is, and inside a
+sink's code with `CallbackReentry`. It waits for a delivery pass under way, removes the sink's
+place and pending deliveries in its own commit, and disconnects its code, so its function may
+then be dropped, and a sink declared again under the name starts at the next event saved for it
+with no attempts or failure left over.
 
 Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
 `SinkEvent::route` together, and one event comes twice when two routes lead to the same sink,
@@ -651,11 +658,14 @@ owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero wit
 `missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
 own events under, `commit` and those beginning `setting.`, `schema.`, `row.` and `schedule.`,
 with `SchemaInvalid`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
 
 
-`DROP TRIGGER`, `DROP ROUTE` and `DROP SCHEDULE` accept `IF EXISTS`;
-`DROP TRIGGER ... ON table` checks that the trigger belongs to that table. A schedule declared
+`DROP TRIGGER`, `DROP ROUTE`, `DROP SINK`, `DROP EVENT TYPE` and `DROP SCHEDULE` accept
+`IF EXISTS`; `DROP TRIGGER ... ON table` checks that the trigger belongs to that table. A sink a
+route sends to, or an event type a route sends, is refused with `SchemaInvalid` (`sink 's' is the
+target of route 'r'; drop the route first`) until the route is dropped, and the refusal deletes
+no saved event for room. Dropping an event type leaves the events it saved in the log. A schedule declared
 again under the same name replaces its declaration and resets its first due time.
 <!-- enforced by: declared_events_and_a_create_tables_table_are_read_from_the_store, every_script_gives_its_expected_output -->
 

@@ -159,7 +159,9 @@ fn statement(pair: Pair) -> Result<Statement> {
         | Rule::drop_route_stmt
         | Rule::drop_schedule_stmt
         | Rule::create_function_stmt
-        | Rule::drop_function_stmt => ddl::named_declaration(pair),
+        | Rule::drop_function_stmt
+        | Rule::drop_sink_stmt
+        | Rule::drop_event_type_stmt => ddl::named_declaration(pair),
         Rule::stored_procedure => Err(Error::StoredProcNotSupported),
         Rule::create_table_stmt => ddl::create_table(pair).map(Statement::CreateTable),
         Rule::create_index_stmt => Ok(Statement::CreateIndex(ddl::create_index(pair))),

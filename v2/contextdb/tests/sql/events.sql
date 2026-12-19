@@ -88,7 +88,7 @@ CREATE SCHEDULE sometimes EVERY '1 hour' TX (tidy) MISSED_TICK_POLICY 'sometimes
 error: PlanError
 
 # A trigger, a route and a schedule are dropped by name; the trigger's and route's names take
-# another definition. An event type goes with its table, and a sink stays, as in the old engine.
+# another definition. An event type also goes with its table; a sink stays until it is dropped.
 ALTER TABLE notes DROP COLUMN body CASCADE;
 ----
 error: SchemaInvalid
@@ -156,3 +156,36 @@ error: SchemaInvalid
 CREATE SINK hook TYPE callback;
 ----
 error: SchemaInvalid
+
+# A sink a route sends to, or an event type a route sends, is refused by name until the route is
+# dropped, and a sink's function until the sink is. IF EXISTS makes a name not declared a no-op;
+# names fold as everywhere else, and a dropped name takes another definition.
+DROP SINK hook;
+----
+error: SchemaInvalid | schema invalid: sink 'hook' is the target of route 'added_to_audit'; drop the route first
+
+DROP EVENT TYPE note_added;
+----
+error: SchemaInvalid | schema invalid: event type 'note_added' is used by route 'added_to_audit'; drop the route first
+
+DROP FUNCTION tag_note;
+----
+error: SchemaInvalid | schema invalid: function 'tag_note' is run by sink 'hook'; replace the sink first
+
+DROP ROUTE added_to_audit;
+DROP SINK HOOK;
+DROP EVENT TYPE "note_added";
+DROP FUNCTION tag_note;
+DROP SINK hook;
+----
+error: SchemaInvalid | schema invalid: sink 'hook' does not exist
+
+DROP EVENT TYPE note_added;
+----
+error: SchemaInvalid | schema invalid: event type 'note_added' does not exist
+
+DROP SINK IF EXISTS hook;
+DROP EVENT TYPE IF EXISTS note_added;
+CREATE SINK hook TYPE callback;
+CREATE EVENT TYPE note_added WHEN INSERT ON notes;
+CREATE ROUTE added_to_audit EVENT note_added TO hook;

@@ -167,8 +167,9 @@ pub enum Error {
     ReadOnlySession,
     /// A purge cut off this held view before it could publish its answer.
     AuthoritativeErasure,
-    /// Erasure cannot be staged in an explicit transaction.
-    PurgeRequiresStandaloneExecution,
+    /// PURGE and DROP SINK run only as a statement of their own, never inside an explicit
+    /// transaction or a trigger's save.
+    RequiresStandaloneExecution { statement: &'static str },
     /// Only SELECT statements can be opened as cursors.
     CursorInvalidStatement,
     /// A bounded read would exceed this declared limit; the session stays usable.
@@ -586,9 +587,10 @@ impl fmt::Display for Error {
             Error::AuthoritativeErasure => {
                 f.write_str("authoritative erasure invalidated this read; run it again")
             }
-            Error::PurgeRequiresStandaloneExecution => {
-                f.write_str("PURGE must run as a standalone statement: commit or roll back the transaction and run it alone")
-            }
+            Error::RequiresStandaloneExecution { statement } => write!(
+                f,
+                "{statement} must run as a standalone statement: commit or roll back the transaction and run it alone"
+            ),
             Error::ReadOnlySession => f.write_str(
                 "this statement writes and this session only reads: run it on a store opened for \
                  writing",

@@ -363,6 +363,9 @@ pub(crate) struct Staged {
     pub(crate) memory_limit: Option<Ceiling>,
     /// The higher disk limit a `SET DISK_LIMIT` raises to, in force for its own commit.
     pub(crate) raise: Option<Ceiling>,
+    /// Set only for a statement run alone with delivery held, the one place a statement that
+    /// [`crate::sql::Plan::runs_alone`] names may run.
+    pub(crate) alone: bool,
 }
 
 /// One declaration a transaction ran. It is kept so that a commit another commit overtook can

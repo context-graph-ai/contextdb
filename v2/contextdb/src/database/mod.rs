@@ -781,12 +781,14 @@ impl<A> Database<A> {
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
-                let purge = matches!(plan, Plan::Purge(_));
-                if purge && open.deliveries.in_sink_call() {
-                    let operation = "PURGE inside a sink".into();
+                let alone = plan.runs_alone();
+                if let Some(statement) = alone
+                    && open.deliveries.in_sink_call()
+                {
+                    let operation = format!("{statement} inside a sink");
                     return Err(Error::CallbackReentry { operation });
                 }
-                let _delivery = purge.then(|| locked(&open.deliveries.active));
+                let _delivery = alone.map(|_| locked(&open.deliveries.active));
                 let reader = &self.inner.reader;
                 let held = open.take_writing_turn_and_delete_old_events_if(&|| {
                     open.statement_still_valid(&plan, reader)
@@ -794,6 +796,7 @@ impl<A> Database<A> {
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
+                staged.alone(alone.is_some());
                 let quota = &staged.quota;
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
@@ -832,6 +835,14 @@ impl<A> Database<A> {
                 };
                 let quota = staged.quota.clone();
                 staged.commit(crate::commit::CommitKind::User)?;
+                if let Plan::DropNamed {
+                    kind: crate::types::Kind::Sink,
+                    name,
+                    ..
+                } = &plan
+                {
+                    open.deliveries.forget(name);
+                }
                 Ok(result.measured(&quota, &self.inner.reader))
             } else {
                 // A statement that stages nothing has nothing to commit. A read is checked

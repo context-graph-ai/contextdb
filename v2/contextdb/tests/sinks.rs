@@ -536,14 +536,15 @@ fn open_audited(folder: &std::path::Path, code: bool) -> Database {
     open_with(folder, options).expect("open the audited store")
 }
 
-/// At a full disk limit, where any write first deletes the oldest saved events, three writes are
+/// At a full disk limit, where any write first deletes the oldest saved events, five writes are
 /// refused before anything is deleted. A function replaced by one that reads a row its route
-/// does not supply, or a column its table lacks, is refused at once. Opened without Rust code, a delivery whose function
-/// writes a table with a Rust trigger is refused with `CallbackMissing`, and the sink still owes
-/// it: the saved events, the waiting count and the sink's failure fields are as they were. With
-/// the code back and the limit raised, it is delivered.
+/// does not supply, or a column its table lacks, is refused at once, and so is a DROP of the
+/// sink or the event type a route still uses. Opened without Rust code, a delivery whose
+/// function writes a table with a Rust trigger is refused with `CallbackMissing`, and the sink
+/// still owes it: the saved events, the waiting count and the sink's failure fields are as they
+/// were. With the code back and the limit raised, it is delivered.
 #[test]
-fn at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event() {
+fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event() {
     let folder = folder("full-disk-refusals");
     let db = open_audited(&folder, true);
     for sql in [
@@ -600,6 +601,14 @@ fn at_a_full_disk_a_refused_replacement_or_missing_code_deletes_no_saved_event()
         saved,
         "the unknown column deleted nothing"
     );
+    for drop in ["DROP SINK recorder", "DROP EVENT TYPE job_made"] {
+        let refused = refusal(&db, drop);
+        assert!(
+            matches!(&refused, Error::SchemaInvalid { reason } if reason.ends_with("drop the route first")),
+            "{drop}: {refused:?}"
+        );
+        assert_eq!(saved_events(&db), saved, "{drop} deleted nothing");
+    }
     close(db);
     let db = open_audited(&folder, false);
     let missing = db.run_maintenance_cycle();
@@ -950,4 +959,157 @@ fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
     clock.action.lock().unwrap().take();
     let db = Arc::into_inner(db).expect("the only handle");
     close(db);
+}
+
+/// A sink is dropped only once no route sends to it, and then wholly: `SHOW SINKS` no longer
+/// lists it, a `schema.drop` event is saved, its place and pending deliveries leave the store,
+/// which verifies, and its connected code is called no more and is not connected to a sink
+/// declared again under the name. That sink starts after the drop, with no attempt, failure or
+/// pending delivery left over.
+#[test]
+fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
+    let folder = folder("dropped-sink");
+    let db = open(&folder);
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE a EVENT made TO out",
+        "CREATE ROUTE z EVENT made TO out",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        run(&db, sql);
+    }
+    // Code that asks for every delivery again leaves the sink owing them, some as pending.
+    let calls = Arc::new(Mutex::new(0));
+    let refusing = |db: &Database| {
+        let counted = calls.clone();
+        let code = db.connect_sink("out", None, move |_| {
+            *counted.lock().unwrap() += 1;
+            Err(contextdb::SinkError::Transient("later".into()))
+        });
+        code.expect("connect code that asks again")
+    };
+    let code = refusing(&db);
+    db.run_maintenance_cycle().unwrap();
+    drop(code);
+    close(db);
+    assert!(!raw::pending_deliveries(&folder).is_empty());
+    let db = open(&folder);
+    let code = refusing(&db);
+    let refused = refusal(&db, "DROP SINK out");
+    assert!(
+        matches!(&refused, Error::SchemaInvalid { reason } if reason.contains("route 'a'")),
+        "{refused:?}"
+    );
+    let dropped = listed(&db, "schema.drop");
+    for sql in ["DROP ROUTE a", "DROP ROUTE z", "DROP SINK out"] {
+        run(&db, sql);
+    }
+    assert_eq!(listed(&db, "schema.drop"), dropped + 3);
+    let names = shown(&db, "SHOW SINKS");
+    assert!(
+        names.iter().all(|row| row["name"] != text("out")),
+        "{names:?}"
+    );
+    let called = *calls.lock().unwrap();
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        called,
+        "the dropped sink's code is not called"
+    );
+    drop(db.verify().expect("a store with a dropped sink is sound"));
+    run(&db, "CREATE SINK out TYPE callback");
+    let connected = &sink_row(&db, "out")["connected"];
+    assert_eq!(
+        connected,
+        &Value::Bool(false),
+        "the old code went with the drop"
+    );
+    run(&db, "DROP SINK out");
+    code.disconnect();
+    close(db);
+    let records = raw::vector_records(&folder);
+    let sinks = records.keys().filter(|key| key.first() == Some(&14));
+    assert_eq!(sinks.count(), 0, "no place or pending delivery is left");
+    let db = open(&folder);
+    for sql in [
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE a EVENT made TO out",
+        "INSERT INTO t VALUES (3)",
+    ] {
+        run(&db, sql);
+    }
+    let next = connect(&db, "out");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(
+        ids(&next.events),
+        [3],
+        "only what was saved after it was declared again"
+    );
+    let shown = sink_row(&db, "out");
+    assert_eq!(
+        (
+            &shown["waiting"],
+            &shown["attempts"],
+            &shown["last_failure"]
+        ),
+        (&Value::Int64(0), &Value::Int64(0), &Value::Null)
+    );
+    drop(next);
+    close(db);
+}
+
+/// DROP SINK runs only as a statement of its own. Inside a transaction it is refused as PURGE
+/// is, and inside a sink's code, whose pass it would wait for, with `CallbackReentry`; the sink
+/// stays until it is dropped alone.
+#[test]
+fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
+    let folder = folder("drop-sink-alone");
+    let db = Arc::new(open(&folder));
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE SINK spare TYPE callback",
+        "CREATE ROUTE to_out EVENT made TO out",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        run(&*db, sql);
+    }
+    let tx = db.transaction().unwrap();
+    let refused = refusal(&tx, "DROP SINK spare");
+    assert!(
+        matches!(
+            refused,
+            Error::RequiresStandaloneExecution {
+                statement: "DROP SINK"
+            }
+        ),
+        "{refused:?}"
+    );
+    drop(tx);
+    let inside = Arc::new(Mutex::new(None));
+    let (into, handle) = (inside.clone(), Arc::downgrade(&db));
+    let code = db.connect_sink("out", None, move |_| {
+        let db = handle.upgrade().expect("the store is open");
+        *into.lock().unwrap() = db.execute("DROP SINK spare", &params! {}).err();
+        Ok(())
+    });
+    let code = code.expect("connect code that drops a sink");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    let refused = inside.lock().unwrap().take();
+    assert!(
+        matches!(&refused, Some(Error::CallbackReentry { operation }) if operation == "DROP SINK inside a sink"),
+        "{refused:?}"
+    );
+    assert!(
+        shown(&*db, "SHOW SINKS")
+            .iter()
+            .any(|row| row["name"] == text("spare"))
+    );
+    run(&*db, "DROP SINK spare");
+    code.disconnect();
+    close(Arc::into_inner(db).expect("the only handle"));
 }

@@ -96,6 +96,15 @@ impl Deliveries {
         }
     }
 
+    /// Forgets a dropped sink: its connected code, whatever connection it was, and its counters.
+    /// A pass or readiness check that began before sees the sinks moved.
+    pub(crate) fn forget(&self, name: &str) {
+        locked(&self.callbacks).remove(name);
+        locked(&self.counters).remove(name);
+        self.passes_and_seeks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn connected(&self, name: &str) -> bool {
         locked(&self.callbacks).contains_key(name)
     }

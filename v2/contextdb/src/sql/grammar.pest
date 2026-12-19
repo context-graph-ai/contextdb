@@ -26,7 +26,7 @@ stmt = _{
     | select_stmt
     | create_trigger_stmt | create_event_type_stmt | create_sink_stmt | create_route_stmt
     | create_schedule_stmt | drop_trigger_stmt | drop_route_stmt | drop_schedule_stmt
-    | create_function_stmt | drop_function_stmt
+    | create_function_stmt | drop_function_stmt | drop_sink_stmt | drop_event_type_stmt
     | !with_word ~ later
 }
 
@@ -430,6 +430,8 @@ sink_function = { ^"FUNCTION" ~ identifier }
 create_route_stmt = { ^"CREATE" ~ ^"ROUTE" ~ identifier ~ ^"EVENT" ~ identifier ~ ^"TO" ~ identifier ~ route_where_clause? }
 route_where_clause = { ^"WHERE" ~ identifier ~ ^"IN" ~ labels }
 drop_route_stmt = { ^"DROP" ~ ^"ROUTE" ~ if_exists? ~ identifier }
+drop_sink_stmt = { ^"DROP" ~ ^"SINK" ~ if_exists? ~ identifier }
+drop_event_type_stmt = { ^"DROP" ~ ^"EVENT" ~ ^"TYPE" ~ if_exists? ~ identifier }
 // With no TX the schedule saves a `schedule.due` tick in whole seconds; TX runs the Rust code
 // named. Either takes `<n> SECONDS` or a quoted duration.
 create_schedule_stmt = {

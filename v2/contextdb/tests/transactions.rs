@@ -339,7 +339,13 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
     // Erasure never stages in somebody else's transaction, including an empty selection.
     for sql in ["PURGE FROM t WHERE id = 1", "PURGE FROM t WHERE id = 99"] {
         let error = support::refusal(&tx, sql);
-        assert_eq!(format!("{error:?}"), "PurgeRequiresStandaloneExecution");
+        assert!(
+            matches!(
+                error,
+                Error::RequiresStandaloneExecution { statement: "PURGE" }
+            ),
+            "{error:?}"
+        );
         let words = "PURGE must run as a standalone statement: commit or roll back the transaction and run it alone";
         assert_eq!(error.to_string(), words);
         support::assert_rows_are(&tx, 1..=2);

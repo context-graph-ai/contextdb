@@ -1332,6 +1332,9 @@ pub(crate) fn declare(
                 next.schedules.remove(name);
                 changes.put_schedule(name, None)?;
             }
+            if *kind == Kind::Sink {
+                changes.remove_sink_place(name)?;
+            }
             changes.delete_schema(&kind.key(name))?;
             return Ok(next.into());
         }

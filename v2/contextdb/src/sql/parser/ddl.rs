@@ -626,6 +626,8 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
                     Rule::drop_trigger_stmt => Kind::Trigger,
                     Rule::drop_route_stmt => Kind::Route,
                     Rule::drop_function_stmt => Kind::Function,
+                    Rule::drop_sink_stmt => Kind::Sink,
+                    Rule::drop_event_type_stmt => Kind::EventType,
                     _ => Kind::Schedule,
                 },
             });

@@ -9,7 +9,7 @@ use crate::sql::ast::NamedDeclaration;
 use crate::types::{Error, EventSource, EventTypeDecl, Kind, Result, ScheduleKind};
 
 /// Refuses a missing function or schedule required by a named declaration,
-/// or a DROP that would leave a trigger, sink or event type without its target.
+/// or a DROP that would leave a trigger, sink, event type or route without its target.
 /// Reads only the catalog supplied by the caller.
 pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
     use NamedDeclaration::*;
@@ -33,6 +33,14 @@ pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
                 }
                 (Kind::Schedule, EventType(d)) if d.source.schedule() == Some(name) => Some(format!(
                     "schedule '{name}' is used by event type '{}'; replace the event type first",
+                    d.name
+                )),
+                (Kind::Sink, Route(d)) if d.sink == *name => Some(format!(
+                    "sink '{name}' is the target of route '{}'; drop the route first",
+                    d.name
+                )),
+                (Kind::EventType, Route(d)) if d.event_type == *name => Some(format!(
+                    "event type '{name}' is used by route '{}'; drop the route first",
                     d.name
                 )),
                 _ => None,

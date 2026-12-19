@@ -70,6 +70,7 @@ impl Open {
             reader: query::Reader::admin(),
             memory_limit: None,
             raise: None,
+            alone: false,
         })
     }
 
@@ -158,8 +159,10 @@ impl Open {
         reader: &query::Reader,
         counted: &query::Work<'_>,
     ) -> Result<QueryResult> {
-        if matches!(plan, Plan::Purge(_)) {
-            return Err(Error::PurgeRequiresStandaloneExecution);
+        if let Some(statement) = plan.runs_alone()
+            && !staged.alone
+        {
+            return Err(Error::RequiresStandaloneExecution { statement });
         }
         let (text, mut parsing) = parsed;
         let parse_bytes = parsing.bytes();

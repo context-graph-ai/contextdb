@@ -133,6 +133,19 @@ impl Statement {
         }
     }
 
+    /// The statement's name when it must run alone, holding delivery so that no delivery pass
+    /// runs beside it: never inside a transaction, a trigger's save or a sink's code.
+    pub(crate) fn runs_alone(&self) -> Option<&'static str> {
+        match self {
+            Statement::Purge(_) => Some("PURGE"),
+            Statement::DropNamed {
+                kind: crate::types::Kind::Sink,
+                ..
+            } => Some("DROP SINK"),
+            _ => None,
+        }
+    }
+
     /// The statement's name when only a handle that declared no narrowing may run it: what it
     /// declares, sets or reads holds for every Context, label and principal at once.
     pub(crate) fn admin_only(&self) -> Option<&'static str> {

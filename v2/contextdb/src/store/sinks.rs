@@ -312,6 +312,15 @@ impl ChangeSet {
         self.put_sink_position(sink, &position)
     }
 
+    /// Removes the sink's place in the log and every pending delivery of it, so a sink declared
+    /// again under the name starts with neither.
+    pub(crate) fn remove_sink_place(&mut self, sink: &str) -> Result<()> {
+        self.remove_pending_of(sink)?;
+        let key = position_key(sink);
+        let bytes = self.counted(&key, 0)?;
+        self.stage_record(key, None, bytes)
+    }
+
     /// Removes every pending delivery of the sink.
     pub(crate) fn remove_pending_of(&mut self, sink: &str) -> Result<()> {
         let mut held = self.reserved.split(0);

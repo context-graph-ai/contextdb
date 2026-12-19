@@ -162,6 +162,11 @@ impl<'a> Held<'a> {
 }
 
 impl Stage<'_> {
+    /// Marks the work as a statement run alone with delivery held.
+    pub(crate) fn alone(&mut self, alone: bool) {
+        self.1.alone = alone;
+    }
+
     /// The work let go and begun again, under the same turn.
     pub(crate) fn again(&mut self) -> Result<()> {
         self.1 = self.0.0.begin()?;
