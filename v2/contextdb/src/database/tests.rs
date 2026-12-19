@@ -414,3 +414,42 @@ fn a_declaration_whose_answer_is_refused_keeps_nothing() {
     assert!(staged.kind == Staging::Empty && std::sync::Arc::ptr_eq(&staged.catalog, &before));
     assert!(staged.declared.is_empty());
 }
+
+/// A seek moves the sink it was asked about. When that sink is dropped and one is declared
+/// again under its name before the seek holds delivery, the seek is refused and the new sink's
+/// place stays where it starts; a seek asked for afterwards moves the new sink.
+#[test]
+fn a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused() {
+    let folder = crate::vector::tests::fresh("seek-redeclared");
+    let db = Database::open(&folder).expect("open a fresh store");
+    let run = |sql| drop(db.execute(sql, &HashMap::new()).expect(sql));
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE a EVENT made TO out",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        run(sql);
+    }
+    let open = db.opened().expect("open");
+    let asked = super::events::asked_sink(open, "out").expect("asked");
+    for sql in [
+        "DROP ROUTE a",
+        "DROP SINK out",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE b EVENT made TO out",
+    ] {
+        run(sql);
+    }
+    let seek = super::events::seek_declared(open, "out", asked.as_ref(), None);
+    assert!(
+        matches!(&seek, Err(Error::SinkNotDeclared { sink_name }) if sink_name == "out"),
+        "{seek:?}"
+    );
+    assert_eq!(db.sink_metrics("out").expect("metrics").queued, 0);
+    db.seek_sink("out", None)
+        .expect("the new sink is sent back");
+    assert_eq!(db.sink_metrics("out").expect("metrics").queued, 2);
+    db.close().expect("close");
+}

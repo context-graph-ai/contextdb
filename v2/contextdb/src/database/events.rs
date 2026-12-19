@@ -4,6 +4,8 @@
 use super::Database;
 use crate::commit::CommitKind::Bookkeeping;
 use crate::events::{CASCADE_DEPTH_CAP, Deliveries, retained};
+use crate::memory::Owned;
+use crate::schema::Named;
 use crate::store::{AUDIT, LAST_AUDIT, Read, SinkPosition, View};
 use crate::system::locked;
 use crate::types::event::EventId;
@@ -106,39 +108,8 @@ impl Database {
             let operation = "seek_sink inside a sink".into();
             return Err(Error::CallbackReentry { operation });
         }
-        // The sink as declared when the seek is asked for. Compared only with delivery and the
-        // writer's turn held, so a sink a DROP SINK removed meanwhile is refused, even when one
-        // was declared again under its name, and no place is made or moved.
-        let key = (Kind::Sink, sink.to_owned());
-        let asked = open.newest()?.1.named.get(&key).map(Arc::downgrade);
-        let _pass = locked(&open.deliveries.active);
-        let mut staged = open.turn()?.begin()?;
-        staged.catalog.require_sink(sink)?;
-        let current = staged.catalog.named.get(&key).map(Arc::as_ptr);
-        if asked.as_ref().map(Weak::as_ptr) != current {
-            return Err(Error::SinkNotDeclared {
-                sink_name: sink.into(),
-            });
-        }
-        let changes = &mut *staged.work().changes;
-        let base = changes.base().clone();
-        let next = start_at(&base, to)?;
-        let waiting = base.deliveries_from(sink, next)?;
-        let mut position = changes
-            .staged_position(sink)?
-            .unwrap_or(SinkPosition::new(next));
-        (position.next, position.waiting, position.missed_before) = (next, waiting, None);
-        changes.remove_pending_of(sink)?;
-        changes.put_sink_position(sink, &position)?;
-        staged.commit(Bookkeeping)?;
-        // The next pass scans from the new place. A sink with no counters has no scan to reset.
-        if let Some(counters) = locked(&open.deliveries.counters).get_mut(sink) {
-            counters.scan = None;
-        }
-        let moved = &open.deliveries.passes_and_seeks;
-        moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        open.signal.wake();
-        Ok(())
+        let asked = asked_sink(open, sink)?;
+        seek_declared(open, sink, asked.as_ref(), to)
     }
 
     /// The newest 1,024 firings, oldest first, whatever their age. A refused write's firings
@@ -205,4 +176,49 @@ fn audit(
         Ok(true)
     })?;
     Ok(crate::Owned::charged(answer, held))
+}
+
+/// The sink's declaration in force as a seek is asked for: the sink the seek is to move.
+pub(super) fn asked_sink(open: &super::Open, sink: &str) -> Result<Option<Weak<Owned<Named>>>> {
+    let key = (Kind::Sink, sink.to_owned());
+    Ok(open.newest()?.1.named.get(&key).map(Arc::downgrade))
+}
+
+/// Moves the place of the sink declared as `asked` to `to`, with delivery and the writer's turn
+/// held. A sink a DROP SINK removed while this waited is refused, even when one was declared
+/// again under its name, and no place is made or moved.
+pub(super) fn seek_declared(
+    open: &super::Open,
+    sink: &str,
+    asked: Option<&Weak<Owned<Named>>>,
+    to: Option<EventId>,
+) -> Result<()> {
+    let _pass = locked(&open.deliveries.active);
+    let mut staged = open.turn()?.begin()?;
+    staged.catalog.require_sink(sink)?;
+    let current = staged.catalog.named.get(&(Kind::Sink, sink.to_owned()));
+    if asked.map(Weak::as_ptr) != current.map(Arc::as_ptr) {
+        return Err(Error::SinkNotDeclared {
+            sink_name: sink.into(),
+        });
+    }
+    let changes = &mut *staged.work().changes;
+    let base = changes.base().clone();
+    let next = start_at(&base, to)?;
+    let waiting = base.deliveries_from(sink, next)?;
+    let mut position = changes
+        .staged_position(sink)?
+        .unwrap_or(SinkPosition::new(next));
+    (position.next, position.waiting, position.missed_before) = (next, waiting, None);
+    changes.remove_pending_of(sink)?;
+    changes.put_sink_position(sink, &position)?;
+    staged.commit(Bookkeeping)?;
+    // The next pass scans from the new place. A sink with no counters has no scan to reset.
+    if let Some(counters) = locked(&open.deliveries.counters).get_mut(sink) {
+        counters.scan = None;
+    }
+    let moved = &open.deliveries.passes_and_seeks;
+    moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    open.signal.wake();
+    Ok(())
 }
