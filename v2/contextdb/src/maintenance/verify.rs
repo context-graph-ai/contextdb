@@ -388,12 +388,17 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// A sink's place, met before its pending deliveries: each of those comes before the next
-    /// event and names a kept event that routes to the sink by its route.
+    /// A sink's place, met before its pending deliveries: the sink is declared, and each of its
+    /// pending deliveries comes before the next event and names a kept event that routes to the
+    /// sink by its route.
     fn sink(&mut self, record: SinkRecord<'_>) -> Result<()> {
         let view = self.view;
         match record {
             SinkRecord::Position(sink, position) => {
+                if self.catalog.require_sink(sink).is_err() {
+                    let damage = format!("a place is kept for sink {sink}, which is not declared");
+                    return Err(view.damaged(&damage));
+                }
                 self.held.grow((sink.len() + 64) as u64)?;
                 let met = (position.next, position.waiting, 0);
                 self.sinks.insert(sink.to_owned(), met);

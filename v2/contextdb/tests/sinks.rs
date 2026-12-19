@@ -4,7 +4,7 @@
 //! and sees where each one is with `SHOW SINKS`, and an erased row leaves no payload behind.
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use contextdb::event::EventId;
 use contextdb::{Database, Error, SinkConnection, SinkEvent, Value, params};
@@ -809,24 +809,34 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
     );
 }
 
-/// The store's clock, which runs `action` the first time it is read after `armed` is set. A
-/// pass reads it under the writer's turn after choosing a delivery, once a sink's code has
-/// answered.
+/// The store's clock, which runs `action` at the `n`-th read after `arm_at(n)`. A pass reads
+/// it under the writer's turn after choosing a delivery, once a sink's code has answered. A
+/// statement reads it first to time itself and then, with every lock it takes held, to stamp
+/// what it declares.
 #[derive(Default)]
 struct Hooked {
-    armed: std::sync::atomic::AtomicBool,
+    reads_left: std::sync::atomic::AtomicU64,
     action: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl Hooked {
     fn arm(&self) {
-        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.arm_at(1);
+    }
+
+    fn arm_at(&self, n: u64) {
+        self.reads_left
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl contextdb::Clock for Hooked {
     fn now(&self) -> std::time::SystemTime {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        let left = self
+            .reads_left
+            .fetch_update(ordering, ordering, |n| n.checked_sub(1));
+        if left == Ok(1)
             && let Some(action) = self.action.lock().unwrap().as_mut()
         {
             action();
@@ -1111,5 +1121,168 @@ fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
     );
     run(&*db, "DROP SINK spare");
     code.disconnect();
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// A store whose sink `out` is owed two rows by route `a`, opened with `clock`.
+fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Hooked>) -> Arc<Database> {
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.clock = Some(clock.clone());
+    let db = Arc::new(open_with(folder, options).expect("open"));
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE a EVENT made TO out",
+        "INSERT INTO t VALUES (1), (2)",
+    ] {
+        run(&*db, sql);
+    }
+    db
+}
+
+/// A seek of a sink begun while a DROP SINK of it holds delivery waits for the drop and is then
+/// refused, so no place is made for the dropped sink. The store verifies, and a sink declared
+/// again under the name can be sent back like any other.
+#[test]
+fn a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place() {
+    let folder = folder("seek-during-drop");
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
+    run(&*db, "DROP ROUTE a");
+    // The drop, holding delivery and the writer's turn, waits until the seek is about to begin.
+    let ((held, holding), (seeking, seek_begins)) = (mpsc::channel(), mpsc::channel());
+    let wait = move || {
+        held.send(()).unwrap();
+        seek_begins.recv().unwrap();
+    };
+    *clock.action.lock().unwrap() = Some(Box::new(wait));
+    clock.arm_at(2);
+    let seek = std::thread::scope(|scope| {
+        let dropping = scope.spawn(|| run(&*db, "DROP SINK out"));
+        holding.recv().unwrap();
+        seeking.send(()).unwrap();
+        let seek = db.seek_sink("out", None);
+        dropping.join().unwrap();
+        seek
+    });
+    assert!(
+        matches!(&seek, Err(Error::SinkNotDeclared { sink_name }) if sink_name == "out"),
+        "{seek:?}"
+    );
+    drop(db.verify().expect("no place is kept for the dropped sink"));
+    run(&*db, "CREATE SINK out TYPE callback");
+    db.seek_sink("out", None)
+        .expect("the sink declared again is sent back");
+    drop(db.verify().expect("its place is sound"));
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// Code connected while a DROP SINK of its sink holds delivery and the writer's turn is
+/// connected to the declaration being dropped, and the drop disconnects it. A sink declared
+/// again under the name starts with no code, and the code connected to it then stays.
+#[test]
+fn code_connected_during_a_drop_sink_goes_with_it() {
+    let folder = folder("connect-during-drop");
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
+    run(&*db, "DROP ROUTE a");
+    let during = Arc::new(Mutex::new(None));
+    let (handle, into) = (Arc::downgrade(&db), during.clone());
+    let connect_during = move || {
+        let db = handle.upgrade().expect("the store is open");
+        *into.lock().unwrap() = Some(db.connect_sink("out", None, |_| Ok(())));
+    };
+    *clock.action.lock().unwrap() = Some(Box::new(connect_during));
+    clock.arm_at(2);
+    run(&*db, "DROP SINK out");
+    let during = during
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the code was connected");
+    let during = during.expect("the sink was still declared");
+    run(&*db, "CREATE SINK out TYPE callback");
+    assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(false));
+    let next = connect(&db, "out");
+    assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(true));
+    during.disconnect();
+    let connected = &sink_row(&db, "out")["connected"];
+    assert_eq!(
+        connected,
+        &Value::Bool(true),
+        "the old connection takes nothing away"
+    );
+    drop(next);
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// Disconnects its connection when it is let go.
+struct DisconnectOnDrop(Option<SinkConnection>);
+
+impl Drop for DisconnectOnDrop {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            connection.disconnect();
+        }
+    }
+}
+
+/// A DROP SINK whose code holds something that disconnects another sink's code when it is let
+/// go returns, and that other code is disconnected.
+#[test]
+fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
+    let folder = folder("drop-sink-releases-code");
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
+    run(&*db, "CREATE SINK spare TYPE callback");
+    let spare = db.connect_sink("spare", None, |_| Ok(())).unwrap();
+    let held = DisconnectOnDrop(Some(spare));
+    let code = db.connect_sink("out", None, move |_| {
+        let _held = &held;
+        Ok(())
+    });
+    let code = code.expect("connect code that holds the other connection");
+    run(&*db, "DROP ROUTE a");
+    run(&*db, "DROP SINK out");
+    assert_eq!(sink_row(&db, "spare")["connected"], Value::Bool(false));
+    code.disconnect();
+    close(Arc::into_inner(db).expect("the only handle"));
+}
+
+/// A place kept in the store for a sink that is not declared is damage to `verify`.
+#[test]
+fn a_place_kept_for_a_sink_not_declared_is_damage() {
+    let folder = folder("place-without-sink");
+    let clock = Arc::new(Hooked::default());
+    close(Arc::into_inner(store_with_one_sink(&folder, &clock)).expect("the only handle"));
+    raw::copy_sink_place(&folder, "out", "ghost");
+    let db = open(&folder);
+    let damage = db.verify().map(drop);
+    assert!(
+        matches!(&damage, Err(error) if error.to_string().contains("sink ghost, which is not declared")),
+        "{damage:?}"
+    );
+    close(db);
+}
+
+/// A transaction that drops an event type no route uses is refused at its commit when another
+/// write has since routed that event type, and the route stays.
+#[test]
+fn a_dropped_event_type_another_write_routed_since_is_refused_at_commit() {
+    let folder = folder("drop-event-type-overtaken");
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
+    run(&*db, "DROP ROUTE a");
+    let tx = db.transaction().unwrap();
+    tx.execute("DROP EVENT TYPE made", &params! {}).unwrap();
+    run(&*db, "CREATE ROUTE b EVENT made TO out");
+    let refused = tx.commit().map(drop);
+    assert!(
+        matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
+        "{refused:?}"
+    );
+    let routes = rows(&*db, "SHOW EVENTS WHERE type = 'schema.create' LIMIT 100");
+    assert!(!routes.is_empty());
     close(Arc::into_inner(db).expect("the only handle"));
 }

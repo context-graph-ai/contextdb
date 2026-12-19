@@ -766,6 +766,8 @@ impl<A> Database<A> {
         let open = self.opened()?;
         let generation = open.cancelled.load(Relaxed);
         let mut seen = None;
+        // The code a DROP SINK disconnects, let go once no lock is held.
+        let mut released = None;
         let attempt = || {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
             if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
@@ -797,6 +799,18 @@ impl<A> Database<A> {
                 let through = through || plan.effect() == Effect::Declares;
                 let mut staged = held.stage(through, &self.inner.reader)?;
                 staged.alone(alone.is_some());
+                let dropped_sink = match &plan {
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Sink,
+                        name,
+                        ..
+                    } => staged
+                        .catalog
+                        .named
+                        .get(&(crate::types::Kind::Sink, name.clone())),
+                    _ => None,
+                }
+                .map(Arc::downgrade);
                 let quota = &staged.quota;
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
@@ -835,13 +849,8 @@ impl<A> Database<A> {
                 };
                 let quota = staged.quota.clone();
                 staged.commit(crate::commit::CommitKind::User)?;
-                if let Plan::DropNamed {
-                    kind: crate::types::Kind::Sink,
-                    name,
-                    ..
-                } = &plan
-                {
-                    open.deliveries.forget(name);
+                if let (Some(dropped), Plan::DropNamed { name, .. }) = (dropped_sink, &plan) {
+                    released = open.deliveries.forget(name, &dropped);
                 }
                 Ok(result.measured(&quota, &self.inner.reader))
             } else {
@@ -861,6 +870,7 @@ impl<A> Database<A> {
             }
         };
         let result = open.observed(sql, attempt);
+        drop(released);
         query::handed(result, seen.as_ref())
     }
 

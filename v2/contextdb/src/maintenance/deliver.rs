@@ -18,7 +18,7 @@ use crate::commit::{Open, Refusal};
 use crate::events::ConnectedSink;
 use crate::memory::{Lease, Owned};
 use crate::query::{Reader, Visible};
-use crate::schema::{Catalog, Function, RowRead};
+use crate::schema::{Catalog, Function, Named, RowRead};
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{
     ChangeSet, DeliveryFailure, PendingDelivery, PendingId, PendingState, Read as _, SinkPosition,
@@ -36,9 +36,6 @@ use std::sync::{Arc, Weak};
 
 /// The most host calls and SQL attempts one pass makes.
 const PASS_CALLS: usize = 256;
-
-/// A catalog entry: a declaration and the version it was declared at.
-type Named = (NamedDeclaration, u64);
 
 /// Work confirmed by a delivery pass and work left for the next cycle.
 pub(crate) struct DeliveryPass {

@@ -147,15 +147,23 @@ pub(crate) fn check_statement_dependencies(
 
 /// Checks the final bindings affected by this declaration, including routes
 /// through a replaced sink or function. A schedule supplies no row.
-/// A declaration removed again in the same transaction needs no check.
+/// A declaration removed again in the same transaction needs no check. A name a DROP removed
+/// and nothing declared again is used by no declaration left.
 pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
-    let Plan::DeclareNamed(decl, _) = declared else {
-        return Ok(());
-    };
-    let (kind, name) = decl.identity();
-    match catalog.named_entry(&(kind, name.to_owned())) {
-        Some((current, _)) => check_pairing(current, catalog, None),
-        None => Ok(()),
+    match declared {
+        Plan::DeclareNamed(decl, _) => {
+            let (kind, name) = decl.identity();
+            match catalog.named_entry(&(kind, name.to_owned())) {
+                Some((current, _)) => check_pairing(current, catalog, None),
+                None => Ok(()),
+            }
+        }
+        Plan::DropNamed { kind, name, .. }
+            if catalog.named_entry(&(*kind, name.clone())).is_none() =>
+        {
+            check_dependencies(declared, catalog)
+        }
+        _ => Ok(()),
     }
 }
 

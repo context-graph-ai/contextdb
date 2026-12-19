@@ -28,8 +28,8 @@ impl<A> Database<A> {
         F: Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync + 'static,
     {
         let open = self.opened()?;
-        let (_, catalog) = open.newest()?;
-        let given = (&*catalog, &open.quota);
+        let newest = || Ok(open.newest()?.1);
+        let given = (&newest as &dyn Fn() -> Result<Arc<_>>, &open.quota);
         let generation =
             (open.deliveries).register(given, name, &self.inner.reader, principal, deliver)?;
         open.signal.wake();
@@ -106,14 +106,12 @@ impl Database {
             let operation = "seek_sink inside a sink".into();
             return Err(Error::CallbackReentry { operation });
         }
-        let (view, catalog) = open.newest()?;
-        catalog.require_sink(sink)?;
-        start_at(&view, to)?;
-        drop(view);
         let _pass = locked(&open.deliveries.active);
         let mut staged = open.turn()?.begin()?;
+        // Looked up only with delivery and the writer's turn held, so a sink a DROP SINK removed
+        // meanwhile is refused, and no place is made for it.
+        staged.catalog.require_sink(sink)?;
         let changes = &mut *staged.work().changes;
-        // A write may have removed events since the first look.
         let base = changes.base().clone();
         let next = start_at(&base, to)?;
         let waiting = base.deliveries_from(sink, next)?;

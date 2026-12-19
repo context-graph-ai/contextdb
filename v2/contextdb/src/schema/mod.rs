@@ -399,7 +399,7 @@ pub(crate) fn field_key(field: &serde_json::Value) -> Option<Value> {
 const TABLE_NODE: u64 = memory::node::<(String, Arc<Owned<Table>>)>();
 const SCHEDULE_NODE: u64 = memory::node::<(String, u64)>();
 /// A declaration kept under a name, with what it is charged.
-type Named = (NamedDeclaration, u64);
+pub(crate) type Named = (NamedDeclaration, u64);
 
 const NAMED_NODE: u64 = memory::node::<((Kind, String), Arc<Owned<Named>>)>();
 const FUNCTION_NODE: u64 = memory::node::<(String, Arc<Owned<Function>>)>();

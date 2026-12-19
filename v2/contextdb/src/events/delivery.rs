@@ -2,10 +2,14 @@
 //! What a sink is owed is in the store: `store/sinks.rs` keeps its place in the log and its
 //! pending deliveries, and `maintenance/deliver.rs` hands the events over.
 use super::*;
+use crate::memory::Owned;
 use crate::query::Reader;
+use crate::schema::Named;
 use crate::store::{PendingState, Read as _, View};
+use crate::types::Kind;
 use crate::types::event::EventId;
 use crate::types::{Principal, SinkError, SinkEvent};
+use std::sync::Weak;
 
 type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
 
@@ -14,6 +18,9 @@ pub(crate) struct ConnectedSink {
     pub(crate) code: Box<Handler>,
     pub(crate) reader: Reader,
     pub(crate) generation: u64,
+    /// The sink's declaration it connected to. A DROP SINK disconnects only code connected to
+    /// the declaration it dropped, never code connected to one declared again since.
+    declared: Weak<Owned<Named>>,
     _held: Lease,
 }
 
@@ -44,9 +51,12 @@ pub(crate) struct Deliveries {
 impl Deliveries {
     /// Registers host code for a callback sink and returns its generation.
     /// Rejects a function sink or a conflict with the handle's declared principal.
+    ///
+    /// `newest` is read while the registry is held, so a DROP SINK published before the read
+    /// refuses the code, and one published after it finds the code and disconnects it.
     pub(crate) fn register<F>(
         &self,
-        (catalog, quota): (&Catalog, &Quota),
+        (newest, quota): (&dyn Fn() -> Result<Arc<Catalog>>, &Quota),
         name: &str,
         reader: &Reader,
         principal: Option<Principal>,
@@ -55,9 +65,22 @@ impl Deliveries {
     where
         F: Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync + 'static,
     {
-        if catalog.require_sink(name)?.sink_type.function().is_some() {
-            return Err(Error::SinkIsSqlFunction { sink: name.into() });
+        let mut callbacks = locked(&self.callbacks);
+        let catalog = newest()?;
+        let declared = catalog.named.get(&(Kind::Sink, name.to_owned()));
+        let sink_name = || name.to_owned();
+        match declared.map(|entry| &entry.0) {
+            Some(NamedDeclaration::Sink(sink)) if sink.sink_type.function().is_none() => {}
+            Some(NamedDeclaration::Sink(_)) => {
+                return Err(Error::SinkIsSqlFunction { sink: sink_name() });
+            }
+            _ => {
+                return Err(Error::SinkNotDeclared {
+                    sink_name: sink_name(),
+                });
+            }
         }
+        let declared = declared.map_or_else(Weak::new, Arc::downgrade);
         // A handle that declared a principal delivers as it, and may not ask for anyone else.
         // Any principal the sink retains (supplied here or inherited from a scoped handle) is
         // charged to this sink's registration lease.
@@ -78,31 +101,46 @@ impl Deliveries {
             code: Box::new(deliver),
             reader,
             generation,
+            declared,
             _held: held,
         });
-        locked(&self.callbacks).insert(name.into(), entry);
+        let replaced = callbacks.insert(name.into(), entry);
+        // Code replaced is let go with no lock held, since what it holds may run code that
+        // needs one.
+        drop(callbacks);
+        drop(replaced);
         Ok(generation)
     }
 
     /// Disconnects the sink's code if it is still the connection of `generation`; what it is
-    /// owed stays in the store.
+    /// owed stays in the store. The code is let go with no lock held.
     pub(crate) fn disconnect(&self, name: &str, generation: u64) {
         let mut callbacks = locked(&self.callbacks);
-        if callbacks
-            .get(name)
-            .is_some_and(|entry| entry.generation == generation)
-        {
-            callbacks.remove(name);
-        }
+        let current = callbacks.get(name).map(|entry| entry.generation);
+        let removed = (current == Some(generation)).then(|| callbacks.remove(name));
+        drop(callbacks);
+        drop(removed);
     }
 
-    /// Forgets a dropped sink: its connected code, whatever connection it was, and its counters.
-    /// A pass or readiness check that began before sees the sinks moved.
-    pub(crate) fn forget(&self, name: &str) {
-        locked(&self.callbacks).remove(name);
+    /// Forgets a dropped sink: the code connected to the declaration `dropped`, and the sink's
+    /// counters. A pass or readiness check that began before sees the sinks moved. Answers the
+    /// code taken away, for the caller to let go once it holds no lock, since what the code
+    /// holds may run code that needs one.
+    pub(crate) fn forget(
+        &self,
+        name: &str,
+        dropped: &Weak<Owned<Named>>,
+    ) -> Option<Arc<ConnectedSink>> {
+        let mut callbacks = locked(&self.callbacks);
+        let ours = callbacks
+            .get(name)
+            .is_some_and(|entry| entry.declared.ptr_eq(dropped));
+        let removed = ours.then(|| callbacks.remove(name)).flatten();
+        drop(callbacks);
         locked(&self.counters).remove(name);
         self.passes_and_seeks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        removed
     }
 
     pub(crate) fn connected(&self, name: &str) -> bool {
