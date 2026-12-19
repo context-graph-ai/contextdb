@@ -121,6 +121,7 @@ fn calls_stand(expr: &Expr, grouped: bool) -> Result<()> {
 /// `mut`, as `&mut` references. A SELECT inside an expression is a statement of its own.
 macro_rules! inside {
     ($name:ident, $iter:ident $(, $mut:tt)?) => {
+        #[inline]
         pub(crate) fn $name(expr: &$($mut)? Expr) -> impl Iterator<Item = &$($mut)? Expr> {
             let (one, many, order) = match expr {
                 Expr::BinaryOp { left, right, .. } | Expr::Distance { left, right }
