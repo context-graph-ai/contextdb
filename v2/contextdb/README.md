@@ -257,9 +257,10 @@ DROP SCHEDULE [IF EXISTS] name;
   (`PlanError`), where Postgres answers. The same `SELECT` item written twice in `GROUP BY`, `DISTINCT` or `ORDER BY` is one expression.
 - **A whole number and a REAL** are compared by exact value, not as two doubles: a stored
   9007199254740992.0 is not equal to 9007199254740993, which Postgres calls equal. The two differ only
-  past 2^53, and equality stays transitive across `UNION`, `GROUP BY` and `DISTINCT`. Text
-  quoted into a `UUID` or `TIMESTAMP` column is read as one, and any other comparison of unlike
-  types is refused when the statement is read, whatever the table holds.
+  past 2^53, and equality stays transitive across `UNION`, `GROUP BY` and `DISTINCT`.
+  `DISTINCT`, `GROUP BY` and `ORDER BY` compare by type first, with `INTEGER` and `REAL`
+  sharing a numeric type for this comparison. A `UUID` and its text spelling stay distinct
+  there even when `=` or `IN` matches them.
 - **`GRAPH_TABLE(edge_table MATCH (a)-[:TYPE]->{1,n}(b) ... COLUMNS (...))`** is a pattern over a
   table of edges (`source_id`, `target_id`, `edge_type`). With one step and no range it gives a
   row for each matching edge; with a range `{m,n}` it walks along matching edges and reports
@@ -317,7 +318,7 @@ plan error: INSERT ... SELECT is not supported in this version of the library
 | `TIMESTAMP` | milliseconds since the first moment of 1970, UTC; written as ISO 8601 text (`'2026-01-01T00:00:01Z'`) or taken from `NOW()` | `Value::Timestamp` |
 | `TXID` | the number of a transaction (see Transactions); written only as a bound `Value::TxId` | `Value::TxId` |
 | `JSON` | a JSON value, written as quoted text; the value is kept, not the text's spacing | `Value::Json` |
-| `VECTOR(n)` | a vector of exactly `n` finite numbers, each kept as an `f32` (a column declared `SQ8` keeps a rounded vector, see the paragraph on quantization under Vector search), written `[0.1, 0.2, 0.3]`; searched with `<=>` | `Value::Vector` |
+| `VECTOR(n)` | a vector of exactly `n` finite numbers, with `n` from 1 to 65,536, each kept as an `f32` (a column declared `SQ8` keeps a rounded vector, see the paragraph on quantization under Vector search), written `[0.1, 0.2, 0.3]`; searched with `<=>` | `Value::Vector` |
 
 A value must be of its column's type: text into an `INTEGER` column is refused, and so is NULL
 into a `NOT NULL` column, on `INSERT` and on `UPDATE` alike. A whole number is accepted into a
@@ -563,7 +564,8 @@ fourth: conditional update conflict: 1 staged update(s) no longer matched at com
   overtook it.
 - `Transaction::guard_row_conditions(table, key_column, &key, &[(column, value)])` answers
   whether the row `key_column = key` is visible to the handle and holds every value now, and if
-  so makes the commit stand only while it still does. A guard writes nothing.
+  so makes the commit stand only while it still does. Predicate values are coerced to their
+  columns' types, with `ColumnTypeMismatch` for incompatible types. A guard writes nothing.
 - `SET MEMORY_LIMIT` is not part of a transaction: run inside one, it takes effect and the store
   remembers it at once, and a rollback does not undo it.
 
@@ -1100,11 +1102,9 @@ declares `PROPAGATE ON STATE ... EXCLUDE VECTOR` it is answered only as
 Typed search refusals (`UnknownVectorIndex`, `VectorIndexDimensionMismatch`,
 `InvalidVectorValue`) apply to a single-table, nearest-first distance search with `LIMIT`,
 without joins, unions, grouping or `DISTINCT`, whose query vector reads no row column.
-Other distance expressions use the ordinary expression evaluator: a non-vector operand gives
-`PlanError`; a dimension mismatch gives `PlanError` when a non-NULL row is evaluated, so an
-empty result need not detect it. That expression path does not reject non-finite query
-components and can yield NaN. Validate query components and dimensions in the host before
-using those expression forms.
+Quoted vectors with non-finite components give `PlanError`, including in nearest-first searches.
+Other distance expressions give `PlanError` for non-vector operands, non-finite components or
+mismatched lengths when the distance is evaluated. An empty result can leave a mismatch undetected.
 
 `ORDER BY column <=> vector USE RANK name LIMIT n` orders the rows by the formula of the
 column's `RANK_POLICY` instead of by distance, highest rank first, before `LIMIT` and `OFFSET`
@@ -1901,6 +1901,13 @@ it moved. A store that keeps taking new rows while as many old ones expire stays
 size, and after erasing, pages freed in small pieces close below a value that spans several
 pages are cleared so that the value moves down and the file shortens.
 <!-- enforced by: a_season_stays_level, a_compaction_pass_ends_with_a_large_block_at_the_end_of_the_file -->
+
+`START_RATIO` must exceed `STOP_RATIO`, including after a reset to `DEFAULT`. A writer
+refuses to open a store with equal or reversed ratios (`StoreCorrupted`). If an older
+version saved such a pair after a reset, use that version to reset both ratios before
+upgrading with `SET STORAGE_COMPACTION START_RATIO DEFAULT` and
+`SET STORAGE_COMPACTION STOP_RATIO DEFAULT`.
+<!-- enforced by: every_damaged_record_is_told_as_damage_by_each_path_that_meets_it -->
 
 After a kill, if the newest saved commit is damaged on disk, the store opens on the commit
 before it and says so: `Database::opened_past_damage()` returns that commit's number for the
