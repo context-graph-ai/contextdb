@@ -1,33 +1,32 @@
-# ALTER TABLE: a column added, dropped and renamed on a table that has rows, the options of a
-# table changed after it was declared, and the two clauses of a VECTOR column that may change.
-# A refused ALTER changes nothing. What is left in the store after a drop, and how an altered
-# table is printed back, is checked by `tests/alter.rs`.
+# ALTER TABLE changes live tables. tests/alter.rs checks persistence.
 
 CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
 INSERT INTO t (id, a, b) VALUES (1, 'one', 10), (2, 'two', 20);
 
-# A column is added with or without the word COLUMN. A row written before reads NULL in it, or
-# the column's default when it declares one, and every other column is as it was.
+# Old rows read a new column's default or NULL.
 ALTER TABLE t ADD COLUMN c TEXT;
-ALTER TABLE t ADD d INTEGER DEFAULT 7;
+ALTER TABLE t ADD d INTEGER DEFAULT -9223372036854775808;
 ALTER TABLE t ADD COLUMN e TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE t ADD COLUMN too_large REAL DEFAULT 1e400;
+----
+error: ParseError | parse error: the number 1e400 is out of range
+
 SELECT id, a, b, c, d, e FROM t ORDER BY id;
 ----
 id | a | b | c | d | e  (read 2, compared 0)
-1 | one | 10 | NULL | 7 | none
-2 | two | 20 | NULL | 7 | none
+1 | one | 10 | NULL | -9223372036854775808 | none
+2 | two | 20 | NULL | -9223372036854775808 | none
 
-# A row written after is written like any row, and a filter reads an older row's default.
 INSERT INTO t (id, a) VALUES (3, 'three');
 UPDATE t SET c = 'set' WHERE id = 1;
 SELECT id, c, d, e FROM t ORDER BY id;
 ----
 id | c | d | e  (read 3, compared 0)
-1 | set | 7 | none
-2 | NULL | 7 | none
-3 | NULL | 7 | none
+1 | set | -9223372036854775808 | none
+2 | NULL | -9223372036854775808 | none
+3 | NULL | -9223372036854775808 | none
 
-SELECT id FROM t WHERE d = 7 AND c IS NULL ORDER BY id;
+SELECT id FROM t WHERE d = -9223372036854775808 AND c IS NULL ORDER BY id;
 ----
 id  (read 3, compared 0)
 2
@@ -38,7 +37,6 @@ ALTER TABLE t ADD COLUMN f TEXT NOT NULL;
 ----
 error: SchemaInvalid
 
-# A name the table has, a second key, and a table that is not there.
 ALTER TABLE t ADD COLUMN a TEXT;
 ----
 error: SchemaInvalid
@@ -55,7 +53,6 @@ SELECT f FROM t;
 ----
 error: ColumnNotFound
 
-# An added column may carry a rule, and the rule holds from then on.
 ALTER TABLE t ADD COLUMN slug TEXT UNIQUE;
 UPDATE t SET slug = 'first' WHERE id = 1;
 UPDATE t SET slug = 'first' WHERE id = 2;
@@ -76,8 +73,7 @@ id | a | c | e  (read 3, compared 0)
 2 | two | NULL | none
 3 | three | NULL | none
 
-# A column an index names is not dropped unless the statement says CASCADE; RESTRICT is the
-# default. CASCADE drops the index with the column.
+# CASCADE drops the column and its index. The default is RESTRICT.
 CREATE INDEX t_by_c ON t (c, e);
 ALTER TABLE t DROP COLUMN c;
 ----

@@ -51,16 +51,15 @@ fn an_added_column_reads_its_default_from_a_row_written_before_it() {
         "plain TEXT",
         "n INTEGER DEFAULT 7",
         "word TEXT NOT NULL DEFAULT 'none'",
-        "ratio REAL DEFAULT 0.5",
+        "ratio REAL DEFAULT 1e300",
         "ok BOOLEAN DEFAULT TRUE",
         "doc JSON DEFAULT '[]'",
         "made TIMESTAMP DEFAULT NOW()",
     ] {
         support::run(&db, &format!("ALTER TABLE t ADD COLUMN {column}"));
     }
-    // What a row written before the columns reads in them: nothing where the column declares
-    // no default, the default where it declares one, and for NOW() the time of the ALTER, the
-    // same for every such row.
+    assert!(printed(&db, "t").contains("ratio REAL DEFAULT 1e300"));
+    // Older rows read each default, including the same ALTER time for NOW().
     let older = |id: i64, name: &str| {
         vec![
             Value::Int64(id),
@@ -68,7 +67,7 @@ fn an_added_column_reads_its_default_from_a_row_written_before_it() {
             Value::Null,
             Value::Int64(7),
             support::text("none"),
-            Value::Float64(0.5),
+            Value::Float64(1e300),
             Value::Bool(true),
             Value::Json(json!([])),
             Value::Timestamp(1_700_000_000_000),
@@ -85,26 +84,17 @@ fn an_added_column_reads_its_default_from_a_row_written_before_it() {
     );
 
     // A filter, a sort and a new index read the same defaults.
-    assert_eq!(
-        support::ids(
-            &db,
-            "SELECT id FROM t WHERE n = 7 AND word = 'none' ORDER BY id"
-        ),
-        [1, 2, 3]
-    );
-    assert_eq!(
-        support::ids(&db, "SELECT id FROM t WHERE plain IS NULL ORDER BY n, id"),
-        [1, 2, 3]
-    );
+    for sql in [
+        "SELECT id FROM t WHERE n = 7 AND word = 'none' ORDER BY id",
+        "SELECT id FROM t WHERE plain IS NULL ORDER BY n, id",
+    ] {
+        assert_eq!(support::ids(&db, sql), [1, 2, 3], "{sql}");
+    }
     support::run(&db, "CREATE INDEX t_by_n ON t (n, id)");
-    assert_eq!(
-        support::ids(&db, "SELECT id FROM t WHERE n = 7 ORDER BY id"),
-        [1, 2, 3]
-    );
-    assert_eq!(
-        support::ids(&db, "SELECT id FROM t WHERE n = 8 ORDER BY id"),
-        [0_i64; 0]
-    );
+    for (n, ids) in [(7, &[1, 2, 3][..]), (8, &[][..])] {
+        let sql = format!("SELECT id FROM t WHERE n = {n} ORDER BY id");
+        assert_eq!(support::ids(&db, &sql), ids, "{sql}");
+    }
 
     // A statement that changes another column of an older row leaves what the row reads in
     // the added ones; one that assigns an added column changes that column alone.
@@ -1316,20 +1306,25 @@ fn dropping_a_column_never_shifts_what_the_other_columns_hold() {
     support::run(
         &db,
         "CREATE TABLE t (id INTEGER PRIMARY KEY, b INTEGER, c INTEGER REFERENCES p(c), \
-         UNIQUE (c, b))",
+         c_d INTEGER, part INTEGER, d INTEGER, UNIQUE (b, c_d), UNIQUE (part, d), UNIQUE (c, b))",
     );
     support::run(&db, "INSERT INTO p (c) VALUES (200)");
-    support::run(&db, "INSERT INTO t (id, b, c) VALUES (1, 100, 200)");
+    support::run(&db, "INSERT INTO t VALUES (1, 100, 200, 300, 400, 500)");
+    support::run(&db, "ALTER TABLE t RENAME COLUMN part TO b_c");
+    let found =
+        |db: &dyn support::Run| support::rows(&db, "SELECT c FROM t WHERE b_c = 400 AND d = 500");
+    assert_eq!(found(&db), [[Value::Int64(200)]]);
 
-    // Inside the transaction that ran the ALTER, the column still holds 200.
+    // Inside the transaction that ran the ALTER, the remaining unique index still finds c.
     let tx = db.transaction().expect("begin");
     support::run(&tx, "ALTER TABLE t DROP COLUMN b CASCADE");
-    assert_eq!(
-        support::rows(&tx, "SELECT c FROM t"),
-        [[Value::Int64(200)]],
-        "inside the transaction that dropped b"
-    );
+    assert_eq!(found(&tx), [[Value::Int64(200)]]);
     tx.commit().expect("commit the drop");
+    assert_eq!(found(&db), [[Value::Int64(200)]]);
+    assert!(matches!(
+        support::refusal(&db, "INSERT INTO t (id, c, b_c, d) VALUES (2, 200, 400, 500)"),
+        Error::UniqueViolation { table, .. } if table == "t"
+    ));
 
     // After the commit, c still holds 200 (the reference to p(200) refuses its parent's removal).
     assert!(

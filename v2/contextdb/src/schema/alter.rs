@@ -11,7 +11,7 @@ use crate::memory::Quota;
 use crate::sql::ast::{AlterAction, NamedDeclaration::*, Statement, VectorClauses};
 use crate::sql::plan::CreateTablePlan;
 use crate::sql::{self, Plan};
-use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorNumber};
+use crate::store::{ChangeSet, CountId, Dropped, IndexId, Read, VectorId, VectorNumber};
 use crate::types::{ColumnDefault, Error, IndexDecl, KeptCounts, Result, Value};
 
 /// What a declaration leaves: the catalog as it will be once the change set commits, and what
@@ -323,20 +323,8 @@ fn altered(
             meta.unique_constraints.iter_mut().flatten().for_each(|c| {
                 rename(c);
             });
-            for index in &mut meta.indexes {
-                let changed = index
-                    .columns
-                    .iter_mut()
-                    .fold(false, |any, (c, _)| rename(c) | any);
-                // The index behind a rule is named for the rule's columns.
-                let behind = RESERVED_PREFIXES.iter().filter(|p| **p != "__graph_");
-                if let Some(prefix) = behind
-                    .into_iter()
-                    .find(|p| changed && index.name.starts_with(**p))
-                {
-                    let columns: Vec<&str> = index.columns.iter().map(|(c, _)| &**c).collect();
-                    index.name = format!("{prefix}{}", columns.join("_"));
-                }
+            for (column, _) in meta.indexes.iter_mut().flat_map(|index| &mut index.columns) {
+                rename(column);
             }
             if let Some(machine) = &mut meta.state_machine {
                 rename(&mut machine.column);
@@ -457,8 +445,13 @@ fn missing(table: String, index: &str) -> Error {
 
 /// Whether the engine made the index for itself.
 pub(super) fn engine(index: &IndexDecl) -> bool {
-    let mut reserved = RESERVED_PREFIXES.iter();
-    reserved.any(|prefix| index.name.starts_with(prefix))
+    engine_kind(index).is_some()
+}
+
+fn engine_kind(index: &IndexDecl) -> Option<&'static str> {
+    RESERVED_PREFIXES
+        .into_iter()
+        .find(|prefix| index.name.starts_with(prefix))
 }
 
 /// The table `old` declared again after `edit` has changed its CREATE TABLE and the indexes of
@@ -474,7 +467,7 @@ fn again(
     // those indexes are back.
     let mut bare = old.clone();
     bare.meta.kept_counts = None;
-    bare.meta.indexes.retain(engine);
+    bare.meta.indexes.clear();
     let text = render::declaration(&bare);
     let text = text.trim_end().trim_end_matches(';');
     let (statement, ..) = sql::parse(text, quota)?;
@@ -487,46 +480,49 @@ fn again(
         .iter()
         .cloned()
         .zip(old.index_ids.iter().copied());
-    let mut made: Vec<(IndexDecl, IndexId)> = indexes.filter(|(index, _)| !engine(index)).collect();
+    let (mut prior, mut made): (Vec<_>, Vec<_>) = indexes.partition(|(index, _)| engine(index));
     create.options.kept_counts.clone_from(&old.meta.kept_counts);
     edit(&mut create, &mut made);
     let kept_counts = create.options.kept_counts.take();
 
     let mut table = check::new_table(&create, Some(catalog), quota)?;
     table.id = old.id;
-    for (index, id) in table.meta.indexes.iter().zip(&mut table.index_ids) {
-        if let Some(at) = old
-            .meta
-            .indexes
-            .iter()
-            .position(|had| had.name == index.name)
-        {
-            *id = old.index_ids[at];
-        }
-    }
-    if table.meta.retain.is_some() && old.meta.retain.is_some() {
-        table.rules.retain_since = old.rules.retain_since;
-        let name = old
-            .rules
-            .expires_column
-            .map(|at| &old.meta.columns[at].name);
-        if name
-            == table
-                .rules
-                .expires_column
-                .map(|at| &table.meta.columns[at].name)
-        {
-            *table.index_ids.last_mut().unwrap() = *old.index_ids.last().unwrap();
-        }
+    let [mut vector_id, mut index_id, _] = catalog.numbers;
+    let mut next_index = || check::allocate_id(&mut index_id).map(IndexId);
+    for index in &table.meta.indexes {
+        let id = prior.iter().position(|(had, _)| {
+            engine_kind(had) == engine_kind(index)
+                && had.columns == index.columns
+                && had.json_path == index.json_path
+        });
+        table.index_ids.push(match id {
+            Some(at) => prior.remove(at).1,
+            None => next_index()?,
+        });
     }
     for (index, id) in made {
-        table.index_ids.insert(table.meta.indexes.len(), id);
         table.meta.indexes.push(index);
+        table.index_ids.push(id);
+    }
+    if table.meta.retain.is_some() {
+        fn expiry(t: &Table) -> Option<&str> {
+            t.rules
+                .expires_column
+                .map(|at| t.meta.columns[at].name.as_str())
+        }
+        table.rules.retain_since = old.rules.retain_since;
+        let kept = old.meta.retain.is_some() && expiry(old) == expiry(&table);
+        table.index_ids.push(if kept {
+            old.index_ids[old.meta.indexes.len()]
+        } else {
+            next_index()?
+        });
     }
     for vector in &mut table.vectors {
-        if let Some(had) = old.vector(&vector.column) {
-            vector.id = had.id;
-        }
+        vector.id = match old.vector(&vector.column) {
+            Some(had) => had.id,
+            None => VectorId(check::allocate_id(&mut vector_id)?),
+        };
     }
     let meta = &table.meta;
     let was = |column: &str| old.meta.columns.iter().position(|c| c.name == column);

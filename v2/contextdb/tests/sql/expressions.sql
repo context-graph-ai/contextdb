@@ -15,7 +15,6 @@ SELECT id, qty * 2 FROM sales WHERE id = 1;
 id | ?column?  (read 1, compared 0)
 1 | 14
 
-# An aggregate or a function with no name is called by its own, in lower case.
 SELECT COUNT(*), SUM(qty), MIN(qty), MAX(qty), AVG(qty) FROM sales;
 ----
 count | sum | min | max | avg  (read 3, compared 0)
@@ -40,13 +39,11 @@ SELECT COALESCE(1, 1.5) / 2 AS h;
 h  (read 0, compared 0)
 0.5
 
-# SUM of an INTEGER column is an INTEGER, and of a REAL column a REAL.
 SELECT SUM(qty) AS whole, SUM(price) AS part FROM sales;
 ----
 whole | part  (read 3, compared 0)
 13 | 2.0
 
-# A name after an expression or a table is its alias, with or without AS.
 SELECT x.qty total FROM sales x WHERE x.id = 1;
 ----
 total  (read 1, compared 0)
@@ -65,8 +62,7 @@ SELECT qty AS total FROM sales AS x WHERE x.id = 1;
 total  (read 1, compared 0)
 7
 
-# Rows of values compare with = and <>, column by column: two rows differ when any column
-# does, whatever the others hold.
+# Rows differ when any column differs, even with NULL in another column.
 SELECT id FROM sales WHERE (qty, region) = (7, 'north');
 ----
 id  (read 3, compared 0)
@@ -78,8 +74,7 @@ id  (read 3, compared 0)
 2
 3
 
-# A qualifier that names no table or alias of the statement is refused, and so is a function
-# this version does not have, before any row is read.
+# Unknown names are refused before reading rows.
 SELECT y.qty FROM sales x;
 ----
 error: ColumnNotFound
@@ -88,8 +83,7 @@ SELECT UPPER(region) FROM sales WHERE id > 100;
 ----
 error: PlanError
 
-# The engine gives a row no number: row_id is a name like any other, and an unknown one is
-# refused (CDB-228), and a column of that name keeps what it is given.
+# row_id is an ordinary column name (CDB-228).
 SELECT row_id FROM sales;
 ----
 error: ColumnNotFound
@@ -101,11 +95,10 @@ SELECT * FROM own_ids;
 row_id  (read 1, compared 0)
 k-99
 
-# Whole numbers stay whole, and a NULL operand gives NULL.
-SELECT 7 / 2 AS whole, 7 * 0.5 AS mixed, 1.5 - 1 AS real, NULL + 1 AS unknown;
+SELECT 7 / 2 AS whole, 7 * 0.5 AS mixed, 1.5 - 1 AS real, NULL + 1 AS unknown, -9223372036854775808 AS minimum;
 ----
-whole | mixed | real | unknown  (read 0, compared 0)
-3 | 3.5 | 0.5 | NULL
+whole | mixed | real | unknown | minimum  (read 0, compared 0)
+3 | 3.5 | 0.5 | NULL | -9223372036854775808
 
 # `%` is the remainder of whole numbers, binds as `*` does and takes the dividend's sign, as in Postgres.
 SELECT 7 % 3 AS r, -7 % 3 AS neg, 7 % -3 AS pos, 1 + 7 % 3 * 2 AS bound, NULL % 2 AS unknown;
@@ -118,9 +111,13 @@ SELECT 9223372036854775807 + 1;
 ----
 error: PlanError
 
-SELECT (-9223372036854775807 - 1) * -1;
+SELECT -9223372036854775808 * -1;
 ----
 error: PlanError
+
+SELECT -(-9223372036854775808);
+----
+error: ParseError | parse error: the whole number is out of range
 
 SELECT 7 / 0;
 ----

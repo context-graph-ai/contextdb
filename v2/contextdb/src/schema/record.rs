@@ -10,6 +10,7 @@
 //! Reading trusts no byte: a length past the record's end, a byte that names no kind, a column
 //! number that is no column and bytes left over are all damage.
 
+use super::check::MAX_VECTOR_DIMENSIONS;
 use super::rules::{Count, RankPolicy, Reference};
 use super::{Compaction, Kind, Quantization, Rules, Table, VectorColumn};
 use crate::memory::{Lease, PeakLease};
@@ -82,17 +83,21 @@ fn agrees(table: &Table) -> bool {
             .iter()
             .flat_map(|i| &i.columns)
             .all(|(name, _)| has(name))
+        && table.index_ids.iter().all(|id| id.0 != u32::MAX)
         && rules.counts.iter().all(|c| {
-            meta.indexes.get(c.index).is_some_and(|i| {
-                c.prefix > 0 && c.prefix <= i.columns.len() && i.json_path.is_empty()
-            })
+            c.id.0 != u32::MAX
+                && meta.indexes.get(c.index).is_some_and(|i| {
+                    c.prefix > 0 && c.prefix <= i.columns.len() && i.json_path.is_empty()
+                })
         })
         && table.vectors.iter().all(|v| {
             let column = meta.columns.iter().find(|c| c.name == v.column);
-            column.is_some_and(|c| matches!(c.column_type, ColumnType::Vector(_)))
+            v.id.0 != u32::MAX
+                && column.is_some_and(|c| matches!(c.column_type, ColumnType::Vector(_)))
                 && v.partition_key.iter().all(has)
         })
         && meta.state_machine.as_ref().is_none_or(|m| has(&m.column))
+        && (meta.retain.is_some() == rules.retain_since.is_some())
         && table.missing.len() == meta.columns.len()
         && table.index_ids.len() == meta.indexes.len() + usize::from(meta.retain.is_some())
         && { references }.all(|reference| reference.index < meta.indexes.len())
@@ -353,7 +358,7 @@ impl Stored for ColumnType {
             5 => ColumnType::Uuid,
             6 => ColumnType::Timestamp,
             7 => ColumnType::TxId,
-            8 => ColumnType::Vector(size),
+            8 if (1..=MAX_VECTOR_DIMENSIONS).contains(&size) => ColumnType::Vector(size),
             _ => return None,
         })
     }
@@ -371,15 +376,12 @@ impl Stored for ColumnDefault {
         match u8::get(read)? {
             0 => Some(ColumnDefault::Now),
             1 if !matches!(read.bytes.first().copied(), Some(7 | 8 | 0x88)) => Value::get(read)
-                .filter(|v| {
-                    matches!(
+                .filter(|v| match v {
+                    Value::Float64(real) => real.is_finite(),
+                    _ => matches!(
                         v,
-                        Value::Null
-                            | Value::Bool(_)
-                            | Value::Int64(_)
-                            | Value::Float64(_)
-                            | Value::Text(_)
-                    )
+                        Value::Null | Value::Bool(_) | Value::Int64(_) | Value::Text(_)
+                    ),
                 })
                 .map(ColumnDefault::Literal),
             _ => None,

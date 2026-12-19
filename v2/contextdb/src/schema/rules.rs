@@ -2,7 +2,7 @@
 //! CREATE TABLE may say of them, the combinations that cannot stand, and what the table keeps.
 
 use super::Catalog;
-use super::check::{engine_index, invalid};
+use super::check::{allocate_id, engine_index, invalid};
 use crate::memory::Quota;
 use crate::sql::ast;
 use crate::sql::plan::CreateTablePlan;
@@ -329,17 +329,20 @@ pub(super) fn counts(
             all
         }
     };
-    let given = kept.iter().map(|count| count.id.0 + 1);
-    let mut next = given.max().unwrap_or(0).max(catalog.numbers[2]);
+    let mut next = catalog.numbers[2];
     let mut found = Vec::with_capacity(lists.len());
     for (at, list) in lists.iter().enumerate() {
         let names: Vec<&str> = list.iter().map(|(column, _)| column.as_str()).collect();
+        let index = meta
+            .indexes
+            .iter()
+            .position(|i| i.json_path.is_empty() && i.columns.starts_with(list));
         let unled;
         let refused = if lists[..at].contains(list) {
             "is written twice; write it once"
         } else if (1..names.len()).any(|at| names[..at].contains(&names[at])) {
             "names a column twice; name it once"
-        } else if !indexes().any(|index| index.columns.starts_with(list)) {
+        } else if index.is_none() {
             let looked: Vec<&str> = indexes().map(|index| index.name.as_str()).collect();
             unled = format!(
                 "is led by none of the table's indexes ({}), so nothing could read the count; \
@@ -361,20 +364,12 @@ pub(super) fn counts(
                 names.join(", ")
             )));
         }
-        let index = meta
-            .indexes
-            .iter()
-            .position(|i| i.json_path.is_empty() && i.columns.starts_with(list))
-            .unwrap();
+        let index = index.unwrap();
         let prefix = list.len();
-        let id = kept
-            .iter()
-            .find(|count| count.index == index && count.prefix == prefix)
-            .map(|count| count.id);
-        let id = id.unwrap_or_else(|| {
-            next += 1;
-            CountId(next - 1)
-        });
+        let id = match kept.iter().find(|c| c.index == index && c.prefix == prefix) {
+            Some(count) => count.id,
+            None => CountId(allocate_id(&mut next)?),
+        };
         found.push(Count { id, index, prefix });
     }
     Ok(found)

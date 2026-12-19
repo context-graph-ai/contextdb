@@ -371,6 +371,7 @@ impl Table {
             let clauses = t.vectors.iter().cloned();
             clauses.map(|v| VectorColumn {
                 id: VectorId(0),
+                max_partitions: v.limit(),
                 ..v
             })
         }
@@ -658,10 +659,11 @@ impl Catalog {
             view.runtime_records(
                 (Included(&range[0][..]), Excluded(&range[1][..])),
                 &mut |key, _| {
-                    let id = key
+                    let next = key
                         .get(2..6)
-                        .map_or(0, |id| u32::from_be_bytes(id.try_into().unwrap()));
-                    *n = (*n).max(id + 1);
+                        .and_then(|id| u32::from_be_bytes(id.try_into().ok()?).checked_add(1))
+                        .ok_or_else(|| view.damaged("invalid schema number in an owed range"))?;
+                    *n = (*n).max(next);
                     Ok(true)
                 },
             )?;
@@ -776,7 +778,9 @@ impl Catalog {
             }
         }
         let [vectors, indexes, counts] = &mut self.numbers;
-        let past = |n: &mut u32, given: Option<u32>| *n = (*n).max(given.map_or(0, |g| g + 1));
+        let past = |n: &mut u32, given: Option<u32>| {
+            *n = (*n).max(given.map_or(0, |g| g.saturating_add(1)))
+        };
         past(vectors, table.vectors.iter().map(|v| v.id.0).max());
         past(indexes, table.index_ids.iter().map(|i| i.0).max());
         past(counts, table.rules.counts.iter().map(|c| c.id.0).max());
@@ -1354,6 +1358,14 @@ pub(crate) fn declare(
         }
         Plan::CreateTable(create) if !next.tables.contains_key(&create.name) => {
             let mut table = check::new_table(create, Some(catalog), quota)?;
+            let [mut vector, mut index, _] = catalog.numbers;
+            table.index_ids = (0..table.meta.indexes.len()
+                + usize::from(table.meta.retain.is_some()))
+                .map(|_| check::allocate_id(&mut index).map(IndexId))
+                .collect::<Result<_>>()?;
+            for column in &mut table.vectors {
+                column.id = VectorId(check::allocate_id(&mut vector)?);
+            }
             table.id = changes.take_table_number()?;
             table
         }

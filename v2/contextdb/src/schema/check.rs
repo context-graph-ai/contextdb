@@ -12,6 +12,17 @@ use crate::types::{
     VectorPolicyDeclarationIssue as PolicyIssue,
 };
 
+pub(super) const MAX_VECTOR_DIMENSIONS: usize = 65_536;
+
+pub(super) fn allocate_id(next: &mut u32) -> Result<u32> {
+    let following = next.checked_add(1).ok_or_else(exhausted)?;
+    Ok(std::mem::replace(next, following))
+}
+
+fn exhausted() -> Error {
+    invalid("the store has exhausted its schema numbers".into())
+}
+
 pub(super) fn invalid(reason: String) -> Error {
     Error::SchemaInvalid { reason }
 }
@@ -67,46 +78,35 @@ pub(super) fn new_table(
     };
     // The index behind the key, then behind each UNIQUE column, then behind each UNIQUE rule.
     // The key's index already keeps the key column unique.
-    let one = |column: &ColumnDef| vec![column.name.clone()];
-    let unique = meta.columns.iter();
-    let unique = unique.filter(|column| column.unique && !column.primary_key);
+    let unique = create
+        .columns
+        .iter()
+        .filter(|c| c.unique && !key.contains(&c.name));
     let rules = create.unique_constraints.iter().cloned();
-    let behind: Vec<(&str, Vec<String>)> = (!key.is_empty())
+    let behind = (!key.is_empty())
         .then(|| ("__pk_", key.clone()))
         .into_iter()
-        .chain(unique.map(|column| ("__unique_", one(column))))
-        .chain(rules.map(|rule| ("__unique_", rule)))
-        .collect();
+        .chain(unique.map(|c| ("__unique_", vec![c.name.clone()])))
+        .chain(rules.map(|rule| ("__unique_", rule)));
     for (prefix, rule) in behind {
         let name = format!("{prefix}{}", rule.join("_"));
         engine_index(table, &mut meta, name, rule, true)?;
     }
     let rules = rules::of(create, &mut meta, catalog, quota)?;
-    let empty = Catalog::empty(quota)?;
-    let catalog = catalog.unwrap_or(&empty);
     let position = |name: &String| meta.columns.iter().position(|column| column.name == *name);
-    let key: Vec<usize> = key.iter().filter_map(position).collect();
-
-    // Each VECTOR column is numbered on from the highest number in the catalog, as indexes are.
-    let next_vector = catalog.numbers[0];
-    let mut vectors = Vec::new();
-    for declared in &create.columns {
-        if matches!(declared.data_type, ColumnType::Vector(_)) {
-            let id = VectorId(next_vector + vectors.len() as u32);
-            vectors.push(vector_column(table, declared, &meta.columns, id)?);
-        }
-    }
-
-    let index_ids = (catalog.numbers[1]..)
-        .take(meta.indexes.len() + usize::from(meta.retain.is_some()))
-        .map(IndexId)
-        .collect();
+    let key = key.iter().filter_map(position).collect();
+    let vectors = create
+        .columns
+        .iter()
+        .filter(|c| matches!(c.data_type, ColumnType::Vector(_)))
+        .map(|c| vector_column(table, c, &meta.columns))
+        .collect::<Result<_>>()?;
     Ok(Table {
         id: TableId(0),
         stored: 0,
         heap: 0,
         name: table.clone(),
-        index_ids,
+        index_ids: Vec::new(),
         vectors,
         key,
         key_is_element: !create.primary_key.is_empty(),
@@ -151,7 +151,6 @@ fn vector_column(
     table: &str,
     declared: &ast::ColumnDef,
     columns: &[ColumnDef],
-    id: VectorId,
 ) -> Result<VectorColumn> {
     let index = VectorIndexRef {
         table: table.to_owned(),
@@ -161,8 +160,15 @@ fn vector_column(
         index: index.clone(),
         issue,
     };
-    if declared.data_type == ColumnType::Vector(0) {
-        return Err(policy(PolicyIssue::DimensionsNotPositive));
+    match declared.data_type {
+        ColumnType::Vector(0) => return Err(policy(PolicyIssue::DimensionsNotPositive)),
+        ColumnType::Vector(n) if n > MAX_VECTOR_DIMENSIONS => {
+            return Err(invalid(format!(
+                "column '{table}.{}' exceeds the maximum of {MAX_VECTOR_DIMENSIONS} vector dimensions",
+                declared.name
+            )));
+        }
+        _ => {}
     }
     let max_partitions = partitions(declared, columns).map_err(|issue| {
         Error::InvalidVectorPartitionDeclaration {
@@ -215,7 +221,7 @@ fn vector_column(
         }),
     };
     Ok(VectorColumn {
-        id,
+        id: VectorId(0),
         column: declared.name.clone(),
         partition_key: declared.vector.partition_key.clone(),
         max_partitions,
@@ -301,9 +307,11 @@ pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<
             index: index.name,
         });
     }
+    let id = catalog.numbers[1];
+    id.checked_add(1).ok_or_else(exhausted)?;
     table
         .index_ids
-        .insert(table.meta.indexes.len(), IndexId(catalog.numbers[1]));
+        .insert(table.meta.indexes.len(), IndexId(id));
     table.meta.indexes.push(index);
     // A table that keeps a count for every beginning of every index keeps the new index's.
     table.rules.counts = rules::counts(&table.name, &table.meta, &table.rules.counts, catalog)?;
@@ -386,7 +394,7 @@ pub(super) fn default(expr: &Expr) -> Option<ColumnDefault> {
         Expr::Literal(Value::Null) => Value::Null,
         Expr::Literal(Value::Bool(flag)) => Value::Bool(*flag),
         Expr::Literal(Value::Int64(whole)) => Value::Int64(*whole),
-        Expr::Literal(Value::Float64(real)) => Value::Float64(*real),
+        Expr::Literal(Value::Float64(real)) if real.is_finite() => Value::Float64(*real),
         Expr::Literal(Value::Text(words)) => Value::Text(words.clone()),
         _ => return None,
     };

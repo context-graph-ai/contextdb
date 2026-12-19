@@ -25,14 +25,16 @@ fn folder(test: &str) -> PathBuf {
     folder
 }
 
-/// Runs statements on the store in a folder, each of which must be accepted, with no
-/// maintenance cycle beside them.
-fn declare(folder: &Path, statements: &[&str]) {
-    let options = crate::DatabaseOpenOptions {
+fn open(folder: &Path) -> Database {
+    let options = DatabaseOpenOptions {
         maintenance: crate::Maintenance::Caller,
         ..Default::default()
     };
-    let db = Database::open_with_options(folder, options).expect("open the store");
+    Database::open_with_options(folder, options).expect("open the store")
+}
+
+fn declare(folder: &Path, statements: &[&str]) {
+    let db = open(folder);
     for sql in statements {
         if let Err(error) = db.execute(sql, &HashMap::new()) {
             panic!("{sql}\nwas refused: {error:?}");
@@ -73,7 +75,7 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
              MAX DEPTH 2 ABORT ON FAILURE, \
              kind TEXT NOT NULL IMMUTABLE, scope TEXT SCOPE_LABEL_READ ('r', 'w') WRITE ('w'), \
              status TEXT NOT NULL DEFAULT 'open', made_at TXID, doc JSON DEFAULT '{}', \
-             confidence REAL, \
+             confidence REAL DEFAULT 0.5, \
              v VECTOR(4) PARTITION_KEY (context_id) MAX_PARTITIONS 8 SEARCH_MODE EXACT, \
              UNIQUE (context_id, kind), \
              FOREIGN KEY (context_id, parent_id) REFERENCES a_parents(context_id, id)) \
@@ -86,24 +88,12 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
             "CREATE INDEX z_by_owner ON z_rules ((doc -> 'owner'))",
         ],
     );
+    let mut original = table(&folder, "z_rules");
+    let record = super::record::encode(&mut original);
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
         .and_then(Store::publish_new_file)
         .expect("open the store");
-    // The records come in the order of their tables' names.
-    let record = {
-        let view = store.view().expect("a view");
-        let (mut at, mut record) = (0, Vec::new());
-        view.each_schema(|bytes| {
-            if at == 1 {
-                record = bytes.to_vec();
-            }
-            at += 1;
-            Ok(())
-        })
-        .expect("the records");
-        record
-    };
     assert!(record.len() > 200, "a record of {} bytes", record.len());
     // What `schema` reads once the store alone has written this record for `z_rules`.
     let load_with = |record: Vec<u8>| {
@@ -112,26 +102,19 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
         store.commit(changes).expect("commit the record");
         Catalog::load(&store.view().expect("the newest commit"), &quota)
     };
-    let byte = |at: usize, to: u8| [&record[..at], &[to], &record[at + 1..]].concat();
-    // The one place `from` stands in the record, its last byte made `to`.
-    let last = |from: &[u8], to: u8| {
-        let found: Vec<_> = record.windows(from.len()).map(|at| at == from).collect();
-        let at = found.iter().position(|at| *at).expect("in it");
-        assert!(!found[at + 1..].contains(&true), "{from:?} twice");
-        byte(at + from.len() - 1, to)
+    let splice =
+        |at: usize, len: usize, to: &[u8]| [&record[..at], to, &record[at + len..]].concat();
+    let locate = |pattern: &[u8]| {
+        let mut matches = record
+            .windows(pattern.len())
+            .enumerate()
+            .filter(|(_, window)| *window == pattern);
+        let start = matches.next().expect("pattern in record").0;
+        assert!(matches.next().is_none(), "{pattern:?} twice");
+        start + pattern.len() - 1
     };
-    // Each fault, whether every record it makes is damage, and the records. A record begins
-    // with the byte of its version. A byte made 255 is a length past the record's end, a kind
-    // byte that names no kind or a column number that names no column; inside a name or a
-    // text it may leave a record that still agrees with itself, read as tables that print.
-    // ColumnDefault literals never hold decoded JSON/vector values; missing cells may.
-    let marker = b"doc\x04\0\0\0\0\x01\0\0\x01\x01\x04";
-    let default = record
-        .windows(marker.len())
-        .position(|bytes| bytes == marker)
-        .expect("doc default")
-        + marker.len()
-        - 1;
+    let last = |pattern: &[u8], byte| splice(locate(pattern), 1, &[byte]);
+    let default = locate(b"doc\x04\0\0\0\0\x01\0\0\x01\x01\x04");
     let illegal = [
         [&[7][..], &7_u64.to_le_bytes(), br#"{"x":0}"#].concat(),
         [&[8][..], &4_u64.to_le_bytes(), &1_f32.to_le_bytes()].concat(),
@@ -143,53 +126,42 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
         ]
         .concat(),
     ];
-    let forbidden = illegal
+    let mut invalid: Vec<_> = illegal
         .iter()
-        .map(|value| {
-            [
-                &record[..default],
-                value.as_slice(),
-                &record[default + 11..],
-            ]
-            .concat()
-        })
+        .map(|value| splice(default, 11, value))
         .collect();
-    let rows: [(&str, bool, Vec<Vec<u8>>); 6] = [
-        (
-            "with a JSON or vector ColumnDefault literal",
-            true,
-            forbidden,
-        ),
+    let dimension = locate(b"v\x08\x04\0\0\0") - 3;
+    invalid.extend([0_u32, 65_537].map(|n| splice(dimension, 4, &n.to_le_bytes())));
+    let real = locate(b"confidence\x01\0\0\0\0\x01\0\0\x01\x01\x03") + 1;
+    invalid.push(splice(real, 8, &f64::INFINITY.to_le_bytes()));
+    for damage in [
+        (|t: &mut Table| t.rules.retain_since = None) as fn(&mut Table),
+        |t| t.vectors[0].id.0 = u32::MAX,
+        |t| t.index_ids[0].0 = u32::MAX,
+        |t| t.rules.counts[0].id.0 = u32::MAX,
+    ] {
+        let mut table = original.clone();
+        damage(&mut table);
+        invalid.push(super::record::encode(&mut table));
+    }
+    invalid.extend([
+        splice(0, 1, &[record[0] + 1]),
+        splice(0, 1, &[0xFF]),
+        last(b"v\x01\0\0\0\x0a\0\0\0context_id", b'x'),
+        last(b"\0\x01\x06\0\0\0status", b'x'),
+        last(b"status\x02\0\0\0\0\0\0\0\x01\x01\x04", 6),
+    ]);
+    let rows = [
+        ("with an invalid field", true, invalid),
         (
             "cut short",
             true,
             (0..record.len()).map(|n| record[..n].to_vec()).collect(),
         ),
         (
-            "of another version",
-            true,
-            vec![byte(0, record[0] + 1), byte(0, 0xFF)],
-        ),
-        (
             "with a byte made 255",
             false,
-            (0..record.len()).map(|at| byte(at, 0xFF)).collect(),
-        ),
-        // A name a vector's tally or a change of state would look its column up by, its last
-        // letter made x.
-        (
-            "naming in its PARTITION_KEY or STATE MACHINE a column it lacks",
-            true,
-            vec![
-                last(b"v\x01\0\0\0\x0a\0\0\0context_id", b'x'),
-                last(b"\0\x01\x06\0\0\0status", b'x'),
-            ],
-        ),
-        // The text 'open' made a TIMESTAMP of the same eight bytes: no literal a DEFAULT takes.
-        (
-            "with a DEFAULT of no literal",
-            true,
-            vec![last(b"status\x02\0\0\0\0\0\0\0\x01\x01\x04", 6)],
+            (0..record.len()).map(|at| splice(at, 1, &[0xFF])).collect(),
         ),
     ];
     for (what, always, records) in rows {
@@ -234,6 +206,12 @@ fn every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print() 
 fn the_index_clauses_of_a_vector_column_give_the_numbers_in_force() {
     use super::{Compaction, Quantization, VectorColumn};
     use crate::store::VectorId;
+    assert!(Database::declared_table("CREATE TABLE t (v VECTOR(65536))").is_ok());
+    assert!(matches!(
+        Database::declared_table("CREATE TABLE t (v VECTOR(65537))"),
+        Err(Error::SchemaInvalid { reason })
+            if reason == "column 't.v' exceeds the maximum of 65536 vector dimensions"
+    ));
     let column = |id, indexing_threshold, compaction, quantization| VectorColumn {
         id: VectorId(id),
         column: format!("v{id}"),
@@ -285,21 +263,23 @@ fn the_index_clauses_of_a_vector_column_give_the_numbers_in_force() {
 #[test]
 fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
     use crate::store::VectorRecord::*;
-    use crate::store::{Key, Read};
+    use crate::store::{Key, Read, VectorNumber};
     let folder = folder("drop-vector-records");
     declare(
         &folder,
         &[
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(4) INDEXING_THRESHOLD 1000)",
-            "INSERT INTO t (id, v) VALUES (1, [1.0, 0.0, 0.0, 0.0])",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, \
+             v VECTOR(4) PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000)",
+            "INSERT INTO t VALUES (1, 1, [1.0, 0.0, 0.0, 0.0])",
         ],
     );
-    let table_id = table(&folder, "t").id;
-    let id = table(&folder, "t").vectors[0].id;
+    let before = table(&folder, "t");
+    let (table_id, id) = (before.id, before.vectors[0].id);
     // One record of every kind the vector part keeps for the column, as sealing and building
     // an index leave them; each is the place the check scans from. The row's insert wrote the
     // partition record as the engine encodes it, which every open reads; the rest are staged.
-    let (tuple, row) = (Key::from_bytes(&[]), Key::from_bytes(&[1]));
+    let tuple = Key::from_values(&[crate::Value::Int64(1)], &[]).unwrap();
+    let row = Key::from_bytes(&[1]);
     let records = [
         Partition(id, &tuple),
         Pending(id, 1, &row),
@@ -322,8 +302,20 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
         for record in &records[1..] {
             changes.put_vector(*record, vec![0; 8]).expect("stage");
         }
+        changes
+            .put_vector_number(VectorNumber::Partitions(id), u64::MAX)
+            .unwrap();
         store.commit(changes).expect("commit the records");
     }
+    let db = open(&folder);
+    let tx = db.transaction().unwrap();
+    assert!(matches!(
+        tx.execute("INSERT INTO t VALUES (2, 2, [1.0, 0.0, 0.0, 0.0])", &HashMap::new()),
+        Err(Error::StoreCorrupted { path, reason })
+            if path == folder && reason == "a vector partition count is out of range"
+    ));
+    tx.rollback();
+    db.close().unwrap();
     declare(&folder, &["ALTER TABLE t DROP COLUMN v"]);
     let store = Store::open_for_writing(&folder, &quota, &DatabaseOpenOptions::default())
         .and_then(Store::publish_new_file)

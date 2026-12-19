@@ -1,7 +1,7 @@
 //! Printing a declaration back as SQL.
 
 use super::rules::Reference;
-use super::{Compaction, Quantization, RESERVED_PREFIXES, Table};
+use super::{Compaction, Quantization, Table, alter};
 use crate::sql::ast::{EdgeDiscard, Propagation};
 use crate::types::{
     ColumnDefault, ConflictPolicy, History, KeptCounts, RetainUnit, SortDirection, SyncDirection,
@@ -123,13 +123,7 @@ pub(super) fn declaration(table: &Table) -> String {
         text.push_str(&option);
     }
     text.push_str(";\n");
-    for index in &meta.indexes {
-        if RESERVED_PREFIXES
-            .iter()
-            .any(|prefix| index.name.starts_with(*prefix))
-        {
-            continue;
-        }
+    for index in meta.indexes.iter().filter(|index| !alter::engine(index)) {
         let mut columns = sorted(&index.columns);
         if !index.json_path.is_empty() {
             let path = index.json_path.iter().map(|key| quoted(key));
@@ -300,7 +294,7 @@ fn literal(value: &Value) -> String {
         Value::Bool(true) => "TRUE".to_owned(),
         Value::Bool(false) => "FALSE".to_owned(),
         Value::Int64(whole) => whole.to_string(),
-        // A whole REAL keeps its decimal point, so it reads back as a REAL.
+        Value::Float64(real) if real.abs() >= 1e16 => format!("{real:e}"),
         Value::Float64(real) if real.fract() == 0.0 => format!("{real:.1}"),
         Value::Float64(real) => real.to_string(),
         Value::Text(words) => quoted(words),

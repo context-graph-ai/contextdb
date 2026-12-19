@@ -205,14 +205,16 @@ fn arithmetic(op: &str, left: Expr, right: Expr) -> Result<Expr> {
     })
 }
 
-/// `[-] primary {+ | - | * | / | % [-] primary}`, read left to right with `*`, `/` and `%` binding
-/// tighter; a rank formula's sum the same way.
+/// Reads arithmetic and rank formulas with multiplication, division and remainder first.
 pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
-    // `sum` is everything before the last `+` or `-`, with that operator; `product` is the run
-    // of `*`, `/` and `%` being read, with the operator that waits for its right side.
+    // A pending sum or product carries the operator waiting for its right side.
     let mut sum: Option<(Expr, &str)> = None;
     let mut product: Option<(Expr, &str)> = None;
     let mut minuses = 0;
+    let combine = |pending, right| match pending {
+        Some((left, op)) => arithmetic(op, left, right),
+        None => Ok(right),
+    };
     for part in pair.into_inner() {
         match part.as_rule() {
             Rule::unary_minus => minuses += 1,
@@ -222,43 +224,43 @@ pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
                 if matches!(op, "*" | "/" | "%") {
                     product = Some((operand, op));
                 } else {
-                    let total = match sum.take() {
-                        Some((left, plus_or_minus)) => arithmetic(plus_or_minus, left, operand)?,
-                        None => operand,
-                    };
-                    sum = Some((total, op));
+                    sum = Some((combine(sum.take(), operand)?, op));
                 }
             }
             _ => {
-                let mut operand = primary_expr(part)?;
-                for _ in 0..std::mem::take(&mut minuses) {
-                    operand = negated(operand);
+                let mut signs = std::mem::take(&mut minuses);
+                let mut operand = if signs > 0 && part.as_rule() == Rule::integer {
+                    signs -= 1;
+                    let magnitude: u64 = number(&part, "the whole number")?;
+                    let whole = i64::try_from(-i128::from(magnitude))
+                        .map_err(|_| super::out_of_range(&part, "the whole number"))?;
+                    Expr::Literal(Value::Int64(whole))
+                } else {
+                    primary_expr(part)?
+                };
+                for _ in 0..signs {
+                    operand = negated(operand)?;
                 }
-                product = Some(match product.take() {
-                    Some((left, times_or_over)) => (arithmetic(times_or_over, left, operand)?, ""),
-                    None => (operand, ""),
-                });
+                product = Some((combine(product.take(), operand)?, ""));
             }
         }
     }
-    let (operand, _) = product.expect("an operand");
-    match sum {
-        Some((left, plus_or_minus)) => arithmetic(plus_or_minus, left, operand),
-        None => Ok(operand),
-    }
+    combine(sum, product.expect("an operand").0)
 }
 
-/// `-operand`. A number written with a minus sign is that number: a literal, as a number
-/// written without a sign is, so whatever reads a literal reads it.
-fn negated(operand: Expr) -> Expr {
-    match operand {
-        Expr::Literal(Value::Int64(whole)) => Expr::Literal(Value::Int64(-whole)),
+/// Folds a minus into a numeric literal, including for DEFAULT.
+fn negated(operand: Expr) -> Result<Expr> {
+    let overflow = || super::refuse("the whole number is out of range");
+    Ok(match operand {
+        Expr::Literal(Value::Int64(whole)) => {
+            Expr::Literal(Value::Int64(whole.checked_neg().ok_or_else(overflow)?))
+        }
         Expr::Literal(Value::Float64(real)) => Expr::Literal(Value::Float64(-real)),
         operand => Expr::UnaryOp {
             op: UnaryOp::Neg,
             operand: Box::new(operand),
         },
-    }
+    })
 }
 
 /// The `*` of `SELECT *` and of `COUNT(*)`: a column of that name.
@@ -297,20 +299,23 @@ fn primary_expr(primary: Pair<'_>) -> Result<Expr> {
 }
 
 fn literal(pair: &Pair<'_>) -> Result<Expr> {
-    Ok(match pair.as_rule() {
-        Rule::parameter => Expr::Parameter(pair.as_str()[1..].to_owned()),
-        Rule::null_lit => Expr::Literal(Value::Null),
-        Rule::bool_lit => Expr::Literal(Value::Bool(pair.as_str().eq_ignore_ascii_case("true"))),
-        Rule::float => Expr::Literal(Value::Float64(number(pair, "the number")?)),
-        Rule::integer => Expr::Literal(Value::Int64(number(pair, "the whole number")?)),
-        Rule::string => Expr::Literal(Value::Text(string(pair))),
-        // The one literal left: a vector, whose numbers the grammar has read.
-        _ => {
-            let numbers = pair.as_str()[1..pair.as_str().len() - 1].split(',');
-            let numbers = numbers.map(|n| n.trim().parse().expect("a number the grammar read"));
-            Expr::Literal(Value::Vector(numbers.collect()))
-        }
-    })
+    let value = match pair.as_rule() {
+        Rule::parameter => return Ok(Expr::Parameter(pair.as_str()[1..].to_owned())),
+        Rule::null_lit => Value::Null,
+        Rule::bool_lit => Value::Bool(pair.as_str().eq_ignore_ascii_case("true")),
+        Rule::float => match number::<f64>(pair, "the number")? {
+            real if real.is_finite() => Value::Float64(real),
+            _ => return Err(super::out_of_range(pair, "the number")),
+        },
+        Rule::integer => Value::Int64(number(pair, "the whole number")?),
+        Rule::string => Value::Text(string(pair)),
+        _ => Value::Vector(
+            crate::types::vector_from_text(pair.as_str())
+                .filter(|numbers| numbers.iter().all(|n| n.is_finite()))
+                .ok_or_else(|| super::refuse("a vector component is out of range"))?,
+        ),
+    };
+    Ok(Expr::Literal(value))
 }
 
 fn column_ref(pair: Pair<'_>) -> Expr {

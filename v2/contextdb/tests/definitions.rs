@@ -516,7 +516,9 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
 #[test]
 fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
     let path = folder("definitions-plug-in-index");
-    close(defined(&path, &[("base.sql", WALKTHROUGH_BASE)]).unwrap());
+    let vectors = "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, v VECTOR(2) PARTITION_KEY (ctx));";
+    let files = [("base.sql", WALKTHROUGH_BASE), ("notes.sql", vectors)];
+    close(defined(&path, &files).unwrap());
     let mut options = DatabaseOpenOptions::default();
     options.plugin = Some(Arc::new(Heard::default()));
     let index = "CREATE INDEX refused ON camera_checks (missed_checks);";
@@ -530,8 +532,10 @@ fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
     // The same index without the plug-in is declared, and filled from the stored rows.
     let db = open(&path);
     run(&db, "INSERT INTO camera_checks VALUES (1, 5, NULL)");
+    run(&db, "CREATE INDEX notes_by_ctx ON notes (ctx)");
+    run(&db, "DROP INDEX notes_by_ctx ON notes");
     close(db);
-    let db = defined(&path, &[("index.sql", index)]).unwrap();
+    let db = defined(&path, &[files[1], ("index.sql", index)]).unwrap();
     assert_eq!(
         ids(&db, "SELECT id FROM camera_checks WHERE missed_checks = 5"),
         [1]

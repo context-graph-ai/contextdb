@@ -509,12 +509,14 @@ fn has(pair: &Pair<'_>, rule: Rule) -> bool {
 
 /// A number the grammar read as digits, refused when it does not fit the type it is for.
 fn number<T: FromStr>(pair: &Pair<'_>, what: &str) -> Result<T> {
-    pair.as_str().parse().map_err(|_| {
-        refuse(format!(
-            "{what} {} is out of range",
-            crate::types::excerpt(pair.as_str())
-        ))
-    })
+    pair.as_str().parse().map_err(|_| out_of_range(pair, what))
+}
+
+fn out_of_range(pair: &Pair<'_>, what: &str) -> Error {
+    refuse(format!(
+        "{what} {} is out of range",
+        crate::types::excerpt(pair.as_str())
+    ))
 }
 
 fn insert(pair: Pair<'_>) -> Result<Insert> {
