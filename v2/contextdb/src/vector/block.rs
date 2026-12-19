@@ -6,7 +6,7 @@
 //! another. Every number is low byte first. The slots come first and are of one length, so a
 //! search strides over them without reading a key.
 
-use super::slot::slot_len;
+use super::slot::{slot_len, valid_slot};
 use crate::store::Key;
 
 /// The most bytes a block is written with: 64 less than 256 KiB. The storage library keeps a
@@ -14,8 +14,11 @@ use crate::store::Key;
 /// run and one byte more would take a run twice as long.
 pub(super) const BLOCK_BYTES: usize = (256 << 10) - 64;
 
-/// Bytes of a block's count, and of each key end.
 const NUMBER: usize = 4;
+
+/// An oversized block holds one slot. Otherwise each needs a header, a code and a key end.
+pub(super) const MIN_SLOT_BYTES: u64 = (super::slot::SLOT_HEADER + 1 + NUMBER) as u64;
+pub(super) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES;
 
 /// What a store is told when a stored block is not [`BlockReader::is_whole`].
 pub(super) const BROKEN: &str = "a block of the vector part does not hold what it counts";
@@ -108,22 +111,29 @@ impl<'a> BlockReader<'a> {
         BlockReader { bytes, dimension }
     }
 
-    /// True when the bytes are a block's: its count, that many slots and key ends, no end
-    /// before the one ahead of it, and the last where the block ends. Anything else is damage,
-    /// and is asked before a slot or a key is read, which would read past such bytes.
+    /// Checks framing and slot headers before anything reads a slot or key.
     pub(super) fn is_whole(&self) -> bool {
         let Some(count) = self.bytes.first_chunk::<NUMBER>() else {
             return false;
         };
-        let each = slot_len(self.dimension) + NUMBER;
-        let keys_at = (u32::from_le_bytes(*count) as usize).checked_mul(each);
-        let keys_at = keys_at.and_then(|slots| slots.checked_add(NUMBER));
+        let count = u32::from_le_bytes(*count) as usize;
+        if count == 0 || (count > 1 && self.bytes.len() > BLOCK_BYTES) {
+            return false;
+        }
+        let keys_at = count
+            .checked_mul(slot_len(self.dimension) + NUMBER)
+            .and_then(|n| n.checked_add(NUMBER));
         let Some(keys_at) = keys_at.filter(|at| *at <= self.bytes.len()) else {
             return false;
         };
-        let (ends, _) = self.bytes[self.ends_at()..keys_at].as_chunks::<NUMBER>();
-        let mut ends = ends.iter().map(|end| u32::from_le_bytes(*end) as usize);
-        ends.clone().is_sorted() && ends.next_back().unwrap_or(0) == self.bytes.len() - keys_at
+        let (slots, ends) = self.bytes[NUMBER..keys_at].split_at(self.ends_at() - NUMBER);
+        let slots = slots.chunks_exact(slot_len(self.dimension));
+        let (ends, _) = ends.as_chunks::<NUMBER>();
+        let end = slots.zip(ends).try_fold(0, |last, (slot, end)| {
+            let end = u32::from_le_bytes(*end) as usize;
+            (last <= end && valid_slot(slot)).then_some(end)
+        });
+        end == Some(self.bytes.len() - keys_at)
     }
 
     /// The number of four bytes that begins at this byte of the block.

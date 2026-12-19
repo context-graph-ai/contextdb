@@ -7,41 +7,22 @@ use super::directory;
 use super::ivf;
 use super::pack;
 use super::slot::slot_len;
-use super::tally::position;
 use crate::memory::{Lease, Quota};
-use crate::schema::Catalog;
+use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
-use crate::types::{ColumnType, Error, Result};
+use crate::types::{Error, Result};
 
 /// What a store is told when a pending record is not of a row that has a vector in a
 /// partition of a VECTOR column, which [`super::track_unindexed`] keeps true of every one.
 const UNINDEXED: &str = "a pending record of the vector part is of no row with a vector";
 
-/// Stages the sealing of the first `most` pending vectors, in the order of column number,
-/// partition number and row key.
+/// Moves at most `most` pending slots in column, partition and row-key order, without
+/// reading rows. Slots fill the open tail block, then start a new one. Each new block gets
+/// binary codes when its partition has a mean.
 ///
-/// Returns the vectors moved. No row is read.
-///
-/// The vectors of a partition are added to its last tail block while that block has room and
-/// is not closed, and to new blocks after it, so every block from the first that is not closed
-/// on but the last is full. Each is the slot its pending record holds, copied as it is, and
-/// its pending record is removed. In a partition that has a mean every block that is staged
-/// comes with the record of its binary codes, each taken from the mean. Nothing is staged when
-/// nothing is pending.
-///
-/// Every byte is reserved before it is taken. The blocks, the removals and the partition
-/// records it stages are charged to the change set's lease as they are staged. What it
-/// works with is held by one lease it takes from `quota`, named `maintenance`: the keys
-/// and slots of the pending records it collected, one block being put together (`BLOCK_BYTES`, taken once
-/// and kept for the call), the partition record it is adding to, the partition's mean, the
-/// and the record of one block's binary codes until it is staged.
-///
-/// A pending record, a partition record, a block or a count that does not agree with the rows
-/// is `StoreCorrupted`, and nothing is staged.
-///
-/// It works a partition at a time. When the memory limit has no room for a further partition,
-/// that partition is left as it was and the call ends with those before it staged. It is
-/// refused only when there is no room for the first partition, and then nothing is staged.
+/// The maintenance lease reserves workspace before allocation. The change set pays for
+/// records as they are staged. A memory refusal leaves that partition unchanged and
+/// returns earlier progress when there is any. Damage is reported as StoreCorrupted.
 pub(crate) fn seal(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -102,11 +83,8 @@ pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
 /// A column and partition number on the pending list.
 type PartitionAt = (VectorId, u32);
 
-/// Stages the sealing of one partition: the first that has a pending record at `from`, a
-/// column and a partition number, or after it. Seals at most `most` of its vectors, of the
-/// `remaining` that are pending over every column. Answers how many it sealed and the next
-/// column and partition number with a pending record, `None` when it met none, and the column
-/// and key tuple of the partition it sealed.
+/// Seals up to `most` slots from the first partition at or after `from`.
+/// Returns the number sealed, the next pending partition and the partition changed.
 pub(super) fn seal_partition(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -116,7 +94,8 @@ pub(super) fn seal_partition(
     remaining: u64,
 ) -> Result<(u64, Option<PartitionAt>, Option<Work>)> {
     let first = Key::from_values(&[], &[])?;
-    let (mut found, mut following) = (None, None);
+    let mut found: Option<(&VectorColumn, u32, usize)> = None;
+    let mut following = None;
     let (mut keys, mut slots): (Vec<Key>, Vec<u8>) = (Vec::new(), Vec::new());
     changes.vectors(
         VectorRecord::Pending(from.0, from.1, &first),
@@ -124,9 +103,28 @@ pub(super) fn seal_partition(
             let VectorRecord::Pending(vector, number, key) = record else {
                 return Ok(false);
             };
-            if *found.get_or_insert((vector, number)) != (vector, number) {
-                following = Some((vector, number));
-                return Ok(false);
+            let dimension = match found {
+                Some((column, part, dimension)) if (column.id, part) == (vector, number) => {
+                    dimension
+                }
+                Some(_) => {
+                    following = Some((vector, number));
+                    return Ok(false);
+                }
+                None => {
+                    let (table, column) = catalog
+                        .vector(vector)
+                        .ok_or_else(|| changes.damaged(UNINDEXED))?;
+                    let dimension = table.dimension(column);
+                    if dimension == 0 {
+                        return Err(changes.damaged(UNINDEXED));
+                    }
+                    found = Some((column, number, dimension));
+                    dimension
+                }
+            };
+            if slot.len() != slot_len(dimension) || !super::slot::valid_slot(slot) {
+                return Err(changes.damaged(UNINDEXED));
             }
             held.room(&mut keys, most)?;
             held.grow((key.as_bytes().len() + slot.len()) as u64)?;
@@ -135,20 +133,11 @@ pub(super) fn seal_partition(
             Ok(keys.len() < most)
         },
     )?;
-    let Some((vector, number)) = found else {
+    let Some((column, number, dimension)) = found else {
         return Ok((0, None, None));
     };
-    let unindexed = catalog.vector(vector);
-    let (table, column) = unindexed.ok_or_else(|| changes.damaged(UNINDEXED))?;
-    let at = position(table, &column.column, changes)?;
-    let ColumnType::Vector(dimension) = table.meta.columns[at].column_type else {
-        unreachable!("a VECTOR column is of the type VECTOR")
-    };
-
+    let vector = column.id;
     let len = slot_len(dimension);
-    if slots.len() != keys.len() * len {
-        return Err(changes.damaged(UNINDEXED));
-    }
     // The partition is the one its record numbers so.
     let mut named = None;
     super::build::entries(&*changes, column, None, &mut |tuple, partition| {
@@ -181,6 +170,8 @@ pub(super) fn seal_partition(
     // `left` counts.
     let open = partition.blocks > partition.closed && partition.tail_room > 0;
     let mut block = partition.blocks - u32::from(open);
+    let next_block = |block: u32| block.checked_add(1).ok_or(BROKEN);
+    let mut next = next_block(block).map_err(|why| changes.damaged(why))?;
     let begun = |b: &[u8]| {
         pack::block(&*changes, b, dimension).map(|_| BlockWriter::new(dimension, Some(b), &keys))
     };
@@ -196,7 +187,8 @@ pub(super) fn seal_partition(
             if writer.len() > 0 {
                 put(changes, held, block, writer)?;
             }
-            block += 1;
+            block = next;
+            next = next_block(block).map_err(|why| changes.damaged(why))?;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }
         writer.push_slot(key, slot);
@@ -207,7 +199,7 @@ pub(super) fn seal_partition(
     }
     partition.tail_room = BLOCK_BYTES.saturating_sub(writer.bytes()) as u32;
     put(changes, held, block, writer)?;
-    partition.blocks = block + 1;
+    partition.blocks = next;
     let sealed = keys.len() as u64;
     partition.slots += sealed;
     partition.sealed += sealed;

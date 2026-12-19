@@ -90,7 +90,9 @@ pub(crate) fn partitions(
         entries.push((Key::from_values(&[], &[])?, Partition::default()));
     }
     // Whether an IVF is due depends on the rows with a vector in the whole column.
-    let vectors = entries.iter().map(|(_, partition)| partition.live).sum();
+    let vectors = entries
+        .iter()
+        .try_fold(0, |sum, (_, p)| super::unindexed::plus(read, sum, p.live))?;
     let count = |number: u64| usize::try_from(number).unwrap_or(usize::MAX);
     let asked = entries.into_iter().skip(count(skip));
     let asked = asked.take(most.map_or(usize::MAX, count));
@@ -120,6 +122,10 @@ fn inspected(
     let pending = u64::from(p.unindexed);
     let grouped = p.ivf.map_or(0, |ivf| ivf.slots);
     let slots = grouped + p.slots;
+    let blocks = u64::from(p.blocks - p.first) + p.ivf.map_or(0, |g| u64::from(g.blocks));
+    if slots * (n + 12) > blocks * super::block::BLOCK_BYTES as u64 {
+        return Err(read.damaged("vector slots exceed block capacity"));
+    }
     let mut index_bytes = 0;
     let (mut groups, mut probes, mut damage) = (0, 0, false);
     if let Some(ivf) = p.ivf {
@@ -127,7 +133,7 @@ fn inspected(
         let (g, tail) = (u64::from(groups), p.blocks - p.first);
         index_bytes += 12 + 8 * (g + 1) + 4 * LEVELS as u64;
         if groups > 1 {
-            let codes = slots * (n.div_ceil(8) + 2) + 4 * u64::from(ivf.blocks + tail);
+            let codes = slots * (n.div_ceil(8) + 2) + 4 * (u64::from(ivf.blocks) + u64::from(tail));
             index_bytes += 4 * n * (g + 1) + codes;
         }
         match Ivf::read(read, column.id, ivf, held) {
@@ -313,6 +319,7 @@ pub(crate) fn verify_record(
             let at = table.column(&column.column)?;
             let row = read.row(table.id, key, cover)?;
             bytes.len() == super::slot::slot_len(n)
+                && super::slot::valid_slot(bytes)
                 && row.is_some_and(|r| !matches!(&*table.cell(&r, at), Cell::Here(Value::Null)))
         }
         Block(_, number, block) | Binary(_, number, block) => {
@@ -354,7 +361,11 @@ pub(crate) fn verify_record(
                 return Err(damage());
             }
             pack::with_block(read, b.block(id, p.number, place), n, &mut |block| {
-                Ok(bytes.len() == 2 * block.len())
+                Ok(bytes.len() == 2 * block.len()
+                    && bytes.as_chunks::<2>().0.iter().all(|pair| {
+                        let group = u16::from_le_bytes(*pair);
+                        group == u16::MAX || u32::from(group) < b.groups
+                    }))
             })?
         }
         Left(_, number, _) => return build::left_at(read, &owner(number)?.0, bytes).map(drop),

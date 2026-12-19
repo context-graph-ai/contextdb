@@ -10,25 +10,17 @@ use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, Key, Read, Row, StagedValues, VectorId, VectorNumber};
 use crate::types::{Error, Result, Value};
 
-/// What the rows a transaction has staged mean for the partition count of each VECTOR column
-/// that has a PARTITION_KEY: for every key tuple a staged row has put a vector under or taken
-/// one from, how many vectors the transaction now has there, and for every column, how many
-/// partitions it would have if the transaction were committed as it stands.
-///
-/// It is kept in step with the staged rows, row by row, and is exact for the moment the
-/// transaction began at together with what the transaction has staged. A partition that
-/// another transaction commits meanwhile is not seen here: [`super::track_unindexed`] counts again
-/// inside the commit function, over the newest moment.
+/// A transaction's live vector counts by partition key and partition totals by column.
+/// Each count starts from the transaction's snapshot and follows its staged rows.
+/// [`super::track_unindexed`] counts again at commit against the latest snapshot.
 pub(crate) struct Tally {
-    /// Vectors under each key tuple a statement has touched: what the committed moment has
-    /// there, changed by what the transaction has staged.
+    /// Live vectors under each key tuple a statement has touched.
     live: BTreeMap<(VectorId, Key), u64>,
-    /// Partitions of each column a statement has touched, counted the same way.
+    /// Live partitions of each column a statement has touched.
     partitions: BTreeMap<VectorId, u64>,
     /// What the statement that is running has noted, in order, so that it can be undone.
     noted: Vec<Note>,
     notes: Lease,
-    /// Never read: holds what the three lists above take.
     reserved: Lease,
 }
 
@@ -43,15 +35,13 @@ struct Note {
 
 /// Puts one vector under a key tuple, or takes one from it, and keeps the column's number of
 /// partitions in step. True when the tuple had none and now has one.
-fn shift(live: &mut u64, partitions: &mut u64, arrives: bool) -> bool {
-    if arrives {
-        *live += 1;
-        *partitions += u64::from(*live == 1);
-    } else {
-        *live -= 1;
-        *partitions -= u64::from(*live == 0);
-    }
-    arrives && *live == 1
+fn shift(live: &mut u64, partitions: &mut u64, arrives: bool) -> Option<bool> {
+    let delta = if arrives { 1 } else { -1 };
+    let next = live.checked_add_signed(delta)?;
+    let boundary = *live == 0 || next == 0;
+    *partitions = partitions.checked_add_signed(if boundary { delta } else { 0 })?;
+    *live = next;
+    Some(arrives && boundary)
 }
 
 impl Tally {
@@ -66,16 +56,9 @@ impl Tally {
         })
     }
 
-    /// Notes one row a statement stages in a table with a VECTOR column: `before` is the row as
-    /// the transaction had it until now, `None` when there was none, and `after` is the row as
-    /// staged, `None` for a removal. For each VECTOR column with a PARTITION_KEY, a vector that
-    /// leaves its key tuple, arrives under one, or moves from one to another changes the count
-    /// of both tuples; a row whose vector stays under the same tuple, or has none before and
-    /// after, changes nothing, and its vector is never loaded.
-    ///
-    /// `read` is the transaction's change set: a tuple is looked up in the committed moment
-    /// the first time the transaction touches it, and a key column kept beside the row is
-    /// loaded from it. `write` calls this for every row, before or after it stages the row.
+    /// Counts the departures and arrivals of a staged row in partitioned VECTOR columns.
+    /// An insert has no `before`, a delete has no `after`, and a vector that stays under the
+    /// same tuple changes no count. `read` supplies the initial counters and any beside cells.
     pub(crate) fn note(
         &mut self,
         table: &Table,
@@ -133,21 +116,17 @@ impl Tally {
         if !arrived && (*live == 0 || *partitions == 0) {
             return Err(read.damaged(directory::SHORT));
         }
-        let mut note = Note {
+        let began = shift(live, partitions, arrived)
+            .ok_or_else(|| read.damaged("a vector partition count is out of range"))?;
+        self.noted.push(Note {
             place,
             arrived,
-            began: false,
-        };
-        note.began = shift(live, partitions, arrived);
-        self.noted.push(note);
+            began,
+        });
         Ok(())
     }
 
-    /// The last act of a statement that wrote rows, after the rows that follow it. Refuses
-    /// with `VectorPartitionLimitExceeded` when the statement put a vector under a key tuple
-    /// that had none and the column, found in `catalog`, would then have more partitions than
-    /// its limit; what the statement noted is then forgotten by `database`, as for any
-    /// refusal. Otherwise keeps it.
+    /// Keeps a statement's tally once its new partitions fit. On refusal the caller rewinds it.
     pub(crate) fn settle(&mut self, catalog: &Catalog) -> Result<()> {
         let began = self.noted.iter().filter(|note| note.began);
         for (table, column) in began.filter_map(|note| catalog.vector(note.place.0)) {
@@ -166,14 +145,13 @@ impl Tally {
         Ok(())
     }
 
-    /// Undoes what the running statement has noted. `database` calls this beside the rewind
-    /// of the change set when a statement is refused, whatever refused it.
+    /// Rewinds the running statement's partition counts on refusal.
     pub(crate) fn forget(&mut self) {
         while let Some(note) = self.noted.pop() {
             if let Some(live) = self.live.get_mut(&note.place)
                 && let Some(partitions) = self.partitions.get_mut(&note.place.0)
             {
-                shift(live, partitions, !note.arrived);
+                shift(live, partitions, !note.arrived).expect("a recorded change is reversible");
             }
         }
         self.noted = Vec::new();
@@ -183,22 +161,14 @@ impl Tally {
 
 /// Where a column that a table's declaration names is in a row of the table.
 pub(super) fn position(table: &Table, name: &str, read: &dyn Read) -> Result<usize> {
-    let mut columns = table.meta.columns.iter();
-    columns
-        .position(|column| column.name == name)
-        .ok_or_else(|| read.damaged("a VECTOR column or its PARTITION_KEY names no column"))
+    table
+        .column(name)
+        .map_err(|_| read.damaged("a VECTOR column or its PARTITION_KEY names no column"))
 }
 
-/// The key tuple a row's vector was under in a VECTOR column, and the one it is under now.
-///
-/// `before` is the row as it was and `after` its values as they are staged, with the large
-/// cells it left where they are; `None` is no row. A row that is not there, a row whose vector
-/// is NULL, and a row in a state its table declares `EXCLUDE VECTOR` has its vector under no
-/// tuple.
-/// The tuple is the values of the PARTITION_KEY columns as [`Key::from_values`] encodes them,
-/// ascending; a column with no PARTITION_KEY has the one tuple of no values. A key column
-/// kept beside its row is loaded from `read` through `held`, which is given back what the
-/// load took. No vector is loaded.
+/// A row's partition before and after staging. An absent row, NULL vector or excluded state
+/// has no tuple. The tuple holds the ascending key values, or no values for an unpartitioned
+/// column. Beside cells are loaded only for the key and state.
 pub(super) fn tuples(
     table: &Table,
     column: &VectorColumn,
@@ -209,38 +179,51 @@ pub(super) fn tuples(
 ) -> Result<(Option<Key>, Option<Key>)> {
     let at = |name: &str| position(table, name, read);
     let vector = at(&column.column)?;
-    let machine = table.meta.state_machine.as_ref();
-    let state = machine.map(|machine| at(&machine.column)).transpose()?;
-    let excluded = |value: &Value| matches!(value, Value::Text(state) if table.rules.exclude_vector_states.contains(state));
-    let keys = column.partition_key.iter();
-    let keys: Vec<usize> = keys.map(|name| at(name)).collect::<Result<_>>()?;
-    let tuple = |values: Result<Vec<Value>>| Key::from_values(&values?, &[]).map(Some);
-    let was = match before {
-        Some(row)
-            if !matches!(*table.cell(row, vector), Cell::Here(Value::Null))
-                && !state.is_some_and(
-                    |at| matches!(&*table.cell(row, at), Cell::Here(value) if excluded(value)),
-                ) =>
+    let excluded = &table.rules.exclude_vector_states;
+    let state = table
+        .meta
+        .state_machine
+        .as_ref()
+        .filter(|_| !excluded.is_empty())
+        .map(|machine| at(&machine.column))
+        .transpose()?;
+    let keys = column
+        .partition_key
+        .iter()
+        .map(|name| at(name))
+        .collect::<Result<Vec<_>>>()?;
+    let mut tuple = |load: &dyn Fn(usize, &mut Lease) -> Result<Value>| {
+        let mut held = held.split(0);
+        if let Some(at) = state
+            && matches!(load(at, &mut held)?, Value::Text(s) if excluded.contains(&s))
         {
-            let taken = held.bytes();
-            let values = keys.iter().map(|&at| match &*table.cell(row, at) {
-                Cell::Here(value) => Ok(value.clone()),
-                Cell::Beside(beside) => read.load(beside, held),
-            });
-            let was = tuple(values.collect());
-            held.shrink(held.bytes() - taken);
-            was?
+            return Ok(None);
         }
-        _ => None,
+        let values = keys
+            .iter()
+            .map(|&at| load(at, &mut held))
+            .collect::<Result<Vec<_>>>()?;
+        Key::from_values(&values, &[]).map(Some)
     };
-    let is = match after {
-        Some((values, left))
-            if (values[vector] != Value::Null || left.iter().any(|(at, _)| *at == vector))
-                && !state.is_some_and(|at| excluded(&values[at])) =>
-        {
-            tuple(Ok(keys.iter().map(|&at| values[at].clone()).collect()))?
-        }
-        _ => None,
-    };
+    let mut was = None;
+    if let Some(row) = before
+        && !matches!(*table.cell(row, vector), Cell::Here(Value::Null))
+    {
+        was = tuple(&|at, held| match &*table.cell(row, at) {
+            Cell::Here(value) => Ok(value.clone()),
+            Cell::Beside(beside) => read.load(beside, held),
+        })?;
+    }
+    let mut is = None;
+    if let Some((values, left)) = after
+        && (values[vector] != Value::Null || left.iter().any(|(at, _)| *at == vector))
+    {
+        is = tuple(
+            &|at, held| match left.iter().find(|(slot, _)| *slot == at) {
+                Some((_, beside)) => read.load(beside, held),
+                None => Ok(values[at].clone()),
+            },
+        )?;
+    }
     Ok((was, is))
 }

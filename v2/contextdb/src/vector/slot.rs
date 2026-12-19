@@ -16,9 +16,19 @@ pub(super) const SLOT_HEADER: usize = 8;
 /// vector of fewer than ten million numbers.
 const UP: f64 = 1.0 + 1e-9;
 
-/// The scale of a slot.
 pub(super) fn scale(slot: &[u8]) -> f32 {
-    f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]])
+    f32::from_le_bytes(slot[..4].try_into().unwrap())
+}
+
+fn error(slot: &[u8]) -> f32 {
+    f32::from_le_bytes(slot[4..8].try_into().unwrap())
+}
+
+pub(super) fn valid_slot(slot: &[u8]) -> bool {
+    let (scale, error) = (scale(slot), error(slot));
+    (0.0..=1.0 / 127.0).contains(&scale)
+        && (0.0..=1.0).contains(&error)
+        && (scale == 0.0) == (error == 0.0)
 }
 
 /// Bytes the slot of a vector of this dimension takes.
@@ -44,11 +54,10 @@ pub(crate) fn distance<X: std::borrow::Borrow<f32>, Y: std::borrow::Borrow<f32>>
         aa += x * x;
         bb += y * y;
     }
-    if aa == 0.0 || bb == 0.0 {
-        1.0
-    } else {
-        1.0 - dot / (aa.sqrt() * bb.sqrt())
+    if (aa == 0.0 || bb == 0.0) && aa.is_finite() && bb.is_finite() {
+        return 1.0;
     }
+    1.0 - dot / (aa.sqrt() * bb.sqrt())
 }
 
 /// The length of a vector, in 64 bits: the square of the largest `f32` does not fit in 32.
@@ -200,7 +209,7 @@ impl Screen {
     /// The middle, `scale` times the product of the codes with `unit` in 32 bits, comes third.
     pub(super) fn range(&self, slot: &[u8]) -> (f32, f32, f32) {
         let scale = scale(slot);
-        let error = f32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]);
+        let error = error(slot);
         let middle = f64::from(scale * product(&slot[SLOT_HEADER..], &self.unit));
         let half = f64::from(error) * self.length + f64::from(scale) * self.slack + self.drift;
         let half = half * UP;

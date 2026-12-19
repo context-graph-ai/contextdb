@@ -570,8 +570,15 @@ fn take_value(tag: u8, bytes: &mut &[u8]) -> Option<Value> {
         REDUCED => {
             let count = usize::try_from(u64::from_le_bytes(take_array(bytes)?)).ok()?;
             let scale = f32::from_le_bytes(take_array(bytes)?);
+            let codes = take(bytes, count)?;
+            if scale <= 0.0
+                || !(scale * 127.0).is_finite()
+                || (!(scale * 128.0).is_finite() && codes.contains(&128))
+            {
+                return None;
+            }
             Value::Vector(
-                take(bytes, count)?
+                codes
                     .iter()
                     .map(|c| scale * f32::from(c.cast_signed()))
                     .collect(),

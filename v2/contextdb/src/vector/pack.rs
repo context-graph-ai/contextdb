@@ -32,9 +32,7 @@ pub(super) const ASSIGNED: &str =
 /// slots than the build counted for them.
 const COUNTED: &str = "a build of the vector part was given more slots than it counted";
 
-/// A copy of the build for a step to move on. What its lists can come to (a count and a
-/// place a group, ten places a question) is taken twice first: for the copy, and for the
-/// record the step puts.
+/// Charges both a build checkpoint copy and its replacement record.
 fn copy(ground: &Ground<'_>, step: &mut Step) -> Result<Build> {
     let lists = 12 * u64::from(ground.build.groups) + 8 + 80 * u64::from(MEASURED);
     let sums = 8 * ground.build.sum.len() as u64;
@@ -47,7 +45,7 @@ fn packed(build: &Build) -> Grouped {
     let end = build.starts.last().copied().unwrap_or_default();
     Grouped {
         number: build.number,
-        blocks: end.block + u32::from(end.slot > 0),
+        blocks: end.blocks(),
         groups: build.groups,
         slots: build.counts.iter().map(|count| u64::from(*count)).sum(),
         upto: build.upto,
@@ -139,15 +137,9 @@ pub(super) fn companions<T>(
     }
 }
 
-/// The step that packs the next groups: whole groups while they come to at most
-/// `STEP_SLOTS` slots, and one group at least. Within a group the slots are in the order of
-/// their rows' keys and a key comes once. Every block it writes comes with the record of its
-/// binary codes, each taken from the centroid of its slot's group.
-///
-/// Reserved before it is taken: for each slot of the step's groups its bytes, its key, and
-/// the entries of the list the slots are sorted in and of the two that list is parted into;
-/// the lists of the block being written, and every block and record of binary codes the step
-/// puts.
+/// Packs the next whole groups up to STEP_SLOTS, one group at least, in key order
+/// within each group. Binary codes use the slot's centroid. Workspace and records are
+/// charged to the step before they are held.
 pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<()> {
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let number = ground.partition.number;
@@ -211,6 +203,9 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
         })?;
         Ok(true)
     })?;
+    if found.len() != total {
+        return Err(read.damaged(COUNTED));
+    }
     if build.groups > 1 {
         step.held.grow(
             8 * dimension as u64 * (u64::from(end - group) + 2 * u64::from(build.sum.is_empty())),
@@ -246,7 +241,10 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
     } else {
         let last = VectorRecord::Block(vector, build.number, place.block);
         let open = |b: &[u8]| {
-            block(read, b, dimension).map(|_| BlockWriter::new(dimension, Some(b), &keys))
+            if block(read, b, dimension)?.len() != place.slot as usize {
+                return Err(read.damaged(BROKEN));
+            }
+            Ok(BlockWriter::new(dimension, Some(b), &keys))
         };
         kept(read, last, open)?.ok_or_else(|| read.damaged(BROKEN))??
     };
@@ -273,7 +271,11 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
                 put(step, &build, place.block, writer)?;
             }
             place = Place {
-                block: place.block + 1,
+                block: place
+                    .block
+                    .checked_add(1)
+                    .filter(|n| *n < u32::MAX)
+                    .ok_or_else(|| read.damaged(BROKEN))?,
                 slot: 0,
             };
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
@@ -309,14 +311,9 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
     Ok(())
 }
 
-/// Makes question `number` of a build over `slots` slots in `query`, from the vectors that
-/// slots of the new IVF keep (scale times codes), brought to length one. An even
-/// question is the middle of two: the slot at `number * slots / M`, with `M` the lesser of
-/// `MEASURED` and `slots`, and the one half the IVF and half a question's step (one slot at
-/// least) further on, added, so that no two questions are the middle of one pair. An odd
-/// question is the first of those alone, a stored vector, whose nearest slot is itself: a
-/// search asks both kinds. A slot is found from the running sum of the groups' counts and the
-/// place where its group begins; no row is read.
+/// Samples a stored direction at `number * slots / min(slots, MEASURED)`. Even
+/// questions add a second slot half an IVF plus half a sampling step away to avoid
+/// repeating a pair. Group counts and starts locate the slots without reading rows.
 fn question(
     ground: &Ground<'_>,
     vector: VectorId,
@@ -338,13 +335,20 @@ fn question(
             group += 1;
         }
         let Place { mut block, slot } = build.starts[group];
-        let mut at = Some(slot as usize + ordinal as usize);
+        let end = build.starts[group + 1];
+        let mut at = Some(u64::from(slot) + ordinal);
         while let Some(place) = at {
+            if block >= end.blocks() {
+                return Err(ground.read.damaged(COUNTED));
+            }
             let record = VectorRecord::Block(vector, build.number, block);
-            with_block(ground.read, record, ground.dimension, &mut |block| {
-                at = place.checked_sub(block.len());
+            with_block(ground.read, record, ground.dimension, &mut |data| {
+                at = place.checked_sub(data.len() as u64);
                 if at.is_none() {
-                    train::add(&mut sum, block.slot(place));
+                    if block == end.block && place >= u64::from(end.slot) {
+                        return Err(ground.read.damaged(COUNTED));
+                    }
+                    train::add(&mut sum, data.slot(place as usize));
                 }
                 Ok(())
             })?;
@@ -355,10 +359,7 @@ fn question(
     Ok(())
 }
 
-/// The step that asks the new IVF the next of its questions (`build::MEASURED`) and
-/// keeps the largest gap any of them needed for its ten nearest: how far the centroid of the
-/// furthest group holding one of them falls short of the best centroid's product; and, in the
-/// same pass, at each likeness level the most groups any of them needed (`Build::reach`).
+/// Measures the biggest centroid gap and the reach needed for the sampled queries.
 pub(super) fn measure(
     ground: &Ground<'_>,
     step: &mut Step,
@@ -400,12 +401,8 @@ pub(super) fn measure(
     Ok(())
 }
 
-/// The step that asks the next of the same questions again, of the groups inside the gap
-/// alone, keeps the most groups any of them had inside, and counts for each width how many of
-/// the question's ten the binary codes kept: both the binary code a slot has from its group's centroid
-/// and the one a tail block would keep of it, from the partition's mean, so that the one
-/// width serves a search of the IVF and of its tail. When the last is asked, the width
-/// is the least that kept 99 in 100 of all the neighbours asked for, and 0 when none did.
+/// Asks the same questions over groups within the measured gap. Chooses the lowest width
+/// that kept 99 in 100 neighbours, for both group and tail codes, or zero if none did.
 pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 15])) -> Result<()> {
     let ([gap, mut probes, mut done, mut asked], mut keeps) = at;
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
@@ -470,10 +467,7 @@ pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 1
     Ok(())
 }
 
-/// The last step: writes the IVF's record and has the partition's record name it, and
-/// removes what it replaces: the IVF the build read, the tail blocks it read with their
-/// binary codes, and the records of the build: all of them, or all but its own when some slot
-/// it read was stale, and its own, which stays for [`sweep`].
+/// Puts the IVF in force and removes its source blocks. A sweep finishes stale slot notes.
 pub(super) fn switch(
     ground: &Ground<'_>,
     step: &mut Step,

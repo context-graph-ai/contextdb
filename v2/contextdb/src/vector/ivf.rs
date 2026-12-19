@@ -22,6 +22,16 @@ pub(super) struct Place {
     pub slot: u32,
 }
 
+impl Place {
+    pub(super) fn blocks(self) -> u32 {
+        self.block + u32::from(self.slot > 0)
+    }
+
+    pub(super) fn fits(&self) -> bool {
+        u64::from(self.slot) <= super::block::MAX_SLOTS && (self.slot == 0 || self.block < u32::MAX)
+    }
+}
+
 /// How many likeness levels the build measures a reach for: 0.20 to 0.95 by 0.05.
 pub(super) const LEVELS: usize = 16;
 
@@ -90,22 +100,13 @@ impl Ivf {
         numbers.flat_map(u32::to_le_bytes).collect()
     }
 
-    /// The IVF kept under `grouped.number`. A record that is missing, of a length other
-    /// than `12 + 8 * (grouped.groups + 1) + 4 * LEVELS`, with a `gap` above 20,000, with
-    /// `probes` outside `1..=grouped.groups`, with a
-    /// `width` of 1 or above 16, with a first place other than the first slot, with a place
-    /// before the one ahead of it or a last place past `grouped.blocks`, or with a reach past
-    /// `grouped.groups` or above the reach of a lower level, is damage.
+    /// Reads the IVF's group boundaries and measured search settings.
     pub(super) fn read(
         read: &dyn Read,
         vector: VectorId,
         grouped: Grouped,
         held: &mut Lease,
     ) -> Result<Ivf> {
-        let end = Place {
-            block: grouped.blocks,
-            slot: 0,
-        };
         let record = VectorRecord::Ivf(vector, grouped.number);
         let found = kept(read, record, |value| -> Result<_> {
             if value.len() as u64 != 20 + 4 * LEVELS as u64 + 8 * u64::from(grouped.groups) {
@@ -124,12 +125,14 @@ impl Ivf {
                     slot: number(at + 1),
                 })
                 .collect();
+            let last = starts[starts.len() - 1];
             let agrees = gap <= 20_000
                 && (1..=grouped.groups).contains(&probes)
                 && (width == 0 || (2..=16).contains(&width))
                 && starts[0] == Place::default()
                 && starts.is_sorted()
-                && starts[starts.len() - 1] <= end
+                && starts.iter().all(Place::fits)
+                && (last == Place::default() || last.blocks() == grouped.blocks)
                 && reach_holds(&reach, grouped.groups);
             Ok(agrees.then_some(Ivf {
                 gap,
@@ -153,7 +156,7 @@ fn numbers(bytes: &[u8]) -> impl Iterator<Item = f32> {
 
 /// How many centroids of this dimension one record holds: as many as fit the bytes of a block.
 pub(super) fn centroids_per_record(dimension: usize) -> usize {
-    (BLOCK_BYTES / (4 * dimension)).max(1)
+    (BLOCK_BYTES / (4 * dimension).max(1)).max(1)
 }
 
 /// Stages the centroids of an IVF, `centroids_per_record` to a record, in the order of the
@@ -181,16 +184,19 @@ pub(super) fn put_centroids_at(
     changes.put_vector(VectorRecord::Centroids(vector, number, place), value)
 }
 
-/// Hands `each` the bytes of every centroid of an IVF, in the order of the groups, read in
-/// place. Records that do not hold `groups` centroids of this dimension are damage.
+/// Reads the requested centroid range in place and checks its framing.
 fn each_centroid(
     read: &dyn Read,
     (vector, number, groups, dimension): (VectorId, u32, u32, usize),
     range: std::ops::Range<u32>,
     each: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let damage = || read.damaged("the centroids of an IVF are not as many as its groups");
+    if dimension == 0 || range.start > range.end || range.end > groups {
+        return Err(damage());
+    }
     let per = centroids_per_record(dimension) as u32;
-    let (mut count, mut whole) = (range.start, range.start <= range.end && range.end <= groups);
+    let (mut count, mut whole) = (range.start, true);
     let mut place = range.start / per;
     let from = VectorRecord::Centroids(vector, number, place);
     read.vectors(from, &mut |record, value| match record {
@@ -216,7 +222,7 @@ fn each_centroid(
     if whole && count == range.end {
         Ok(())
     } else {
-        Err(read.damaged("the centroids of an IVF are not as many as its groups"))
+        Err(damage())
     }
 }
 
@@ -318,9 +324,7 @@ pub(super) fn put_mean(
     changes.put_vector(VectorRecord::Mean(vector, ivf), value.collect())
 }
 
-/// The total of an IVF's packed members, read into memory that `held` is grown by first. A
-/// record that is missing for a partition whose entry says it has one, of another length, or
-/// with a number that is not finite, is damage.
+/// Reads a packed mean's count and finite sum into leased memory.
 pub(super) fn total(
     read: &dyn Read,
     vector: VectorId,

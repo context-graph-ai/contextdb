@@ -114,19 +114,9 @@ impl Planned {
     }
 }
 
-/// What a search would do with each partition it selects, in the order of their numbers:
-/// the one plan [`search`] runs and `.explain` prints. EXACT searches every slot of every
-/// one. INDEXED searches the nearest groups of every one, which for a partition with no
-/// IVF or an IVF of one group is every slot, through the slot screen alone. AUTO
-/// searches every slot of every one while the rows with a vector in all of them together are
-/// fewer than the column's `INDEXING_THRESHOLD`, and from there on the nearest groups of each
-/// partition that has an IVF and is usable, and every slot of the others. A filter on
-/// rows changes no route: it is asked of each row as the search visits it.
-///
-/// Only partition, pending and IVF records are read; EXACT reads no IVF record and
-/// answers no `probes`. What the list takes is taken from `lease` first and stays taken
-/// until the caller lets it go: [`directory::HELD`], its key tuple and the bytes of a `Planned`
-/// for each.
+/// Plans each selected partition from its metadata, without reading rows or blocks.
+/// AUTO can switch to IVF search at the column's indexing threshold. EXACT reads no IVF
+/// metadata. The lease covers the plans and the group boundaries they hold.
 pub(crate) fn plan(
     nearest: &Nearest<'_>,
     read: &dyn Read,
@@ -135,7 +125,9 @@ pub(crate) fn plan(
     let mut partitions = directory::selected(read, nearest.column, nearest.scope, lease)?;
     partitions.retain(|(tuple, _)| nearest.matching.is_none_or(|can| can(tuple)));
     lease.grow((partitions.len() * size_of::<Planned>()) as u64)?;
-    let live: u64 = partitions.iter().map(|(_, partition)| partition.live).sum();
+    let live = partitions
+        .iter()
+        .try_fold(0, |sum, (_, p)| super::unindexed::plus(read, sum, p.live))?;
     let mode = match nearest.mode {
         VectorSearchMode::Auto if live < nearest.column.index_at() => VectorSearchMode::Exact,
         mode => mode,
@@ -326,15 +318,22 @@ pub(super) fn gap_needed(
     reach: &mut [u32; LEVELS],
 ) -> Result<(u32, Vec<Place>)> {
     let before = lease.bytes();
-    lease.grow(4 * (query.len() + (LEVELS + 1) * grouped.groups as usize) as u64)?;
+    lease.grow((4 * query.len() + 8 * (LEVELS + 1) * grouped.groups as usize) as u64)?;
     let screen = Screen::new(query);
     // Each group's row counts its slots by the highest level they reach, none at the row's start.
-    let mut counts = vec![0_u32; (LEVELS + 1) * grouped.groups as usize];
+    let mut counts = vec![0_u64; (LEVELS + 1) * grouped.groups as usize];
     let mut ten: Vec<(f32, Place, usize, usize)> = Vec::with_capacity(11);
     let (mut all, mut seen) = ([0_u64; LEVELS], [0_u64; LEVELS]);
     for block in 0..grouped.blocks {
         let record = VectorRecord::Block(vector, grouped.number, block);
         pack::with_block(read, record, query.len(), &mut |slots| {
+            let last = Place {
+                block,
+                slot: slots.len() as u32 - 1,
+            };
+            if ivf.starts.last().is_none_or(|end| last >= *end) {
+                return Err(read.damaged(super::block::BROKEN));
+            }
             for slot in 0..slots.len() {
                 let (_, high, near) = screen.range(slots.slot(slot));
                 let slot = slot as u32;
@@ -359,7 +358,7 @@ pub(super) fn gap_needed(
     for (rank, (group, _)) in (1..).zip(&ranked) {
         let (row, mut above) = (&counts[(LEVELS + 1) * *group as usize..], 0);
         for at in (0..LEVELS).rev() {
-            above += u64::from(row[at + 1]);
+            above += row[at + 1];
             let of_ten = ten.iter().any(|one| one.2 == *group as usize && at < one.3);
             if 1000 * seen[at] < 999 * all[at] || of_ten {
                 reach[at] = reach[at].max(rank);
@@ -933,7 +932,7 @@ impl Found<'_> {
         let from = VectorRecord::Pending(run.0, run.1, &first);
         asked.read.vectors(from, &mut |record, slot| match record {
             VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
-                if slot.len() != slot_len(asked.dimension) {
+                if slot.len() != slot_len(asked.dimension) || !super::slot::valid_slot(slot) {
                     return Err(asked.read.damaged("a pending record is not a slot"));
                 }
                 self.look(asked, slot, key).map(|()| true)

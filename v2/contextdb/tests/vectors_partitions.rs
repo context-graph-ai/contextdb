@@ -34,7 +34,7 @@ fn declare_notes(db: &Database, dimension: usize, clauses: &str) {
         db,
         &format!(
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, \
-             kind INTEGER NOT NULL, v VECTOR({dimension}) PARTITION_KEY (ctx, kind) {clauses})"
+             kind INTEGER NOT NULL, tag INTEGER, v VECTOR({dimension}) PARTITION_KEY (ctx, kind) {clauses})"
         ),
     );
 }
@@ -222,7 +222,9 @@ fn vector_partition_identity_is_typed_sql_equality() {
     // Five key tuples that a careless comparison takes for fewer: three texts that differ in
     // the case of a letter or in a space at the end, and two tuples that print alike when
     // their values are written one after the other.
-    let tuples: [(&str, i64); 5] = [("ab", 1), ("Ab", 1), ("ab ", 1), ("1", 11), ("11", 1)];
+    let ab = "ab".repeat(550);
+    let (case, space) = (format!("A{}", &ab[1..]), format!("{ab} "));
+    let tuples: [(&str, i64); 5] = [(&ab, 1), (&case, 1), (&space, 1), ("1", 11), ("11", 1)];
     let tx = db.transaction().expect("begin");
     for n in 1..=100 {
         let (ctx, kind) = tuples[(n % 5) as usize];
@@ -233,7 +235,7 @@ fn vector_partition_identity_is_typed_sql_equality() {
     let sixth = db.execute(
         "INSERT INTO notes (id, ctx, kind, v) VALUES ($id, $ctx, $kind, $v)",
         &params! {
-            "id" => 101_i64, "ctx" => "AB", "kind" => 1_i64,
+            "id" => 101_i64, "ctx" => ab.to_uppercase(), "kind" => 1_i64,
             "v" => support::vector(101, DIMENSION),
         },
     );
@@ -271,45 +273,45 @@ fn vector_partition_identity_is_typed_sql_equality() {
         }
     };
     each_alone(&db, Some(20), "unsealed");
+    support::run(&db, "UPDATE notes SET tag = 1 WHERE id = 5");
+    assert_eq!(support::shown(&db, "SHOW VECTOR_PARTITIONS"), listed);
     support::seal_all(&db);
     each_alone(&db, None, "sealed");
 
-    // An UPDATE of a key column moves the row's vector. Row 5 is under ("ab", 1).
-    let found_under = |on: &dyn Run, ctx: &str, state: &str| -> bool {
+    // An UPDATE of a key column moves row 5's vector between two large text keys.
+    let found_under = |on: &dyn Run, (current, absent): (&str, &str), state: &str| {
         let stored = support::stored(&on, NOTES);
         let query = support::vector(5, DIMENSION);
-        let wanted = stored.nearest(|row| under(row, ctx, 1), &query, 1000);
-        let filter = format!("ctx = '{ctx}' AND kind = 1");
-        let sql = support::nearest_sql("notes", "v", Some(&filter), 1000);
-        support::assert_nearest(&on, &sql, &query, &wanted, state);
-        ids(&wanted).contains(&5)
+        for (ctx, found) in [(current, true), (absent, false)] {
+            let wanted = stored.nearest(|row| under(row, ctx, 1), &query, 1000);
+            let filter = format!("ctx = '{ctx}' AND kind = 1");
+            let sql = support::nearest_sql("notes", "v", Some(&filter), 1000);
+            support::assert_nearest(&on, &sql, &query, &wanted, state);
+            assert_eq!(ids(&wanted).contains(&5), found, "{state}");
+        }
     };
-    assert!(found_under(&db, "ab", "before the move"));
-    assert!(!found_under(&db, "Ab", "before the move"));
+    let old = (ab.as_str(), case.as_str());
+    let new = (old.1, old.0);
     let reader = support::open_reader(&folder, None);
     let tx = db.transaction().expect("begin");
-    support::run(&tx, "UPDATE notes SET ctx = 'Ab' WHERE id = 5");
-    // Inside the transaction it is under the new key and not under the old.
-    assert!(found_under(&tx, "Ab", "inside the moving transaction"));
-    assert!(!found_under(&tx, "ab", "inside the moving transaction"));
-    // For everyone else it has not moved.
+    found_under(&db, old, "before the move");
+    support::run(
+        &tx,
+        &format!("UPDATE notes SET ctx = '{case}' WHERE id = 5"),
+    );
+    found_under(&tx, new, "inside the moving transaction");
     for on in [&db as &dyn Run, &reader as &dyn Run] {
-        assert!(found_under(on, "ab", "beside the moving transaction"));
-        assert!(!found_under(on, "Ab", "beside the moving transaction"));
+        found_under(on, old, "beside the moving transaction");
     }
-    // The commit moves the row and its vector together.
     tx.commit().expect("commit");
     for on in [&db as &dyn Run, &reader as &dyn Run] {
-        assert!(found_under(on, "Ab", "after the move"));
-        assert!(!found_under(on, "ab", "after the move"));
+        found_under(on, new, "after the move");
     }
     each_alone(&db, None, "after the move, the moved vector pending");
     support::seal_all(&db);
     each_alone(&db, None, "after the move, everything sealed");
-    // Back again, in a statement of its own.
-    support::run(&db, "UPDATE notes SET ctx = 'ab' WHERE id = 5");
-    assert!(found_under(&db, "ab", "after the move back"));
-    assert!(!found_under(&db, "Ab", "after the move back"));
+    support::run(&db, &format!("UPDATE notes SET ctx = '{ab}' WHERE id = 5"));
+    found_under(&db, old, "after the move back");
     each_alone(&db, None, "after the move back");
 }
 
@@ -365,38 +367,39 @@ fn vector_partition_limit_counts_and_refuses() {
     let folder = support::folder("partition-limit");
     let db = support::open(&folder);
 
-    // With no MAX_PARTITIONS written the limit is 256.
     support::run(
         &db,
-        "CREATE TABLE wide (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, \
-         v VECTOR(4) PARTITION_KEY (ctx))",
+        "CREATE TABLE wide (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, state TEXT DEFAULT 'open', \
+         v VECTOR(4) PARTITION_KEY (ctx)) STATE MACHINE (state: open -> archived) \
+         PROPAGATE ON STATE archived EXCLUDE VECTOR",
     );
-    let wide = "INSERT INTO wide (id, ctx, v) VALUES ($id, $ctx, $v)";
+    let wide = |on: &dyn Run, id, ctx| {
+        on.run(
+            "INSERT INTO wide (id, ctx, v) VALUES ($id, $ctx, $v)",
+            &params! {"id" => id, "ctx" => ctx, "v" => support::vector(id, 4)},
+        )
+    };
     let tx = db.transaction().expect("begin");
     for n in 1..=256_i64 {
-        tx.execute(
-            wide,
-            &params! { "id" => n, "ctx" => n, "v" => support::vector(n, 4) },
-        )
-        .unwrap_or_else(|error| panic!("partition {n} of 256 was refused: {error:?}"));
+        wide(&tx, n, n)
+            .unwrap_or_else(|error| panic!("partition {n} of 256 was refused: {error:?}"));
     }
     tx.commit().expect("commit 256 partitions");
-    let past = db.execute(
-        wide,
-        &params! { "id" => 257_i64, "ctx" => 257_i64, "v" => support::vector(257, 4) },
-    );
-    match past {
+    match wide(&db, 257, 257) {
         Err(Error::VectorPartitionLimitExceeded {
             index,
             max_partitions: 256,
         }) => assert_eq!((index.table.as_str(), index.column.as_str()), ("wide", "v")),
         other => panic!("partition 257 with no MAX_PARTITIONS written got {other:?}"),
     }
-    db.execute(
-        wide,
-        &params! { "id" => 258_i64, "ctx" => 256_i64, "v" => support::vector(258, 4) },
-    )
-    .expect("a second row under an existing partition");
+    wide(&db, 258, 256).expect("a second row under an existing partition");
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM wide"), 257);
+    let tx = db.transaction().unwrap();
+    support::run(&tx, "UPDATE wide SET state = 'archived' WHERE id = 1");
+    wide(&tx, 257, 257).expect("excluding the last vector frees its partition");
+    tx.commit().unwrap();
+    support::run(&db, "UPDATE wide SET ctx = 258 WHERE id = 1");
+    support::run(&db, "DELETE FROM wide WHERE id = 1");
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM wide"), 257);
 
     // A column with MAX_PARTITIONS 2, and two partitions of ten rows.

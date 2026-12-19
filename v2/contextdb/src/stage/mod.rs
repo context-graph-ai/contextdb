@@ -241,10 +241,8 @@ pub(crate) struct Rules<'a> {
     /// behind the primary key (`__pk_...`) is left out: it holds none, a row is kept under its
     /// key.
     indexes: Vec<Index<'a>>,
-    /// For each VECTOR column with a PARTITION_KEY: where it is in a row, then where the
-    /// columns of its key are. The rows a statement stages in such a table are noted in the
-    /// transaction's tally of partitions.
-    partitions: Vec<Vec<usize>>,
+    /// The vector, its key, and any excluding state column, with the end of the key.
+    partitions: Vec<(Vec<usize>, usize)>,
     /// Where the VECTOR columns that keep a vector in one byte a number are in a row.
     reduced: Vec<usize>,
     /// The number of the change set's last queued note when the statement began: the notes
@@ -282,12 +280,22 @@ impl<'a> Rules<'a> {
         });
         let reduced = table.vectors.iter();
         let reduced = reduced.filter(|vector| vector.quantization == Quantization::Sq8);
-        let vectors = table.vectors.iter();
-        let vectors = vectors.filter(|vector| !vector.partition_key.is_empty());
-        let partitions = vectors.map(|vector| {
-            let names = std::iter::once(&vector.column).chain(&vector.partition_key);
-            names.map(|name| table.column(name)).collect()
-        });
+        let state = table
+            .meta
+            .state_machine
+            .as_ref()
+            .filter(|_| !table.rules.exclude_vector_states.is_empty());
+        let partitions = table
+            .vectors
+            .iter()
+            .filter(|v| !v.partition_key.is_empty())
+            .map(|v| {
+                let names = std::iter::once(&v.column).chain(&v.partition_key);
+                let columns = names
+                    .chain(state.map(|m| &m.column))
+                    .map(|name| table.column(name));
+                Ok((columns.collect::<Result<_>>()?, 1 + v.partition_key.len()))
+            });
         Ok(Rules {
             table,
             given,
@@ -589,7 +597,7 @@ impl<'a> Rules<'a> {
     /// group that column is in.
     fn needs(&self, changed: &[usize], needed: &mut [bool]) {
         let indexes = self.indexes.iter().map(|index| &index.columns);
-        let groups = indexes.chain(&self.partitions);
+        let groups = indexes.chain(self.partitions.iter().map(|(columns, _)| columns));
         let touched = groups.filter(|group| group.iter().any(|at| changed.contains(at)));
         for &at in touched.flatten() {
             needed[at] = true;
@@ -838,20 +846,24 @@ impl<'a> Rules<'a> {
                 changes.put_index(index.id, entry, key.clone())?;
             }
         }
-        // Noted once nothing can refuse the row any more.
-        if new_key || self.partitions.iter().any(|group| differs(group)) {
-            for group in &self.partitions {
+        let cells_with_left = |row: Vec<Value>| {
+            let mut cells: Vec<_> = row.into_iter().map(Cell::Here).collect();
+            for (at, beside) in &left {
+                cells[*at] = Cell::Beside(beside.clone());
+            }
+            cells
+        };
+        if new_key || self.partitions.iter().any(|(group, _)| differs(group)) {
+            for (group, end) in &self.partitions {
                 if row[group[0]] != Value::Null {
                     let vector = || table.meta.columns[group[0]].name.clone();
-                    self.identity(vector, &pick(&group[1..], &row), &[])?;
+                    self.identity(vector, &pick(&group[1..*end], &row), &[])?;
                 }
             }
-            // The row as it was read: a statement that reaches here read all of it that the
-            // tally looks at.
             let before = was.map(|(_, old)| Row {
                 bytes: 0,
                 written: None,
-                cells: old.iter().cloned().map(Cell::Here).collect(),
+                cells: cells_with_left(old.to_vec()),
             });
             partitions.note(table, before.as_ref(), Some((&row, &left)), &*changes)?;
         }
@@ -864,10 +876,7 @@ impl<'a> Rules<'a> {
             }
             _ => None,
         };
-        let mut cells: Vec<Cell> = row.into_iter().map(Cell::Here).collect();
-        for (at, beside) in left {
-            cells[at] = Cell::Beside(beside);
-        }
+        let cells = cells_with_left(row);
         self.keep(changes)?;
         changes.put_row(table.id, key, cells, compact, new_key)?;
         self.acyclic(&*changes, edge)?;

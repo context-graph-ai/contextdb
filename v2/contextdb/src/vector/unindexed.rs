@@ -40,15 +40,21 @@ impl Totals {
     pub(crate) fn load(read: &dyn Read, catalog: &Catalog) -> Result<Self> {
         let mut totals = Self::default();
         for column in catalog.tables().iter().flat_map(|table| &table.vectors) {
-            let mut live = 0;
+            let mut live = 0_u64;
             build::entries(read, column, None, &mut |_, p| {
-                live += p.live;
+                live = plus(read, live, p.live)?;
                 Ok(true)
             })?;
             totals.values.insert(column.id, live);
         }
         Ok(totals)
     }
+}
+
+pub(super) fn plus(read: &dyn Read, count: u64, more: u64) -> Result<u64> {
+    count
+        .checked_add(more)
+        .ok_or_else(|| read.damaged("a count of the vector part is too large"))
 }
 
 /// The totals of the columns a commit changed, to publish after the storage commit, and
@@ -84,23 +90,10 @@ struct Count {
     made: u64,
 }
 
-/// Stages the vector records that the rows staged in `changes` call for.
-///
-/// For every staged row of a table with a VECTOR column, the row as the change set's committed
-/// moment has it is compared with the row as staged. A vector that is new, changed, or under
-/// other partition key values goes on its partition's pending list; the list it was on, if it
-/// was on one, lets it go, and a vector that was on none leaves a sealed slot, which a `Left`
-/// record says from then on. A partition is made when its first vector arrives and removed,
-/// with every record kept for it, when its last one leaves. A row whose vector and partition
-/// key values are as they were stages nothing.
-///
-/// Every vector that leaves is taken out before any arrives, so at the limit a commit may
-/// move the last vector of one partition into a new one.
-///
-/// The commit function calls this under the commit lock, after the change set is laid over the
-/// newest moment and every other rule has passed. Refuses with `VectorPartitionLimitExceeded`
-/// when a column would end the commit with more partitions than it may have, and stages
-/// nothing for a change set that staged no row.
+/// Compares staged rows with the latest committed view under the commit lock. Changed
+/// vectors leave the pending list or log a sealed departure, then join their new pending
+/// lists. Departures go first, so the last row of a partition can move at the partition limit.
+/// Empty partitions are removed. A concurrent write that fills the limit can refuse the commit.
 pub(crate) fn track_unindexed(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -171,7 +164,7 @@ pub(crate) fn track_unindexed(
             let count = counts.entry(moved.vector).or_default();
             let next = VectorNumber::NextPartition(moved.vector);
             // A number is never given twice, and a column has 4,294,967,296 of them.
-            let number = changes.vector_number(next)? + count.made;
+            let number = plus(changes, changes.vector_number(next)?, count.made)?;
             entered.number = u32::try_from(number).map_err(|_| {
                 not_supported("more than 4,294,967,296 partitions over the life of a VECTOR column")
             })?;
@@ -220,7 +213,7 @@ pub(crate) fn track_unindexed(
             .ok_or_else(|| changes.damaged(directory::SHORT))?;
         let unindexed = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
         changes.put_vector(unindexed, moved.slot.clone())?;
-        pending += 1;
+        pending = plus(changes, pending, 1)?;
         if more + 4 > super::block::BLOCK_BYTES as u64
             || changes
                 .setting(UnindexedVectorLimit as usize)?
@@ -259,13 +252,17 @@ pub(crate) fn track_unindexed(
         let partitions = VectorNumber::Partitions(*vector);
         let now = changes
             .vector_number(partitions)?
-            .saturating_add_signed(count.change);
+            .checked_add_signed(count.change)
+            .ok_or_else(|| changes.damaged(directory::SHORT))?;
         changes.put_vector_number(partitions, now)?;
         if count.made == 0 {
             continue;
         }
         let next = VectorNumber::NextPartition(*vector);
-        changes.put_vector_number(next, changes.vector_number(next)? + count.made)?;
+        changes.put_vector_number(
+            next,
+            plus(changes, changes.vector_number(next)?, count.made)?,
+        )?;
         // A statement over the limit was refused when it ran, so this is the refusal only a
         // commit can see: another transaction made a partition while this one was open.
         if let Some((table, declared)) = catalog.vector(*vector)
@@ -282,7 +279,10 @@ pub(crate) fn track_unindexed(
     for ((vector, _), partition) in &touched {
         let total = result.totals.values.entry(*vector);
         let total = total.or_insert_with(|| before.live(*vector));
-        *total = *total - partition.was.map_or(0, |was| was.live) + partition.now.live;
+        let left = total
+            .checked_sub(partition.was.map_or(0, |was| was.live))
+            .ok_or_else(|| changes.damaged(directory::SHORT))?;
+        *total = plus(changes, left, partition.now.live)?;
     }
     for ((vector, _), partition) in &touched {
         let (_, column) = catalog.vector(*vector).expect("a staged vector's column");
