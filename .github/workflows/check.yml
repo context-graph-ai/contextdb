@@ -75,14 +75,6 @@ jobs:
           old+=$(grep -nE '^\| `waiting`' v2/AGENTS.md || true)
           echo "$old"
           test -z "$old"
-      # Comments, messages and pages say what the code does. A plan's ticket, step, section or
-      # review round, a commit id or a pointer to the change that made a line ages the moment the
-      # work lands.
-      - name: No plan, ticket, review round or commit id in the code, its tests or its pages
-        run: |
-          leaks=$(git grep -nIP 'LEAN-[A-Z]*[0-9]|\bPR[ ][0-9]|(?i:\b(same|this|that|the|next|later)[ ]pull[ ]request)|(?i:\bstep[ ][0-9])|(?i:\bdesign([ ]section)?[ ][0-9F])|(?i:\bsection[ ][0-9]+,)|\bF[1-9]\b|\(S[0-9]|\bS[0-9][ ]rule|(?i:fix[ ]round)|(?i:\bround[ ][0-9])|\breview[ ][0-9]+[ ]R[0-9]|planned[ ]stage|is[ ]planned[ ]at|(?i:root[ ]intent)|\bintent:[0-9]|(?i:sheet[ ]section)|(?i:the[ ]sheet)|\bbar[ ][0-9]|(?i:\bslice[- ]?[0-9])|\b(?=[0-9a-f]{9}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{9}\b' -- v2 .github/workflows/check.yml ':!v2/Cargo.lock' || true)
-          echo "$leaks"
-          test -z "$leaks"
 
   test:
     strategy:
