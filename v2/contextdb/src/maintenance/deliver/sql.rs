@@ -6,11 +6,11 @@ use super::*;
 
 /// Runs the sink's SQL function for `selected` and commits its writes with the sink's position.
 ///
-/// The saved values and column defaults are bound before taking the writer's turn.
-/// Under the turn it checks that the Rust code the function's write needs is here, and that the delivery is still owed by the same sink and function. Only then are old
-/// events deleted for room, without waiting, and the check of the delivery is made again, since
-/// that can delete the event. A delivery no longer owed is chosen afresh from the sink's saved
-/// position.
+/// Under the writer's turn it checks that the Rust code the function's write needs is here,
+/// that the delivery is still owed by the same sink and function, and then binds the saved values
+/// and column defaults. Only then are old events deleted for room, without waiting, and the check
+/// of the delivery is made again, since that can delete the event. A delivery no longer owed is
+/// chosen afresh from the sink's saved position.
 pub(super) fn run_sql_delivery(
     open: &Open,
     (runner, function): (&Runner, &Function),
@@ -20,21 +20,20 @@ pub(super) fn run_sql_delivery(
     let generation = open.cancelled.load(Relaxed);
     let now = crate::system::now_millis(&*open.clock);
     let mut held = open.quota.lease(0, "SQL delivery")?;
-    let params = match bind(
-        open,
-        &function.reads,
-        &mut selected.event.payload,
-        &mut held,
-    ) {
-        Ok(params) => params,
-        Err(error) => return save_refused_delivery(open, runner, &selected, pass, error.into()),
-    };
     let turn = open.turn()?;
     open.admit_statement(&function.plan, &Reader::admin(), None)?;
     if unavailable(open, runner, &selected, None)?.is_some() {
         drop(turn);
         return pass.reselect(open);
     }
+    let payload = &mut selected.event.payload;
+    let params = match bind(open, &function.reads, payload, &mut held) {
+        Ok(params) => params,
+        Err(error) => {
+            drop(turn);
+            return save_refused_delivery(open, runner, &selected, pass, error.into());
+        }
+    };
     pass.report.progressed = true;
     let turn = turn.delete_old_events_without_waiting()?;
     if unavailable(open, runner, &selected, None)?.is_some() {

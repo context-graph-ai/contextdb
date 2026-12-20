@@ -726,7 +726,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         let limit = support::data_file(&folder);
         db.set_disk_limit(limit).unwrap();
         support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
-        let refused = support::fill_until_refused(&db, "fill", 12_000, 1024);
+        let refused = support::fill_until_refused(&db, "fill", 12_000, 1025);
         support::assert_disk_refusal(Err::<(), _>(refused));
         db.run_maintenance_cycle()
             .expect("a seal refused for room is recorded, and the cycle goes on");
