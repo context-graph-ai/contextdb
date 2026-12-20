@@ -353,7 +353,7 @@ fn check_pairing(
                 };
                 let purge = matches!(source, EventSource::Purge { .. });
                 for column in columns {
-                    let omitted = |at| {
+                    let omitted = |at: usize| {
                         crate::store::event_omits_column(
                             found.meta.columns[at].column_type,
                             found.rules.event_excluded_columns.contains(&at),
