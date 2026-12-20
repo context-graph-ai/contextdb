@@ -621,6 +621,8 @@ schedule's name. A tick goes only to code connected through a handle that is not
 under the writer's turn, with no host code, so it also works in `contextdb --write`. The function
 reads the saved row as `$table.column` and runs with the engine's full authority, as `system`;
 only the saved values it reads are decoded.
+The function runs under the database writer lock, so keep it small and index the columns it
+uses to find rows because a slow update stalls concurrent writers.
 Its writes and the sink's position commit together: a delivery is done exactly when its effects
 are saved, and a crash before that runs it again. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit

@@ -559,6 +559,7 @@ impl PassState {
         ) {
             defer(open, &mut self.report.deferred, 1)?;
             self.report.note_tried_and_owed(id, runner)?;
+            state.done = true;
         }
         Ok(())
     }

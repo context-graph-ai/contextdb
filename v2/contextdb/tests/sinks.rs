@@ -386,8 +386,22 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     }
     let called = Arc::new(Mutex::new(Vec::new()));
     let into = called.clone();
+    let uncertain = db
+        .connect_sink("out", None, move |event| {
+            into.lock().unwrap().push(event.route.clone());
+            Err(contextdb::SinkError::OutcomeUncertain("retry".into()))
+        })
+        .unwrap();
+    assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
+    assert_eq!(*called.lock().unwrap(), ["a"], "z must wait for a");
+    uncertain.disconnect();
+    called.lock().unwrap().clear();
+    let into = called.clone();
     let retrying = db.connect_sink("out", None, move |event| {
         into.lock().unwrap().push(event.route.clone());
+        if event.route == "a" {
+            return Ok(());
+        }
         Err(contextdb::SinkError::Transient("later".into()))
     });
     let retrying = retrying.expect("connect code that asks to be tried again");
@@ -405,7 +419,7 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     drop(retrying);
     let kept = connect(&db, "out");
     let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!(report.delivered, Some(2));
+    assert_eq!(report.delivered, Some(1));
     let routes: Vec<_> = kept
         .events
         .lock()
@@ -413,7 +427,7 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
         .iter()
         .map(|e| e.route.clone())
         .collect();
-    assert_eq!(routes, ["a", "z"]);
+    assert_eq!(routes, ["z"]);
     drop(kept);
     close(db);
 }
@@ -1617,24 +1631,24 @@ fn insert_rows(db: &Database, ids: std::ops::Range<i64>) {
     run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
 }
 
-/// A pass makes at most 256 calls, and none it leaves undone waits for good. The next pass
-/// begins at the sink after the last caller, each sink after the call it made last there, then
-/// gives the retries before that their turn; and a sink so resumed takes at most 128 deliveries
-/// from the log, counted across passes, before it goes back for them. So a 257th delivery behind
-/// 256 retries, a 257th sink behind 256 retrying ones, one ready row among three retrying sinks,
-/// and a retry among two sinks given 128 new rows each before every pass are all made.
+/// A failed callback stops only its sink. Recovery retries the failed row before later
+/// rows, and the 256-call cap still rotates both within a backlog and across sinks.
 #[test]
 fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     let out = ["out".to_owned()];
-    let ready = |_: &str, id: i64, _: usize| id == 257;
-    let (db, made) = rotation("resume-within-sink", (&out, 257), ready, (2, |_, _| {}));
-    assert_eq!(made[0].0, (Some(0), Some(256)));
-    assert_eq!(made[0].1.len(), 256, "a pass makes 256 calls");
-    assert_eq!(made[1].0.0, Some(1));
+    let ready = |_: &str, id: i64, before: usize| id != 1 || before > 0;
+    let (db, made) = rotation("resume-within-sink", (&out, 257), ready, (3, |_, _| {}));
+    assert_eq!(made[0].0, (Some(0), Some(1)));
+    assert_eq!(made[0].1, [("out".to_owned(), 1)], "stop at the failure");
+    assert_eq!(made[1].0.0, Some(256));
     let ids: Vec<i64> = made[1].1.iter().map(|(_, id)| *id).collect();
-    let expected: Vec<i64> = [257].into_iter().chain(1..=255).collect();
-    assert_eq!(ids, expected, "after the last call, then the first retry");
-    assert_eq!(db.sink_metrics("out").unwrap().queued, 256);
+    assert_eq!(
+        ids,
+        (1..=256).collect::<Vec<_>>(),
+        "retry first, then in order"
+    );
+    assert_eq!(made[2].1, [("out".to_owned(), 257)]);
+    assert_eq!(db.sink_metrics("out").unwrap().queued, 0);
     close(db);
 
     let sinks: Vec<String> = (0..257).map(|at| format!("s{at:03}")).collect();
@@ -1647,18 +1661,18 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     close(db);
 
     let sinks = ["a", "b", "c"].map(str::to_owned);
-    let ready = |sink: &str, id: i64, _: usize| (sink, id) == ("b", 86);
+    let ready = |_: &str, _: i64, _: usize| true;
     let (db, made) = rotation("resume-each-sink", (&sinks, 100), ready, (2, |_, _| {}));
-    assert_eq!(made[0].0.0, Some(0));
+    assert_eq!(made[0].0.0, Some(256));
     let each = |sink: &str| made[0].1.iter().filter(|c| c.0 == sink).count();
     assert_eq!([each("a"), each("b"), each("c")], [86, 85, 85], "in turn");
-    assert_eq!(made[1].0.0, Some(1));
+    assert_eq!(made[1].0.0, Some(44));
     assert_eq!(
         made[1].1[..3],
         [("b", 86), ("c", 86), ("a", 87)].map(|(sink, id)| (sink.to_owned(), id)),
         "the next pass begins at the sink after the last caller, each where it was left"
     );
-    assert_eq!(db.sink_metrics("b").unwrap().delivered, 1);
+    assert_eq!(db.sink_metrics("b").unwrap().delivered, 100);
     close(db);
 
     let sinks = ["a", "b"].map(str::to_owned);
@@ -1667,9 +1681,11 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
         insert_rows(db, 128 * pass as i64 + 1..128 * (pass as i64 + 1) + 1)
     };
     let (db, made) = rotation("retry-among-new-rows", (&sinks, 128), ready, (3, more));
-    assert_eq!(made[0].1.len(), 256, "each sink makes 128 calls a pass");
-    assert_eq!(made[1].1.len(), 256, "new rows only");
-    assert_eq!(made[2].1[0], ("a".to_owned(), 1), "the retry first");
+    assert_eq!(made[0].1.len(), 129, "the other sink drains its backlog");
+    assert_eq!(made[0].0, (Some(128), Some(1)));
+    assert_eq!(made[1].1.len(), 256);
+    assert_eq!(made[1].1[0], ("a".to_owned(), 1), "the retry first");
+    assert_eq!(made[2].1.len(), 256);
     assert_eq!(db.sink_metrics("a").unwrap().retried, 1);
     close(db);
 }
