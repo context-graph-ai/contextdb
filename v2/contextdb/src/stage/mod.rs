@@ -36,7 +36,9 @@ use crate::schema::{Catalog, Quantization, Table};
 use crate::sql::plan::InsertPlan;
 use crate::sql::{Expr, Plan};
 pub(crate) use crate::store::split_cells as split;
-use crate::store::{Beside, Cell, ChangeSet, Compact, Entry, IndexId, KEY_LIMIT, Key, Read, Row};
+use crate::store::{
+    Beside, Cell, ChangeSet, Compact, Entry, IndexId, KEY_LIMIT, Key, Read, Row, join_cells,
+};
 use crate::types::{
     self, ColumnDefault, ColumnType, Error, Result, SortDirection, TxId, Value, shown, typed,
 };
@@ -841,13 +843,6 @@ impl<'a> Rules<'a> {
                 changes.put_index(index.id, entry, key.clone())?;
             }
         }
-        let cells_with_left = |row: Vec<Value>| {
-            let mut cells: Vec<_> = row.into_iter().map(Cell::Here).collect();
-            for (at, beside) in &left {
-                cells[*at] = Cell::Beside(beside.clone());
-            }
-            cells
-        };
         if new_key || self.partitions.iter().any(|(group, _)| differs(group)) {
             for (group, end) in &self.partitions {
                 let at = group[0];
@@ -862,7 +857,7 @@ impl<'a> Rules<'a> {
             let before = was.map(|(_, old)| Row {
                 bytes: 0,
                 written: None,
-                cells: cells_with_left(old.to_vec()),
+                cells: join_cells(old.to_vec(), &left),
             });
             partitions.note(table, before.as_ref(), Some((&row, &left)), &*changes)?;
         }
@@ -875,7 +870,7 @@ impl<'a> Rules<'a> {
             }
             _ => None,
         };
-        let cells = cells_with_left(row);
+        let cells = join_cells(row, &left);
         self.keep(changes)?;
         changes.put_row(table.id, key, cells, compact, new_key)?;
         self.acyclic(&*changes, edge)?;

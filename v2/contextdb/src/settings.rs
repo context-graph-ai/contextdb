@@ -99,6 +99,10 @@ impl Setting {
             other => other.number(),
         }
     }
+
+    pub(crate) fn cascade_limit_exceeded(declared: Declared, depth: u32) -> bool {
+        u64::from(depth) > CascadeDepthLimit.effective(declared).unwrap_or(u64::MAX)
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {

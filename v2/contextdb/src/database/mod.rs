@@ -31,7 +31,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::maintenance::{self, Maintenance, MaintenanceReport};
 use crate::memory::Quota;
@@ -43,7 +43,7 @@ use crate::reader::{defer, listening_here, retiring_here};
 use crate::schema;
 use crate::sql::ast::{BinOp, ColumnRef};
 use crate::sql::{self, Effect, Expr, Plan};
-use crate::store::{Cell, Read, STORE_ID, View};
+use crate::store::{Cell, Read};
 use crate::system;
 use crate::types::{Error, Result, StoreId, TableMeta, TxId, Value};
 
@@ -504,7 +504,7 @@ impl Database {
     pub fn export_backup(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.opened()?;
         let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.quota, store_id(&view)?)
+        maintenance::export(&view, dest.as_ref(), &open.quota, view.store_id()?)
     }
 
     /// Runs one cycle of maintenance and returns what it did.
@@ -607,10 +607,12 @@ impl Handle {
     }
 }
 
-fn store_id(view: &View) -> Result<StoreId> {
-    let high = view.number(STORE_ID.0)?;
-    let low = view.number(STORE_ID.1)?;
-    Ok(StoreId(crate::Uuid::from_u64_pair(high, low)))
+fn lock_delivery_outside_sink<'a>(open: &'a Open, statement: &str) -> Result<MutexGuard<'a, ()>> {
+    if open.deliveries.in_sink_call() {
+        let operation = format!("{statement} inside a sink");
+        return Err(Error::CallbackReentry { operation });
+    }
+    Ok(locked(&open.deliveries.active))
 }
 
 impl<A> Database<A> {
@@ -628,7 +630,7 @@ impl<A> Database<A> {
 
     /// The id kept by this store across reopen, move and restore.
     pub fn store_id(&self) -> Result<StoreId> {
-        store_id(&self.opened()?.newest()?.0)
+        self.opened()?.newest()?.0.store_id()
     }
 
     fn subscription<T>(
@@ -844,13 +846,9 @@ impl<A> Database<A> {
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
-                if let Some(statement) = alone
-                    && open.deliveries.in_sink_call()
-                {
-                    let operation = format!("{statement} inside a sink");
-                    return Err(Error::CallbackReentry { operation });
-                }
-                let _delivery = alone.map(|_| locked(&open.deliveries.active));
+                let _delivery = alone
+                    .map(|statement| lock_delivery_outside_sink(open, statement))
+                    .transpose()?;
                 let held = open.writing_turn_with_room(&admit)?;
                 let through = !matches!(plan, Plan::Insert(_));
                 let mut staged = held.stage(through, reader)?;

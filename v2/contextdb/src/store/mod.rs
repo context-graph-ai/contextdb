@@ -74,7 +74,7 @@ use redb::{ReadTransaction, ReadableDatabase, TableDefinition, WriteTransaction}
 
 use crate::memory::{Lease, PeakLease, Quota};
 pub(crate) use crate::memory::{reader_page_cache_bytes, writer_page_cache_bytes};
-use crate::settings::Declared;
+use crate::settings::{Declared, Setting};
 use crate::system::{Opening::Folder, locked};
 use crate::types::{Error, Result, RowOperation, SortDirection, StoreId, TxId, Value, heap_bytes};
 pub use changes::ChangeSet;
@@ -102,7 +102,9 @@ use layers::{overlay, staged_in};
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
 pub(crate) use perishable::{Perishable, Working, form};
 pub(crate) use reader::ReadStore;
-pub(crate) use record::{most, put_value, read_value, split_cells, value_len, value_prefix};
+pub(crate) use record::{
+    join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
+};
 pub(crate) use sinks::{
     DeliveryFailure, OwnedPendingId, PendingDelivery, PendingId, PendingState, SinkPosition,
     SinkRecord, read_record,
@@ -408,6 +410,9 @@ pub(crate) type StagedValues<'a> = (&'a [Value], &'a [(usize, Beside)]);
 pub(crate) trait Read {
     fn committed(&self) -> &View;
     fn setting(&self, at: usize) -> Result<Declared>;
+    fn effective(&self, at: Setting) -> Result<Option<u64>> {
+        Ok(at.effective(self.setting(at as usize)?))
+    }
     fn settings(&self) -> Result<crate::settings::Values> {
         crate::settings::load(|at| self.setting(at)).map_err(|error| match error {
             Error::PlanError(reason) => self.damaged(&reason),
@@ -557,14 +562,9 @@ fn shown(row: &StagedRow, cover: &mut PeakLease) -> Result<Option<Row>> {
     };
     let bytes = row.bytes;
     cover.cover(bytes)?;
-    let mut cells: Vec<Cell> = values.iter().cloned().map(Cell::Here).collect();
-    for (slot, kept) in &row.left {
-        cells[*slot] = Cell::Beside(kept.clone());
-    }
-    let written = row.written;
     Ok(Some(Row {
-        cells,
-        written,
+        cells: join_cells(values.clone(), &row.left),
+        written: row.written,
         bytes,
     }))
 }

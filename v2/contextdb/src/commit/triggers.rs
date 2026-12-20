@@ -14,7 +14,7 @@ use crate::events::triggers_on;
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
 use crate::schema::{Catalog, Table};
-use crate::settings::CascadeDepthLimit;
+use crate::settings::{CascadeDepthLimit, Setting};
 use crate::sql::ast::NamedDeclaration;
 use crate::sql::{Effect, Plan};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
@@ -320,7 +320,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
         };
         let first = save.staged.borrow();
         let tx = first.number;
-        let limit = CascadeDepthLimit.effective(first.changes.setting(CascadeDepthLimit as usize)?);
+        let limit = first.changes.setting(CascadeDepthLimit as usize)?;
         dispatch.enqueue(&first, first.changes.rows_changed_since(0), 0)?;
         drop(first);
         let mut after = vec![b'N'];
@@ -337,7 +337,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
             } = fired;
             // At the largest representable depth, only an actual child refuses the write.
             let depth = parent_depth.saturating_add(1);
-            if parent_depth == u32::MAX || limit.is_some_and(|n| u64::from(depth) > n) {
+            if parent_depth == u32::MAX || Setting::cascade_limit_exceeded(limit, depth) {
                 return Err(Error::TriggerCascadeDepthExceeded {
                     trigger_name,
                     depth,
@@ -383,18 +383,12 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
 fn run_code(open: &Open, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
     let callback = open.triggers.trigger_callback(&context.trigger_name)?;
     set_firing(open, Some(context.trigger_name.clone()), false);
-    catch_unwind(AssertUnwindSafe(|| callback(save, &context))).or_else(|payload| {
+    catch_unwind(AssertUnwindSafe(|| callback(save, &context))).map_err(|payload| {
         let text = crate::system::panic_text(&*payload);
-        let bytes = "panic: ".len() + text.len();
-        let _held = save
-            .staged
-            .borrow()
-            .quota
-            .lease(bytes as u64, "trigger panic reason")?;
-        Err(Error::TriggerCallbackFailed {
+        Error::TriggerCallbackFailed {
             trigger_name: context.trigger_name,
-            reason: format!("panic: {text}"),
-        })
+            reason: crate::types::excerpt(format_args!("panic: {text}")),
+        }
     })?
 }
 

@@ -46,7 +46,6 @@
 use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention};
-use crate::types::SinkOverflowPolicy;
 use std::num::NonZeroU64;
 
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
@@ -54,6 +53,20 @@ use std::num::NonZeroU64;
 const ROOM_PAGES: u64 = 8;
 const EVENTS_DELETED: &str =
     "the oldest saved events were deleted to free the room it missed; run it again";
+
+pub(super) fn retention_size_ceiling(read: &impl Read, size: Option<Declared>) -> Result<Ceiling> {
+    let size = match size {
+        Some(size) => EventRetentionSize.effective(size),
+        None => read.effective(EventRetentionSize)?,
+    };
+    Ok(size.map_or(Ceiling::Unlimited, Ceiling::Bytes))
+}
+
+pub(super) fn sink_holds_events(catalog: &Catalog, name: &str, for_room: bool) -> bool {
+    catalog
+        .sink(name)
+        .is_some_and(|(_, sink)| sink.holds_events(for_room))
+}
 
 /// What deleting old events for a write's room found: the disk usage when the write must wait
 /// for room, and whether any event was deleted.
@@ -279,12 +292,7 @@ impl Open {
         } else {
             DELETE_BATCH_KEYS
         };
-        let holds = |sink: &str| {
-            catalog.sink(sink).is_some_and(|(_, decl)| {
-                decl.max_waiting_bytes.is_some()
-                    && (!for_room || decl.overflow_policy == SinkOverflowPolicy::RefuseWrites)
-            })
-        };
+        let holds = |name: &str| sink_holds_events(&catalog, name, for_room);
         loop {
             let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
             let staged =
@@ -322,12 +330,10 @@ impl Open {
         last: Option<TxId>,
     ) -> Result<()> {
         let (view, _) = self.newest()?;
-        let keep = EventRetentionSize
-            .effective(view.setting(EventRetentionSize as usize)?)
-            .map_or(Ceiling::Unlimited, Ceiling::Bytes);
+        let keep = retention_size_ceiling(&view, None)?;
         let mut cached = locked(&self.retention);
-        let saved_before = EventRetentionAge
-            .effective(view.setting(EventRetentionAge as usize)?)
+        let saved_before = view
+            .effective(EventRetentionAge)?
             .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age))
             .filter(|&before| cached.earliest.is_none_or(|at| at < before));
         let bytes = view.saved_event_bytes()?;

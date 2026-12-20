@@ -1,13 +1,12 @@
 //! The sinks a handle connects, what an operator does about a sink — see how far it has got,
 //! and send it back or forward.
 
-use super::Database;
+use super::{Database, lock_delivery_outside_sink};
 use crate::commit::CommitKind::Bookkeeping;
 use crate::events::Deliveries;
 use crate::memory::Owned;
 use crate::schema::Named;
 use crate::store::{ChangeSet, SinkPosition, View};
-use crate::system::locked;
 use crate::types::event::EventId;
 use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
 use std::sync::{Arc, Weak};
@@ -151,11 +150,7 @@ pub(super) fn bookkeep(
     moved: Option<&str>,
     stage: impl FnOnce(&mut ChangeSet, &crate::schema::Catalog) -> Result<()>,
 ) -> Result<()> {
-    if open.deliveries.in_sink_call() {
-        let operation = format!("{statement} inside a sink");
-        return Err(Error::CallbackReentry { operation });
-    }
-    let _pass = locked(&open.deliveries.active);
+    let _pass = lock_delivery_outside_sink(open, statement)?;
     let mut staged = open.turn()?.stage(true, &crate::query::Reader::admin())?;
     let work = staged.work();
     let result = stage(work.changes, work.catalog);

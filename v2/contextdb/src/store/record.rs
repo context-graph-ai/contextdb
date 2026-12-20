@@ -251,8 +251,15 @@ pub(crate) fn split_cells(cells: Vec<Cell>) -> (Vec<Value>, Vec<(usize, Beside)>
             Value::Null
         }
     });
-    let values = values.collect();
-    (values, left)
+    (values.collect(), left)
+}
+
+pub(crate) fn join_cells(values: Vec<Value>, left: &[(usize, Beside)]) -> Vec<Cell> {
+    let mut cells: Vec<_> = values.into_iter().map(Cell::Here).collect();
+    for (at, beside) in left {
+        cells[*at] = Cell::Beside(beside.clone());
+    }
+    cells
 }
 
 /// Serialized size, measured by the same encoder without allocating another value.

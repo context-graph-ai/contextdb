@@ -146,21 +146,12 @@ pub(super) fn places(kept: &Beside) -> Stored<Range<u64>> {
     Ok(kept.place..end)
 }
 
+/// Reserves slice places by advancing `free`. A failed insertion moves it back to that slice.
 pub(super) fn save_slices(
     beside: &mut redb::Table<'_, u64, &'static [u8]>,
     free: &mut u64,
     bytes: &[u8],
     write: &redb::WriteTransaction,
-) -> Stored<u64> {
-    save_slices_accounted(beside, free, bytes, write, &mut 0)
-}
-
-fn save_slices_accounted(
-    beside: &mut redb::Table<'_, u64, &'static [u8]>,
-    free: &mut u64,
-    bytes: &[u8],
-    write: &redb::WriteTransaction,
-    unwritten: &mut u64,
 ) -> Stored<u64> {
     let first = *free;
     *free = first
@@ -168,7 +159,7 @@ fn save_slices_accounted(
         .ok_or_else(unsound)?;
     for (place, slice) in (first..*free).zip(bytes.chunks(SLICE)) {
         beside.insert_discard(place, slice).inspect_err(|_| {
-            *unwritten = bytes.len() as u64 - (place - first) * SLICE as u64;
+            *free = place;
         })?;
         checkpoint(write)?;
     }
@@ -751,6 +742,12 @@ impl View {
     /// One of the numbers the store keeps; zero when it was never put.
     pub(crate) fn number(&self, at: u64) -> Result<u64> {
         self.told(number(&self.tables.numbers, at))
+    }
+
+    pub(crate) fn store_id(&self) -> Result<StoreId> {
+        let high = self.number(STORE_ID_HIGH)?;
+        let low = self.number(STORE_ID_LOW)?;
+        Ok(StoreId(crate::Uuid::from_u64_pair(high, low)))
     }
 
     /// `Hold::stamp` on a cursor's own reader file.
@@ -1348,13 +1345,12 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                             |large| -> Stored<u64> {
                                 // The compressor's buffer is counted until the value is written.
                                 let room = record::compress(large, &mut changes.reserved);
-                                let saved = save_slices_accounted(
-                                    &mut beside,
-                                    &mut free,
-                                    large,
-                                    write,
-                                    &mut changes.unwritten,
-                                );
+                                let first = free;
+                                let saved = save_slices(&mut beside, &mut free, large, write);
+                                if saved.is_err() {
+                                    changes.unwritten = (large.len() as u64)
+                                        .saturating_sub((free - first) * SLICE as u64);
+                                }
                                 changes.reserved.shrink(room);
                                 saved
                             },

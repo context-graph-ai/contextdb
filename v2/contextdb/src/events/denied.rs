@@ -43,11 +43,8 @@ impl AccessDenials {
     }
 
     /// Counts a refused write in memory, leaving even a memory refusal out of the caller's result.
-    pub(crate) fn note(&self, quota: &Quota, principal: PrincipalRef<'_>, mut error: &Error) {
-        while let Error::TriggerFunctionFailed { error: cause, .. } = error {
-            error = cause;
-        }
-        let (target, rule) = match error {
+    pub(crate) fn note(&self, quota: &Quota, principal: PrincipalRef<'_>, error: &Error) {
+        let (target, rule) = match error.cause() {
             Error::ContextScopeViolation { table } => (table, Rule::Context),
             Error::ScopeLabelViolation { table } => (table, Rule::ScopeLabel),
             Error::AclDenied { table } => (table, Rule::Grant),

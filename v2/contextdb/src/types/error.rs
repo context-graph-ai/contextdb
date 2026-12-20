@@ -882,6 +882,15 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
 }
 
 impl Error {
+    /// The underlying error of one or more trigger function failures.
+    pub(crate) fn cause(&self) -> &Self {
+        let mut cause = self;
+        while let Error::TriggerFunctionFailed { error, .. } = cause {
+            cause = error;
+        }
+        cause
+    }
+
     /// This error, carried in [`Error::OpenedPastDamage`] when the failed open had `dropped` a
     /// damaged newest commit.
     pub(crate) fn past_damage(self, dropped: bool, path: &std::path::Path) -> Error {

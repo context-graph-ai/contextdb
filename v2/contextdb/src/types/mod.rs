@@ -826,13 +826,20 @@ pub struct SinkDecl {
     pub max_attempts: Option<std::num::NonZeroU32>,
 }
 
+impl SinkDecl {
+    pub(crate) fn holds_events(&self, for_room: bool) -> bool {
+        self.max_waiting_bytes.is_some()
+            && (!for_room || self.overflow_policy == SinkOverflowPolicy::RefuseWrites)
+    }
+}
+
 /// What a commit does when a sink would be owed more than its declared byte limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SinkOverflowPolicy {
     /// End the oldest deliveries until the sink is within its limit.
     #[default]
     DropOldest,
-    /// Refuse writes that would add to the backlog over its limit, except for purge notices.
+    /// Refuse writes that would add to the backlog over its limit, except for purge events.
     RefuseWrites,
 }
 

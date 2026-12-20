@@ -24,10 +24,11 @@
 //! ends with the pieces a commit uses: ending a part of a long write, the derived passes, and a
 //! disk limit raised for the commit that saves it.
 
+use super::disk_control::{retention_size_ceiling, sink_holds_events};
 use super::*;
 use crate::events;
 use crate::settings::{
-    CascadeDepthLimit, DiskLimit, EventInlineLimit, EventRetentionAge, EventRetentionSize,
+    CascadeDepthLimit, DiskLimit, EventInlineLimit, EventRetentionAge, EventRetentionSize, Setting,
 };
 use crate::sql::ast::NamedDeclaration::Sink;
 use crate::store::{DELETE_BATCH_KEYS, DiskMeasurement, Retention};
@@ -420,9 +421,10 @@ impl Open {
         if let Some(cause) = cause
             && kind == CommitKind::User
             && !staged.changes.is_empty()
-            && CascadeDepthLimit
-                .effective(self.newest()?.0.setting(CascadeDepthLimit as usize)?)
-                .is_some_and(|limit| u64::from(cause.depth) > limit)
+            && Setting::cascade_limit_exceeded(
+                self.newest()?.0.setting(CascadeDepthLimit as usize)?,
+                cause.depth,
+            )
         {
             let sink = locked(&self.active_sink)
                 .clone()
@@ -606,19 +608,19 @@ impl Open {
             let declared = staged
                 .declared
                 .iter()
-                .filter(|declaration| declaration.effect != CatalogEffect::Unchanged);
-            let declared = declared.map(|declaration| events::RanDeclaration {
-                plan: &declaration.plan,
-                statement: &declaration.text,
-                replaced: declaration.effect == CatalogEffect::Replaced,
-            });
+                .filter(|declaration| declaration.effect != CatalogEffect::Unchanged)
+                .map(|declaration| events::RanDeclaration {
+                    plan: &declaration.plan,
+                    statement: &declaration.text,
+                    replaced: declaration.effect == CatalogEffect::Replaced,
+                });
             events::save_statements(changes, commit, declared)?;
         }
         let mut routed = if staged.erasing == Erasure::Purge {
             events::save_purges(changes, commit, catalog, quota)?
         } else if event.row_count != 0 {
-            let inline = EventInlineLimit
-                .effective(changes.setting(EventInlineLimit as usize)?)
+            let inline = changes
+                .effective(EventInlineLimit)?
                 .map_or(Ceiling::Unlimited, Ceiling::Bytes);
             events::save_rows(changes, commit, catalog, quota, inline)?
         } else {
@@ -649,16 +651,9 @@ impl Open {
         }
         events::save_summary(changes, commit, &event)?;
         retention.earliest = retention.earliest.map(|min| min.min(at));
-        let size = size.map_or_else(|| changes.setting(EventRetentionSize as usize), Ok)?;
-        let keep = EventRetentionSize
-            .effective(size)
-            .map_or(Ceiling::Unlimited, Ceiling::Bytes);
-        let holds = |sink: &str| {
-            catalog
-                .sink(sink)
-                .is_some_and(|(_, decl)| decl.max_waiting_bytes.is_some())
-        };
+        let keep = retention_size_ceiling(changes, size)?;
         let keys = DELETE_BATCH_KEYS;
+        let holds = |name: &str| sink_holds_events(catalog, name, false);
         changes.stage_old_events_deletion(keep, keys, &mut retention, None, None, &holds)?;
         changes.more_retention |= settings_changed || staged.raise.is_some();
         Ok((event, routed, retention))
@@ -734,9 +729,8 @@ impl Open {
     /// 5. After a full batch, a disk limit raise or a retention change, delete expired
     ///    and excess events through the commit that preceded this write.
     ///
-    /// The setting stays committed if deletion fails. The failure is returned to the caller,
-    /// and the next write deletes those events before it goes in (`writing_turn_with_room`
-    /// and `set`).
+    /// A disk limit raise stays committed if deletion fails and returns the failure to the
+    /// caller. After other commits, a failed drain wakes maintenance to retry it.
     fn after_commit(
         &self,
         held: Held<'_>,
@@ -751,19 +745,24 @@ impl Open {
             _ => Ok(()),
         };
         drop(held);
-        self.confirmed(&staged.changes, staged.source, event);
+        let changes = &staged.changes;
+        self.confirmed(changes, staged.source, event);
         if wake {
             self.signal.wake();
         }
-        let drain = staged
-            .changes
-            .more_retention
-            .then(|| staged.changes.first().commit());
+        let drain = changes.more_retention.then(|| changes.first().commit());
+        let raised = staged.raise.is_some();
         drop(staged);
         let drained = drain.map_or(Ok(()), |last| {
             self.delete_old_events_over_cap(&self.turn()?, Some(last))
         });
-        published.and(drained).map(|()| disk)
+        if raised {
+            return published.and(drained).map(|()| disk);
+        }
+        if drained.is_err() {
+            self.signal.wake();
+        }
+        published.map(|()| disk)
     }
 
     /// Tells the plug-in of a refused write, then releases its transaction before freeing pages.
