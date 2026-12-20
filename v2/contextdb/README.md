@@ -2011,7 +2011,7 @@ disk limit, while that recovery is owed, a write that finds the file within the 
 recovery below the limit waits for it, or under `Maintenance::Caller` is refused with
 `DiskLimitExceeded` telling the host to run maintenance. Once it has ended, a store stopped at
 its disk limit serves a write that fits in the pages earlier commits freed. The historical figures and their source revisions
-belong in the [performance results](../../docs/performance/README.md).
+belong in the [performance results](../docs/performance/README.md).
 <!-- enforced by: a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing, a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_whole_writing_open_reads_only_the_last_commit_pages, at_the_disk_limit_a_write_that_fits_is_not_refused, at_the_size_limit_a_write_takes_the_pages_earlier_commits_freed_once_it_releases_them -->
 
 ## Retention and checking a store
@@ -2161,7 +2161,7 @@ options, the exit statuses and the JSON forms.
 
 ## Numbers
 
-[Performance](../../docs/performance/README.md) lists each speed or size promise, its counted
+[Performance](../docs/performance/README.md) lists each speed or size promise, its counted
 guard and the last measured result. Each result names its machine, measurement date and source
 commit. A new figure is measured at landing; the earlier results remain dated historical evidence.
 `v2/numbers.sh` prints descriptive figures when run on a machine with the stated fixtures.

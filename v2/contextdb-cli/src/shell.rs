@@ -27,6 +27,7 @@ const HELP: &[&str] = &[
     "SHOW VECTOR_INDEXES; SHOW VECTOR_PARTITIONS; Describe vectors.",
     "SHOW STATEMENT_STATISTICS; RESET STATEMENT_STATISTICS; Count the work of statements.",
     "SHOW EVENTS [WHERE ...] [LIMIT n [OFFSET m]]; Inspect saved commit events (newest first).",
+    "SHOW SINKS; SHOW SCHEDULES; SHOW STORE_ID; Inspect sinks, schedules, and the store ID.",
     "CREATE [OR REPLACE] FUNCTION <name> AS '<statement>'; DROP FUNCTION [IF EXISTS] <name>;",
     "CREATE TRIGGER <name> AFTER INSERT|UPDATE ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();",
     "SHOW FUNCTIONS; List functions. --definition <file> applies declarations at open.",

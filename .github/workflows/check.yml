@@ -110,7 +110,7 @@ jobs:
           export LC_ALL=C
           fork=$(cargo metadata --format-version 1 --locked --manifest-path v2/Cargo.toml | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path | rtrimstr("/Cargo.toml")')
           { cargo nextest list --color never --manifest-path v2/Cargo.toml --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; find "$fork/src" "$fork/tests" -name '*.rs' -exec awk '/#\[test\]/ {t=1; next} t && /fn [a-z]/ {sub(/.*fn /, ""); sub(/[(<].*/, ""); print; t=0}' {} +; find v2/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
-          tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" v2/AGENTS.md docs/performance/README.md | tr -d '\140' > "$RUNNER_TEMP/named-guards"
+          tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" v2/AGENTS.md v2/docs/performance/README.md | tr -d '\140' > "$RUNNER_TEMP/named-guards"
           # Each page's anchor names the tests or SQL scripts that hold the sentence above it; an
           # anchor is one line, so a malformed one fails here rather than being read as none.
           test -z "$(grep -rnE --include='*.md' '<!--[^>]*enforced' v2 | grep -vE ':[0-9]+: *<!-- enforced by: [a-z0-9_.]+(, [a-z0-9_.]+)* -->$')"
@@ -119,8 +119,8 @@ jobs:
           comm -23 "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/listed-guards" > "$RUNNER_TEMP/missing-guards"
           cat "$RUNNER_TEMP/missing-guards"
           test ! -s "$RUNNER_TEMP/missing-guards"
-          grep -hoE "${tick}[^${tick}]+\.sql${tick}" v2/AGENTS.md docs/performance/README.md | tr -d '\140' | sort -u | while IFS= read -r path; do test -f "$path" || test -f "v2/$path" || test -f "v2/contextdb/tests/sql/$path"; done
-          awk -F'|' '/^\| \*\*/ {print $3}' docs/performance/README.md | grep -vi 'none yet' | grep -vE "${tick}([a-z][a-z0-9]*(_[a-z0-9]+){3,}|[^${tick}]+\.sql)${tick}" > "$RUNNER_TEMP/missing-bars" || true
+          grep -hoE "${tick}[^${tick}]+\.sql${tick}" v2/AGENTS.md v2/docs/performance/README.md | tr -d '\140' | sort -u | while IFS= read -r path; do test -f "$path" || test -f "v2/$path" || test -f "v2/contextdb/tests/sql/$path"; done
+          awk -F'|' '/^\| \*\*/ {print $3}' v2/docs/performance/README.md | grep -vi 'none yet' | grep -vE "${tick}([a-z][a-z0-9]*(_[a-z0-9]+){3,}|[^${tick}]+\.sql)${tick}" > "$RUNNER_TEMP/missing-bars" || true
           cat "$RUNNER_TEMP/missing-bars"
           test ! -s "$RUNNER_TEMP/missing-bars"
       - name: Test lines are at most the stated number and within 500 of it
