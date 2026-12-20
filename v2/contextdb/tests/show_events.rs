@@ -594,9 +594,30 @@ fn a_cursor_that_stops_inside_a_commit_resumes_with_its_commit_and_principal() {
 
 #[test]
 fn refused_scoped_write_is_recorded_without_row_contents() {
-    use contextdb::serde_json::json;
+    use std::sync::{Mutex, Weak};
 
-    let db = support::open(&support::folder("show-events-access-denied"));
+    use contextdb::serde_json::json;
+    use contextdb::{DatabaseOpenOptions, ScopedDatabase};
+
+    let refuse = |caller: &ScopedDatabase| {
+        let tx = caller.transaction().unwrap();
+        let result = tx.execute(
+            "INSERT INTO t VALUES (1, $context)",
+            &params! {"context" => support::context(2)},
+        );
+        assert!(matches!(result, Err(Error::ContextScopeViolation { .. })));
+    };
+    let arrival = Arc::new(Mutex::new(None::<(Weak<ScopedDatabase>, bool)>));
+    let pending = arrival.clone();
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(support::refusing_plugin(move || {
+        let (caller, interrupted) = pending.lock().unwrap().take()?;
+        let caller = caller.upgrade().unwrap();
+        std::thread::scope(|s| s.spawn(|| refuse(&caller)).join().unwrap());
+        assert!(!interrupted, "save panicked");
+        None
+    }));
+    let db = support::open_with(&support::folder("show-events-access-denied"), options).unwrap();
     db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID)",
         "CREATE TABLE u (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID)",
@@ -626,6 +647,27 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
         support::json(&denied[2], "body"),
         json!({"rule": "context", "count": 2})
     );
+
+    let caller = Arc::new(scoped.clone());
+    let arm = |interrupted| *arrival.lock().unwrap() = Some((Arc::downgrade(&caller), interrupted));
+    let counts = || {
+        support::shown(&db, report)
+            .iter()
+            .map(|row| support::json(row, "body")["count"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    refuse(&caller);
+    arm(false);
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(counts(), [1, 1, 1, 2]);
+    arm(true);
+    let error = db.run_maintenance_cycle().unwrap_err();
+    assert!(
+        matches!(error, Error::MaintenanceFailed { reason } if reason == "panic: save panicked")
+    );
+    assert_eq!(counts(), [1, 1, 1, 2]);
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(counts(), [2, 1, 1, 1, 2]);
 
     db.run_all(&[
         "INSERT INTO t VALUES (1, NULL)",
