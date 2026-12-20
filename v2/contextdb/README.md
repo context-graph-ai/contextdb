@@ -738,9 +738,10 @@ commit's own events. A reference declared `FOLLOWS PARENT PURGE`, after a column
 purge the child rows that name it, through every generation, rows deleted earlier included.
 A `PURGE` tests a row deleted earlier by its newest kept version or, with no version left, by
 each of its saved row events, and erases only the events that match. It never erases what a row
-its handle may not see left behind. A saved event that omits a column the purge condition needs
-(left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column) cannot be tested, and
-`PURGE` passes over it: it stays readable until retention deletes it.
+its handle may not see left behind. If a saved event of a row deleted earlier omits a column the
+purge condition names (left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column),
+`PURGE` fails closed and erases that visible historical copy rather than guessing the missing
+value or leaving a potentially matching trace behind.
 `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for each erased
 row, including children that follow its erase. The event carries only the key and the table
 name. A purge route takes no `WHERE`.
