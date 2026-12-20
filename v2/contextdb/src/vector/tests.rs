@@ -222,7 +222,7 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     }
     assert_eq!(second, at_once.finish(), "same block in two writes");
 
-    // A writer with no slot takes any key, so that a row is never left without a block.
+    // Even the first slot must fit.
     let long = Key::from_values(&[Value::Text("k".repeat(BLOCK_BYTES))], &[]).expect("a key");
     assert_eq!(takes(DIMENSION, 4, &[long]).0, 0);
 }
@@ -939,7 +939,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         let changed = crate::params! { "v" => gathered(50_000) };
         db.execute("UPDATE docs SET v = $v WHERE id = 5", &changed)
             .expect("change a vector");
-        // A cycle advances builds before it seals what commits left (K1): the first seals the
+        // A cycle advances builds before it seals what commits left: the first seals the
         // new rows, the second begins the regrouping it made due.
         db.run_maintenance_cycle().expect("a maintenance cycle");
         db.run_maintenance_cycle().expect("a maintenance cycle");

@@ -450,8 +450,8 @@ pub(super) struct Ground<'a> {
 /// group, the square root of its slots rounding to two or more, so that a partition whose
 /// IVF already has the groups a new build would give it is never due on its size alone;
 /// or it has an IVF and the vectors outside it (in tail blocks and pending) together with
-/// the slots left behind come to `CHANGE_PERCENT` of its slots, or the slots left behind alone
-/// to `TOMBSTONE_PERCENT`. In any other column only the
+/// the slots left behind come to `CHANGE_PERCENT` of the IVF's slots, or the slots left behind
+/// alone to `TOMBSTONE_PERCENT`. In any other column only the
 /// slots left behind count, against every slot the partition has: the build then has one
 /// group and writes no centroid and no binary code. Under `COMPACTION NONE` only a first IVF
 /// of a column at its size is ever due. The slots left behind are the slots of the IVF

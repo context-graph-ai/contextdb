@@ -392,7 +392,9 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
             Err(contextdb::SinkError::OutcomeUncertain("retry".into()))
         })
         .unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.deferred, Some(1));
+    assert_eq!(report.work_remaining, Some(false));
     assert_eq!(*called.lock().unwrap(), ["a"], "z must wait for a");
     uncertain.disconnect();
     called.lock().unwrap().clear();
@@ -648,18 +650,9 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
 /// then settles nothing, and it is not counted delivered.
 #[test]
 fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
-    use std::sync::Barrier;
     let folder = folder("erased-during-call");
-    let db = open(&folder);
-    for sql in [
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-        "CREATE ROUTE to_out EVENT made TO out",
-        "INSERT INTO t VALUES (1)",
-    ] {
-        run(&db, sql);
-    }
+    let clock = Arc::new(Hooked::default());
+    let db = store_with_one_sink(&folder, &clock);
     let (entered, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (inside, after) = (entered.clone(), done.clone());
     let code = db.connect_sink("out", None, move |_| {
@@ -671,15 +664,27 @@ fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
     std::thread::scope(|scope| {
         let cycle = scope.spawn(|| db.run_maintenance_cycle());
         entered.wait();
-        run(&db, "DROP TABLE t");
-        done.wait();
+        // The drop holds the writer's turn until the pass chooses row 2. Both
+        // row 1's outcome and row 2's admission then see the erased events.
+        let watch = Arc::downgrade(&db);
+        *clock.action.lock().unwrap() = Some(Box::new(move || {
+            done.wait();
+            let db = watch.upgrade().unwrap();
+            while db.sink_metrics("out").unwrap().entries_examined < 2 {
+                std::thread::yield_now();
+            }
+        }));
+        clock.arm_at(2);
+        run(&*db, "DROP TABLE t");
         let report = cycle.join().unwrap().unwrap();
+        assert_eq!(report.deferred, Some(0));
         assert_eq!(report.delivered, Some(0), "no outcome was saved");
     });
     assert_eq!(db.sink_metrics("out").unwrap().delivered, 0);
     assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
     drop(code);
-    close(db);
+    close(Arc::into_inner(db).unwrap());
+    assert!(raw::pending_deliveries(&folder).is_empty());
 }
 
 /// Maintenance run from inside a sink's own code does not report the pass that called the code
@@ -1572,8 +1577,8 @@ fn code_disconnected_while_a_pass_holds_the_turn_is_let_go_by_the_disconnect() {
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// One cycle of `rotation`: its report's delivered and deferred counts, and its calls in order.
-type Pass = ((Option<u64>, Option<u64>), Vec<(String, i64)>);
+/// One cycle of `rotation`: its report's delivered and deferred counts, calls in order and readiness.
+type Pass = ((Option<u64>, Option<u64>), Vec<(String, i64)>, Option<bool>);
 
 /// Runs `passes` cycles over callback sinks `sinks`, each sent rows 1 to `rows` of `t`, whose code
 /// asks to retry each call `ready` refuses, given the sink, the row and its calls before;
@@ -1619,7 +1624,11 @@ fn rotation(
         let before = calls.lock().unwrap().len();
         let report = db.run_maintenance_cycle().unwrap();
         let called = calls.lock().unwrap()[before..].to_vec();
-        made.push(((report.delivered, report.deferred), called));
+        made.push((
+            (report.delivered, report.deferred),
+            called,
+            report.work_remaining,
+        ));
     }
     codes.into_iter().for_each(SinkConnection::disconnect);
     (db, made)
@@ -1639,6 +1648,7 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     let ready = |_: &str, id: i64, before: usize| id != 1 || before > 0;
     let (db, made) = rotation("resume-within-sink", (&out, 257), ready, (3, |_, _| {}));
     assert_eq!(made[0].0, (Some(0), Some(1)));
+    assert_eq!(made[0].2, Some(false));
     assert_eq!(made[0].1, [("out".to_owned(), 1)], "stop at the failure");
     assert_eq!(made[1].0.0, Some(256));
     let ids: Vec<i64> = made[1].1.iter().map(|(_, id)| *id).collect();
@@ -1742,6 +1752,59 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
             );
         }
     }
+    seek_at_disk_limit();
+}
+
+/// A long backlog makes the seek write several parts before commit. At the disk limit,
+/// a refused part must release its pages and make room for the next seek.
+fn seek_at_disk_limit() {
+    let folder = folder("many-routes");
+    let db = open(&folder);
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, c UUID CONTEXT_ID)",
+    );
+    run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    run(&db, "CREATE SINK out TYPE callback");
+    let tx = db.transaction().unwrap();
+    for n in 0..40 {
+        tx.execute(
+            &format!("CREATE ROUTE r{n:x<62} EVENT made TO out"),
+            &params! {},
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let other = context(2);
+    let values: Vec<String> = (0..8000).map(|id| format!("({id}, '{other}')")).collect();
+    run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    let narrowed = in_contexts(&db, &[1]);
+    let code = narrowed.connect_sink("out", None, |_| Ok(())).unwrap();
+    db.run_maintenance_cycle().unwrap();
+    code.disconnect();
+    drop(narrowed);
+    close(db);
+    let oldest = raw::saved_event_ids(&folder)[0];
+    let db = open(&folder);
+    run(&db, "CREATE TABLE fill (id INT PRIMARY KEY, body TEXT)");
+    db.set_disk_limit(data_file(&folder)).unwrap();
+    // These page-sized rows spend the space left by the 320,000 pending records
+    // just before the inserts themselves would start retiring old events.
+    for id in 0..485 {
+        let row = params! { "id" => id, "body" => letters(id, 3000) };
+        db.execute("INSERT INTO fill VALUES ($id, $body)", &row)
+            .unwrap();
+    }
+    assert!(still_saved(&db, oldest));
+    let refused = db.seek_sink("out", None);
+    assert!(
+        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
+        "{refused:?}"
+    );
+    assert!(!still_saved(&db, oldest));
+    db.seek_sink("out", None).expect("retry after making room");
+    close(db);
+    assert!(raw::pending_deliveries(&folder).is_empty());
 }
 
 /// Refuses the first commit once armed, and arms its clock when it hears that refusal.

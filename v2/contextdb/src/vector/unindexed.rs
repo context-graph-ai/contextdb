@@ -819,6 +819,7 @@ fn regroup(
         // The first groups that are empty begin, with the first that is not, at the start.
         let first =
             (0..groups).position(|group| !empty[group] && starts[group] != starts[group + 1]);
+        // Keep the final block boundary at starts[groups] even when every group is empty.
         starts[..=first.unwrap_or(groups - 1)].fill(Place::default());
         let bytes = (12 + 8 * starts.len()) as u64;
         room.grow(bytes)?;

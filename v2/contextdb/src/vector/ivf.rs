@@ -104,8 +104,8 @@ impl Ivf {
     /// than `12 + 8 * (grouped.groups + 1) + 4 * LEVELS`, with a `gap` above 20,000, with
     /// `probes` outside `1..=grouped.groups`, with a
     /// `width` of 1 or above 16, with a first place other than the first slot, with a place
-    /// before the one ahead of it or a last place past `grouped.blocks`, or with a reach past
-    /// `grouped.groups` or above the reach of a lower level, is damage.
+    /// before the one ahead of it or a last place whose block count differs from `grouped.blocks`,
+    /// or with a reach past `grouped.groups` or above the reach of a lower level, is damage.
     pub(super) fn read(
         read: &dyn Read,
         vector: VectorId,

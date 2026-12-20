@@ -210,15 +210,22 @@ pub(super) fn seek_declared(
         });
     }
     let changes = &mut *staged.work().changes;
-    let base = changes.base().clone();
-    let next = start_at(&base, to)?;
+    let base = changes.base();
+    let next = start_at(base, to)?;
     let waiting = base.deliveries_from(sink, next)?;
     let mut position = changes
         .staged_position(sink)?
         .unwrap_or(SinkPosition::new(next));
     (position.next, position.waiting, position.missed_before) = (next, waiting, None);
-    changes.remove_pending_of(sink)?;
-    changes.put_sink_position(sink, &position)?;
+    match changes
+        .remove_pending_of(sink)
+        .and_then(|()| changes.put_sink_position(sink, &position))
+    {
+        Err(error) if staged.changes.missing_pages.is_some() => {
+            return Err(staged.release_and_delete_old_events(error).into_error());
+        }
+        result => result?,
+    }
     staged.commit(Bookkeeping)?;
     open.deliveries.sink_moved(sink);
     open.signal.wake();

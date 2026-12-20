@@ -48,8 +48,7 @@ pub(crate) const ROWS: u8 = 3;
 pub(crate) const VERSIONS: u8 = 4;
 pub(crate) const SLICES: u8 = 5;
 
-/// The records one batch of the removal loop removes at most: rows, versions, index entries,
-/// vector records and slices of large values.
+/// The most records and marks one batch examines, including those it leaves in place.
 pub(crate) const BATCH: u64 = 1024;
 
 /// The key of the mark of an owed range.

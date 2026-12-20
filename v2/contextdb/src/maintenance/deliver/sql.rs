@@ -145,7 +145,7 @@ fn save_refused_delivery(
         pass.sinks[pass.at].done = true;
         defer(open, &mut pass.report.deferred, 1)?;
         pass.report
-            .note_tried_and_owed(selected.id.borrowed(), runner)?;
+            .note_tried_and_owed(selected.id.borrowed(), runner, OnRetry::Pause)?;
     }
     Ok(())
 }
