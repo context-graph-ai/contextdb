@@ -72,8 +72,7 @@ fn open_waiting(
         reads: AtomicU64::new(0),
         then: Mutex::new(Some(then)),
     });
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(clock.clone());
+    let mut options = support::clock_options(clock.clone());
     options.deadline = deadline;
     options.cancel = cancel;
     let outcome = support::open_with(folder, options);
@@ -859,9 +858,8 @@ fn a_read_session_opening_while_a_writer_makes_a_fresh_store_reads_it_or_is_told
         folder: folder.clone(),
         session: Mutex::new(None),
     });
-    let mut options = DatabaseOpenOptions::default();
+    let mut options = support::clock_options(clock.clone());
     options.create = Create::Fresh;
-    options.clock = Some(clock.clone());
     let db = support::open_with(&folder, options).expect("the fresh store opens");
     let mut session = lock(&clock.session)
         .take()

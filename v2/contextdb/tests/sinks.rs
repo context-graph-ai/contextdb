@@ -2001,9 +2001,8 @@ impl contextdb::Clock for AfterRefusal {
 fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean() {
     let folder = folder("function-replaced-during-refusal");
     let plugin = Arc::new(RefusesOnce::default());
-    let mut options = contextdb::DatabaseOpenOptions::default();
+    let mut options = support::clock_options(plugin.clock.clone());
     options.plugin = Some(plugin.clone());
-    options.clock = Some(plugin.clock.clone());
     let db = Arc::new(open_with(&folder, options).expect("open"));
     db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY)",

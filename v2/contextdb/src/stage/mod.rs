@@ -536,6 +536,7 @@ impl<'a> Rules<'a> {
             self.transition(state, &old, &row)?;
             left.retain(|(at, _)| !assigned.contains(at));
             self.moved(&old, &row, &left, changes)?;
+            let moved_key = !table.key.is_empty() && table.key.iter().any(|&at| row[at] != old[at]);
             let (was, mark) = (Some((&key, &*old)), changes.mark());
             match self.put(changes, partitions, visible, (was, None), row, left) {
                 // Read from the moment the set began at, a moved row is never met again.
@@ -550,7 +551,12 @@ impl<'a> Rules<'a> {
                     let row = (!streaming).then(|| assign(&old, &mut cover));
                     let cells = old.into_iter().map(Cell::Here).collect();
                     let inserted = changes.inserted(table.id, &key);
-                    self.remove(changes, Some(partitions), visible, &key, cells)?;
+                    let operation = moved_key.then(|| changes.operation.take()).flatten();
+                    let removed = self.remove(changes, Some(partitions), visible, &key, cells);
+                    if operation.is_some() {
+                        changes.operation = operation;
+                    }
+                    removed?;
                     // Written through, only the key is queued and the row worked out after.
                     let Some(row) = row.transpose()? else {
                         return changes.queue(b'L', table.id, &key);

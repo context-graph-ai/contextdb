@@ -1163,23 +1163,17 @@ fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
     use contextdb::{Principal, Subject};
     let db = open(&folder("sink-principal-charged"));
     run(&db, "CREATE SINK outgoing TYPE callback");
+    let used = || db.memory_used().expect("memory used");
     let room = 1 << 20;
-    db.set_memory_limit(db.memory_used().expect("memory used") + room)
-        .expect("a tight memory limit");
+    db.set_memory_limit(used() + room).expect("a tight limit");
     let long = "n".repeat(2 << 20);
     let actor = Subject::agent(long.clone()).expect("named");
     let large = Principal::delegated(actor, Subject::human(long).expect("named"));
     let refused = db.connect_sink("outgoing", Some(large.clone()), |_| Ok(()));
-    assert!(
-        refused.is_err_and(|error| matches!(error, Error::MemoryLimitExceeded { .. })),
-        "4 MiB of names does not fit in 1 MiB of room"
-    );
+    assert!(refused.is_err_and(|e| matches!(e, Error::MemoryLimitExceeded { .. })));
     let scoped = db.scoped_with_constraints(None, None, Some(large));
     let refused_inherited = scoped.connect_sink("outgoing", None, |_| Ok(()));
-    assert!(
-        refused_inherited.is_err_and(|error| matches!(error, Error::MemoryLimitExceeded { .. })),
-        "4 MiB of inherited principal names does not fit in 1 MiB of room"
-    );
+    assert!(refused_inherited.is_err_and(|e| matches!(e, Error::MemoryLimitExceeded { .. })));
     run(&db, "CREATE SINK second TYPE callback");
     let small = Principal::agent("a").expect("named");
     let _connected = db
@@ -1187,57 +1181,64 @@ fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
         .expect("a small principal fits");
     // An explicitly supplied `Principal::HOST` also allocates its own `Arc<Principal>`, so it is
     // charged on registration and released when disconnected.
-    let before_host = db.memory_used().expect("memory used");
-    let as_none = db
-        .connect_sink("second", None, |_| Ok(()))
-        .expect("connect with no principal");
-    let none_charge = db.memory_used().expect("memory used") - before_host;
+    let before_host = used();
+    let as_none = db.connect_sink("second", None, |_| Ok(())).unwrap();
+    let none_charge = used() - before_host;
     as_none.disconnect();
-    assert_eq!(db.memory_used().expect("memory used"), before_host);
+    assert_eq!(used(), before_host);
     let as_host = db
         .connect_sink("second", Some(Principal::HOST), |_| Ok(()))
-        .expect("connect with explicit Host principal");
-    let host_charge = db.memory_used().expect("memory used") - before_host;
-    assert!(
-        host_charge > none_charge,
-        "explicit Host retains an Arc<Principal> and charges more than None ({host_charge} vs {none_charge})"
-    );
+        .unwrap();
+    assert!(used() - before_host > none_charge);
     as_host.disconnect();
-    assert_eq!(db.memory_used().expect("memory used"), before_host);
+    assert_eq!(used(), before_host);
 }
 
 #[test]
 fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let inserted = Arc::new(Mutex::new(Vec::new()));
+    use RowOperation::{Delete as D, Insert as I, Update as U};
+    let fired = Arc::new(Mutex::new(Vec::new()));
     let mut options = DatabaseOpenOptions::default();
-    for (name, operation, rows) in [
-        ("gone", RowOperation::Delete, seen.clone()),
-        ("added", RowOperation::Insert, inserted.clone()),
-    ] {
+    for (name, op) in [("gone", D), ("added", I), ("changed", U)] {
+        let log = fired.clone();
         options.trigger(name, move |_, ctx| {
-            assert_eq!(ctx.operation, operation);
-            let values = ctx.values.iter().map(|(k, v)| format!("{k}={v:?}"));
-            rows.lock()
+            assert_eq!(ctx.operation, op);
+            let vals: Vec<_> = ctx
+                .values
+                .iter()
+                .map(|(k, v)| format!("{k}={v:?}"))
+                .collect();
+            log.lock()
                 .unwrap()
-                .push(values.collect::<Vec<_>>().join(" "));
+                .push(format!("{op:?} {}", vals.join(" ")));
             Ok(())
         });
     }
     let db = open_with(&folder("trigger-delete"), options).unwrap();
-    run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
-    );
-    run(&db, "INSERT INTO notes VALUES (1, 'one'), (2, 'two')");
-    run(&db, "INSERT INTO notes VALUES (6, 'six'), (9, 'nine')");
-    run(&db, "ALTER TABLE notes ADD COLUMN lane TEXT DEFAULT 'a'");
-    run(&db, "CREATE TRIGGER gone ON notes WHEN DELETE");
-    run(&db, "CREATE TRIGGER added ON notes WHEN INSERT");
+        "INSERT INTO notes VALUES (1, 'one'), (2, 'two'), (6, 'six'), (9, 'nine')",
+        "ALTER TABLE notes ADD COLUMN lane TEXT DEFAULT 'a'",
+        "CREATE TRIGGER gone ON notes WHEN DELETE",
+        "CREATE TRIGGER added ON notes WHEN INSERT",
+        "CREATE TRIGGER changed ON notes WHEN UPDATE",
+        "DELETE FROM notes WHERE id = 1",
+    ]);
+    let commit = |stmts: &[&str]| {
+        let tx = db.transaction().unwrap();
+        tx.run_all(stmts);
+        tx.commit().unwrap();
+    };
+    let check = |want: &[(RowOperation, i64, &str)]| {
+        let row =
+            |&(op, id, b): &_| format!("{op:?} body=Text({b:?}) id=Int64({id}) lane=Text(\"a\")");
+        assert_eq!(
+            std::mem::take(&mut *fired.lock().unwrap()),
+            want.iter().map(row).collect::<Vec<_>>()
+        );
+    };
     // DELETE sees stored defaults and staged edits. A transient insert and PURGE fire neither trigger.
-    run(&db, "DELETE FROM notes WHERE id = 1");
-    let tx = db.transaction().unwrap();
-    tx.run_all(&[
+    commit(&[
         "UPDATE notes SET body = 'edited' WHERE id = 2",
         "DELETE FROM notes WHERE id = 2",
         "INSERT INTO notes (id, body) VALUES (2, 'brief')",
@@ -1247,21 +1248,29 @@ fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
         "INSERT INTO notes (id, body) VALUES (3, 'kept'), (4, 'brief')",
         "DELETE FROM notes WHERE id = 4",
     ]);
-    tx.commit().unwrap();
     run(&db, "PURGE FROM notes WHERE id = 3");
-    let text = |t: &str| format!("Text({t:?})");
-    let row = |id, body: &str| format!("body={} id=Int64({id}) lane={}", text(body), text("a"));
-    assert_eq!(*seen.lock().unwrap(), [row(1, "one"), row(2, "edited")]);
-    assert_eq!(*inserted.lock().unwrap(), [row(3, "kept")]);
+    check(&[(D, 1, "one"), (D, 2, "edited"), (I, 3, "kept")]);
     // Keys 5 and 9 must wait for their destinations to be vacated. Only 6 and 9 existed.
-    let tx = db.transaction().unwrap();
-    tx.run_all(&[
+    commit(&[
         "INSERT INTO notes (id, body) VALUES (5, 'brief'), (10, 'brief')",
         "UPDATE notes SET id = id + 1, body = 'moved' WHERE id >= 5",
         "DELETE FROM notes WHERE id >= 5",
     ]);
-    tx.commit().unwrap();
-    let moved = [row(7, "moved"), row(10, "moved")];
-    assert_eq!(&seen.lock().unwrap()[2..], moved);
-    assert_eq!(*inserted.lock().unwrap(), [row(3, "kept")]);
+    check(&[(D, 7, "moved"), (D, 10, "moved")]);
+    // Reusing a key vacated by a lifted primary-key move must not fire stale triggers.
+    commit(&["INSERT INTO notes (id, body) VALUES (15, 'five'), (16, 'six')"]);
+    fired.lock().unwrap().clear();
+    commit(&[
+        "UPDATE notes SET id = id + 1 WHERE id >= 15",
+        "INSERT INTO notes (id, body) VALUES (15, 'fresh')",
+    ]);
+    check(&[(U, 17, "six"), (U, 16, "five"), (I, 15, "fresh")]);
+    run(&db, "DELETE FROM notes WHERE id = 15");
+    fired.lock().unwrap().clear();
+    commit(&[
+        "INSERT INTO notes (id, body) VALUES (15, 'temp')",
+        "UPDATE notes SET id = id + 1 WHERE id >= 15",
+        "UPDATE notes SET id = 15 WHERE id = 18",
+    ]);
+    check(&[(U, 16, "temp"), (U, 17, "five"), (U, 15, "six")]);
 }
