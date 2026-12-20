@@ -223,8 +223,7 @@ impl InSave<'_> {
     }
 }
 
-/// Clears the firing thread's marker and wakes the writes waiting behind it, on return and on
-/// unwinding.
+/// Clears the firing thread's marker on return and on unwinding.
 struct Firing<'a>(&'a Open);
 impl Drop for Firing<'_> {
     fn drop(&mut self) {
@@ -473,13 +472,17 @@ fn fired(
     Ok((fired, held))
 }
 
-/// Sets what is firing on this thread, `None` once it returns, under the commit lock, and wakes
-/// the threads waiting on that lock.
+/// Changes the firing marker under the commit lock. The first callback wakes indefinite
+/// waiters so they can apply the rules for waiting behind a callback.
 pub(crate) fn set_firing(open: &Open, name: Option<String>, schedule: bool) {
     let _turn = locked(&open.committing.0);
     let on = std::thread::current().id();
-    *locked(&open.triggers.firing) = name.map(|name| (on, name, schedule));
-    open.committing.1.notify_all();
+    let mut firing = locked(&open.triggers.firing);
+    let starting = firing.is_none() && name.is_some();
+    *firing = name.map(|name| (on, name, schedule));
+    if starting {
+        open.committing.1.notify_all();
+    }
 }
 
 /// Lends the write to `run`, host code, and takes it back when the code returns or panics.

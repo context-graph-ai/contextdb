@@ -155,23 +155,25 @@ impl Open {
         if let Plan::DeclareNamed(decl, _) = plan {
             self.triggers.require_callback(decl)?;
         }
-        let catalog = self.newest()?.1;
-        query::check_write_grant_table(plan, &catalog, reader)?;
+        let newest;
         let catalog = match staged {
+            Some(stage) => &stage.catalog,
             None => {
-                schema::check_statement_dependencies(plan, &catalog, &self.quota)?;
-                &catalog
+                newest = self.newest()?.1;
+                &newest
             }
-            Some(stage)
-                if matches!(
-                    (stage.kind, plan.effect()),
-                    (Staging::Schema, Effect::WritesRows) | (Staging::Rows, Effect::Declares)
-                ) =>
-            {
+        };
+        query::check_write_grant_table(plan, catalog, reader)?;
+        if let Some(stage) = staged {
+            if matches!(
+                (stage.kind, plan.effect()),
+                (Staging::Schema, Effect::WritesRows) | (Staging::Rows, Effect::Declares)
+            ) {
                 return Err(Error::MixedSchemaAndRowWrite);
             }
-            Some(stage) => &stage.catalog,
-        };
+        } else {
+            schema::check_statement_dependencies(plan, catalog, &self.quota)?;
+        }
         if self.triggers.without_code
             && let Some(name) = plan.written_table()
         {

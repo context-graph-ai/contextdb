@@ -295,6 +295,7 @@ impl Open {
         let holds = |name: &str| sink_holds_events(&catalog, name, for_room);
         loop {
             let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
+            scan.cache(&self.quota);
             let staged =
                 changes.stage_old_events_deletion(keep, keys, scan, last, saved_before, &holds);
             let done = match staged {
@@ -331,12 +332,13 @@ impl Open {
     ) -> Result<()> {
         let (view, _) = self.newest()?;
         let keep = retention_size_ceiling(&view, None)?;
-        let mut cached = locked(&self.retention);
         let saved_before = view
             .effective(EventRetentionAge)?
-            .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age))
-            .filter(|&before| cached.earliest.is_none_or(|at| at < before));
+            .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age));
         let bytes = view.saved_event_bytes()?;
+        let mut cached = locked(&self.retention);
+        let saved_before =
+            saved_before.filter(|&before| cached.earliest.is_none_or(|at| at < before));
         if bytes == cached.pinned_bytes
             || saved_before.is_none() && bytes <= keep.bytes().unwrap_or(u64::MAX)
         {

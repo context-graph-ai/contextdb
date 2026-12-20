@@ -3,7 +3,7 @@
 //! keeping its id. When a write is refused for room, this works out whether
 //! deleting saved events could make it fit. The events themselves are in `events.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
@@ -12,7 +12,7 @@ use super::events::{
 };
 use super::sinks::{OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id};
 use super::{ChangeSet, Read as _, STAGED_BYTES};
-use crate::memory::Lease;
+use crate::memory::{Lease, Quota};
 use crate::types::event::EventId;
 use crate::types::{Ceiling, Error, Result, TxId};
 
@@ -35,12 +35,13 @@ struct Resume {
     protected: Option<EventId>,
 }
 
-/// A run of pinned events. The next window can skip it even if earlier events
-/// were too new to delete on the previous pass.
+/// A run of pinned events and deleted gaps within a commit. The next window
+/// can skip it even if earlier events were too new to delete on the previous pass.
 #[derive(Clone, Copy)]
 struct Pinned {
     first: EventId,
     after: Resume,
+    bytes: u64,
 }
 
 /// The writer takes the scan under its turn and publishes only committed progress.
@@ -49,61 +50,96 @@ pub(crate) struct Retention {
     /// Minimum time of unpinned events after a complete age scan. Appends can only
     /// lower the bound, even when the clock rolls back. None means unknown.
     pub(crate) earliest: Option<i64>,
-    /// A lower bound on bytes that no write can reclaim until a sink moves.
+    /// The sum of the cached runs' bytes, a lower bound on pinned bytes.
     pub(crate) pinned_bytes: u64,
-    pinned: Vec<Pinned>,
+    pinned: VecDeque<Pinned>,
     held: Option<Lease>,
     resume: Option<Resume>,
 }
 
 impl Retention {
-    /// Recheck the settled event, leaving its siblings pinned. A summary belongs
-    /// to the last pin in its run, so removing that pin also rechecks the summary.
+    pub(crate) fn cache(&mut self, quota: &Quota) {
+        if self.held.is_none() {
+            self.held = quota.lease(0, "event retention pins").ok();
+        }
+    }
+
+    /// Recheck the settled event's run and any detached summary it protected.
     pub(crate) fn release(&mut self, id: EventId) {
-        let pins = &mut self.pinned;
-        let at = pins.partition_point(|run| run.after.from <= id);
-        if let Some(run) = pins.get(at).copied()
-            && run.first <= id
+        let at = if self.pinned.front().is_some_and(|run| id < run.after.from) {
+            0
+        } else {
+            self.pinned.partition_point(|run| run.after.from <= id)
+        };
+        // The detached summary follows its last protecting pin, even if that pin
+        // itself was uncached or its run has already been removed.
+        while let Some(run) = self
+            .pinned
+            .get(at)
+            .filter(|run| run.first <= id || run.after.protected == Some(id))
         {
-            self.pinned_bytes = 0;
-            pins.remove(at);
-            if run.after.protected > Some(id) {
-                let first = id.following();
-                pins.insert(at, Pinned { first, ..run });
-            }
-            if run.first < id
-                && let Some(held) = &mut self.held
-                && held.room(pins, usize::MAX).is_ok()
-            {
-                let mut left = run;
-                left.after.from = id;
-                left.after.protected = Some(EventId::new(id.commit(), id.index() - 1));
-                pins.insert(at, left);
+            self.pinned_bytes -= run.bytes;
+            if at == 0 {
+                self.pinned.pop_front();
+            } else {
+                self.pinned.remove(at);
             }
         }
+        // A partial cache may miss a settled event that a scan already passed.
         self.earliest = None;
         self.resume = None;
     }
 
-    /// Keep contiguous pins together within each commit. A cache miss costs a
-    /// later scan. Never refuse a write to grow the cache.
-    fn pin(&mut self, id: EventId, after: Resume, bill: u64, lease: &mut Lease) {
+    /// Advance the scan even when the cache cannot grow. A run can span missing
+    /// keys and keys deleted in this scan. A summary after a live gap keeps its own run.
+    fn advance(
+        &mut self,
+        cursor: &mut Resume,
+        id: EventId,
+        summary: bool,
+        keep_event: bool,
+        pinned: Option<u64>,
+    ) {
+        let from = cursor.from;
+        cursor.from = id.following();
+        if pinned.is_some() {
+            if !summary {
+                cursor.protected = Some(id);
+            } else if id.commit().0 < u64::MAX {
+                cursor.from = EventId::new(TxId(id.commit().0 + 1), 0);
+            }
+        } else if keep_event || cursor.protected.map(EventId::commit) != Some(id.commit()) {
+            return;
+        }
+        let bytes = pinned.unwrap_or_default();
+        let Some(total) = self.pinned_bytes.checked_add(bytes) else {
+            return;
+        };
         let at = self.pinned.partition_point(|run| run.first < id);
         if at > 0
             && self.pinned[at - 1].first.commit() == id.commit()
-            && self.pinned[at - 1].after.from == id
+            && self.pinned[at - 1].after.from == from
         {
-            self.pinned[at - 1].after = after;
-        } else if after.protected == Some(id) {
-            let held = self.held.get_or_insert_with(|| lease.split(0));
-            if held.room(&mut self.pinned, usize::MAX).is_err() {
-                return;
-            }
-            self.pinned.insert(at, Pinned { first: id, after });
+            let run = &mut self.pinned[at - 1];
+            run.after = *cursor;
+            run.bytes += bytes;
+        } else if pinned.is_some()
+            && let Some(held) = &mut self.held
+            && held.room(&mut self.pinned, usize::MAX).is_ok()
+        {
+            let after = *cursor;
+            self.pinned.insert(
+                at,
+                Pinned {
+                    first: id,
+                    after,
+                    bytes,
+                },
+            );
         } else {
             return;
         }
-        self.pinned_bytes = self.pinned_bytes.saturating_add(bill);
+        self.pinned_bytes = total;
     }
 
     pub(crate) fn more(&self) -> bool {
@@ -286,7 +322,7 @@ impl ChangeSet {
         };
         let pins = &scan.pinned;
         let at = pins.partition_point(|run| run.after.from <= cursor.from);
-        let next = pins[at..].iter().copied().find(|run| {
+        let next = pins.range(at..).copied().find(|run| {
             if run.first > cursor.from {
                 return true;
             }
@@ -352,15 +388,13 @@ impl ChangeSet {
                 }
                 retained = remaining;
             }
-            cursor.from = id.following();
-            if pinned {
-                if summary.is_none() {
-                    cursor.protected = Some(id);
-                } else if commit.0 < u64::MAX {
-                    cursor.from = EventId::new(TxId(commit.0 + 1), 0);
-                }
-                scan.pin(id, cursor, event_bill(value), &mut deleting.kept_lease);
-            }
+            scan.advance(
+                &mut cursor,
+                id,
+                summary.is_some(),
+                keep_event,
+                pinned.then(|| event_bill(value)),
+            );
             keys -= 1;
             if retained <= keep && saved_before.is_none() {
                 return Ok(false);

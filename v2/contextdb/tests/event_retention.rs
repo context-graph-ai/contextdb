@@ -998,6 +998,10 @@ fn pinned_log(name: &str) -> (Database, Arc<AtomicU64>, Arc<AtomicU64>) {
         "CREATE ROUTE r EVENT made TO pinned",
         "INSERT INTO t VALUES (1)",
         "CREATE TABLE unpinned (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE gaps (id INTEGER PRIMARY KEY)",
+        "CREATE EVENT TYPE loose WHEN INSERT ON gaps",
+        "CREATE SINK unheld",
+        "CREATE ROUTE loose_route EVENT loose TO unheld",
     ]);
     (db, now, reads)
 }
@@ -1009,6 +1013,17 @@ fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
     assert_eq!(pinned.len(), 1);
     let pinned = support::listed_event_id(&pinned[0]);
     let old = saved_range(&db);
+    let tx = db.transaction().unwrap();
+    run(&tx, "INSERT INTO t VALUES (2)");
+    run(&tx, "INSERT INTO gaps VALUES (0)");
+    tx.commit().unwrap();
+    let summary = saved_range(&db).newest;
+    assert_eq!(summary.index(), 2);
+    let held = EventId::new(summary.commit(), 0);
+    let gap = EventId::new(summary.commit(), 1);
+    // Scan while the gap is live so the cache keeps a separate summary run.
+    run(&db, "SET EVENT_RETENTION_AGE '12 hours'");
+    assert!(still_saved(&db, gap));
     // A fresh commit before an expired one cannot stop the age scan after a clock rollback.
     now.fetch_add(2 * 24 * 60 * 60, SeqCst);
     run(&db, "INSERT INTO unpinned VALUES (1)");
@@ -1023,12 +1038,17 @@ fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
     assert!(!still_saved(&db, old.newest));
     assert!(still_saved(&db, fresh));
     assert!(!still_saved(&db, rolled_back));
+    assert!(still_saved(&db, held));
+    assert!(!still_saved(&db, gap));
+    assert!(still_saved(&db, summary));
     db.verify().unwrap();
 
     let code = support::connect(&db, "pinned");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(support::row_ids(&code.events), [1]);
-    support::close(db);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(support::row_ids(&code.events), [1, 2]);
+    assert!(!still_saved(&db, held));
+    assert!(!still_saved(&db, summary));
+    verify_and_close(db);
 }
 
 #[test]
@@ -1037,14 +1057,18 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
     // Put a later expiry in front of the long pinned run.
     now.fetch_add(1, SeqCst);
     run(&db, "INSERT INTO unpinned VALUES (-1)");
-    // Each pinned row keeps its commit summary. The uncompressed names alone take
-    // 12 MiB, so even with the writer's 8 MiB cache a full scan reads at least 4 MiB.
+    now.fetch_sub(1, SeqCst);
+    // Each pinned row keeps its commit summary, with an expiring event between them.
+    // The uncompressed names take 12 MiB, so with an 8 MiB cache a full scan reads at least 4 MiB.
     let writer = support::named(&db, support::agent(&"x".repeat(96 << 10)));
     for id in 2..=129 {
-        run(&writer, &format!("INSERT INTO t VALUES ({id})"));
+        let tx = writer.transaction().unwrap();
+        run(&tx, &format!("INSERT INTO t VALUES ({id})"));
+        run(&tx, &format!("INSERT INTO gaps VALUES ({id})"));
+        tx.commit().unwrap();
     }
     drop(writer);
-    now.fetch_add(24 * 60 * 60, SeqCst);
+    now.fetch_add(24 * 60 * 60 + 1, SeqCst);
     // Allow one pass when the events expire and another when the size limit changes.
     for (id, setup) in [
         (1, "INSERT INTO unpinned VALUES (0)"),

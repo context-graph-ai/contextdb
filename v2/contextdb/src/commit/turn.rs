@@ -326,8 +326,10 @@ impl Turn {
     pub(crate) fn take(open: &Open) -> Result<Held<'_>> {
         let this = &open.committing;
         let (mut taken, mut first) = (locked(&this.0), None);
+        let mut sampled = None;
         while *taken {
             let Some((callback, schedule)) = open.triggers.firing_elsewhere() else {
+                sampled = None;
                 first = None;
                 taken = this.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
                 continue;
@@ -336,8 +338,15 @@ impl Turn {
                 let operation = format!("a write behind schedule {callback}");
                 return Err(Error::CallbackReentry { operation });
             }
-            let now = system::now_millis(&*open.clock);
-            let waited = Duration::from_millis((now - *first.get_or_insert(now)).max(0) as u64);
+            let Some(now) = sampled.take() else {
+                // Sample the host clock unlocked, then recheck who holds the turn.
+                drop(taken);
+                sampled = Some(system::now_millis(&*open.clock));
+                taken = locked(&this.0);
+                continue;
+            };
+            let waited =
+                Duration::from_millis(now.saturating_sub(*first.get_or_insert(now)).max(0) as u64);
             let Some(left) = open.callback_wait.checked_sub(waited) else {
                 let waited = waited.as_millis();
                 let operation = format!("a write behind callback {callback} for {waited} ms");
@@ -654,6 +663,7 @@ impl Open {
         let keep = retention_size_ceiling(changes, size)?;
         let keys = DELETE_BATCH_KEYS;
         let holds = |name: &str| sink_holds_events(catalog, name, false);
+        retention.cache(&self.quota);
         changes.stage_old_events_deletion(keep, keys, &mut retention, None, None, &holds)?;
         changes.more_retention |= settings_changed || staged.raise.is_some();
         Ok((event, routed, retention))

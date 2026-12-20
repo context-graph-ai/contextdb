@@ -277,7 +277,7 @@ pub(crate) struct Open {
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
     extra_room_target: std::sync::atomic::AtomicU64,
-    /// The part of the log known to be pinned and the oldest timestamp still eligible.
+    /// Committed retention scan progress. Only the turn's holder exchanges it under this mutex.
     retention: Mutex<crate::store::Retention>,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
