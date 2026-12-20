@@ -726,14 +726,8 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         let limit = support::data_file(&folder);
         db.set_disk_limit(limit).unwrap();
         support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
-        for id in 0.. {
-            let row = params! { "id" => id, "body" => support::letters(id, 12_000) };
-            match db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
-                Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
-                Err(Error::DiskLimitExceeded { .. }) => break,
-                Err(other) => panic!("a fill row failed for another reason: {other:?}"),
-            }
-        }
+        let refused = support::fill_until_refused(&db, "fill", 12_000, 1024);
+        support::assert_disk_refusal(Err::<(), _>(refused));
         db.run_maintenance_cycle()
             .expect("a seal refused for room is recorded, and the cycle goes on");
         let told = |when: &str| {

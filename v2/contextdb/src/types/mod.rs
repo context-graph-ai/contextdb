@@ -711,6 +711,7 @@ impl EventSource {
 }
 
 /// How a sink handles each delivery.
+/// Only sinks will support remote delivery over Iroh, so they have a separate type from [`TriggerType`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SinkType {
@@ -741,6 +742,7 @@ impl SinkType {
 }
 
 /// What a trigger runs for each row that fires it.
+/// Triggers always run inside the commit, so remote delivery belongs only to [`SinkType`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TriggerType {

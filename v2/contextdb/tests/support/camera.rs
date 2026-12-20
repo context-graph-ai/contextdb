@@ -28,6 +28,6 @@ pub const CAMERA_FILES: [(&str, &str); 3] = [
     ("site.sql", WALKTHROUGH_SITE),
 ];
 
-pub fn camera_insert(id:u32,missed:u32)->String{
- format!("INSERT INTO camera_checks (id, missed_checks) VALUES ({id}, {missed})")
+pub fn camera_insert(id: u32, missed: u32) -> String {
+    format!("INSERT INTO camera_checks (id, missed_checks) VALUES ({id}, {missed})")
 }

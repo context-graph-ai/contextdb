@@ -185,8 +185,11 @@ impl ChangeSet {
                     first = first.or(Some(id));
                     newest = Some(id);
                     Ok(true)
+                })?
+                .ok_or_else(|| {
+                    self.base
+                        .damaged("a saved event staged for deletion before old-event removal")
                 })
-                .map(|keep| keep.unwrap_or(true))
             })?;
         Ok(first.zip(newest).map(|(first, last)| OldestBatch {
             first,

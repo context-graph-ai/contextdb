@@ -1764,7 +1764,7 @@ pub fn fill_until_refused(db: &Database, table: &str, bytes: usize, limit: i64) 
     let sql = format!("INSERT INTO {table} VALUES ($id, $body)");
     (0..limit)
         .find_map(|id| {
-            db.execute(&sql, &params! {"id"=>id,"body"=>letters(id,bytes)})
+            db.execute(&sql, &params! { "id" => id, "body" => letters(id, bytes) })
                 .err()
         })
         .expect("the free pages run out")

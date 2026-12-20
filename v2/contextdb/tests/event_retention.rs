@@ -214,7 +214,7 @@ fn a_write_at_its_disk_limit_meets_a_count_of_event_bytes_below_the_events_as_da
     let db = support::open(&folder);
     let refused = support::fill_until_refused(&db, "fill", 3000, 1024);
     assert!(
-        matches!(&refused,Error::StoreCorrupted{reason,..} if reason.contains("event")),
+        matches!(&refused, Error::StoreCorrupted { reason, .. } if reason.contains("event")),
         "{refused:?}"
     );
     support::close(db);

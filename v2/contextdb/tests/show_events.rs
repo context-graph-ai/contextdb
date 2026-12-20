@@ -430,7 +430,7 @@ fn a_name_that_poses_as_another_principal_prints_escaped_and_a_condition_on_the_
     }
     let principals = support::rows(&db, "SHOW EVENTS WHERE type = 'commit' LIMIT 2");
     let principals: Vec<_> = principals.iter().map(|row| row[5].clone()).collect();
-    let long = format!("agent:{}", "x%3A%20%25".repeat(500));
+    let long = support::agent(&long).to_string();
     // The unit test pins the escaping. SQL must use that same public spelling.
     let posed = support::agent(posing).to_string();
     assert_eq!(principals, [support::text(&long), support::text(&posed)]);

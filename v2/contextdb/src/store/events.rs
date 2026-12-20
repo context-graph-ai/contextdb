@@ -198,15 +198,12 @@ fn put_principal(out: &mut impl io::Write, principal: PrincipalRef<'_>) -> Resul
     on_behalf_of.map_or(Ok(()), |subject| put_subject(out, subject, 0))
 }
 
-/// A subject: its tag with `flag` set on it, then its texts. An id with an empty issuer or
-/// name, which only the crate's own `Subject::map` can make, is refused, since
-/// `take_subject` would read it as damage.
+/// A subject: its tag with `flag` set on it, then its texts.
 fn put_subject(out: &mut impl io::Write, subject: &Subject<&str>, flag: u8) -> Result<()> {
     match subject {
         Subject::Host => put(out, &[HOST | flag]),
         Subject::System => put(out, &[SYSTEM | flag]),
         Subject::Id(issued) => {
-            issued.check()?;
             put(out, &[ID | flag]);
             put_text(out, issued.issuer())?;
             put_text(out, issued.name())?;

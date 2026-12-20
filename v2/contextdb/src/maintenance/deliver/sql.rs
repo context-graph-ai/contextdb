@@ -160,10 +160,10 @@ fn bind(
     } = payload
         && saved == table
     {
-        let catalog = open.newest()?.1;
+        let (from, catalog) = open.newest()?;
         let table = catalog
             .table(table)
-            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+            .ok_or_else(|| from.damaged("a SQL sink function reads a missing table"))?;
         return reads.bind(table, held, |_, name, _| Ok(values.remove(name)));
     }
     Err(Error::PlanError(format!(

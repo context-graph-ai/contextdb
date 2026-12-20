@@ -1782,10 +1782,7 @@ struct SqlSinks {
 impl SqlSinks {
     fn read(db: &Database) -> Self {
         let mark = |id: i64| support::int(db, &format!("SELECT n FROM marks WHERE id = {id}"));
-        let saved = |kind: &str| {
-            let shown = format!("SHOW EVENTS WHERE type = '{kind}' LIMIT 1000");
-            support::rows(db, &shown).len() as i64
-        };
+        let saved = |kind: &str| support::listed(db, kind) as i64;
         Self {
             marks: ROWS.map(mark),
             counted: support::int(db, "SELECT n FROM counter WHERE id = 1"),
@@ -1799,16 +1796,8 @@ impl SqlSinks {
 
 /// The events the rows of `t` saved, in the order they were inserted.
 fn row_events(db: &Database) -> Vec<contextdb::event::EventId> {
-    let shown = support::shown(db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000");
-    let mut saved: Vec<_> = shown
-        .iter()
-        .map(|event| match (&event["commit"], &event["index"]) {
-            (Value::Int64(commit), Value::Int64(index)) => {
-                support::event_id(*commit as u64, *index as u64)
-            }
-            other => panic!("SHOW EVENTS places an event: {other:?}"),
-        })
-        .collect();
+    let shown = support::rows(db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000");
+    let mut saved = support::listed_event_ids(&shown);
     saved.sort();
     saved
 }

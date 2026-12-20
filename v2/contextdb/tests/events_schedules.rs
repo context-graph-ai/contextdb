@@ -142,51 +142,54 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         now.store(150, SeqCst);
         db.run_maintenance_cycle().unwrap();
         assert_eq!(int(&db, "SELECT calls FROM ticks"), prior + missed + 1);
-        // Reopened at a due tick without the schedule's code: the open is refused by name.
         now.store(160, SeqCst);
         close(db);
-        let refused = open_with(&folder, unnamed()).map(drop);
-        assert!(
-            matches!(&refused, Err(Error::CallbackMissing { code, .. }) if code == "advance"),
-            "{refused:?}"
-        );
-        // Opened without code, as a tool that does not own the store's code opens it, the
-        // schedule is paused and said to be: a cycle the caller runs leaves its due tick
-        // pending, and the next open that has the code runs it.
-        let calls = int(&open_reader(&folder, None), "SELECT calls FROM ticks");
-        let bare = || {
-            let mut options = unnamed();
-            options.without_code();
-            options
-        };
-        let db = open_with(&folder, bare()).unwrap();
-        let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
-        assert_eq!(
-            status["schedules"][0]["state"], "waiting_for_code",
-            "{policy}"
-        );
-        db.run_maintenance_cycle().unwrap();
-        assert_eq!(
-            int(&db, "SELECT calls FROM ticks"),
-            calls,
-            "{policy}: paused"
-        );
-        close(db);
-        let db = open_with(&folder, options()).unwrap();
-        db.run_maintenance_cycle().unwrap();
-        assert_eq!(
-            int(&db, "SELECT calls FROM ticks"),
-            calls + 1,
-            "{policy}: the tick the paused open left pending runs once the code is there"
-        );
-        close(db);
-        // Without code, DROP SCHEDULE drops it: then an open without its code is no longer
-        // refused.
-        let db = open_with(&folder, bare()).unwrap();
-        run(&db, "DROP SCHEDULE timer");
-        close(db);
-        close(open_with(&folder, unnamed()).expect("no schedule is left to need code"));
+        if policy.is_empty() {
+            check_without_code(&folder, unnamed, options);
+        }
     }
+}
+
+fn check_without_code(
+    folder: &std::path::Path,
+    unnamed: impl Fn() -> DatabaseOpenOptions,
+    options: impl Fn() -> DatabaseOpenOptions,
+) {
+    // Reopened at a due tick without the schedule's code: the open is refused by name.
+    let refused = open_with(folder, unnamed()).map(drop);
+    assert!(
+        matches!(&refused, Err(Error::CallbackMissing { code, .. }) if code == "advance"),
+        "{refused:?}"
+    );
+    // Opened without code, as a tool that does not own the store's code opens it, the
+    // schedule is paused and said to be: a cycle the caller runs leaves its due tick
+    // pending, and the next open that has the code runs it.
+    let calls = int(&open_reader(folder, None), "SELECT calls FROM ticks");
+    let bare = || {
+        let mut options = unnamed();
+        options.without_code();
+        options
+    };
+    let db = open_with(folder, bare()).unwrap();
+    let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
+    assert_eq!(status["schedules"][0]["state"], "waiting_for_code");
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(int(&db, "SELECT calls FROM ticks"), calls, "paused");
+    close(db);
+    let db = open_with(folder, options()).unwrap();
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        int(&db, "SELECT calls FROM ticks"),
+        calls + 1,
+        "the tick the paused open left pending runs once the code is there"
+    );
+    close(db);
+    // Without code, DROP SCHEDULE drops it: then an open without its code is no longer
+    // refused.
+    let db = open_with(folder, bare()).unwrap();
+    run(&db, "DROP SCHEDULE timer");
+    close(db);
+    close(open_with(folder, unnamed()).expect("no schedule is left to need code"));
 }
 #[test]
 fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {

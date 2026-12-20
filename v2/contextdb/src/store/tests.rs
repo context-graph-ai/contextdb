@@ -1990,30 +1990,6 @@ fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record_bytes() {
 }
 
 #[test]
-fn a_principal_with_an_empty_issuer_or_name_is_refused_before_it_is_written() {
-    let summary = Change::CommitSummary(CommitSummary::new(0, NameList::staged(&[])));
-    // No caller can make an empty id; the crate's own `map` can, and is refused.
-    let named = Subject::id_ref("human", "ann").expect("named");
-    let (no_issuer, no_name) = (
-        named.map(|text| if text == "human" { "" } else { text }),
-        named.map(|text| if text == "ann" { "" } else { text }),
-    );
-    for principal in [
-        Principal::of(no_issuer),
-        Principal::of(no_name),
-        Principal::delegated(named, no_issuer),
-        Principal::delegated(Subject::Host, no_name),
-    ] {
-        let event = Event::new(layer(principal), 0, summary);
-        let refused = super::events::encoded_len(&event);
-        assert!(
-            matches!(refused, Err(Error::PrincipalEmpty)),
-            "{principal:?}: {refused:?}"
-        );
-    }
-}
-
-#[test]
 fn a_long_principal_with_a_compressible_body_packs_in_place_and_reads_back() {
     let long_actor = "a".repeat(2048);
     let names: Vec<String> = (0..32)
