@@ -343,11 +343,7 @@ impl Table {
     }
 
     /// How many numbers a vector of this VECTOR column has.
-    pub(crate) fn dimension(&self, column: &VectorColumn) -> usize {
-        self.nonzero_dimension(column).get()
-    }
-
-    pub(crate) fn nonzero_dimension(&self, column: &VectorColumn) -> std::num::NonZeroUsize {
+    pub(crate) fn dimension(&self, column: &VectorColumn) -> std::num::NonZeroUsize {
         let mut columns = self.meta.columns.iter();
         let size = columns.find_map(|c| match c.column_type {
             ColumnType::Vector(n) if c.name == column.column => std::num::NonZeroUsize::new(n),

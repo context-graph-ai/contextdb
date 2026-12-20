@@ -134,7 +134,7 @@ pub(super) fn seal_partition(
                     let (table, column) = catalog
                         .vector(vector)
                         .ok_or_else(|| changes.damaged(UNINDEXED))?;
-                    let dimension = table.nonzero_dimension(column).get();
+                    let dimension = table.dimension(column).get();
                     found = Some((column, number, dimension));
                     dimension
                 }

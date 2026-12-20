@@ -413,7 +413,7 @@ fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()>
 fn indexes(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     for (table, column) in columns(from.catalog, None, from.allowed)? {
-        let parts = vector::partitions(read, column, table.dimension(column), 0, None, held)?;
+        let parts = vector::partitions(read, column, table.dimension(column).get(), 0, None, held)?;
         let row = index_row(table, column, &parts, from.wait);
         let row = row.ok_or_else(|| read.damaged("vector index totals overflow"))?;
         push(row, None)?;
@@ -424,7 +424,8 @@ fn parts(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
     let (read, held) = (from.read, &mut *from.held);
     let (mut skip, mut left) = (show.offset, show.limit);
     for (table, column) in columns(from.catalog, show.column.as_ref(), from.allowed)? {
-        let parts = vector::partitions(read, column, table.dimension(column), skip, left, held)?;
+        let dimension = table.dimension(column).get();
+        let parts = vector::partitions(read, column, dimension, skip, left, held)?;
         let has = read.vector_number(VectorNumber::Partitions(column.id))?;
         skip = skip.saturating_sub(has.max(u64::from(column.partition_key.is_empty())));
         left = left.map(|left| left - parts.len() as u64);
@@ -602,7 +603,7 @@ fn index_row(
     Some(vec![
         text(&table.name),
         text(&column.column),
-        whole(table.dimension(column) as u64),
+        whole(table.dimension(column).get() as u64),
         text(match column.quantization {
             Quantization::F32 => "F32",
             Quantization::Sq8 => "SQ8",

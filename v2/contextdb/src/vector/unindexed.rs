@@ -142,7 +142,7 @@ pub(crate) fn track_unindexed(
             changes.delete_vector(unindexed)?;
             left.pending_bytes = left
                 .pending_bytes
-                .checked_sub(seal::bytes(table.dimension(column), &moved.row))
+                .checked_sub(seal::bytes(table.dimension(column).get(), &moved.row))
                 .ok_or_else(|| changes.damaged(directory::SHORT))?;
             left.unindexed = left
                 .unindexed
@@ -183,7 +183,7 @@ pub(crate) fn track_unindexed(
             })?;
             (count.change, count.made) = (count.change + 1, count.made + 1);
         }
-        let more = seal::bytes(table.dimension(column), &moved.row);
+        let more = seal::bytes(table.dimension(column).get(), &moved.row);
         // A tail that cannot take the arriving record is full for subsequent sealing.
         if u64::from(entered.tail_room) < more {
             entered.tail_room = 0;
@@ -326,7 +326,7 @@ fn empty(
         changes.delete_vector(VectorRecord::Binary(vector, number, block))?;
     }
     let (table, column) = catalog.vector(vector).expect("a staged row's column");
-    let dimension = table.dimension(column);
+    let dimension = table.dimension(column).get();
     if let Some(grouped) = emptied.ivf {
         for record in pack::records_of(vector, grouped, dimension) {
             changes.delete_vector(record)?;
@@ -583,7 +583,7 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
             continue;
         }
         for column in &table.vectors {
-            let (id, dim) = (column.id, table.dimension(column));
+            let (id, dim) = (column.id, table.dimension(column).get());
             let mut after = None;
             loop {
                 let mut held = quota.lease(0, "purge vectors")?;

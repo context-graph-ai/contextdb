@@ -179,3 +179,21 @@ patterns = ["arch", "is_x86_feature_detected", "is_aarch64_feature_detected"]
 attributes = ["target_feature"]
 allow = ["contextdb/src/vector/binary.rs"]
 crates = ["contextdb"]
+
+[[forbid]]
+name = "oncelock-only-in-owners"
+patterns = ["OnceLock"]
+allow = ["contextdb/src/memory/mod.rs", "contextdb/src/store/folder.rs", "contextdb/src/store/mod.rs", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "refcell-only-in-existing-owners"
+patterns = ["RefCell"]
+allow = ["contextdb/src/query/**", "contextdb/src/commit/**", "contextdb/src/erase/mod.rs", "contextdb/src/reader/channel.rs", "contextdb/src/database/mod.rs", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
+name = "thread-local-only-in-owners"
+patterns = ["thread_local"]
+allow = ["contextdb/src/store/disk.rs", "contextdb/src/reader/channel.rs", "contextdb/src/commit/observers.rs", "contextdb/src/**/tests.rs"]
+crates = ["contextdb"]

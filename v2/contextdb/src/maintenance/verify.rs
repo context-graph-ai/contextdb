@@ -136,7 +136,7 @@ impl<'a> Walk<'a> {
             for column in &table.vectors {
                 held.grow(64)?;
                 let owners =
-                    crate::vector::owners(view, column, table.dimension(column), &mut held);
+                    crate::vector::owners(view, column, table.dimension(column).get(), &mut held);
                 reading(None);
                 vectors.insert(column.id, (at, column, owners?));
             }

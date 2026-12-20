@@ -635,7 +635,7 @@ pub(crate) fn prepare(
     let Some(partition) = directory::partition(read, column, &work.tuple)? else {
         return Ok(None);
     };
-    let dimension = table.nonzero_dimension(column);
+    let dimension = table.dimension(column);
     let mut step = Step {
         work: work.clone(),
         column: column.clone(),
@@ -929,7 +929,8 @@ pub(crate) fn stage_refusal(
 ) -> Result<()> {
     if let Some((t, c)) = catalog.vector(work.vector)
         && let Some(p) = directory::partition(&*changes, c, &work.tuple)?
-        && let Some(mut b) = Build::read(&*changes, work.vector, p.number, t.dimension(c), held)?
+        && let Some(mut b) =
+            Build::read(&*changes, work.vector, p.number, t.dimension(c).get(), held)?
         && b.needing != needed
     {
         b.needing = needed;
@@ -956,7 +957,7 @@ pub(crate) fn progress(
         read,
         work.vector,
         partition.number,
-        table.dimension(column),
+        table.dimension(column).get(),
         held,
     )? {
         Some(build) if build.needing > 0 => Ok((0, 1, 1)),

@@ -208,7 +208,7 @@ pub(crate) fn stamp(
     let Some(p) = found.filter(|p| p.number == number) else {
         return Ok(None);
     };
-    let build = Build::read(read, vector, p.number, table.dimension(column), held)?;
+    let build = Build::read(read, vector, p.number, table.dimension(column).get(), held)?;
     Ok(Some(stamped(&p, build.as_ref())))
 }
 
@@ -307,7 +307,7 @@ pub(crate) fn verify_record(
         let found = owners.0.get(&n).map(Arc::as_ref).ok_or_else(damage);
         found.inspect(|(p, _)| reading(p.ivf.map(|g| (column.id, g.number))))
     };
-    let (id, n) = (column.id, table.dimension(column));
+    let (id, n) = (column.id, table.dimension(column).get());
     let sound = match record {
         Partition(_, tuple) => return self::Partition::read(read, column, tuple, bytes).map(drop),
         Ivf(_, number) | Centroids(_, number, _) | Build(_, number) | Mean(_, number) => {

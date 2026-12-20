@@ -147,7 +147,7 @@ pub(super) fn one<'a>(
                 let index = VectorIndexRef { table, column };
                 return Err(Error::UnknownVectorIndex { index });
             };
-            let (index, expected) = (table.vector_ref(vector), table.dimension(vector));
+            let (index, expected) = (table.vector_ref(vector), table.dimension(vector).get());
             // Explained, a `$name` with no value as the vector, taken as NULL, or beside a key
             // column is left open: neither changes what the search says.
             let explained = given.ctx.said.is_some();
