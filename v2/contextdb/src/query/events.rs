@@ -190,11 +190,12 @@ fn prepare(
         lease: &mut binding,
         run: false,
     };
-    subquery::values(&found, &[&outer], 0, given, &mut pass, false)?;
+    let bound = subquery::values(&found, &[&outer], 0, given, &mut pass, false)?;
     let mut read = [false; EVENT_FIELDS.len()];
     if let Some(filter) = filter {
-        reads(filter, scope, given.params, &mut read)?;
+        reads(filter, scope, &given.ctx.over(&bound), &mut read)?;
     }
+    drop(bound);
     drop(binding);
     let mut held = given.quota.lease(0, "SHOW EVENTS")?;
     let values = if run {

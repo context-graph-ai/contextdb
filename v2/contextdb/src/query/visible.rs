@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::expression::{EvalContext, reads};
+use super::expression::EvalContext;
 use super::table::Source;
 use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
@@ -108,7 +108,9 @@ impl<'a> Visible<'a> {
             ];
             let (filter, params) = super::table::equal(from, &positions, &values);
             let mut filtered = vec![false; columns.len()];
-            reads(&filter, &crate::query::scope(from), &params, &mut filtered)?;
+            for at in positions {
+                filtered[at] = true;
+            }
             lease.grow(ROOM)?;
             let grants = Grants {
                 table: from,

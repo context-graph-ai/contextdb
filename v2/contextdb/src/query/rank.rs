@@ -55,7 +55,7 @@ impl<'a> Rank<'a> {
         let scope = scope.and(&joined.name, &joined.meta.columns).and("", score);
         let (formula, held) = crate::sql::formula(&policy.formula, given.quota)?;
         let mut every = vec![false; scope.columns().count()];
-        reads(&formula, &scope, given.params, &mut every)?;
+        reads(&formula, &scope, &given.ctx, &mut every)?;
         // The joined column is read: a row found through a digest is checked against it.
         let on = column_index(joined, &on)?;
         every[read.len() + on] = true;

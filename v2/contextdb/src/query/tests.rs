@@ -189,7 +189,7 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
         assert_eq!(used(&session), base, "a closed cursor keeps nothing");
         kept
     };
-    let place = size_of::<(usize, crate::query::sets::List)>() as u64;
+    let place = size_of::<crate::query::Subquery>() as u64;
     let value = kept(3) - kept(2);
     assert_eq!(
         kept(400),

@@ -3,7 +3,6 @@
 //! of its input.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::ops::Bound;
 
 use super::bind::{bind, kind};
@@ -111,7 +110,7 @@ impl Groups {
         select: &SelectPlan,
         scope: &Scope,
         table: Option<&Table>,
-        params: &HashMap<String, Value>,
+        ctx: &EvalContext,
         wanted: &mut [bool],
     ) -> Result<Option<Groups>> {
         let mut groups = Groups {
@@ -124,7 +123,7 @@ impl Groups {
             list: select.columns.clone(),
         };
         for key in &groups.keys {
-            let column_type = kind(key, scope, params)?.unwrap_or(ColumnType::Text);
+            let column_type = kind(key, scope, ctx)?.unwrap_or(ColumnType::Text);
             mark(key, scope, wanted);
             let name = groups.columns.len().to_string();
             groups.columns.push(made_as(None, &name, column_type).0);
@@ -147,7 +146,7 @@ impl Groups {
         // What stands outside every group is refused only once the statement is known to be
         // grouped: an aggregate may be written after it.
         let mut outside = None;
-        let given = (scope, params);
+        let given = (scope, ctx);
         let mut over = |expr: &mut Expr| {
             let output = (&mut groups.calls, &mut groups.columns);
             over_group(expr, &written, output, given, wanted, &mut outside)
@@ -168,7 +167,7 @@ impl Groups {
         for expr in select.having.iter().chain(order).chain(list) {
             let mut expr = expr.clone();
             typed(&mut expr);
-            bind(&expr, scope, params)?;
+            bind(&expr, scope, ctx)?;
         }
         Ok(Some(groups))
     }
@@ -288,11 +287,11 @@ fn over_group(
     expr: &mut Expr,
     keys: &[String],
     (calls, columns): (&mut Vec<Call>, &mut Vec<ColumnDef>),
-    given: (&Scope, &HashMap<String, Value>),
+    given: (&Scope, &EvalContext),
     wanted: &mut [bool],
     outside: &mut Option<Error>,
 ) -> Result<()> {
-    let (scope, params) = given;
+    let (scope, ctx) = given;
     if let Some(at) = keys.iter().position(|key| *key == spelled(expr, scope)) {
         *expr = made(None, &at.to_string()).1;
         return Ok(());
@@ -329,7 +328,7 @@ fn over_group(
     let column_type = if every_row {
         None
     } else {
-        let kind = kind(of, scope, params)?;
+        let kind = kind(of, scope, ctx)?;
         mark(of, scope, wanted);
         kind
     };

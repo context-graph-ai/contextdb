@@ -119,6 +119,8 @@ impl<'a> Graph<'a> {
     pub(super) fn new(
         pattern: &'a GraphTable,
         given: &'a Given<'a>,
+        output: &mut Lease,
+        given_as: &'a mut Vec<ColumnDef>,
     ) -> Result<(Graph<'a>, Scope<'a>)> {
         let (catalog, reader, quota) = (given.catalog, given.reader, given.quota);
         let name = &pattern.edge_table;
@@ -208,9 +210,11 @@ impl<'a> Graph<'a> {
         }
         let filter = pattern.filter.as_ref();
         if let Some(filter) = filter {
-            bind(filter, &scope, given.params)?;
+            bind(filter, &scope, &given.ctx)?;
         }
-        let (mut picks, mut given_as, mut props) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut picks, mut props) = (Vec::new(), Vec::new());
+        output.grow((pattern.columns.len() * size_of::<ColumnDef>()) as u64)?;
+        given_as.reserve_exact(pattern.columns.len());
         for column in &pattern.columns {
             let Expr::Column(wanted) = &column.expr else {
                 return Err(Error::PlanError(
@@ -220,8 +224,7 @@ impl<'a> Graph<'a> {
                 ));
             };
             let (alias, name) = (wanted.table.as_deref(), &wanted.column);
-            let shown = alias.map_or(name.clone(), |node| format!("{node}.{name}"));
-            let missing = || Error::PlanError(format!("project column not found: {shown}"));
+            let shown = || alias.map_or_else(|| name.clone(), |node| format!("{node}.{name}"));
             let node = named.iter().position(|(_, a)| Some(*a) == alias);
             let carry: Vec<Carried> = (searched.iter())
                 .filter_map(|&(table, id)| Some((table, id, table.column(name).ok()?)))
@@ -233,6 +236,7 @@ impl<'a> Graph<'a> {
                     let column_type = typed(first);
                     if carry.iter().any(|carries| typed(carries) != column_type) {
                         let them = carry.iter().map(|c| format!("{} {}", c.0.name, typed(c)));
+                        let shown = shown();
                         return Err(Error::PlanError(format!(
                             "COLUMNS {shown} is read from the node's row, and the tables that \
                              carry it give different types: {}; a join gives it",
@@ -243,17 +247,26 @@ impl<'a> Graph<'a> {
                     props.push((node, carry));
                     (at, column_type, true)
                 }
-                _ => return Err(missing()),
+                _ => {
+                    return Err(Error::PlanError(format!(
+                        "project column not found: {}",
+                        shown()
+                    )));
+                }
             };
+            let name = column.alias.as_ref().unwrap_or(name);
+            output.grow(name.len() as u64)?;
             given_as.push(ColumnDef {
-                name: column.name(),
+                name: name.clone(),
                 column_type,
                 nullable,
-                ..REACHED[0].clone()
+                primary_key: false,
+                unique: false,
+                default: None,
             });
             picks.push(at);
         }
-        let gives = Scope::of(PATTERN, pattern.output.0.get_or_init(|| given_as));
+        let gives = Scope::of(PATTERN, given_as);
 
         let hop = matches!(pattern.steps.as_slice(), [step] if step.max == 1);
         let names = |node: &NodePattern| match (filter, &node.alias) {
@@ -585,18 +598,19 @@ impl<'a> Graph<'a> {
         let none = HashMap::new();
         let (filter, params) =
             filter.map_or((None, &none), |(filter, bound)| (Some(filter), bound));
+        let given = self.given;
+        // What evaluating its filter keeps is let go once the read is done.
+        let kept = Kept::new(given.quota.peak_lease("expression evaluation")?);
+        let ctx = EvalContext::new(params, 0, &kept);
         let width = table.meta.columns.len();
         let (mut filtered, mut taken) = (vec![false; width], vec![false; width]);
         if let Some(filter) = filter {
-            reads(filter, &crate::query::scope(table), params, &mut filtered)?;
+            reads(filter, &crate::query::scope(table), &ctx, &mut filtered)?;
         }
         for column in wanted {
             taken[*column] = true;
         }
         // What the reader's filter holds for this read is given back with it.
-        // What evaluating its filter keeps is let go once the read is done.
-        let kept = Kept::new(self.given.quota.peak_lease("expression evaluation")?);
-        let (given, ctx) = (self.given, EvalContext::new(params, 0, &kept));
         let mut seeing = given.quota.lease(0, "query")?;
         let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
         let count = listed(given.allowed, &table.name);

@@ -1,9 +1,7 @@
 //! Binding: every name of an expression resolved and every type known before a row is read, so
 //! that whether a statement is refused never depends on the rows.
 
-use std::collections::HashMap;
-
-use super::expression::{Scalar, Scope, refused, scalar, unbound};
+use super::expression::{EvalContext, Scalar, Scope, refused, scalar, unbound};
 use crate::sql::ast::{BinOp, UnaryOp};
 use crate::sql::{Expr, not_supported};
 use crate::types::ColumnType::{Json, Timestamp, Uuid, Vector};
@@ -12,18 +10,16 @@ use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 /// Refuses what no row could answer: a column no table in reach has, a `$name` nothing is bound
 /// to, a function this version does not work out, and a comparison between two types that
 /// neither compare nor convert.
-pub(crate) fn bind(expr: &Expr, scope: &Scope, params: &HashMap<String, Value>) -> Result<()> {
-    kind(expr, scope, params).map(|_| ())
+pub(super) fn bind(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Result<()> {
+    kind(expr, scope, ctx).map(|_| ())
 }
 
 /// The type of an expression's value, or `None` where it is not known before a row is read:
 /// NULL, a row value, and arithmetic over either.
-pub(super) fn kind(
-    expr: &Expr,
-    scope: &Scope,
-    params: &HashMap<String, Value>,
-) -> Result<Option<ColumnType>> {
-    let kind = |expr: &Expr| kind(expr, scope, params);
+pub(super) fn kind(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Result<Option<ColumnType>> {
+    let params = ctx.params;
+    let kind = |expr: &Expr| kind(expr, scope, ctx);
+    let gives = |query| ctx.prepared(query).and_then(|entry| entry.column_type);
     // The types of one side of IN: those of a row value, or the one type of anything else.
     let side = |expr: &Expr| expr.sides().iter().map(kind).collect::<Result<Vec<_>>>();
     let constant = |expr: &Expr| match expr {
@@ -179,9 +175,9 @@ pub(super) fn kind(
             })
         }
         // What a subquery gives is known once its own statement is bound.
-        Expr::Subquery(query) => query.output_type().get().copied(),
+        Expr::Subquery(query) => gives(query),
         Expr::InSubquery { expr, query, .. } => {
-            let gives = query.output_type().get().copied();
+            let gives = gives(query);
             comparable(read(expr, gives, expr)?, gives)?;
             Some(ColumnType::Boolean)
         }

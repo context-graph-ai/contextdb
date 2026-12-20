@@ -17,7 +17,7 @@ use crate::types::{ColumnType, Result, Value};
 /// A type whose stored keys can be used for ordering and lookup. COALESCE needs every
 /// non-NULL alternative to agree. MIN and MAX preserve their input type, while COUNT,
 /// SUM and AVG use the numeric order.
-fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
+pub(super) fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
     if let Expr::FunctionCall { name, args } = expr {
         if matches!(scalar(name), Some(Scalar::Coalesce)) {
             let mut types = args
@@ -45,7 +45,7 @@ fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
     if matches!(expr, Expr::Subquery(_)) {
         return None;
     }
-    match bind::kind(expr, scope, ctx.params).ok().flatten() {
+    match bind::kind(expr, scope, ctx).ok().flatten() {
         Some(ColumnType::Integer) => Some(ColumnType::Real),
         Some(ColumnType::Vector(_)) if !matches!(expr, Expr::Column(_)) => None,
         of => of,
@@ -59,16 +59,6 @@ pub(super) fn on_disk<'e>(
     ctx: &EvalContext,
 ) -> bool {
     keys.all(|key| proven(key, scope, ctx).is_some())
-}
-
-/// The proven disk-key storage forms of `keys` (integers and reals share one numeric form),
-/// or `None` when any key is not proven of one storage form.
-pub(super) fn proven_types<'e>(
-    keys: impl Iterator<Item = &'e Expr>,
-    scope: &Scope,
-    ctx: &EvalContext,
-) -> Option<Vec<ColumnType>> {
-    keys.map(|key| proven(key, scope, ctx)).collect()
 }
 
 /// Whether evaluating `expr` on any bound row cannot raise a runtime error.

@@ -158,7 +158,7 @@ impl CursorRows {
             named: None,
             bound: None,
         };
-        let mut seeing = self.quota.lease(0, "query")?;
+        let mut seeing = (Vec::new(), self.quota.lease(0, "query")?);
         // Every other statement a cursor takes was answered whole above.
         let (columns, source) = match &self.plan {
             Plan::Select(select) => plan::select(select, &given, &mut seeing)

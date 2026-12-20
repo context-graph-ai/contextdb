@@ -12,17 +12,17 @@ use super::expression::{EvalContext, Scope, eval, holds, most_bytes, numbers, re
 use super::graph::Graph;
 use super::held::Keyed;
 use super::search::{self, Search};
-use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk};
+use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
 use super::table::{self, Path};
 use super::visible::{Reader, Visible};
 use super::window::{Numbered, Window};
-use super::{counts, join, row_overhead, subquery};
+use super::{counts, join, row_overhead, subquery, union};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, Plan, not_supported};
 use crate::store::Read;
-use crate::types::{ColumnDef, Error, Result, Value, VectorIndexRef, heap_bytes};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Value, VectorIndexRef, heap_bytes};
 
 /// What takes the rows of a source: one row, and the bytes of the statement's lease the
 /// row holds, which are the taker's from then on to pass on or give back. Answers false when
@@ -79,17 +79,20 @@ pub(super) struct Given<'a> {
     pub(super) bound: Option<&'a Expr>,
 }
 
+/// The graph output and reader filter memory a plan borrows.
+pub(super) type Seeing = (Vec<ColumnDef>, Lease);
+
 /// One SELECT ready to give its rows: what its columns are called, and the source of them.
 /// A statement that reads more than one table of its own is bound here and put together
 /// when its rows are asked for.
 pub(super) fn select<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
-    seeing: &'a mut Lease,
+    seeing: &'a mut Seeing,
 ) -> Result<(Vec<String>, Box<dyn Source + 'a>)> {
     let (columns, source) = match subquery::Whole::of(select, given) {
-        Some(whole) => (whole.bound()?, Box::new(whole) as Box<dyn Source + 'a>),
-        None => one(select, given, seeing, None, true)?,
+        Some(whole) => (whole.bound(None)?, Box::new(whole) as Box<dyn Source + 'a>),
+        None => one(select, given, seeing, None, true, None)?,
     };
     Ok((
         columns.into_iter().map(|column| column.name).collect(),
@@ -107,10 +110,12 @@ pub(super) fn select<'a>(
 pub(super) fn one<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
-    seeing: &'a mut Lease,
+    seeing: &'a mut Seeing,
     from: Option<join::From<'a>>,
     run: bool,
+    keys: Option<&mut union::Agreement>,
 ) -> Result<(Vec<ColumnDef>, Box<dyn Source + 'a>)> {
+    let (graph_columns, seeing) = seeing;
     let table = match (select.from.as_slice(), &from) {
         ([], _) | (_, Some(_)) => None,
         ([FromItem::Table { name, alias }], None) => {
@@ -126,7 +131,7 @@ pub(super) fn one<'a>(
     let (graph, mut scope) = match (select.from.as_slice(), &from, table) {
         (_, Some(from), _) => (None, from.scope.clone()),
         ([FromItem::Graph(pattern)], None, _) => {
-            let (graph, scope) = Graph::new(pattern, given)?;
+            let (graph, scope) = Graph::new(pattern, given, seeing, graph_columns)?;
             (Some(graph), scope)
         }
         (_, None, Some((table, qualifier))) => (None, Scope::of(qualifier, &table.meta.columns)),
@@ -199,7 +204,7 @@ pub(super) fn one<'a>(
         None => select.filter.as_ref(),
     };
     if let Some(filter) = filter {
-        reads(filter, &scope, params, &mut filtered)?;
+        reads(filter, &scope, ctx, &mut filtered)?;
     }
     let (limit, offset) = limits(select, params)?;
     let list = list(select);
@@ -241,7 +246,7 @@ pub(super) fn one<'a>(
         && select.offset_name.is_none();
     let distinct = select.distinct && !safe_membership_shape;
     let stored = table.map(|(table, _)| table);
-    let groups = Groups::of(select, &scope, stored, params, &mut wanted)?;
+    let groups = Groups::of(select, &scope, stored, ctx, &mut wanted)?;
     let (mut window, mut carried) = (None, None);
     if groups.is_none() {
         window = Window::of(select)?;
@@ -256,7 +261,7 @@ pub(super) fn one<'a>(
         let listed = list.unwrap_or_default().iter().enumerate();
         let listed = listed.filter(|(at, _)| Some(*at) != carried);
         for expr in order.chain(listed.map(|(_, column)| &column.expr)) {
-            reads(expr, &scope, params, &mut wanted)?;
+            reads(expr, &scope, ctx, &mut wanted)?;
         }
     }
     if list.is_none() && groups.is_none() {
@@ -273,7 +278,18 @@ pub(super) fn one<'a>(
         let why = "for SELECT DISTINCT, ORDER BY expressions must appear in the select list";
         return Err(Error::PlanError(why.to_owned()));
     }
-    let columns = subquery::columns(&scope, list, params)?;
+    let columns = subquery::columns(&scope, list, ctx)?;
+    if let Some(keys) = keys {
+        let types = columns.iter().enumerate().map(|(at, column)| match list {
+            _ if !stored_tables => None,
+            Some(list) => proven(&list[at].expr, &scope, ctx),
+            None => Some(match column.column_type {
+                ColumnType::Integer => ColumnType::Real,
+                of => of,
+            }),
+        });
+        union::agree(keys, types)?;
+    }
     let search = search.filter(|_| groups.is_none() && window.is_none());
     if select.use_rank.is_some() && search.is_none() {
         return Err(Error::UseRankRequiresVectorOrder);

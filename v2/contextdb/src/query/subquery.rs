@@ -3,13 +3,13 @@
 //! then the statement itself over them. What such a statement borrows lives while its rows
 //! are read, so it is bound once when it is planned and put together when it is run.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use super::bind::{bind, kind};
 use super::expression::Scope;
 use super::held::Rows;
 use super::plan::{self, Each, Given, Source};
-use super::{SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
+use super::{Subquery, SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
 use crate::memory::Lease;
 use crate::schema::Catalog;
 use crate::sql::ast::Select;
@@ -55,15 +55,20 @@ impl<'a> Whole<'a> {
     }
 
     /// Binds the statement, reading no row: its columns, or its refusal.
-    pub(super) fn bound(&self) -> Result<Vec<ColumnDef>> {
-        let mut nothing = self.given.quota.lease(0, "query")?;
+    pub(super) fn bound(&self, keys: Option<&mut union::Agreement>) -> Result<Vec<ColumnDef>> {
+        let Self {
+            select,
+            given,
+            depth,
+        } = *self;
+        let mut nothing = given.quota.lease(0, "query")?;
         let mut pass = Pass {
             lease: &mut nothing,
             run: false,
         };
         let columns =
             &mut |columns: &[ColumnDef], _: &dyn Source, _: &mut Pass<'_>| Ok(columns.to_vec());
-        frame(self.select, 0, self.depth, self.given, &mut pass, columns)
+        frame(select, 0, depth, given, &mut pass, keys, columns)
     }
 }
 
@@ -76,6 +81,7 @@ impl Source for Whole<'_> {
             self.depth,
             self.given,
             &mut pass,
+            None,
             &mut |_, source, pass| source.rows(pass.lease, each),
         )
     }
@@ -139,12 +145,13 @@ impl<'a> Named<'a> {
 /// written order, the SELECTs of its UNION, the values of its subqueries and its own source
 /// over them; what names and values hold goes back when `then` is done. `depth` statements and
 /// joins hold it; one more for it and each of its joins past the limit of nesting is refused.
-pub(super) fn frame<R>(
+fn frame<R>(
     select: &SelectPlan,
     at: usize,
     depth: usize,
     given: &Given<'_>,
     pass: &mut Pass<'_>,
+    keys: Option<&mut union::Agreement>,
     then: &mut Then<'_, R>,
 ) -> Result<R> {
     let depth = depth + 1;
@@ -164,7 +171,7 @@ pub(super) fn frame<R>(
             given,
             depth,
         }
-        .bound()?;
+        .bound(None)?;
         if plan.column_aliases.len() > columns.len() {
             return Err(Error::PlanError(
                 "derived table has more column aliases than columns".to_owned(),
@@ -184,7 +191,7 @@ pub(super) fn frame<R>(
         // are read once and kept.
         if pass.run && reads(select, at + 1, name) > 1 {
             let mut rows = Rows::new(pass.lease, given.ctx.disk, (&[], "with"));
-            let done = frame(plan, 0, depth, given, pass, &mut |_, source, pass| {
+            let done = frame(plan, 0, depth, given, pass, None, &mut |_, source, pass| {
                 source.rows(pass.lease, &mut |row, bytes, lease| {
                     rows.push(lease, row, bytes).map(|()| true)
                 })
@@ -198,7 +205,7 @@ pub(super) fn frame<R>(
             ..*given
         };
         let taken = pass.lease.bytes() - start;
-        let framed = frame(select, at + 1, depth, &given, pass, then);
+        let framed = frame(select, at + 1, depth, &given, pass, keys, then);
         pass.lease.shrink(taken);
         return framed;
     }
@@ -213,7 +220,7 @@ pub(super) fn frame<R>(
         ctx: given.ctx.over(&values),
         ..*given
     };
-    let mut seeing = given.quota.lease(0, "query")?;
+    let mut seeing = (Vec::new(), given.quota.lease(0, "query")?);
     let mut firsts = match bound {
         Some(bound) => join::firsts(select, bound, &given)?,
         None => None,
@@ -231,8 +238,10 @@ pub(super) fn frame<R>(
         (None, Some(held)) => Some(join::from(select, &given, held, depth)?),
         (None, None) => None,
     };
-    let (columns, source) = plan::one(select, &given, &mut seeing, from, pass.run)?;
+    let (columns, source) = plan::one(select, &given, &mut seeing, from, pass.run, keys)?;
     let framed = then(&columns, &*source, pass);
+    drop(source);
+    drop(values);
     pass.lease.shrink(taken);
     framed
 }
@@ -250,13 +259,14 @@ pub(super) fn values(
     let mut values = Vec::new();
     for &(query, purpose) in found {
         let one = std::cell::Cell::new(None);
+        let mut column_type = None;
         let single = &mut |columns: &[ColumnDef], source: &dyn Source, pass: &mut Pass<'_>| {
             if columns.len() != 1 {
                 return Err(Error::PlanError(
                     "a SELECT inside an expression gives one column".to_owned(),
                 ));
             }
-            let _ = query.output_type().set(columns[0].column_type);
+            column_type = Some(columns[0].column_type);
             let mut found = List::Memory(Vec::new());
             let mut disk = (
                 given.ctx.disk.filter(|_| purpose == Purpose::Membership),
@@ -289,13 +299,17 @@ pub(super) fn values(
         let mut given = Given { ..*given };
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
-        let found = match frame(query, 0, depth, &given, pass, single) {
+        let found = match frame(query, 0, depth, &given, pass, None, single) {
             Ok(found) => SubqueryResult::Values(found),
             Err(Error::Raised { message }) => SubqueryResult::Raised { message },
             Err(refused) => return Err(around(outer, query, refused)),
         };
         pass.lease.room(&mut values, usize::MAX)?;
-        values.push((query.at.0, found));
+        values.push(Subquery {
+            at: query.at.0,
+            column_type,
+            result: found,
+        });
     }
     Ok(values)
 }
@@ -326,8 +340,9 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
         _ => 0,
     };
     let (none, scope) = (Scope::of(name, &[]), crate::query::scope(table));
+    let ctx = given.ctx.over(&found);
     for (at, expr) in exprs.into_iter().enumerate() {
-        bind(expr, if at < plain { &none } else { &scope }, given.params)?;
+        bind(expr, if at < plain { &none } else { &scope }, &ctx)?;
     }
     Ok(found)
 }
@@ -478,14 +493,8 @@ fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
             }
         }
     }
-    let mut seen = std::collections::BTreeMap::new();
-    found.retain(|&(query, _)| {
-        let Some(first) = seen.insert(query.at.0, query) else {
-            return true;
-        };
-        query.gives.0.get_or_init(|| first.output_type().clone());
-        false
-    });
+    let mut seen = BTreeSet::new();
+    found.retain(|&(query, _)| seen.insert(query.at.0));
     found
 }
 
@@ -572,7 +581,7 @@ fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
 pub(super) fn columns(
     scope: &Scope,
     list: Option<&[ProjectColumn]>,
-    params: &HashMap<String, Value>,
+    ctx: &super::EvalContext,
 ) -> Result<Vec<ColumnDef>> {
     let Some(list) = list else {
         return Ok(scope.columns().cloned().collect());
@@ -582,7 +591,7 @@ pub(super) fn columns(
         // An aggregate is typed by what it answers: binding, which has passed, knows none.
         let mut expr = column.expr.clone();
         aggregate::typed(&mut expr);
-        let column_type = kind(&expr, scope, params).ok().flatten();
+        let column_type = kind(&expr, scope, ctx).ok().flatten();
         Ok(ColumnDef {
             name,
             column_type: column_type.unwrap_or(ColumnType::Text),

@@ -74,7 +74,7 @@ pub(crate) fn walk_for_write(
         reads(
             filter,
             &crate::query::scope(table),
-            asked.ctx.params,
+            &asked.ctx,
             &mut filtered,
         )?;
     }

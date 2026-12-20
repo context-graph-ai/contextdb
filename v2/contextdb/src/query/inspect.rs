@@ -771,7 +771,7 @@ fn check_and_explain(
         named: None,
         bound: None,
     };
-    let mut seeing = quota.lease(0, "query")?;
+    let mut seeing = (Vec::new(), quota.lease(0, "query")?);
     match plan {
         Plan::Select(select) => {
             drop(plan::select(select, &given, &mut seeing)?);
@@ -790,7 +790,7 @@ fn check_and_explain(
         }
         _ => {}
     }
-    subquery::written(plan, &given, &mut seeing)?;
+    subquery::written(plan, &given, &mut seeing.1)?;
     Ok((said.take(), held.into_inner()))
 }
 

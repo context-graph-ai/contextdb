@@ -1,7 +1,7 @@
 //! The expression evaluator, and how two values compare and sort.
 
-use super::SubqueryResult;
 use super::sets::List;
+use super::{Subquery, SubqueryResult};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -185,9 +185,9 @@ impl Kept {
 #[derive(Clone, Copy)]
 pub(crate) struct EvalContext<'a> {
     pub(super) params: &'a HashMap<String, Value>,
+    subqueries: &'a [Subquery],
     pub(super) kept: &'a Kept,
     now: i64,
-    subqueries: &'a [(usize, SubqueryResult)],
     pub(super) said: Option<&'a RefCell<Vec<String>>>,
     pub(super) held: Option<&'a RefCell<Lease>>,
     pub(super) explained: Option<&'a Plan>,
@@ -202,9 +202,9 @@ impl<'a> EvalContext<'a> {
     pub(crate) fn new(params: &'a HashMap<String, Value>, now: i64, kept: &'a Kept) -> Self {
         EvalContext {
             params,
+            subqueries: &[],
             kept,
             now,
-            subqueries: &[],
             said: None,
             held: None,
             explained: None,
@@ -214,8 +214,12 @@ impl<'a> EvalContext<'a> {
     }
 
     /// Uses results prepared once for this statement's expression subqueries.
-    pub(crate) fn over(self, subqueries: &'a [(usize, SubqueryResult)]) -> Self {
+    pub(crate) fn over(self, subqueries: &'a [Subquery]) -> Self {
         EvalContext { subqueries, ..self }
+    }
+
+    pub(super) fn prepared(&self, query: &Select) -> Option<&'a Subquery> {
+        self.subqueries.iter().find(|entry| entry.at == query.at.0)
     }
 
     /// Returns a reached subquery's values or its deferred user refusal.
@@ -233,8 +237,7 @@ impl<'a> EvalContext<'a> {
 
     /// Borrows a prepared result without reporting a deferred refusal.
     pub(super) fn peek_subquery(&self, query: &Select) -> Option<&'a SubqueryResult> {
-        let found = self.subqueries.iter().find(|(at, _)| *at == query.at.0);
-        found.map(|(_, result)| result)
+        self.prepared(query).map(|entry| &entry.result)
     }
 }
 
@@ -376,7 +379,7 @@ fn worked<'a>(
                 for arg in args {
                     let first = value(arg)?;
                     if let Value::Int64(whole) = *first
-                        && super::bind::kind(expr, scope, ctx.params)? == Some(ColumnType::Real)
+                        && super::bind::kind(expr, scope, ctx)? == Some(ColumnType::Real)
                     {
                         return Ok(Cow::Owned(Value::Float64(whole as f64)));
                     }
@@ -679,15 +682,25 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
     }
 }
 
-/// Binds the expression against the scope, then marks in `read`, which has one place for each
-/// column of the scope, each column it reads.
-pub(crate) fn reads(
+/// Marks the columns an already bound write expression reads.
+pub(crate) fn written_reads(
     expr: &Expr,
     scope: &Scope,
-    params: &HashMap<String, Value>,
+    _params: &HashMap<String, Value>,
     read: &mut [bool],
 ) -> Result<()> {
-    bind(expr, scope, params)?;
+    mark(expr, scope, read);
+    Ok(())
+}
+
+/// Binds an expression and marks the columns it reads.
+pub(super) fn reads(
+    expr: &Expr,
+    scope: &Scope,
+    ctx: &EvalContext,
+    read: &mut [bool],
+) -> Result<()> {
+    bind(expr, scope, ctx)?;
     mark(expr, scope, read);
     Ok(())
 }

@@ -123,7 +123,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
     }
     for part in parts {
         let mut read = vec![false; scope.columns().count()];
-        reads(part, &scope, given.params, &mut read)?;
+        reads(part, &scope, &given.ctx, &mut read)?;
         // The relation that holds every column the part reads, or the first that can take a part
         // that reads none. Its table source applies the part unless it is the right side of a
         // LEFT JOIN, whose unmatched rows WHERE sees as NULL.
@@ -233,14 +233,14 @@ pub(super) fn from<'a, 'c: 'a>(
         // value of the left row ON says equals one of the right side's, of the same type.
         let (mut pins, mut equal) = (Vec::new(), Vec::new());
         if let Some(on) = &join.on {
-            reads(on, &scope, given.params, &mut vec![false; start + width])?;
+            reads(on, &scope, &given.ctx, &mut vec![false; start + width])?;
             let safe_on = infallible_predicate(on, &scope, &given.ctx);
             let mut parts = Vec::new();
             joined(on, BinOp::And, &mut parts);
             // Whether an expression reads the right side's columns only, or the left's only.
             let side = |expr: &Expr| {
                 let mut read = vec![false; start + width];
-                reads(expr, &scope, given.params, &mut read)?;
+                reads(expr, &scope, &given.ctx, &mut read)?;
                 let (left, right) = (read[..start].contains(&true), read[start..].contains(&true));
                 Ok::<_, Error>((left != right).then_some(right))
             };
@@ -656,7 +656,7 @@ pub(super) fn first<'a, 'c: 'a>(
     for (filter, most, seeing) in &mut firsts.parts {
         let filter: &'a Expr = filter;
         let mut filtered = vec![false; width];
-        reads(filter, &scope, given.params, &mut filtered)?;
+        reads(filter, &scope, &given.ctx, &mut filtered)?;
         let visible = Visible::new(table, given.catalog, given.reader, seeing)?;
         let table = table::Source::new(table, Some(filter), &given.ctx, given.read, visible);
         let table = table.counted(given.examined);

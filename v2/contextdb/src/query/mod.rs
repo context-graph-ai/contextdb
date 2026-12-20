@@ -38,7 +38,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::time::Duration;
 
-pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
+pub(crate) use expression::{
+    EvalContext, Kept, eval, most_bytes, scope, sort_order, written_reads as reads,
+};
 pub(crate) use for_write::{Asked, named_keys, rows_for_write, walk_for_write};
 pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
 pub(crate) use subquery::tables_read;
@@ -54,7 +56,7 @@ use crate::schema::Catalog;
 use crate::sql::{Plan, not_supported};
 use crate::store::{Read, View, Working};
 use crate::system::{self, Clock};
-use crate::types::{Error, Maintenance, MemoryLimit, Result, Value, VerifyReport};
+use crate::types::{ColumnType, Error, Maintenance, MemoryLimit, Result, Value, VerifyReport};
 use plan::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -534,7 +536,7 @@ pub(crate) fn run(
         bound: None,
     };
     // What the reader's filter holds is given back with the statement.
-    let mut seeing = quota.lease(0, "query")?;
+    let mut seeing = (Vec::new(), quota.lease(0, "query")?);
     let (columns, source) = plan::select(select, &given, &mut seeing)?;
     let mut result = collect(columns, &*source, quota, work)?;
     result.rows_examined = examined.get();
@@ -578,8 +580,14 @@ pub(crate) enum SubqueryResult {
     },
 }
 
-/// Results keyed by each expression subquery's starting position.
-pub(crate) type Values = Vec<(usize, SubqueryResult)>;
+/// A subquery keyed by its starting position, with the type known before its rows are read.
+pub(crate) struct Subquery {
+    at: usize,
+    column_type: Option<ColumnType>,
+    result: SubqueryResult,
+}
+
+pub(crate) type Values = Vec<Subquery>;
 
 /// Refuses `statement`, by its name, to a handle that declared a narrowing.
 pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {

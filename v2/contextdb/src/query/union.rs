@@ -4,15 +4,33 @@
 
 use super::expression::{Scope, reads};
 use super::join::Parts;
-use super::plan::{Cut, Distinct, Each, Given, Source, limits, list};
-use super::sort::{Sort, proven_types};
-use super::subquery::{Named, Pass, Then, Whole};
+use super::plan::{Cut, Distinct, Each, Given, Source, limits};
+use super::sort::Sort;
+use super::subquery::{Pass, Then, Whole};
 use crate::memory::Lease;
 use crate::sql::Expr;
-use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
+use crate::sql::plan::{ProjectColumn, SelectPlan};
 use crate::types::ColumnType::{self, Integer, Real};
 use crate::types::Value;
 use crate::types::{Error, Result};
+
+/// The proven disk-key type of each column across the arms bound so far, and its lease.
+pub(super) type Agreement = (Option<Vec<Option<ColumnType>>>, Lease);
+
+pub(super) fn agree(
+    (keys, lease): &mut Agreement,
+    types: impl ExactSizeIterator<Item = Option<ColumnType>>,
+) -> Result<()> {
+    if let Some(keys) = keys {
+        for (key, of) in keys.iter_mut().zip(types) {
+            *key = key.filter(|&key| Some(key) == of);
+        }
+    } else {
+        lease.grow((types.len() * size_of::<Option<ColumnType>>()) as u64)?;
+        *keys = Some(types.collect());
+    }
+    Ok(())
+}
 
 /// Puts the SELECTs of the UNION of `select` one after another, each read `depth` statements
 /// deep, under the ORDER BY, LIMIT and OFFSET of `select`, which are over the whole and name its
@@ -40,14 +58,22 @@ pub(super) fn after<R>(
     (first.limit, first.offset, first.limit_name) = (None, None, None);
     first.offset_name = None;
     let (mut columns, mut typed, mut sources) = (Vec::new(), Vec::new(), Vec::new());
+    let membership = given.ctx.membership.filter(|(at, _)| *at == select.at.0);
+    let distinct = select.union.iter().rposition(|(all, _)| !all);
+    let disk = given.ctx.disk;
+    let ordered = !select.order_by.is_empty();
+    let prove = disk.is_some() && (membership.is_some() || distinct.is_some() || ordered);
+    let mut keys = (None, pass.lease.split(0));
+    let complete = |keys: &Agreement| keys.0.iter().flatten().all(Option::is_some);
+    let mut distinct_disk = None;
     let arms = select.union.iter().map(|(_, arm)| arm);
-    for arm in std::iter::once(&first).chain(arms) {
+    for (at, arm) in std::iter::once(&first).chain(arms).enumerate() {
         let arm = Whole {
             select: arm,
             given,
             depth,
         };
-        let theirs = arm.bound()?;
+        let theirs = arm.bound(prove.then_some(&mut keys))?;
         if sources.is_empty() {
             (columns, typed) = (theirs.clone(), vec![false; theirs.len()]);
         }
@@ -63,71 +89,18 @@ pub(super) fn after<R>(
                     meet(column.column_type, next.column_type).ok_or_else(mismatch)?;
             }
         }
+        if distinct.is_some_and(|last| last + 1 == at) {
+            distinct_disk = disk.filter(|_| complete(&keys));
+        }
         sources.push(Box::new(arm) as Box<dyn Source>);
     }
-    // The rows of an arm have one order on disk when each column, typed by the stored tables
-    // the arm's FROM and JOINs name, does; an IN list's values are of one type when every
-    // arm's are.
-    let keyed = |arm: &SelectPlan, only: Option<&[bool]>| {
-        let items = arm
-            .from
-            .iter()
-            .chain(arm.joins.iter().map(|join| &join.item));
-        let (mut scope, mut star) = (Scope::default(), Vec::new());
-        for item in items {
-            let FromItem::Table { name, alias } = item else {
-                return None;
-            };
-            // A WITH name's column may hold values of more than the type it is given.
-            let table = given.catalog.table(name);
-            let table = table.filter(|_| Named::find(given, name).is_none())?;
-            scope = scope.and(alias.as_deref().unwrap_or(name), &table.meta.columns);
-            star.extend(table.meta.columns.iter().map(|c| match c.column_type {
-                Integer => Real,
-                other => other,
-            }));
-        }
-        let keep = |i| only.is_none_or(|mask| mask.get(i).copied().unwrap_or(false));
-        match list(arm) {
-            Some(list) => {
-                let exprs = list
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep(*i))
-                    .map(|(_, column)| &column.expr);
-                proven_types(exprs, &scope, &given.ctx)
-            }
-            None => Some(
-                star.into_iter()
-                    .enumerate()
-                    .filter(|(i, _)| keep(*i))
-                    .map(|(_, of)| of)
-                    .collect(),
-            ),
-        }
-    };
-    let agreed = |arms: &[&SelectPlan], only: Option<&[bool]>| {
-        let first = arms.first().and_then(|arm| keyed(arm, only))?;
-        arms[1..]
-            .iter()
-            .all(|arm| keyed(arm, only).as_ref() == Some(&first))
-            .then_some(())
-    };
-    let all_arms: Vec<&SelectPlan> = std::iter::once(select)
-        .chain(select.union.iter().map(|(_, arm)| arm))
-        .collect();
-    if let Some((at, one)) = given.ctx.membership
-        && at == select.at.0
-    {
-        one.set(Some(agreed(&all_arms, None).is_some()));
+    if let Some((_, one)) = membership {
+        one.set(Some(complete(&keys)));
     }
-    if let Some(last) = select.union.iter().rposition(|(all, _)| !all) {
+    if let Some(last) = distinct {
         let rest = sources.split_off(last + 2);
         let input = Box::new(Parts(std::mem::replace(&mut sources, rest), &columns));
-        let disk = given
-            .ctx
-            .disk
-            .filter(|_| agreed(&all_arms[..=last + 1], None).is_some());
+        let disk = distinct_disk;
         sources.insert(0, Box::new(Distinct { input, disk }));
     }
     let mut scope = Scope::of("", &columns);
@@ -138,15 +111,20 @@ pub(super) fn after<R>(
             let why = "the ORDER BY of a UNION names columns of its result, not expressions";
             return Err(Error::PlanError(why.to_owned()));
         };
-        reads(&key.expr, &scope, given.params, read)?;
+        reads(&key.expr, &scope, &given.ctx, read)?;
     }
     let (limit, offset) = limits(select, given.params)?;
     let mut sort_ctx = given.ctx;
-    if !select.order_by.is_empty() && agreed(&all_arms, Some(read)).is_none() {
-        sort_ctx.disk = None;
-    }
+    let sortable = keys
+        .0
+        .iter()
+        .flatten()
+        .zip(read)
+        .all(|(of, read)| !*read || of.is_some());
+    sort_ctx.disk = disk.filter(|_| sortable);
+    drop(keys);
     let mut input: Box<dyn Source + '_> = Box::new(Parts(sources, &columns));
-    if !select.order_by.is_empty() {
+    if ordered {
         input = Box::new(Sort {
             input,
             scope,
