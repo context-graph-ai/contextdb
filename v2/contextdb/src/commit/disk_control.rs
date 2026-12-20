@@ -45,7 +45,8 @@
 
 use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};
-use crate::types::{SinkOverflowPolicy, event::EventId};
+use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention};
+use crate::types::SinkOverflowPolicy;
 use std::num::NonZeroU64;
 
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
@@ -59,6 +60,12 @@ const EVENTS_DELETED: &str =
 struct DeletedForRoom {
     wait_usage: Option<crate::store::DiskUsage>,
     deleted_any: bool,
+}
+
+enum RoomStep {
+    Deleted(u64),
+    WaitForReaders,
+    Done,
 }
 
 impl Open {
@@ -112,7 +119,9 @@ impl Open {
         &self,
         held: &turn::Held<'_>,
     ) -> Result<Option<crate::store::DiskUsage>> {
-        let wait = self.delete_old_events_until_room(held, None)?.wait_usage;
+        let wait = self
+            .delete_old_events_until_room(held, Retention::default())?
+            .wait_usage;
         if wait.is_none() {
             self.delete_old_events_over_cap(held, None)?;
         }
@@ -164,7 +173,7 @@ impl Open {
     fn delete_old_events_until_room(
         &self,
         held: &turn::Held<'_>,
-        mut resume: Option<(EventId, Option<TxId>)>,
+        mut scan: Retention,
     ) -> Result<DeletedForRoom> {
         let need = self.extra_room_target.load(Relaxed).max(ROOM_PAGES);
         let filling = crate::store::events_filling(need);
@@ -172,18 +181,19 @@ impl Open {
         loop {
             let room = self.store.measure_write_room(need)?;
             // Only ask about readers before the first batch or once enough bytes have gone.
-            let filled = deleted_bytes >= filling;
-            let blocked =
-                room.below_target && (deleted_bytes == 0 || filled) && self.store.readers_hold()?;
-            if room.below_target && !blocked && (deleted_bytes == 0 || resume.is_some()) {
-                let batch = self.delete_oldest_events(held, filling, &mut resume)?;
-                if batch > 0 {
-                    deleted_bytes += batch;
+            let step = match deleted_bytes {
+                _ if !room.below_target => RoomStep::Done,
+                0 if self.store.readers_hold()? => RoomStep::WaitForReaders,
+                bytes if bytes >= filling && self.store.readers_hold()? => RoomStep::Done,
+                _ => RoomStep::Deleted(self.delete_oldest_events(held, filling, &mut scan)?),
+            };
+            match step {
+                RoomStep::Deleted(0) | RoomStep::Done => self.extra_room_target.store(0, Relaxed),
+                RoomStep::WaitForReaders => {}
+                RoomStep::Deleted(bytes) => {
+                    deleted_bytes += bytes;
                     continue;
                 }
-            }
-            if !blocked || filled {
-                self.extra_room_target.store(0, Relaxed);
             }
             return Ok(DeletedForRoom {
                 wait_usage: room.wait_usage,
@@ -218,11 +228,11 @@ impl Open {
             && let Error::DiskLimitExceeded { hint, .. } = error
         {
             let target = ROOM_PAGES + pages.get();
-            let mut resume = None;
+            let mut scan = Retention::default();
             let deleted_bytes =
-                self.delete_oldest_events(held, crate::store::events_filling(target), &mut resume)?;
+                self.delete_oldest_events(held, crate::store::events_filling(target), &mut scan)?;
             self.extra_room_target.fetch_max(target, Relaxed);
-            if self.delete_old_events_until_room(held, resume)?.deleted_any || deleted_bytes > 0 {
+            if self.delete_old_events_until_room(held, scan)?.deleted_any || deleted_bytes > 0 {
                 *hint = EVENTS_DELETED;
             }
         }
@@ -236,11 +246,11 @@ impl Open {
         &self,
         held: &turn::Held<'_>,
         bytes: u64,
-        resume: &mut Option<(EventId, Option<TxId>)>,
+        scan: &mut Retention,
     ) -> Result<u64> {
         let retained = self.newest()?.0.saved_event_bytes()?;
         let keep = Ceiling::Bytes(retained.saturating_sub(bytes));
-        if !self.delete_oldest_batch(held, keep, None, None, None, resume)? {
+        if !self.delete_oldest_batch(held, keep, None, None, true, scan)? {
             return Ok(0);
         }
         Ok(retained - self.newest()?.0.saved_event_bytes()?)
@@ -253,22 +263,21 @@ impl Open {
     ///
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
     /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
-    /// memory is tried again from the same key with half as many events, down to one.
+    /// memory restarts from the oldest mark with half as many keys, down to one.
     fn delete_oldest_batch(
         &self,
         _held: &turn::Held<'_>,
         keep: Ceiling,
         last: Option<TxId>,
         saved_before: Option<i64>,
-        mut earliest: Option<&mut i64>,
-        resume: &mut Option<(EventId, Option<TxId>)>,
+        for_room: bool,
+        scan: &mut Retention,
     ) -> Result<bool> {
         let (view, catalog) = self.newest()?;
-        let for_room = earliest.is_none();
         let mut keys = if for_room {
-            crate::store::DELETE_ROOM_KEYS
+            DELETE_ROOM_KEYS
         } else {
-            crate::store::DELETE_BATCH_KEYS
+            DELETE_BATCH_KEYS
         };
         let holds = |sink: &str| {
             catalog.sink(sink).is_some_and(|(_, decl)| {
@@ -278,28 +287,27 @@ impl Open {
         };
         loop {
             let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
-            let start = *resume;
-            let cap = crate::store::DeleteCap::Batch {
-                keys,
-                resume,
-                earliest: earliest.as_deref_mut(),
+            let staged =
+                changes.stage_old_events_deletion(keep, keys, scan, last, saved_before, &holds);
+            let done = match staged {
+                Ok(false) if scan.more() => continue,
+                Ok(false) => return Ok(false),
+                Ok(true) => self.store.commit(&mut changes),
+                Err(refused) => Err(refused),
             };
-            let done =
-                match changes.stage_old_events_deletion(keep, cap, last, saved_before, &holds) {
-                    Ok(false) if resume.is_some() => continue,
-                    Ok(false) => return Ok(false),
-                    Ok(true) => self.store.commit(&mut changes),
-                    Err(refused) => Err(refused),
-                };
             match done {
                 Err(Error::DiskLimitExceeded { .. } | Error::MemoryLimitExceeded { .. })
                     if keys > 1 =>
                 {
-                    *resume = start;
+                    *scan = Retention::default();
                     keys /= 2;
                 }
                 done => {
                     self.adopt(done?, catalog, Default::default());
+                    if for_room {
+                        // Disk cleanup can remove events pinned under ordinary retention.
+                        *locked(&self.retention) = Retention::default();
+                    }
                     return Ok(true);
                 }
             }
@@ -314,35 +322,32 @@ impl Open {
         last: Option<TxId>,
     ) -> Result<()> {
         let (view, _) = self.newest()?;
-        let keep = match view.setting(EventRetentionSize as usize)? {
-            Declared::Default => Ceiling::Bytes(EventRetentionSize.default()),
-            declared => crate::settings::disk_ceiling(declared),
-        };
-        let saved_before = match view.setting(EventRetentionAge as usize)? {
-            Declared::Unlimited => None,
-            declared => {
-                let age = declared.number().unwrap_or(EventRetentionAge.default());
-                Some(system::now_millis(&*self.clock).saturating_sub_unsigned(age))
-            }
-        };
-        let saved_before = saved_before.filter(|&at| at > self.earliest_event.load(Relaxed));
-        if saved_before.is_none() && view.saved_event_bytes()? <= keep.bytes().unwrap_or(u64::MAX) {
+        let keep = EventRetentionSize
+            .effective(view.setting(EventRetentionSize as usize)?)
+            .map_or(Ceiling::Unlimited, Ceiling::Bytes);
+        let mut cached = locked(&self.retention);
+        let saved_before = EventRetentionAge
+            .effective(view.setting(EventRetentionAge as usize)?)
+            .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age))
+            .filter(|&before| cached.earliest.is_none_or(|at| at < before));
+        let bytes = view.saved_event_bytes()?;
+        if bytes == cached.pinned_bytes
+            || saved_before.is_none() && bytes <= keep.bytes().unwrap_or(u64::MAX)
+        {
             return Ok(());
         }
+        let mut scan = std::mem::take(&mut *cached);
+        drop(cached);
         drop(view);
-        let (mut resume, mut earliest) = (None, i64::MAX);
-        while self.delete_oldest_batch(
-            held,
-            keep,
-            last,
-            saved_before,
-            Some(&mut earliest),
-            &mut resume,
-        )? && resume.is_some()
-        {}
+        // Only a complete pass can raise the lower bound. A drain that stops at
+        // `last` cannot speak for the time stamps of commits that followed it.
         if saved_before.is_some() && last.is_none() {
-            self.earliest_event.store(earliest, Relaxed);
+            scan.earliest = Some(i64::MAX);
         }
+        while self.delete_oldest_batch(held, keep, last, saved_before, false, &mut scan)?
+            && scan.more()
+        {}
+        *locked(&self.retention) = scan;
         Ok(())
     }
 }

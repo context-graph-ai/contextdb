@@ -90,6 +90,15 @@ impl Setting {
     pub(crate) const fn default(self) -> u64 {
         SETTINGS[self as usize].2
     }
+
+    /// Resolves a numeric default. Only an explicit `UNLIMITED` has no number.
+    /// Memory and disk resolve their nonnumeric defaults separately.
+    pub(crate) fn effective(self, value: Declared) -> Option<u64> {
+        match value {
+            Declared::Default => Some(self.default()),
+            other => other.number(),
+        }
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {

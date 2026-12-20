@@ -140,11 +140,11 @@ fn stages(
         let changes = staged.work().changes;
         // The commit summary supplies the time of every refusal saved with it.
         let commit = Commit::new(changes.commit_number(), 0, principal, None);
-        let result = counts.iter().try_for_each(|&(ref target, rule, count)| {
+        let result = counts.iter().try_for_each(|denial| {
             let change = Change::AccessDenied {
-                target,
-                rule,
-                count,
+                target: &denial.target,
+                rule: denial.rule,
+                count: denial.count,
             };
             changes.put_event(commit, change).map(drop)
         });

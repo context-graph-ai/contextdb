@@ -1,7 +1,10 @@
 //! The sinks' code connected in this open, and the counters a delivery pass keeps for each.
 //! What a sink is owed is in the store: `store/sinks.rs` keeps its position in the log and its
 //! pending deliveries, and `maintenance/deliver/` hands the events over.
-use super::*;
+use super::{
+    EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
+    StatusMode,
+};
 use crate::memory::{Lease, Quota};
 use crate::query::Reader;
 use crate::schema::Catalog;
@@ -9,9 +12,9 @@ use crate::sql::ast::NamedDeclaration;
 use crate::store::{PendingState, Read as _, View};
 use crate::system::locked;
 use crate::types::event::{CommitCause, EventId};
-use crate::types::{Error, Result};
-use crate::types::{Principal, SinkError, SinkEvent};
+use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -45,7 +48,8 @@ pub(crate) struct SinkCounters {
 
 #[derive(Default)]
 pub(crate) struct Deliveries {
-    pub(super) access_denials_dropped: std::sync::atomic::AtomicU64,
+    /// Shared with the refusal counts so live readers can report drops.
+    pub(crate) access_denials_dropped: Arc<AtomicU64>,
     pub(crate) callbacks: Mutex<BTreeMap<String, Arc<ConnectedSink>>>,
     /// Held by a delivery pass, a `PURGE` and a seek, so that one runs at a time.
     pub(crate) active: Mutex<()>,
@@ -53,11 +57,11 @@ pub(crate) struct Deliveries {
     active_thread: Mutex<Option<(std::thread::ThreadId, Option<CommitCause>)>>,
     counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
-    next: std::sync::atomic::AtomicU64,
+    next: AtomicU64,
     /// Goes up by one each time a delivery pass begins, or a sink is moved by a seek or
     /// dropped. A pass remembers which deliveries it tried and left owed. If this count has
     /// changed since the pass began, that list may be out of date and is ignored.
-    passes_and_seeks: std::sync::atomic::AtomicU64,
+    passes_and_seeks: AtomicU64,
     /// Where the last pass that made all its calls left its sinks, for the next pass to go on
     /// from.
     resume: Mutex<Option<Resume>>,
@@ -133,34 +137,29 @@ impl Deliveries {
     {
         let mut callbacks = locked(&self.callbacks);
         let catalog = newest()?;
-        match catalog.sink(name) {
-            Some((_, sink)) if sink.sink_type.function().is_none() => {}
-            Some(_) => return Err(Error::SinkIsSqlFunction { sink: name.into() }),
-            None => {
-                return Err(Error::SinkNotDeclared {
-                    sink_name: name.into(),
-                });
-            }
+        let sink = catalog.require_sink(name)?;
+        if sink.sink_type.function().is_some() {
+            return Err(Error::SinkIsSqlFunction { sink: name.into() });
         }
         // A handle that declared a principal delivers as it, and may not ask for anyone else.
         // Any principal the sink retains (supplied here or inherited from a scoped handle) is
         // charged to this sink's registration lease.
-        if matches!((&reader.principal, &principal), (Some(held), Some(asked)) if **held != *asked)
+        let declared = reader.principal.as_deref();
+        if let (Some(held), Some(asked)) = (declared, &principal)
+            && held != asked
         {
             return Err(Error::SinkPrincipalMismatch);
         }
-        let principal_bytes = reader
-            .principal
-            .as_deref()
+        let principal_bytes = declared
             .or(principal.as_ref())
-            .map_or(0, Principal::shared_bytes);
+            .map_or(0, |p| p.shared_bytes());
         let bytes = (name.len() + size_of::<F>() + 256) as u64 + principal_bytes;
         let held = quota.lease(bytes, "sink registration")?;
         let mut reader = reader.clone();
         reader.principal = reader.principal.or_else(|| principal.map(Arc::new));
         // Choosing a principal narrows delivery even when the connecting handle is an admin.
         reader.admin &= reader.principal.is_none();
-        let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = self.next.fetch_add(1, Relaxed);
         let entry = Arc::new(ConnectedSink {
             code: Box::new(deliver),
             reader,
@@ -196,7 +195,6 @@ impl Deliveries {
         let removed = locked(&self.callbacks).remove(name);
         locked(&self.counters).remove(name);
         self.forget_stop(name);
-        self.bump_passes_and_seeks();
         removed
     }
 
@@ -207,27 +205,24 @@ impl Deliveries {
             counters.scan = None;
         }
         self.forget_stop(sink);
-        self.bump_passes_and_seeks();
     }
 
-    /// Forgets where the last pass left `sink`, which a seek moved or a drop removed.
+    /// A seek or drop invalidates the saved stop and the running pass's list of attempts.
     fn forget_stop(&self, sink: &str) {
         if let Some(resume) = locked(&self.resume).as_mut() {
             resume.reset(sink);
         }
+        self.bump_passes_and_seeks();
     }
 
     /// The count of passes begun and sinks moved so far.
     pub(crate) fn passes_and_seeks(&self) -> u64 {
-        self.passes_and_seeks
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.passes_and_seeks.load(Relaxed)
     }
 
     /// Adds one to the count of passes and seeks, and answers the new count.
     pub(crate) fn bump_passes_and_seeks(&self) -> u64 {
-        self.passes_and_seeks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1
+        self.passes_and_seeks.fetch_add(1, Relaxed) + 1
     }
 
     /// Takes where the last pass that made all its calls left its sinks.
@@ -248,9 +243,7 @@ impl Deliveries {
     /// registry's entry is only lent to [`ConnectedSink::is`].
     pub(crate) fn connected_as(&self, name: &str, generation: u64) -> bool {
         let callbacks = locked(&self.callbacks);
-        callbacks
-            .get(name)
-            .is_some_and(|entry| entry.is(generation))
+        callbacks.get(name).is_some_and(|e| e.is(generation))
     }
 
     /// Runs `change` on the sink's counters, making empty ones the first time and counting their
@@ -262,17 +255,15 @@ impl Deliveries {
         change: impl FnOnce(&mut SinkCounters) -> T,
     ) -> Result<T> {
         let mut counters = locked(&self.counters);
-        let sink_counters = match counters.get_mut(sink) {
-            Some(sink_counters) => sink_counters,
-            None => {
-                let held = quota.lease((sink.len() + 256) as u64, "sink counters")?;
-                let fresh = SinkCounters {
-                    metrics: SinkMetrics::default(),
-                    scan: None,
-                    _held: held,
-                };
-                counters.entry(sink.into()).or_insert(fresh)
-            }
+        let sink_counters = if let Some(kept) = counters.get_mut(sink) {
+            kept
+        } else {
+            let held = quota.lease((sink.len() + 256) as u64, "sink counters")?;
+            counters.entry(sink.into()).or_insert(SinkCounters {
+                metrics: SinkMetrics::default(),
+                scan: None,
+                _held: held,
+            })
         };
         Ok(change(sink_counters))
     }
@@ -307,10 +298,10 @@ impl Deliveries {
         live: bool,
         key: &mut Lease,
     ) -> Result<SinkMetrics> {
-        let counters = live.then(|| locked(&self.counters));
-        let kept = counters.as_ref().and_then(|counters| counters.get(sink));
-        let mut metrics = kept.map(|kept| kept.metrics.clone()).unwrap_or_default();
-        drop(counters);
+        let mut metrics = SinkMetrics::default();
+        if live && let Some(kept) = locked(&self.counters).get(sink) {
+            metrics = kept.metrics.clone();
+        }
         let position = view.sink_position(sink, key)?;
         metrics.queued = position.map_or(0, |position| position.waiting);
         let mut uncertain = 0;
@@ -337,8 +328,7 @@ impl Deliveries {
         let mut held = catalog.answering(quota, 1)?;
         let mut status = EventBusStatus {
             access_denials_dropped: if live {
-                self.access_denials_dropped
-                    .load(std::sync::atomic::Ordering::Relaxed)
+                self.access_denials_dropped.load(Relaxed)
             } else {
                 0
             },
@@ -382,9 +372,7 @@ impl Deliveries {
         }
         Ok(crate::Owned::charged(status, held))
     }
-}
 
-impl Deliveries {
     /// Whether this thread is inside one of this store's host sink callbacks.
     pub(crate) fn in_sink_call(&self) -> bool {
         locked(&self.active_thread).is_some_and(|(thread, _)| thread == std::thread::current().id())

@@ -159,12 +159,12 @@ impl Statement {
     pub(crate) fn runs_alone(&self) -> Option<&'static str> {
         match self {
             Statement::Purge(_) => Some("PURGE"),
-            Statement::SkipEvent { .. } => Some("ALTER SINK"),
-            Statement::RegenerateStoreId => Some("REGENERATE STORE_ID"),
-            Statement::DropNamed {
+            Statement::SkipEvent { .. }
+            | Statement::RegenerateStoreId
+            | Statement::DropNamed {
                 kind: crate::types::Kind::Sink,
                 ..
-            } => Some("DROP SINK"),
+            } => self.admin_only(),
             _ => None,
         }
     }
@@ -182,7 +182,8 @@ impl Statement {
             Statement::DropIndex(_) => "DROP INDEX",
             Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at as usize].0,
             Statement::ResetStatements => "RESET STATEMENT_STATISTICS",
-            Statement::SkipEvent { .. } | Statement::RegenerateStoreId => return self.runs_alone(),
+            Statement::SkipEvent { .. } => "ALTER SINK",
+            Statement::RegenerateStoreId => "REGENERATE STORE_ID",
             Statement::ShowReport(show) => {
                 let entry = show.report.entry();
                 return entry.admin_only.then_some(entry.statement);

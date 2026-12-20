@@ -8,6 +8,15 @@ mod support;
 use contextdb::event::EventId;
 use contextdb::{Database, Error, params};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use support::{rows, run, saved_events, saved_range, still_saved};
+
+#[track_caller]
+fn verify_and_close(db: Database) {
+    db.verify().expect("sound");
+    support::close(db);
+}
 
 /// A closed store whose seven user commits saved nine events, and where each sits, oldest
 /// first: a CREATE TABLE's two, five inserts' one each, and a CREATE INDEX's two.
@@ -39,9 +48,7 @@ fn verified_after(folder: &Path, name: &str, change: impl FnOnce(&Path)) -> cont
 fn verify_checks_the_summaries_and_counts_of_the_saved_events() {
     // A store that never saved an event counts none, and is sound.
     let fresh = support::folder("event-counts-fresh");
-    let db = support::open(&fresh);
-    db.verify().expect("a store with no saved event is sound");
-    support::close(db);
+    verify_and_close(support::open(&fresh));
     assert_eq!(
         support::raw::saved_event_numbers(&fresh),
         (support::event_id(0, 0), 0)
@@ -235,21 +242,14 @@ fn a_disk_limit_raise_over_a_count_of_event_bytes_past_any_sum_is_refused_as_dam
     support::close(db);
     support::raw::remove_events_and_update_retention_metadata(&folder, &[], (None, Some(u64::MAX)));
     let db = support::open(&folder);
-    let (shown, saved) = (
-        support::rows(&db, "SHOW DISK_LIMIT"),
-        support::saved_events(&db),
-    );
+    let state = || (rows(&db, "SHOW DISK_LIMIT"), saved_events(&db));
+    let before = state();
     let raised = db.set_disk_limit(2 * limit);
     assert!(
         matches!(&raised, Err(Error::StoreCorrupted { reason, .. }) if reason.contains("event")),
         "{raised:?}"
     );
-    assert_eq!(
-        support::rows(&db, "SHOW DISK_LIMIT"),
-        shown,
-        "the limit stays"
-    );
-    assert_eq!(support::saved_events(&db), saved, "the saved events stay");
+    assert_eq!(state(), before, "the limit and saved events stay");
     support::close(db);
     assert_eq!(
         support::raw::saved_event_numbers(&folder).1,
@@ -297,9 +297,8 @@ fn kept_after_small_writes(db: Database) -> usize {
             Err(other) => panic!("write {id}: {other:?}"),
         }
     }
-    db.verify().expect("sound");
-    let kept = support::saved_events(&db).len();
-    support::close(db);
+    let kept = saved_events(&db).len();
+    verify_and_close(db);
     kept
 }
 
@@ -381,8 +380,7 @@ fn a_disk_limit_raise_retires_no_saved_event_and_a_lowering_at_a_full_limit_give
         oldest > first,
         "the lowering deleted the oldest: {first:?} {oldest:?}"
     );
-    db.verify().expect("sound");
-    support::close(db);
+    verify_and_close(db);
 }
 
 #[test]
@@ -425,14 +423,13 @@ fn at_the_smallest_memory_a_setting_commits_after_a_200_kib_event() {
         contextdb::Value::Int64(0),
         "setting event at index 0"
     );
-    db.verify().unwrap();
-    support::close(db);
+    verify_and_close(db);
 }
 
 /// Stores whose saved events reach the default 64 MiB retention limit. These run in the
 /// release profile: each writes over 64 MiB of events.
 mod at_the_cap {
-    use super::support;
+    use super::{support, verify_and_close};
     use contextdb::{Database, DatabaseOpenOptions, DiskLimit};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -532,9 +529,7 @@ mod at_the_cap {
             bytes <= CAP,
             "the raise's commit and the deleting after it end the store inside its cap: {bytes}"
         );
-        let db = support::open(&folder);
-        db.verify().expect("sound");
-        support::close(db);
+        verify_and_close(support::open(&folder));
     }
 
     #[test]
@@ -566,8 +561,7 @@ mod at_the_cap {
              {gone} of {}",
             before.len()
         );
-        db.verify().unwrap();
-        support::close(db);
+        verify_and_close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
             bytes <= CAP,
@@ -606,8 +600,7 @@ mod at_the_cap {
             after > *oversized,
             "the oversized event was deleted: {after:?}"
         );
-        db.verify().unwrap();
-        support::close(db);
+        verify_and_close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
             bytes < 1 << 20,
@@ -627,8 +620,7 @@ mod at_the_cap {
         support::close(db);
         let db = crate::smallest_writer(&folder);
         support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 2 HOURS");
-        db.verify().expect("sound");
-        support::close(db);
+        verify_and_close(db);
         let (oldest, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
             oldest > own,
@@ -638,6 +630,21 @@ mod at_the_cap {
             bytes < 1 << 20,
             "the setting deleted the oversized event: {bytes}"
         );
+    }
+
+    fn recovered_limit_and_log_bytes(folder: &Path) -> (DiskLimit, u64) {
+        let db = support::open(folder);
+        let limit = db.disk_limit().unwrap();
+        verify_and_close(db);
+        (limit, support::raw::saved_event_numbers(folder).1)
+    }
+
+    fn assert_next_write_drains_log(folder: &Path, after: &str) {
+        let db = support::open(folder);
+        support::run(&db, "INSERT INTO h VALUES (1, 1)");
+        verify_and_close(db);
+        let (_, bytes) = support::raw::saved_event_numbers(folder);
+        assert!(bytes <= CAP, "{after}: next write left {bytes} event bytes");
     }
 
     fn change_limit_in_child(new: DiskLimit, action: &str, done: &str) -> bool {
@@ -683,12 +690,8 @@ mod at_the_cap {
             source,
             |k, folder, before| {
                 let raised = support::last_number(before, "raised").is_some();
-                let db = support::open(folder);
-                db.verify().unwrap();
-                let limit = db.disk_limit().unwrap();
-                support::close(db);
+                let (limit, bytes) = recovered_limit_and_log_bytes(folder);
                 let kept = support::raw::saved_event_ids(folder);
-                let (_, bytes) = support::raw::saved_event_numbers(folder);
                 if limit == old {
                     assert!(
                         !raised,
@@ -713,16 +716,7 @@ mod at_the_cap {
                     );
                 }
                 seen[usize::from(limit == new) + usize::from(limit == new && bytes > CAP)] = true;
-                let db = support::open(folder);
-                support::run(&db, "INSERT INTO h VALUES (1, 1)");
-                db.verify().unwrap();
-                support::close(db);
-                let (_, bytes) = support::raw::saved_event_numbers(folder);
-                assert!(
-                    bytes <= CAP,
-                    "killed at storage call {k}: the next write ends the store inside its cap: \
-                     {bytes}"
-                );
+                assert_next_write_drains_log(folder, &format!("killed at storage call {k}"));
             },
         );
         assert_eq!(
@@ -803,20 +797,10 @@ mod at_the_cap {
              {refused:?}"
         );
         drop(db);
-        let db = support::open(&folder);
-        assert_eq!(db.disk_limit().unwrap(), raised, "the raise is saved");
-        support::close(db);
-        let (_, bytes) = support::raw::saved_event_numbers(&folder);
+        let (limit, bytes) = recovered_limit_and_log_bytes(&folder);
+        assert_eq!(limit, raised, "the raise is saved");
         assert!(bytes > CAP, "the deleting was cut short: {bytes}");
-        let db = support::open(&folder);
-        support::run(&db, "INSERT INTO h VALUES (1, 1)");
-        db.verify().expect("sound");
-        support::close(db);
-        let (_, bytes) = support::raw::saved_event_numbers(&folder);
-        assert!(
-            bytes <= CAP,
-            "the next write ends the store inside its cap: {bytes}"
-        );
+        assert_next_write_drains_log(&folder, "after the refusal");
     }
 
     #[test]
@@ -841,17 +825,13 @@ mod at_the_cap {
             begins + 1..=calls,
             source,
             |k, folder, before| {
-                let db = support::open(folder);
-                db.verify().unwrap();
-                let limit = db.disk_limit().unwrap();
-                support::close(db);
+                let (limit, bytes) = recovered_limit_and_log_bytes(folder);
                 if support::last_number(before, "lowered").is_some() {
                     assert_eq!(
                         limit, new,
                         "killed at storage call {k}: the lowering was answered"
                     );
                 }
-                let (_, bytes) = support::raw::saved_event_numbers(folder);
                 if limit == new {
                     assert!(
                         bytes <= CAP,
@@ -895,8 +875,7 @@ mod at_the_cap {
             (own[own.len() - 2], own[own.len() - 1])
         });
         assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(2 << 30));
-        db.verify().expect("sound");
-        support::close(db);
+        verify_and_close(db);
         let kept = support::raw::saved_event_ids(&folder);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
@@ -906,9 +885,7 @@ mod at_the_cap {
             kept.first(),
             kept.last()
         );
-        let db = support::open(&folder);
-        db.verify().expect("sound");
-        support::close(db);
+        verify_and_close(support::open(&folder));
     }
 }
 
@@ -919,7 +896,7 @@ fn smallest_writer(folder: &Path) -> Database {
 
 #[test]
 fn sink_limits_account_for_overflow_and_keep_owed_events_past_retention() {
-    use support::{int, refusal, run, sink_row, whole};
+    use support::{int, refusal, sink_row, whole};
 
     let db = support::open(&support::folder("event-policy-overflow"));
     for sql in [
@@ -962,14 +939,13 @@ fn sink_limits_account_for_overflow_and_keep_owed_events_past_retention() {
     assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), count);
     assert_eq!(whole(&sink_row(&db, "bounded"), "waiting_bytes"), bytes);
     run(&db, "INSERT INTO unrelated VALUES (1)");
-    db.verify().unwrap();
-    support::close(db);
+    verify_and_close(db);
 }
 
 #[test]
 fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refused() {
     use contextdb::serde_json::json;
-    use support::{refusal, rows, run, shown, text};
+    use support::{refusal, shown, text};
 
     let db = support::open(&support::folder("event-policy-function-fetch"));
     for sql in [
@@ -1010,32 +986,30 @@ fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refuse
     support::close(db);
 }
 
-#[test]
-fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::SeqCst},
-    };
-    use support::{rows, run, saved_range, still_saved};
-
+fn pinned_log(name: &str) -> (Database, Arc<AtomicU64>, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(1_000_000));
-    let db = support::open_with(
-        &support::folder("event-policy-age"),
-        support::clock_options(Arc::new(support::At(now.clone()))),
-    )
-    .unwrap();
+    let (storage, reads) = support::counting_bytes_read();
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
+    options.storage = Some(storage);
+    let db = support::open_with(&support::folder(name), options).unwrap();
     for sql in [
         "SET EVENT_RETENTION_SIZE UNLIMITED",
         "SET EVENT_RETENTION_AGE '1 day'",
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK pinned MAX_WAITING_BYTES 4K",
+        "CREATE SINK pinned MAX_WAITING_BYTES 1M",
         "CREATE ROUTE r EVENT made TO pinned",
         "INSERT INTO t VALUES (1)",
         "CREATE TABLE unpinned (id INTEGER PRIMARY KEY)",
     ] {
         run(&db, sql);
     }
+    (db, now, reads)
+}
+
+#[test]
+fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
+    let (db, now, _) = pinned_log("event-policy-age");
     let pinned = rows(&db, "SHOW EVENTS WHERE type = 'row.insert'");
     assert_eq!(pinned.len(), 1);
     let pinned = support::listed_event_id(&pinned[0]);
@@ -1060,4 +1034,51 @@ fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(support::row_ids(&code.events), [1]);
     support::close(db);
+}
+
+#[test]
+fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
+    let (db, now, reads) = pinned_log("event-policy-prefix");
+    // Put a later expiry in front of the long pinned run.
+    now.fetch_add(1, SeqCst);
+    run(&db, "INSERT INTO unpinned VALUES (-1)");
+    // Each pinned row keeps its commit summary. The uncompressed names alone take
+    // 12 MiB, so even with the writer's 8 MiB cache a full scan reads at least 4 MiB.
+    let writer = support::named(&db, support::agent(&"x".repeat(96 << 10)));
+    for id in 2..=129 {
+        run(&writer, &format!("INSERT INTO t VALUES ({id})"));
+    }
+    drop(writer);
+    now.fetch_add(24 * 60 * 60, SeqCst);
+    // Allow one pass when the events expire and another when the size limit changes.
+    for (id, setup) in [
+        (1, "INSERT INTO unpinned VALUES (0)"),
+        (2, "SET EVENT_RETENTION_SIZE 4K"),
+    ] {
+        run(&db, setup);
+        now.fetch_add(1, SeqCst);
+        reads.store(0, SeqCst);
+        run(&db, &format!("INSERT INTO unpinned VALUES ({id})"));
+        let bytes = reads.load(SeqCst);
+        assert!(bytes < 4 << 20, "write after {setup} read {bytes} bytes");
+    }
+    assert_eq!(db.sink_metrics("pinned").unwrap().queued, 129);
+    let kept = saved_events(&db);
+    assert_eq!(kept.len(), 129 * 2 + 1, "pinned pairs and last write");
+    run(&db, "CREATE TABLE copied (id INTEGER PRIMARY KEY)");
+    let copy = "CREATE FUNCTION copy AS 'INSERT INTO copied VALUES ($unpinned.id)'";
+    run(&db, copy);
+    run(&db, "CREATE EVENT TYPE later WHEN INSERT ON unpinned");
+    run(&db, "CREATE SINK other FUNCTION copy MAX_WAITING_BYTES 1M");
+    run(&db, "CREATE ROUTE second EVENT later TO other");
+    run(&db, "INSERT INTO unpinned VALUES (4)");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    reads.store(0, SeqCst);
+    run(&db, "CREATE TABLE fresh (id INTEGER PRIMARY KEY)");
+    assert!(reads.load(SeqCst) < 4 << 20);
+    let last = *kept.last().unwrap();
+    db.seek_sink("pinned", Some(last)).unwrap();
+    run(&db, "INSERT INTO unpinned VALUES (3)");
+    assert!(saved_range(&db).oldest >= last);
+    verify_and_close(db);
 }

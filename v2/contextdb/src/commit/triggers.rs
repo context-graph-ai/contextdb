@@ -20,8 +20,8 @@ use crate::sql::{Effect, Plan};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::locked;
 use crate::types::{
-    Error, Result, RowOperation, ScheduleDecl, ScheduleKind, TriggerContext, TriggerType, TxId,
-    Value, heap_bytes,
+    Error, Result, RowOperation, ScheduleDecl, ScheduleKind, TriggerContext, TriggerType, Value,
+    heap_bytes,
 };
 
 pub(crate) type TriggerCode = dyn Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync;
@@ -235,8 +235,7 @@ impl Drop for Firing<'_> {
 /// One trigger firing queued for one row.
 struct Fired {
     trigger_name: String,
-    tx: TxId,
-    depth: u64,
+    parent_depth: u32,
     run: FiredRun,
 }
 
@@ -294,21 +293,13 @@ pub(crate) struct HostRun<W> {
 /// The rows it wrote fire triggers one level deeper.
 pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
-    let fires = |op: RowOperation| {
-        move |table: &crate::store::ChangedTable| {
+    let fires = |op| {
+        changes.changed_tables().any(|table| {
             table.written_by.may_include(op) && triggers_on(catalog, table.id, op).next().is_some()
-        }
+        })
     };
-    let any = [
-        RowOperation::Insert,
-        RowOperation::Update,
-        RowOperation::Delete,
-    ];
-    if staged.erasing == super::Erasure::Purge
-        || !any
-            .into_iter()
-            .any(|op| changes.changed_tables().any(|t| fires(op)(&t)))
-    {
+    use RowOperation::{Delete, Insert, Update};
+    if staged.erasing == super::Erasure::Purge || ![Insert, Update, Delete].into_iter().any(fires) {
         return HostRun {
             write: staged,
             result: Ok(()),
@@ -318,7 +309,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
     let begun = open.cancels(0);
     let through = changes
         .operation
-        .filter(|&op| changes.streaming() && changes.changed_tables().any(|t| fires(op)(&t)));
+        .filter(|&op| changes.streaming() && fires(op));
     with_bound(open, staged, |save| {
         let mut dispatch = Dispatch {
             initial: VecDeque::new(),
@@ -328,12 +319,9 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
             through,
         };
         let first = save.staged.borrow();
-        let limit = first
-            .changes
-            .setting(CascadeDepthLimit as usize)?
-            .number()
-            .unwrap_or(CascadeDepthLimit.default());
-        dispatch.enqueue(&first, first.changes.rows_changed_since(0), 1)?;
+        let tx = first.number;
+        let limit = CascadeDepthLimit.effective(first.changes.setting(CascadeDepthLimit as usize)?);
+        dispatch.enqueue(&first, first.changes.rows_changed_since(0), 0)?;
         drop(first);
         let mut after = vec![b'N'];
         loop {
@@ -344,15 +332,15 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
             };
             let Fired {
                 trigger_name,
-                tx,
-                depth,
+                parent_depth,
                 run,
             } = fired;
-            let reported_depth = u32::try_from(depth).unwrap_or(u32::MAX);
-            if depth > limit {
+            // At the largest representable depth, only an actual child refuses the write.
+            let depth = parent_depth.saturating_add(1);
+            if parent_depth == u32::MAX || limit.is_some_and(|n| u64::from(depth) > n) {
                 return Err(Error::TriggerCascadeDepthExceeded {
                     trigger_name,
-                    depth: reported_depth,
+                    depth,
                 });
             }
             let mark = save.staged.borrow().changes.mark();
@@ -369,7 +357,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                         table,
                         operation,
                         tx,
-                        depth: reported_depth,
+                        depth,
                         values,
                     },
                 )?,
@@ -385,7 +373,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                 })?;
             let staged = &*save.staged.borrow();
             let rows = staged.changes.rows_changed_since(mark);
-            dispatch.enqueue(staged, rows, depth + 1)?;
+            dispatch.enqueue(staged, rows, depth)?;
         }
         Ok(())
     })
@@ -442,7 +430,7 @@ fn fired(
     table: &Table,
     row: (StagedValues<'_>, &dyn Read),
     staged: &Staged,
-    (operation, depth): (RowOperation, u64),
+    parent_depth: u32,
 ) -> Result<(Fired, Lease)> {
     let mut held = staged.quota.lease(
         (trigger.name.len() + trigger.table.len()) as u64,
@@ -478,15 +466,14 @@ fn fired(
             }
             FiredRun::Code {
                 table: trigger.table.clone(),
-                operation,
+                operation: trigger.operation,
                 values: row,
             }
         }
     };
     let fired = Fired {
         trigger_name: trigger.name.clone(),
-        tx: staged.number,
-        depth,
+        parent_depth,
         run,
     };
     Ok((fired, held))
@@ -534,9 +521,9 @@ impl Dispatch {
         &mut self,
         staged: &'s Staged,
         rows: impl Iterator<Item = (TableId, &'s Key, TriggerRow<'s>)>,
-        depth: u64,
+        parent_depth: u32,
     ) -> Result<()> {
-        let noted = depth == 1 && self.through.is_some();
+        let noted = parent_depth == 0 && self.through.is_some();
         let changes = &staged.changes;
         for (table_id, key, row) in rows {
             let operation = match row {
@@ -548,10 +535,8 @@ impl Dispatch {
             let Some(table) = staged.catalog.by_id(table_id) else {
                 continue;
             };
-            if triggers_on(&staged.catalog, table_id, operation)
-                .next()
-                .is_none()
-            {
+            let mut triggers = triggers_on(&staged.catalog, table_id, operation).peekable();
+            if triggers.peek().is_none() {
                 continue;
             }
             // This key's triggers already ran when the statement wrote it straight to storage.
@@ -578,7 +563,7 @@ impl Dispatch {
                     ((&read.0[..], &read.1[..]), changes.committed())
                 }
             };
-            for trigger in triggers_on(&staged.catalog, table_id, operation) {
+            for trigger in triggers {
                 // Charge the identity, temporary lookup key and queue slot before allocating.
                 if !noted {
                     let bytes = (trigger.name.len() + key.as_bytes().len() + 512) as u64;
@@ -591,9 +576,9 @@ impl Dispatch {
                         continue;
                     }
                 }
-                let fired = fired(trigger, table, row, staged, (operation, depth))?;
-                let queue = match depth {
-                    1 => &mut self.initial,
+                let fired = fired(trigger, table, row, staged, parent_depth)?;
+                let queue = match parent_depth {
+                    0 => &mut self.initial,
                     _ => &mut self.pending,
                 };
                 self.held.room(queue, usize::MAX)?;
@@ -637,7 +622,7 @@ impl Dispatch {
                 values,
                 from,
             };
-            self.enqueue(staged, std::iter::once((id, &key, row)), 1)?;
+            self.enqueue(staged, std::iter::once((id, &key, row)), 0)?;
         }
         Ok(())
     }

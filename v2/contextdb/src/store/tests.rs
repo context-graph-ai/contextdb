@@ -15,15 +15,14 @@ use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use redb::{ReadableDatabase, ReadableTable};
 
 use super::{
-    Cell, ChangeSet, Compact, CountId, DeleteCap, Dropped, EntryShape, EventRoute, IndexId,
-    KEY_LIMIT, Key, Read, Saved, SinkPosition, Store, TableId, VectorId, VectorRecord, keys,
-    record,
+    Cell, ChangeSet, Compact, CountId, Dropped, EntryShape, EventRoute, IndexId, KEY_LIMIT, Key,
+    Read, Retention, Saved, SinkPosition, Store, TableId, VectorId, VectorRecord, keys, record,
 };
 use crate::DatabaseOpenOptions;
 use crate::memory::{PeakLease, Quota};
 use crate::types::event::{
-    Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType, NameList, Principal,
-    PrincipalRef, SchemaObject, SchemaOp, SettingValue, Subject,
+    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType,
+    NameList, Principal, PrincipalRef, SchemaObject, SchemaOp, SettingValue, Subject,
 };
 use crate::types::{Ceiling, ColumnType, Error, Result, SortDirection, TxId, Uuid, Value};
 
@@ -957,7 +956,8 @@ fn plant(folder: &Path, sound: Sound) {
                        MAINTAIN COUNT (g); \
                        CREATE TABLE i (id INTEGER PRIMARY KEY, g INTEGER); \
                        CREATE INDEX i_g ON i (g); INSERT INTO c (id, g) VALUES (1, 1); \
-                       INSERT INTO i (id, g) VALUES (1, 1); CREATE TABLE v (id INTEGER PRIMARY KEY, v VECTOR(2)); \
+                       INSERT INTO i (id, g) VALUES (1, 1); \
+                       CREATE TABLE v (id INTEGER PRIMARY KEY, v VECTOR(2)); \
                        INSERT INTO v VALUES (1, [1.0, 0.0])";
             let none = std::collections::HashMap::new();
             for one in sql.split("; ") {
@@ -1060,9 +1060,8 @@ fn damage(folder: &Path, sound: Sound, fault: Fault) {
     });
 }
 
-/// What the reader that meets the record first gave. A large value is loaded with `room` under
-/// the memory limit, or with no limit, and once the load is over the statement holds nothing and nothing stays
-/// counted.
+/// What the first reader of the record returned. A large value loads with `room` under the
+/// memory limit, or with no limit. The statement releases every charge when the load ends.
 fn read(folder: &Path, sound: Sound, room: Option<u64>) -> Result<()> {
     if let Sound::Declared(..) = sound {
         return crate::Database::open(folder)?.verify().map(drop);
@@ -1736,6 +1735,12 @@ fn declared(op: SchemaOp, statement: &str) -> Change<'_> {
     }
 }
 
+const DENIAL: Change<'static> = Change::AccessDenied {
+    target: "orders",
+    rule: AccessDenialRule::Grant,
+    count: 1,
+};
+
 /// What `change` is stored as under `commit`, with no limit on memory.
 fn stored(commit: Commit<'_>, change: Change<'_>) -> Vec<u8> {
     let event = Event::new(commit, 2, change);
@@ -1800,6 +1805,7 @@ fn every_change_reads_back_from_its_record_as_it_was_saved_packed_or_not() {
         ),
         declared(SchemaOp::Alter, &long),
         declared(SchemaOp::Drop, "DROP TABLE orders"),
+        DENIAL,
     ];
     for object in SchemaObject::ALL {
         let name = object.as_str();
@@ -1827,6 +1833,7 @@ fn every_change_reads_back_from_its_record_as_it_was_saved_packed_or_not() {
             let summary = matches!(change, Change::CommitSummary(_));
             let subject = match change {
                 Change::Setting { name, .. } | Change::Schema { name, .. } => Some(name),
+                Change::AccessDenied { target, .. } => Some(target),
                 _ => None,
             };
             assert_eq!(record.event_type(), change.event_type());
@@ -2091,6 +2098,7 @@ fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_refused() {
         layer(Principal::HOST),
         declared(SchemaOp::Create, "CREATE TABLE orders ()"),
     );
+    let denial = stored(layer(Principal::HOST), DENIAL);
     let with = |bytes: &[u8], at: usize, byte: u8| {
         let mut changed = bytes.to_vec();
         changed[at] = byte;
@@ -2129,7 +2137,7 @@ fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_refused() {
     }
     // A body that does not hold what its header says: a byte past the table names, a cut
     // name, a count of more names than there are, an unknown setting kind, a byte past the
-    // setting's values and a statement that is not UTF-8.
+    // setting's values, a statement that is not UTF-8, an unknown access rule or zero refusals.
     let count = summary.len() - 4 - names[0].len() - 4;
     for damaged in [
         longer(&summary),
@@ -2138,6 +2146,8 @@ fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_refused() {
         with(&setting, setting.len() - 9, 9),
         longer(&setting),
         with(&schema, schema.len() - 1, 0xff),
+        with(&denial, denial.len() - 9, 0),
+        with(&denial, denial.len() - 8, 0),
     ] {
         assert!(body_is_damaged(&damaged), "{damaged:?}");
     }
@@ -2457,7 +2467,7 @@ fn a_packed_events_compressor_room_counts_towards_a_part_while_it_is_staged() {
 
 // ---- saved events: which are kept, the bytes they take, and which are deleted first ----
 
-const ALL_EVENTS: DeleteCap<'static> = DeleteCap::Events(u64::MAX);
+const ALL_EVENTS: u64 = u64::MAX;
 
 /// Commits `count` saved events of `len` scattered letters each, and with them deletes the
 /// oldest from before them until those kept take `keep` bytes or `cap` is reached. Answers the
@@ -2466,7 +2476,7 @@ const ALL_EVENTS: DeleteCap<'static> = DeleteCap::Events(u64::MAX);
 fn save_and_delete_old(
     (store, quota): &(Store, Quota),
     (count, len): (usize, usize),
-    (keep, cap): (u64, DeleteCap),
+    (keep, cap): (u64, u64),
     through: bool,
 ) -> (Vec<EventId>, EventId, u64) {
     let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
@@ -2478,13 +2488,9 @@ fn save_and_delete_old(
     let change = declared(SchemaOp::Create, &statement);
     let saved = (0..count).map(|_| changes.put_event(commit, change).expect("stage an event"));
     let saved = saved.collect();
-    let keep = if keep == u64::MAX {
-        Ceiling::Unlimited
-    } else {
-        Ceiling::Bytes(keep)
-    };
+    let keep = Ceiling::Bytes(keep);
     changes
-        .stage_old_events_deletion(keep, cap, None, None, &|_| false)
+        .stage_old_events_deletion(keep, cap, &mut Retention::default(), None, None, &|_| false)
         .expect("delete old events");
     store.commit(changes).expect("commit");
     let view = store.view().expect("a view");
@@ -2519,10 +2525,20 @@ fn a_count_of_saved_event_bytes_below_the_events_is_damage_when_they_are_deleted
     });
     let (store, quota) = opened(&folder);
     let damaged = |outcome: Result<()>| matches!(outcome, Err(Error::StoreCorrupted { .. }));
+    let delete = |changes: &mut ChangeSet| {
+        let mut scan = Retention::default();
+        changes.stage_old_events_deletion(
+            Ceiling::Bytes(0),
+            ALL_EVENTS,
+            &mut scan,
+            None,
+            None,
+            &|_| false,
+        )
+    };
     // Deleting meets an event of more bytes than the count has left.
     let mut changes = ChangeSet::new(store.view().expect("a view"), &quota).expect("begin");
-    let deleted =
-        changes.stage_old_events_deletion(Ceiling::Bytes(0), ALL_EVENTS, None, None, &|_| false);
+    let deleted = delete(&mut changes);
     assert!(damaged(deleted.map(drop)), "staged");
     // The count the commit stages includes the 65 new events, which hides the damaged stored
     // count; the commit takes off the deleted events before adding the new ones, so the
@@ -2536,8 +2552,7 @@ fn a_count_of_saved_event_bytes_below_the_events_is_damage_when_they_are_deleted
         let change = declared(SchemaOp::Create, &statement);
         changes.put_event(commit, change).expect("stage an event");
     }
-    let staged =
-        changes.stage_old_events_deletion(Ceiling::Bytes(0), ALL_EVENTS, None, None, &|_| false);
+    let staged = delete(&mut changes);
     assert!(
         staged.expect("the new events cover the old"),
         "old events are deleted"
@@ -2558,7 +2573,7 @@ fn a_sink_owed_an_event_that_counts_nothing_waiting_is_damage_when_the_event_goe
         route: "r",
     };
     let tick = changes.put_schedule_due(commit, "nightly", &[route]);
-    let tick = tick.expect("stage the tick");
+    let (tick, _) = tick.expect("stage the tick");
     let position = SinkPosition::new(tick);
     changes.put_sink_position("s", &position).expect("stage");
     store.commit(changes).expect("commit");
@@ -2568,7 +2583,8 @@ fn a_sink_owed_an_event_that_counts_nothing_waiting_is_damage_when_the_event_goe
     let mut changes = ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
     let deleted = changes.stage_old_events_deletion(
         Ceiling::Bytes(0),
-        DeleteCap::Events(1),
+        1,
+        &mut Retention::default(),
         None,
         None,
         &|_| false,
@@ -2613,7 +2629,7 @@ fn saved_events_give_way_oldest_first_to_their_cap_never_a_commits_own_and_with_
     // A batch deletes at most its keys.
     save_and_delete_old(&held, (3, 40), (u64::MAX, ALL_EVENTS), false);
     let (before, _) = kept_events(&held.0);
-    let (_, oldest, _) = save_and_delete_old(&held, (0, 0), (0, DeleteCap::Events(1)), false);
+    let (_, oldest, _) = save_and_delete_old(&held, (0, 0), (0, 1), false);
     assert_eq!(
         oldest, before[1],
         "one batch of one key deletes the oldest alone"
@@ -2690,10 +2706,9 @@ fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary
                 event_type: "due",
                 route: "r",
             };
-            let tick = changes
+            let (tick, bill) = changes
                 .put_schedule_due(commit, "nightly", &[route])
                 .expect("stage a tick");
-            let bill = changes.last_event_bill;
             changes
                 .add_waiting("s", tick.following(), 1, bill)
                 .expect("stage the owed delivery");
@@ -2734,7 +2749,18 @@ fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary
     // The later commit saved no summary of its own, so the walks start below it.
     let below_later = Some(EventId::new(later[0].commit(), 0));
     let inside = Some(EventId::new(commit.id(), 4));
-    let hold = |sink: &str| sink == "s";
+    let delete = |changes: &mut ChangeSet, keys, last, before, pinned: bool| {
+        changes
+            .stage_old_events_deletion(
+                Ceiling::Unlimited,
+                keys,
+                &mut Retention::default(),
+                Some(last),
+                Some(before),
+                &|sink| pinned && sink == "s",
+            )
+            .expect("check age and commit bounds")
+    };
     let begin = || ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
     let expected = |indices: &[u32]| {
         indices
@@ -2744,30 +2770,11 @@ fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary
     };
     let mut changes = begin();
     for (last, before) in [(commit.id(), 42), (TxId(commit.id().get() - 1), 43)] {
-        assert!(
-            !changes
-                .stage_old_events_deletion(
-                    Ceiling::Unlimited,
-                    ALL_EVENTS,
-                    Some(last),
-                    Some(before),
-                    &hold
-                )
-                .expect("check age and commit bounds")
-        );
+        assert!(!delete(&mut changes, ALL_EVENTS, last, before, true));
     }
     assert_eq!(layers(below_later), expected(&[4, 3, 2, 1, 0]));
-    assert!(
-        changes
-            .stage_old_events_deletion(
-                Ceiling::Unlimited,
-                DeleteCap::Events(2),
-                Some(commit.id()),
-                Some(43),
-                &hold
-            )
-            .expect("delete around the owed tick")
-    );
+    // The window spans two deletions and the pinned tick between them.
+    assert!(delete(&mut changes, 3, commit.id(), 43, true));
     store.commit(changes).expect("commit");
     let view = store.view().expect("a view");
     assert_eq!(
@@ -2780,18 +2787,8 @@ fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary
     // A pending hold leaves its summary readable after later events of the same commit go.
     for (indices, holds) in [(&[4, 1][..], true), (&[4][..], false), (&[][..], false)] {
         let mut changes = begin();
-        let holds = |name: &str| holds && hold(name);
-        assert!(
-            changes
-                .stage_old_events_deletion(
-                    Ceiling::Unlimited,
-                    DeleteCap::Events(1),
-                    Some(commit.id()),
-                    Some(43),
-                    &holds
-                )
-                .expect("delete one old event")
-        );
+        let keys = if holds { 2 } else { 1 };
+        assert!(delete(&mut changes, keys, commit.id(), 43, holds));
         store.commit(changes).expect("commit");
         assert_eq!(layers(below_later), expected(indices));
     }

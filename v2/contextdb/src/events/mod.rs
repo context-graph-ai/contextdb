@@ -4,18 +4,16 @@
 
 mod delivery;
 mod denied;
-pub(crate) use denied::AccessDenials;
 mod erase;
 mod notes;
 mod rows;
 mod select;
 mod summary;
 pub(crate) use delivery::{ConnectedSink, Deliveries, Resume, Stop};
+pub(crate) use denied::AccessDenials;
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
 pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
-pub(crate) use rows::save_rows;
-/// Stages a due schedule in the commit that advances its clock.
-pub(crate) use rows::save_schedule_due;
+pub(crate) use rows::{primary_key, save_purges, save_rows, save_schedule_due};
 pub(crate) use select::triggers_on;
 pub use summary::CommitEvent;
 pub(crate) use summary::summary;

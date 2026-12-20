@@ -194,14 +194,7 @@ impl SchemaOp {
             EventType::SchemaCreate => Some(Self::Create),
             EventType::SchemaAlter => Some(Self::Alter),
             EventType::SchemaDrop => Some(Self::Drop),
-            EventType::Commit
-            | EventType::SettingSet
-            | EventType::RowInsert
-            | EventType::RowUpdate
-            | EventType::RowDelete
-            | EventType::RowPurge
-            | EventType::AccessDenied
-            | EventType::ScheduleDue => None,
+            _ => None,
         }
     }
 }
@@ -343,33 +336,11 @@ impl<'a> NameList<'a> {
     }
 
     /// The names, in their order.
-    pub(crate) fn iter(self) -> NameIter<'a> {
-        NameIter(match self.0 {
-            Names::Staged(names) => NamesIter::Staged(names.iter()),
-            Names::Stored { bytes, .. } => NamesIter::Stored(bytes),
+    pub(crate) fn iter(mut self) -> impl Iterator<Item = &'a str> {
+        std::iter::from_fn(move || match &mut self.0 {
+            Names::Staged(names) => names.split_off_first().map(String::as_str),
+            Names::Stored { bytes, .. } => take_text(bytes),
         })
-    }
-}
-
-/// The names of a [`NameList`], in their order.
-#[derive(Debug, Clone)]
-pub(crate) struct NameIter<'a>(NamesIter<'a>);
-
-/// The names still to give: the rest of the commit's own list, or the rest of the stored bytes.
-#[derive(Debug, Clone)]
-enum NamesIter<'a> {
-    Staged(std::slice::Iter<'a, String>),
-    Stored(&'a [u8]),
-}
-
-impl<'a> Iterator for NameIter<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<&'a str> {
-        match &mut self.0 {
-            NamesIter::Staged(names) => names.next().map(String::as_str),
-            NamesIter::Stored(bytes) => take_text(bytes),
-        }
     }
 }
 
@@ -543,7 +514,7 @@ pub enum Change<'a> {
     },
     /// A row was inserted: the row as the commit left it.
     RowInsert { table: &'a str, row: RowImage<'a> },
-    /// A row was updated: the row image as the commit left it.
+    /// An update carries the row image as the commit left it. The before image is not saved.
     RowUpdate { table: &'a str, row: RowImage<'a> },
     /// A row was deleted: the row as it was before the commit removed it.
     RowDelete { table: &'a str, row: RowImage<'a> },

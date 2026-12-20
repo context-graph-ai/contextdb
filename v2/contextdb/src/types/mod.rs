@@ -1106,7 +1106,8 @@ pub enum SinkPayload {
     Row {
         /// The table name saved with the event.
         table: String,
-        /// The net change as seen by the sink.
+        /// The net change as seen by the sink. A delete carries values from before the
+        /// transaction. An update that hides the row delivers a delete with only its key.
         operation: RowOperation,
         /// Saved values in column-name order, including explicit NULLs.
         values: std::collections::BTreeMap<String, Value>,

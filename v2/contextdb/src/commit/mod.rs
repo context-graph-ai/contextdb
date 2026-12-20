@@ -277,8 +277,8 @@ pub(crate) struct Open {
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
     extra_room_target: std::sync::atomic::AtomicU64,
-    /// Lower bound on saved timestamps, refreshed only by a complete age scan under the turn.
-    earliest_event: std::sync::atomic::AtomicI64,
+    /// The part of the log known to be pinned and the oldest timestamp still eligible.
+    retention: Mutex<crate::store::Retention>,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
@@ -579,7 +579,7 @@ impl Open {
         if let Some(plugin) = &options.plugin {
             plugin.on_open()?;
         }
-        let access_denials = crate::events::AccessDenials::default();
+        let deliveries = Arc::new(crate::events::Deliveries::default());
         let open = Arc::new_cyclic(|this| Open {
             closes: Closes(options.plugin.clone()),
             this: this.clone(),
@@ -593,10 +593,12 @@ impl Open {
             plugin: options.plugin,
             subscribers: Default::default(),
             triggers,
-            deliveries: access_denials.deliveries.clone(),
-            access_denials,
+            access_denials: crate::events::AccessDenials::new(
+                deliveries.access_denials_dropped.clone(),
+            ),
+            deliveries,
             active_sink: Mutex::new(None),
-            earliest_event: i64::MIN.into(),
+            retention: Mutex::default(),
             path: path.into(),
             storage: options.storage.clone(),
             live: Mutex::new(live),

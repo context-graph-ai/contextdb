@@ -54,7 +54,6 @@ use crate::types::event::{
 use crate::types::event::{take_bytes, take_text};
 use crate::types::{
     Ceiling, ColumnDef, ColumnType, ContextId, Error, Result, RowOperation, TxId, Uuid, Value,
-    heap_bytes,
 };
 
 mod log;
@@ -141,89 +140,81 @@ const RATIO: u8 = 4;
 pub(super) fn encoded_len(event: &Event<'_>) -> Result<usize> {
     // A writer that only counts the bytes put through it (`store/record.rs`); nothing is kept.
     let mut len = record::Length(0);
-    put_head(&mut len, event)?;
-    put_body(&mut len, event.change())?;
+    put_change(&mut len, event, |written| written.0)?;
     Ok(len.0)
 }
 
 /// An event as it is stored: its header, then its body, packed when that saves room.
 pub(super) fn encode(event: &Event<'_>, len: usize, lease: &mut Lease) -> EncodedEvent {
     let mut record = Vec::with_capacity(len);
-    put_head(&mut record, event).expect("encoded_len checked every length");
-    let head = record.len();
-    put_body(&mut record, event.change()).expect("encoded_len checked every length");
+    let head = put_change(&mut record, event, Vec::len).expect("encoded_len checked every length");
     pack_body(record, head, lease)
 }
 
-/// The header: the form and type, then the fields a reader filters on. It is written plain;
-/// `pack` changes only the form.
-fn put_head(out: &mut impl io::Write, event: &Event<'_>) -> Result<()> {
+/// Counts or writes an event with no routes. Each change marks the end of its plain header
+/// before writing the body, so compression leaves the fields used for filtering in place.
+fn put_change<W: io::Write>(
+    out: &mut W,
+    event: &Event<'_>,
+    position: impl FnOnce(&W) -> usize,
+) -> Result<usize> {
     put(out, &[PLAIN, event.event_type().code()]);
-    match event.change() {
-        Change::CommitSummary(_) => {
-            put(out, &event.commit().at().to_le_bytes());
-            let cause = event.commit().cause();
-            put(out, &[u8::from(cause.is_some())]);
-            if let Some(cause) = cause {
+    let refused = |reason: &str| Err(Error::PlanError(reason.to_owned()));
+    let head;
+    match *event.change() {
+        Change::CommitSummary(summary) => {
+            let commit = event.commit();
+            put(out, &commit.at().to_le_bytes());
+            put(out, &[u8::from(commit.cause().is_some())]);
+            if let Some(cause) = commit.cause() {
                 put(out, &cause.event_id.commit().get().to_le_bytes());
                 put(out, &cause.event_id.index().to_le_bytes());
                 put(out, &cause.depth.to_le_bytes());
             }
-            put_principal(out, event.commit().principal())
-        }
-        Change::Setting { name, .. } | Change::AccessDenied { target: name, .. } => {
-            put_text(out, name)
-        }
-        Change::Schema { object, name, .. } => {
-            put(out, &[object.code()]);
-            put_text(out, name)
-        }
-        Change::RowInsert { .. }
-        | Change::RowUpdate { .. }
-        | Change::RowDelete { .. }
-        | Change::RowPurge { .. } => Err(row_by_put_event()),
-        Change::ScheduleDue { .. } => Err(tick_by_put_event()),
-    }
-}
-
-/// A row event is saved by `put_row_event`, which reads the row itself.
-fn row_by_put_event() -> Error {
-    Error::PlanError("a row event is saved with its row, not as a change".to_owned())
-}
-
-/// A tick is saved by `put_schedule_due`, with the routes that selected it.
-fn tick_by_put_event() -> Error {
-    Error::PlanError("a schedule event must be saved with its routes".to_owned())
-}
-
-/// The body: what the change holds beyond its header.
-fn put_body(out: &mut impl io::Write, change: &Change<'_>) -> Result<()> {
-    match change {
-        Change::CommitSummary(summary) => {
+            put_principal(out, commit.principal())?;
+            head = position(out);
             put(out, &summary.row_count().to_le_bytes());
             put(out, &checked_len(summary.table_count())?);
-            summary.tables().try_for_each(|name| put_text(out, name))
+            summary.tables().try_for_each(|name| put_text(out, name))?;
         }
-        Change::Setting { from, to, .. } => {
-            put_setting(out, *from);
-            put_setting(out, *to);
-            Ok(())
+        Change::Setting { name, from, to } => {
+            put_text(out, name)?;
+            head = position(out);
+            put_setting(out, from);
+            put_setting(out, to);
         }
-        Change::Schema { statement, .. } => {
+        Change::Schema {
+            object,
+            name,
+            statement,
+            ..
+        } => {
+            put(out, &[object.code()]);
+            put_text(out, name)?;
+            head = position(out);
             put(out, statement.as_bytes());
-            Ok(())
+        }
+        Change::AccessDenied {
+            target,
+            rule,
+            count,
+        } => {
+            put_text(out, target)?;
+            head = position(out);
+            put(out, &[rule as u8]);
+            put(out, &count.to_le_bytes());
+        }
+        Change::ScheduleDue { .. } => {
+            return refused("a schedule event must be saved with its routes");
         }
         Change::RowInsert { .. }
         | Change::RowUpdate { .. }
         | Change::RowDelete { .. }
-        | Change::RowPurge { .. } => Err(row_by_put_event()),
-        Change::AccessDenied { rule, count, .. } => {
-            put(out, &[*rule as u8]);
-            put(out, &count.to_le_bytes());
-            Ok(())
+        | Change::RowPurge { .. } => {
+            return refused("a row event is saved with its row, not as a change");
         }
-        Change::ScheduleDue { .. } => Err(tick_by_put_event()),
     }
+    Ok(head)
 }
 
 fn put_principal(out: &mut impl io::Write, principal: PrincipalRef<'_>) -> Result<()> {
@@ -279,14 +270,13 @@ fn put(out: &mut (impl io::Write + ?Sized), bytes: &[u8]) {
 }
 
 impl ChangeSet {
-    /// Saves the next event of this commit with the schedule and all
-    /// selected routes. An empty route list still records the tick.
+    /// Saves the tick even when no route selects it. Returns its id and bytes per route.
     pub(crate) fn put_schedule_due(
         &mut self,
         commit: Commit<'_>,
         schedule: &str,
         routes: &[EventRoute<'_>],
-    ) -> Result<EventId> {
+    ) -> Result<(EventId, u64)> {
         let id = self.next_event(commit)?;
         let put_tick = |out: &mut dyn io::Write| -> Result<()> {
             put(out, &[PLAIN, EventType::ScheduleDue.code()]);
@@ -314,6 +304,7 @@ impl ChangeSet {
         let charge = self.counted(&key(event.id()), len as u64)?;
         let encoded = encode(&event, len, &mut self.reserved);
         self.stage_event(event.id(), encoded, charge)
+            .map(|(id, _)| id)
     }
 
     /// The id the next event takes, reserving the last index for an end-of-commit cursor.
@@ -324,17 +315,21 @@ impl ChangeSet {
             .ok_or(Error::EventTooLarge)
     }
 
-    /// Stages `encoded` as event `id`, charged `charge`, and moves to the next index. The
-    /// compressor's room stays in the transaction's reservation while the event is staged,
-    /// where a write through counts it towards a part, and is given back after.
-    fn stage_event(&mut self, id: EventId, encoded: EncodedEvent, charge: u64) -> Result<EventId> {
+    /// Stages the event and returns its id and the bytes billed to each route. The compressor's
+    /// room counts toward a streaming part until the record has been staged.
+    fn stage_event(
+        &mut self,
+        id: EventId,
+        encoded: EncodedEvent,
+        charge: u64,
+    ) -> Result<(EventId, u64)> {
         // Staging can flush a streaming part. Count the record while it is still here.
-        self.last_event_bill = event_bill(&encoded.record);
+        let bill = event_bill(&encoded.record);
         let staged = self.stage_record(key(id), Some(encoded.record), charge);
         self.reserved.shrink(encoded.compressor_room);
         staged?;
         self.next_event_index = id.index() + 1;
-        Ok(id)
+        Ok((id, bill))
     }
 
     /// The bytes of the events this commit has staged and not yet written, as `EVENT_BYTES`
@@ -355,10 +350,7 @@ impl ChangeSet {
 /// event counts the same whether its body is in the record or in slices.
 pub(crate) fn event_bill(value: &[u8]) -> u64 {
     let len = EVENT_KEY_BYTES + value.len() as u64;
-    match sliced(value) {
-        Some(body) => len - SLICED_BODY + body.bytes,
-        None => len,
-    }
+    sliced(value).map_or(len, |body| len - SLICED_BODY + body.bytes)
 }
 
 /// The place of a row's body kept in slices, when the record is one. A body so long that the
@@ -487,11 +479,8 @@ impl ChangeSet {
         row: &ChangedRow<'_>,
         cover: &mut crate::memory::PeakLease,
     ) -> Result<RowSource<'_>> {
-        let staged = self
-            .rows
-            .get(&row.table.0)
-            .and_then(|rows| rows.get(row.key));
-        if let Some(staged) = staged
+        if let Some(rows) = self.rows.get(&row.table.0)
+            && let Some(staged) = rows.get(row.key)
             && let Some(values) = staged.values.as_deref()
         {
             return Ok(RowSource::Staged(values, &staged.left));
@@ -531,32 +520,24 @@ impl ChangeSet {
         ))
     }
 
-    /// One value of a changed row. A large value is loaded, charged to `lease`.
-    pub(crate) fn changed_value(
+    /// Lends a changed value while its row is held. A value stored beside the row is
+    /// already owned and charged to `lease` when handed to `read`.
+    pub(crate) fn with_changed_value<T>(
         &self,
         row: &ChangedRow<'_>,
         column: usize,
         lease: &mut Lease,
-    ) -> Result<Cow<'_, Value>> {
+        read: impl FnOnce(Cow<'_, Value>, &mut Lease) -> Result<T>,
+    ) -> Result<T> {
         let mut cover = lease.peak_lease();
         let source = self.row_source(row, &mut cover)?;
-        if let RowSource::Staged(values, _) = &source
-            && source.beside(column).is_none()
-            && let Some(value) = values.get(column)
-        {
-            return Ok(Cow::Borrowed(value));
-        }
-        // A large value is charged as it is loaded, a stored one as it is copied out.
-        let value = self.source_value(&source, row, column, lease)?;
-        if let Cow::Borrowed(value) = value {
-            lease.grow(heap_bytes(value))?;
-        }
-        Ok(Cow::Owned(value.into_owned()))
+        read(self.source_value(&source, row, column, lease)?, lease)
     }
 
     /// Saves the row as the commit's next event, reading one large value at a time so the row
     /// is never held twice. The key and other required columns are in `always`. Exclusions
     /// take precedence, and the names of all omitted columns follow the saved values.
+    /// Returns the event id and bytes per route.
     pub(crate) fn put_row_event(
         &mut self,
         commit: Commit<'_>,
@@ -564,7 +545,7 @@ impl ChangeSet {
         routes: &[EventRoute<'_>],
         always: &[usize],
         inline: Ceiling,
-    ) -> Result<EventId> {
+    ) -> Result<(EventId, u64)> {
         let id = self.next_event(commit)?;
         let mut held = self.reserved.split(0);
         let mut loaded = self.reserved.split(0);
@@ -608,20 +589,14 @@ impl ChangeSet {
             held.grow((head.0 + body.0) as u64)?;
             let mut record = Vec::with_capacity(head.0 + body.0);
             put_row_head(&mut record, kind, header, access, routes)?;
-            let names = |out: &mut Vec<u8>, saved| -> Result<()> {
-                let selected = row
-                    .columns
-                    .iter()
-                    .zip(&carried)
-                    .filter(|(_, keep)| **keep == saved);
-                put(out, &checked_len(selected.clone().count())?);
-                for (column, _) in selected {
-                    put_text(out, &column.name)?;
-                }
-                Ok(())
+            let carried = &carried;
+            let columns = |saved| (0..carried.len()).filter(move |&at| carried[at] == saved);
+            let names = |out: &mut Vec<u8>, saved| {
+                put(out, &checked_len(columns(saved).count())?);
+                columns(saved).try_for_each(|at| put_text(out, &row.columns[at].name))
             };
             names(&mut record, true)?;
-            for (at, _) in carried.iter().enumerate().filter(|(_, keep)| **keep) {
+            for at in columns(true) {
                 let value = self.source_value(&source, row, at, &mut loaded)?;
                 record::put_value(&mut record, &value);
                 drop(value);
@@ -638,13 +613,13 @@ impl ChangeSet {
         self.stage_event(id, encoded, charge)
     }
 
-    /// Saves the erased row's primary key and the routes selected for it.
+    /// Saves the erased row's primary key and routes. Returns the event id and bytes per route.
     pub(crate) fn put_purge_event(
         &mut self,
         commit: Commit<'_>,
         row: &PurgedRow<'_>,
         routes: &[EventRoute<'_>],
-    ) -> Result<EventId> {
+    ) -> Result<(EventId, u64)> {
         let id = self.next_event(commit)?;
         let header = (row.table, row.table_name, row.key);
         let access = (row.access, None);
@@ -1205,8 +1180,8 @@ impl<'a> EventRecord<'a> {
         let entry = crate::memory::node::<(String, Value)>();
         lease.grow(kept.map(|name| entry + name.len() as u64).sum())?;
         let mut row = BTreeMap::new();
-        let purge = self.event_type() == EventType::RowPurge;
-        let omitted = read_row_values((names, body), lease, purge, &wanted, |name, value| {
+        let kind = self.event_type();
+        let omitted = read_row_values((names, body), lease, kind, &wanted, |name, value| {
             row.insert(name.to_owned(), value);
         })?
         .ok_or_else(damaged)?;
@@ -1239,8 +1214,7 @@ impl<'a> EventRecord<'a> {
         };
         held.grow(names.len() as u64 * size_of::<Value>() as u64)?;
         *values = Vec::with_capacity(names.len());
-        let purge = kind == EventType::RowPurge;
-        let Some(omitted) = read_row_values((names, body), held, purge, &|_| true, |_, value| {
+        let Some(omitted) = read_row_values((names, body), held, kind, &|_| true, |_, value| {
             values.push(value)
         })?
         else {
@@ -1267,23 +1241,21 @@ impl<'a> EventRecord<'a> {
 fn read_row_values<'a>(
     (names, mut values): (NameList<'a>, &'a [u8]),
     lease: &mut Lease,
-    purge: bool,
+    kind: EventType,
     wanted: &dyn Fn(&str) -> bool,
     mut each: impl FnMut(&'a str, Value),
 ) -> Result<Option<NameList<'a>>> {
     for name in names.iter() {
-        if !wanted(name) {
-            if record::skip_event_value(&mut values).is_none() {
+        if wanted(name) {
+            let Some(value) = record::read_value(&mut values, lease)? else {
                 return Ok(None);
-            }
-            continue;
-        }
-        let Some(value) = record::read_value(&mut values, lease)? else {
+            };
+            each(name, value);
+        } else if record::skip_event_value(&mut values).is_none() {
             return Ok(None);
-        };
-        each(name, value);
+        }
     }
-    let omitted = if purge {
+    let omitted = if kind == EventType::RowPurge {
         Some(NameList::staged(&[]))
     } else {
         take_names(&mut values)
@@ -1326,6 +1298,9 @@ fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
                 _ => return None,
             };
             let count = u64::from_le_bytes(*take(&mut body)?);
+            if count == 0 {
+                return None;
+            }
             Change::AccessDenied {
                 target,
                 rule,

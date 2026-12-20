@@ -1,5 +1,5 @@
-//! A SQL sink's delivery: its function run with the saved and claimed values it reads, its
-//! writes committed with the sink's position, and a refusal saved as the sink's last failure.
+//! A SQL sink's function uses values saved in the event or read from the row by key.
+//! Its writes commit with the sink's position. A refusal becomes the sink's last failure.
 
 use super::*;
 use crate::settings::CascadeDepthLimit;
@@ -18,6 +18,8 @@ pub(super) fn run_sql_delivery(
     selected: Selected,
     pass: &mut PassState,
 ) -> Result<()> {
+    let reaction = selected.reaction;
+    let selected = selected.delivery;
     let generation = open.cancelled.load(Relaxed);
     let now = crate::system::now_millis(&*open.clock);
     let mut held = open.quota.lease(0, "SQL delivery")?;
@@ -27,40 +29,37 @@ pub(super) fn run_sql_delivery(
         return pass.reselect(open);
     }
     let (view, catalog) = open.newest()?;
-    let max_attempts = catalog.require_sink(&selected.id.sink)?.max_attempts;
-    let delivery = (selected.id.borrowed(), selected.pending, selected.bill);
-    let limit = view
-        .setting(CascadeDepthLimit as usize)?
-        .number()
-        .unwrap_or(CascadeDepthLimit.default());
-    let event = selected.id.event;
-    let cause = selected
-        .cause
-        .filter(|cause| u64::from(cause.depth) <= limit);
-    let params = if cause.is_some() {
-        open.admit_statement(&function.plan, &Reader::admin(), None)?;
-        match bind((&view, &catalog), &function.reads, event, &mut held) {
-            Ok(params) => params,
-            Err(error) => {
-                drop((turn, view, catalog, held));
-                let refused = error.into();
-                return save_refused_delivery(open, runner, &selected, pass, refused, max_attempts);
+    let attempts = catalog.require_sink(&selected.id.sink)?.max_attempts;
+    let delivery = selected.details();
+    let limit = CascadeDepthLimit.effective(view.setting(CascadeDepthLimit as usize)?);
+    let prepared = match reaction {
+        Settle(outcome) => Settle(outcome),
+        Run(cause) if limit.is_some_and(|n| u64::from(cause.depth) > n) => {
+            Settle(DeliveryOutcome::CascadeLimit)
+        }
+        Run(cause) => {
+            open.admit_statement(&function.plan, &Reader::admin(), None)?;
+            let event = cause.event_id;
+            match bind((&view, &catalog), &function.reads, event, &mut held) {
+                Ok(Some(params)) => Run((cause, params)),
+                Ok(None) => Settle(DeliveryOutcome::Missed),
+                Err(error) => {
+                    drop((turn, view, catalog, held));
+                    let refused = error.into();
+                    return save_refused_delivery(open, runner, &selected, pass, refused, attempts);
+                }
             }
         }
-    } else {
-        None
     };
     drop((view, catalog));
     pass.report.progressed = true;
-    let Some((cause, params)) = cause.zip(params) else {
-        let outcome = if cause.is_some() {
-            DeliveryOutcome::Missed
-        } else {
-            DeliveryOutcome::CascadeLimit
-        };
-        let mut stage = turn.begin()?;
-        stage_outcome(stage.work().changes, delivery, outcome, now, max_attempts)?;
-        return stage.commit(Bookkeeping);
+    let (cause, params) = match prepared {
+        Run(call) => call,
+        Settle(outcome) => {
+            let mut stage = turn.begin()?;
+            stage_outcome(stage.work().changes, delivery, outcome, now, attempts)?;
+            return stage.commit(Bookkeeping);
+        }
     };
     let turn = turn.delete_old_events_without_waiting()?;
     if unavailable(open, runner, &selected, None)?.is_some() {
@@ -78,16 +77,17 @@ pub(super) fn run_sql_delivery(
     let delivered = DeliveryOutcome::Delivered;
     let staged = ran.and_then(|_| {
         let changes = stage.work().changes;
-        stage_outcome(changes, delivery, delivered, now, max_attempts)
+        stage_outcome(changes, delivery, delivered, now, attempts)
     });
     let committed = stage
         .finish_staging(staged)
         .and_then(|(stage, _)| stage.commit_delivery(Reaction { cause }));
     let Err(refusal) = committed else {
-        pass.count_saved_outcome(open, &selected.outcome(delivered));
+        pass.report
+            .count_saved_outcome(open, &selected.outcome(delivered));
         return Ok(());
     };
-    save_refused_delivery(open, runner, &selected, pass, refusal, max_attempts)
+    save_refused_delivery(open, runner, &selected, pass, refusal, attempts)
 }
 
 /// Records a SQL function's refusal while the same sink and function still owe the delivery.
@@ -100,7 +100,7 @@ pub(super) fn run_sql_delivery(
 fn save_refused_delivery(
     open: &Open,
     runner: &Runner,
-    selected: &Selected,
+    selected: &Delivery,
     pass: &mut PassState,
     refusal: Refusal,
     max_attempts: Option<NonZeroU32>,
@@ -134,21 +134,18 @@ fn save_refused_delivery(
         return pass.reselect(open);
     }
     let failed = DeliveryOutcome::FunctionFailed;
-    let delivery = (selected.id.borrowed(), selected.pending, selected.bill);
+    let delivery = selected.details();
     let retry = stage_outcome(changes, delivery, failed, now, max_attempts)?;
     stage.commit(Bookkeeping)?;
     pass.report.progressed = true;
     if retry {
-        pass.sinks[pass.at].done = true;
-        let id = selected.id.borrowed();
-        pass.report
-            .note_tried_and_owed(open, id, runner, OnRetry::Pause)?;
+        pass.pause(open, selected.id.borrowed(), runner)?;
     }
     Ok(())
 }
 
 /// Binds the columns the function names. A vector or an excluded column missing from the
-/// event is claimed by the saved key. A missing row ends the delivery without a function call.
+/// event is read from the row by key. A missing row ends the delivery without a function call.
 /// `RowRead::bind` charges the map and parameter names to `held` before moving the values.
 /// A function that reads no row takes no parameters.
 fn bind(
@@ -168,38 +165,33 @@ fn bind(
         let StoredEvent::Kept(record) = view.read_event(bytes)? else {
             return Err(view.damaged("a SQL sink's owed event is erased"));
         };
+        let source = &table.name;
         let header = record
             .row_header()
             .filter(|header| header.table == table.id)
             .ok_or_else(|| {
-                Error::PlanError(format!(
-                    "saved event does not supply table '{}'",
-                    table.name
-                ))
+                Error::PlanError(format!("saved event does not supply table '{source}'"))
             })?;
         let wanted = |name: &str| columns.iter().any(|column| column == name);
         let (mut values, _) = record.row_values(view, held, wanted)?;
-        let mut claim = false;
+        let mut need_row = false;
         for name in columns.iter().filter(|name| !values.contains_key(*name)) {
             let at = table.column(name)?;
             if matches!(table.meta.columns[at].column_type, ColumnType::Vector(_))
                 || table.rules.event_excluded_columns.contains(&at)
             {
-                claim = true;
+                need_row = true;
             } else {
                 return Err(Error::PlanError(format!(
-                    "saved event does not supply column '{}.{name}'",
-                    table.name
+                    "saved event does not supply column '{source}.{name}'"
                 )));
             }
         }
         let mut cover = held.peak_lease();
-        let mut row = if claim {
+        let mut row = if need_row {
             // A new row at a reused key cannot supply a value of the erased row.
-            if matches!(
-                record.event_type(),
-                EventType::RowDelete | EventType::RowPurge
-            ) {
+            let kind = record.event_type();
+            if matches!(kind, EventType::RowDelete | EventType::RowPurge) {
                 return Ok(());
             }
             let mut key_held = held.split(0);

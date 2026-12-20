@@ -58,8 +58,8 @@ const NUMBERS: TableDefinition<u64, u64> = TableDefinition::new("numbers");
 /// leaf by bytes, so a small record that shared a leaf with a block of 256 KiB would have the
 /// block rewritten every time it changed.
 const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vector_blocks");
-/// The vector part's partition entries and pending entries, under their keys as `keys::vector`
-/// writes them.
+/// Vector metadata, events, sink positions, schedules and owed ranges, keyed by record kind.
+const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 /// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
 /// told apart by a key's first byte into its records, event records and owed marks, then what
 /// an export copies after the walk.
@@ -94,9 +94,10 @@ pub(crate) const OWED: u8 = 36;
 pub(super) const OLDEST_EVENT_COMMIT: u64 = 9 << 32;
 pub(super) const OLDEST_EVENT_INDEX: u64 = 10 << 32;
 pub(super) const EVENT_BYTES: u64 = 11 << 32;
+/// Key of the high 64 bits of the store UUID in `NUMBERS`.
 pub(super) const STORE_ID_HIGH: u64 = 12 << 32;
+/// Key of the low 64 bits of the store UUID in `NUMBERS`.
 pub(super) const STORE_ID_LOW: u64 = 13 << 32;
-const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 
 /// The bytes of one slice of a large value; the last slice of a value may be shorter. A leaf
 /// of the storage library is 4 bytes and, for each slice, 8 of key, 4 of length and the slice,
@@ -282,15 +283,11 @@ pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<MemoryLim
     Ok(setting(&numbers, Setting::MemoryLimit as usize)?.into())
 }
 
-/// Creates the tables and the store id together, also assigning an id to an older file.
+/// Creates the tables and assigns a store id on the first writable open without one.
 pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
     match data.begin_read()?.open_table(NUMBERS) {
-        Ok(numbers) => {
-            if number(&numbers, STORE_ID_HIGH)? != 0 || number(&numbers, STORE_ID_LOW)? != 0 {
-                return Ok(());
-            }
-        }
-        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Ok(n) if number(&n, STORE_ID_HIGH)? != 0 || number(&n, STORE_ID_LOW)? != 0 => return Ok(()),
+        Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(other) => return Err(other.into()),
     }
     let write = data.begin_write()?;

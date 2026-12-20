@@ -8,7 +8,7 @@
 //! pending deliveries are in event order and then route order. Every number of a value is
 //! little-endian.
 
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use redb::ReadableTable as _;
 
@@ -73,48 +73,40 @@ impl SinkPosition {
 /// Why a delivery did not finish. The sink's own text is not kept, since it can quote a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeliveryFailure {
-    Transient,
-    Uncertain,
-    Permanent,
-    OutOfMemory,
+    Transient = 1,
+    Uncertain = 2,
+    Permanent = 3,
+    OutOfMemory = 4,
     /// A SQL function was refused. SHOW SINKS prints `function failed` without
     /// quoting SQL or row values. Later success can leave this history in place.
-    Function,
-    CascadeLimit,
+    Function = 5,
+    CascadeLimit = 6,
 }
 
 impl DeliveryFailure {
-    const ALL: [Self; 6] = [
-        Self::Transient,
-        Self::Uncertain,
-        Self::Permanent,
-        Self::OutOfMemory,
-        Self::Function,
-        Self::CascadeLimit,
-    ];
+    fn from_code(code: u8) -> Option<Self> {
+        use DeliveryFailure::*;
+        [
+            Transient,
+            Uncertain,
+            Permanent,
+            OutOfMemory,
+            Function,
+            CascadeLimit,
+        ]
+        .into_iter()
+        .find(|failure| *failure as u8 == code)
+    }
 
     /// The word `SHOW SINKS` prints.
     pub(crate) fn as_str(self) -> &'static str {
-        self.entry().1
-    }
-
-    fn code(self) -> u8 {
-        self.entry().0
-    }
-
-    fn from_code(code: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|failure| failure.code() == code)
-    }
-
-    /// The failure's stored code and printed word.
-    const fn entry(self) -> (u8, &'static str) {
         match self {
-            Self::Transient => (1, "transient"),
-            Self::Uncertain => (2, "uncertain"),
-            Self::Permanent => (3, "permanent"),
-            Self::OutOfMemory => (4, "out of memory"),
-            Self::Function => (5, "function failed"),
-            Self::CascadeLimit => (6, "cascade limit"),
+            Self::Transient => "transient",
+            Self::Uncertain => "uncertain",
+            Self::Permanent => "permanent",
+            Self::OutOfMemory => "out of memory",
+            Self::Function => "function failed",
+            Self::CascadeLimit => "cascade limit",
         }
     }
 }
@@ -190,7 +182,7 @@ fn position_key(sink: &str) -> Key {
 }
 
 /// What every pending record of `sink` begins with.
-pub(super) fn pending_prefix(sink: &str) -> Vec<u8> {
+fn pending_prefix(sink: &str) -> Vec<u8> {
     let length = (sink.len() as u32).to_be_bytes();
     [&[SINK_POS, PENDING][..], &length, sink.as_bytes()].concat()
 }
@@ -206,7 +198,7 @@ fn pending_key(id: PendingId<'_>) -> Key {
 
 /// The pending delivery a key of `sink` names.
 pub(super) fn pending_id<'k>(sink: &'k str, key: &'k [u8]) -> Option<PendingId<'k>> {
-    let rest = key.get(pending_prefix(sink).len()..)?;
+    let rest = key.get(6 + sink.len()..)?;
     let (commit, rest) = rest.split_first_chunk::<8>()?;
     let (index, route) = rest.split_first_chunk::<4>()?;
     let index = u32::from_be_bytes(*index);
@@ -216,6 +208,13 @@ pub(super) fn pending_id<'k>(sink: &'k str, key: &'k [u8]) -> Option<PendingId<'
         event: EventId::new(TxId(u64::from_be_bytes(*commit)), index),
         route,
     })
+}
+
+/// The range of pending keys for one sink in both the store and the staged map.
+fn pending_range(sink: &str, after: Option<Key>) -> (Bound<Key>, Bound<Key>) {
+    let prefix = Key(pending_prefix(sink));
+    let end = prefix.prefix_end().map_or(Unbounded, Excluded);
+    (after.map_or(Included(prefix), Excluded), end)
 }
 
 fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
@@ -289,13 +288,12 @@ impl View {
         lease.grow(short)?;
         let key = position_key(sink);
         let found = self.told(self.tables.vectors.get(key.0.as_slice()))?;
-        let Some(found) = found else {
-            return Ok(None);
-        };
-        let position = decode_position(found.value());
-        position
-            .map(Some)
-            .ok_or_else(|| self.damaged("an invalid sink record"))
+        found
+            .map(|record| {
+                decode_position(record.value())
+                    .ok_or_else(|| self.damaged("an invalid sink record"))
+            })
+            .transpose()
     }
 
     /// The sink's pending deliveries after `after`, oldest first, until `each` answers false.
@@ -305,16 +303,11 @@ impl View {
         after: Option<PendingId<'_>>,
         each: &mut dyn FnMut(PendingId<'_>, PendingDelivery) -> Result<bool>,
     ) -> Result<()> {
-        let prefix = Key(pending_prefix(sink));
-        let from = match after {
-            Some(after) => Excluded(pending_key(after).0),
-            None => Included(prefix.0.clone()),
-        };
-        let end = prefix.prefix_end();
-        let end = end
-            .as_ref()
-            .map_or(Unbounded, |end| Excluded(end.0.as_slice()));
-        let range = (from.as_ref().map(Vec::as_slice), end);
+        let (from, end) = pending_range(sink, after.map(pending_key));
+        let range = (
+            from.as_ref().map(Key::as_bytes),
+            end.as_ref().map(Key::as_bytes),
+        );
         self.runtime_records(range, &mut |key, value| {
             let bad = || self.damaged("an invalid pending delivery");
             let id = pending_id(sink, key).ok_or_else(bad)?;
@@ -355,15 +348,13 @@ impl ChangeSet {
         let mut position = self
             .staged_position(sink)?
             .unwrap_or(SinkPosition::new(first));
-        let damaged = || self.damaged("inconsistent sink position");
-        position.waiting = position
-            .waiting
-            .checked_add(deliveries)
-            .ok_or_else(damaged)?;
-        position.waiting_bytes = position
-            .waiting_bytes
-            .checked_add(bytes)
-            .ok_or_else(damaged)?;
+        let add = |count: u64, extra| {
+            count
+                .checked_add(extra)
+                .ok_or_else(|| self.damaged("inconsistent sink position"))
+        };
+        position.waiting = add(position.waiting, deliveries)?;
+        position.waiting_bytes = add(position.waiting_bytes, bytes)?;
         self.put_sink_position(sink, &position)
     }
 
@@ -376,68 +367,66 @@ impl ChangeSet {
         self.stage_record(key, None, bytes)
     }
 
-    /// Removes every pending delivery of the sink, in one write, holding the keys of at most
-    /// `PENDING_BATCH` deliveries at a time: first those this write staged, then the stored
-    /// ones it has not staged over.
+    /// The pending keys still owed after this write, in event and route order.
+    /// A staged removal hides its stored key and an update yields just one key.
+    pub(super) fn pending_keys(
+        &self,
+        sink: &str,
+        after: Option<Key>,
+    ) -> Result<impl Iterator<Item = Result<Key>> + '_> {
+        let (from, end) = pending_range(sink, after);
+        let range = (
+            from.as_ref().map(Key::as_bytes),
+            end.as_ref().map(Key::as_bytes),
+        );
+        let stored = self.base.told(self.base.tables.vectors.range(range))?;
+        let mut read = self.reserved.peak_lease();
+        let stored = stored.map(move |entry| {
+            let (key, value) = self.base.told(entry)?;
+            read_record(key.value(), value.value())
+                .ok_or_else(|| self.damaged("an invalid pending delivery"))?;
+            read.cover(key.value().len() as u64)?;
+            Ok((Key::from_bytes(key.value()), ()))
+        });
+        let mut copy = self.reserved.peak_lease();
+        let staged = self
+            .vectors
+            .range((from, end))
+            .map(|(key, value)| (key, (key, value)));
+        let keys = super::overlay(stored, staged, false, move |_, (key, value)| {
+            copy.cover(key.0.len() as u64)?;
+            Ok(value.is_some().then_some(()))
+        });
+        Ok(keys.map(|entry| entry.map(|(key, ())| key)))
+    }
+
+    /// Removes every pending delivery in one write. Hold only one batch plus
+    /// its resume key, dropping the read before a write-through part can flush.
     pub(crate) fn remove_pending_of(&mut self, sink: &str) -> Result<()> {
-        let prefix = Key(pending_prefix(sink));
-        let mut from = Included(prefix.clone());
+        self.retention_changed = true;
+        let mut after = None;
+        let mut cursor = self.reserved.peak_lease();
         loop {
             let mut held = self.reserved.split(0);
             let mut keys = Vec::new();
-            let staged = self.vectors.range((from.clone(), Unbounded));
-            let staged = staged.take_while(|(key, _)| key.0.starts_with(&prefix.0));
-            for (key, _) in staged.filter(|(_, value)| value.is_some()) {
-                held.grow(staged_bytes(key, 0))?;
+            for key in self.pending_keys(sink, after.take())?.take(PENDING_BATCH) {
+                let key = key?;
+                held.grow(staged_bytes(&key, 0))?;
                 held.room(&mut keys, PENDING_BATCH)?;
-                keys.push(key.clone());
-                if keys.len() == PENDING_BATCH {
-                    break;
-                }
+                keys.push(key);
             }
-            let Some(last) = keys.last() else {
-                break;
-            };
-            from = Excluded(last.clone());
+            if keys.len() == PENDING_BATCH
+                && let Some(last) = keys.last()
+            {
+                cursor.cover(last.0.len() as u64)?;
+                after = Some(last.clone());
+            }
             for key in keys {
                 self.remove_pending_key(key)?;
             }
-        }
-        // Where the next batch of stored deliveries begins: after this one, its route charged.
-        let mut after: Option<((EventId, String), Lease)> = None;
-        loop {
-            let mut held = self.reserved.split(0);
-            let (mut keys, mut full) = (Vec::new(), None);
-            let from = after.as_ref().map(|((event, route), _)| PendingId {
-                sink,
-                event: *event,
-                route,
-            });
-            self.base.pending_deliveries(sink, from, &mut |id, _| {
-                let key = pending_key(id);
-                if !self.vectors.contains_key(&key) {
-                    held.grow(staged_bytes(&key, 0))?;
-                    held.room(&mut keys, PENDING_BATCH)?;
-                    keys.push(key);
-                }
-                if keys.len() < PENDING_BATCH {
-                    return Ok(true);
-                }
-                held.grow(id.route.len() as u64)?;
-                full = Some((id.event, id.route.to_owned()));
-                Ok(false)
-            })?;
-            let next = full.map(|(event, route)| {
-                let charged = held.split(route.len() as u64);
-                ((event, route), charged)
-            });
-            for key in keys {
-                self.remove_pending_key(key)?;
-            }
-            let Some(next) = next else {
+            if after.is_none() {
                 return Ok(());
-            };
-            after = Some(next);
+            }
         }
     }
 
@@ -464,6 +453,7 @@ impl ChangeSet {
         self.stage_record(key, None, bytes)
     }
 
+    /// Delivery and seek can release an old pin. Appending deliveries never does.
     pub(crate) fn put_sink_position(&mut self, sink: &str, position: &SinkPosition) -> Result<()> {
         let key = position_key(sink);
         let bytes = self.counted(&key, POSITION_BYTES as u64)?;
@@ -472,12 +462,10 @@ impl ChangeSet {
 }
 
 fn encode_pending(delivery: PendingDelivery) -> Vec<u8> {
-    let state = match delivery.state {
-        PendingState::Idle => 0,
-        PendingState::InFlight => 1,
-        PendingState::Uncertain => 2,
-    };
-    [&delivery.attempts.to_le_bytes()[..], &[state]].concat()
+    let mut out = Vec::with_capacity(PENDING_BYTES);
+    out.extend(delivery.attempts.to_le_bytes());
+    out.push(delivery.state as u8);
+    out
 }
 
 fn encode_position(position: &SinkPosition) -> Vec<u8> {
@@ -493,7 +481,7 @@ fn encode_position(position: &SinkPosition) -> Vec<u8> {
     out.extend(position.last_delivered_at_ms.unwrap_or(0).to_le_bytes());
     out.extend(missed.commit().get().to_le_bytes());
     out.extend(missed.index().to_le_bytes());
-    out.push(position.last_failure.map_or(0, DeliveryFailure::code));
+    out.push(position.last_failure.map_or(0, |failure| failure as u8));
     out.extend(position.waiting_bytes.to_le_bytes());
     out.extend(position.missed_deliveries.to_le_bytes());
     out

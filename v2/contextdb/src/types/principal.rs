@@ -44,15 +44,9 @@ impl Principal {
         Subject::human(name).map(Self::of)
     }
 
-    /// The bytes a newly shared copy of the principal holds: its texts, and the shared
-    /// allocation with its two reference counts.
+    /// The allocation retained by sharing this principal, including any spare string capacity.
     pub(crate) fn shared_bytes(&self) -> u64 {
-        let texts = |subject: &Subject| match subject {
-            Subject::Id(issued) => issued.issuer.capacity() + issued.name.capacity(),
-            Subject::Host | Subject::System => 0,
-        };
-        let on_behalf_of = self.on_behalf_of.as_ref().map_or(0, texts);
-        (2 * size_of::<usize>() + size_of::<Self>() + texts(&self.actor) + on_behalf_of) as u64
+        self.allocation(String::capacity)
     }
 }
 
@@ -76,6 +70,11 @@ impl TryFrom<PrincipalRef<'_>> for Principal {
 }
 
 impl PrincipalRef<'_> {
+    /// A shared copy owns exactly the bytes of the borrowed texts.
+    pub(crate) fn shared_bytes(&self) -> u64 {
+        self.allocation(|text| text.len())
+    }
+
     /// The same principal owning its texts, the engine's own included. Crate-only, for the
     /// engine's bookkeeping; a host keeps one through `TryFrom`, which refuses the engine.
     pub(crate) fn into_owned(self) -> Principal {
@@ -113,6 +112,16 @@ impl<S> Principal<S> {
     /// Whom the actor acted for; `None` when it acted for itself.
     pub const fn on_behalf_of(&self) -> Option<&Subject<S>> {
         self.on_behalf_of.as_ref()
+    }
+
+    /// The owned principal, both reference counts and the texts of both subjects.
+    fn allocation(&self, bytes: impl Fn(&S) -> usize) -> u64 {
+        let texts = |subject: &Subject<S>| match subject {
+            Subject::Id(id) => bytes(&id.issuer) + bytes(&id.name),
+            Subject::Host | Subject::System => 0,
+        };
+        let shared = size_of::<(Principal, [usize; 2])>();
+        (shared + texts(&self.actor) + self.on_behalf_of.as_ref().map_or(0, texts)) as u64
     }
 
     /// The same principal with its texts changed by `f`. Crate-only, as [`Subject::map`] is.

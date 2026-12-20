@@ -61,8 +61,9 @@ pub struct ChangeSet {
     /// The index the commit's next saved event takes. It lives outside the staged records, so
     /// a part written through keeps counting from where the last part stopped.
     pub(super) next_event_index: u32,
-    /// What each route owes for the last event, even if staging flushed it to disk.
-    pub(crate) last_event_bill: u64,
+    /// A sink moved or was removed, so events once pinned may now be eligible.
+    pub(crate) retention_changed: bool,
+    pub(crate) released: old_events::Released,
     /// Continue a bounded retention scan after the commit releases its memory.
     pub(crate) more_retention: bool,
     /// The bytes of the large value a refused write left unwritten.
@@ -243,7 +244,8 @@ impl ChangeSet {
             deleting_old_events: None,
             erased_event_bytes: 0,
             next_event_index: 0,
-            last_event_bill: 0,
+            retention_changed: false,
+            released: old_events::Released::new(quota.lease(0, "released pins")?),
             more_retention: false,
             unwritten: 0,
             missing_pages: None,

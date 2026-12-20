@@ -406,6 +406,8 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
         panic!("failed delivery must identify its event: {blocked:?}");
     };
     let skip = format!("ALTER SINK out SKIP EVENT '{event}'");
+    let err = refusal(&db, &skip.replace("SINK out", "SINK missing"));
+    assert!(matches!(err, Error::SinkNotDeclared { .. }));
     assert!(matches!(
         refusal(&db, &format!("{skip} ROUTE wrong")),
         Error::SinkDeliveryNotOwed { .. }

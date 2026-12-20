@@ -5,15 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::ops::Bound::{Included, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use super::disk::EVENT;
 use super::events::{
     CommitLayer, ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, event_id, key,
 };
-use super::sinks::{
-    OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id, pending_prefix,
-};
+use super::sinks::{OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id};
 use super::{ChangeSet, Key, Read as _, STAGED_BYTES, TableId};
 use crate::memory::Lease;
 use crate::types::event::EventId;
@@ -21,7 +19,7 @@ use crate::types::{Ceiling, Error, Result, TxId};
 
 // Deleting old events: the oldest saved events are chosen to go, and what deleting them takes.
 
-/// The most saved events one batch examines before a write, or in a setting's commit: each
+/// The most saved events one batch examines before or during a write. Each
 /// adds at most a page number to the storage library's list of freed pages, so the memory a
 /// batch takes is bounded however large its events. A guesstimate; one at the least.
 pub(crate) const DELETE_BATCH_KEYS: u64 = 64;
@@ -30,17 +28,88 @@ pub(crate) const DELETE_BATCH_KEYS: u64 = 64;
 /// already charges (see [`delete_bill`]). Some 1,900 of the smallest events fill about 19
 /// pages, more than the room a write is given.
 pub(crate) const DELETE_ROOM_KEYS: u64 = (8_192 - 4_095 - 2 * TREE_DEPTH) / 2;
-/// How much of the log a commit may retire.
-pub(crate) enum DeleteCap<'a> {
-    /// Delete at most this many events, counting protected keys against the scan window.
-    Events(u64),
-    /// A separate cleanup commit examines at most `keys` records, including holds. Resume
-    /// at the next key, remembering which commit still needs its summary across the boundary.
-    Batch {
-        keys: u64,
-        resume: &'a mut Option<(EventId, Option<TxId>)>,
-        earliest: Option<&'a mut i64>,
-    },
+
+#[derive(Clone, Copy)]
+struct Resume {
+    from: EventId,
+    /// Last pinned event that needs its summary, even in the next window.
+    protected: Option<EventId>,
+}
+
+/// A run of pinned events. The next window can skip it even if earlier events
+/// were too new to delete on the previous pass.
+#[derive(Clone, Copy)]
+struct Pinned {
+    first: EventId,
+    after: Resume,
+}
+
+/// The writer takes the scan under its turn and publishes only committed progress.
+#[derive(Default)]
+pub(crate) struct Retention {
+    /// Minimum time of unpinned events after a complete age scan. Appends can only
+    /// lower the bound, even when the clock rolls back. None means unknown.
+    pub(crate) earliest: Option<i64>,
+    /// A lower bound on bytes that no write can reclaim until a sink moves.
+    pub(crate) pinned_bytes: u64,
+    pinned: Vec<Pinned>,
+    held: Option<Lease>,
+    resume: Option<Resume>,
+}
+
+impl Retention {
+    /// Recheck the settled event, leaving its siblings pinned. A summary belongs
+    /// to the last pin in its run, so removing that pin also rechecks the summary.
+    pub(crate) fn release(&mut self, id: EventId) {
+        let pins = &mut self.pinned;
+        let at = pins.partition_point(|run| run.after.from <= id);
+        if let Some(run) = pins.get(at).copied()
+            && run.first <= id
+        {
+            self.pinned_bytes = 0;
+            pins.remove(at);
+            if run.after.protected > Some(id) {
+                let first = id.following();
+                pins.insert(at, Pinned { first, ..run });
+            }
+            if run.first < id
+                && let Some(held) = &mut self.held
+                && held.room(pins, usize::MAX).is_ok()
+            {
+                let mut left = run;
+                left.after.from = id;
+                left.after.protected = Some(EventId::new(id.commit(), id.index() - 1));
+                pins.insert(at, left);
+            }
+        }
+        self.earliest = None;
+        self.resume = None;
+    }
+
+    /// Keep contiguous pins together within each commit. A cache miss costs a
+    /// later scan. Never refuse a write to grow the cache.
+    fn pin(&mut self, id: EventId, after: Resume, bill: u64, lease: &mut Lease) {
+        let at = self.pinned.partition_point(|run| run.first < id);
+        if at > 0
+            && self.pinned[at - 1].first.commit() == id.commit()
+            && self.pinned[at - 1].after.from == id
+        {
+            self.pinned[at - 1].after = after;
+        } else if after.protected == Some(id) {
+            let held = self.held.get_or_insert_with(|| lease.split(0));
+            if held.room(&mut self.pinned, usize::MAX).is_err() {
+                return;
+            }
+            self.pinned.insert(at, Pinned { first: id, after });
+        } else {
+            return;
+        }
+        self.pinned_bytes = self.pinned_bytes.saturating_add(bill);
+    }
+
+    pub(crate) fn more(&self) -> bool {
+        self.resume.is_some()
+    }
 }
 
 /// The storage library's page number in memory: two `u32` and a `u8`, aligned to four bytes.
@@ -85,77 +154,165 @@ pub(super) struct DeletingOldEvents {
     pub(super) last: EventId,
     pub(super) bytes: u64,
     pub(super) kept: Vec<EventId>,
+    /// Pays for the exceptions to the range until the storage commit removes it.
     kept_lease: Lease,
-    protected: Option<TxId>,
+    count: u64,
+}
+
+impl DeletingOldEvents {
+    /// Extend the range and settle the event's deliveries together. The first
+    /// deletion must make progress or report the memory refusal.
+    fn delete(
+        &mut self,
+        changes: &ChangeSet,
+        sinks: &mut SinkChanges,
+        id: EventId,
+        record: StoredEvent<'_>,
+        bill: u64,
+    ) -> Result<bool> {
+        let drain = u64::from(!changes.drain) * super::DRAIN_BYTES as u64;
+        if self.count == 0 {
+            self.first = id;
+        } else if sinks.staging_bytes(record) + delete_bill(self.count + 1) + drain
+            > changes.reserved.free()
+        {
+            return Ok(false);
+        }
+        sinks.drop_deliveries(changes, id, record, bill, true, None)?;
+        self.last = id;
+        self.count += 1;
+        self.bytes += bill;
+        Ok(true)
+    }
+
+    /// A retained key needs space only once the deletion range has begun.
+    fn keep(&mut self, id: EventId) -> Result<bool> {
+        match self.kept_lease.room(&mut self.kept, usize::MAX) {
+            Err(Error::MemoryLimitExceeded { .. }) => return Ok(false),
+            room => room?,
+        }
+        self.kept.push(id);
+        Ok(true)
+    }
+
+    /// Only keys inside the deletion range need exceptions.
+    fn stage(mut self, changes: &mut ChangeSet, sinks: SinkChanges) -> Result<bool> {
+        if self.count == 0 {
+            return Ok(false);
+        }
+        self.kept
+            .truncate(self.kept.partition_point(|id| *id < self.last));
+        sinks.stage(changes)?;
+        changes.write_room(delete_bill(self.count))?;
+        changes.deleting_old_events = Some(self);
+        Ok(true)
+    }
+}
+
+/// Events that may have lost a pin. Separate overflows can be far apart in the log.
+pub(crate) struct Released {
+    pub(crate) events: Vec<EventId>,
+    held: Lease,
+}
+
+impl Released {
+    pub(super) fn new(held: Lease) -> Self {
+        let events = Vec::new();
+        Self { events, held }
+    }
+
+    pub(crate) fn record(&mut self, event: EventId) -> Result<()> {
+        if self.events.last() != Some(&event) {
+            self.held.room(&mut self.events, usize::MAX)?;
+            self.events.push(event);
+        }
+        Ok(())
+    }
 }
 
 impl ChangeSet {
-    /// Deletes the oldest saved events past the size or age limit, up to `cap`. A sink for which
-    /// `holds` answers true keeps the events it is still owed. Answers whether any went.
+    /// Deletes the oldest saved events past the size or age limit, one scan window at a time.
+    /// A window examines at most `keys` entries, including those kept. A sink for which
+    /// `holds` answers true pins its outstanding events and their summaries.
+    /// Returns whether any events were deleted.
     ///
     /// It reads `self.base`, the moment the commit's current part sits on, because the count and
     /// the records it walks are that moment's. (`record_write_shortfall` reads `first()`, the
     /// moment the write began, because only events saved before the write can be deleted for it.)
     ///
     /// It never deletes this commit's own events, nor any event of a commit after `last` when
-    /// `last` is given. Each deleted delivery is settled with its pending record and advances
-    /// the sink's missed mark. A batch ends early when the sinks' records or the keys kept within
-    /// the range would not fit the memory left. The storage library's memory is charged for the
-    /// deleted keys. An inconsistent byte count, sink position or record is `StoreCorrupted`.
+    /// `last` is given. For each event it deletes, a sink still owed it loses its pending record,
+    /// has it taken off `waiting`, and gets `missed_before`, in this same commit. A sink that had
+    /// finished it, or that no route of it names, is left alone. A batch ends early when the
+    /// sinks' records or the keys kept within the range would not fit the memory left.
+    /// The storage library's memory for the deleted keys is charged first. A count too large
+    /// to add this commit's events to, an event that takes more bytes than the count still has,
+    /// a sink owed a delivery that counts nothing waiting, or a record that cannot be read is
+    /// damage, refused as `StoreCorrupted`.
     pub(crate) fn stage_old_events_deletion(
         &mut self,
         keep: Ceiling,
-        cap: DeleteCap<'_>,
+        mut keys: u64,
+        scan: &mut Retention,
         last: Option<TxId>,
         saved_before: Option<i64>,
         holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
-        if self.streaming() && self.deleting_old_events.is_some() {
-            self.put_part(false)?;
-        }
-        let (window, most, mut resume, mut earliest) = match cap {
-            DeleteCap::Events(n) => (n.max(DELETE_BATCH_KEYS), n, None, None),
-            DeleteCap::Batch {
-                keys,
-                resume,
-                earliest,
-            } => (keys, keys, Some(resume), earliest),
-        };
-        let mut deleting = self.deleting_old_events.take();
         let damaged = || {
             self.base
                 .damaged("saved events take a number of bytes their count cannot hold")
         };
+        let added = self.new_event_bytes();
         let mut retained = self
             .base
             .saved_event_bytes()?
-            .checked_add(self.new_event_bytes())
-            .and_then(|n| n.checked_sub(self.erased_event_bytes))
-            .and_then(|n| n.checked_sub(deleting.as_ref().map_or(0, |d| d.bytes)))
+            .checked_add(added)
+            .and_then(|bytes| bytes.checked_sub(self.erased_event_bytes))
             .ok_or_else(damaged)?;
         let keep = keep.bytes().unwrap_or(u64::MAX);
-        let next = resume.as_mut().and_then(|at| at.take());
-        if retained <= keep && saved_before.is_none() || most == 0 {
-            self.deleting_old_events = deleting;
+        if retained <= keep && saved_before.is_none()
+            || scan.pinned_bytes > 0 && retained.checked_sub(added) == Some(scan.pinned_bytes)
+        {
+            scan.resume = None;
             return Ok(false);
         }
         let before_own = TxId(self.commit_number().0 - 1);
         let through = last.unwrap_or(before_own).min(before_own);
-        let (from, mut protected) = match (deleting.as_ref(), next) {
-            (Some(d), _) => (d.last.following(), d.protected),
-            (_, Some(next)) => next,
-            _ => (self.base.oldest_event_mark()?, None),
+        let mut cursor = match scan.resume.take() {
+            Some(cursor) => cursor,
+            None => Resume {
+                from: self.base.oldest_event_mark()?,
+                protected: None,
+            },
         };
-        if from.commit() > through {
-            self.deleting_old_events = deleting;
+        let pins = &scan.pinned;
+        let at = pins.partition_point(|run| run.after.from <= cursor.from);
+        let next = pins[at..].iter().copied().find(|run| {
+            if run.first > cursor.from {
+                return true;
+            }
+            cursor = run.after;
+            false
+        });
+        if cursor.from.commit() > through {
             return Ok(false);
         }
         let mut sinks = SinkChanges::new(self.reserved.split(0));
-        let mut layer_lease = self.reserved.split(0);
-        let mut layer = CommitLayer::default();
-        let (mut age, mut next) = (None, None);
-        let (mut count, mut left) = (0, window);
-        let range = (Included(from), Included(EventId::new(through, u32::MAX)));
+        let mut deleting = DeletingOldEvents {
+            first: cursor.from,
+            last: cursor.from,
+            bytes: 0,
+            count: 0,
+            kept: Vec::new(),
+            kept_lease: self.reserved.split(0),
+        };
+        let mut age = None;
+        // End the deletion range before a known run so its keys need no exception list.
+        let next = next.filter(|run| run.first.commit() <= through);
+        let end = next.map_or(Included(EventId::new(through, u32::MAX)), |run| {
+            Excluded(run.first)
+        });
+        let range = (Included(cursor.from), end);
         self.base.events_oldest_first(range, &mut |id, value| {
             // A staged tombstone's payload has already come off the byte count.
             let value = if self.erased_event_bytes != 0 && self.vectors.contains_key(&key(id)) {
@@ -164,100 +321,94 @@ impl ChangeSet {
                 value
             };
             let record = self.base.read_event(value)?;
+            let commit = id.commit();
             let summary = match record {
-                StoredEvent::Kept(record) => record.commit_layer(),
+                StoredEvent::Kept(record) => record.commit_layer().map(|(at, ..)| at),
                 StoredEvent::Erased => None,
             };
-            let commit = id.commit();
-            let fresh = if let Some(before) = saved_before.filter(|_| retained <= keep) {
-                let at = match (age, summary) {
-                    (Some((seen, at)), _) if seen == commit => at,
-                    (_, Some((at, ..))) => at,
-                    _ => {
-                        self.base
-                            .load_commit_layer(commit, &mut layer, &mut layer_lease)?;
-                        layer.commit(commit).at()
-                    }
-                };
-                age = Some((commit, at));
-                at >= before
-            } else {
-                false
-            };
-            if fresh
-                || summary.is_some() && protected == Some(commit)
-                || sinks.event_is_held(self, id, record, holds)?
+            let pinned = summary.is_some() && cursor.protected.map(EventId::commit) == Some(commit)
+                || sinks.event_is_held(self, id, record, holds)?;
+            let mut keep_event = pinned;
+            if !pinned
+                && retained <= keep
+                && let Some(before) = saved_before
             {
-                if let (Some((at, ..)), Some(min)) = (summary, earliest.as_deref_mut()) {
-                    *min = (*min).min(at);
+                let at = self.saved_at(commit, summary, &mut age)?;
+                if at >= before {
+                    keep_event = true;
+                    scan.earliest = scan.earliest.map(|min| min.min(at));
                 }
-                if let Some(d) = &mut deleting {
-                    match d.kept_lease.room(&mut d.kept, usize::MAX) {
-                        Err(Error::MemoryLimitExceeded { .. }) => {
-                            next = Some((id, protected));
-                            return Ok(false);
-                        }
-                        room => room?,
-                    }
-                    d.kept.push(id);
-                }
-                protected = Some(commit);
-            } else {
-                let room = sinks.staging_bytes(record) + delete_bill(count + 1);
-                let drain = u64::from(!self.drain) * super::DRAIN_BYTES as u64;
-                if count > 0 && room + drain > self.reserved.free() {
-                    // The first deletion either makes progress or reports a memory refusal.
-                    next = Some((id, protected));
+            }
+            if keep_event {
+                if deleting.count > 0 && !deleting.keep(id)? {
+                    scan.resume = Some(cursor);
                     return Ok(false);
                 }
+            } else {
                 let bill = event_bill(value);
-                retained = retained.checked_sub(bill).ok_or_else(damaged)?;
-                sinks.drop_deliveries(self, id, record, bill, true, None)?;
-                let d = deleting.get_or_insert_with(|| DeletingOldEvents {
-                    first: id,
-                    last: id,
-                    bytes: 0,
-                    kept: Vec::new(),
-                    kept_lease: sinks.held.split(0),
-                    protected,
-                });
-                (d.last, d.protected) = (id, protected);
-                d.bytes += bill;
-                count += 1;
+                let remaining = retained.checked_sub(bill).ok_or_else(damaged)?;
+                if !deleting.delete(self, &mut sinks, id, record, bill)? {
+                    scan.resume = Some(cursor);
+                    return Ok(false);
+                }
+                retained = remaining;
             }
-            left -= 1;
-            if left == 0 || count == most || retained <= keep && saved_before.is_none() {
-                next = Some((id.following(), protected));
+            cursor.from = id.following();
+            if pinned {
+                if summary.is_none() {
+                    cursor.protected = Some(id);
+                } else if commit.0 < u64::MAX {
+                    cursor.from = EventId::new(TxId(commit.0 + 1), 0);
+                }
+                scan.pin(id, cursor, event_bill(value), &mut deleting.kept_lease);
             }
-            Ok(next.is_none())
+            keys -= 1;
+            if retained <= keep && saved_before.is_none() {
+                return Ok(false);
+            }
+            if keys == 0 {
+                scan.resume = Some(cursor);
+            }
+            Ok(!scan.more())
         })?;
-        if let Some(resume) = resume {
-            *resume = next;
-        } else {
-            self.more_retention = next.is_some() && retained > keep;
+        if !scan.more() && (retained > keep || saved_before.is_some()) {
+            scan.resume = next.map(|run| run.after);
         }
-        drop(layer);
-        drop(layer_lease);
-        if let Some(d) = &mut deleting {
-            d.kept.truncate(d.kept.partition_point(|id| *id < d.last));
-            if d.kept.is_empty() {
-                d.kept = Vec::new();
-                d.kept_lease.shrink(d.kept_lease.bytes());
-            }
+        // A full window may end exactly at the last old key. Never reacquire
+        // the writer's turn merely to check an empty suffix or this write's own events.
+        self.more_retention = retained > keep
+            && scan.more()
+            && retained.checked_sub(added) != Some(scan.pinned_bytes)
+            && self.next_event_index > 0
+            && self.first().newest_saved_event()? >= scan.resume.map(|next| next.from);
+        deleting.stage(self, sinks)
+    }
+
+    /// Look up a commit's time at most once per window, only for age retention.
+    fn saved_at(
+        &self,
+        commit: TxId,
+        summary: Option<i64>,
+        age: &mut Option<(TxId, i64)>,
+    ) -> Result<i64> {
+        match (summary, *age) {
+            (Some(at), _) => return Ok(at),
+            (_, Some((seen, at))) if seen == commit => return Ok(at),
+            _ => {}
         }
-        if count > 0 {
-            sinks.stage(self)?;
-            self.write_room(delete_bill(count))?;
-        }
-        self.deleting_old_events = deleting;
-        Ok(count > 0)
+        let mut layer = CommitLayer::default();
+        let mut held = self.reserved.peak_lease().lease();
+        self.base.load_commit_layer(commit, &mut layer, &mut held)?;
+        let at = layer.commit(commit).at();
+        *age = Some((commit, at));
+        Ok(at)
     }
 
     /// Drops the oldest deliveries `sink` is owed down to `limit` bytes. Pending records
     /// precede the sink's next position. Earlier writes in this change set can add either.
     pub(crate) fn drop_oldest_deliveries(&mut self, sink: &str, limit: u64) -> Result<()> {
         let mut sinks = SinkChanges::new(self.reserved.split(0));
-        let damaged = || self.damaged("inconsistent sink position");
+        let damaged = || self.base.damaged("inconsistent sink position");
         let position = self.staged_position(sink)?.ok_or_else(damaged)?;
         let over = |batch: &SinkChanges| {
             batch.positions.get(sink).unwrap_or(&position).waiting_bytes > limit
@@ -265,75 +416,54 @@ impl ChangeSet {
         if !over(&sinks) {
             return Ok(());
         }
+        std::mem::swap(&mut sinks.released, &mut self.released);
         let overflow = Some((sink, limit));
         let mut each = |id, value: &[u8]| {
-            if over(&sinks) {
-                let record = self.base.read_event(value)?;
-                sinks.drop_deliveries(self, id, record, event_bill(value), true, overflow)?;
-            }
+            let record = self.base.read_event(value)?;
+            sinks.drop_deliveries(self, id, record, event_bill(value), true, overflow)?;
             Ok(over(&sinks))
         };
-        // Merge pending keys by event, visiting each event once. The gap between a failed
-        // delivery and the sink's cursor can be arbitrarily long.
-        let prefix = Key(pending_prefix(sink));
-        let mut staged = self
-            .vectors
-            .range(prefix.clone()..)
-            .take_while(|(key, _)| key.0.starts_with(&prefix.0))
-            .filter_map(|(key, value)| value.as_ref().map(|_| key))
-            .map(|key| pending_id(sink, &key.0).map(|id| id.event))
-            .peekable();
-        let mut seen = None;
-        let mut pending = |event| {
-            if seen == Some(event) {
-                return Ok(true);
-            }
-            seen = Some(event);
-            self.staged_or_stored(&key(event), None, |value| each(event, value))
+        // Pending deliveries may be arbitrarily far behind the sink's cursor.
+        // Visit each pending event once, settling all of its routes together.
+        let mut stored = |id, bytes: Option<&[u8]>| {
+            self.staged_or_stored(&key(id), bytes, |value| each(id, value))
                 .map(|more| more.unwrap_or(true))
         };
+        let mut seen = None;
         let mut more = true;
-        self.base.pending_deliveries(sink, None, &mut |id, _| {
-            while let Some(event) = staged.peek() {
-                let event = event.ok_or_else(damaged)?;
-                if event > id.event {
+        for pending in self.pending_keys(sink, None)? {
+            let event = pending_id(sink, &pending?.0).ok_or_else(damaged)?.event;
+            if seen != Some(event) {
+                seen = Some(event);
+                more = stored(event, None)?;
+                if !more {
                     break;
                 }
-                staged.next();
-                if !pending(event)? {
-                    more = false;
-                    return Ok(false);
-                }
             }
-            more = pending(id.event)?;
-            Ok(more)
-        })?;
-        for event in staged {
-            if !more {
-                break;
-            }
-            more = pending(event.ok_or_else(damaged)?)?;
         }
         let from = position.next;
         if more {
             self.base
                 .events_oldest_first((Included(from), Unbounded), &mut |id, value| {
-                    self.staged_or_stored(&key(id), Some(value), |value| each(id, value))
-                        .map(|more| more.unwrap_or(true))
+                    more = stored(id, Some(value))?;
+                    Ok(more)
                 })?;
         }
-        let end = Key(vec![EVENT + 1]);
-        let own = EventId::new(self.commit_number(), 0).max(from);
-        for (event_key, value) in self.vectors.range(key(own)..end) {
-            if let Some(value) = value
-                && !each(event_id(&event_key.0).ok_or_else(damaged)?, value)?
-            {
-                break;
+        if more {
+            let end = Key(vec![EVENT + 1]);
+            let own = EventId::new(self.commit_number(), 0).max(from);
+            for (event_key, value) in self.vectors.range(key(own)..end) {
+                if let Some(value) = value
+                    && !each(event_id(&event_key.0).ok_or_else(damaged)?, value)?
+                {
+                    break;
+                }
             }
         }
         if over(&sinks) {
             return Err(damaged());
         }
+        std::mem::swap(&mut sinks.released, &mut self.released);
         sinks.stage(self)
     }
 
@@ -377,6 +507,7 @@ impl ChangeSet {
             .erased_event_bytes
             .checked_add(bill - (EVENT_KEY_BYTES + 1))
             .ok_or_else(|| self.damaged("erased event bytes overflow"))?;
+        self.retention_changed = true;
         sinks.stage(self)?;
         let charge = self.counted(&at, 1)?;
         self.stage_record(at, Some(vec![ERASED]), charge)?;
@@ -390,6 +521,7 @@ impl ChangeSet {
 struct SinkChanges {
     positions: BTreeMap<String, SinkPosition>,
     pending: Vec<(OwnedPendingId, Option<PendingDelivery>)>,
+    released: Released,
     held: Lease,
 }
 
@@ -397,10 +529,11 @@ impl SinkChanges {
     /// What a staged record of a sink's takes, with its two entries in the undo list.
     const STAGED: u64 = STAGED_BYTES + 2 * 64 + 2 * size_of::<(super::Undo, u64)>() as u64;
 
-    fn new(held: Lease) -> Self {
+    fn new(mut held: Lease) -> Self {
         Self {
             positions: BTreeMap::new(),
             pending: Vec::new(),
+            released: Released::new(held.split(0)),
             held,
         }
     }
@@ -486,6 +619,9 @@ impl SinkChanges {
             let unread = id >= position.next;
             let dropping = overflow.is_none_or(|(_, limit)| position.waiting_bytes > limit);
             if dropping {
+                if overflow.is_some() {
+                    self.released.record(id)?;
+                }
                 let damaged = || changes.damaged("inconsistent sink position");
                 position.settle(bill).ok_or_else(damaged)?;
                 if missed {
@@ -517,7 +653,11 @@ impl SinkChanges {
         if let Some((sink, _)) = overflow
             && advanced
         {
-            self.positions.get_mut(sink).unwrap().next = id.following();
+            let position = self
+                .positions
+                .get_mut(sink)
+                .ok_or_else(|| changes.damaged("inconsistent sink position"))?;
+            position.next = id.following();
         }
         Ok(())
     }

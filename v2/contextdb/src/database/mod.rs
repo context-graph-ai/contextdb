@@ -587,6 +587,13 @@ impl Database {
 }
 
 impl Handle {
+    /// Count a refused write under the same principal a successful commit would record.
+    fn note_denial(&self, error: &Error) {
+        let open = &self.writer.open;
+        let principal = CommitKind::User.principal(&self.reader);
+        open.access_denials.note(&open.quota, principal, error);
+    }
+
     /// The open store, refused on the firing thread during dispatch and after a failed write.
     fn opened(&self) -> Result<&Arc<Open>> {
         let open = &self.writer.open;
@@ -622,6 +629,21 @@ impl<A> Database<A> {
     /// The id kept by this store across reopen, move and restore.
     pub fn store_id(&self) -> Result<StoreId> {
         store_id(&self.opened()?.newest()?.0)
+    }
+
+    fn subscription<T>(
+        &self,
+        capacity: usize,
+        sent: fn(mpsc::SyncSender<T>) -> Sent,
+    ) -> Result<Receiver<T>> {
+        let open = self.opened()?;
+        let bytes = (capacity as u64).saturating_mul((size_of::<T>() + 64) as u64);
+        let held = open
+            .quota
+            .lease(bytes.saturating_add(128), "commit subscription")?;
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        locked(&open.subscribers).0.push((sent(tx), held));
+        Ok(rx)
     }
 
     /// Cancels the statement or the maintenance cycle this handle is running; later ones run.
@@ -793,23 +815,27 @@ impl<A> Database<A> {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
             let effect = plan.effect();
             writes = effect != Effect::Reads;
-            if effect == Effect::Bookkeeps {
-                query::admin(reader, plan.admin_only())?;
-                let statement = plan.runs_alone().expect("bookkeeping runs alone");
-                let moved = match &plan {
-                    Plan::SkipEvent { sink, .. } => Some(sink.as_str()),
-                    _ => None,
-                };
-                events::bookkeep(open, statement, moved, |changes, _| match &plan {
-                    Plan::SkipEvent { sink, event, route } => {
+            let alone = plan.runs_alone();
+            match (&plan, alone) {
+                (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
+                    query::admin(reader, alone)?;
+                    events::bookkeep(open, statement, Some(sink), |changes, catalog| {
+                        catalog.require_sink(sink)?;
                         let now = system::now_millis(&*open.clock);
                         maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
-                    }
-                    Plan::RegenerateStoreId => changes.put_store_id(system::new_store_id()),
-                    _ => unreachable!("only bookkeeping statements have this effect"),
-                })?;
-                Ok(QueryResult::affected(0, 0))
-            } else if matches!(effect, Effect::Declares | Effect::WritesRows) {
+                    })?;
+                    return Ok(QueryResult::affected(0, 0));
+                }
+                (Plan::RegenerateStoreId, Some(statement)) => {
+                    query::admin(reader, alone)?;
+                    events::bookkeep(open, statement, None, |changes, _| {
+                        changes.put_store_id(system::new_store_id())
+                    })?;
+                    return Ok(QueryResult::affected(0, 0));
+                }
+                _ => {}
+            }
+            if matches!(effect, Effect::Declares | Effect::WritesRows) {
                 // Checked before the writing turn and before `on_ddl`, so an unauthorized
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
                 let admit = || open.admit_statement(&plan, reader, None);
@@ -818,7 +844,6 @@ impl<A> Database<A> {
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
-                let alone = plan.runs_alone();
                 if let Some(statement) = alone
                     && open.deliveries.in_sink_call()
                 {
@@ -827,8 +852,7 @@ impl<A> Database<A> {
                 }
                 let _delivery = alone.map(|_| locked(&open.deliveries.active));
                 let held = open.writing_turn_with_room(&admit)?;
-                let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
-                let through = through || effect == Effect::Declares;
+                let through = !matches!(plan, Plan::Insert(_));
                 let mut staged = held.stage(through, reader)?;
                 staged.alone(alone.is_some());
                 let quota = &staged.quota;
@@ -871,29 +895,21 @@ impl<A> Database<A> {
                 };
                 released = detached;
                 committed?;
-                Ok(result.measured(&quota, &self.inner.reader))
+                Ok(result.measured(&quota, reader))
             } else {
                 // A statement that stages nothing has nothing to commit. A read is checked
                 // against the view it read; a setting has committed its own change by then.
                 let mut staged = open.begin()?;
-                let reads = effect == Effect::Reads;
-                seen = reads.then(|| staged.changes.base().clone());
-                open.run(
-                    &plan,
-                    (sql, parse, form),
-                    params,
-                    &mut staged,
-                    &self.inner.reader,
-                    generation,
-                )
+                seen = (!writes).then(|| staged.changes.base().clone());
+                let text = (sql, parse, form);
+                open.run(&plan, text, params, &mut staged, reader, generation)
             }
         };
         let result = open.observed(sql, attempt);
         drop(released);
         query::handed(result, seen.as_ref()).inspect_err(|error| {
             if writes {
-                open.access_denials
-                    .note(&open.quota, CommitKind::User.principal(reader), error);
+                self.inner.note_denial(error);
             }
         })
     }
@@ -1100,13 +1116,7 @@ impl Transaction<'_> {
         });
         match effect {
             Some(Effect::Reads) => query::handed(result, Some(self.staged.borrow().changes.base())),
-            Some(_) => result.inspect_err(|error| {
-                open.access_denials.note(
-                    &open.quota,
-                    CommitKind::User.principal(&self.db.reader),
-                    error,
-                );
-            }),
+            Some(_) => result.inspect_err(|error| self.db.note_denial(error)),
             None => result,
         }
     }
@@ -1140,14 +1150,11 @@ impl Transaction<'_> {
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
     /// or `CallbackReentry` or `CallbackActive`.
     pub fn commit(self) -> Result<()> {
-        let open = self.db.opened()?;
-        self.staged.into_inner().commit().inspect_err(|error| {
-            open.access_denials.note(
-                &open.quota,
-                CommitKind::User.principal(&self.db.reader),
-                error,
-            );
-        })
+        self.db.opened()?;
+        self.staged
+            .into_inner()
+            .commit()
+            .inspect_err(|error| self.db.note_denial(error))
     }
 
     /// The transaction's number, taken when it began: above every commit there was then and
@@ -1243,21 +1250,11 @@ impl Database {
     }
     /// Best-effort commit wake-ups, with room for 1,024 events.
     pub fn subscribe(&self) -> Result<Receiver<CommitEvent>> {
-        self.subscription(1024)
+        self.subscribe_with_capacity(1024)
     }
     /// A full channel drops its notification and never blocks a commit. Zero means one slot.
     pub fn subscribe_with_capacity(&self, capacity: usize) -> Result<Receiver<CommitEvent>> {
-        self.subscription(capacity.max(1))
-    }
-    fn subscription(&self, capacity: usize) -> Result<Receiver<CommitEvent>> {
-        let open = self.opened()?;
-        let bytes = (capacity as u64).saturating_mul((size_of::<CommitEvent>() + 64) as u64);
-        let held = open
-            .quota
-            .lease(bytes.saturating_add(128), "commit subscription")?;
-        let (tx, rx) = mpsc::sync_channel(capacity);
-        locked(&open.subscribers).0.push((Sent::Full(tx), held));
-        Ok(rx)
+        self.subscription(capacity.max(1), Sent::Full)
     }
     /// The open subscriptions and the notices sent and dropped since the store was opened.
     pub fn subscription_health(&self) -> Result<SubscriptionMetrics> {
@@ -1289,11 +1286,6 @@ impl Database {
 impl Database<Scoped> {
     /// A best-effort wake-up carrying only the commit number, with one slot.
     pub fn subscribe_commit_ids(&self) -> Result<Receiver<TxId>> {
-        let open = self.opened()?;
-        let bytes = (size_of::<TxId>() + 64 + 128) as u64;
-        let held = open.quota.lease(bytes, "commit subscription")?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        locked(&open.subscribers).0.push((Sent::Scoped(tx), held));
-        Ok(rx)
+        self.subscription(1, Sent::Scoped)
     }
 }

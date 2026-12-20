@@ -656,28 +656,35 @@ uses to find rows because a slow update stalls concurrent writers.
 Its writes and the sink's position commit together: a delivery is done exactly when its effects
 are saved, and a crash before that runs it again. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
-stays, nothing of the attempt is saved, and `SHOW SINKS` shows `function failed` as the sink's
-last failure, without the SQL or the row. The failed event is tried in a later cycle and holds
-up later events for that sink. `ALTER SINK name SKIP EVENT 'commit.index'` ends the failed
-deliveries still owed for that event, or only the named route with `ROUTE route`, and counts
-them as missed. If no matching failed delivery is owed, the statement returns
-`SinkDeliveryNotOwed`. Skipping requires an admin, runs alone and saves no event.
+stands and the function's writes roll back. `SHOW SINKS` reports `function failed` without the
+SQL or the row. A failed delivery still owed holds up later events for that sink until a retry
+succeeds or the delivery ends.
+
+`ALTER SINK name SKIP EVENT 'commit.index'` ends the failed deliveries still owed for that
+event, or only the named route with `ROUTE route`, and counts them as missed. It returns
+`SinkNotDeclared` for an unknown sink and `SinkDeliveryNotOwed` for a declared sink with no
+matching failed delivery. Skipping requires an admin, runs alone and saves no event.
+
 With `MAX_ATTEMPTS n`, the nth failed try ends the delivery as missed for either kind of
-sink. Omit the setting for no attempt limit. An engine failure, missing Rust code or a memory refusal
-is returned from the cycle instead, with nothing saved: a store opened without code refuses a
-delivery whose function writes a table with a Rust trigger with `CallbackMissing`, before any
-event is deleted for room, and the delivery stays owed. `connect_sink` on a function sink is
-refused with `SinkIsSqlFunction`. A function a sink runs is not dropped (`function 'f' is run
-by sink 's'; drop or replace the sink first`) until the sink is dropped or runs another
-function, and a function sink cannot change into a callback sink,
-or back, while deliveries wait for it, and `CREATE OR REPLACE FUNCTION` that would read a row its
-routes or triggers do not supply is refused before any event is deleted for room. The maintenance
-report counts confirmed deliveries of both kinds: a host answer counts once it is saved against
-its delivery, and not when the event was erased while the code ran. An answer is saved even when
-the cycle then stops on an error, so the code is not called again for it. The shell registers no
-host callbacks. `DROP SINK` runs only as a statement of its own: inside a transaction or a
-trigger's save it is refused with `RequiresStandaloneExecution`, as `PURGE` is, and inside a
-sink's code with `CallbackReentry`. It waits for a delivery pass under way, removes the sink's
+sink. Omit the setting for no attempt limit. An engine failure, missing Rust code or a
+memory refusal ends the cycle with an error and saves nothing for that attempt. For example,
+if a function writes a table whose Rust trigger has no code, the cycle returns
+`CallbackMissing` before deleting any event for room. The delivery stays owed.
+
+`connect_sink` on a function sink returns `SinkIsSqlFunction`. A function a sink runs
+cannot be dropped (`function 'f' is run by sink 's'; drop or replace the sink first`) until
+the sink is dropped or runs another function. If a replacement function would read a row
+its routes or triggers do not supply, `CREATE OR REPLACE FUNCTION` refuses the change before
+deleting any event for room.
+
+The maintenance report counts confirmed deliveries of both kinds. A host answer counts once
+it is saved against its delivery. If the event was erased while the code ran, the answer
+does not count. An answer is saved even when the cycle then stops on an error, so the code
+is not called again for it. The shell registers no host callbacks.
+
+`DROP SINK` runs only as a statement of its own. Like `PURGE`, it returns
+`RequiresStandaloneExecution` inside a transaction or a trigger's save and `CallbackReentry`
+inside a sink's code. It waits for a delivery pass under way, removes the sink's
 place and pending deliveries in its own commit, and disconnects its code, so its function may
 then be dropped, and a sink declared again under the name starts at the next event saved for it
 with no attempts or failure left over. A `seek_sink` that waits behind the drop is then refused
@@ -706,10 +713,11 @@ A write that feeds a sink with `MAX_WAITING_BYTES` enforces that sink's limit ev
 has room. The default `'drop-oldest'` policy discards the sink's oldest owed deliveries until
 they fit, recording the gap while keeping the events for other sinks. `'refuse-writes'` requires
 a byte limit and refuses a write that would exceed it with `SinkBacklogFull`; purge notices
-can still be saved. `CREATE OR REPLACE SINK` keeps the sink's place. A replacement waiting
-limit takes effect on the next write that feeds it, and a replacement attempt limit takes
-effect on the next failed try. `MAX_ATTEMPTS` must be positive. Setting changes require an
-admin and save a `setting.set` event.
+can still be saved. `CREATE OR REPLACE SINK` keeps the sink's place and refuses a switch
+between a callback and a SQL function while deliveries are waiting. A new waiting limit
+takes effect on the next write that feeds the sink, and a new attempt limit on the next
+failed try. `MAX_ATTEMPTS` must be positive. Setting changes require an admin and save a
+`setting.set` event.
 
 `seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
 events from that one on, and `seek_sink(name, None)` from the oldest kept; a place before the
@@ -722,10 +730,11 @@ owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero wit
 `blocked_on_event`, the oldest failed event still owed or NULL, `waiting_bytes`, the size of
 the deliveries still owed, and the declared `max_waiting_bytes`, `max_attempts` and
 `overflow_policy`. Rust exposes these on `SinkDecl`, with `SinkOverflowPolicy::DropOldest`
-or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitted. `missed_deliveries` counts deliveries
-lost to retention, a sink's byte limit, the cascade limit, a skip, the last allowed try or a
-row the function needed that is gone. `CREATE EVENT TYPE` reserves `commit` and names beginning
-`setting.`, `schema.`, `row.`, `schedule.` and `access.`; these return `SchemaInvalid`.
+or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitted.
+`missed_deliveries` counts deliveries lost to retention, a sink's byte limit, the cascade
+limit, a skip, the last allowed try or the loss of a row the function needed.
+`CREATE EVENT TYPE` returns `SchemaInvalid` for the reserved name `commit` and names beginning
+with `setting.`, `schema.`, `row.`, `schedule.` or `access.`.
 <!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
 
 
@@ -744,22 +753,22 @@ Declare `CREATE TRIGGER name ON table WHEN INSERT` (or `UPDATE` or `DELETE`) and
 when the store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The code receives
 `(&InSave, &TriggerContext)`, whose `operation` is the change and whose `values` are the row by
 column: as the statement left it, or as the DELETE found it. A row inserted and deleted in one
-transaction fires no DELETE trigger, and `PURGE` fires none. The code writes through `InSave::execute` inside the firing transaction,
-with the writing handle's permissions. It runs before final constraint validation, may supply
-referenced parents, and cascades up to `CASCADE_DEPTH_LIMIT`, which defaults to 16. An error,
-panic or deeper trigger firing refuses the complete commit. The same setting bounds a separate
-chain when a sink's commit feeds another sink. A delivery at the limit ends with
-`cascade limit` and the sink continues with later events. A deeper write by sink code returns
-`SinkCascadeDepthExceeded`. A limit of zero permits no trigger or reaction.
+transaction fires no DELETE trigger, and `PURGE` fires none. The code uses `InSave::execute`
+to write inside the firing transaction with the writing handle's permissions. It runs before
+final constraint validation, may supply referenced parents, and cascades up to
+`CASCADE_DEPTH_LIMIT`, which defaults to 16. An error, panic or deeper trigger firing
+refuses the complete commit. The same setting bounds a separate chain when a sink's commit
+feeds another sink. A delivery at the limit ends with `cascade limit` and the sink continues
+with later events. A deeper write by sink code returns `SinkCascadeDepthExceeded`. A limit
+of zero permits no trigger or reaction.
 The engine records the event a reaction answered and its depth in `Commit::cause()` as a
 `contextdb::event::CommitCause`. An open of a store with a trigger whose code
 it was not given is refused with `CallbackMissing`, and so is a `CREATE TRIGGER` whose code was
 not given. Failure kinds are `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed` for a panic,
 or the error the code returned. `InSave` permits SQL only, is neither `Send` nor `Sync`, and
 lives only for the call; `SET MEMORY_LIMIT` and control calls are refused.
-`declared_events()?.triggers` lists the declarations. The separate trigger firing history and
-its Rust methods were removed. Trigger code prepares database rows;
-external notifications must wait for durable commit.
+`declared_events()?.triggers` lists the declarations. Trigger code prepares database rows.
+External notifications must wait for durable commit.
 <!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it -->
 
 A trigger may instead run a function: one `SELECT`, `INSERT`, `UPDATE` or `DELETE` kept under a
