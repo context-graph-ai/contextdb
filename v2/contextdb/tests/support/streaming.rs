@@ -1,4 +1,4 @@
-//! The section-11 operations, each through the same allocation/failure/copy driver.
+//! Streaming operations, each through the same allocation/failure/copy driver.
 use super::*;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -205,7 +205,7 @@ fn worker(role: support::Role) {
     let limit = options.memory_limit;
     let raise = warm_cache && matches!(limit, contextdb::MemoryLimit::Bytes(b) if b > 32 << 20);
     if raise {
-        options.memory_limit = contextdb::MemoryLimit::Default; // no option: an 8 MiB cache (M4)
+        options.memory_limit = contextdb::MemoryLimit::Default; // default limit: 8 MiB read cache
     }
     let db = support::open_with(&role.folder, options).unwrap();
     if warm_cache {
@@ -435,7 +435,7 @@ fn run_case(test: &str, case: usize, part: u64, parts: u64) {
     );
 }
 
-/// M7: a bulk UPDATE outside a transaction is written through as it matches, as a DELETE is,
+/// A bulk UPDATE outside a transaction is written through as it matches, as a DELETE is,
 /// under a writer limit below its rows. Each row it changed fires its trigger and its route
 /// once, with its new values: the trigger as the statement left the row, whatever a callback
 /// did to it first. An assignment reads a membership kept on disk; a vector it sets is found;

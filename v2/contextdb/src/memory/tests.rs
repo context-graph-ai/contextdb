@@ -80,7 +80,7 @@ fn a_lower_limit_holds_leases_while_it_commits_and_shows_the_limit_in_force() {
     drop(held);
 }
 
-// M4: the default limit is a quarter of what the process may use, never below the door's floor,
+// The default limit is a quarter of what the process may use, never below the door's floor,
 // and 2 GiB where that is unknown; a process allowed 32 MiB gets the floor, not 8 MiB. The floor
 // of a 9 GiB file is 1,536 KiB above an empty one's, and a process allowed 32 MiB gets that.
 #[test]
