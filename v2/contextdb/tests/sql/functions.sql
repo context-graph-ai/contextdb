@@ -228,7 +228,7 @@ CREATE TABLE lookup_values (id UUID PRIMARY KEY, value INTEGER, seen BOOLEAN);
 INSERT INTO lookup_values VALUES ('00000000-0000-0000-0000-000000000002', 5, FALSE);
 CREATE TABLE edges (source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL);
 INSERT INTO edges VALUES ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'LOOKUP');
-CREATE FUNCTION mark_lookup AS 'UPDATE lookup_values SET seen = TRUE
+CREATE FUNCTION mark_lookup AS 'UPDATE lookup_values SET seen = COALESCE((SELECT TRUE), 0) = TRUE
   WHERE value IN (SELECT graph_value FROM GRAPH_TABLE(
     edges MATCH (a)-[]->(n) COLUMNS (n.value AS graph_value)))
     AND value IN (SELECT value FROM lookup_values)';

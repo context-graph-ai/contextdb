@@ -182,12 +182,12 @@ impl Kept {
 #[derive(Clone, Copy)]
 pub(crate) struct Bindings<'a> {
     pub(super) params: &'a HashMap<String, Value>,
-    subqueries: Option<&'a [Subquery]>,
+    subqueries: &'a [Subquery],
 }
 
 impl<'a> Bindings<'a> {
     pub(super) fn prepared(self, query: &Select) -> Option<&'a Subquery> {
-        self.subqueries?.iter().find(|entry| entry.at == query.at.0)
+        self.subqueries.iter().find(|entry| entry.at == query.at.0)
     }
 }
 
@@ -195,7 +195,7 @@ impl<'a> From<&'a HashMap<String, Value>> for Bindings<'a> {
     fn from(params: &'a HashMap<String, Value>) -> Self {
         Self {
             params,
-            subqueries: None,
+            subqueries: &[],
         }
     }
 }
@@ -204,7 +204,7 @@ impl<'a> From<&EvalContext<'a>> for Bindings<'a> {
     fn from(ctx: &EvalContext<'a>) -> Self {
         Self {
             params: ctx.params,
-            subqueries: Some(ctx.subqueries),
+            subqueries: ctx.subqueries,
         }
     }
 }
@@ -718,15 +718,7 @@ pub(crate) fn reads<'a>(
     bindings: impl Into<Bindings<'a>>,
     read: &mut [bool],
 ) -> Result<()> {
-    let bindings = bindings.into();
-    // Write callers that only pass parameters already bound expressions with subqueries in `written`.
-    if bindings.subqueries.is_some()
-        || !holds(expr, |expr| {
-            matches!(expr, Expr::Subquery(_) | Expr::InSubquery { .. })
-        })
-    {
-        bind(expr, scope, bindings)?;
-    }
+    bind(expr, scope, bindings.into())?;
     mark(expr, scope, read);
     Ok(())
 }

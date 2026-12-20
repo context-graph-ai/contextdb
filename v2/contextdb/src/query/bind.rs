@@ -4,8 +4,23 @@
 use super::expression::{Bindings, Scalar, Scope, refused, scalar, unbound};
 use crate::sql::ast::{BinOp, UnaryOp};
 use crate::sql::{Expr, not_supported};
-use crate::types::ColumnType::{Json, Timestamp, Uuid, Vector};
+use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
+
+#[derive(PartialEq)]
+enum Inferred {
+    Deferred,
+    Bound(Option<ColumnType>),
+}
+
+impl Inferred {
+    fn known(self) -> Option<ColumnType> {
+        match self {
+            Self::Deferred => None,
+            Self::Bound(kind) => kind,
+        }
+    }
+}
 
 /// Refuses what no row could answer: a column no table in reach has, a `$name` nothing is bound
 /// to, a function this version does not work out, and a comparison between two types that
@@ -15,11 +30,17 @@ pub(super) fn bind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<()>
 }
 
 /// The type of an expression's value, or `None` where it is not known before a row is read:
-/// NULL, a row value, and arithmetic over either.
+/// NULL, a row value, arithmetic over either, or an unprepared subquery.
 pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Option<ColumnType>> {
+    infer(expr, scope, bindings).map(Inferred::known)
+}
+
+fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
+    use Inferred::{Bound, Deferred};
     let params = bindings.params;
+    let infer = |expr: &Expr| infer(expr, scope, bindings);
     let kind = |expr: &Expr| kind(expr, scope, bindings);
-    let gives = |query| bindings.prepared(query).and_then(|entry| entry.column_type);
+    let gives = |query| bindings.prepared(query).map(|entry| entry.column_type);
     // The types of one side of IN: those of a row value, or the one type of anything else.
     let side = |expr: &Expr| expr.sides().iter().map(kind).collect::<Result<Vec<_>>>();
     let constant = |expr: &Expr| match expr {
@@ -67,7 +88,7 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
             false => Ok(()),
         }
     };
-    Ok(match expr {
+    Ok(Bound(match expr {
         Expr::Column(column) => Some(scope.one(column)?.1),
         Expr::Raise { .. } => None,
         Expr::Parameter(name) if scope.open.contains(name) => None,
@@ -75,8 +96,8 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
         Expr::Literal(_) | Expr::Parameter(_) => match constant(expr).unwrap_or(Value::Null) {
             Value::Null => None,
             Value::Bool(_) => Some(ColumnType::Boolean),
-            Value::Int64(_) => Some(ColumnType::Integer),
-            Value::Float64(_) => Some(ColumnType::Real),
+            Value::Int64(_) => Some(Integer),
+            Value::Float64(_) => Some(Real),
             Value::Text(_) => Some(ColumnType::Text),
             Value::Uuid(_) => Some(ColumnType::Uuid),
             Value::Timestamp(_) => Some(ColumnType::Timestamp),
@@ -101,9 +122,9 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
             }
             Some(ColumnType::Boolean)
         }
-        Expr::UnaryOp { op, operand } => match (op, kind(operand)?) {
+        Expr::UnaryOp { op, operand } => match (op, infer(operand)?) {
             (UnaryOp::Not, _) => Some(ColumnType::Boolean),
-            (UnaryOp::Neg, operand) => operand,
+            (UnaryOp::Neg, operand) => return Ok(operand),
         },
         Expr::IsNull { expr, .. } => {
             kind(expr)?;
@@ -111,17 +132,18 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
         }
         Expr::FunctionCall { name, args } => {
             let scalar = scalar(name).ok_or_else(|| refused(name))?;
-            let args = args.iter().map(kind).collect::<Result<Vec<_>>>()?;
+            let args = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
             match scalar {
-                Scalar::Arithmetic(_) if args.contains(&Some(ColumnType::Real)) => {
-                    Some(ColumnType::Real)
-                }
-                Scalar::Arithmetic(_) => {
-                    let whole = args.iter().all(|arg| *arg == Some(ColumnType::Integer));
-                    whole.then_some(ColumnType::Integer)
-                }
                 Scalar::Now => Some(ColumnType::Timestamp),
-                Scalar::Coalesce => (args.into_iter().flatten())
+                _ if args.contains(&Deferred) => return Ok(Deferred),
+                Scalar::Arithmetic(_) if args.contains(&Bound(Some(Real))) => Some(Real),
+                Scalar::Arithmetic(_) => {
+                    let whole = args.iter().all(|arg| *arg == Bound(Some(Integer)));
+                    whole.then_some(Integer)
+                }
+                Scalar::Coalesce => args
+                    .into_iter()
+                    .filter_map(Inferred::known)
                     .reduce(|kind, next| super::union::meet(kind, next).unwrap_or(kind)),
             }
         }
@@ -145,7 +167,7 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
             for side in [left, right] {
                 comparable(read(side, Some(Vector(0)), side)?, Some(Vector(0)))?;
             }
-            Some(ColumnType::Real)
+            Some(Real)
         }
         Expr::Like { expr, pattern, .. } => {
             comparable(kind(expr)?, Some(ColumnType::Text))?;
@@ -175,9 +197,9 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
             })
         }
         // What a subquery gives is known once its own statement is bound.
-        Expr::Subquery(query) => gives(query),
+        Expr::Subquery(query) => return Ok(gives(query).map_or(Deferred, Bound)),
         Expr::InSubquery { expr, query, .. } => {
-            let gives = gives(query);
+            let gives = gives(query).flatten();
             comparable(read(expr, gives, expr)?, gives)?;
             Some(ColumnType::Boolean)
         }
@@ -191,9 +213,9 @@ pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Opt
             {
                 kind(expr)?;
             }
-            Some(ColumnType::Integer)
+            Some(Integer)
         }
-    })
+    }))
 }
 
 /// Whether values of the two types compare: the same type, or an INTEGER and a REAL. Only quoted
