@@ -125,19 +125,13 @@ fn an_export_copies_the_saved_events_and_their_counts_and_saves_none_in_its_sour
 /// freed.
 fn full(name: &str) -> (PathBuf, Database) {
     let folder = support::folder(name);
-    let db = support::open(&folder);
-    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
-    support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
-    support::run(&db, "INSERT INTO t VALUES (1, 0)");
-    db.set_disk_limit(support::data_file(&folder)).unwrap();
-    for id in 0.. {
-        let row = params! { "id" => id, "body" => support::letters(id, 3000) };
-        match db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
-            Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
-            Err(Error::DiskLimitExceeded { .. }) => break,
-            Err(other) => panic!("a fill row failed for another reason: {other:?}"),
-        }
-    }
+    let db = support::filled(
+        &folder,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (1, 0)",
+        ],
+    );
     (folder, db)
 }
 
@@ -160,32 +154,7 @@ fn a_transaction_whose_drop_another_write_overtook_is_refused_at_its_disk_limit_
     ] {
         support::run(&db, sql);
     }
-    let dropping = db.transaction().unwrap();
-    support::run(&dropping, "DROP EVENT TYPE made");
-    support::run(&db, "CREATE ROUTE b EVENT made TO out");
-    db.set_disk_limit(support::data_file(&folder)).unwrap();
-    for id in 0.. {
-        match db.execute("INSERT INTO fill VALUES ($id, $body)", &fill_row(id)) {
-            Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
-            Err(Error::DiskLimitExceeded { .. }) => break,
-            Err(other) => panic!("a fill row failed for another reason: {other:?}"),
-        }
-    }
-    let saved = support::saved_events(&db);
-    let refused = dropping.commit().map(drop);
-    assert!(
-        matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
-        "{refused:?}"
-    );
-    assert_eq!(
-        support::saved_events(&db),
-        saved,
-        "the refusal deleted nothing"
-    );
-    let status = db.event_bus_status().unwrap();
-    let route = status.routes.iter().find(|route| route.name == "b");
-    let route = route.expect("route b stays");
-    assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+    support::overtaken_drop(&db, || support::fill_to_limit(&db, &folder));
     support::close(db);
 }
 
@@ -204,15 +173,7 @@ fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
         "INSERT INTO fill VALUES {}",
         rows.collect::<Vec<_>>().join(", ")
     );
-    let refused = db.execute(&sql, &params! {});
-    assert!(
-        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
-        "{refused:?}"
-    );
-    assert!(
-        support::saved_events(&db).is_empty(),
-        "every saved event was deleted"
-    );
+    support::assert_log_exhausted(&db, support::refusal(&db, &sql));
     support::close(db);
     let (past, bytes) = support::raw::saved_event_numbers(&folder);
     assert_eq!(bytes, 0, "nothing counted");
@@ -222,11 +183,7 @@ fn a_write_refused_for_room_leaves_the_oldest_events_it_gave_way_given_way() {
     let limit = support::data_file(&folder);
     db.set_disk_limit(limit + (1 << 20)).unwrap();
     let body = params! { "body" => support::letters(1, 300_000) };
-    db.execute(
-        "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)",
-        &params! {},
-    )
-    .unwrap();
+    support::run(&db, "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)");
     db.execute("INSERT INTO big VALUES (1, $body)", &body)
         .unwrap();
     assert!(support::data_file(&folder) > limit);
@@ -255,17 +212,12 @@ fn a_write_at_its_disk_limit_meets_a_count_of_event_bytes_below_the_events_as_da
     support::close(db);
     support::raw::remove_events_and_update_retention_metadata(&folder, &[], (None, Some(10)));
     let db = support::open(&folder);
-    for id in 0..1024 {
-        let row = params! { "id" => id, "body" => support::letters(id, 3000) };
-        match db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
-            Ok(_) => {}
-            Err(Error::StoreCorrupted { reason, .. }) if reason.contains("event") => {
-                return support::close(db);
-            }
-            Err(other) => panic!("row {id} was refused for another reason: {other:?}"),
-        }
-    }
-    panic!("no write at the limit retired an event");
+    let refused = support::fill_until_refused(&db, "fill", 3000, 1024);
+    assert!(
+        matches!(&refused,Error::StoreCorrupted{reason,..} if reason.contains("event")),
+        "{refused:?}"
+    );
+    support::close(db);
 }
 
 #[test]
@@ -327,10 +279,7 @@ fn assert_large_transaction_refused(db: &Database) {
             .unwrap();
     }
     let refused = tx.commit();
-    assert!(
-        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
-        "{refused:?}"
-    );
+    support::assert_disk_refusal(refused);
 }
 
 /// How many saved events are left after 1,200 page-sized writes to `db` at its disk limit.
@@ -448,8 +397,7 @@ fn at_the_smallest_memory_a_setting_commits_after_a_200_kib_event() {
     );
     support::run(&db, &sql);
     support::close(db);
-    let smallest = support::opening::opening_charge(&folder, None) + support::limit_commit_bytes();
-    let db = support::open_limited(&folder, smallest);
+    let db = crate::smallest_writer(&folder);
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 2 HOURS");
     let shown = support::rows(&db, "SHOW STORAGE_COMPACTION");
     let interval = vec![
@@ -525,6 +473,13 @@ mod at_the_cap {
         support::run(&db, "CREATE INDEX hn ON h (n)");
         (folder, db)
     }
+    fn exceed_cap(db: &Database) {
+        let tx = db.transaction().unwrap();
+        for i in 0..2200 {
+            support::run(&tx, &schema_statement(i, 32 << 10));
+        }
+        tx.commit().unwrap();
+    }
     /// A store whose saved events are 2,200 records of 32 KiB, about 70 MiB, saved by one
     /// transaction whose own events its commit keeps: some 190 records, more than a batch of 64
     /// (RETIRE_BATCH_KEYS), past the cap. Its disk limit is `limit`; answers where each of its
@@ -532,11 +487,7 @@ mod at_the_cap {
     fn backlog(name: &str, limit: DiskLimit) -> (PathBuf, Vec<contextdb::event::EventId>) {
         let (folder, db) = begun(name);
         db.set_disk_limit(limit).unwrap();
-        let tx = db.transaction().unwrap();
-        for i in 0..2200 {
-            support::run(&tx, &schema_statement(i, 32 << 10));
-        }
-        tx.commit().unwrap();
+        exceed_cap(&db);
         support::close(db);
         let saved = support::raw::saved_event_ids(&folder);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
@@ -560,29 +511,7 @@ mod at_the_cap {
         ] {
             support::run(&db, sql);
         }
-        let dropping = db.transaction().unwrap();
-        support::run(&dropping, "DROP EVENT TYPE made");
-        support::run(&db, "CREATE ROUTE b EVENT made TO out");
-        let past_cap = db.transaction().unwrap();
-        for i in 0..2200 {
-            support::run(&past_cap, &schema_statement(i, 32 << 10));
-        }
-        past_cap.commit().unwrap();
-        let saved = support::saved_events(&db);
-        let refused = dropping.commit().map(drop);
-        assert!(
-            matches!(&refused, Err(contextdb::Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
-            "{refused:?}"
-        );
-        assert_eq!(
-            support::saved_events(&db),
-            saved,
-            "the refusal deleted nothing"
-        );
-        let status = db.event_bus_status().unwrap();
-        let route = status.routes.iter().find(|route| route.name == "b");
-        let route = route.expect("route b stays");
-        assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+        support::overtaken_drop(&db, || exceed_cap(&db));
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(bytes > CAP, "the log is still past the cap: {bytes}");
@@ -594,9 +523,7 @@ mod at_the_cap {
         // batches as it takes, until the events kept fit under the 64 MiB cap. This holds even
         // at the smallest memory a writer is promised.
         let (folder, _) = backlog("cap-smallest-memory-limit", DiskLimit::Bytes(1 << 30));
-        let smallest =
-            support::opening::opening_charge(&folder, None) + support::limit_commit_bytes();
-        let db = support::open_limited(&folder, smallest);
+        let db = crate::smallest_writer(&folder);
         db.set_disk_limit(DiskLimit::Bytes(2 << 30)).unwrap();
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
@@ -697,9 +624,7 @@ mod at_the_cap {
         let saved = support::saved_events(&db);
         let own = saved[saved.len() - 2];
         support::close(db);
-        let smallest =
-            support::opening::opening_charge(&folder, None) + support::limit_commit_bytes();
-        let db = support::open_limited(&folder, smallest);
+        let db = crate::smallest_writer(&folder);
         support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 2 HOURS");
         db.verify().expect("sound");
         support::close(db);
@@ -714,6 +639,22 @@ mod at_the_cap {
         );
     }
 
+    fn change_limit_in_child(new: DiskLimit, action: &str, done: &str) -> bool {
+        let Some(role) = support::role() else {
+            return false;
+        };
+        let (storage, calls) = support::faulting_before_call(role.number("stop_at"), true, false);
+        let mut options = DatabaseOpenOptions::default();
+        options.storage = Some(storage);
+        let db = opened(&role.folder, options);
+        support::say(format!("{action} {}", calls.load(Ordering::SeqCst)));
+        db.set_disk_limit(new).unwrap();
+        support::say(format!("{done} 1"));
+        support::close(db);
+        support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
+        true
+    }
+
     #[test]
     fn a_kill_in_a_disk_limit_raise_past_the_cap_leaves_the_counts_whole_and_the_next_write_ends_it()
      {
@@ -724,17 +665,7 @@ mod at_the_cap {
         // either way, and the next write brings the log inside its cap.
         let test = "at_the_cap::a_kill_in_a_disk_limit_raise_past_the_cap_leaves_the_counts_whole_and_the_next_write_ends_it";
         let (old, new) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(2 << 30));
-        if let Some(role) = support::role() {
-            let (storage, calls) =
-                support::faulting_before_call(role.number("stop_at"), true, false);
-            let mut options = DatabaseOpenOptions::default();
-            options.storage = Some(storage);
-            let db = opened(&role.folder, options);
-            support::say(format!("raising {}", calls.load(Ordering::SeqCst)));
-            db.set_disk_limit(new).unwrap();
-            support::say("raised 1");
-            support::close(db);
-            support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
+        if change_limit_in_child(new, "raising", "raised") {
             return;
         }
         let (source, own) = backlog("cap-raise-source", old);
@@ -894,17 +825,7 @@ mod at_the_cap {
         // a raise saves its limit first.
         let test = "at_the_cap::a_kill_in_a_lowering_owed_more_than_one_batch_never_leaves_the_lower_limit_over_the_cap";
         let (old, new) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(512 << 20));
-        if let Some(role) = support::role() {
-            let (storage, calls) =
-                support::faulting_before_call(role.number("stop_at"), true, false);
-            let mut options = DatabaseOpenOptions::default();
-            options.storage = Some(storage);
-            let db = opened(&role.folder, options);
-            support::say(format!("lowering {}", calls.load(Ordering::SeqCst)));
-            db.set_disk_limit(new).unwrap();
-            support::say("lowered 1");
-            support::close(db);
-            support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
+        if change_limit_in_child(new, "lowering", "lowered") {
             return;
         }
         let (source, _) = backlog("cap-lower-source", old);
@@ -949,21 +870,6 @@ mod at_the_cap {
         );
     }
 
-    /// Holds the first commit it is told of once armed: the commit's thread waits at the barrier
-    /// until the test has done its work and meets it there again.
-    struct Paused {
-        armed: std::sync::atomic::AtomicBool,
-        meet: std::sync::Barrier,
-    }
-    impl contextdb::DatabasePlugin for Paused {
-        fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                self.meet.wait();
-                self.meet.wait();
-            }
-        }
-    }
-
     #[test]
     fn a_commit_made_while_a_raise_tells_its_plugin_keeps_its_events_through_the_raises_giving_way()
     {
@@ -971,12 +877,7 @@ mod at_the_cap {
         // never those of a commit another thread makes meanwhile, even one whose own event is
         // past the cap: a commit's own events are never deleted to make its room.
         let (folder, _) = backlog("cap-raise-and-another-commit", DiskLimit::Bytes(1 << 30));
-        let paused = std::sync::Arc::new(Paused {
-            armed: std::sync::atomic::AtomicBool::new(false),
-            meet: std::sync::Barrier::new(2),
-        });
-        let mut options = DatabaseOpenOptions::default();
-        options.plugin = Some(paused.clone());
+        let (paused, options) = support::paused_commit();
         let db = opened(&folder, options);
         paused.armed.store(true, Ordering::SeqCst);
         let (first, last) = std::thread::scope(|scope| {
@@ -1008,4 +909,9 @@ mod at_the_cap {
         db.verify().expect("sound");
         support::close(db);
     }
+}
+
+fn smallest_writer(folder: &Path) -> Database {
+    let limit = support::opening::opening_charge(folder, None) + support::limit_commit_bytes();
+    support::open_limited(folder, limit)
 }

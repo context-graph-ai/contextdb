@@ -47,3 +47,11 @@ impl StorageBackend for Unsynced {
         Ok(())
     }
 }
+
+pub fn open(folder: &Path) -> Database {
+    open_with(folder, DatabaseOpenOptions::default()).expect("open for writing")
+}
+pub fn reopen(db: Database, folder: &Path) -> Database {
+    crate::support::close(db);
+    open(folder)
+}

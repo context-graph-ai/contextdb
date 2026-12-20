@@ -10,13 +10,6 @@ use contextdb::event::EventId;
 use contextdb::{Database, Error, SinkConnection, SinkEvent, Value, params};
 use support::*;
 
-/// The row of `SHOW SINKS` for `sink`.
-fn sink_row(db: &Database, sink: &str) -> Shown {
-    let rows = shown(db, "SHOW SINKS");
-    let named = rows.into_iter().find(|row| row["name"] == text(sink));
-    named.unwrap_or_else(|| panic!("SHOW SINKS lists {sink}"))
-}
-
 /// The `SHOW EVENTS` rows of the row events, newest first.
 fn row_events(db: &Database) -> Vec<Shown> {
     let saved = shown(db, "SHOW EVENTS LIMIT 1000000");
@@ -90,14 +83,11 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!((report.delivered, report.deferred), (Some(3), Some(3)));
     assert_eq!(row_ids(&early), [1, 2, 3]);
-    let delivered: Vec<_> = early.lock().unwrap().iter().map(|e| e.event_id).collect();
-    assert!(
-        early
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|event| event.route == "to_early")
-    );
+    let delivered: Vec<_> = {
+        let events = early.lock().unwrap();
+        assert!(events.iter().all(|e| e.route == "to_early"));
+        events.iter().map(|e| e.event_id).collect()
+    };
     // Each sink has its own place in the one log: the late one still waits for all three.
     let (done, waits) = (sink_row(&db, "early"), sink_row(&db, "late"));
     assert_eq!(
@@ -118,11 +108,14 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     db.seek_sink("early", Some(delivered[1])).unwrap();
     assert_eq!(sink_row(&db, "early")["waiting"], Value::Int64(2));
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    let again: Vec<_> = early.lock().unwrap()[3..]
-        .iter()
-        .map(|e| e.event_id)
-        .collect();
-    assert_eq!(again, delivered[1..]);
+    let again = early.lock().unwrap();
+    assert!(
+        again[3..]
+            .iter()
+            .map(|e| e.event_id)
+            .eq(delivered[1..].iter().copied())
+    );
+    drop(again);
     assert_eq!(sink_row(&db, "late")["waiting"], Value::Int64(3));
     let RecordingSink {
         events: late,
@@ -137,7 +130,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         "{missing:?}"
     );
     let newest = saved_range(&db).newest;
-    let past: EventId = format!("{}.0", newest.commit().get() + 1).parse().unwrap();
+    let past = event_id(newest.commit().get() + 1, 0);
     match db.seek_sink("early", Some(past)) {
         Err(Error::EventNotSaved {
             requested,
@@ -152,8 +145,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     // a seek before the oldest event left is refused with HistoryTrimmed.
     connection.disconnect();
     assert_eq!(row_ids(&late), [1, 2, 3]);
-    db.execute("INSERT INTO notes VALUES (4, 'n')", &params! {})
-        .unwrap();
+    run(&db, "INSERT INTO notes VALUES (4, 'n')");
     db.set_disk_limit(data_file(&path)).unwrap();
     for id in 0..1024 {
         let row = params! { "id" => id, "body" => letters(id, 3000) };
@@ -241,10 +233,7 @@ fn purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_
     let [third, _, purged] = saved.as_slice() else {
         panic!("three saved row events, not {}", saved.len())
     };
-    let place = |event: &Shown| match (&event["commit"], &event["index"]) {
-        (Value::Int64(commit), Value::Int64(index)) => event_id(*commit as u64, *index as u64),
-        other => panic!("SHOW EVENTS places an event: {other:?}"),
-    };
+    let place = |event: &Shown| listed_event_id(&[event["commit"].clone(), event["index"].clone()]);
     let (third, purged) = (place(third), place(purged));
     let commits = listed(&db, "commit");
     run(&db, "PURGE FROM queued WHERE id = 1");
@@ -428,29 +417,11 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     let kept = connect(&db, "out");
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(report.delivered, Some(1));
-    let routes: Vec<_> = kept
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|e| e.route.clone())
-        .collect();
-    assert_eq!(routes, ["z"]);
+    let events = kept.events.lock().unwrap();
+    assert!(events.iter().map(|e| e.route.as_str()).eq(["z"]));
+    drop(events);
     drop(kept);
     close(db);
-}
-
-/// Text that does not shrink when packed, `bytes` long.
-fn noise(bytes: usize) -> String {
-    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-    (0..bytes)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            char::from(b'a' + (seed % 26) as u8)
-        })
-        .collect()
 }
 
 /// A SQL function is handed only the saved values it reads. Under a limit that holds a large
@@ -460,7 +431,7 @@ fn noise(bytes: usize) -> String {
 #[test]
 fn a_function_sink_decodes_only_the_values_it_reads() {
     const LIMIT: usize = 24 << 20;
-    let body = noise(9 << 20);
+    let body = letters(1, 9 << 20);
     let folder = folder("function-sink-memory");
     let db = open(&folder);
     for sql in [
@@ -541,15 +512,7 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
     ] {
         run(&db, sql);
     }
-    db.set_disk_limit(data_file(&folder)).unwrap();
-    for id in 0.. {
-        let row = params! { "id" => id, "body" => letters(id, 3000) };
-        match db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
-            Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
-            Err(Error::DiskLimitExceeded { .. }) => break,
-            Err(other) => panic!("a fill row failed for another reason: {other:?}"),
-        }
-    }
+    fill_to_limit(&db, &folder);
     run(&db, "INSERT INTO jobs VALUES (1)");
     let saved = saved_events(&db);
     let replaced = refusal(
@@ -693,21 +656,22 @@ fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
     assert!(raw::pending_deliveries(&folder).is_empty());
 }
 
+/// The callback sink used by tests of delivery and concurrent changes to its declaration.
+fn declare_out(db: &Database) {
+    run(db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    run(db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    run(db, "CREATE SINK out TYPE callback");
+}
+
 /// Maintenance run from inside a sink's own code does not report the pass that called the code
 /// as work it must wait for.
 #[test]
 fn maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass() {
     let folder = folder("maintenance-inside-sink");
     let db = open(&folder);
-    for sql in [
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-        "CREATE ROUTE to_out EVENT made TO out",
-        "INSERT INTO t VALUES (1)",
-    ] {
-        run(&db, sql);
-    }
+    declare_out(&db);
+    run(&db, "CREATE ROUTE to_out EVENT made TO out");
+    run(&db, "INSERT INTO t VALUES (1)");
     let handle = Arc::new(Mutex::new(Some(db.clone())));
     let nested = Arc::new(Mutex::new(Vec::new()));
     let (inner, into) = (handle.clone(), nested.clone());
@@ -872,8 +836,7 @@ fn grant(db: &Database, id: i64) {
 fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let folder = folder("disconnected-after-choice");
     let clock = Arc::new(Hooked::default());
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.clock = Some(clock.clone());
+    let options = clock_options(clock.clone());
     // Agent `a` may see rows 1 and 3; row 2 is passed over.
     let db = store_with_grants(&folder, options, &[], &[(1, 1), (2, 2), (3, 1)]);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -912,8 +875,7 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
     // The trigger meets row 1's call holding the turn, then the pass's wait for the turn.
     let (inside, go) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (meet, wait) = (inside.clone(), go.clone());
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.clock = Some(clock.clone());
+    let mut options = clock_options(clock.clone());
     options.trigger("revoking", move |_, _| {
         _ = (meet.wait(), wait.wait());
         Ok(())
@@ -962,8 +924,7 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
 fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
     let folder = folder("replaced-after-choice");
     let clock = Arc::new(Hooked::default());
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.clock = Some(clock.clone());
+    let options = clock_options(clock.clone());
     let db = Arc::new(open_with(&folder, options).expect("open"));
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY)",
@@ -1035,16 +996,10 @@ fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
 fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
     let folder = folder("dropped-sink");
     let db = open(&folder);
-    for sql in [
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-        "CREATE ROUTE a EVENT made TO out",
-        "CREATE ROUTE z EVENT made TO out",
-        "INSERT INTO t VALUES (1), (2)",
-    ] {
-        run(&db, sql);
-    }
+    declare_out(&db);
+    run(&db, "CREATE ROUTE a EVENT made TO out");
+    run(&db, "CREATE ROUTE z EVENT made TO out");
+    run(&db, "INSERT INTO t VALUES (1), (2)");
     // Code that asks for every delivery again leaves the sink owing them, some as pending.
     let calls = Arc::new(Mutex::new(0));
     let refusing = |db: &Database| {
@@ -1114,14 +1069,9 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
         "only what was saved after it was declared again"
     );
     let shown = sink_row(&db, "out");
-    assert_eq!(
-        (
-            &shown["waiting"],
-            &shown["attempts"],
-            &shown["last_failure"]
-        ),
-        (&Value::Int64(0), &Value::Int64(0), &Value::Null)
-    );
+    assert_eq!(shown["waiting"], Value::Int64(0));
+    assert_eq!(shown["attempts"], Value::Int64(0));
+    assert_eq!(shown["last_failure"], Value::Null);
     drop(next);
     close(db);
 }
@@ -1133,16 +1083,10 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
 fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
     let folder = folder("drop-sink-alone");
     let db = Arc::new(open(&folder));
-    for sql in [
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-        "CREATE SINK spare TYPE callback",
-        "CREATE ROUTE to_out EVENT made TO out",
-        "INSERT INTO t VALUES (1)",
-    ] {
-        run(&*db, sql);
-    }
+    declare_out(&db);
+    run(&*db, "CREATE SINK spare TYPE callback");
+    run(&*db, "CREATE ROUTE to_out EVENT made TO out");
+    run(&*db, "INSERT INTO t VALUES (1)");
     let tx = db.transaction().unwrap();
     let refused = refusal(&tx, "DROP SINK spare");
     assert!(
@@ -1181,18 +1125,11 @@ fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
 
 /// A store whose sink `out` is owed two rows by route `a`, opened with `clock`.
 fn store_with_one_sink(folder: &std::path::Path, clock: &Arc<Hooked>) -> Arc<Database> {
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.clock = Some(clock.clone());
+    let options = clock_options(clock.clone());
     let db = Arc::new(open_with(folder, options).expect("open"));
-    for sql in [
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-        "CREATE ROUTE a EVENT made TO out",
-        "INSERT INTO t VALUES (1), (2)",
-    ] {
-        run(&*db, sql);
-    }
+    declare_out(&db);
+    run(&*db, "CREATE ROUTE a EVENT made TO out");
+    run(&*db, "INSERT INTO t VALUES (1), (2)");
     db
 }
 
@@ -1351,35 +1288,8 @@ fn a_dropped_event_type_another_write_routed_since_is_refused_at_commit() {
     let clock = Arc::new(Hooked::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "DROP ROUTE a");
-    let tx = db.transaction().unwrap();
-    tx.execute("DROP EVENT TYPE made", &params! {}).unwrap();
-    run(&*db, "CREATE ROUTE b EVENT made TO out");
-    let refused = tx.commit().map(drop);
-    assert!(
-        matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
-        "{refused:?}"
-    );
-    let status = db.event_bus_status().unwrap();
-    let route = status.routes.iter().find(|route| route.name == "b");
-    let route = route.expect("route b stays");
-    assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+    overtaken_drop(&db, || {});
     close(Arc::into_inner(db).expect("the only handle"));
-}
-
-/// Holds the first commit it is told of once armed: the commit's thread waits at the barrier
-/// until the test has done its work and meets it there again.
-struct PausedHook {
-    armed: std::sync::atomic::AtomicBool,
-    meet: std::sync::Barrier,
-}
-
-impl contextdb::DatabasePlugin for PausedHook {
-    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            self.meet.wait();
-            self.meet.wait();
-        }
-    }
 }
 
 /// A sink declared again while the DROP SINK of its name is still telling its plug-in starts
@@ -1391,23 +1301,12 @@ impl contextdb::DatabasePlugin for PausedHook {
 #[test]
 fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and_clean() {
     let folder = folder("declared-again-during-drop-hook");
-    let paused = Arc::new(PausedHook {
-        armed: std::sync::atomic::AtomicBool::new(false),
-        meet: std::sync::Barrier::new(2),
-    });
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.plugin = Some(paused.clone());
+    let (paused, options) = paused_commit();
     let db = Arc::new(open_with(&folder, options).expect("open"));
-    for sql in [
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-        "CREATE SINK spare TYPE callback",
-        "CREATE ROUTE a EVENT made TO out",
-        "INSERT INTO t VALUES (1)",
-    ] {
-        run(&*db, sql);
-    }
+    declare_out(&db);
+    run(&*db, "CREATE SINK spare TYPE callback");
+    run(&*db, "CREATE ROUTE a EVENT made TO out");
+    run(&*db, "INSERT INTO t VALUES (1)");
     let returned = Arc::new(Mutex::new(None));
     let guard = RunsWhenLetGo {
         db: Arc::downgrade(&db),
@@ -1722,33 +1621,17 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
         ] {
             run(&db, sql);
         }
-        let other = context(2);
-        for first in (0..rows).step_by(1_000) {
-            let values: Vec<String> = (first..first + 1_000)
-                .map(|id| format!("({id}, '{other}')"))
-                .collect();
-            run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
-        }
-        // Code that may see no row of the backlog: one pass passes over every row and saves it
-        // as pending.
-        let narrowed = in_contexts(&db, &[1]);
-        let code = narrowed.connect_sink("out", None, |_| Ok(()));
-        db.run_maintenance_cycle().unwrap();
-        code.expect("connect code narrowed to another Context")
-            .disconnect();
-        drop(narrowed);
+        pending_backlog(&db, rows, 1000);
         run(&db, "DROP ROUTE r_out");
         close(db);
-        assert_eq!(raw::pending_deliveries(&folder).len(), rows as usize);
+        assert_eq!(raw::pending_deliveries(&folder).len(), rows);
         type Removal = fn(&Database) -> contextdb::Result<()>;
         let seek: Removal = |db| db.seek_sink("out", None);
         let drop_sink: Removal = |db| db.execute("DROP SINK out", &params! {}).map(drop);
         for (name, removal) in [("seek", seek), ("drop", drop_sink)] {
             let copy = support::folder("backlog-under-one-limit-copy");
             std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
-            let mut options = contextdb::DatabaseOpenOptions::default();
-            options.memory_limit = contextdb::MemoryLimit::Bytes(limit);
-            let db = open_with(&copy, options).expect("open under the limit");
+            let db = open_limited(&copy, limit as usize);
             let removed = removal(&db);
             close(db);
             let left = raw::pending_deliveries(&copy).len();
@@ -1759,6 +1642,22 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
         }
     }
     seek_at_disk_limit();
+}
+
+/// A reader in another context passes over every row and leaves it pending.
+fn pending_backlog(db: &Database, rows: usize, batch: usize) {
+    let other = context(2);
+    for first in (0..rows).step_by(batch) {
+        let values: Vec<_> = (first..first + batch)
+            .map(|id| format!("({id}, '{other}')"))
+            .collect();
+        run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    }
+    let narrowed = in_contexts(db, &[1]);
+    let code = connect(&narrowed, "out");
+    db.run_maintenance_cycle().unwrap();
+    assert!(code.events.lock().unwrap().is_empty());
+    code.connection.disconnect();
 }
 
 /// A long backlog makes the seek write several parts before commit. At the disk limit,
@@ -1781,14 +1680,7 @@ fn seek_at_disk_limit() {
         .unwrap();
     }
     tx.commit().unwrap();
-    let other = context(2);
-    let values: Vec<String> = (0..8000).map(|id| format!("({id}, '{other}')")).collect();
-    run(&db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
-    let narrowed = in_contexts(&db, &[1]);
-    let code = narrowed.connect_sink("out", None, |_| Ok(())).unwrap();
-    db.run_maintenance_cycle().unwrap();
-    code.disconnect();
-    drop(narrowed);
+    pending_backlog(&db, 8000, 8000);
     close(db);
     let oldest = raw::saved_event_ids(&folder)[0];
     let db = open(&folder);
@@ -1803,10 +1695,7 @@ fn seek_at_disk_limit() {
     }
     assert!(still_saved(&db, oldest));
     let refused = db.seek_sink("out", None);
-    assert!(
-        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
-        "{refused:?}"
-    );
+    support::assert_disk_refusal(refused);
     assert!(!still_saved(&db, oldest));
     db.seek_sink("out", None).expect("retry after making room");
     close(db);

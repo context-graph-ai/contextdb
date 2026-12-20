@@ -1754,12 +1754,11 @@ struct ShownSink {
 
 /// What `SHOW SINKS` says of sink `sink`. A next event that is not an event id fails the test.
 fn shown_sink(db: &Database, sink: &str) -> ShownSink {
-    let shown = support::rows(db, "SHOW SINKS");
-    let row = shown.iter().find(|row| row[0] == support::text(sink));
-    let (waiting, next) = match row.map(|row| (&row[4], &row[3])) {
-        Some((Value::Int64(waiting), next)) => (*waiting, next),
-        other => panic!("SHOW SINKS lists {sink}: {other:?}"),
+    let row = support::sink_row(db, sink);
+    let Value::Int64(waiting) = row["waiting"] else {
+        panic!("expected a waiting count")
     };
+    let next = &row["next_event"];
     let next = match next {
         Value::Null => None,
         Value::Text(next) => Some(next.parse().expect("SHOW SINKS names an event id")),

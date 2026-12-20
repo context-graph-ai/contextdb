@@ -1,11 +1,47 @@
 mod support;
-#[path = "support/workev.rs"]
-mod workev;
 use contextdb::{DatabaseOpenOptions, Error, params};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use support::workev;
 use support::*;
 use workev::open_with;
+fn start_timer(
+    folder: &std::path::Path,
+    options: DatabaseOpenOptions,
+    kind: usize,
+    ddl: &str,
+) -> contextdb::Database {
+    let db = open_with(folder, options).unwrap();
+    run(&db, "CREATE TABLE ticks (id INT PRIMARY KEY, calls INT)");
+    run(&db, "INSERT INTO ticks VALUES (1, 0)");
+    run(&db, "CREATE TABLE unrelated (id INT PRIMARY KEY)");
+    run(&db, "CREATE EVENT TYPE tick WHEN UPDATE ON ticks");
+    run(&db, "CREATE SINK audit TYPE callback");
+    run(&db, "CREATE ROUTE ticks_to_audit EVENT tick TO audit");
+    let narrow = |db: &contextdb::Database| match kind % 3 {
+        0 => in_contexts(db, &[]),
+        1 => with_labels(db, &[]),
+        _ => named(db, agent("a")),
+    };
+    let narrowed = narrow(&db);
+    let denied = refusal(&narrowed, ddl);
+    assert!(matches!(denied, Error::AdminRequired { .. }));
+    drop(narrowed);
+    run(&db, ddl);
+    // The status lists the schedule, and says its code runs it.
+    let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
+    let listed = &status["schedules"][0];
+    assert_eq!(listed["name"], "timer");
+    assert_eq!(listed["state"], "running");
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        int(&db, "SELECT calls FROM ticks"),
+        0,
+        "CREATE SCHEDULE fires nothing"
+    );
+    db
+}
+
 #[test]
 fn a_schedule_runs_its_callback_on_any_handle() {
     for (kind, (policy, within, missed)) in [
@@ -26,11 +62,7 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         let folder = folder(&format!("schedule-{policy}-{missed}"));
         let now = Arc::new(AtomicU64::new(100));
         let refusing = Arc::new(AtomicBool::new(policy == "refused"));
-        let unnamed = || {
-            let mut options = DatabaseOpenOptions::default();
-            options.clock = Some(Arc::new(At(now.clone())));
-            options
-        };
+        let unnamed = || clock_options(Arc::new(At(now.clone())));
         let options = || {
             let (mut options, refusing) = (unnamed(), refusing.clone());
             options.schedule("advance", move |save| {
@@ -45,39 +77,12 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             });
             options
         };
-        let db = open_with(&folder, options()).unwrap();
-        run(&db, "CREATE TABLE ticks (id INT PRIMARY KEY, calls INT)");
-        run(&db, "INSERT INTO ticks VALUES (1, 0)");
-        run(&db, "CREATE TABLE unrelated (id INT PRIMARY KEY)");
-        run(&db, "CREATE EVENT TYPE tick WHEN UPDATE ON ticks");
-        run(&db, "CREATE SINK audit TYPE callback");
-        run(&db, "CREATE ROUTE ticks_to_audit EVENT tick TO audit");
         let suffix = match policy {
             "" | "refused" | "drop-other" | "row-tx" | "purge" => String::new(),
             _ => format!(" MISSED_TICK_POLICY '{policy}'{within}"),
         };
         let ddl = format!("CREATE SCHEDULE timer EVERY '10 seconds' TX (advance){suffix}");
-        let narrow = |db: &contextdb::Database| match kind % 3 {
-            0 => in_contexts(db, &[]),
-            1 => with_labels(db, &[]),
-            _ => named(db, agent("a")),
-        };
-        let narrowed = narrow(&db);
-        let denied = refusal(&narrowed, &ddl);
-        assert!(matches!(denied, Error::AdminRequired { .. }));
-        drop(narrowed);
-        run(&db, &ddl);
-        // The status lists the schedule, and says its code runs it.
-        let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
-        let listed = &status["schedules"][0];
-        assert_eq!(listed["name"], "timer");
-        assert_eq!(listed["state"], "running");
-        db.run_maintenance_cycle().unwrap();
-        assert_eq!(
-            int(&db, "SELECT calls FROM ticks"),
-            0,
-            "CREATE SCHEDULE fires nothing"
-        );
+        let db = start_timer(&folder, options(), kind, &ddl);
         now.store(109, SeqCst);
         if policy == "drop-other" {
             run(&db, "CREATE ROUTE timer EVENT tick TO audit");
@@ -113,27 +118,21 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         close(db);
         now.store(145, SeqCst); // Closed across the ticks at 120, 130 and 140.
         let db = open_with(&folder, options()).unwrap();
-        let (delivered, ids) = (
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(Mutex::new(Vec::new())),
-        );
-        let (seen, rising) = (delivered.clone(), ids.clone());
-        let _connected = db
-            .connect_sink("audit", None, move |event| {
-                seen.fetch_add(1, SeqCst);
-                rising.lock().unwrap().push(event.event_id);
-                Ok(())
-            })
-            .unwrap();
+        let events = connect(&db, "audit").events;
+        let delivered = || events.lock().unwrap().len() as i64;
         let result = db.run_maintenance_cycle();
         assert_eq!(result.is_err(), policy == "fail-loud", "{policy}");
         let calls = int(&db, "SELECT calls FROM ticks");
         assert_eq!(calls, prior + missed, "{policy}");
-        assert_eq!(delivered.load(SeqCst), prior as u64);
+        assert_eq!(delivered(), prior);
         db.run_maintenance_cycle().unwrap();
-        assert_eq!(delivered.load(SeqCst), (prior + missed) as u64);
+        assert_eq!(delivered(), prior + missed);
         assert!(
-            ids.lock().unwrap().windows(2).all(|pair| pair[0] < pair[1]),
+            events
+                .lock()
+                .unwrap()
+                .windows(2)
+                .all(|pair| pair[0].event_id < pair[1].event_id),
             "event ids rise, never repeat"
         );
         close(db);
@@ -218,8 +217,7 @@ fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {
 fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     let folder = folder("schedule-due-ticks");
     let now = Arc::new(AtomicU64::new(1_000));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(At(now.clone())));
+    let mut options = clock_options(Arc::new(At(now.clone())));
     // Opened without code: an event schedule needs none, and still runs.
     options.without_code();
     let db = open_with(&folder, options).unwrap();
@@ -269,8 +267,6 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
     assert_eq!(status["schedules"][0]["state"], "running");
     // A narrowed reader is not handed a tick; an administrator's sink is, once for each route.
-    let heard = Arc::new(Mutex::new(Vec::new()));
-    let into = heard.clone();
     let narrowed = named(&db, agent("a"));
     let text = |t: &str| contextdb::Value::Text(t.into());
     assert_eq!(
@@ -279,38 +275,30 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     );
     let hidden = refusal(&narrowed, "SHOW SCHEDULES");
     assert!(matches!(hidden, Error::AdminRequired { .. }), "{hidden:?}");
-    let connected = narrowed
-        .connect_sink("pulse", None, move |event| {
-            into.lock()
-                .unwrap()
-                .push(format!("{} {:?}", event.route, event.payload));
-            Ok(())
-        })
-        .expect("a narrowed handle may connect a callback sink");
+    let hidden = connect(&narrowed, "pulse");
     db.run_maintenance_cycle().unwrap();
     assert!(
-        heard.lock().unwrap().is_empty(),
+        hidden.events.lock().unwrap().is_empty(),
         "a narrowed reader is not handed a tick"
     );
-    drop(connected);
-    let into = heard.clone();
-    let _connected = db
-        .connect_sink("pulse", None, move |event| {
-            into.lock()
-                .unwrap()
-                .push(format!("{} {:?}", event.route, event.payload));
-            Ok(())
-        })
-        .unwrap();
+    drop(hidden);
+    let connected = connect(&db, "pulse");
     db.run_maintenance_cycle().unwrap();
+    let heard: Vec<_> = connected
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| format!("{} {:?}", e.route, e.payload))
+        .collect();
     let due = r#"ScheduleDue { schedule: "beat" }"#;
     let expected = [
         format!("also_to_pulse {due}"),
         format!("beat_to_pulse {due}"),
     ];
-    assert_eq!(*heard.lock().unwrap(), expected);
+    assert_eq!(heard, expected);
     // A TX schedule is named by no event type, and a used schedule is not dropped.
-    drop((_connected, narrowed));
+    drop((connected, narrowed));
     close(db);
     let runs = Arc::new(AtomicU64::new(0));
     let ran = runs.clone();

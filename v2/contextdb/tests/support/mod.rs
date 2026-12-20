@@ -11,6 +11,7 @@
 mod process;
 pub mod records;
 pub mod report;
+pub mod workev;
 pub use process::*;
 pub use report::*;
 
@@ -31,29 +32,7 @@ use contextdb::{
     ScopedDatabase, SinkEvent, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
 };
 
-// ---- the camera walkthrough of the docs, as three definitions ----
-
-pub const WALKTHROUGH_BASE: &str = "\
--- The table the walkthrough writes to.
-CREATE TABLE camera_checks (id INTEGER PRIMARY KEY, missed_checks INTEGER NOT NULL, notes TEXT);
-";
-
-pub const WALKTHROUGH_CAMERA: &str = "\
-CREATE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Check camera connection''
-  WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
-CREATE TRIGGER note_on_insert AFTER INSERT ON camera_checks FOR EACH ROW
-  EXECUTE FUNCTION fill_camera_note();
-CREATE EVENT TYPE check_added WHEN INSERT ON camera_checks;
-CREATE SINK audit_log;
-CREATE SINK alert_desk;
-CREATE ROUTE to_audit EVENT check_added TO audit_log;
-CREATE ROUTE to_alerts EVENT check_added TO alert_desk;
-";
-
-pub const WALKTHROUGH_SITE: &str = "\
-CREATE OR REPLACE FUNCTION fill_camera_note AS 'UPDATE camera_checks SET notes = ''Inspect camera cable''
-  WHERE id = $camera_checks.id AND missed_checks >= 3 AND notes IS NULL';
-";
+include!("camera.rs");
 
 // ---- folders and opening ----
 
@@ -492,9 +471,12 @@ pub struct RecordingSink {
 /// Connects code to `sink` on `on` that takes every event it is given and keeps it. Dropping
 /// the connection leaves the code connected.
 pub fn connect<A>(on: &Database<A>, sink: &str) -> RecordingSink {
+    connect_as(on, sink, None)
+}
+pub fn connect_as<A>(on: &Database<A>, sink: &str, principal: Option<Principal>) -> RecordingSink {
     let events = Arc::new(Mutex::new(Vec::new()));
     let into = events.clone();
-    let connection = on.connect_sink(sink, None, move |event| {
+    let connection = on.connect_sink(sink, principal, move |event| {
         into.lock().unwrap().push(event.clone());
         Ok(())
     });
@@ -1660,6 +1642,9 @@ impl Clock for Observer {
     }
 }
 pub fn delivery_queue(path: &Path, bytes: usize, count: i64) -> Database {
+    queue_with_sizes(path, (1..=count).map(|id| if id == 1 { bytes } else { 8 }))
+}
+pub fn queue_with_sizes(path: &Path, sizes: impl IntoIterator<Item = usize>) -> Database {
     let db = open(path);
     for sql in [
         "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT) \
@@ -1670,8 +1655,8 @@ pub fn delivery_queue(path: &Path, bytes: usize, count: i64) -> Database {
     ] {
         run(&db, sql);
     }
-    for id in 1..=count {
-        let body = "x".repeat(if id == 1 { bytes } else { 8 });
+    for (id, bytes) in (1i64..).zip(sizes) {
+        let body = "x".repeat(bytes);
         db.execute(
             "INSERT INTO queued VALUES ($id,$body)",
             &params! {"id"=>id,"body"=>body},
@@ -1737,4 +1722,130 @@ pub fn batches(
         batches.push((report, (*verified).clone()));
     }
     batches
+}
+
+/// The row of `SHOW SINKS` for `sink`.
+pub fn sink_row(db: &Database, sink: &str) -> Shown {
+    let rows = shown(db, "SHOW SINKS");
+    let named = rows.into_iter().find(|row| row["name"] == text(sink));
+    named.unwrap_or_else(|| panic!("SHOW SINKS lists {sink}"))
+}
+
+/// Refuse commits when the test supplies a reason.
+pub fn refusing_plugin(
+    reason: impl Fn() -> Option<&'static str> + Send + Sync + 'static,
+) -> Arc<dyn contextdb::DatabasePlugin> {
+    struct Plugin<F>(F);
+    impl<F: Fn() -> Option<&'static str> + Send + Sync> contextdb::DatabasePlugin for Plugin<F> {
+        fn before_commit(
+            &self,
+            _: &contextdb::ChangeSet,
+            _: contextdb::CommitSource,
+        ) -> contextdb::Result<()> {
+            match self.0() {
+                Some(message) => Err(Error::PlanError(message.into())),
+                None => Ok(()),
+            }
+        }
+    }
+    Arc::new(Plugin(reason))
+}
+
+/// Fill the remaining pages at the current file size.
+pub fn fill_to_limit(db: &Database, path: &Path) {
+    db.set_disk_limit(data_file(path)).unwrap();
+    let refused = fill_until_refused(db, "fill", 3000, 1025);
+    assert!(
+        matches!(refused, Error::DiskLimitExceeded { .. }),
+        "{refused:?}"
+    );
+}
+pub fn fill_until_refused(db: &Database, table: &str, bytes: usize, limit: i64) -> Error {
+    let sql = format!("INSERT INTO {table} VALUES ($id, $body)");
+    (0..limit)
+        .find_map(|id| {
+            db.execute(&sql, &params! {"id"=>id,"body"=>letters(id,bytes)})
+                .err()
+        })
+        .expect("the free pages run out")
+}
+pub fn filled(path: &Path, tables: &[&str]) -> Database {
+    let db = open(path);
+    for sql in tables {
+        run(&db, sql);
+    }
+    run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
+    fill_to_limit(&db, path);
+    db
+}
+
+/// Holds the first commit it is told of once armed: the commit's thread waits at the barrier
+/// until the test has done its work and meets it there again.
+pub struct PausedHook {
+    pub armed: std::sync::atomic::AtomicBool,
+    pub meet: std::sync::Barrier,
+}
+
+impl contextdb::DatabasePlugin for PausedHook {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.meet.wait();
+            self.meet.wait();
+        }
+    }
+}
+
+pub fn paused_commit() -> (Arc<PausedHook>, DatabaseOpenOptions) {
+    let paused = Arc::new(PausedHook {
+        armed: AtomicBool::new(false),
+        meet: std::sync::Barrier::new(2),
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(paused.clone());
+    (paused, options)
+}
+
+pub fn clock_options(clock: Arc<dyn Clock>) -> DatabaseOpenOptions {
+    let mut options = DatabaseOpenOptions::default();
+    options.clock = Some(clock);
+    options
+}
+
+/// The new route prevents the older transaction from dropping its event type.
+pub fn overtaken_drop(db: &Database, intervening: impl FnOnce()) {
+    let dropping = db.transaction().unwrap();
+    run(&dropping, "DROP EVENT TYPE made");
+    run(db, "CREATE ROUTE b EVENT made TO out");
+    intervening();
+    let saved = saved_events(db);
+    let refused = dropping.commit().map(drop);
+    assert!(
+        matches!(&refused, Err(Error::SchemaInvalid { reason }) if reason.contains("route 'b'")),
+        "{refused:?}"
+    );
+    assert_eq!(saved_events(db), saved, "the refusal deleted nothing");
+    let status = db.event_bus_status().unwrap();
+    let route = status.routes.iter().find(|route| route.name == "b");
+    let route = route.expect("route b stays");
+    assert_eq!((&*route.event_type, &*route.sink), ("made", "out"));
+}
+
+pub fn assert_disk_refusal<T: fmt::Debug>(result: contextdb::Result<T>) {
+    assert!(
+        matches!(result, Err(Error::DiskLimitExceeded { .. })),
+        "{result:?}"
+    );
+}
+
+/// A growing write can be refused only after all earlier events have given way.
+pub fn assert_log_exhausted(db: &Database, error: Error) {
+    assert!(
+        matches!(error, Error::DiskLimitExceeded { .. }),
+        "{error:?}"
+    );
+    assert!(
+        rows(db, "SHOW EVENTS LIMIT 1").is_empty(),
+        "the first refusal comes once every saved event was deleted"
+    );
+    assert!(saved_events(db).is_empty(), "every saved event was deleted");
 }

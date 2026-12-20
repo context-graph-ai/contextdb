@@ -5,17 +5,11 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use contextdb::{
-    ChangeSet, CommitSource, Create, Database, DatabaseOpenOptions, DatabasePlugin, Error, Value,
-    params,
-};
+use contextdb::{Create, Database, DatabaseOpenOptions, DatabasePlugin, Error, Value, params};
 use support::*;
 
 /// Opens `folder` with these definitions, as named files.
-fn defined(
-    folder: &std::path::Path,
-    files: &[(&str, &str)],
-) -> contextdb::Result<contextdb::Database> {
+fn defined(folder: &std::path::Path, files: &[(&str, &str)]) -> contextdb::Result<Database> {
     let mut options = DatabaseOpenOptions::default();
     for (name, text) in files {
         options.definition(name, text);
@@ -24,7 +18,7 @@ fn defined(
 }
 
 /// The note of the check `id`.
-fn note(db: &contextdb::Database, id: i64) -> Value {
+fn note(db: &Database, id: i64) -> Value {
     let sql = "SELECT notes FROM camera_checks WHERE id = $id";
     let found = db.execute(sql, &params! { "id" => id }).unwrap();
     found.rows()[0][0].clone()
@@ -34,30 +28,17 @@ fn note(db: &contextdb::Database, id: i64) -> Value {
 fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
     // The table alone: the row is kept as written and no row event is saved.
     let plain = folder("definitions-base");
-    let db = defined(&plain, &[("base.sql", WALKTHROUGH_BASE)]).unwrap();
-    run(
-        &db,
-        "INSERT INTO camera_checks (id, missed_checks) VALUES (7, 4)",
-    );
+    let db = defined(&plain, &CAMERA_FILES[..1]).unwrap();
+    run(&db, &camera_insert(7, 4));
     assert_eq!(note(&db, 7), Value::Null);
     assert_eq!(listed(&db, "row.insert"), 0);
     close(db);
 
     let path = folder("definitions-camera");
-    let db = defined(
-        &path,
-        &[
-            ("base.sql", WALKTHROUGH_BASE),
-            ("camera.sql", WALKTHROUGH_CAMERA),
-        ],
-    )
-    .unwrap();
+    let db = defined(&path, &CAMERA_FILES[..2]).unwrap();
     let before = db.read_session(Default::default()).unwrap();
     let pinned = before.into_one_moment().unwrap();
-    run(
-        &db,
-        "INSERT INTO camera_checks (id, missed_checks) VALUES (7, 4)",
-    );
+    run(&db, &camera_insert(7, 4));
     assert_eq!(note(&db, 7), Value::Text("Check camera connection".into()));
     // The row, its note and its row event came in one commit: a reader pinned before sees none.
     assert!(rows(&pinned, "SELECT id FROM camera_checks").is_empty());
@@ -67,8 +48,7 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
         rows(&after, "SELECT notes FROM camera_checks")[0][0],
         note(&db, 7)
     );
-    let saved = listed(&after, "row.insert");
-    assert!(saved > 0);
+    assert!(listed(&after, "row.insert") > 0);
     assert_eq!(
         listed(&db, "row.update"),
         0,
@@ -82,24 +62,12 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
     db.seek_sink("audit_log", None).unwrap();
     db.run_maintenance_cycle().unwrap();
     assert_eq!(row_ids(&audit), [7, 7]);
-    let desk = shown(&db, "SHOW SINKS");
-    let desk = desk
-        .iter()
-        .find(|row| row["name"] == text("alert_desk"))
-        .unwrap();
+    let desk = sink_row(&db, "alert_desk");
     assert_eq!(desk["waiting"], Value::Int64(1));
     close(db);
 
     // Replaced by the site's text, the next row gets the site's note and row 7 keeps its own.
-    let db = defined(
-        &path,
-        &[
-            ("base.sql", WALKTHROUGH_BASE),
-            ("camera.sql", WALKTHROUGH_CAMERA),
-            ("site.sql", WALKTHROUGH_SITE),
-        ],
-    );
-    let db = db.unwrap();
+    let db = defined(&path, &CAMERA_FILES).unwrap();
     let alerts = connect(&db, "alert_desk").events;
     assert_eq!(
         db.run_maintenance_cycle().unwrap().delivered,
@@ -107,38 +75,20 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
         "caught up after a restart"
     );
     assert_eq!(row_ids(&alerts), [7]);
-    run(
-        &db,
-        "INSERT INTO camera_checks (id, missed_checks) VALUES (8, 3)",
-    );
+    run(&db, &camera_insert(8, 3));
     assert_eq!(note(&db, 8), Value::Text("Inspect camera cable".into()));
     assert_eq!(note(&db, 7), Value::Text("Check camera connection".into()));
     assert_eq!(listed(&db, "schema.alter"), 1, "the replaced function");
     // The same definitions again make no commit.
     let watermark = db.committed_watermark().unwrap();
     close(db);
-    let files = [
-        ("base.sql", WALKTHROUGH_BASE),
-        ("camera.sql", WALKTHROUGH_CAMERA),
-        ("site.sql", WALKTHROUGH_SITE),
-    ];
-    let db = defined(&path, &files).unwrap();
+    let db = defined(&path, &CAMERA_FILES).unwrap();
     assert_eq!(db.committed_watermark().unwrap(), watermark);
     close(db);
 
     // Without the site's definition, the camera's text is back.
-    let db = defined(
-        &path,
-        &[
-            ("base.sql", WALKTHROUGH_BASE),
-            ("camera.sql", WALKTHROUGH_CAMERA),
-        ],
-    )
-    .unwrap();
-    run(
-        &db,
-        "INSERT INTO camera_checks (id, missed_checks) VALUES (9, 6)",
-    );
+    let db = defined(&path, &CAMERA_FILES[..2]).unwrap();
+    run(&db, &camera_insert(9, 6));
     assert_eq!(note(&db, 9), Value::Text("Check camera connection".into()));
     assert_eq!(note(&db, 8), Value::Text("Inspect camera cable".into()));
     assert_eq!(listed(&db, "schema.alter"), 2);
@@ -148,33 +98,24 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
 #[test]
 fn a_refused_definition_saves_nothing_and_names_its_file_and_line() {
     let path = folder("definitions-refused");
-    let db = defined(&path, &[("base.sql", WALKTHROUGH_BASE)]).unwrap();
+    let db = defined(&path, &CAMERA_FILES[..1]).unwrap();
     let watermark = db.committed_watermark().unwrap();
     close(db);
-    let reason = |refused: contextdb::Result<contextdb::Database>| match refused {
+    let reason = |refused: contextdb::Result<Database>| match refused {
         Err(Error::SchemaInvalid { reason }) => reason,
         other => panic!("a refused open is SchemaInvalid: {:?}", other.err()),
     };
     // A later statement's refusal takes back the camera's declarations before it.
+    let missing = "broken.sql, line 3: event type 'nothing' does not exist";
     let broken = "CREATE SINK extra;\n\nCREATE ROUTE lost EVENT nothing TO extra;\n";
-    let files = [
-        ("base.sql", WALKTHROUGH_BASE),
-        ("camera.sql", WALKTHROUGH_CAMERA),
-        ("broken.sql", broken),
-    ];
+    let [base, camera, _] = CAMERA_FILES;
+    let files = [base, camera, ("broken.sql", broken)];
     let said = reason(defined(&path, &files));
-    assert_eq!(
-        said,
-        "broken.sql, line 3: event type 'nothing' does not exist"
-    );
+    assert_eq!(said, missing);
     // When two statements disagree, the refusal names the later one: the trigger moved.
     let elsewhere = "CREATE TABLE sites (id INTEGER PRIMARY KEY);\nCREATE TRIGGER note_on_insert \
                      AFTER INSERT ON sites FOR EACH ROW EXECUTE FUNCTION fill_camera_note();\n";
-    let files = [
-        ("base.sql", WALKTHROUGH_BASE),
-        ("camera.sql", WALKTHROUGH_CAMERA),
-        ("move.sql", elsewhere),
-    ];
+    let files = [base, camera, ("move.sql", elsewhere)];
     let said = reason(defined(&path, &files));
     assert!(
         said.starts_with("move.sql, line 2: trigger 'note_on_insert' on table 'sites'"),
@@ -183,10 +124,7 @@ fn a_refused_definition_saves_nothing_and_names_its_file_and_line() {
     // A table that differs from the store is refused, quoting the two lines, even when a later
     // file declares it as the store has it.
     let other = "CREATE TABLE camera_checks (id INTEGER PRIMARY KEY, missed_checks INTEGER);\n";
-    let said = reason(defined(
-        &path,
-        &[("other.sql", other), ("base.sql", WALKTHROUGH_BASE)],
-    ));
+    let said = reason(defined(&path, &[("other.sql", other), base]));
     assert!(
         said.starts_with(
             "other.sql, line 1: table 'camera_checks' differs from the store: \
@@ -204,17 +142,11 @@ fn a_refused_definition_saves_nothing_and_names_its_file_and_line() {
         said.starts_with("rows.sql, line 1: a definition holds only CREATE TABLE"),
         "{said}"
     );
-    let said = reason(defined(
-        &path,
-        &[("a.sql", WALKTHROUGH_BASE), ("a.sql", WALKTHROUGH_BASE)],
-    ));
+    let said = reason(defined(&path, &[("a.sql", WALKTHROUGH_BASE); 2]));
     assert_eq!(said, "two definitions are named 'a.sql'");
     // A reserved event type name is refused as a handle's statement is.
     let reserved = "CREATE EVENT TYPE commit WHEN INSERT ON camera_checks;";
-    let said = reason(defined(
-        &path,
-        &[("base.sql", WALKTHROUGH_BASE), ("names.sql", reserved)],
-    ));
+    let said = reason(defined(&path, &[base, ("names.sql", reserved)]));
     assert!(
         said.starts_with("names.sql, line 1: event type 'commit' is a name kept"),
         "{said}"
@@ -227,21 +159,15 @@ fn a_refused_definition_saves_nothing_and_names_its_file_and_line() {
 
     // An open that would have created the store leaves no `data`; a fresh one keeps the old.
     let created = folder("definitions-refused-created");
-    let files = [("base.sql", WALKTHROUGH_BASE), ("broken.sql", broken)];
+    let files = [base, ("broken.sql", broken)];
     let said = reason(defined(&created, &files));
-    assert_eq!(
-        said,
-        "broken.sql, line 3: event type 'nothing' does not exist"
-    );
+    assert_eq!(said, missing);
     assert!(!created.join("data").exists(), "{:?}", listing(&created));
     let mut fresh = DatabaseOpenOptions::default();
     fresh.create = Create::Fresh;
     fresh.definition("broken.sql", broken);
     let said = reason(open_with(&path, fresh));
-    assert_eq!(
-        said,
-        "broken.sql, line 3: event type 'nothing' does not exist"
-    );
+    assert_eq!(said, missing);
     let db = open(&path);
     assert_eq!(db.committed_watermark().unwrap(), watermark);
     assert_eq!(names(&db), ["camera_checks"]);
@@ -378,18 +304,12 @@ fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
         }
         other => panic!("the plug-in refuses the open: {:?}", other.err()),
     }
-    run(
-        &db,
-        "INSERT INTO camera_checks (id, missed_checks) VALUES (7, 4)",
-    );
+    run(&db, &camera_insert(7, 4));
     assert!(heard.0.lock().unwrap().contains(&"query UPDATE".to_owned()));
     // The plug-in may refuse a function's statement, which refuses the write.
     let refuse = "CREATE OR REPLACE FUNCTION fill_camera_note AS 'SELECT ''refuse me'' FROM camera_checks WHERE id = $camera_checks.id'";
     run(&db, refuse);
-    let refused = refusal(
-        &db,
-        "INSERT INTO camera_checks (id, missed_checks) VALUES (8, 4)",
-    );
+    let refused = refusal(&db, &camera_insert(8, 4));
     assert!(
         matches!(refused, Error::TriggerFunctionFailed { .. }),
         "{refused:?}"
@@ -446,7 +366,7 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
         }
         std::fs::copy(path.join("data"), probe.join("data")).unwrap();
         let mut options = DatabaseOpenOptions::default();
-        options.plugin = Some(Arc::new(RefusesEveryCommit));
+        options.plugin = Some(refusing_plugin(|| Some("refused by the host")));
         let db = open_with(&probe, options).unwrap();
         let refused = db.execute("UPDATE t SET n = -1 WHERE id = 1", &params! {});
         assert!(matches!(refused, Err(Error::PlanError(_))), "{refused:?}");
@@ -459,37 +379,6 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
         close(db);
     }
     panic!("the store never came short of room at an open");
-}
-
-/// The store at `path` with `tables` and a table `fill` filled to a disk limit of the file's
-/// own length.
-fn filled(path: &std::path::Path, tables: &[&str]) -> Database {
-    let db = open(path);
-    for sql in tables
-        .iter()
-        .chain(&["CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)"])
-    {
-        run(&db, sql);
-    }
-    db.set_disk_limit(data_file(path)).unwrap();
-    for id in 0.. {
-        let row = params! { "id" => id, "body" => letters(id, 3000) };
-        match db.execute("INSERT INTO fill VALUES ($id, $body)", &row) {
-            Ok(_) => assert!(id < 1024, "the free pages of a small file run out"),
-            Err(Error::DiskLimitExceeded { .. }) => break,
-            Err(other) => panic!("a fill row failed for another reason: {other:?}"),
-        }
-    }
-    db
-}
-
-/// A plug-in that refuses every write after the writer's turn is taken.
-struct RefusesEveryCommit;
-
-impl DatabasePlugin for RefusesEveryCommit {
-    fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
-        Err(Error::PlanError("refused by the host".into()))
-    }
 }
 
 #[test]
@@ -506,10 +395,7 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
     let mut engine = DatabaseOpenOptions::default();
     engine.definition("sink.sql", "CREATE SINK extra;");
     let refused = Database::open_with_options(&copy, engine).map(drop);
-    assert!(
-        matches!(refused, Err(Error::DiskLimitExceeded { .. })),
-        "{refused:?}"
-    );
+    support::assert_disk_refusal(refused);
     assert!(open(&copy).declared_events().unwrap().sinks.is_empty());
 }
 
@@ -545,7 +431,7 @@ fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
 #[test]
 fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     let path = folder("definitions-fresh-disk-count");
-    let db = defined(&path, &[("base.sql", WALKTHROUGH_BASE)]).unwrap();
+    let db = defined(&path, &CAMERA_FILES[..1]).unwrap();
     run(&db, "INSERT INTO camera_checks VALUES (1, 5, NULL)");
     db.set_disk_limit(data_file(&path) * 2).unwrap();
     close(db);

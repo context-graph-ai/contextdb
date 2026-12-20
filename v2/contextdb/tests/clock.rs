@@ -2,8 +2,7 @@
 //! was stored stays what it was.
 
 mod support;
-#[path = "support/workev.rs"]
-mod workev;
+use support::workev;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -1,26 +1,16 @@
 //! Callbacks need a Rust host; no existing test exercises their commit or cascade rules.
 mod support;
-#[path = "support/workev.rs"]
-mod workev;
+use support::workev;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use contextdb::{
-    ChangeSet, CommitSource, DatabaseOpenOptions, DatabasePlugin, Error, InSave, RowOperation,
-    ScopedDatabase, SinkError, SinkEvent, TriggerContext, Value, params,
+    DatabaseOpenOptions, Error, InSave, RowOperation, ScopedDatabase, SinkError, SinkEvent,
+    TriggerContext, Value, params,
 };
 use support::*;
-use workev::open_with;
-
-fn open(folder: &std::path::Path) -> contextdb::Database {
-    open_with(folder, DatabaseOpenOptions::default()).expect("open the store for writing")
-}
-
-fn reopen(db: contextdb::Database, folder: &std::path::Path) -> contextdb::Database {
-    close(db);
-    open(folder)
-}
+use workev::{open, open_with, reopen};
 
 const RECORDS: [&str; 3] = ["entities", "incidents", "notifications"];
 
@@ -843,98 +833,52 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
         "the pass reads delivery records in order"
     );
 }
+fn insert_events(db: &contextdb::Database) -> Vec<contextdb::event::EventId> {
+    let mut ids = listed_event_ids(&rows(
+        db,
+        "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000",
+    ));
+    ids.reverse();
+    ids
+}
 #[test]
 fn unloadable_head_defers_and_later_deliveries_arrive() {
     let path = folder("unloadable-head");
-    let db = delivery_queue(&path, 2 << 20, 2);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let calls = seen.clone();
-    let _connected = db
-        .connect_sink("outgoing", None, move |event| {
-            let id = event.values()["id"].clone();
-            let body = "x".repeat(if id == Value::Int64(1) { 2 << 20 } else { 8 });
-            assert_eq!(event.values()["body"], text(&body));
-            let delivery = (id, event.event_id, event.route.clone());
-            calls.lock().unwrap().push(delivery);
-            Ok(())
-        })
-        .unwrap();
+    let db = queue_with_sizes(&path, [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
+    let seen = connect(&db, "outgoing").events;
     run(
         &db,
         "CREATE TABLE points(id INTEGER PRIMARY KEY,v VECTOR(2))",
     );
     run(&db, "INSERT INTO points VALUES(1,[1,0])");
     // Read before the limit is lowered: listing an event reads its 2 MiB body.
-    let saved: Vec<_> = {
-        let inserted = rows(&db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000");
-        listed_event_ids(&inserted).into_iter().rev().collect()
-    };
+    let saved = insert_events(&db);
     db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
         .unwrap();
     let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!((first.delivered, first.deferred), (Some(1), Some(1)));
+    assert_eq!((first.delivered, first.deferred), (Some(1), Some(4)));
     assert_eq!(first.vector.maintenance_vectors_done, Some(1));
-    assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
-    // Two cycles refused the head for memory; delivery clears the flag and keeps the count.
+    assert_eq!(row_ids(&seen), [5]);
     let m = || db.sink_metrics("outgoing").unwrap();
-    assert_eq!((m().window_refusals, m().window_refused), (2, true));
-    assert_eq!(m().entries_examined, 2, "each event is counted once");
-    // Each row comes with its own saved event's id, though the second is handed over first.
-    let delivery = |row, at: usize| (Value::Int64(row), saved[at], "notify".to_owned());
-    assert_eq!(&*seen.lock().unwrap(), &[delivery(2, 1)]);
+    assert_eq!((m().window_refusals, m().queued), (4, 4));
+    assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(4));
+    assert_eq!((m().window_refusals, m().window_refused), (8, true));
+    assert_eq!(m().entries_examined, 5, "each event is counted once");
     db.set_memory_limit(128 << 20).unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(seen.lock().unwrap()[1], delivery(1, 0));
-    assert_eq!((m().window_refusals, m().window_refused), (2, false));
-}
-/// A backlog of rows too large for memory, then one small row: the pass skips each large row
-/// without a call, counting it refused and deferred, and delivers the small one; once memory
-/// allows, the large rows follow.
-#[test]
-fn a_backlog_of_rows_too_large_for_memory_lets_a_small_row_through() {
-    let path = folder("oversized-backlog");
-    let db = open(&path);
-    for sql in [
-        "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT)",
-        "CREATE EVENT TYPE added WHEN INSERT ON queued",
-        "CREATE SINK outgoing TYPE callback",
-        "CREATE ROUTE notify EVENT added TO outgoing",
-    ] {
-        run(&db, sql);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(4));
+    assert_eq!(row_ids(&seen), [5, 1, 2, 3, 4]);
+    for event in seen.lock().unwrap().iter() {
+        let Value::Int64(id) = event.values()["id"] else {
+            panic!("integer id")
+        };
+        assert_eq!(event.event_id, saved[id as usize - 1]);
+        assert_eq!(event.route, "notify");
+        assert_eq!(
+            event.values()["body"],
+            text(&"x".repeat(if id == 5 { 8 } else { 2 << 20 }))
+        );
     }
-    let large = 4;
-    for id in 1..=large + 1 {
-        let body = "x".repeat(if id <= large { 2 << 20 } else { 8 });
-        let sql = "INSERT INTO queued VALUES ($id,$body)";
-        db.execute(sql, &params! {"id"=>id,"body"=>body}).unwrap();
-    }
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let calls = seen.clone();
-    let _connected = db
-        .connect_sink("outgoing", None, move |event| {
-            calls.lock().unwrap().push(event.values()["id"].clone());
-            Ok(())
-        })
-        .unwrap();
-    db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
-        .unwrap();
-    let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!(
-        (first.delivered, first.deferred),
-        (Some(1), Some(large as u64))
-    );
-    assert_eq!(&*seen.lock().unwrap(), &[Value::Int64(large + 1)]);
-    let m = || db.sink_metrics("outgoing").unwrap();
-    assert_eq!(
-        (m().window_refusals, m().queued),
-        (large as u64, large as u64)
-    );
-    db.set_memory_limit(256 << 20).unwrap();
-    assert_eq!(
-        db.run_maintenance_cycle().unwrap().delivered,
-        Some(large as u64)
-    );
-    assert_eq!(seen.lock().unwrap().len(), large as usize + 1);
+    assert_eq!((m().window_refusals, m().window_refused), (8, false));
     assert_eq!(m().queued, 0);
 }
 #[test]
@@ -1171,34 +1115,19 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     let db = reopen(db, &path);
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 600);
     assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
-    let saved: Vec<_> = {
-        let inserted = rows(&db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000");
-        listed_event_ids(&inserted).into_iter().rev().collect()
-    };
+    let saved = insert_events(&db);
     let limit = support::opening::open_floor() + (2 << 20);
     db.set_memory_limit(limit as u64).unwrap();
     let kept = connect(&db, "outgoing").events;
     let batches = [0; 3].map(|_| db.run_maintenance_cycle().unwrap().delivered);
     assert_eq!(batches[..2], [Some(256); 2], "a cycle delivers one batch");
     assert_eq!(batches[2], Some(88));
+    assert!(row_ids(&kept).into_iter().eq(1..=600));
     let kept = kept.lock().unwrap();
-    let ids = kept.iter().map(|e| e.values()["id"].clone());
-    assert_eq!(
-        ids.collect::<Vec<_>>(),
-        (1..=600).map(Value::Int64).collect::<Vec<_>>()
-    );
     // Across the batches, each row comes with its own saved event's id, by the one route.
     let event_ids = kept.iter().map(|e| e.event_id).collect::<Vec<_>>();
     assert_eq!(event_ids, saved);
     assert!(kept.iter().all(|e| e.route == "notify"));
-}
-
-struct Veto;
-impl DatabasePlugin for Veto {
-    fn before_commit(&self, _: &ChangeSet, _: CommitSource) -> contextdb::Result<()> {
-        std::hint::black_box(vec![1_u8; 8 << 20]); // memory the refusal must give back
-        Err(Error::PlanError("veto".into()))
-    }
 }
 
 #[test]
@@ -1215,7 +1144,12 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
             Call::Sync if armed.load(SeqCst) => Err(std::io::Error::other("disk")),
             _ => Ok(()),
         }));
-        options.plugin = (outcome == "plug-in").then(|| Arc::new(Veto) as _);
+        options.plugin = (outcome == "plug-in").then(|| {
+            refusing_plugin(|| {
+                std::hint::black_box(vec![1_u8; 8 << 20]); // memory the refusal must give back
+                Some("veto")
+            })
+        });
         let db = open_with(&path, options).unwrap();
         broken.store(outcome == "disk", SeqCst);
         let sql = "INSERT INTO queued VALUES (1, 'x')";
@@ -1317,14 +1251,7 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
         .expect("the handle's own principal");
     // The full handle's sink, connected as agent `a`, is delivered only the row `a` holds a
     // grant for, although the full handle itself sees both.
-    let delivered = Arc::new(Mutex::new(Vec::new()));
-    let into = delivered.clone();
-    let _connected = db
-        .connect_sink("outgoing", Some(agent("a")), move |event| {
-            into.lock().unwrap().push(event.values()["id"].clone());
-            Ok(())
-        })
-        .expect("connect the sink as agent a");
+    let delivered = connect_as(&db, "outgoing", Some(agent("a"))).events;
     for n in [1_u128, 2] {
         let id = i64::try_from(n).expect("small");
         let insert = "INSERT INTO notices VALUES ($id, $acl)";
@@ -1332,24 +1259,17 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
             .expect("a notice");
     }
     db.run_maintenance_cycle().expect("a maintenance cycle");
-    assert_eq!(*delivered.lock().unwrap(), [Value::Int64(1)]);
+    assert_eq!(row_ids(&delivered), [1]);
     // Connected as the host, declared, the sink holds no grants and is delivered nothing.
-    let as_host = Arc::new(Mutex::new(Vec::new()));
-    let into = as_host.clone();
-    let _connected = db
-        .connect_sink("outgoing", Some(contextdb::Principal::HOST), move |event| {
-            into.lock().unwrap().push(event.values()["id"].clone());
-            Ok(())
-        })
-        .expect("connect the sink as the host");
+    let as_host = connect_as(&db, "outgoing", Some(contextdb::Principal::HOST)).events;
     let insert = "INSERT INTO notices VALUES (3, $acl)";
     db.execute(insert, &params! { "acl" => acl(1) })
         .expect("a notice");
     db.run_maintenance_cycle().expect("a maintenance cycle");
     assert!(as_host.lock().unwrap().is_empty());
     assert_eq!(
-        *delivered.lock().unwrap(),
-        [Value::Int64(1)],
+        row_ids(&delivered),
+        [1],
         "reconnecting as the host replaced agent a's callback"
     );
 }
