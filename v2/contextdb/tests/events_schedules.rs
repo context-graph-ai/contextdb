@@ -406,6 +406,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     assert!(ticks(&db).is_empty());
     run(&db, "CREATE OR REPLACE SINK bounded");
     db.run_maintenance_cycle().unwrap();
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM blocked"), 0);
     assert_eq!(expiry.events.lock().unwrap()[0].route, "routed_expiry");
     assert_eq!(ticks(&db).len(), 1);
 }

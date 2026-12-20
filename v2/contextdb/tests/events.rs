@@ -231,24 +231,22 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             if outcome == "rollback" {
                 tx.rollback();
             } else if matches!(outcome, "panic" | "control") {
-                let committed = tx.commit();
-                let shown = committed.as_ref().unwrap_err().to_string();
-                match (committed, outcome) {
-                    (
-                        Err(Error::TriggerCallbackFailed {
-                            trigger_name,
-                            reason,
-                        }),
-                        "panic",
-                    ) => {
-                        assert_eq!(trigger_name, "derive");
-                        assert_eq!(reason, format!("panic: {}... (4103 bytes)", "x".repeat(57)));
-                        assert!(shown.contains(&format!("derive: {reason}")), "{shown}");
-                    }
-                    (Err(Error::CallbackReentry { .. }), "control") => {
-                        assert!(shown.contains("refused in a callback"), "{shown}");
-                    }
-                    _ => panic!("{outcome}: {shown}"),
+                let error = tx.commit().unwrap_err();
+                let shown = error.to_string();
+                if outcome == "panic" {
+                    let Error::TriggerCallbackFailed {
+                        trigger_name,
+                        reason,
+                    } = error
+                    else {
+                        panic!("{outcome}: {shown}");
+                    };
+                    assert_eq!(trigger_name, "derive");
+                    assert_eq!(reason, format!("panic: {}... (4103 bytes)", "x".repeat(57)));
+                    assert!(shown.contains(&format!("derive: {reason}")), "{shown}");
+                } else {
+                    assert!(matches!(error, Error::CallbackReentry { .. }), "{shown}");
+                    assert!(shown.contains("refused in a callback"), "{shown}");
                 }
             } else if outcome == "refused" {
                 let result = tx.commit();

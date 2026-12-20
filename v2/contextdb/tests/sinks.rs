@@ -348,13 +348,12 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
     assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(2));
     // The pending events predate the new column and use its default.
-    run(
-        &db,
-        "ALTER TABLE jobs ADD COLUMN fallback TEXT DEFAULT 'none'",
-    );
     let use_fallback = "CREATE OR REPLACE FUNCTION record_run AS \
          'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, $jobs.fallback))'";
-    run(&db, use_fallback);
+    db.run_all(&[
+        "ALTER TABLE jobs ADD COLUMN fallback TEXT DEFAULT 'none'",
+        use_fallback,
+    ]);
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(report.delivered, Some(2));
     assert_eq!(report.work_remaining, Some(false));
@@ -372,15 +371,11 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let db = open(&folder);
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
-    run(
-        &db,
-        "CREATE OR REPLACE FUNCTION record_run AS 'INSERT INTO runs VALUES ($jobs.id, ''old'')'",
-    );
     let label = "x".repeat(2 << 10);
-    run(
-        &db,
+    db.run_all(&[
+        "CREATE OR REPLACE FUNCTION record_run AS 'INSERT INTO runs VALUES ($jobs.id, ''old'')'",
         &format!("INSERT INTO jobs (id, label) VALUES (4, '{label}')"),
-    );
+    ]);
     let body = json(&row_events(&db)[0], "body");
     assert_eq!(body["omitted_columns"][0], "label");
     run(&db, "UPDATE jobs SET label = 'current' WHERE id = 4");
@@ -388,6 +383,14 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     let latest = rows(&db, "SELECT id, label FROM runs WHERE id = 4");
     assert_eq!(latest, [row(4, "current")]);
+    db.run_all(&[
+        "DELETE FROM runs WHERE id = 4",
+        "CREATE EVENT TYPE job_purged WHEN PURGE ON jobs",
+        "CREATE ROUTE purges_to_runner EVENT job_purged TO runner",
+        "PURGE FROM jobs WHERE id = 4",
+    ]);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(1));
 }
 
 #[test]

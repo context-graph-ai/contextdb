@@ -141,7 +141,7 @@ fn save_refused_delivery(
 }
 
 /// Binds the columns the function names. Omitted values come from the live row, and a missing
-/// row ends the delivery. Columns added after the event use their defaults.
+/// row ends the delivery. Columns added after the event use their defaults for non-purge rows.
 /// `RowRead::bind` charges the map and parameter names to `held` before moving the values.
 /// A function that reads no row takes no parameters.
 fn bind(
@@ -178,15 +178,21 @@ fn bind(
                 || matches!(table.meta.columns[at].column_type, ColumnType::Vector(_))
                 || table.rules.event_excluded_columns.contains(&at)
         };
+        let kind = record.event_type();
         let mut need_row = false;
         for name in columns.iter().filter(|name| !values.contains_key(*name)) {
-            need_row |= needs_live_value(table.column(name)?, name);
+            let live = needs_live_value(table.column(name)?, name);
+            if kind == EventType::RowPurge && !live {
+                return Err(Error::PlanError(format!(
+                    "saved event does not supply column '{source}.{name}'"
+                )));
+            }
+            need_row |= live;
         }
         let mut cover = held.peak_lease();
         let mut row = None;
         if need_row {
             // A new row at a reused key cannot supply a value of the erased row.
-            let kind = record.event_type();
             if matches!(kind, EventType::RowDelete | EventType::RowPurge) {
                 return Ok(());
             }
