@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::settings::{Declared, Setting};
-use crate::types::ColumnType;
 
 /// Runs the sink's SQL function for `selected` and commits its writes with the sink's position.
 ///
@@ -175,8 +174,11 @@ fn bind(
             omitted_columns
                 .binary_search_by(|column| column.as_str().cmp(name))
                 .is_ok()
-                || matches!(table.meta.columns[at].column_type, ColumnType::Vector(_))
-                || table.rules.event_excluded_columns.contains(&at)
+                || crate::store::event_omits_column(
+                    table.meta.columns[at].column_type,
+                    table.rules.event_excluded_columns.contains(&at),
+                    false,
+                )
         };
         let kind = record.event_type();
         let mut need_row = false;

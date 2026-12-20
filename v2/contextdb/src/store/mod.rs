@@ -88,7 +88,7 @@ pub(crate) use disk::{OWED, READERS, Record, SCHEDULE, reading};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,
-    StoredEvent, event_bill,
+    StoredEvent, event_bill, event_omits_column,
 };
 use failure::Stored;
 pub use folder::Create;

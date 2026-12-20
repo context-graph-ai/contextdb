@@ -354,9 +354,11 @@ fn check_pairing(
                 let purge = matches!(source, EventSource::Purge { .. });
                 for column in columns {
                     let omitted = |at| {
-                        found.rules.event_excluded_columns.contains(&at)
-                            || (found.vector(column).is_some()
-                                && !event_type.include_columns.contains(column))
+                        crate::store::event_omits_column(
+                            found.meta.columns[at].column_type,
+                            found.rules.event_excluded_columns.contains(&at),
+                            event_type.include_columns.contains(column),
+                        )
                     };
                     let reason = match found.column(column) {
                         Err(_) => "does not exist",
