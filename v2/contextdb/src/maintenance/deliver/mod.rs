@@ -18,14 +18,14 @@
 mod sql;
 
 use crate::commit::CommitKind::{Bookkeeping, Reaction};
-use crate::commit::{Open, Refusal};
+use crate::commit::{Open, Refusal, Work};
 use crate::events::{self, ConnectedSink, Resume, Stop};
 use crate::memory::{Lease, Owned};
 use crate::query::{Reader, Visible};
 use crate::schema::{Catalog, Function, Named, RowRead};
 use crate::store::{
     Access, Cell, ChangeSet, DeliveryFailure, EventRecord, Key, OwnedPendingId, PendingDelivery,
-    PendingId, PendingState, Read as _, RowHeader, SinkPosition, StoredEvent, View, event_bill,
+    PendingId, PendingState, Read as _, RowHeader, StoredEvent, View, event_bill,
 };
 use crate::system::{locked, try_locked};
 use crate::types::event::{CommitCause, EventId, EventType};
@@ -34,7 +34,6 @@ use crate::types::{
 };
 use sql::run_sql_delivery;
 use std::collections::{BTreeMap, HashMap};
-use std::num::NonZeroU32;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
@@ -594,7 +593,8 @@ impl PassState {
             return Ok(());
         }
         let sinks = &self.sinks;
-        with_outcome_saved(open, &mut self.report, last.as_ref(), |changes, _, _| {
+        with_outcome_saved(open, &mut self.report, last.as_ref(), |work, _, _| {
+            let changes = work.changes;
             for sink in sinks.iter().filter(moved) {
                 if sink.skipped {
                     advance_past(changes, (&sink.name, sink.scan), None)?;
@@ -700,10 +700,6 @@ pub(super) fn defer(open: &Open, total: &mut u64, count: u64) -> Result<()> {
 
 // Selection in pending and log order, and the event each sink reader may see.
 
-fn delivery_id<'a>(sink: &'a str, event: EventId, route: &'a str) -> PendingId<'a> {
-    PendingId { sink, event, route }
-}
-
 /// What `next_candidate` found at a sink's next owed delivery.
 enum Candidate {
     /// Its event, ready to hand over.
@@ -755,7 +751,11 @@ fn select_delivery(
                     counters.metrics.window_refusals += 1;
                     counters.metrics.window_refused = true;
                 })?;
-            let id = delivery_id(&state.name, refusal.event, &refusal.route);
+            let id = PendingId {
+                sink: &state.name,
+                event: refusal.event,
+                route: &refusal.route,
+            };
             pass.note_tried_and_owed(open, id, runner, OnRetry::Skip)?;
         } else {
             defer(open, &mut pass.deferred, 1)?;
@@ -803,15 +803,15 @@ fn next_candidate(
     skip: &dyn Fn(PendingId<'_>) -> Option<OnRetry>,
 ) -> Result<Candidate> {
     let (_, view, _) = looked;
-    let name = state.name.as_str();
+    let sink = state.name.as_str();
     let mut found = None;
     if !state.in_log {
         let after = state
             .pending_after
             .as_ref()
-            .map(|(event, route)| delivery_id(name, *event, route));
+            .map(|&(event, ref route)| PendingId { sink, event, route });
         let mut next = None;
-        view.pending_deliveries(name, after, &mut |id, pending| {
+        view.pending_deliveries(sink, after, &mut |id, pending| {
             if let Wrap::UpTo(last, route) = &state.wrap
                 && (id.event, id.route) > (*last, route.as_str())
             {
@@ -850,7 +850,7 @@ fn next_candidate(
     if let Wrap::AfterLog(last, route) = &state.wrap
         && state.from_log >= LOG_SHARE
     {
-        view.pending_deliveries(name, None, &mut |id, _| {
+        view.pending_deliveries(sink, None, &mut |id, _| {
             spent = (id.event, id.route) <= (*last, route.as_str());
             Ok(false)
         })?;
@@ -867,10 +867,11 @@ fn next_candidate(
         // The record is read here, once: its routes are looked at, and a delivery is built
         // from it while it is lent.
         let saved = view.read_event(bytes)?;
-        let Some(route) = saved.routes_to(name).next() else {
+        let Some(route) = saved.routes_to(sink).next() else {
             return Ok(true);
         };
-        let id = delivery_id(name, event, route.route);
+        let route = route.route;
+        let id = PendingId { sink, event, route };
         found = Some(match skip(id) {
             Some(OnRetry::Pause) => Candidate::End,
             Some(OnRetry::Skip) => return Ok(true),
@@ -1097,7 +1098,8 @@ fn admit_delivery(
 ) -> Result<Saved<Admission>> {
     let state = &mut pass.sinks[pass.at];
     let last = pass.last.as_ref();
-    with_outcome_saved(open, &mut pass.report, last, |changes, held, now| {
+    with_outcome_saved(open, &mut pass.report, last, |work, held, now| {
+        let changes = work.changes;
         let delivery = &next.delivery;
         if let Some(reason) = unavailable(open, runner, delivery, Some(changes))? {
             return Ok(reason);
@@ -1125,7 +1127,8 @@ fn admit_delivery(
                 return Ok(Admission::Marked(next.delivery, event, cause));
             }
         };
-        stage_outcome(changes, delivery.details(), outcome, now, None)?;
+        let details = delivery.details();
+        stage_outcome(changes, details, outcome, now, Some(work.catalog))?;
         Ok(Admission::Settled)
     })
 }
@@ -1207,27 +1210,25 @@ fn with_outcome_saved<T>(
     open: &Open,
     report: &mut PassReport,
     last: Option<&CallOutcome>,
-    stage: impl FnOnce(&mut ChangeSet, &mut Lease, i64) -> Result<T>,
+    stage: impl FnOnce(Work<'_>, &mut Lease, i64) -> Result<T>,
 ) -> Result<Saved<T>> {
     let mut held = open.quota.lease(0, "delivery admission")?;
+    let now = crate::system::now_millis(&*open.clock);
     let mut staged = open.turn()?.begin()?;
     let work = staged.work();
-    let changes = work.changes;
-    let now = crate::system::now_millis(&*open.clock);
     // Save only while the delivery is still marked in flight as the call left it.
     // A delivery erased or moved past by a seek meanwhile is left as it is.
     let mut saved = None;
     let mut retry = false;
     if let Some(called) = last
-        && changes.staged_pending(called.id.borrowed())? == Some(in_flight(called.record))
+        && work.changes.staged_pending(called.id.borrowed())? == Some(in_flight(called.record))
     {
-        let id = called.id.borrowed();
-        let limit = work.catalog.require_sink(id.sink)?.max_attempts;
-        let delivery = (id, Some(called.record), called.bill);
-        retry = stage_outcome(changes, delivery, called.outcome, now, limit)?;
+        let delivery = (called.id.borrowed(), Some(called.record), called.bill);
+        let outcome = called.outcome;
+        retry = stage_outcome(work.changes, delivery, outcome, now, Some(work.catalog))?;
         saved = Some(called);
     }
-    let result = stage(changes, &mut held, now)?;
+    let result = stage(work, &mut held, now)?;
     staged.commit(Bookkeeping)?;
     if let Some(called) = saved {
         report.count_saved_outcome(open, called);
@@ -1244,25 +1245,56 @@ fn stage_outcome(
     (id, record, bill): (PendingId<'_>, Option<PendingDelivery>, u64),
     outcome: DeliveryOutcome,
     now: i64,
-    max_attempts: Option<NonZeroU32>,
+    catalog: Option<&Catalog>,
 ) -> Result<bool> {
+    let sink = catalog
+        .map(|catalog| catalog.require_sink(id.sink))
+        .transpose()?;
     if record.is_none() {
         advance_past(changes, (id.sink, id.event.following()), Some(id))?;
     }
     let damaged = || changes.base().damaged("inconsistent sink position");
-    let position = changes.staged_position(id.sink)?.ok_or_else(damaged)?;
-    let update =
-        after_outcome(position, record, outcome, now, bill, max_attempts).ok_or_else(damaged)?;
-    match (update.pending, record) {
-        (Some(pending), _) => changes.put_pending(id, pending)?,
-        (None, Some(_)) => changes.remove_pending(id)?,
-        (None, None) => {}
+    let mut position = changes.staged_position(id.sink)?.ok_or_else(damaged)?;
+    use DeliveryOutcome::*;
+    let tried = record.unwrap_or(PendingDelivery::FRESH);
+    let retry = outcome.retry_state(tried);
+    let max_attempts = sink.and_then(|sink| sink.max_attempts);
+    let remains_owed = if let Some(state) = retry
+        && max_attempts.is_none_or(|n| tried.attempts < u64::from(n.get() - 1))
+    {
+        let pending = PendingDelivery {
+            attempts: tried.attempts.checked_add(1).ok_or_else(damaged)?,
+            state,
+        };
+        changes.put_pending(id, pending)?;
+        true
+    } else {
+        if retry.is_some() || matches!(outcome, Missed | CascadeLimit) {
+            position.settle_missed(bill).map_err(|_| damaged())?;
+        } else {
+            position.settle(bill).ok_or_else(damaged)?;
+        }
+        if record.is_some() {
+            changes.remove_pending(id)?;
+        }
+        if sink.is_some_and(|sink| sink.holds_events(false)) {
+            changes.released.record(id.event)?;
+        }
+        false
+    };
+    if outcome == Delivered {
+        position.last_delivered_at_ms = Some(now);
     }
-    if update.pending.is_none() {
-        changes.released.record(id.event)?;
-    }
-    changes.put_sink_position(id.sink, &update.position)?;
-    Ok(update.pending.is_some())
+    position.last_failure = match outcome {
+        Delivered | Hidden | Missed => position.last_failure,
+        Permanent => Some(DeliveryFailure::Permanent),
+        CascadeLimit => Some(DeliveryFailure::CascadeLimit),
+        Retry => Some(DeliveryFailure::Transient),
+        Uncertain => Some(DeliveryFailure::Uncertain),
+        FunctionFailed => Some(DeliveryFailure::Function),
+    };
+    changes.put_sink_position(id.sink, &position)?;
+    Ok(remains_owed)
 }
 
 /// Skips the failed, still-owed deliveries of this event through all routes or the named one.
@@ -1281,7 +1313,8 @@ pub(crate) fn skip_event(
             if route.is_some_and(|route| route != saved.route) {
                 continue;
             }
-            let id = delivery_id(sink, event, saved.route);
+            let route = saved.route;
+            let id = PendingId { sink, event, route };
             if let Some(record) = changes.staged_pending(id)?.filter(|record| record.failed()) {
                 let delivery = (id, Some(record), event_bill(bytes));
                 stage_outcome(changes, delivery, DeliveryOutcome::Missed, now, None)?;
@@ -1290,61 +1323,14 @@ pub(crate) fn skip_event(
         }
         Ok(())
     })?;
-    skipped
-        .then_some(())
-        .ok_or_else(|| Error::SinkDeliveryNotOwed {
+    if !skipped {
+        return Err(Error::SinkDeliveryNotOwed {
             sink: sink.to_owned(),
             event_id: event,
-        })
-}
-
-/// A failed attempt leaves a pending record with one more attempt if another try is allowed.
-/// Finishing a delivery removes it and its bill from the backlog. `None` means damage because
-/// a count would go below zero or the number of attempts or missed deliveries would overflow.
-fn after_outcome(
-    mut position: SinkPosition,
-    record: Option<PendingDelivery>,
-    outcome: DeliveryOutcome,
-    now: i64,
-    bill: u64,
-    max_attempts: Option<NonZeroU32>,
-) -> Option<OutcomeUpdate> {
-    use DeliveryOutcome::*;
-    let tried = record.unwrap_or(PendingDelivery::FRESH);
-    let retry = outcome.retry_state(tried);
-    let failure = match outcome {
-        Delivered | Hidden | Missed => None,
-        Permanent => Some(DeliveryFailure::Permanent),
-        CascadeLimit => Some(DeliveryFailure::CascadeLimit),
-        Retry => Some(DeliveryFailure::Transient),
-        Uncertain => Some(DeliveryFailure::Uncertain),
-        FunctionFailed => Some(DeliveryFailure::Function),
-    };
-    let pending = if let Some(state) = retry
-        && max_attempts.is_none_or(|n| tried.attempts < u64::from(n.get() - 1))
-    {
-        Some(PendingDelivery {
-            attempts: tried.attempts.checked_add(1)?,
-            state,
-        })
-    } else {
-        position.settle(bill)?;
-        if retry.is_some() || matches!(outcome, Missed | CascadeLimit) {
-            position.missed_deliveries = position.missed_deliveries.checked_add(1)?;
-        }
-        None
-    };
-    if outcome == Delivered {
-        position.last_delivered_at_ms = Some(now);
+        });
     }
-    position.last_failure = failure.or(position.last_failure);
-    Some(OutcomeUpdate { position, pending })
-}
-
-/// A sink's position after a delivery, and the delivery's pending record: `None` removes it.
-struct OutcomeUpdate {
-    position: SinkPosition,
-    pending: Option<PendingDelivery>,
+    changes.retention_changed = true;
+    Ok(())
 }
 
 fn in_flight(record: PendingDelivery) -> PendingDelivery {
@@ -1433,7 +1419,8 @@ fn advance_past(
     let range = (Included(position.next), Excluded(to));
     base.events_oldest_first(range, &mut |event, bytes| {
         for saved in base.routes_to_sink(bytes, sink)? {
-            let id = delivery_id(sink, event, saved.route);
+            let route = saved.route;
+            let id = PendingId { sink, event, route };
             if Some(id) != taken {
                 changes.put_pending(id, PendingDelivery::FRESH)?;
             }

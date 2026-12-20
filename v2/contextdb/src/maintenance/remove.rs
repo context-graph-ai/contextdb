@@ -74,7 +74,8 @@ pub(super) fn run(
                     report.memory_refused = Some(true);
                     (false, false)
                 }
-                Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) => (false, false),
+                Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })
+                | Err(Error::SinkBacklogFull { .. }) => (false, false),
                 other => other?,
             };
             (busy[at], batches) = (more, batches + usize::from(committed));

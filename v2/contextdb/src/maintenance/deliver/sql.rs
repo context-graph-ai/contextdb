@@ -2,7 +2,7 @@
 //! Its writes commit with the sink's position. A refusal becomes the sink's last failure.
 
 use super::*;
-use crate::settings::CascadeDepthLimit;
+use crate::settings::{Declared, Setting};
 use crate::types::ColumnType;
 
 /// Runs the sink's SQL function for `selected` and commits its writes with the sink's position.
@@ -29,12 +29,13 @@ pub(super) fn run_sql_delivery(
         return pass.reselect(open);
     }
     let (view, catalog) = open.newest()?;
-    let attempts = catalog.require_sink(&selected.id.sink)?.max_attempts;
     let delivery = selected.details();
-    let limit = CascadeDepthLimit.effective(view.setting(CascadeDepthLimit as usize)?);
+    let limit = view
+        .effective(Setting::CascadeDepthLimit)?
+        .map_or(Declared::Unlimited, Declared::Value);
     let prepared = match reaction {
         Settle(outcome) => Settle(outcome),
-        Run(cause) if limit.is_some_and(|n| u64::from(cause.depth) > n) => {
+        Run(cause) if Setting::cascade_limit_exceeded(limit, cause.depth) => {
             Settle(DeliveryOutcome::CascadeLimit)
         }
         Run(cause) => {
@@ -45,8 +46,7 @@ pub(super) fn run_sql_delivery(
                 Ok(None) => Settle(DeliveryOutcome::Missed),
                 Err(error) => {
                     drop((turn, view, catalog, held));
-                    let refused = error.into();
-                    return save_refused_delivery(open, runner, &selected, pass, refused, attempts);
+                    return save_refused_delivery(open, runner, &selected, pass, error.into());
                 }
             }
         }
@@ -57,7 +57,8 @@ pub(super) fn run_sql_delivery(
         Run(call) => call,
         Settle(outcome) => {
             let mut stage = turn.begin()?;
-            stage_outcome(stage.work().changes, delivery, outcome, now, attempts)?;
+            let work = stage.work();
+            stage_outcome(work.changes, delivery, outcome, now, Some(work.catalog))?;
             return stage.commit(Bookkeeping);
         }
     };
@@ -76,8 +77,8 @@ pub(super) fn run_sql_delivery(
     drop((params, held));
     let delivered = DeliveryOutcome::Delivered;
     let staged = ran.and_then(|_| {
-        let changes = stage.work().changes;
-        stage_outcome(changes, delivery, delivered, now, attempts)
+        let work = stage.work();
+        stage_outcome(work.changes, delivery, delivered, now, Some(work.catalog))
     });
     let committed = stage
         .finish_staging(staged)
@@ -87,7 +88,7 @@ pub(super) fn run_sql_delivery(
             .count_saved_outcome(open, &selected.outcome(delivered));
         return Ok(());
     };
-    save_refused_delivery(open, runner, &selected, pass, refusal, attempts)
+    save_refused_delivery(open, runner, &selected, pass, refusal)
 }
 
 /// Records a SQL function's refusal while the same sink and function still owe the delivery.
@@ -103,12 +104,8 @@ fn save_refused_delivery(
     selected: &Delivery,
     pass: &mut PassState,
     refusal: Refusal,
-    max_attempts: Option<NonZeroU32>,
 ) -> Result<()> {
-    let mut cause = &refusal.error;
-    while let Error::TriggerFunctionFailed { error, .. } = cause {
-        cause = error;
-    }
+    let cause = refusal.error.cause();
     let cleanup_failed = refusal.deleting_old_events.is_some();
     if cleanup_failed {
         let sink = &selected.id.sink;
@@ -125,18 +122,17 @@ fn save_refused_delivery(
     if cleanup_failed || cause.is_engine_error() {
         return Err(refusal.into_error());
     }
-    // A clock callback can replace the function. Read it before taking the turn again.
-    let now = crate::system::now_millis(&*open.clock);
-    let mut stage = open.turn()?.begin()?;
-    let changes = stage.work().changes;
-    if unavailable(open, runner, selected, Some(changes))?.is_some() {
-        drop(stage);
+    let save = with_outcome_saved(open, &mut pass.report, None, |work, _, now| {
+        if unavailable(open, runner, selected, Some(work.changes))?.is_some() {
+            return Ok(None);
+        }
+        let delivery = selected.details();
+        let outcome = DeliveryOutcome::FunctionFailed;
+        stage_outcome(work.changes, delivery, outcome, now, Some(work.catalog)).map(Some)
+    })?;
+    let Some(retry) = save.result else {
         return pass.reselect(open);
-    }
-    let failed = DeliveryOutcome::FunctionFailed;
-    let delivery = selected.details();
-    let retry = stage_outcome(changes, delivery, failed, now, max_attempts)?;
-    stage.commit(Bookkeeping)?;
+    };
     pass.report.progressed = true;
     if retry {
         pass.pause(open, selected.id.borrowed(), runner)?;
@@ -144,8 +140,8 @@ fn save_refused_delivery(
     Ok(())
 }
 
-/// Binds the columns the function names. A vector or an excluded column missing from the
-/// event is read from the row by key. A missing row ends the delivery without a function call.
+/// Binds the columns the function names. Omitted values come from the live row, and a missing
+/// row ends the delivery. Columns added after the event use their defaults.
 /// `RowRead::bind` charges the map and parameter names to `held` before moving the values.
 /// A function that reads no row takes no parameters.
 fn bind(
@@ -173,22 +169,22 @@ fn bind(
                 Error::PlanError(format!("saved event does not supply table '{source}'"))
             })?;
         let wanted = |name: &str| columns.iter().any(|column| column == name);
-        let (mut values, _) = record.row_values(view, held, wanted)?;
+        let (mut values, mut omitted_columns) = record.row_values(view, held, wanted)?;
+        omitted_columns.sort_unstable();
+        let needs_live_value = |at: usize, name: &str| {
+            omitted_columns
+                .binary_search_by(|column| column.as_str().cmp(name))
+                .is_ok()
+                || matches!(table.meta.columns[at].column_type, ColumnType::Vector(_))
+                || table.rules.event_excluded_columns.contains(&at)
+        };
         let mut need_row = false;
         for name in columns.iter().filter(|name| !values.contains_key(*name)) {
-            let at = table.column(name)?;
-            if matches!(table.meta.columns[at].column_type, ColumnType::Vector(_))
-                || table.rules.event_excluded_columns.contains(&at)
-            {
-                need_row = true;
-            } else {
-                return Err(Error::PlanError(format!(
-                    "saved event does not supply column '{source}.{name}'"
-                )));
-            }
+            need_row |= needs_live_value(table.column(name)?, name);
         }
         let mut cover = held.peak_lease();
-        let mut row = if need_row {
+        let mut row = None;
+        if need_row {
             // A new row at a reused key cannot supply a value of the erased row.
             let kind = record.event_type();
             if matches!(kind, EventType::RowDelete | EventType::RowPurge) {
@@ -197,18 +193,19 @@ fn bind(
             let mut key_held = held.split(0);
             key_held.grow(header.key.len() as u64)?;
             let key = Key::from_bytes(header.key);
-            let Some(row) = view.row(table.id, &key, &mut cover)? else {
+            row = view.row(table.id, &key, &mut cover)?;
+            if row.is_none() {
                 return Ok(());
-            };
-            Some(row)
-        } else {
-            None
-        };
+            }
+        }
         params = Some(reads.bind(table, held, |at, name, held| {
             if let Some(value) = values.remove(name) {
                 return Ok(Some(value));
             }
-            let cell = row.as_mut().and_then(|row| row.cells.get_mut(at));
+            let cell = row
+                .as_mut()
+                .filter(|_| needs_live_value(at, name))
+                .and_then(|row| row.cells.get_mut(at));
             match cell {
                 Some(Cell::Here(value)) => {
                     held.grow(crate::types::heap_bytes(value))?;

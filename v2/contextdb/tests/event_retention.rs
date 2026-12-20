@@ -10,7 +10,7 @@ use contextdb::{Database, Error, params};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use support::{Run, rows, run, saved_events, saved_range, still_saved};
+use support::{RowDelivery, Run, rows, run, saved_events, saved_range, still_saved};
 
 #[track_caller]
 fn verify_and_close(db: Database) {
@@ -786,6 +786,22 @@ mod at_the_cap {
         assert_eq!(limit, raised, "the raise is saved");
         assert!(bytes > CAP, "the deleting was cut short: {bytes}");
         assert_next_write_drains_log(&folder, "after the refusal");
+
+        let (options, armed, _, failed) = watched(one_commit);
+        let db = opened(&copy, options);
+        armed.store(true, SeqCst);
+        support::run(&db, "SET EVENT_RETENTION_SIZE 32M");
+        armed.store(false, SeqCst);
+        assert!(failed.load(SeqCst), "the deletion after the setting failed");
+        drop(db);
+        verify_and_close(support::open(&copy));
+        assert!(support::raw::saved_event_numbers(&copy).1 > 32 << 20);
+        let db = support::open(&copy);
+        let setting = support::shown(&db, "SHOW EVENTS WHERE type = 'setting.set' LIMIT 1");
+        assert_eq!(support::json(&setting[0], "body")["to"], 32 << 20);
+        support::run(&db, "INSERT INTO h VALUES (1, 1)");
+        verify_and_close(db);
+        assert!(support::raw::saved_event_numbers(&copy).1 <= 32 << 20);
     }
 
     #[test]
@@ -1060,4 +1076,36 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
     run(&db, "INSERT INTO unpinned VALUES (3)");
     assert!(saved_range(&db).oldest >= last);
     verify_and_close(db);
+
+    let (db, _, reads) = pinned_log("event-policy-unbounded");
+    let writer = support::named(&db, support::agent(&"x".repeat(96 << 10)));
+    for id in 10..170 {
+        run(&writer, &format!("INSERT INTO unpinned VALUES ({id})"));
+    }
+    drop(writer);
+    db.run_all(&[
+        "CREATE TABLE unrelated (id INT PRIMARY KEY)",
+        "CREATE EVENT TYPE later WHEN INSERT ON unpinned",
+        "CREATE SINK unbounded",
+        "CREATE ROUTE to_unbounded EVENT later TO unbounded",
+        "INSERT INTO unpinned VALUES (1), (2)",
+    ]);
+    db.run_maintenance_cycle().unwrap();
+    let db = Arc::new(db);
+    let writer = Arc::downgrade(&db);
+    let _connection = db
+        .connect_sink("unbounded", None, move |event| {
+            if event.values()["id"] == contextdb::Value::Int64(2) {
+                // The previous delivery is saved, and maintenance has yet to scan for age.
+                let db = writer.upgrade().unwrap();
+                reads.store(0, SeqCst);
+                run(&*db, "INSERT INTO unrelated VALUES (1)");
+                let bytes = reads.load(SeqCst);
+                assert!(bytes < 4 << 20, "write after delivery read {bytes} bytes");
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    verify_and_close(Arc::into_inner(db).unwrap());
 }

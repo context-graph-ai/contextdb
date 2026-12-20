@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::commit::CommitKind::{Bookkeeping, Engine, Refusals, ScheduleDue};
-use crate::commit::{Open, set_firing};
+use crate::commit::{Open, Work, set_firing};
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{Read, VectorNumber};
 use crate::system::locked;
@@ -121,20 +121,16 @@ fn stages(
         }),
     };
     let delivery = deliver(open, report)?;
-    let mut changed = delivery.progressed;
-    changed |= run_schedules(open)?;
-    let more_delivery = match delivery.has_more_deliveries(open)? {
-        Some(more) => more,
-        None => {
-            report.work_remaining = Some(true);
-            false
-        }
-    };
-    let delivery_deferred = delivery.deferred;
-    drop(delivery);
+    let mut changed = run_schedules(open)? || delivery.progressed;
     // Rows removed in this cycle are gone before its vector steps, which build for what stays.
     let more_removal = remove::run(open, state, report, &check)?;
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
+    let more_delivery = delivery.has_more_deliveries(open)?.unwrap_or_else(|| {
+        report.work_remaining = Some(true);
+        false
+    });
+    let delivery_deferred = delivery.deferred;
+    drop(delivery);
     changed |= open.access_denials.save_each(&mut |principal, counts| {
         let mut staged = open.turn()?.begin()?;
         let changes = staged.work().changes;
@@ -575,6 +571,12 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                         ))
                     })
             };
+            let move_due = |work: Work<'_>, next| {
+                let mut catalog = work.catalog.next(work.quota)?;
+                catalog.advance_schedule(name, next, work.changes)?;
+                *work.catalog = Arc::new(catalog);
+                Ok::<(), Error>(())
+            };
             let ScheduleKind::Callback {
                 name: code,
                 missed_tick_policy,
@@ -584,13 +586,12 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 // An event schedule saves one tick, and moves its due time past every interval
                 // elapsed.
                 let saved = after(ticks).and_then(|next| {
-                    let mut catalog = staged.catalog.next(&staged.quota)?;
-                    catalog.advance_schedule(name, next, staged.work().changes)?;
-                    *staged.work().catalog = Arc::new(catalog);
+                    move_due(staged.work(), next)?;
                     staged.commit(ScheduleDue { schedule: name })
                 });
                 match saved {
                     Ok(()) => changed = true,
+                    Err(Error::SinkBacklogFull { .. }) => break,
                     Err(error) => {
                         failure.get_or_insert(error);
                         break;
@@ -613,9 +614,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let next = after(advance)?;
             let missed = *missed_tick_policy == FailLoud && ticks > 1;
             let callback = open.triggers.schedule_callback(name, code)?;
-            let mut catalog = staged.catalog.next(&staged.quota)?;
-            catalog.advance_schedule(name, next, staged.work().changes)?;
-            *staged.work().catalog = Arc::new(catalog);
+            move_due(staged.work(), next)?;
             let crate::commit::HostRun {
                 write: staged,
                 result,
@@ -639,13 +638,14 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
             let kind = if wrote { Engine } else { Bookkeeping };
             let result = result.and_then(|()| staged.commit(kind));
             if let Err(error) = result {
+                if matches!(error, Error::SinkBacklogFull { .. }) {
+                    break;
+                }
                 let mut settlement = open.turn()?.begin()?;
                 let current = settlement.catalog.named.get(&key);
                 let same = current.is_some_and(|entry| Arc::ptr_eq(entry, &declared));
                 if same && settlement.catalog.schedules.get(name) == Some(&due) {
-                    let mut catalog = settlement.catalog.next(&settlement.quota)?;
-                    catalog.advance_schedule(name, next, settlement.work().changes)?;
-                    *settlement.work().catalog = Arc::new(catalog);
+                    move_due(settlement.work(), next)?;
                     settlement.commit(Bookkeeping)?;
                 }
                 failure.get_or_insert(error);

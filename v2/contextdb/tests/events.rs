@@ -78,7 +78,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                     host.execute(&sql, &params! { "p" => parent })?;
                 }
                 match outcome {
-                    "panic" => panic!("callback failed"),
+                    "panic" => panic!("{}", "x".repeat(4096)),
                     "control" => {
                         host.execute("SET MEMORY_LIMIT 256M", &params! {})?;
                     }
@@ -233,19 +233,23 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             } else if matches!(outcome, "panic" | "control") {
                 let committed = tx.commit();
                 let shown = committed.as_ref().unwrap_err().to_string();
-                assert!(
-                    shown.contains(if outcome == "panic" {
-                        "derive"
-                    } else {
-                        "refused in a callback"
-                    }),
-                    "{outcome}: {shown}"
-                );
-                assert!(matches!(
-                    (committed, outcome),
-                    (Err(Error::TriggerCallbackFailed { .. }), "panic")
-                        | (Err(Error::CallbackReentry { .. }), "control")
-                ));
+                match (committed, outcome) {
+                    (
+                        Err(Error::TriggerCallbackFailed {
+                            trigger_name,
+                            reason,
+                        }),
+                        "panic",
+                    ) => {
+                        assert_eq!(trigger_name, "derive");
+                        assert_eq!(reason, format!("panic: {}... (4103 bytes)", "x".repeat(57)));
+                        assert!(shown.contains(&format!("derive: {reason}")), "{shown}");
+                    }
+                    (Err(Error::CallbackReentry { .. }), "control") => {
+                        assert!(shown.contains("refused in a callback"), "{shown}");
+                    }
+                    _ => panic!("{outcome}: {shown}"),
+                }
             } else if outcome == "refused" {
                 let result = tx.commit();
                 assert!(matches!(result, Err(Error::ForeignKeyViolation { .. })));

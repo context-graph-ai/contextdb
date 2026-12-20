@@ -621,4 +621,27 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
         support::json(&denied[0], "body"),
         json!({"rule": "context", "count": 2})
     );
+
+    db.run_all(&[
+        "INSERT INTO t VALUES (1, NULL)",
+        "CREATE TABLE child (id INT PRIMARY KEY, cx UUID CONTEXT_ID, note TEXT NOT IN EVENTS, \
+         pid INT REFERENCES t(id) FOLLOWS PARENT PURGE) HISTORY CURRENT ONLY SYNC OFF",
+        "CREATE EVENT TYPE born WHEN INSERT ON child",
+        "CREATE SINK reader",
+        "CREATE ROUTE births EVENT born TO reader",
+    ]);
+    for id in 1..=2 {
+        let cx = support::context(id);
+        let insert = format!("INSERT INTO child VALUES ({id}, '{cx}', 'actual', 1)");
+        support::run(&db, &insert);
+    }
+    let inserted = "SHOW EVENTS WHERE type = 'row.insert' AND subject = 'child'";
+    let saved = || support::listed_event_ids(&support::rows(&db, inserted));
+    let before = saved();
+    assert_eq!(before.len(), 2);
+    support::run(&db, "DELETE FROM child");
+    support::run(&scoped, "PURGE FROM child WHERE note = 'different'");
+    assert_eq!(saved(), [before[0]], "the hidden row's event remains");
+    support::run(&db, "PURGE FROM t WHERE id = 1, child WHERE id = 999");
+    assert!(saved().is_empty(), "the deleted child follows its parent");
 }

@@ -379,4 +379,33 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         .map(|row| row[0].clone())
         .collect();
     assert!(names.contains(&text("quoted_beat")) && names.contains(&text("counted_tx")));
+
+    let now = Arc::new(AtomicU64::new(100));
+    let options = clock_options(Arc::new(At(now.clone())));
+    let db = open_with(&support::folder("schedule-expiry-backlog"), options).unwrap();
+    db.run_all(&[
+        "CREATE SCHEDULE timer EVERY 1 SECONDS",
+        "CREATE EVENT TYPE tick WHEN SCHEDULE timer",
+        "CREATE SINK bounded MAX_WAITING_BYTES 1 OVERFLOW_POLICY 'refuse-writes'",
+        "CREATE ROUTE refused_tick EVENT tick TO bounded",
+        "CREATE TABLE blocked (id INT PRIMARY KEY) RETAIN 1 SECONDS",
+        "INSERT INTO blocked VALUES (1)",
+        "CREATE EVENT TYPE blocked_expiry WHEN DELETE ON blocked",
+        "CREATE ROUTE refused_expiry EVENT blocked_expiry TO bounded",
+        "CREATE TABLE ready (id INT PRIMARY KEY) RETAIN 1 SECONDS",
+        "INSERT INTO ready VALUES (1)",
+        "CREATE EVENT TYPE ready_expiry WHEN DELETE ON ready",
+        "CREATE SINK expiry",
+        "CREATE ROUTE routed_expiry EVENT ready_expiry TO expiry",
+    ]);
+    let expiry = connect(&db, "expiry");
+    now.store(101, SeqCst);
+    assert!(db.run_maintenance_cycle().unwrap().work_remaining == Some(true));
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM blocked"), 1);
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM ready"), 0);
+    assert!(ticks(&db).is_empty());
+    run(&db, "CREATE OR REPLACE SINK bounded");
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(expiry.events.lock().unwrap()[0].route, "routed_expiry");
+    assert_eq!(ticks(&db).len(), 1);
 }
