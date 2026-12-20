@@ -341,8 +341,9 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
     };
     let (none, scope) = (Scope::of(name, &[]), crate::query::scope(table));
     let ctx = given.ctx.over(&found);
+    let bindings = (&ctx).into();
     for (at, expr) in exprs.into_iter().enumerate() {
-        bind(expr, if at < plain { &none } else { &scope }, &ctx)?;
+        bind(expr, if at < plain { &none } else { &scope }, bindings)?;
     }
     Ok(found)
 }
@@ -591,7 +592,7 @@ pub(super) fn columns(
         // An aggregate is typed by what it answers: binding, which has passed, knows none.
         let mut expr = column.expr.clone();
         aggregate::typed(&mut expr);
-        let column_type = kind(&expr, scope, ctx).ok().flatten();
+        let column_type = kind(&expr, scope, ctx.into()).ok().flatten();
         Ok(ColumnDef {
             name,
             column_type: column_type.unwrap_or(ColumnType::Text),

@@ -38,9 +38,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::time::Duration;
 
-pub(crate) use expression::{
-    EvalContext, Kept, eval, most_bytes, scope, sort_order, written_reads as reads,
-};
+pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
 pub(crate) use for_write::{Asked, named_keys, rows_for_write, walk_for_write};
 pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
 pub(crate) use subquery::tables_read;

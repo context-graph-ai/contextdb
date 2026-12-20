@@ -178,6 +178,37 @@ impl Kept {
     }
 }
 
+/// The values available when binding an expression.
+#[derive(Clone, Copy)]
+pub(crate) struct Bindings<'a> {
+    pub(super) params: &'a HashMap<String, Value>,
+    subqueries: Option<&'a [Subquery]>,
+}
+
+impl<'a> Bindings<'a> {
+    pub(super) fn prepared(self, query: &Select) -> Option<&'a Subquery> {
+        self.subqueries?.iter().find(|entry| entry.at == query.at.0)
+    }
+}
+
+impl<'a> From<&'a HashMap<String, Value>> for Bindings<'a> {
+    fn from(params: &'a HashMap<String, Value>) -> Self {
+        Self {
+            params,
+            subqueries: None,
+        }
+    }
+}
+
+impl<'a> From<&EvalContext<'a>> for Bindings<'a> {
+    fn from(ctx: &EvalContext<'a>) -> Self {
+        Self {
+            params: ctx.params,
+            subqueries: Some(ctx.subqueries),
+        }
+    }
+}
+
 /// What an expression is worked out with beside its row: the values the statement bound, the
 /// statement's one time in milliseconds, which `NOW()` answers with, and the values of the
 /// statement's subqueries, each worked out once before any row; and, when the statement is
@@ -218,10 +249,6 @@ impl<'a> EvalContext<'a> {
         EvalContext { subqueries, ..self }
     }
 
-    pub(super) fn prepared(&self, query: &Select) -> Option<&'a Subquery> {
-        self.subqueries.iter().find(|entry| entry.at == query.at.0)
-    }
-
     /// Returns a reached subquery's values or its deferred user refusal.
     pub(super) fn subquery(&self, query: &Select) -> Result<&'a List> {
         match self.peek_subquery(query) {
@@ -237,7 +264,9 @@ impl<'a> EvalContext<'a> {
 
     /// Borrows a prepared result without reporting a deferred refusal.
     pub(super) fn peek_subquery(&self, query: &Select) -> Option<&'a SubqueryResult> {
-        self.prepared(query).map(|entry| &entry.result)
+        Bindings::from(self)
+            .prepared(query)
+            .map(|entry| &entry.result)
     }
 }
 
@@ -379,7 +408,7 @@ fn worked<'a>(
                 for arg in args {
                     let first = value(arg)?;
                     if let Value::Int64(whole) = *first
-                        && super::bind::kind(expr, scope, ctx)? == Some(ColumnType::Real)
+                        && super::bind::kind(expr, scope, ctx.into())? == Some(ColumnType::Real)
                     {
                         return Ok(Cow::Owned(Value::Float64(whole as f64)));
                     }
@@ -682,25 +711,22 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
     }
 }
 
-/// Marks the columns an already bound write expression reads.
-pub(crate) fn written_reads(
-    expr: &Expr,
-    scope: &Scope,
-    _params: &HashMap<String, Value>,
-    read: &mut [bool],
-) -> Result<()> {
-    mark(expr, scope, read);
-    Ok(())
-}
-
 /// Binds an expression and marks the columns it reads.
-pub(super) fn reads(
+pub(crate) fn reads<'a>(
     expr: &Expr,
     scope: &Scope,
-    ctx: &EvalContext,
+    bindings: impl Into<Bindings<'a>>,
     read: &mut [bool],
 ) -> Result<()> {
-    bind(expr, scope, ctx)?;
+    let bindings = bindings.into();
+    // Write callers that only pass parameters already bound expressions with subqueries in `written`.
+    if bindings.subqueries.is_some()
+        || !holds(expr, |expr| {
+            matches!(expr, Expr::Subquery(_) | Expr::InSubquery { .. })
+        })
+    {
+        bind(expr, scope, bindings)?;
+    }
     mark(expr, scope, read);
     Ok(())
 }

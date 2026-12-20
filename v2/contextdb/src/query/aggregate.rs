@@ -123,7 +123,7 @@ impl Groups {
             list: select.columns.clone(),
         };
         for key in &groups.keys {
-            let column_type = kind(key, scope, ctx)?.unwrap_or(ColumnType::Text);
+            let column_type = kind(key, scope, ctx.into())?.unwrap_or(ColumnType::Text);
             mark(key, scope, wanted);
             let name = groups.columns.len().to_string();
             groups.columns.push(made_as(None, &name, column_type).0);
@@ -167,7 +167,7 @@ impl Groups {
         for expr in select.having.iter().chain(order).chain(list) {
             let mut expr = expr.clone();
             typed(&mut expr);
-            bind(&expr, scope, ctx)?;
+            bind(&expr, scope, ctx.into())?;
         }
         Ok(Some(groups))
     }
@@ -328,7 +328,7 @@ fn over_group(
     let column_type = if every_row {
         None
     } else {
-        let kind = kind(of, scope, ctx)?;
+        let kind = kind(of, scope, ctx.into())?;
         mark(of, scope, wanted);
         kind
     };

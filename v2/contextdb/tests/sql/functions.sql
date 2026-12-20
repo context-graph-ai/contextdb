@@ -223,23 +223,26 @@ SELECT id FROM camera_checks ORDER BY id;
 id  (read 1, compared 0)
 7
 
-# A stored function binds its subquery against the current table each time it runs.
-CREATE TABLE lookup_values (value INTEGER, seen BOOLEAN);
-INSERT INTO lookup_values VALUES (5, FALSE);
-CREATE FUNCTION mark_lookup AS 'UPDATE lookup_values SET seen = TRUE WHERE value IN (SELECT value FROM lookup_values)';
+# A stored function binds its subquery and graph column types each time it runs.
+CREATE TABLE lookup_values (id UUID PRIMARY KEY, value INTEGER, seen BOOLEAN);
+INSERT INTO lookup_values VALUES ('00000000-0000-0000-0000-000000000002', 5, FALSE);
+CREATE TABLE edges (source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL);
+INSERT INTO edges VALUES ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'LOOKUP');
+CREATE FUNCTION mark_lookup AS 'UPDATE lookup_values SET seen = TRUE
+  WHERE value IN (SELECT graph_value FROM GRAPH_TABLE(
+    edges MATCH (a)-[]->(n) COLUMNS (n.value AS graph_value)))
+    AND value IN (SELECT value FROM lookup_values)';
 CREATE TRIGGER mark_on_insert AFTER INSERT ON sites FOR EACH ROW EXECUTE FUNCTION mark_lookup();
 INSERT INTO sites VALUES (1, 'first');
-
 SELECT seen FROM lookup_values;
 ----
 seen  (read 1, compared 0)
 true
 
 DROP TABLE lookup_values;
-CREATE TABLE lookup_values (value TEXT, seen BOOLEAN);
-INSERT INTO lookup_values VALUES ('ready', FALSE);
+CREATE TABLE lookup_values (id UUID PRIMARY KEY, value TEXT, seen BOOLEAN);
+INSERT INTO lookup_values VALUES ('00000000-0000-0000-0000-000000000002', 'ready', FALSE);
 INSERT INTO sites VALUES (2, 'second');
-
 SELECT seen FROM lookup_values;
 ----
 seen  (read 1, compared 0)

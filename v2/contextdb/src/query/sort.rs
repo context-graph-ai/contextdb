@@ -45,7 +45,7 @@ pub(super) fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<Co
     if matches!(expr, Expr::Subquery(_)) {
         return None;
     }
-    match bind::kind(expr, scope, ctx).ok().flatten() {
+    match bind::kind(expr, scope, ctx.into()).ok().flatten() {
         Some(ColumnType::Integer) => Some(ColumnType::Real),
         Some(ColumnType::Vector(_)) if !matches!(expr, Expr::Column(_)) => None,
         of => of,

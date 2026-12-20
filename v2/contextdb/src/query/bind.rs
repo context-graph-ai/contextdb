@@ -1,7 +1,7 @@
 //! Binding: every name of an expression resolved and every type known before a row is read, so
 //! that whether a statement is refused never depends on the rows.
 
-use super::expression::{EvalContext, Scalar, Scope, refused, scalar, unbound};
+use super::expression::{Bindings, Scalar, Scope, refused, scalar, unbound};
 use crate::sql::ast::{BinOp, UnaryOp};
 use crate::sql::{Expr, not_supported};
 use crate::types::ColumnType::{Json, Timestamp, Uuid, Vector};
@@ -10,16 +10,16 @@ use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 /// Refuses what no row could answer: a column no table in reach has, a `$name` nothing is bound
 /// to, a function this version does not work out, and a comparison between two types that
 /// neither compare nor convert.
-pub(super) fn bind(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Result<()> {
-    kind(expr, scope, ctx).map(|_| ())
+pub(super) fn bind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<()> {
+    kind(expr, scope, bindings).map(|_| ())
 }
 
 /// The type of an expression's value, or `None` where it is not known before a row is read:
 /// NULL, a row value, and arithmetic over either.
-pub(super) fn kind(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Result<Option<ColumnType>> {
-    let params = ctx.params;
-    let kind = |expr: &Expr| kind(expr, scope, ctx);
-    let gives = |query| ctx.prepared(query).and_then(|entry| entry.column_type);
+pub(super) fn kind(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Option<ColumnType>> {
+    let params = bindings.params;
+    let kind = |expr: &Expr| kind(expr, scope, bindings);
+    let gives = |query| bindings.prepared(query).and_then(|entry| entry.column_type);
     // The types of one side of IN: those of a row value, or the one type of anything else.
     let side = |expr: &Expr| expr.sides().iter().map(kind).collect::<Result<Vec<_>>>();
     let constant = |expr: &Expr| match expr {

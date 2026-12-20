@@ -210,7 +210,7 @@ impl<'a> Graph<'a> {
         }
         let filter = pattern.filter.as_ref();
         if let Some(filter) = filter {
-            bind(filter, &scope, &given.ctx)?;
+            bind(filter, &scope, (&given.ctx).into())?;
         }
         let (mut picks, mut props) = (Vec::new(), Vec::new());
         output.grow((pattern.columns.len() * size_of::<ColumnDef>()) as u64)?;
