@@ -3,7 +3,8 @@
 //!
 //! A SQL function runs under the writer's turn, and its writes commit together with the sink's
 //! position, so a delivery is done exactly when its effects are saved. A refused function leaves
-//! the delivery owed and saves `function failed` as the sink's last failure.
+//! `function failed` as the sink's last failure and leaves the delivery owed until its attempt
+//! limit is reached.
 //!
 //! Each host call takes three steps: choose the next delivery, call the sink, save its outcome.
 //! Before the call, a commit saves that the delivery is in flight. That commit looks again
@@ -16,28 +17,29 @@
 
 mod sql;
 
-use crate::commit::CommitKind::{Bookkeeping, Engine};
+use crate::commit::CommitKind::{Bookkeeping, Reaction};
 use crate::commit::{Open, Refusal};
 use crate::events::{ConnectedSink, Resume, Stop};
 use crate::memory::{Lease, Owned};
 use crate::query::{Reader, Visible};
 use crate::schema::{Catalog, Function, Named, RowRead, Table};
 use crate::store::{
-    ChangeSet, DeliveryFailure, OwnedPendingId, PendingDelivery, PendingId, PendingState,
-    Read as _, SinkPosition, StoredEvent, View,
+    Access, Cell, ChangeSet, DeliveryFailure, EventRecord, Key, OwnedPendingId, PendingDelivery,
+    PendingId, PendingState, Read as _, RowHeader, SinkPosition, StoredEvent, View, event_bill,
 };
 use crate::system::{locked, try_locked};
-use crate::types::event::EventId;
+use crate::types::event::{CommitCause, EventId, EventType};
 use crate::types::{
     Error, MaintenanceReport, Result, RowOperation, SinkError, SinkEvent, SinkPayload, TxId, Value,
 };
 use sql::run_sql_delivery;
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
-/// The most host calls and SQL attempts one pass makes.
+/// The most deliveries a pass tries or settles without a call.
 const PASS_CALLS: usize = 256;
 
 /// Bounds log work before a resumed sink returns to earlier pending deliveries.
@@ -46,7 +48,7 @@ const LOG_SHARE: usize = PASS_CALLS / 2;
 
 /// Work confirmed by a delivery pass and work left for the next cycle.
 pub(crate) struct PassReport {
-    /// At least one attempt made progress in this pass.
+    /// The pass attempted or settled at least one delivery.
     pub(crate) progressed: bool,
     /// Host calls saved as Delivered and SQL deliveries committed successfully.
     /// Permanent host failures finish an obligation without adding to this count.
@@ -93,6 +95,7 @@ impl PassReport {
     /// Notes that `id` was tried by `runner` and is left owed.
     fn note_tried_and_owed(
         &mut self,
+        open: &Open,
         id: PendingId<'_>,
         runner: &Runner,
         action: OnRetry,
@@ -106,7 +109,7 @@ impl PassReport {
             by,
             action,
         });
-        Ok(())
+        defer(open, &mut self.deferred, 1)
     }
 
     /// Whether another pass would find a delivery to make now, ticks just routed included: the
@@ -220,13 +223,12 @@ impl Identity {
     }
 }
 
-/// Makes at most `PASS_CALLS` host calls and SQL attempts in total, taking sinks in turn, from
+/// Tries or settles at most `PASS_CALLS` deliveries in total, taking sinks in turn, from
 /// where the last pass that made all its calls stopped. A disconnected callback contributes its
 /// waiting count without reading events. Does nothing while another pass, a PURGE or a seek
-/// runs. A refused SQL function is counted in `deferred` and saved on its sink as `function
-/// failed`, when the delivery and its function are still the ones the call ran; if either
-/// changed meanwhile, nothing is saved and the delivery is chosen again. A cleanup that then
-/// fails is named in `report.failure`.
+/// runs. A refused SQL function leaves `function failed` on its sink and counts in `deferred`
+/// while attempts remain. If the delivery or its function changed meanwhile, nothing is
+/// saved and the delivery is chosen again. A cleanup failure is named in `report.failure`.
 pub(crate) fn deliver(open: &Open, report: &mut MaintenanceReport) -> Result<PassReport> {
     report.delivered = Some(0);
     let Some(_pass) = try_locked(&open.deliveries.active) else {
@@ -288,44 +290,35 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                 .with_or_create_sink_counters(&open.quota, &next.id.sink, |_| ())?;
             match &*runner {
                 Runner::Function(_, function) => {
-                    // Checked before the saved values are bound, and again under the turn.
-                    open.admit_statement(&function.plan, &Reader::admin(), None)?;
-                    calls += 1;
                     run_sql_delivery(open, (&runner, function), next, pass)?;
                 }
                 Runner::Callback(callback) => {
-                    let from_log = next.pending.is_none();
                     // The outcome stays in `last` until the commit that saves it succeeds.
                     let runs = (&*runner, &callback.reader);
-                    let admitted = admit_delivery(open, runs, pass.last.as_ref(), next)?;
-                    if let Some(last) = pass.last.take().filter(|_| admitted.last_saved) {
+                    let (admitted, saved) = admit_delivery(open, runs, pass, next)?;
+                    if let Some(last) = pass.last.take().filter(|_| saved.is_some()) {
                         pass.count_saved_outcome(open, &last);
                     }
-                    let marked = match admitted.stage_result {
+                    match admitted {
                         // Chosen for a callback no longer connected: the sink goes back to its
                         // saved position and waits for the next pass, which runs the callback
                         // connected then.
-                        Admission::Reconnected => {
+                        Admission::Reconnected | Admission::Reselect => {
                             pass.reselect(open)?;
-                            pass.sinks[at].done = true;
-                            continue;
-                        }
-                        // Skipped as the choice skips a row its reader may not see: one from
-                        // the log is saved as pending when the pass next saves.
-                        Admission::Hidden => {
-                            pass.sinks[at].skipped |= from_log;
-                            defer(open, &mut pass.report.deferred, 1)?;
+                            pass.sinks[at].done = matches!(admitted, Admission::Reconnected);
                             continue;
                         }
                         Admission::Gone => continue,
-                        Admission::Marked(marked) => marked,
-                    };
-                    calls += 1;
+                        Admission::Settled => {}
+                        Admission::Marked(marked) => {
+                            let called = invoke_sink(open, callback, marked);
+                            pass.note_call_outcome(open, &runner, called)?;
+                        }
+                    }
                     pass.report.progressed = true;
-                    pass.last = Some(invoke_sink(open, callback, marked));
-                    pass.note_call_outcome(open, &runner)?;
                 }
             }
+            calls += 1;
             pass.capped = calls == PASS_CALLS;
         }
     }
@@ -334,10 +327,18 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
 
 /// Calls the sink's callback, once the mark is saved. Changes nothing in the store.
 fn invoke_sink(open: &Open, sink: &ConnectedSink, marked: Marked) -> CallOutcome {
-    let Marked(selected) = marked;
+    let Marked(mut selected) = marked;
+    let event = selected
+        .event
+        .as_deref()
+        .expect("marked only with a visible event");
+    *locked(&open.active_sink) = Some(std::mem::take(&mut selected.id.sink));
     let called = open
         .deliveries
-        .during_sink_call(|| (sink.code)(&selected.event));
+        .during_sink_call(selected.cause, || (sink.code)(event));
+    selected.id.sink = locked(&open.active_sink)
+        .take()
+        .expect("the callback's sink name is held until its call ends");
     let panicked = |_| Err(SinkError::OutcomeUncertain("host callback panicked".into()));
     let outcome = match called.unwrap_or_else(panicked) {
         Ok(()) => DeliveryOutcome::Delivered,
@@ -349,12 +350,14 @@ fn invoke_sink(open: &Open, sink: &ConnectedSink, marked: Marked) -> CallOutcome
 }
 
 impl Selected {
-    fn outcome(self, outcome: DeliveryOutcome) -> CallOutcome {
+    fn outcome(mut self, outcome: DeliveryOutcome) -> CallOutcome {
+        let names = (self.id.sink.len() + self.id.route.len()) as u64;
         CallOutcome {
             id: self.id,
             record: self.pending.unwrap_or(PendingDelivery::FRESH),
             outcome,
-            _identity: self.identity,
+            bill: self.bill,
+            _identity: self.held.split(names),
         }
     }
 }
@@ -394,8 +397,8 @@ struct SinkState {
     /// pass that made all its calls left it, and so must go back for the ones before that point
     /// once the log is done.
     wrap: Wrap,
-    /// The scan skipped a delivery it could not make now: the sink's reader may not see the
-    /// row, or the row did not fit in memory. It is saved as pending when the pass next saves.
+    /// The scan skipped a delivery it could not make now. It is saved as pending when the
+    /// pass next saves.
     skipped: bool,
     /// A row did not fit in memory.
     memory_refused: bool,
@@ -494,11 +497,7 @@ impl SinkState {
     /// counted against the memory limit before it is copied, and the old route's only once the
     /// old copy is gone.
     fn set_pending_after(&mut self, event: EventId, route: &str) -> Result<()> {
-        let before = self
-            .pending_after
-            .take()
-            .map_or(0, |(_, route)| route.len());
-        self.held.shrink(before as u64);
+        self.clear_pending_after();
         self.held.grow(route.len() as u64)?;
         self.pending_after = Some((event, route.to_owned()));
         Ok(())
@@ -506,11 +505,9 @@ impl SinkState {
 
     /// The sink's pending deliveries are looked at from the first again.
     fn clear_pending_after(&mut self) {
-        let before = self
-            .pending_after
-            .take()
-            .map_or(0, |(_, route)| route.len());
-        self.held.shrink(before as u64);
+        if let Some((_, route)) = self.pending_after.take() {
+            self.held.shrink(route.len() as u64);
+        }
     }
 }
 
@@ -541,26 +538,28 @@ impl PassState {
         })
     }
 
-    /// Notes the outcome in `last` before it is saved: moving past the call in pending order.
-    /// A retry or uncertain outcome defers the delivery and pauses this sink for the pass.
-    fn note_call_outcome(&mut self, open: &Open, runner: &Runner) -> Result<()> {
-        let Some(called) = &self.last else {
+    /// Save a retry or uncertain outcome before choosing again, so the declared attempt
+    /// limit decides whether this sink must pause.
+    fn note_call_outcome(
+        &mut self,
+        open: &Open,
+        runner: &Runner,
+        called: CallOutcome,
+    ) -> Result<()> {
+        let retry = called.outcome.retry_state(called.record).is_some();
+        self.last = Some(called);
+        if !retry {
             return Ok(());
-        };
-        let state = &mut self.sinks[self.at];
-        let id = called.id.borrowed();
-        let after = state.pending_after.as_ref();
-        if after.is_none_or(|after| (after.0, after.1.as_str()) < (id.event, id.route)) {
-            state.set_pending_after(id.event, id.route)?;
         }
-        if matches!(
-            called.outcome,
-            DeliveryOutcome::Retry | DeliveryOutcome::Uncertain
-        ) {
-            defer(open, &mut self.report.deferred, 1)?;
-            self.report
-                .note_tried_and_owed(id, runner, OnRetry::Pause)?;
-            state.done = true;
+        let (_, saved) = with_outcome_saved(open, self.last.as_ref(), |_, _, _| Ok(()))?;
+        if let Some(called) = self.last.take().filter(|_| saved.is_some()) {
+            self.count_saved_outcome(open, &called);
+            if saved == Some(true) {
+                self.sinks[self.at].done = true;
+                let id = called.id.borrowed();
+                self.report
+                    .note_tried_and_owed(open, id, runner, OnRetry::Pause)?;
+            }
         }
         Ok(())
     }
@@ -596,10 +595,10 @@ impl PassState {
             return Ok(());
         }
         let sinks = &self.sinks;
-        let saved = with_outcome_saved(open, last.as_ref(), |changes, held| {
+        let (_, saved) = with_outcome_saved(open, last.as_ref(), |changes, _, _| {
             for sink in sinks.iter().filter(moved) {
                 if sink.skipped {
-                    advance_sink_and_save_pending(changes, held, (&sink.name, sink.scan), None)?;
+                    advance_past(changes, (&sink.name, sink.scan), None)?;
                 }
                 if let Some(mut position) = changes.staged_position(&sink.name)?
                     && sink.memory_refused
@@ -613,7 +612,7 @@ impl PassState {
         for sink in &mut self.sinks {
             (sink.skipped, sink.memory_refused) = (false, false);
         }
-        if let Some(last) = last.filter(|_| saved.last_saved) {
+        if let Some(last) = last.filter(|_| saved.is_some()) {
             self.count_saved_outcome(open, &last);
         }
         Ok(())
@@ -676,23 +675,49 @@ enum DeliveryOutcome {
     Delivered,
     /// The sink gave up on the event for good. It is finished.
     Permanent,
-    /// It is tried again in a later pass.
+    /// It is tried again in a later pass while attempts remain.
     Retry,
-    /// The sink said so, or it panicked: it may have acted. It is tried again.
+    /// The sink said so, or it panicked: it may have acted. Retry while attempts remain.
     Uncertain,
-    /// The sink's SQL function was refused. It is tried again in a later cycle.
+    /// The sink's SQL function was refused. Retry in a later cycle while attempts remain.
     FunctionFailed,
+    /// The sink's reader could see neither side of the change.
+    Hidden,
+    /// The operator skipped this failed delivery or its function needed a row that is gone.
+    Missed,
+    /// The event's chain reached the cascade limit before its function could run.
+    CascadeLimit,
 }
+
+impl DeliveryOutcome {
+    fn retry_state(self, record: PendingDelivery) -> Option<PendingState> {
+        match self {
+            Self::Retry if record.state == PendingState::Idle => Some(PendingState::Idle),
+            Self::Retry | Self::Uncertain => Some(PendingState::Uncertain),
+            Self::FunctionFailed => Some(record.state),
+            _ => None,
+        }
+    }
+}
+
+/// Adds `count` deliveries to the `total` a pass or a cycle defers. Each is a delivery the
+/// store owes, so a total past a 64-bit count comes only from a damaged sink position.
+pub(super) fn defer(open: &Open, total: &mut u64, count: u64) -> Result<()> {
+    let Some(sum) = total.checked_add(count) else {
+        return Err(open.newest()?.0.damaged("inconsistent sink position"));
+    };
+    *total = sum;
+    Ok(())
+}
+
+// Selection in pending and log order, and the event each sink reader may see.
 
 /// What `next_candidate` found at a sink's next owed delivery.
 enum Candidate {
     /// Its event, ready to hand over.
     Selected(Selected),
-    /// A delivery that cannot be made now and stays owed: its row is gone or hidden from the
-    /// sink's reader, or, with `memory_refused`, did not fit in memory for a callback.
-    Skipped {
-        memory_refused: Option<MemoryRefusal>,
-    },
+    /// A delivery that cannot be made now and stays owed. A callback's memory refusal is recorded.
+    Skipped(Option<MemoryRefusal>),
     /// No delivery is left, or a SQL sink reached one it may not skip.
     End,
 }
@@ -729,7 +754,7 @@ fn select_delivery(
         let memory_refused = match candidate {
             Candidate::End => return Ok(None),
             Candidate::Selected(selected) => return Ok(Some(selected)),
-            Candidate::Skipped { memory_refused } => memory_refused,
+            Candidate::Skipped(memory_refused) => memory_refused,
         };
         if let Some(refusal) = memory_refused {
             state.memory_refused = true;
@@ -739,20 +764,12 @@ fn select_delivery(
                     counters.metrics.window_refused = true;
                 })?;
             let (sink, event, route) = (&state.name, refusal.event, &refusal.route);
-            pass.note_tried_and_owed(PendingId { sink, event, route }, runner, OnRetry::Skip)?;
+            let id = PendingId { sink, event, route };
+            pass.note_tried_and_owed(open, id, runner, OnRetry::Skip)?;
+        } else {
+            defer(open, &mut pass.deferred, 1)?;
         }
-        defer(open, &mut pass.deferred, 1)?;
     }
-}
-
-/// Adds `count` deliveries to the `total` a pass or a cycle defers. Each is a delivery the
-/// store owes, so a total past a 64-bit count comes only from a damaged sink position.
-pub(super) fn defer(open: &Open, total: &mut u64, count: u64) -> Result<()> {
-    let Some(sum) = total.checked_add(count) else {
-        return Err(open.newest()?.0.damaged("inconsistent sink position"));
-    };
-    *total = sum;
-    Ok(())
 }
 
 /// Whether the sink has a delivery ready now. For the same runner, a failed call in
@@ -776,7 +793,7 @@ fn has_ready_delivery(
         match next_candidate(looked, runner, state, &skip)? {
             Candidate::Selected(_) => return Ok(true),
             Candidate::End => return Ok(false),
-            Candidate::Skipped { .. } => {}
+            Candidate::Skipped(_) => {}
         }
     }
 }
@@ -786,444 +803,540 @@ fn has_ready_delivery(
 /// it (`Wrap`). The sink's position moves past each delivery looked at. Of an event's routes to
 /// the sink, the first by name is chosen; the others become pending with it and are chosen
 /// next. For the same runner, skip memory refusals and stop at a failed call.
-/// A SQL function's memory refusal is returned. Visibility is checked against the current
-/// tables and grants, which may have changed since the event was saved. Counts nothing.
+/// Visibility is checked against the current tables and grants, which may have changed since
+/// the event was saved. Counts nothing.
 fn next_candidate(
     looked: (&Open, &View, &Catalog),
     runner: &Runner,
     state: &mut SinkState,
     skip: &dyn Fn(PendingId<'_>) -> Option<OnRetry>,
 ) -> Result<Candidate> {
-    let (open, view, _) = looked;
-    // Charges the copy of the sink's name, and the route last read.
-    let mut probe = open
-        .quota
-        .lease(state.name.len() as u64, "delivery choice")?;
-    let name = state.name.clone();
-    let named = probe.bytes();
-    while !state.in_log {
-        probe.shrink(probe.bytes() - named);
+    let (_, view, _) = looked;
+    let name = state.name.as_str();
+    let mut found = None;
+    if !state.in_log {
+        let after = state
+            .pending_after
+            .as_ref()
+            .map(|(event, route)| PendingId {
+                sink: name,
+                event: *event,
+                route,
+            });
         let mut next = None;
-        let after = state.pending_after.as_ref();
-        let after = after.map(|(event, route)| PendingId {
-            sink: &name,
-            event: *event,
-            route,
-        });
-        view.pending_deliveries(&name, after, &mut |id, delivery| {
-            probe.grow(id.route.len() as u64)?;
-            next = Some((id.event, id.route.to_owned(), delivery));
-            Ok(false)
-        })?;
-        let Some((event, route, record)) = next else {
-            state.in_log = true;
-            break;
-        };
-        if let Wrap::UpTo(last, last_route) = &state.wrap
-            && (event, route.as_str()) > (*last, last_route.as_str())
-        {
-            state.wrap = Wrap::No;
-            return Ok(Candidate::End);
-        }
-        state.set_pending_after(event, &route)?;
-        let id = PendingId {
-            sink: &name,
-            event,
-            route: &route,
-        };
-        match skip(id) {
-            Some(OnRetry::Pause) => return Ok(Candidate::End),
-            Some(OnRetry::Skip) => continue,
-            None => {}
-        }
-        let mut load = Load::Unavailable;
-        view.with_event(event, |bytes| {
-            load = load_event(looked, runner, id, view.read_event(bytes)?)?;
-            Ok(())
-        })?;
-        if let Load::Ready { event, held } = load {
-            let source = (Some(record), view.commit());
-            return Selected::new(id, event, source, held).map(Candidate::Selected);
-        }
-        let memory_refused = MemoryRefusal::of(&load, event, route, &mut probe);
-        return Ok(Candidate::Skipped { memory_refused });
-    }
-    loop {
-        probe.shrink(probe.bytes() - named);
-        let mut found = None;
-        let mut paused = false;
-        // Once the log has given its share, a sink resumed partway goes back for the pending
-        // deliveries it left behind, if any wait; with none, the log goes on.
-        let behind = match &state.wrap {
-            Wrap::AfterLog(last, route) if state.from_log >= LOG_SHARE => {
-                let mut behind = false;
-                view.pending_deliveries(&name, None, &mut |id, _| {
-                    behind = (id.event, id.route) <= (*last, route.as_str());
-                    Ok(false)
-                })?;
-                Some(behind)
-            }
-            _ => None,
-        };
-        if behind == Some(false) {
-            state.wrap = Wrap::No;
-        }
-        let spent = behind == Some(true);
-        let range = (Included(state.scan), Unbounded);
-        view.events_oldest_first(range, &mut |event, bytes| {
-            if spent {
+        view.pending_deliveries(name, after, &mut |id, pending| {
+            if let Wrap::UpTo(last, route) = &state.wrap
+                && (id.event, id.route) > (*last, route.as_str())
+            {
+                found = Some(Candidate::End);
                 return Ok(false);
             }
-            state.scan = event.following();
-            // The record is read here, once: its routes are looked at, and a delivery is built
-            // from it while it is lent.
-            let record = view.read_event(bytes)?;
-            let route = record.routes_to(&name).map(|r| r.route).min();
-            let Some(route) = route else {
-                return Ok(true);
-            };
-            probe.grow(route.len() as u64)?;
-            let id = PendingId {
-                sink: &name,
-                event,
-                route,
-            };
-            let load = match skip(id) {
-                Some(action) => {
-                    paused = matches!(action, OnRetry::Pause);
-                    None
+            match skip(id) {
+                Some(OnRetry::Pause) => found = Some(Candidate::End),
+                Some(OnRetry::Skip) => return Ok(true),
+                None => {
+                    state.held.grow(id.route.len() as u64)?;
+                    next = Some((id.event, id.route.to_owned()));
+                    found = Some(Candidate::Skipped(None));
+                    view.with_event(id.event, |bytes| {
+                        let source = (Some(pending), event_bill(bytes));
+                        let saved = view.read_event(bytes)?;
+                        found = Some(load_event(looked, runner, id, saved, source)?);
+                        Ok(())
+                    })?;
                 }
-                None => Some(load_event(looked, runner, id, record)?),
-            };
-            found = Some((event, route.to_owned(), load));
+            }
             Ok(false)
         })?;
-        let Some((event, route, load)) = found else {
-            let Wrap::AfterLog(last, last_route) = std::mem::replace(&mut state.wrap, Wrap::No)
-            else {
-                return Ok(Candidate::End);
-            };
-            state.clear_pending_after();
-            state.in_log = false;
-            state.wrap = Wrap::UpTo(last, last_route);
-            state.from_log = 0;
-            return next_candidate(looked, runner, state, skip);
-        };
-        let Some(load) = load else {
-            if paused {
-                return Ok(Candidate::End);
+        if let Some(candidate) = found {
+            if next.is_some() {
+                state.clear_pending_after();
+                state.pending_after = next;
             }
-            state.skipped = true;
-            continue;
+            return Ok(candidate);
+        }
+        state.in_log = true;
+    }
+    // Once the log has given its share, a sink resumed partway goes back for the pending
+    // deliveries it left behind, if any wait; with none, the log goes on.
+    let mut spent = false;
+    if let Wrap::AfterLog(last, route) = &state.wrap
+        && state.from_log >= LOG_SHARE
+    {
+        view.pending_deliveries(name, None, &mut |id, _| {
+            spent = (id.event, id.route) <= (*last, route.as_str());
+            Ok(false)
+        })?;
+        if !spent {
+            state.wrap = Wrap::No;
+        }
+    }
+    let range = (Included(state.scan), Unbounded);
+    view.events_oldest_first(range, &mut |event, bytes| {
+        if spent {
+            return Ok(false);
+        }
+        state.scan = event.following();
+        // The record is read here, once: its routes are looked at, and a delivery is built
+        // from it while it is lent.
+        let saved = view.read_event(bytes)?;
+        let Some(route) = saved.routes_to(name).next() else {
+            return Ok(true);
         };
         let id = PendingId {
-            sink: &name,
+            sink: name,
             event,
-            route: &route,
+            route: route.route,
         };
-        if let Load::Ready { event, held } = load {
-            // Its other routes, pending once it is marked, are looked at next.
-            state.in_log = false;
-            state.from_log += usize::from(matches!(state.wrap, Wrap::AfterLog(..)));
-            let seen = view.commit();
-            return Selected::new(id, event, (None, seen), held).map(Candidate::Selected);
-        }
+        found = Some(match skip(id) {
+            Some(OnRetry::Pause) => Candidate::End,
+            Some(OnRetry::Skip) => return Ok(true),
+            None => {
+                let source = (None, event_bill(bytes));
+                load_event(looked, runner, id, saved, source)?
+            }
+        });
+        Ok(false)
+    })?;
+    let Some(candidate) = found else {
+        let Wrap::AfterLog(last, last_route) = std::mem::replace(&mut state.wrap, Wrap::No) else {
+            return Ok(Candidate::End);
+        };
+        state.clear_pending_after();
+        state.in_log = false;
+        state.wrap = Wrap::UpTo(last, last_route);
+        state.from_log = 0;
+        return next_candidate(looked, runner, state, skip);
+    };
+    if matches!(candidate, Candidate::Selected(_)) {
+        // Its other routes, pending once it is marked, are looked at next.
+        state.in_log = false;
+        state.from_log += usize::from(matches!(state.wrap, Wrap::AfterLog(..)));
+    } else {
         state.skipped = true;
-        let memory_refused = MemoryRefusal::of(&load, event, route, &mut probe);
-        return Ok(Candidate::Skipped { memory_refused });
     }
+    Ok(candidate)
 }
 
-impl MemoryRefusal {
-    /// The delivery `(event, route)` when `load` is a memory refusal. The route's memory,
-    /// counted against the memory limit in `probe`, moves with it.
-    fn of(load: &Load, event: EventId, route: String, probe: &mut Lease) -> Option<Self> {
-        if !matches!(load, Load::MemoryRefused) {
-            return None;
-        }
-        let held = probe.split(route.len() as u64);
-        Some(Self {
-            event,
-            route,
-            _held: held,
-        })
-    }
-}
-
-/// What `load_event` found for one delivery.
-enum Load {
-    /// The event to hand over, with the memory it holds.
-    Ready { event: SinkEvent, held: Lease },
-    /// The event is gone, erased, no longer routed to the sink, or hidden from its reader.
-    Unavailable,
-    /// The row does not fit in memory now, for a callback.
-    MemoryRefused,
-}
-
-/// The event of delivery `id`, built from `record`, its stored record, while the store lends it.
+/// Chooses a delivery while the store lends the event. For a callback that cannot fit it in
+/// memory, only the route is held for the refusal. A SQL function binds only under the
+/// writer's turn, after checking its reaction depth.
 fn load_event(
     (open, view, catalog): (&Open, &View, &Catalog),
     runner: &Runner,
     id: PendingId<'_>,
-    record: StoredEvent<'_>,
-) -> Result<Load> {
+    saved: StoredEvent<'_>,
+    (pending, bill): (Option<PendingDelivery>, u64),
+) -> Result<Candidate> {
+    let StoredEvent::Kept(record) = saved else {
+        return Ok(Candidate::Skipped(None));
+    };
+    let Some(route) = record.routes_to(id.sink).find(|r| r.route == id.route) else {
+        return Ok(Candidate::Skipped(None));
+    };
+    if record
+        .row_header()
+        .is_some_and(|header| catalog.by_id(header.table).is_none())
+    {
+        return Ok(Candidate::Skipped(None));
+    }
     let mut held = open.quota.lease(0, "delivery")?;
-    match sink_event((view, catalog), runner, id, record, &mut held) {
-        Err(Error::MemoryLimitExceeded { .. }) if matches!(runner, Runner::Callback(_)) => {
-            Ok(Load::MemoryRefused)
+    let choose = || {
+        let mut kind = Some(record.event_type());
+        let mut event = None;
+        if let Runner::Callback(callback) = runner {
+            let reader = &callback.reader;
+            if let Some(header) = record.row_header() {
+                let saved = record.event_type();
+                kind = sees((view, catalog), reader, header, saved, &mut held)?;
+            } else if !reader.is_admin() {
+                // A tick stays owed until an administrator connects.
+                return Ok(Candidate::Skipped(None));
+            }
+            if let Some(kind) = kind {
+                let payload = payload((view, catalog), record, kind, &mut held)?;
+                held.grow(
+                    (id.route.len() + route.event_type.len() + size_of::<SinkEvent>()) as u64,
+                )?;
+                event = Some(Box::new(SinkEvent {
+                    event_id: id.event,
+                    route: id.route.to_owned(),
+                    event_type: route.event_type.to_owned(),
+                    payload,
+                }));
+            }
         }
-        event => Ok(event?.map_or(Load::Unavailable, |event| Load::Ready { event, held })),
+        // The box moves as a pointer. Charge the names before copying them. Their charge
+        // moves with the id when the callback returns.
+        let names = (id.sink.len() + id.route.len()) as u64;
+        held.grow(names)?;
+        Ok(Candidate::Selected(Selected {
+            id: id.owned(),
+            event,
+            kind,
+            cause: if kind.is_some() {
+                reaction(view, id.event, &mut held)?
+            } else {
+                None
+            },
+            pending,
+            seen: view.commit(),
+            bill,
+            held,
+        }))
+    };
+    match choose() {
+        Err(Error::MemoryLimitExceeded { .. }) if matches!(runner, Runner::Callback(_)) => {
+            let refusal = MemoryRefusal {
+                event: id.event,
+                _held: open
+                    .quota
+                    .lease(id.route.len() as u64, "delivery refusal")?,
+                route: id.route.to_owned(),
+            };
+            Ok(Candidate::Skipped(Some(refusal)))
+        }
+        chosen => chosen,
     }
 }
 
-/// Builds the `SinkEvent` of delivery `id` and charges its memory to `held`. Returns `None`
-/// unless the saved event is kept and lists this sink and route, and either it is a row whose
-/// table still exists, or it is a tick. A callback is handed a row its reader can see, with every
-/// value, and a tick only when an administrator connected it. A SQL function is handed only the
-/// values it reads.
-fn sink_event(
+/// Builds only what the callback may see. A departure needs the key in the header alone.
+fn payload(
     (view, catalog): (&View, &Catalog),
-    runner: &Runner,
-    id: PendingId<'_>,
-    record: StoredEvent<'_>,
+    record: EventRecord<'_>,
+    kind: EventType,
     held: &mut Lease,
-) -> Result<Option<SinkEvent>> {
-    let StoredEvent::Kept(record) = record else {
-        return Ok(None);
-    };
-    let Some(listened) = record.routes_to(id.sink).find(|r| r.route == id.route) else {
-        return Ok(None);
-    };
-    let event = |payload| SinkEvent {
-        event_id: id.event,
-        route: id.route.to_owned(),
-        event_type: listened.event_type.to_owned(),
-        payload,
-    };
-    held.grow((id.route.len() + listened.event_type.len()) as u64)?;
-    let Some(header) = record.row_header() else {
-        let handed = match runner {
-            Runner::Callback(callback) => callback.reader.is_admin(),
-            Runner::Function(..) => true,
+) -> Result<SinkPayload> {
+    let invalid = || view.damaged("an invalid routed event");
+    let name = record.subject().ok_or_else(invalid)?;
+    held.grow(name.len() as u64)?;
+    let table = name.to_owned();
+    if kind == EventType::ScheduleDue {
+        return Ok(SinkPayload::ScheduleDue { schedule: table });
+    }
+    if kind == EventType::RowPurge {
+        let (key, _) = record.row_values(view, held, |_| true)?;
+        return Ok(SinkPayload::Purge { table, key });
+    }
+    let operation = RowOperation::from_event_type(kind).ok_or_else(invalid)?;
+    let (values, omitted_columns) =
+        if kind == EventType::RowDelete && record.event_type() == EventType::RowUpdate {
+            let header = record.row_header().ok_or_else(invalid)?;
+            let source = catalog.by_id(header.table).ok_or_else(invalid)?;
+            (primary_key(view, source, header.key, held)?, Vec::new())
+        } else {
+            record.row_values(view, held, |_| true)?
         };
-        let (Some(schedule), true) = (record.subject(), handed) else {
-            return Ok(None);
-        };
-        held.grow(schedule.len() as u64)?;
-        let schedule = schedule.to_owned();
-        return Ok(Some(event(SinkPayload::ScheduleDue { schedule })));
-    };
+    Ok(SinkPayload::Row {
+        table,
+        operation,
+        values,
+        omitted_columns,
+    })
+}
+
+/// The former side of a visibility move tells the sink only the declared primary key.
+fn primary_key(
+    view: &View,
+    table: &Table,
+    key: &[u8],
+    held: &mut Lease,
+) -> Result<BTreeMap<String, Value>> {
+    if table.key.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let columns = table.key.iter().map(|at| &table.meta.columns[*at].name);
+    let entry = crate::memory::node::<(String, Value)>();
+    held.grow(columns.clone().map(|name| entry + name.len() as u64).sum())?;
+    let mut scratch = held.split(0);
+    scratch
+        .grow(key.len() as u64 + table.key.len() as u64 * std::mem::size_of::<Value>() as u64)?;
+    held.grow(key.len() as u64)?;
+    let values = Key::from_bytes(key)
+        .values()
+        .filter(|values| values.len() == table.key.len())
+        .ok_or_else(|| view.damaged("an invalid row event key"))?;
+    Ok(columns.cloned().zip(values).collect())
+}
+
+/// Applies the query visibility rule to the access values saved in the event header.
+fn sees(
+    (view, catalog): (&View, &Catalog),
+    reader: &Reader,
+    header: RowHeader<'_>,
+    saved: EventType,
+    held: &mut Lease,
+) -> Result<Option<EventType>> {
     let Some(table) = catalog.by_id(header.table) else {
         return Ok(None);
     };
-    let values = match runner {
-        Runner::Callback(callback) => {
-            let values = record.row_values(view, held, |_| true)?;
-            if !sees((view, catalog), table, &callback.reader, &values, held)? {
-                return Ok(None);
-            }
-            values
-        }
-        Runner::Function(_, function) => match &function.reads {
-            RowRead::Columns { columns, .. } => {
-                let wanted = |name: &str| columns.iter().any(|column| column == name);
-                record.row_values(view, held, wanted)?
-            }
-            RowRead::Nothing => BTreeMap::new(),
-        },
+    let mut seeing = held.split(0);
+    let mut visible = match Visible::new(table, catalog, reader, &mut seeing) {
+        Ok(visible) => visible,
+        Err(Error::PrincipalRequired { .. }) => return Ok(None),
+        Err(error) => return Err(error),
     };
-    let Some(operation) = RowOperation::from_event_type(record.event_type()) else {
-        return Ok(None);
+    let rules = &table.rules;
+    let places = [
+        rules.context_column,
+        rules.scope_labels.as_ref().map(|(at, _)| *at),
+        rules.acl.as_ref().map(|(at, ..)| *at),
+    ];
+    let mut sees = |access: Access<'_>| {
+        let mut name = held.split(0);
+        name.grow(access.label.map_or(0, |label| label.len() as u64))?;
+        let values = [
+            access.context.map(|context| Value::Uuid(context.0)),
+            access.label.map(|label| Value::Text(label.to_owned())),
+            access.grant.map(Value::Uuid),
+        ];
+        visible.sees(view, |at| {
+            places
+                .iter()
+                .position(|place| *place == Some(at))
+                .and_then(|index| values[index].as_ref())
+        })
     };
-    held.grow(header.table_name.len() as u64)?;
-    Ok(Some(event(SinkPayload::Row {
-        table: header.table_name.to_owned(),
-        operation,
-        values,
-    })))
+    let now = sees(header.access)?;
+    let before = header.access_before.map_or(Ok(now), sees)?;
+    Ok(match (before, now) {
+        (true, true) => Some(saved),
+        (false, true) => Some(EventType::RowInsert),
+        (true, false) => Some(EventType::RowDelete),
+        (false, false) => None,
+    })
 }
 
-/// Whether `reader` may see the row of `table` whose values are `values`, as `view` and
-/// `catalog` have the tables, grants and labels.
-fn sees(
-    (view, catalog): (&View, &Catalog),
-    table: &Table,
-    reader: &Reader,
-    values: &BTreeMap<String, Value>,
-    held: &mut Lease,
-) -> Result<bool> {
-    let mut seeing = held.split(0);
-    match Visible::new(table, catalog, reader, &mut seeing) {
-        Ok(mut visible) => visible.sees(view, |at| {
-            let column = &table.meta.columns[at].name;
-            values.get(column).or_else(|| table.missing.get(at))
-        }),
-        Err(Error::PrincipalRequired { .. }) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
+// Admission under the writer turn, and atomic settlement of deliveries.
 
 /// In one commit, saves the last call's outcome and marks `next` in flight, so each delivery
 /// costs one sync. Under the writer's turn it first looks again whether the same callback runs
 /// the sink, whether `next` is still owed, and whether the reader still sees the row after
 /// any intervening write. An outcome for a delivery deleted meanwhile changes neither
-/// `waiting` nor a pending record. A delivery not marked is not called, and the pass chooses
-/// again.
+/// `waiting` nor a pending record. The pass settles a hidden row without calling code and
+/// chooses again if a different operation is now visible.
 fn admit_delivery(
     open: &Open,
     (runner, reader): (&Runner, &Reader),
-    last: Option<&CallOutcome>,
+    pass: &mut PassState,
     next: Selected,
-) -> Result<OutcomeSaved<Admission>> {
-    with_outcome_saved(open, last, |changes, held| {
+) -> Result<(Admission, Option<bool>)> {
+    let state = &mut pass.sinks[pass.at];
+    with_outcome_saved(open, pass.last.as_ref(), |changes, held, now| {
         if let Some(reason) = unavailable(open, runner, &next, Some(changes))? {
             return Ok(reason);
         }
-        if !still_seen(open, (changes.base(), reader), &next, held)? {
-            return Ok(Admission::Hidden);
+        let current = still_seen(open, changes.base(), reader, &next, held)?;
+        let id = next.id.borrowed();
+        // A hidden row advances the scan too. Earlier skipped deliveries wait for the next
+        // pass, while a sibling on this event can still be chosen in this one.
+        if next.pending.is_none() {
+            state.set_pending_after(id.event, id.route)?;
         }
-        advance_past(changes, held, &next)?;
-        let record = next.pending.unwrap_or(PendingDelivery::FRESH);
-        changes.put_pending(next.id.borrowed(), in_flight(record))?;
-        Ok(Admission::Marked(Marked(next)))
+        let outcome = if current.is_none() {
+            DeliveryOutcome::Hidden
+        } else if current != next.kind {
+            return Ok(Admission::Reselect);
+        } else if next.cause.is_some() {
+            if next.pending.is_none() {
+                advance_past(changes, (id.sink, id.event.following()), Some(id))?;
+            }
+            let record = next.pending.unwrap_or(PendingDelivery::FRESH);
+            changes.put_pending(id, in_flight(record))?;
+            return Ok(Admission::Marked(Marked(next)));
+        } else {
+            DeliveryOutcome::CascadeLimit
+        };
+        let delivery = (id, next.pending, next.bill);
+        stage_outcome(changes, delivery, outcome, now, None)?;
+        Ok(Admission::Settled)
     })
 }
 
-/// Whether the callback's `reader` still sees the row `selected` hands over, as `view` holds the
-/// store under the writer's turn. Looked at again only when a write committed since the choice:
-/// it may have taken away a grant or a label the choice relied on.
+/// Reads the header again under the writer's turn if a write may have changed the reader's
+/// access since selection. No row payload is unpacked.
 fn still_seen(
     open: &Open,
-    (view, reader): (&View, &Reader),
+    view: &View,
+    reader: &Reader,
     selected: &Selected,
     held: &mut Lease,
-) -> Result<bool> {
-    let SinkPayload::Row { table, values, .. } = &selected.event.payload else {
-        return Ok(true);
-    };
-    if view.commit() == selected.seen {
-        return Ok(true);
+) -> Result<Option<EventType>> {
+    let mut seen = selected.kind;
+    if view.commit() != selected.seen {
+        view.with_event(selected.id.event, |bytes| {
+            if let StoredEvent::Kept(record) = view.read_event(bytes)?
+                && let Some(header) = record.row_header()
+            {
+                let catalog = open.newest()?.1;
+                seen = sees((view, &catalog), reader, header, record.event_type(), held)?;
+            }
+            Ok(())
+        })?;
     }
-    let catalog = open.newest()?.1;
-    let Some(table) = catalog.table(table) else {
-        return Ok(false);
-    };
-    sees((view, &catalog), table, reader, values, held)
+    Ok(seen)
+}
+
+/// The cause of a reaction, from the triggering event's commit summary. At the largest
+/// representable depth there is no further reaction.
+fn reaction(view: &View, event_id: EventId, held: &mut Lease) -> Result<Option<CommitCause>> {
+    let mut depth = None;
+    let commit = event_id.commit();
+    let below = Some(EventId::new(commit, u32::MAX));
+    view.events_newest_first(below, &mut held.split(0), &mut |saved| {
+        if saved.id.commit() == commit {
+            depth = Some(saved.commit.cause().map_or(0, |cause| cause.depth));
+        }
+        Ok(false)
+    })?;
+    let depth = depth.ok_or_else(|| view.damaged("a delivery's commit summary is missing"))?;
+    Ok(depth
+        .checked_add(1)
+        .map(|depth| CommitCause { event_id, depth }))
 }
 
 /// What admission found of the chosen delivery under the writer's turn.
 enum Admission {
     /// The sink's callback was disconnected or replaced after the choice.
     Reconnected,
-    /// A write committed since the choice hides the row from the callback's reader. The
-    /// delivery stays owed.
-    Hidden,
+    /// The reader's view of the row changed. Choose it again.
+    Reselect,
+    /// The delivery was settled without handing it to the callback.
+    Settled,
     /// It is no longer owed.
     Gone,
     /// It is marked in flight.
     Marked(Marked),
 }
 
-/// What `with_outcome_saved` committed.
-struct OutcomeSaved<T> {
-    /// The last call's outcome was saved against its delivery.
-    last_saved: bool,
-    /// What the commit's own staging returned.
-    stage_result: T,
-}
-
-/// Stages `stage` in one bookkeeping commit that first saves the outcome of the call `last`.
+/// Stages `stage` in one bookkeeping commit that first saves the last call's outcome.
+/// Returns the stage's result and whether that call remains owed, if its outcome was saved.
 fn with_outcome_saved<T>(
     open: &Open,
     last: Option<&CallOutcome>,
-    stage: impl FnOnce(&mut ChangeSet, &mut Lease) -> Result<T>,
-) -> Result<OutcomeSaved<T>> {
-    let mut held = open.quota.lease(0, "skipped deliveries")?;
+    stage: impl FnOnce(&mut ChangeSet, &mut Lease, i64) -> Result<T>,
+) -> Result<(T, Option<bool>)> {
+    let mut held = open.quota.lease(0, "delivery admission")?;
     let mut staged = open.turn()?.begin()?;
-    let changes = &mut *staged.work().changes;
+    let work = staged.work();
+    let changes = work.changes;
     let now = crate::system::now_millis(&*open.clock);
-    let saved = match last {
-        Some(last) => stage_call_outcome(changes, last, now)?,
-        None => false,
-    };
-    let staged_value = stage(changes, &mut held)?;
-    staged.commit(Bookkeeping)?;
-    Ok(OutcomeSaved {
-        last_saved: saved,
-        stage_result: staged_value,
-    })
-}
-
-/// Stages the outcome of a call, only while its delivery is still marked in flight as the call
-/// left it, and answers whether it staged it. A delivery erased or moved past by a seek
-/// meanwhile is left as it is.
-fn stage_call_outcome(changes: &mut ChangeSet, called: &CallOutcome, now: i64) -> Result<bool> {
-    let id = called.id.borrowed();
-    let marked = in_flight(called.record);
-    if changes.staged_pending(id)? != Some(marked) {
-        return Ok(false);
+    // Save only while the delivery is still marked in flight as the call left it.
+    // A delivery erased or moved past by a seek meanwhile is left as it is.
+    let mut saved = None;
+    if let Some(called) = last {
+        let id = called.id.borrowed();
+        if changes.staged_pending(id)? == Some(in_flight(called.record)) {
+            let limit = work.catalog.require_sink(id.sink)?.max_attempts;
+            let delivery = (id, Some(called.record), called.bill);
+            let retry = stage_outcome(changes, delivery, called.outcome, now, limit)?;
+            saved = Some(retry);
+        }
     }
-    stage_outcome(changes, id, Some(called.record), called.outcome, now).map(|()| true)
+    let result = stage(changes, &mut held, now)?;
+    staged.commit(Bookkeeping)?;
+    Ok((result, saved))
 }
 
 /// Stages the end of delivery `id` with `outcome`: its sink's position, and its pending record.
 /// `record` is the pending record as the delivery was chosen, `None` for one taken from the log
 /// that has none. A position missing, or with nothing waiting for a finished delivery, is
-/// damage.
+/// damage. Returns whether the delivery remains owed.
 fn stage_outcome(
     changes: &mut ChangeSet,
-    id: PendingId<'_>,
-    record: Option<PendingDelivery>,
+    (id, record, bill): (PendingId<'_>, Option<PendingDelivery>, u64),
     outcome: DeliveryOutcome,
     now: i64,
-) -> Result<()> {
+    max_attempts: Option<NonZeroU32>,
+) -> Result<bool> {
+    if record.is_none() {
+        advance_past(changes, (id.sink, id.event.following()), Some(id))?;
+    }
     let damaged = || changes.base().damaged("inconsistent sink position");
     let position = changes.staged_position(id.sink)?.ok_or_else(damaged)?;
-    let update = after_outcome(position, record, outcome, now).ok_or_else(damaged)?;
+    let update =
+        after_outcome(position, record, outcome, now, bill, max_attempts).ok_or_else(damaged)?;
     match (update.pending, record) {
         (Some(pending), _) => changes.put_pending(id, pending)?,
         (None, Some(_)) => changes.remove_pending(id)?,
         (None, None) => {}
     }
-    changes.put_sink_position(id.sink, &update.position)
+    changes.put_sink_position(id.sink, &update.position)?;
+    Ok(update.pending.is_some())
 }
 
-/// The sink's position after a delivery ended with `outcome`, and its pending record. `record` is
-/// the record as the delivery was chosen, `None` for one taken from the log that has none. A
-/// finished delivery takes one off `waiting`. If `waiting` is already zero, or the attempts
-/// counter is at its maximum and cannot count one more, the store is damaged and `None` is
-/// answered. A delivered one also sets the time of the last delivery. A failed SQL function
-/// keeps the delivery owed and counts one more attempt only on a record it already has.
+/// Skips the failed, still-owed deliveries of this event through all routes or the named one.
+pub(crate) fn skip_event(
+    changes: &mut ChangeSet,
+    sink: &str,
+    event: EventId,
+    route: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let base = changes.base().clone();
+    let mut skipped = false;
+    // Every pending record precedes the sink's next event. Untouched sibling routes stay owed.
+    base.with_event(event, |bytes| {
+        for saved in base.routes_to_sink(bytes, sink)? {
+            if route.is_some_and(|route| route != saved.route) {
+                continue;
+            }
+            let id = PendingId {
+                sink,
+                event,
+                route: saved.route,
+            };
+            if let Some(record) = changes.staged_pending(id)?.filter(|record| record.failed()) {
+                let delivery = (id, Some(record), event_bill(bytes));
+                stage_outcome(changes, delivery, DeliveryOutcome::Missed, now, None)?;
+                skipped = true;
+            }
+        }
+        Ok(())
+    })?;
+    skipped
+        .then_some(())
+        .ok_or_else(|| Error::SinkDeliveryNotOwed {
+            sink: sink.to_owned(),
+            event_id: event,
+        })
+}
+
+/// The sink's position after a delivery and the pending record it leaves. A failed try keeps
+/// one more attempt until the sink's limit. Finished deliveries settle their count and bill.
 fn after_outcome(
     mut position: SinkPosition,
     record: Option<PendingDelivery>,
     outcome: DeliveryOutcome,
     now: i64,
+    bill: u64,
+    max_attempts: Option<NonZeroU32>,
 ) -> Option<OutcomeUpdate> {
     use DeliveryOutcome::*;
     let tried = record.unwrap_or(PendingDelivery::FRESH);
-    let attempts = tried.attempts.checked_add(1)?;
-    let again = |state| PendingDelivery { attempts, state };
-    let retried = match tried.state {
-        PendingState::Idle => PendingState::Idle,
-        _ => PendingState::Uncertain,
+    let retry = outcome.retry_state(tried);
+    let failure = match outcome {
+        Delivered | Hidden | Missed => None,
+        Permanent => Some(DeliveryFailure::Permanent),
+        CascadeLimit => Some(DeliveryFailure::CascadeLimit),
+        Retry => Some(DeliveryFailure::Transient),
+        Uncertain => Some(DeliveryFailure::Uncertain),
+        FunctionFailed => Some(DeliveryFailure::Function),
     };
-    let (pending, failure) = match outcome {
-        Delivered => (None, None),
-        Permanent => (None, Some(DeliveryFailure::Permanent)),
-        Retry => (Some(again(retried)), Some(DeliveryFailure::Transient)),
-        Uncertain => (
-            Some(again(PendingState::Uncertain)),
-            Some(DeliveryFailure::Uncertain),
-        ),
-        FunctionFailed => (
-            record.map(|record| again(record.state)),
-            Some(DeliveryFailure::Function),
-        ),
+    let pending = if let Some(state) = retry
+        && max_attempts.is_none_or(|n| tried.attempts < u64::from(n.get() - 1))
+    {
+        Some(PendingDelivery {
+            attempts: tried.attempts.checked_add(1)?,
+            state,
+        })
+    } else {
+        position.settle(bill)?;
+        if retry.is_some() || matches!(outcome, Missed | CascadeLimit) {
+            position.missed_deliveries = position.missed_deliveries.checked_add(1)?;
+        }
+        None
     };
-    if matches!(outcome, Delivered | Permanent) {
-        position.waiting = position.waiting.checked_sub(1)?;
-    }
     if outcome == Delivered {
         position.last_delivered_at_ms = Some(now);
     }
@@ -1242,17 +1355,6 @@ fn in_flight(record: PendingDelivery) -> PendingDelivery {
         state: PendingState::InFlight,
         ..record
     }
-}
-
-/// Moves the sink's `next` past `selected` when it was chosen from the log. Every other delivery
-/// the move passes, the event's other routes to the sink among them, is saved as pending.
-fn advance_past(changes: &mut ChangeSet, held: &mut Lease, selected: &Selected) -> Result<()> {
-    if selected.pending.is_some() {
-        return Ok(());
-    }
-    let id = selected.id.borrowed();
-    let to = (id.sink, id.event.following());
-    advance_sink_and_save_pending(changes, held, to, Some(id))
 }
 
 /// Why a chosen delivery can no longer run, under the turn.
@@ -1276,21 +1378,22 @@ fn unavailable(
 /// function. Asked under the writer's turn, so it takes no hold on any code: code another thread
 /// disconnects meanwhile is let go there, never by a holder of the turn.
 fn same_runner(open: &Open, runner: &Runner, sink: &str) -> Result<bool> {
-    let (sink_entry, function) = match runner {
-        Runner::Callback(callback) => {
-            return Ok(open.deliveries.connected_as(sink, callback.generation));
-        }
-        Runner::Function(sink, function) => (sink, function),
-    };
     let (view, catalog) = open.newest()?;
     let Some((entry, declared)) = catalog.sink(sink) else {
         return Ok(false);
     };
-    let now = declared.sink_type.function();
-    let now = now
-        .map(|name| catalog.function_entry(name, &view))
-        .transpose()?;
-    Ok(Arc::ptr_eq(entry, sink_entry) && now.is_some_and(|now| Arc::ptr_eq(now, function)))
+    match runner {
+        Runner::Callback(callback) => Ok(declared.sink_type.function().is_none()
+            && open.deliveries.connected_as(sink, callback.generation)),
+        Runner::Function(sink_entry, function) => {
+            let now = declared
+                .sink_type
+                .function()
+                .map(|name| catalog.function_entry(name, &view))
+                .transpose()?;
+            Ok(Arc::ptr_eq(entry, sink_entry) && now.is_some_and(|now| Arc::ptr_eq(now, function)))
+        }
+    }
 }
 
 /// Whether `next` is still owed: its event is kept and still routed to the sink by its route,
@@ -1315,10 +1418,10 @@ fn still_owed(changes: &ChangeSet, next: &Selected) -> Result<bool> {
 }
 
 /// Advances the sink's `next` to `to`, and saves each delivery it skips as pending, except
-/// `taken`, which the caller marks in flight itself. `waiting` does not change.
-fn advance_sink_and_save_pending(
+/// `taken`, which the caller marks in flight or settles. The event's other routes to the
+/// sink are included. `waiting` does not change.
+fn advance_past(
     changes: &mut ChangeSet,
-    held: &mut Lease,
     (sink, to): (&str, EventId),
     taken: Option<PendingId<'_>>,
 ) -> Result<()> {
@@ -1328,82 +1431,41 @@ fn advance_sink_and_save_pending(
     if to <= position.next {
         return Ok(());
     }
-    let skipped = skipped_deliveries(changes.base(), held, (sink, position.next, to), taken)?;
-    for skipped in &skipped {
-        let id = PendingId {
-            sink,
-            event: skipped.event,
-            route: &skipped.route,
-        };
-        changes.put_pending(id, PendingDelivery::FRESH)?;
-    }
+    // Walk the unchanged view and stage skipped routes directly, without copying their names.
+    let base = changes.base().clone();
+    let range = (Included(position.next), Excluded(to));
+    base.events_oldest_first(range, &mut |event, bytes| {
+        for saved in base.routes_to_sink(bytes, sink)? {
+            let id = PendingId {
+                sink,
+                event,
+                route: saved.route,
+            };
+            if Some(id) != taken {
+                changes.put_pending(id, PendingDelivery::FRESH)?;
+            }
+        }
+        Ok(true)
+    })?;
     position.next = to;
     changes.put_sink_position(sink, &position)
 }
 
-/// The deliveries of `sink` from `from` up to `to`, `taken` left out, charged to `held`.
-fn skipped_deliveries(
-    base: &View,
-    held: &mut Lease,
-    (sink, from, to): (&str, EventId, EventId),
-    taken: Option<PendingId<'_>>,
-) -> Result<Vec<SkippedDelivery>> {
-    let mut skipped = Vec::new();
-    base.events_oldest_first((Included(from), Excluded(to)), &mut |id, bytes| {
-        for route in base.routes_to_sink(bytes, sink)? {
-            if taken.is_some_and(|taken| (taken.event, taken.route) == (id, route.route)) {
-                continue;
-            }
-            held.grow((route.route.len() + 64) as u64)?;
-            held.room(&mut skipped, usize::MAX)?;
-            let route = route.route.to_owned();
-            skipped.push(SkippedDelivery { event: id, route });
-        }
-        Ok(true)
-    })?;
-    Ok(skipped)
-}
-
-/// A delivery a sink's scan skipped: the event and the route it is owed by.
-struct SkippedDelivery {
-    event: EventId,
-    route: String,
-}
-
-/// A chosen delivery: its id, its SinkEvent with the memory it holds, and where it came from.
+/// A chosen delivery: its id, its callback payload when visible, and where it came from.
 struct Selected {
     id: OwnedPendingId,
-    event: Box<SinkEvent>,
+    event: Option<Box<SinkEvent>>,
+    /// The event type visible to the reader, or None for a hidden row.
+    kind: Option<EventType>,
+    /// The triggering commit's depth is immutable, even if admission sees a newer view.
+    cause: Option<CommitCause>,
+    bill: u64,
     /// None when chosen directly from the log.
     pending: Option<PendingDelivery>,
     /// The commit of the view it was chosen from.
     seen: TxId,
-    /// Charges the names in `id`, which outlive the event as a call's outcome.
-    identity: Lease,
-    _held: Lease,
-}
-
-impl Selected {
-    /// The event is boxed, its box charged to `held`, so a Marked moves as a pointer. The sink's
-    /// name and the route are charged before they are copied.
-    fn new(
-        id: PendingId<'_>,
-        event: SinkEvent,
-        (pending, seen): (Option<PendingDelivery>, TxId),
-        mut held: Lease,
-    ) -> Result<Self> {
-        let names = (id.sink.len() + id.route.len()) as u64;
-        held.grow(std::mem::size_of::<SinkEvent>() as u64 + names)?;
-        let identity = held.split(names);
-        Ok(Self {
-            id: id.owned(),
-            event: Box::new(event),
-            pending,
-            seen,
-            identity,
-            _held: held,
-        })
-    }
+    /// Charges the event and the names in `id`, which outlive it as a call's outcome.
+    held: Lease,
 }
 
 /// A Selected whose mark is saved. Only `admit_delivery` makes one, so no call goes ahead of its
@@ -1416,6 +1478,7 @@ struct CallOutcome {
     id: OwnedPendingId,
     record: PendingDelivery,
     outcome: DeliveryOutcome,
+    bill: u64,
     /// Charges the names in `id`.
     _identity: Lease,
 }

@@ -7,7 +7,9 @@ mod support;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 
 use contextdb::event::EventId;
-use contextdb::{Database, Error, SinkConnection, SinkEvent, Value, params};
+use contextdb::{
+    Database, Error, RowOperation, SinkConnection, SinkEvent, SinkPayload, Value, params,
+};
 use support::*;
 
 /// The `SHOW EVENTS` rows of the row events, newest first.
@@ -79,6 +81,12 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     assert_eq!(unseen["connected"], Value::Bool(false));
     assert_eq!(unseen["attempts"], Value::Int64(0));
     assert_eq!(unseen["missed_before"], Value::Null);
+    assert_eq!(unseen["blocked_on_event"], Value::Null);
+    assert!(whole(&unseen, "waiting_bytes") > 0);
+    assert_eq!(unseen["max_waiting_bytes"], Value::Null);
+    assert_eq!(unseen["max_attempts"], Value::Null);
+    assert_eq!(unseen["overflow_policy"], text("drop-oldest"));
+    assert_eq!(unseen["missed_deliveries"], Value::Int64(0));
     let early = connect(&db, "early").events;
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!((report.delivered, report.deferred), (Some(3), Some(3)));
@@ -94,6 +102,8 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         (&done["waiting"], &done["connected"]),
         (&Value::Int64(0), &Value::Bool(true))
     );
+    assert_eq!(done["waiting_bytes"], Value::Int64(0));
+    assert_eq!(waits["waiting_bytes"], unseen["waiting_bytes"]);
     assert!(matches!(done["last_delivered_at"], Value::Timestamp(_)));
     let Value::Text(next) = &done["next_event"] else {
         panic!("a sink that delivered names its next event: {done:?}")
@@ -170,6 +180,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     }
     let lost = sink_row(&db, "late");
     assert!(matches!(&lost["missed_before"], Value::Text(_)), "{lost:?}");
+    assert!(whole(&lost, "missed_deliveries") > 0, "{lost:?}");
     // From the oldest event kept, the early sink is handed what is left, and its loss is cleared.
     db.seek_sink("early", None).unwrap();
     assert_eq!(sink_row(&db, "early")["missed_before"], Value::Null);
@@ -276,6 +287,7 @@ fn an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under() {
         "\"row.insert\"",
         "\"row.anything\"",
         "\"schedule.due\"",
+        "\"access.denied\"",
     ] {
         let sql = format!("CREATE EVENT TYPE {name} WHEN INSERT ON t");
         let refused = refusal(&db, &sql);
@@ -324,18 +336,20 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(report.delivered, Some(1));
     assert_eq!(rows(&db, "SELECT id FROM runs"), [[Value::Int64(1)]]);
     let shown = sink_row(&db, "runner");
-    let columns: Vec<_> = shown.keys().cloned().collect();
-    assert_eq!(columns.len(), 9);
+    assert_eq!(shown.len(), 15);
     assert_eq!(shown["type"], text("function"));
     assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
     assert_eq!(shown["connected"], Value::Bool(false));
     assert_eq!(shown["waiting"], Value::Int64(2));
-    assert_eq!(shown["attempts"], Value::Int64(0));
+    assert_eq!(shown["attempts"], Value::Int64(1));
+    let failed = &row_events(&db)[1];
+    let failed = listed_event_id(&[failed["commit"].clone(), failed["index"].clone()]);
+    assert_eq!(shown["blocked_on_event"], text(&failed.to_string()));
     assert_eq!(shown["last_failure"], text("function failed"));
     // A refused delivery is tried again in a later cycle, in order, until the function takes it.
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
-    // The pending events predate the new column. The replacement reads its default.
+    // The pending events predate the new column, so the replacement still fails.
     run(
         &db,
         "ALTER TABLE jobs ADD COLUMN fallback TEXT DEFAULT 'none'",
@@ -345,6 +359,13 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         "CREATE OR REPLACE FUNCTION record_run AS \
          'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, $jobs.fallback))'",
     );
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(3));
+    run(
+        &db,
+        "CREATE OR REPLACE FUNCTION record_run AS \
+         'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, ''none''))'",
+    );
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(report.delivered, Some(2));
     assert_eq!(report.work_remaining, Some(false));
@@ -353,12 +374,136 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(runs, [row(1, "a"), row(2, "none"), row(3, "c")]);
     let shown = sink_row(&db, "runner");
     assert_eq!(shown["waiting"], Value::Int64(0));
+    assert_eq!(shown["waiting_bytes"], Value::Int64(0));
+    assert_eq!(shown["blocked_on_event"], Value::Null);
+    assert_eq!(shown["missed_deliveries"], Value::Int64(0));
     assert_eq!(shown["last_failure"], text("function failed"));
     // A delivery saved with its effects is never run again.
     close(db);
     let db = open(&folder);
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
+}
+
+#[test]
+fn skip_and_attempt_limits_settle_failed_deliveries() {
+    let db = open(&folder("sink-skip"));
+    for sql in [
+        "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
+        "CREATE TABLE runs (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE FUNCTION record_run AS 'INSERT INTO runs VALUES ($jobs.id, $jobs.label)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON jobs",
+        "CREATE SINK out FUNCTION record_run",
+        "CREATE ROUTE to_out EVENT made TO out",
+        "INSERT INTO jobs VALUES (1, NULL)",
+        "INSERT INTO jobs VALUES (2, 'good')",
+    ] {
+        run(&db, sql);
+    }
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    let blocked = sink_row(&db, "out");
+    let Value::Text(event) = &blocked["blocked_on_event"] else {
+        panic!("failed delivery must identify its event: {blocked:?}");
+    };
+    let skip = format!("ALTER SINK out SKIP EVENT '{event}'");
+    assert!(matches!(
+        refusal(&db, &format!("{skip} ROUTE wrong")),
+        Error::SinkDeliveryNotOwed { .. }
+    ));
+    let commits = listed(&db, "commit");
+    run(&db, &format!("{skip} ROUTE to_out"));
+    assert_eq!(listed(&db, "commit"), commits);
+    assert!(matches!(
+        refusal(&db, &skip),
+        Error::SinkDeliveryNotOwed { .. }
+    ));
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+
+    run(&db, "INSERT INTO jobs VALUES (3, NULL)");
+    run(&db, "INSERT INTO jobs VALUES (4, 'also good')");
+    run(
+        &db,
+        "CREATE OR REPLACE SINK out FUNCTION record_run MAX_ATTEMPTS 1",
+    );
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(
+        rows(&db, "SELECT id FROM runs ORDER BY id"),
+        [[Value::Int64(2)], [Value::Int64(4)]]
+    );
+    let position = sink_row(&db, "out");
+    assert_eq!(position["waiting"], Value::Int64(0));
+    assert_eq!(position["waiting_bytes"], Value::Int64(0));
+    assert_eq!(position["blocked_on_event"], Value::Null);
+    assert_eq!(position["max_attempts"], Value::Int64(1));
+    assert_eq!(position["missed_deliveries"], Value::Int64(2));
+    assert_eq!(position["last_failure"], text("function failed"));
+    db.verify().expect("settled deliveries leave a sound store");
+}
+
+#[test]
+fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
+    let db = open(&folder("sink-cascade"));
+    for sql in [
+        "SET CASCADE_DEPTH_LIMIT 2",
+        "CREATE TABLE jobs (id INT PRIMARY KEY, n INT NOT NULL)",
+        "CREATE FUNCTION advance AS 'UPDATE jobs SET n = n + 1 WHERE id = $jobs.id'",
+        "CREATE EVENT TYPE changed WHEN UPDATE ON jobs",
+        "CREATE SINK out FUNCTION advance",
+        "CREATE ROUTE to_out EVENT changed TO out",
+        "INSERT INTO jobs VALUES (1, 0)",
+        "UPDATE jobs SET n = 10 WHERE id = 1",
+    ] {
+        run(&db, sql);
+    }
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(int(&db, "SELECT n FROM jobs"), 12);
+    let events = row_events(&db);
+    assert_eq!(events.len(), 3);
+    for (depth, event) in events.iter().rev().enumerate() {
+        assert_eq!(whole(event, "cascade_depth"), depth as i64);
+    }
+    for pair in events.windows(2) {
+        let prior = listed_event_id(&[pair[1]["commit"].clone(), pair[1]["index"].clone()]);
+        assert_eq!(pair[0]["caused_by"], text(&prior.to_string()));
+    }
+    assert_eq!(events[2]["caused_by"], Value::Null);
+    let sink = sink_row(&db, "out");
+    assert_eq!(sink["last_failure"], text("cascade limit"));
+    assert_eq!(sink["missed_deliveries"], Value::Int64(1));
+    assert_eq!(sink["waiting"], Value::Int64(0));
+    run(&db, "UPDATE jobs SET n = 20 WHERE id = 1");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(int(&db, "SELECT n FROM jobs"), 22);
+}
+
+#[test]
+fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
+    let db = open(&folder("callback-depth"));
+    declare_out(&db);
+    run(&db, "CREATE ROUTE to_out EVENT made TO out");
+    run(&db, "SET CASCADE_DEPTH_LIMIT 1");
+    let writer = db.clone();
+    let _code = db
+        .connect_sink("out", None, move |_| {
+            if int(&writer, "SELECT COUNT(*) FROM t") == 1 {
+                run(&writer, "INSERT INTO t VALUES (2)");
+            } else {
+                assert!(matches!(refusal(&writer, "INSERT INTO t VALUES (3)"),
+                Error::SinkCascadeDepthExceeded { sink, depth: 2 } if sink == "out"));
+            }
+            Ok(())
+        })
+        .unwrap();
+    run(&db, "INSERT INTO t VALUES (1)");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    run(&db, "INSERT INTO t VALUES (3)");
+    assert_eq!(
+        row_events(&db)
+            .iter()
+            .map(|r| whole(r, "cascade_depth"))
+            .collect::<Vec<_>>(),
+        [0, 1, 0]
+    );
 }
 
 /// The routes of one event reach a sink in route-name order, whatever the order of their event
@@ -421,6 +566,19 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     assert!(events.iter().map(|e| e.route.as_str()).eq(["z"]));
     drop(events);
     drop(kept);
+
+    run(&db, "CREATE OR REPLACE SINK out MAX_ATTEMPTS 1");
+    let _connection = db
+        .connect_sink("out", None, |_| {
+            Err(contextdb::SinkError::Transient("later".into()))
+        })
+        .unwrap();
+    run(&db, "INSERT INTO t VALUES (2)");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    let position = sink_row(&db, "out");
+    assert_eq!(position["missed_deliveries"], Value::Int64(2));
+    assert_eq!(position["waiting_bytes"], Value::Int64(0));
+    assert_eq!(position["blocked_on_event"], Value::Null);
     close(db);
 }
 
@@ -438,7 +596,7 @@ fn a_function_sink_decodes_only_the_values_it_reads() {
         "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)",
         "CREATE TABLE seen (id INT PRIMARY KEY)",
         "CREATE FUNCTION note_id AS 'INSERT INTO seen (id) VALUES ($big.id)'",
-        "CREATE EVENT TYPE made WHEN INSERT ON big",
+        "CREATE EVENT TYPE made WHEN INSERT ON big INCLUDE (body)",
         "CREATE SINK ids FUNCTION note_id",
         "CREATE ROUTE to_ids EVENT made TO ids",
     ] {
@@ -866,8 +1024,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
 /// A pass chooses a row its sink's code may see, then waits for the writer's turn to mark it,
 /// while a DELETE of the grant that lets the code see it holds the turn inside its trigger. The
 /// pass's wait lets the trigger go on, and the DELETE commits before the pass takes the turn.
-/// The row is not handed over, since its grant is gone, and it stays owed: given the grant
-/// again, the code gets it.
+/// The row is settled without a call or failure. Restoring the grant does not revive it.
 #[test]
 fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_over() {
     let folder = folder("grant-gone-before-mark");
@@ -906,13 +1063,90 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
         assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
         revoking.join().unwrap();
     });
-    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1)], "row 2 waits");
-    assert_eq!(db.sink_metrics("out").unwrap().queued, 1);
+    let sink = sink_row(&db, "out");
+    assert_eq!(sink["waiting"], Value::Int64(0));
+    assert_eq!(sink["waiting_bytes"], Value::Int64(0));
+    assert_eq!(sink["missed_deliveries"], Value::Int64(0));
+    assert_eq!(sink["last_failure"], Value::Null);
     grant(&db, 2);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1), Value::Int64(2)]);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1)]);
     code.disconnect();
     close(db);
+}
+
+#[test]
+fn scoped_sinks_see_a_move_and_purge_from_their_own_contexts() {
+    let db = open(&folder("sink-context-move"));
+    for sql in [
+        "CREATE TABLE notes (id INT PRIMARY KEY, ctx UUID CONTEXT_ID, body TEXT)",
+        "CREATE EVENT TYPE moved WHEN UPDATE ON notes",
+        "CREATE EVENT TYPE erased WHEN PURGE ON notes",
+        "CREATE SINK a",
+        "CREATE SINK b",
+        "CREATE ROUTE move_a EVENT moved TO a",
+        "CREATE ROUTE move_b EVENT moved TO b",
+        "CREATE ROUTE purge_a EVENT erased TO a",
+        "CREATE ROUTE purge_b EVENT erased TO b",
+    ] {
+        run(&db, sql);
+    }
+    let (a, b) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    for (name, id, seen) in [("a", 1, a.clone()), ("b", 2, b.clone())] {
+        let _connection = in_contexts(&db, &[id])
+            .connect_sink(name, None, move |event| {
+                seen.lock().unwrap().push(event.payload.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
+    db.execute(
+        "INSERT INTO notes VALUES (1, $ctx, 'private')",
+        &params! {"ctx" => context(1)},
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE notes SET ctx = $ctx WHERE id = 1",
+        &params! {"ctx" => context(2)},
+    )
+    .unwrap();
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    run(&db, "PURGE FROM notes WHERE id = 1");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
+    let [
+        SinkPayload::Row {
+            operation: RowOperation::Delete,
+            values,
+            ..
+        },
+    ] = a.as_slice()
+    else {
+        panic!("the old context gets a key-only delete: {a:?}");
+    };
+    assert_eq!(values.len(), 1);
+    assert_eq!(values["id"], Value::Int64(1));
+    let [
+        SinkPayload::Row {
+            operation: RowOperation::Insert,
+            values,
+            ..
+        },
+        SinkPayload::Purge { table, key, .. },
+    ] = b.as_slice()
+    else {
+        panic!("the new context gets an insert and a purge: {b:?}");
+    };
+    assert_eq!(values["body"], text("private"));
+    assert_eq!(table, "notes");
+    assert_eq!(key.len(), 1);
+    assert_eq!(key["id"], Value::Int64(1));
+    let hidden = sink_row(&db, "a");
+    assert_eq!(hidden["waiting"], Value::Int64(0));
+    assert_eq!(hidden["missed_deliveries"], Value::Int64(0));
 }
 
 /// Sink `a`'s code answers three rows in one pass, and each answer is saved while sink `b`'s
@@ -1017,6 +1251,7 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
     assert!(!raw::pending_deliveries(&folder).is_empty());
     let db = open(&folder);
     let code = refusing(&db);
+    run(&db, "CREATE OR REPLACE SINK out MAX_ATTEMPTS 3");
     let refused = refusal(&db, "DROP SINK out");
     assert!(
         matches!(&refused, Error::SchemaInvalid { reason } if reason.contains("route 'a'")),
@@ -1614,7 +1849,8 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
         let folder = folder(&format!("backlog-under-one-limit-{rows}"));
         let db = open(&folder);
         for sql in [
-            "CREATE TABLE t (id INT PRIMARY KEY, c UUID CONTEXT_ID)",
+            "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
+            "CREATE TABLE t (id INT PRIMARY KEY, c UUID ACL REFERENCES grants(acl_id))",
             "CREATE EVENT TYPE made WHEN INSERT ON t",
             "CREATE SINK out TYPE callback",
             "CREATE ROUTE r_out EVENT made TO out",
@@ -1644,7 +1880,8 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
     seek_at_disk_limit();
 }
 
-/// A reader in another context passes over every row and leaves it pending.
+/// Make every grant lookup exceed the remaining quota, so the pass leaves all routes pending.
+/// The principal is shared. The filter would have to make several copies of its name.
 fn pending_backlog(db: &Database, rows: usize, batch: usize) {
     let other = context(2);
     for first in (0..rows).step_by(batch) {
@@ -1653,11 +1890,19 @@ fn pending_backlog(db: &Database, rows: usize, batch: usize) {
             .collect();
         run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
     }
-    let narrowed = in_contexts(db, &[1]);
-    let code = connect(&narrowed, "out");
+    let room = if rows == 8000 { 256 } else { 24 };
+    let principal = agent(&"x".repeat(room << 19));
+    let code = db
+        .connect_sink("out", Some(principal), |_| {
+            panic!("grant lookup should fail")
+        })
+        .unwrap();
+    db.set_memory_limit(db.memory_used().unwrap() + (room << 20) as u64)
+        .unwrap();
     db.run_maintenance_cycle().unwrap();
-    assert!(code.events.lock().unwrap().is_empty());
-    code.connection.disconnect();
+    code.disconnect();
+    db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
+        .unwrap();
 }
 
 /// A long backlog makes the seek write several parts before commit. At the disk limit,
@@ -1667,7 +1912,11 @@ fn seek_at_disk_limit() {
     let db = open(&folder);
     run(
         &db,
-        "CREATE TABLE t (id INT PRIMARY KEY, c UUID CONTEXT_ID)",
+        "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
+    );
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, c UUID ACL REFERENCES grants(acl_id))",
     );
     run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
     run(&db, "CREATE SINK out TYPE callback");

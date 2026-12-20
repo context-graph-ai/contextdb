@@ -552,7 +552,8 @@ fn again(
 }
 
 /// Refuses to drop or rename a column that something of its table is declared by: a VECTOR
-/// column's PARTITION_KEY, IMMUTABLE, the primary key, the shape of a DAG table, a rank policy.
+/// column's PARTITION_KEY, IMMUTABLE, the primary key, the shape of a DAG table, a rank
+/// policy or an event type's INCLUDE list.
 fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, quota: &Quota) -> Result<()> {
     let (table, column) = (old.name.clone(), column.to_owned());
     let in_key = |vector: &&VectorColumn| vector.partition_key.contains(&column);
@@ -579,6 +580,16 @@ fn held(old: &Table, column: &str, at: usize, catalog: &Catalog, quota: &Quota) 
         return Err(check::invalid(format!(
             "column '{table}.{column}' {refused}, so it is neither dropped nor renamed"
         )));
+    }
+    for (declaration, _) in catalog.on(old.id, Kind::EventType) {
+        if let EventType(event) = declaration
+            && event.include_columns.contains(&column)
+        {
+            return Err(check::invalid(format!(
+                "column '{table}.{column}' is named by event type '{}', so it is neither dropped nor renamed",
+                event.name
+            )));
+        }
     }
     ranked(catalog, &table, |reader, policy| {
         let read = rules::formula_reads(&policy.policy.formula, quota)?;

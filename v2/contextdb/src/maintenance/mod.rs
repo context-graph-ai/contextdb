@@ -4,14 +4,13 @@
 //! and thread creation and waiting live in `system`.
 
 mod deliver;
-mod expire;
 mod remove;
 mod verify;
 
 pub use crate::types::{
     ContentSize, Maintenance, MaintenanceReport, VectorMaintenanceReport, VerifyReport, WaitingOn,
 };
-pub(crate) use deliver::deliver;
+pub(crate) use deliver::{deliver, skip_event};
 pub(crate) use verify::verify;
 
 use crate::settings::{CompactionInterval, CompactionStart, CompactionStop, Setting};
@@ -19,11 +18,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use crate::commit::CommitKind::{Bookkeeping, Engine, ScheduleDue};
+use crate::commit::CommitKind::{Bookkeeping, Engine, Refusals, ScheduleDue};
 use crate::commit::{Open, set_firing};
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{Read, VectorNumber};
 use crate::system::locked;
+use crate::types::event::{Change, Commit};
 use crate::types::{Error, Kind, Result, ScheduleKind};
 use crate::vector;
 
@@ -38,8 +38,6 @@ pub(crate) struct State {
     /// The source of removal the next cycle starts at.
     pub(crate) removal_from: Mutex<usize>,
     pub(crate) expiry: Mutex<Expiry>,
-    /// The number the trigger history's prune goes on from.
-    pub(crate) audit_swept: Mutex<u64>,
     /// Whether, with no disk limit, a commit of nothing was made for a refused step and no step
     /// has moved a page since: one per pass end, and one more after each open.
     pub(crate) released: AtomicBool,
@@ -137,8 +135,30 @@ fn stages(
     // Rows removed in this cycle are gone before its vector steps, which build for what stays.
     let more_removal = remove::run(open, state, report, &check)?;
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
-    changed |= expire::audit(open, state)? > 0;
-    let (view, catalog) = open.newest()?;
+    changed |= open.access_denials.save_each(&mut |principal, counts| {
+        let mut staged = open.turn()?.begin()?;
+        let changes = staged.work().changes;
+        // The commit summary supplies the time of every refusal saved with it.
+        let commit = Commit::new(changes.commit_number(), 0, principal, None);
+        let result = counts.iter().try_for_each(|&(ref target, rule, count)| {
+            let change = Change::AccessDenied {
+                target,
+                rule,
+                count,
+            };
+            changes.put_event(commit, change).map(drop)
+        });
+        let (staged, ()) = staged.finish_staging(result).map_err(|r| r.into_error())?;
+        staged.commit(Refusals { principal })
+    })? > 0;
+    let (view, catalog) = {
+        let turn = open.turn()?;
+        let before = open.newest()?.0.commit();
+        open.delete_old_events_over_cap(&turn, None)?;
+        let newest = open.newest()?;
+        changed |= newest.0.commit() != before;
+        newest
+    };
     let mut listed = open.quota.lease(0, "maintenance")?;
     let totals = locked(&open.live).clone();
     let work = vector::unindexed_work(&view, &catalog, &mut listed, &totals)?;
@@ -494,11 +514,12 @@ pub(crate) fn export(
     view: &crate::store::View,
     dest: &std::path::Path,
     quota: &crate::memory::Quota,
+    id: crate::types::StoreId,
 ) -> Result<ExportReport> {
     let quota = quota.for_statement();
     let catalog = crate::schema::Catalog::load(view, &quota)?;
     verify(view, &catalog, &quota)?;
-    let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &quota)?;
+    let (records, bytes_written) = crate::store::Store::copy_view(view, dest, &quota, id)?;
     Ok(ExportReport {
         snapshot_tx: view.commit(),
         records,

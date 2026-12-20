@@ -7,5 +7,5 @@ disallowed-methods = [
     { path = "std::thread::Builder::spawn", reason = "only system::launch starts maintenance and request-listener threads" },
     { path = "std::time::Instant::now", reason = "read the time through contextdb::Clock" },
     { path = "std::time::SystemTime::now", reason = "read the time through contextdb::Clock" },
-    { path = "uuid::Uuid::new_v4", reason = "the engine draws no random number; a test uses fixed ids" },
+    { path = "uuid::Uuid::new_v4", reason = "generate random store ids only in system::new_store_id and use fixed ids in tests" },
 ]

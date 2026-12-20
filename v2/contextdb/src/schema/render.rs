@@ -228,6 +228,9 @@ fn column(table: &Table, at: usize) -> String {
     if column.unique {
         text.push_str(" UNIQUE");
     }
+    if rules.event_excluded_columns.contains(&at) {
+        text.push_str(" NOT IN EVENTS");
+    }
     if rules.immutable_columns.contains(&at) {
         text.push_str(" IMMUTABLE");
     }

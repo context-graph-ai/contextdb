@@ -7,10 +7,10 @@
 //! the slices of one value are under consecutive places, and its row says how many bytes there
 //! are and which place is the first. The vector part's blocks have a table to themselves.
 //! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), sinks' places in the
-//! log (`SINK_POS`, 14), schedules, audits, and owed ranges, each under its own first byte. Kept counts and versions have one
-//! table each. `NUMBERS` holds scalar counters: newest commit, schema commit, next free place,
-//! settings, per-table row counts, vector counters, and saved-event accounting (oldest event
-//! and total event bytes).
+//! log (`SINK_POS`, 14), schedules, and owed ranges, each under its own first byte. Kept counts
+//! and versions have one table each. `NUMBERS` holds the store id and scalar counters: newest
+//! commit, schema commit, next free place, settings, per-table row counts, vector counters, and
+//! saved-event accounting (oldest event and total event bytes).
 
 use crate::settings::{Declared, RESET, Setting, UNLIMITED};
 use std::cell::Cell;
@@ -35,7 +35,7 @@ use super::{NOTE, counts, drop, locked, record, split};
 use super::{VectorId, VectorNumber, VectorRecord};
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::EventId;
-use crate::types::{Error, MemoryLimit, Result, TxId, Value};
+use crate::types::{Error, MemoryLimit, Result, StoreId, TxId, Value};
 
 /// Rows: table number and key, to the row as `record` writes it.
 const ROWS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
@@ -80,9 +80,8 @@ pub(super) enum Walked {
 use Walked::*;
 
 pub(crate) const SCHEDULE: u8 = 11;
-pub(crate) const AUDIT: u8 = 12;
 /// The first byte of a saved event, then its commit's number in eight bytes and its index in
-/// four: written as 13, not as `AUDIT + 1`, so it keeps its byte when `AUDIT` goes.
+/// four. Byte 12 is unused.
 pub(crate) const EVENT: u8 = 13;
 /// The first byte of a sink's place in the saved events and of its pending deliveries.
 pub(crate) const SINK_POS: u8 = 14;
@@ -90,12 +89,13 @@ pub(crate) const SINK_POS: u8 = 14;
 /// name, then the number of what owes, to the commit or the end place that bounds it in eight
 /// bytes and the key the next batch goes on after. Kinds 15 to 35 are free.
 pub(crate) const OWED: u8 = 36;
-pub(crate) const LAST_AUDIT: u64 = 8 << 32;
 /// The oldest saved event kept, as its commit's number and its index; and the bytes of the
 /// events kept, 13 for each key and the stored value.
 pub(super) const OLDEST_EVENT_COMMIT: u64 = 9 << 32;
 pub(super) const OLDEST_EVENT_INDEX: u64 = 10 << 32;
 pub(super) const EVENT_BYTES: u64 = 11 << 32;
+pub(super) const STORE_ID_HIGH: u64 = 12 << 32;
+pub(super) const STORE_ID_LOW: u64 = 13 << 32;
 const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 
 /// The bytes of one slice of a large value; the last slice of a value may be shorter. A leaf
@@ -282,10 +282,14 @@ pub(super) fn remembered_limit(data: &impl ReadableDatabase) -> Stored<MemoryLim
     Ok(setting(&numbers, Setting::MemoryLimit as usize)?.into())
 }
 
-/// Makes the tables in a data file that does not have them yet.
+/// Creates the tables and the store id together, also assigning an id to an older file.
 pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
     match data.begin_read()?.open_table(NUMBERS) {
-        Ok(_) => return Ok(()),
+        Ok(numbers) => {
+            if number(&numbers, STORE_ID_HIGH)? != 0 || number(&numbers, STORE_ID_LOW)? != 0 {
+                return Ok(());
+            }
+        }
         Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(other) => return Err(other.into()),
     }
@@ -295,10 +299,14 @@ pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
     write.open_table(BESIDE)?;
     write.open_table(COUNTS)?;
     write.open_table(SCHEMA)?;
-    write.open_table(NUMBERS)?;
     write.open_table(BLOCKS)?;
     write.open_table(VECTORS)?;
     write.open_table(VERSIONS)?;
+    let (high, low) = crate::system::new_store_id().0.as_u64_pair();
+    let mut numbers = write.open_table(NUMBERS)?;
+    numbers.insert_discard(STORE_ID_HIGH, high)?;
+    numbers.insert_discard(STORE_ID_LOW, low)?;
+    drop(numbers);
     checkpoint(&write)?;
     write.commit()?;
     Ok(())
@@ -705,7 +713,6 @@ pub(crate) enum Record<'a> {
     Version(TableId, Row),
     Sink(&'a [u8], &'a [u8]),
     Schedule(&'a str, u64),
-    Audit(&'a [u8]),
     Event(EventId, &'a [u8]),
     Vector(VectorId, bool, VectorRecord<'a>, &'a [u8]),
 }
@@ -1009,7 +1016,7 @@ impl View {
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
                     (Vectors, Some(&OWED)) => Owed,
-                    (Vectors, Some(&(SCHEDULE | AUDIT | EVENT | SINK_POS))) => Events,
+                    (Vectors, Some(&(SCHEDULE | EVENT | SINK_POS))) => Events,
                     _ => kind,
                 };
                 each(kind, key, value)?;
@@ -1019,7 +1026,12 @@ impl View {
     }
 
     /// Preserves physical framing while using the existing staging methods and writer.
-    pub(super) fn copy_to(&self, dest: &super::Store, quota: &super::Quota) -> Result<u64> {
+    pub(super) fn copy_to(
+        &self,
+        dest: &super::Store,
+        quota: &super::Quota,
+        id: StoreId,
+    ) -> Result<u64> {
         let m = &*self.tables;
         let mut changes = ChangeSet::new(dest.view()?, quota)?;
         let mut records = 0;
@@ -1079,13 +1091,14 @@ impl View {
         }
         for number in self.told(m.numbers.range(..))? {
             let (k, v) = self.told(number)?;
-            if k.value() != COMMIT {
+            if !matches!(k.value(), COMMIT | STORE_ID_HIGH | STORE_ID_LOW) {
                 stage(Numbers, &k.value().to_le_bytes(), &v.value().to_le_bytes())?;
             }
         }
         stage(Numbers, &COMMIT.to_le_bytes(), &m.commit.0.to_le_bytes())?;
+        changes.put_store_id(id)?;
         dest.commit(changes)?;
-        Ok(records)
+        Ok(records + 2)
     }
 
     pub(crate) fn publication_owed(&self) -> Result<bool> {
@@ -1095,9 +1108,6 @@ impl View {
     pub(crate) fn runtime_record<'a>(&self, key: &'a [u8], value: &'a [u8]) -> Result<Record<'a>> {
         if key.first() == Some(&SINK_POS) {
             return Ok(Record::Sink(key, value));
-        }
-        if key.first() == Some(&AUDIT) {
-            return Ok(Record::Audit(value));
         }
         if key.first() == Some(&EVENT) {
             let id = super::events::event_id(key);

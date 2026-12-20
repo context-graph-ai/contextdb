@@ -18,6 +18,8 @@ use crate::types::{
 pub(crate) struct Rules {
     /// The columns declared IMMUTABLE.
     pub immutable_columns: Vec<usize>,
+    /// The columns declared NOT IN EVENTS.
+    pub event_excluded_columns: Vec<usize>,
     pub references: Vec<Reference>,
     pub propagate_edges: Vec<ast::EdgePropagation>,
     /// The states of `PROPAGATE ON STATE ... EXCLUDE VECTOR`.
@@ -263,6 +265,19 @@ pub(super) fn of(
         }
         if column.immutable {
             rules.immutable_columns.push(at);
+        }
+        if column.not_in_events {
+            if meta.columns[at].primary_key
+                || column.context_id
+                || column.scope_labels.is_some()
+                || column.acl.is_some()
+            {
+                let column = &column.name;
+                return Err(invalid(format!(
+                    "column '{table}.{column}' is a primary key or access column and cannot declare NOT IN EVENTS"
+                )));
+            }
+            rules.event_excluded_columns.push(at);
         }
         let typed = |rule, wanted: ColumnType| match meta.columns[at].column_type == wanted {
             true => Ok(()),

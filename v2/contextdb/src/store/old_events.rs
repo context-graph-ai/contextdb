@@ -1,47 +1,46 @@
-//! Deletes the oldest saved events, to keep the log within `EVENT_LOG_MAX` or to free room at
-//! the disk limit. `PURGE` and `DROP TABLE` instead replace each row event they reach with a
-//! one-byte tombstone, keeping its id. When a write is refused for room, this works out whether
+//! Deletes the oldest saved events, to honor retention or to free room at the disk limit.
+//! `PURGE` and `DROP TABLE` instead replace each row event they reach with a one-byte tombstone,
+//! keeping its id. When a write is refused for room, this works out whether
 //! deleting saved events could make it fit. The events themselves are in `events.rs`.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
-use std::ops::Bound::{Excluded, Included};
+use std::ops::Bound::{Included, Unbounded};
 
-use super::events::{ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, key};
-use super::sinks::{OwnedPendingId, PendingId, SinkPosition};
-use super::{ChangeSet, Read as _, STAGED_BYTES, TableId};
+use super::disk::EVENT;
+use super::events::{
+    CommitLayer, ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, event_id, key,
+};
+use super::sinks::{
+    OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id, pending_prefix,
+};
+use super::{ChangeSet, Key, Read as _, STAGED_BYTES, TableId};
 use crate::memory::Lease;
 use crate::types::event::EventId;
-use crate::types::{Error, MIB, Result, TxId};
+use crate::types::{Ceiling, Error, Result, TxId};
 
 // Deleting old events: the oldest saved events are chosen to go, and what deleting them takes.
 
-/// The most bytes of saved events `data` keeps (counted as `EVENT_BYTES` counts them); the
-/// oldest are deleted past it. A guesstimate: months of commits of a busy store.
-pub(crate) const EVENT_LOG_MAX: u64 = 64 * MIB;
-/// The most saved events one commit deletes before a write, or in a setting's commit: each
+/// The most saved events one batch examines before a write, or in a setting's commit: each
 /// adds at most a page number to the storage library's list of freed pages, so the memory a
 /// batch takes is bounded however large its events. A guesstimate; one at the least.
 pub(crate) const DELETE_BATCH_KEYS: u64 = 64;
-/// The most saved events one commit deletes to make room for a write at the disk limit: as
+/// The most saved events one batch examines to make room for a write at the disk limit: as
 /// many as keep the storage library's list of freed pages within the 8,192 that `DRAIN_BYTES`
 /// already charges (see [`delete_bill`]). Some 1,900 of the smallest events fill about 19
 /// pages, more than the room a write is given.
 pub(crate) const DELETE_ROOM_KEYS: u64 = (8_192 - 4_095 - 2 * TREE_DEPTH) / 2;
-/// How many saved events one commit may delete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeleteCap {
-    /// At most this many.
+/// How much of the log a commit may retire.
+pub(crate) enum DeleteCap<'a> {
+    /// Delete at most this many events, counting protected keys against the scan window.
     Events(u64),
-    /// As many as bring the events kept down to their byte target.
-    Unlimited,
-}
-
-impl DeleteCap {
-    /// Whether `count` deleted events is all this cap allows.
-    const fn reached(self, count: u64) -> bool {
-        matches!(self, Self::Events(most) if count == most)
-    }
+    /// A separate cleanup commit examines at most `keys` records, including holds. Resume
+    /// at the next key, remembering which commit still needs its summary across the boundary.
+    Batch {
+        keys: u64,
+        resume: &'a mut Option<(EventId, Option<TxId>)>,
+        earliest: Option<&'a mut i64>,
+    },
 }
 
 /// The storage library's page number in memory: two `u32` and a `u8`, aligned to four bytes.
@@ -79,138 +78,278 @@ pub(crate) const fn events_filling(pages: u64) -> u64 {
     (pages + 2) * super::PAGE_BYTES
 }
 
-/// The oldest saved events a commit deletes: the first and the last, and the deleted bytes of
-/// all of them.
+/// The oldest saved events a commit deletes: the range, the events kept within it, and the
+/// deleted bytes.
 pub(super) struct DeletingOldEvents {
     pub(super) first: EventId,
     pub(super) last: EventId,
     pub(super) bytes: u64,
+    pub(super) kept: Vec<EventId>,
+    kept_lease: Lease,
+    protected: Option<TxId>,
 }
 
 impl ChangeSet {
-    /// Deletes the oldest saved events, one at a time, until the retained events take at most
-    /// `keep` bytes or `cap` is reached. Answers whether any event was deleted.
+    /// Deletes the oldest saved events past the size or age limit, up to `cap`. A sink for which
+    /// `holds` answers true keeps the events it is still owed. Answers whether any went.
     ///
     /// It reads `self.base`, the moment the commit's current part sits on, because the count and
     /// the records it walks are that moment's. (`record_write_shortfall` reads `first()`, the
     /// moment the write began, because only events saved before the write can be deleted for it.)
     ///
     /// It never deletes this commit's own events, nor any event of a commit after `last` when
-    /// `last` is given. For each event it deletes, a sink still owed it loses its pending record,
-    /// has it taken off `waiting`, and gets `missed_before`, in this same commit. A sink that had
-    /// finished it, or that no route of it names, is left alone. A batch ends early when the
-    /// sinks' records would not fit the memory left. The deleted events form one range, which
-    /// the commit deletes whole; the storage library's memory for that deletion is charged
-    /// first. The retained bytes start from the store's count. A count too large to add this
-    /// commit's events to, an event that takes more bytes than the count still has, a sink owed
-    /// a delivery that counts nothing waiting, or a record that cannot be read is damage,
-    /// refused as `StoreCorrupted`.
+    /// `last` is given. Each deleted delivery is settled with its pending record and advances
+    /// the sink's missed mark. A batch ends early when the sinks' records or the keys kept within
+    /// the range would not fit the memory left. The storage library's memory is charged for the
+    /// deleted keys. An inconsistent byte count, sink position or record is `StoreCorrupted`.
     pub(crate) fn stage_old_events_deletion(
         &mut self,
-        keep: u64,
-        cap: DeleteCap,
+        keep: Ceiling,
+        cap: DeleteCap<'_>,
         last: Option<TxId>,
+        saved_before: Option<i64>,
+        holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
-        let held = self.reserved.split(0);
-        let Some(chosen) = self.choose_old_events((keep, cap, last), held)? else {
-            return Ok(false);
+        if self.streaming() && self.deleting_old_events.is_some() {
+            self.put_part(false)?;
+        }
+        let (window, most, mut resume, mut earliest) = match cap {
+            DeleteCap::Events(n) => (n.max(DELETE_BATCH_KEYS), n, None, None),
+            DeleteCap::Batch {
+                keys,
+                resume,
+                earliest,
+            } => (keys, keys, Some(resume), earliest),
         };
-        chosen.sinks.stage(self)?;
-        self.write_room(delete_bill(chosen.count))?;
-        let first = self
-            .deleting_old_events
-            .as_ref()
-            .map_or(chosen.first, |deleting| deleting.first);
-        self.deleting_old_events = Some(DeletingOldEvents {
-            first,
-            last: chosen.last,
-            bytes: chosen.bytes,
-        });
-        Ok(true)
-    }
-
-    /// Selects the oldest events to delete. Collects the updated sink positions and the pending
-    /// records to delete, charging both collections to `held`. Stages nothing: the caller does.
-    fn choose_old_events(
-        &self,
-        (keep, cap, last): (u64, DeleteCap, Option<TxId>),
-        held: Lease,
-    ) -> Result<Option<OldestBatch>> {
+        let mut deleting = self.deleting_old_events.take();
         let damaged = || {
             self.base
                 .damaged("saved events take a number of bytes their count cannot hold")
         };
-        let counted = (self.base.saved_event_bytes()?)
+        let mut retained = self
+            .base
+            .saved_event_bytes()?
             .checked_add(self.new_event_bytes())
-            .and_then(|counted| counted.checked_sub(self.erased_event_bytes))
+            .and_then(|n| n.checked_sub(self.erased_event_bytes))
+            .and_then(|n| n.checked_sub(deleting.as_ref().map_or(0, |d| d.bytes)))
             .ok_or_else(damaged)?;
-        // An earlier call in this commit may have deleted events already: carry on after them.
-        let (range_start, deleted_so_far) = match &self.deleting_old_events {
-            Some(deleting) => (Excluded(deleting.last), deleting.bytes),
-            None => (Included(self.base.oldest_event_mark()?), 0),
-        };
+        let keep = keep.bytes().unwrap_or(u64::MAX);
+        let next = resume.as_mut().and_then(|at| at.take());
+        if retained <= keep && saved_before.is_none() || most == 0 {
+            self.deleting_old_events = deleting;
+            return Ok(false);
+        }
         let before_own = TxId(self.commit_number().0 - 1);
-        let through = last.map_or(before_own, |last| last.min(before_own));
-        let range_end = Included(EventId::new(through, u32::MAX));
-        let mut retained = counted.checked_sub(deleted_so_far).ok_or_else(damaged)?;
-        let mut count = 0;
-        let (mut first, mut newest) = (None, None);
-        // The sinks' changes are collected during the walk and staged only once it has chosen
-        // which events go.
-        let mut sinks = SinkChanges::new(held);
-        let room = self.reserved.free();
-        self.base
-            .events_oldest_first((range_start, range_end), &mut |id, value| {
-                if retained <= keep || cap.reached(count) {
+        let through = last.unwrap_or(before_own).min(before_own);
+        let (from, mut protected) = match (deleting.as_ref(), next) {
+            (Some(d), _) => (d.last.following(), d.protected),
+            (_, Some(next)) => next,
+            _ => (self.base.oldest_event_mark()?, None),
+        };
+        if from.commit() > through {
+            self.deleting_old_events = deleting;
+            return Ok(false);
+        }
+        let mut sinks = SinkChanges::new(self.reserved.split(0));
+        let mut layer_lease = self.reserved.split(0);
+        let mut layer = CommitLayer::default();
+        let (mut age, mut next) = (None, None);
+        let (mut count, mut left) = (0, window);
+        let range = (Included(from), Included(EventId::new(through, u32::MAX)));
+        self.base.events_oldest_first(range, &mut |id, value| {
+            // A staged tombstone's payload has already come off the byte count.
+            let value = if self.erased_event_bytes != 0 && self.vectors.contains_key(&key(id)) {
+                &[ERASED][..]
+            } else {
+                value
+            };
+            let record = self.base.read_event(value)?;
+            let summary = match record {
+                StoredEvent::Kept(record) => record.commit_layer(),
+                StoredEvent::Erased => None,
+            };
+            let commit = id.commit();
+            let fresh = if let Some(before) = saved_before.filter(|_| retained <= keep) {
+                let at = match (age, summary) {
+                    (Some((seen, at)), _) if seen == commit => at,
+                    (_, Some((at, ..))) => at,
+                    _ => {
+                        self.base
+                            .load_commit_layer(commit, &mut layer, &mut layer_lease)?;
+                        layer.commit(commit).at()
+                    }
+                };
+                age = Some((commit, at));
+                at >= before
+            } else {
+                false
+            };
+            if fresh
+                || summary.is_some() && protected == Some(commit)
+                || sinks.event_is_held(self, id, record, holds)?
+            {
+                if let (Some((at, ..)), Some(min)) = (summary, earliest.as_deref_mut()) {
+                    *min = (*min).min(at);
+                }
+                if let Some(d) = &mut deleting {
+                    match d.kept_lease.room(&mut d.kept, usize::MAX) {
+                        Err(Error::MemoryLimitExceeded { .. }) => {
+                            next = Some((id, protected));
+                            return Ok(false);
+                        }
+                        room => room?,
+                    }
+                    d.kept.push(id);
+                }
+                protected = Some(commit);
+            } else {
+                let room = sinks.staging_bytes(record) + delete_bill(count + 1);
+                let drain = u64::from(!self.drain) * super::DRAIN_BYTES as u64;
+                if count > 0 && room + drain > self.reserved.free() {
+                    // The first deletion either makes progress or reports a memory refusal.
+                    next = Some((id, protected));
                     return Ok(false);
                 }
-                // An event this commit erased is counted at its staged tombstone's size:
-                // `erased_event_bytes` already took its payload off the count.
-                self.staged_or_stored(&key(id), Some(value), |value| {
-                    let record = self.base.read_event(value)?;
-                    if count > 0
-                        && sinks.staging_bytes() + SinkChanges::most_staging_bytes(record) > room
-                    {
-                        // The sinks' records would not fit: the batch ends before this event. The
-                        // first event is always taken, so a batch whose first event's records do not
-                        // fit is refused for memory when they are staged, never answered as nothing
-                        // to delete.
-                        return Ok(false);
-                    }
-                    sinks.drop_deliveries_of_old_event(self, id, record)?;
-                    retained = retained
-                        .checked_sub(event_bill(value))
-                        .ok_or_else(damaged)?;
-                    count += 1;
-                    first = first.or(Some(id));
-                    newest = Some(id);
-                    Ok(true)
-                })?
-                .ok_or_else(|| {
-                    self.base
-                        .damaged("a saved event staged for deletion before old-event removal")
-                })
-            })?;
-        Ok(first.zip(newest).map(|(first, last)| OldestBatch {
-            first,
-            last,
-            bytes: counted - retained,
-            count,
-            sinks,
-        }))
+                let bill = event_bill(value);
+                retained = retained.checked_sub(bill).ok_or_else(damaged)?;
+                sinks.drop_deliveries(self, id, record, bill, true, None)?;
+                let d = deleting.get_or_insert_with(|| DeletingOldEvents {
+                    first: id,
+                    last: id,
+                    bytes: 0,
+                    kept: Vec::new(),
+                    kept_lease: sinks.held.split(0),
+                    protected,
+                });
+                (d.last, d.protected) = (id, protected);
+                d.bytes += bill;
+                count += 1;
+            }
+            left -= 1;
+            if left == 0 || count == most || retained <= keep && saved_before.is_none() {
+                next = Some((id.following(), protected));
+            }
+            Ok(next.is_none())
+        })?;
+        if let Some(resume) = resume {
+            *resume = next;
+        } else {
+            self.more_retention = next.is_some() && retained > keep;
+        }
+        drop(layer);
+        drop(layer_lease);
+        if let Some(d) = &mut deleting {
+            d.kept.truncate(d.kept.partition_point(|id| *id < d.last));
+            if d.kept.is_empty() {
+                d.kept = Vec::new();
+                d.kept_lease.shrink(d.kept_lease.bytes());
+            }
+        }
+        if count > 0 {
+            sinks.stage(self)?;
+            self.write_room(delete_bill(count))?;
+        }
+        self.deleting_old_events = deleting;
+        Ok(count > 0)
+    }
+
+    /// Drops the oldest deliveries `sink` is owed down to `limit` bytes. Pending records
+    /// precede the sink's next position. Earlier writes in this change set can add either.
+    pub(crate) fn drop_oldest_deliveries(&mut self, sink: &str, limit: u64) -> Result<()> {
+        let mut sinks = SinkChanges::new(self.reserved.split(0));
+        let damaged = || self.damaged("inconsistent sink position");
+        let position = self.staged_position(sink)?.ok_or_else(damaged)?;
+        let over = |batch: &SinkChanges| {
+            batch.positions.get(sink).unwrap_or(&position).waiting_bytes > limit
+        };
+        if !over(&sinks) {
+            return Ok(());
+        }
+        let overflow = Some((sink, limit));
+        let mut each = |id, value: &[u8]| {
+            if over(&sinks) {
+                let record = self.base.read_event(value)?;
+                sinks.drop_deliveries(self, id, record, event_bill(value), true, overflow)?;
+            }
+            Ok(over(&sinks))
+        };
+        // Merge pending keys by event, visiting each event once. The gap between a failed
+        // delivery and the sink's cursor can be arbitrarily long.
+        let prefix = Key(pending_prefix(sink));
+        let mut staged = self
+            .vectors
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.0.starts_with(&prefix.0))
+            .filter_map(|(key, value)| value.as_ref().map(|_| key))
+            .map(|key| pending_id(sink, &key.0).map(|id| id.event))
+            .peekable();
+        let mut seen = None;
+        let mut pending = |event| {
+            if seen == Some(event) {
+                return Ok(true);
+            }
+            seen = Some(event);
+            self.staged_or_stored(&key(event), None, |value| each(event, value))
+                .map(|more| more.unwrap_or(true))
+        };
+        let mut more = true;
+        self.base.pending_deliveries(sink, None, &mut |id, _| {
+            while let Some(event) = staged.peek() {
+                let event = event.ok_or_else(damaged)?;
+                if event > id.event {
+                    break;
+                }
+                staged.next();
+                if !pending(event)? {
+                    more = false;
+                    return Ok(false);
+                }
+            }
+            more = pending(id.event)?;
+            Ok(more)
+        })?;
+        for event in staged {
+            if !more {
+                break;
+            }
+            more = pending(event.ok_or_else(damaged)?)?;
+        }
+        let from = position.next;
+        if more {
+            self.base
+                .events_oldest_first((Included(from), Unbounded), &mut |id, value| {
+                    self.staged_or_stored(&key(id), Some(value), |value| each(id, value))
+                        .map(|more| more.unwrap_or(true))
+                })?;
+        }
+        let end = Key(vec![EVENT + 1]);
+        let own = EventId::new(self.commit_number(), 0).max(from);
+        for (event_key, value) in self.vectors.range(key(own)..end) {
+            if let Some(value) = value
+                && !each(event_id(&event_key.0).ok_or_else(damaged)?, value)?
+            {
+                break;
+            }
+        }
+        if over(&sinks) {
+            return Err(damaged());
+        }
+        sinks.stage(self)
     }
 
     /// The tables this change set drops whole.
     pub(crate) fn dropped_tables(&self) -> Vec<TableId> {
-        let dropped = self.dropped.iter().filter_map(|dropped| match dropped {
-            super::Dropped::Rows(table) => Some(*table),
-            _ => None,
-        });
-        dropped.collect()
+        self.dropped
+            .iter()
+            .filter_map(|dropped| match dropped {
+                super::Dropped::Rows(table) => Some(*table),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Erases one row event: its values, its slices and its pending deliveries. Sinks still owed
-    /// it wait for one less, with no `missed_before`. `EVENT_BYTES` loses what the erased record
+    /// it settle each delivery and keep their missed mark. `EVENT_BYTES` loses what the erased record
     /// no longer takes. Deleting old events later in this commit counts the event at its erased
     /// size.
     pub(crate) fn erase_event(&mut self, id: EventId) -> Result<()> {
@@ -222,7 +361,13 @@ impl ChangeSet {
                 if id.index() == u32::MAX {
                     return Err(self.damaged("an invalid event key"));
                 }
-                self.drop_deliveries_of_erased(id, bytes, &mut sinks)
+                let record = self.base.read_event(bytes)?;
+                if matches!(record, StoredEvent::Erased) {
+                    return Ok(None);
+                }
+                let bill = event_bill(bytes);
+                sinks.drop_deliveries(self, id, record, bill, false, None)?;
+                Ok(Some(bill))
             })?
             .flatten();
         let Some(bill) = bill else {
@@ -238,65 +383,14 @@ impl ChangeSet {
         self.erased_event_bytes = erased;
         Ok(())
     }
-
-    /// What erasing the saved event `stored` takes from the sinks, collected in `sinks`, and its
-    /// bytes as `EVENT_BYTES` counts them; `None` when it is erased already.
-    fn drop_deliveries_of_erased(
-        &self,
-        id: EventId,
-        stored: &[u8],
-        sinks: &mut SinkChanges,
-    ) -> Result<Option<u64>> {
-        match self.base.read_event(stored)? {
-            StoredEvent::Erased => Ok(None),
-            record => {
-                sinks.drop_deliveries(self, id, record, |_| {})?;
-                Ok(Some(event_bill(stored)))
-            }
-        }
-    }
-}
-
-/// The first and last event selected in this batch and how many there are, the bytes deleted so
-/// far in this commit (earlier batches included), and the sink updates for this batch.
-struct OldestBatch {
-    first: EventId,
-    last: EventId,
-    bytes: u64,
-    count: u64,
-    sinks: SinkChanges,
 }
 
 /// The sink positions and pending records that change when events are deleted or erased,
 /// collected before they are staged. The memory of both lists is charged as they grow.
 struct SinkChanges {
-    positions: BTreeMap<String, PositionDraft>,
-    gone: Vec<OwnedPendingId>,
+    positions: BTreeMap<String, SinkPosition>,
+    pending: Vec<(OwnedPendingId, Option<PendingDelivery>)>,
     held: Lease,
-}
-
-/// A sink's position as it was read, or as the deletion changed it. Only a changed one is staged.
-enum PositionDraft {
-    Read(SinkPosition),
-    Changed(SinkPosition),
-}
-
-impl PositionDraft {
-    fn position(&self) -> &SinkPosition {
-        match self {
-            Self::Read(position) | Self::Changed(position) => position,
-        }
-    }
-
-    /// The position to change, marked so it is staged with the other sink updates.
-    fn edit(&mut self) -> &mut SinkPosition {
-        if let Self::Read(position) = *self {
-            *self = Self::Changed(position);
-        }
-        match self {
-            Self::Read(position) | Self::Changed(position) => position,
-        }
-    }
 }
 
 impl SinkChanges {
@@ -306,102 +400,138 @@ impl SinkChanges {
     fn new(held: Lease) -> Self {
         Self {
             positions: BTreeMap::new(),
-            gone: Vec::new(),
+            pending: Vec::new(),
             held,
         }
     }
 
-    /// The memory needed to stage the positions and pending removals collected so far.
-    fn staging_bytes(&self) -> u64 {
-        let records = self.positions.len() + self.gone.len();
-        records as u64 * Self::STAGED + self.held.bytes()
-    }
-
-    /// The most memory the sinks' records of the saved event `record` can add, staged.
-    fn most_staging_bytes(record: StoredEvent<'_>) -> u64 {
+    /// The positions and pending removals collected so far, plus the most the next
+    /// event can add. Existing leases are already deducted from the free memory.
+    fn staging_bytes(&self, record: StoredEvent<'_>) -> u64 {
+        let staged = (self.positions.len() + self.pending.len()) as u64 * Self::STAGED;
         let StoredEvent::Kept(record) = record else {
-            return 0;
+            return staged;
         };
-        let routes = record.routes();
-        let each = |route: EventRoute<'_>| 2 * Self::STAGED + 2 * route.sink.len() as u64;
-        routes
-            .map(|route| each(route) + route.route.len() as u64 + 160)
-            .sum()
-    }
-
-    /// Event `id` is deleted as one of the oldest. Each sink still owed it waits for one less,
-    /// loses its pending record of it, and has `missed_before` moved past it.
-    fn drop_deliveries_of_old_event(
-        &mut self,
-        changes: &ChangeSet,
-        id: EventId,
-        record: StoredEvent<'_>,
-    ) -> Result<()> {
-        self.drop_deliveries(changes, id, record, |position| {
-            let after = id.following();
-            position.missed_before = Some(position.missed_before.map_or(after, |m| m.max(after)));
+        record.routes().fold(staged, |bytes, route| {
+            bytes + 2 * Self::STAGED + 2 * route.sink.len() as u64 + route.route.len() as u64 + 192
         })
     }
 
-    /// For each delivery of event `id` a sink has not finished, takes it off the sink's
-    /// `waiting`, notes its pending record for removal, and applies `also` to the position. A
-    /// sink that no longer has a position was dropped and is skipped; one owed the delivery
-    /// that counts nothing waiting is damage.
+    /// A delivery is owed until the sink passes it, or longer if it is pending. Only
+    /// changed positions are kept in the batch, so reading a hold stages nothing.
+    fn owed<'a>(
+        &self,
+        changes: &ChangeSet,
+        event: EventId,
+        route: EventRoute<'a>,
+    ) -> Result<Option<(PendingId<'a>, SinkPosition)>> {
+        let sink = route.sink;
+        let position = match self.positions.get(sink) {
+            Some(position) => Some(*position),
+            None => changes.staged_position(sink)?,
+        };
+        let Some(position) = position else {
+            return Ok(None);
+        };
+        let id = PendingId {
+            sink,
+            event,
+            route: route.route,
+        };
+        let owed = event >= position.next || changes.staged_pending(id)?.is_some();
+        Ok(owed.then_some((id, position)))
+    }
+
+    /// A pending delivery, or one the sink's scan has yet to reach, holds the event.
+    fn event_is_held(
+        &self,
+        changes: &ChangeSet,
+        id: EventId,
+        record: StoredEvent<'_>,
+        holds: &dyn Fn(&str) -> bool,
+    ) -> Result<bool> {
+        if let StoredEvent::Kept(record) = record {
+            for route in record.routes() {
+                if holds(route.sink) && self.owed(changes, id, route)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Settles every owed delivery of a deleted or erased event. For overflow, settles only the
+    /// named sink's oldest deliveries until its byte limit holds. Remaining siblings in the
+    /// event that reached the limit become pending so only the settled ones are dropped.
     fn drop_deliveries(
         &mut self,
         changes: &ChangeSet,
         id: EventId,
         record: StoredEvent<'_>,
-        also: impl Fn(&mut SinkPosition),
+        bill: u64,
+        missed: bool,
+        overflow: Option<(&str, u64)>,
     ) -> Result<()> {
         let StoredEvent::Kept(record) = record else {
             return Ok(());
         };
+        let mut advanced = false;
         for route in record.routes() {
-            let draft = match self.positions.get_mut(route.sink) {
-                Some(draft) => draft,
-                None => {
-                    let Some(position) = changes.staged_position(route.sink)? else {
-                        continue;
-                    };
-                    self.held.grow(route.sink.len() as u64 + 96)?;
-                    let entry = self.positions.entry(route.sink.to_owned());
-                    entry.or_insert(PositionDraft::Read(position))
-                }
-            };
-            let pending_id = PendingId {
-                sink: route.sink,
-                event: id,
-                route: route.route,
-            };
-            let is_pending = changes.staged_pending(pending_id)?.is_some();
-            if !is_pending && id < draft.position().next {
-                // Finished: nothing changes for this sink.
+            if overflow.is_some_and(|(sink, _)| route.sink != sink) {
                 continue;
             }
-            let position = draft.edit();
-            position.waiting = (position.waiting.checked_sub(1))
-                .ok_or_else(|| changes.base().damaged("inconsistent sink position"))?;
-            also(position);
-            if is_pending {
-                self.held
-                    .grow((route.sink.len() + route.route.len()) as u64 + 64)?;
-                self.held.room(&mut self.gone, usize::MAX)?;
-                self.gone.push(pending_id.owned());
+            let Some((pending_id, mut position)) = self.owed(changes, id, route)? else {
+                continue;
+            };
+            let unread = id >= position.next;
+            let dropping = overflow.is_none_or(|(_, limit)| position.waiting_bytes > limit);
+            if dropping {
+                let damaged = || changes.damaged("inconsistent sink position");
+                position.settle(bill).ok_or_else(damaged)?;
+                if missed {
+                    position.missed_deliveries = position
+                        .missed_deliveries
+                        .checked_add(1)
+                        .ok_or_else(damaged)?;
+                    let after = id.following();
+                    position.missed_before =
+                        Some(position.missed_before.map_or(after, |m| m.max(after)));
+                }
+                match self.positions.get_mut(route.sink) {
+                    Some(saved) => *saved = position,
+                    None => {
+                        self.held.grow(route.sink.len() as u64 + 112)?;
+                        self.positions.insert(route.sink.to_owned(), position);
+                    }
+                }
+                advanced |= unread;
             }
+            if dropping != unread {
+                self.held
+                    .grow((route.sink.len() + route.route.len()) as u64)?;
+                self.held.room(&mut self.pending, usize::MAX)?;
+                let delivery = (!dropping).then_some(PendingDelivery::FRESH);
+                self.pending.push((pending_id.owned(), delivery));
+            }
+        }
+        if let Some((sink, _)) = overflow
+            && advanced
+        {
+            self.positions.get_mut(sink).unwrap().next = id.following();
         }
         Ok(())
     }
 
-    /// Stages the pending removals and the changed positions.
+    /// Stages the changed pending records and positions.
     fn stage(self, changes: &mut ChangeSet) -> Result<()> {
-        for id in &self.gone {
-            changes.remove_pending(id.borrowed())?;
-        }
-        for (sink, draft) in &self.positions {
-            if let PositionDraft::Changed(position) = draft {
-                changes.put_sink_position(sink, position)?;
+        for (id, delivery) in &self.pending {
+            match delivery {
+                Some(delivery) => changes.put_pending(id.borrowed(), *delivery)?,
+                None => changes.remove_pending(id.borrowed())?,
             }
+        }
+        for (sink, position) in &self.positions {
+            changes.put_sink_position(sink, position)?;
         }
         Ok(())
     }
@@ -415,8 +545,10 @@ pub(crate) const NEVER_FITS: &str =
 
 impl ChangeSet {
     /// Records how far a write refused for room fell short, and adds to the refusal what the
-    /// saved events can do about it; `classify_shortfall` says which. A failure to read the
-    /// store while finding out is returned in place of the refusal.
+    /// saved events can do about it. A reader holding freed pages takes precedence. If the
+    /// unwritten value needs more pages than the whole log holds, the disk limit must rise.
+    /// Otherwise the missing pages are the larger of the unwritten value and the staged data.
+    /// A failure to read the store while finding out is returned in place of the refusal.
     pub(super) fn record_write_shortfall(
         &mut self,
         data: &redb::Database,
@@ -436,47 +568,18 @@ impl ChangeSet {
             Err(failed) => return failed,
         };
         let staged: u64 = self.calls.iter().map(|(_, bytes)| bytes).sum();
-        let pages = Pages {
-            unwritten: unwritten_pages,
-            staged: 2 * staged.div_ceil(super::PAGE_BYTES),
-            events: 2 * event_bytes.div_ceil(super::PAGE_BYTES) + 1,
-        };
-        match classify_shortfall(readers_hold, pages) {
-            Shortfall::Readers => *hint = super::READERS,
-            Shortfall::NeverFits => *hint = NEVER_FITS,
-            Shortfall::MissingPages(pages) => self.missing_pages = Some(pages),
+        // Event leaves are at least half full, so their pages take at most twice their
+        // bytes rounded up to pages, plus one branch.
+        let event_pages = 2 * event_bytes.div_ceil(super::PAGE_BYTES) + 1;
+        if readers_hold {
+            *hint = super::READERS;
+        } else if unwritten_pages > event_pages {
+            *hint = NEVER_FITS;
+        } else {
+            let staged_pages = 2 * staged.div_ceil(super::PAGE_BYTES);
+            let missing = unwritten_pages.max(staged_pages);
+            self.missing_pages = Some(NonZeroU64::new(missing).unwrap_or(NonZeroU64::MIN));
         }
         error
-    }
-}
-
-/// The pages a refused write left unwritten and staged, and the most pages the saved events can
-/// take: their leaves are at least half full, so twice the pages of their bytes, plus one branch.
-struct Pages {
-    unwritten: u64,
-    staged: u64,
-    events: u64,
-}
-
-/// What deleting saved events can do for a write refused for room.
-#[derive(Debug, PartialEq, Eq)]
-enum Shortfall {
-    /// A reader holds back freed pages: the hint names that reader.
-    Readers,
-    /// The value left unwritten needs more pages than every saved event takes.
-    NeverFits,
-    /// Deleting events can help: the pages of the value left unwritten, or of the bytes the
-    /// write staged, whichever is more.
-    MissingPages(NonZeroU64),
-}
-
-fn classify_shortfall(readers_hold: bool, pages: Pages) -> Shortfall {
-    if readers_hold {
-        Shortfall::Readers
-    } else if pages.unwritten > pages.events {
-        Shortfall::NeverFits
-    } else {
-        let pages = pages.unwritten.max(pages.staged);
-        Shortfall::MissingPages(NonZeroU64::new(pages).unwrap_or(NonZeroU64::MIN))
     }
 }

@@ -20,6 +20,15 @@ pub enum Error {
     PlanError(String),
     /// No stored sink has this name.
     SinkNotDeclared { sink_name: String },
+    /// This write would take the sink over its declared waiting-byte limit.
+    SinkBacklogFull { sink: String },
+    /// The sink owes no failed delivery matching the requested event and route.
+    SinkDeliveryNotOwed {
+        sink: String,
+        event_id: crate::types::event::EventId,
+    },
+    /// A write from this sink would exceed the declared reaction depth.
+    SinkCascadeDepthExceeded { sink: String, depth: u32 },
     /// `text` is not an event id, `<commit>.<index>`.
     EventIdInvalid { text: String },
     /// The event asked for was removed from the log. `oldest` is where the log begins now.
@@ -445,6 +454,16 @@ impl fmt::Display for Error {
             Error::ParseError(detail) => write!(f, "parse error: {detail}"),
             Error::MaintenanceFailed { reason } => write!(f, "maintenance failed: {reason}"),
             Error::SinkNotDeclared { sink_name } => write!(f, "sink not declared: {sink_name}; declare it with CREATE SINK"),
+            Error::SinkBacklogFull { sink } => write!(
+                f,
+                "sink '{sink}' is owed its byte limit; this write would add to it"
+            ),
+            Error::SinkDeliveryNotOwed { sink, event_id } => {
+                write!(f, "sink '{sink}' owes no matching failed delivery of event {event_id}")
+            }
+            Error::SinkCascadeDepthExceeded { sink, depth } => {
+                write!(f, "a write by sink '{sink}' at depth {depth} exceeds the cascade limit")
+            }
             Error::EventIdInvalid { text } => {
                 write!(f, "'{text}' is not an event id: an id is <commit>.<index>, such as 41.0")
             }

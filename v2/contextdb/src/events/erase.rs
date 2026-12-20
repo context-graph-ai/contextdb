@@ -1,13 +1,12 @@
 //! Erases the saved row events of rows a `PURGE` or a `DROP TABLE` takes. An erased event keeps
 //! its id and nothing else, so the ids kept stay without a gap.
 
-use std::cell::RefCell;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use crate::memory::{Lease, PeakLease, Quota};
-use crate::schema::Table;
-use crate::store::{ChangeSet, EventRecord, Key, Read as _, RowHeader, StoredEvent, TableId, View};
-use crate::types::event::EventId;
+use crate::memory::Quota;
+use crate::schema::{Catalog, Table};
+use crate::store::{ChangeSet, Key, Read as _, RowHeader, StoredEvent, TableId};
+use crate::types::event::{EventId, EventType};
 use crate::types::{Result, Value};
 
 /// What an erase does with the key and row of a saved copy it takes.
@@ -40,15 +39,10 @@ fn erase_where(
     let mut after = Unbounded;
     loop {
         let (mut batch, mut found) = ([EventId::new(crate::types::TxId(0), 0); ERASE_BATCH], 0);
-        let mut last = None;
-        let base = changes.base().clone();
+        let base = changes.base();
         base.events_oldest_first((after, Unbounded), &mut |id, bytes| {
-            last = Some(id);
-            let header = match base.read_event(bytes)? {
-                StoredEvent::Kept(record) => record.row_header(),
-                StoredEvent::Erased => None,
-            };
-            if let Some(header) = header
+            if let StoredEvent::Kept(record) = base.read_event(bytes)?
+                && let Some(header) = record.row_header()
                 && chosen(changes, &header)?
             {
                 batch[found] = id;
@@ -59,86 +53,94 @@ fn erase_where(
         for id in &batch[..found] {
             changes.erase_event(*id)?;
         }
-        match last {
-            Some(last) if found == ERASE_BATCH => after = Excluded(last),
-            _ => return Ok(()),
+        if found < ERASE_BATCH {
+            return Ok(());
         }
+        after = Excluded(batch[found - 1]);
     }
 }
 
 /// For rows that are gone and keep no version: erases each saved copy that `passes`, and hands
 /// `each` its key and row. `reach` lists the keys a condition can reach. The body of any other key
-/// is not read.
+/// is not read. A saved copy supplies only the columns needed for the condition, visibility
+/// and references. A condition cannot match a copy that omitted a column it names.
 pub(crate) fn erase_gone(
-    slot: &RefCell<&mut ChangeSet>,
-    table: &Table,
+    changes: &mut ChangeSet,
+    (catalog, table): (&Catalog, &Table),
     reach: Option<&[Key]>,
+    (wanted, condition): (&[bool], &[bool]),
     quota: &Quota,
-    passes: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    passes: &mut dyn FnMut(&mut ChangeSet, &[Value]) -> Result<bool>,
     each: &mut Taken<'_>,
 ) -> Result<()> {
-    let first = slot.borrow().first().clone();
+    let first = changes.first().clone();
+    let routed = super::select::row_routes(catalog, table.id, None)
+        .next()
+        .is_some();
     let mut cover = quota.peak_lease("purge event row")?;
     first.events_oldest_first((Unbounded, Unbounded), &mut |id, bytes| {
         let StoredEvent::Kept(record) = first.read_event(bytes)? else {
             return Ok(true);
         };
-        let given = (&first, table, reach);
-        let Some(gone) = gone_copy_to_erase(given, &record, (quota, &mut cover), passes)? else {
+        let Some(header) = record.row_header() else {
             return Ok(true);
         };
-        let changes = &mut **slot.borrow_mut();
+        if header.table != table.id || record.event_type() == EventType::RowPurge {
+            return Ok(true);
+        }
+        let mut decoded = quota.lease(header.key.len() as u64, "purge event")?;
+        let key = Key::from_bytes(header.key);
+        if reach.is_some_and(|keys| keys.binary_search(&key).is_err())
+            || first.contains(table.id, &key)?
+            || first
+                .versions(table.id, &key, &mut cover)?
+                .next()
+                .transpose()?
+                .is_some()
+        {
+            return Ok(true);
+        }
+        let columns = &table.meta.columns;
+        let needs = |read: &[bool], name: &str| {
+            columns
+                .iter()
+                .zip(read)
+                .any(|(col, &used)| used && col.name == name)
+        };
+        let (mut values, omitted) =
+            record.row_values(&first, &mut decoded, |name| needs(wanted, name))?;
+        if omitted.iter().any(|name| needs(condition, name)) {
+            return Ok(true);
+        }
+        decoded.grow((columns.len() * size_of::<Value>()) as u64)?;
+        let mut row = vec![Value::Null; columns.len()];
+        for (at, column) in columns.iter().enumerate().filter(|(at, _)| wanted[*at]) {
+            if let Some(value) = values.remove(&column.name) {
+                row[at] = value;
+            } else if !omitted.contains(&column.name) {
+                row[at] = table.default_value(at, &mut decoded)?;
+            } else if let Some((label, _)) = &table.rules.scope_labels
+                && *label == at
+                && let Some(text) = header.access.label
+            {
+                // Of the access fields only a text label can exceed the inline limit.
+                decoded.grow(text.len() as u64)?;
+                row[at] = Value::Text(text.to_owned());
+            }
+        }
+        if !passes(changes, &row)? {
+            return Ok(true);
+        }
+        if routed && !changes.noted(b'V', table.id, &key, quota)? {
+            // The first view keeps the access header of the matching event until the notice is saved.
+            let _held = quota.lease(12, "purged event id")?;
+            let mut saved = [0; 12];
+            saved[..8].copy_from_slice(&id.commit().get().to_le_bytes());
+            saved[8..].copy_from_slice(&id.index().to_le_bytes());
+            changes.queue(b'P', table.id, &Key::from_bytes(&saved))?;
+        }
         changes.erase_event(id)?;
-        each(changes, &gone.key, &gone.row)?;
+        each(changes, &key, &row)?;
         Ok(true)
     })
-}
-
-/// A saved copy `erase_gone` erases: its key, and its row charged to `_decoded`.
-struct GoneCopy {
-    key: Key,
-    row: Vec<Value>,
-    _decoded: Lease,
-}
-
-/// The saved copy in `record` if it is one `erase_gone` erases: a row event of `table` whose
-/// key `reach` lists, whose row is gone and keeps no version, and whose row `passes`.
-fn gone_copy_to_erase(
-    (first, table, reach): (&View, &Table, Option<&[Key]>),
-    record: &EventRecord<'_>,
-    (quota, cover): (&Quota, &mut PeakLease),
-    passes: &mut dyn FnMut(&[Value]) -> Result<bool>,
-) -> Result<Option<GoneCopy>> {
-    let Some(header) = record
-        .row_header()
-        .filter(|header| header.table == table.id)
-    else {
-        return Ok(None);
-    };
-    let mut decoded = quota.lease(header.key.len() as u64, "purge event")?;
-    let key = Key::from_bytes(header.key);
-    if reach.is_some_and(|keys| keys.binary_search(&key).is_err())
-        || first.row(table.id, &key, cover)?.is_some()
-        || first
-            .versions(table.id, &key, cover)?
-            .next()
-            .transpose()?
-            .is_some()
-    {
-        return Ok(None);
-    }
-    let mut values = record.row_values(first, &mut decoded, |_| true)?;
-    let columns = table.meta.columns.iter().zip(&table.missing);
-    let row: Vec<_> = columns
-        .map(|(column, missing)| {
-            values
-                .remove(&column.name)
-                .unwrap_or_else(|| missing.clone())
-        })
-        .collect();
-    Ok(passes(&row)?.then_some(GoneCopy {
-        key,
-        row,
-        _decoded: decoded,
-    }))
 }

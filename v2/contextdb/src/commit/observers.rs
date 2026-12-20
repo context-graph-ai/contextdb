@@ -23,9 +23,11 @@ pub struct SubscriptionMetrics {
     pub events_sent: u64,
     pub events_dropped: u64,
 }
-pub(crate) type Sent = (Vec<(SyncSender<CommitEvent>, Lease)>, u64, u64);
-#[derive(Default)]
-pub(crate) struct Subscribers(pub(super) Mutex<Sent>);
+pub(crate) enum Sent {
+    Full(SyncSender<CommitEvent>),
+    Scoped(SyncSender<TxId>),
+}
+pub(crate) type Subscribers = (Vec<(Sent, Lease)>, u64, u64);
 impl Open {
     pub(crate) fn host<T>(&self, call: impl FnOnce(&dyn DatabasePlugin) -> T) -> T {
         if self.plugin.is_none() {
@@ -73,12 +75,19 @@ impl Open {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.host(|plugin| plugin.after_commit(changes, source))
         }));
-        let (subscribers, sent, dropped) = &mut *locked(&self.subscribers.0);
-        subscribers.retain(|(tx, _)| {
-            let result = tx.try_send(event.clone());
+        let (subscribers, sent, dropped) = &mut *locked(&self.subscribers);
+        fn keep<T>(
+            result: std::result::Result<(), TrySendError<T>>,
+            sent: &mut u64,
+            dropped: &mut u64,
+        ) -> bool {
             *sent += u64::from(result.is_ok());
             *dropped += u64::from(matches!(result, Err(TrySendError::Full(_))));
             !matches!(result, Err(TrySendError::Disconnected(_)))
+        }
+        subscribers.retain(|(sender, _)| match sender {
+            Sent::Full(tx) => keep(tx.try_send(event.clone()), sent, dropped),
+            Sent::Scoped(tx) => keep(tx.try_send(event.commit), sent, dropped),
         });
     }
 }

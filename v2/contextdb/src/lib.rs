@@ -23,7 +23,6 @@ pub use database::{
     RequestConnection, RouteStatus, ScheduleStatus, Scoped, ScopedDatabase, SinkConnection,
     SinkMetrics, SinkStatus, SubscriptionMetrics, Transaction, WorkDone,
 };
-pub use events::{TriggerAuditEntry, TriggerAuditStatus};
 pub use maintenance::{
     ContentSize, ExportReport, Maintenance, MaintenanceReport, VectorMaintenanceReport,
     VerifyReport, WaitingOn,
@@ -46,9 +45,10 @@ pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
     Error, EventTypeDecl, FormatRefusal, History, IndexDecl, IssuedSubject, KeptCounts,
     MemoryLimit, Principal, Quantization, Result, Retain, RetainUnit, RouteDecl, RouteWhereIn,
-    ScopeLabel, SinkDecl, SinkError, SinkEvent, SortDirection, StateMachine, StoreFormat, Subject,
-    SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId, Uuid, Value, VectorIndexRef,
-    VectorOptions, VectorPartitionDeclarationIssue, VectorPolicyDeclarationIssue, VectorSearchMode,
+    ScopeLabel, SinkDecl, SinkError, SinkEvent, SinkOverflowPolicy, SortDirection, StateMachine,
+    StoreFormat, StoreId, Subject, SyncDirection, TableMeta, TriggerContext, TriggerDecl, TxId,
+    Uuid, Value, VectorIndexRef, VectorOptions, VectorPartitionDeclarationIssue,
+    VectorPolicyDeclarationIssue, VectorSearchMode,
 };
 /// Event sources, row operations, host deliveries, trigger/sink types and schedule state.
 pub use types::{EventSource, RowOperation, ScheduleState, SinkPayload, SinkType, TriggerType};

@@ -265,7 +265,14 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     );
     let text = |t: &str| contextdb::Value::Text(t.into());
     let body = contextdb::Value::Json(serde_json::json!({}));
-    let saved = vec![text("schedule.due"), text("beat"), text("system"), body];
+    let saved = vec![
+        text("schedule.due"),
+        text("beat"),
+        text("system"),
+        contextdb::Value::Null,
+        contextdb::Value::Int64(0),
+        body,
+    ];
     assert_eq!(ticks(&db), [saved]);
     let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
     assert_eq!(status["schedules"][0]["state"], "running");

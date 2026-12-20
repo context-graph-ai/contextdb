@@ -163,8 +163,7 @@ pub(crate) fn stage(
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());
         let (rules, table) = (&rules[&tables[at].id].0, tables[at]);
-        let slot = RefCell::new(&mut *staged.changes);
-        let taken = rowless(&slot, &given, &first, table, rules, filter)?;
+        let taken = rowless(staged.changes, &given, &first, table, rules, filter)?;
         count.set(count.get() + taken);
     }
     // A search code holds no value to test, so a reader who sees every row clears, in each
@@ -196,7 +195,7 @@ pub(crate) fn stage(
 /// columns the visibility, the condition and the references read are loaded. Returns how many
 /// keys it took.
 fn rowless(
-    slot: &RefCell<&mut ChangeSet>,
+    changes: &mut ChangeSet,
     given: &Given,
     first: &View,
     table: &Table,
@@ -207,39 +206,43 @@ fn rowless(
     let asked = rules.asked(filter.flatten(), given.params, &[], &[], given.reader);
     let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
-    let mut wanted = vec![false; width];
-    visible.reads(&mut wanted);
+    let _masks = quota.lease(2 * width as u64, "purge columns")?;
+    let mut condition = vec![false; width];
     if let Some(f) = filter.flatten() {
-        query::reads(f, &crate::query::scope(table), given.params, &mut wanted)?;
+        query::reads(f, &query::scope(table), given.params, &mut condition)?;
     }
-    for &at in table.rules.references.iter().flat_map(|r| &r.columns) {
-        wanted[at] = true;
-    }
-    followed(given.catalog, table, &mut wanted)?;
-    let follows = table
+    // Visibility and references also read columns, but only a missing condition column
+    // prevents testing a saved copy at all.
+    let mut wanted = condition.clone();
+    visible.reads(&mut wanted);
+    let references = table
         .rules
         .references
         .iter()
-        .any(|r| r.follows_parent_purge)
-        && slot.borrow().has_note(b'M', table.id, quota)?;
-    let mut passes = |row: &[Value]| {
+        .enumerate()
+        .filter(|(_, r)| r.follows_parent_purge);
+    for &at in references.clone().flat_map(|(_, r)| &r.columns) {
+        wanted[at] = true;
+    }
+    followed(given.catalog, table, &mut wanted)?;
+    let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
+    let mut passes = |changes: &mut ChangeSet, row: &[Value]| {
         if visible.hidden(row, first)?.is_some() {
             return Ok(false);
         }
         let mut chosen = match filter {
             Some(Some(f)) => {
-                *query::eval(f, &crate::query::scope(table), row, &asked.ctx)? == Value::Bool(true)
+                *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true)
             }
             Some(None) => true,
             None => false,
         };
-        let references = table.rules.references.iter().enumerate();
-        for (at, r) in references.filter(|(_, r)| r.follows_parent_purge) {
+        for (at, r) in references.clone() {
             let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
             let named = follower(at, &values)?;
             chosen = chosen
                 || !values.contains(&Value::Null)
-                    && slot.borrow().noted(b'M', table.id, &named, quota)?;
+                    && changes.noted(b'M', table.id, &named, quota)?;
         }
         if chosen {
             visible.may_write(row, first)?;
@@ -258,7 +261,7 @@ fn rowless(
     let (mut cover, mut last, mut taken) = (quota.peak_lease("purge version")?, None, 0);
     for key in keys {
         let key = key?;
-        if last.as_ref() == Some(&key) || first.row(table.id, &key, &mut cover)?.is_some() {
+        if last.as_ref() == Some(&key) || first.contains(table.id, &key)? {
             continue;
         }
         let newest = first
@@ -276,8 +279,7 @@ fn rowless(
             |at| table.cell(&row, at).into_owned(),
             &mut decoded,
         )?;
-        if passes(&values)? {
-            let changes = &mut **slot.borrow_mut();
+        if passes(changes, &values)? {
             changes.operation = None;
             if take(changes, given, table, key, &values, b'N')? {
                 changes.delete_row(table.id, key)?;
@@ -287,9 +289,10 @@ fn rowless(
         }
     }
     crate::events::erase_gone(
-        slot,
-        table,
+        changes,
+        (given.catalog, table),
         named.as_deref(),
+        (&wanted, &condition),
         quota,
         &mut passes,
         &mut |changes, key, row| {

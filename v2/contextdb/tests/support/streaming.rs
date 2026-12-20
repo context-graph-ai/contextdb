@@ -73,7 +73,7 @@ fn seed(folder: &Path, case: usize, n: i64) {
     if matches!(CASES[case].0, "queue" | "delivery") {
         sql(
             &db,
-            "CREATE EVENT TYPE added WHEN INSERT ON t; CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT added TO outgoing",
+            "CREATE EVENT TYPE added WHEN INSERT ON t INCLUDE (name); CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT added TO outgoing",
             n,
         );
         db.execute(
@@ -498,7 +498,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let seeding = open(contextdb::MemoryLimit::Default);
     sql(
         &seeding,
-        "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE picked(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE u(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id), n INTEGER UNIQUE, body TEXT, v VECTOR(3), seen BOOLEAN); CREATE EVENT TYPE changed WHEN UPDATE ON u; CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT changed TO outgoing; INSERT INTO p VALUES($id); INSERT INTO picked VALUES($id,$body); INSERT INTO u VALUES($id,$id,$id,$body,NULL,NULL); CREATE TRIGGER touched ON u WHEN UPDATE",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE picked(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE u(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id), n INTEGER UNIQUE, body TEXT, v VECTOR(3), seen BOOLEAN); SET EVENT_INLINE_LIMIT UNLIMITED; CREATE EVENT TYPE changed WHEN UPDATE ON u; CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT changed TO outgoing; INSERT INTO p VALUES($id); INSERT INTO picked VALUES($id,$body); INSERT INTO u VALUES($id,$id,$id,$body,NULL,NULL); CREATE TRIGGER touched ON u WHEN UPDATE",
         n,
     );
     support::close(seeding);
@@ -576,23 +576,9 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         before,
         "refused, it leaves nothing"
     );
-    // The newest 1,024 firings are all its own, rolled back under its one number for the
-    // reference it broke, and stored before the refusal returned: an open reads them again.
-    let audit = db.trigger_audit_log().unwrap().to_vec();
-    assert_eq!(audit.len(), 1024, "the newest 1,024 firings");
-    for entry in &audit {
-        let rolled = matches!(&entry.status, contextdb::TriggerAuditStatus::RolledBack { reason }
-            if reason.starts_with("foreign key violation"));
-        assert!(rolled && entry.firing_tx == audit[0].firing_tx, "{entry:?}");
-    }
     support::close(db);
     let db = open(contextdb::MemoryLimit::from_mib(16));
     connect(&db);
-    assert_eq!(
-        *db.trigger_audit_log().unwrap(),
-        audit,
-        "kept through a close"
-    );
     once(&db, (0, 2001));
     // Half the rows reversed meet a row the statement has yet to change, and are put back
     // after its walk; each swap of two values falls across parts.

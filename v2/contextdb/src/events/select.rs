@@ -28,24 +28,30 @@ pub(crate) fn triggers_on(
 }
 
 /// The routes on `table` for changes of kind `operation`, by event type and then by name. A
-/// route's WHERE is not asked here, because it needs the row.
+/// route's WHERE is not asked here, because it needs the row. A purge has no row operation.
 pub(crate) fn row_routes(
     catalog: &Catalog,
     table: TableId,
-    operation: RowOperation,
+    operation: Option<RowOperation>,
 ) -> impl Iterator<Item = ListeningRoute<'_>> {
-    let types =
-        catalog
-            .on(table, Kind::EventType)
-            .filter_map(move |(declared, _)| match declared {
-                NamedDeclaration::EventType(event_type)
-                    if matches!(&event_type.source,
-                    EventSource::Row { operation: listened, .. } if *listened == operation) =>
-                {
-                    Some(event_type)
-                }
+    let types = catalog
+        .on(table, Kind::EventType)
+        .filter_map(move |(declared, _)| {
+            let NamedDeclaration::EventType(event_type) = declared else {
+                return None;
+            };
+            match (&event_type.source, operation) {
+                (
+                    EventSource::Row {
+                        operation: listened,
+                        ..
+                    },
+                    Some(operation),
+                ) if *listened == operation => Some(event_type),
+                (EventSource::Purge { .. }, None) => Some(event_type),
                 _ => None,
-            });
+            }
+        });
     types.flat_map(move |event_type| routes_from(catalog.on(table, Kind::Route), event_type))
 }
 

@@ -14,7 +14,6 @@ fn a_connection_is_compared_through_its_lent_entry_and_never_held() {
         code: Box::new(|_| Ok(())),
         reader: Reader::admin(),
         generation: 7,
-        declared: Weak::new(),
         _held: quota.lease(0, "sink registration").expect("a lease"),
     });
     let (lent, held) = (&*entry, Arc::downgrade(&entry));

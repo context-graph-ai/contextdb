@@ -10,7 +10,7 @@ mod triggers;
 mod turn;
 pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
-pub(crate) use observers::active;
+pub(crate) use observers::{Sent, active};
 pub use triggers::InSave;
 pub(crate) use triggers::{HostRun, Triggers, fire, running_here, set_firing, with_bound};
 pub(crate) use turn::{CommitKind, Draft, Refusal, Turn};
@@ -245,8 +245,11 @@ pub(crate) struct Open {
     /// The content check `SHOW VERIFY` runs, given by the layer that owns it.
     verify: query::Verify,
     plugin: Option<Arc<dyn DatabasePlugin>>,
-    subscribers: observers::Subscribers,
+    pub(crate) subscribers: Mutex<observers::Subscribers>,
     pub(crate) deliveries: Arc<crate::events::Deliveries>,
+    pub(crate) access_denials: crate::events::AccessDenials,
+    /// The name of the callback sink whose call can cause a write on its thread.
+    pub(crate) active_sink: Mutex<Option<String>>,
     pub(crate) triggers: Triggers,
     path: PathBuf,
     storage: Option<WrapStorage>,
@@ -256,8 +259,6 @@ pub(crate) struct Open {
     pub(crate) signal: Arc<system::Signal>,
     pub(crate) maintenance: Maintenance,
     pub(crate) clock: Arc<dyn Clock>,
-    /// The trigger history's retention in milliseconds.
-    pub(crate) audit_retention: std::sync::atomic::AtomicU64,
     /// The limit this open started under, which a later `SET MEMORY_LIMIT` may not go above.
     started_under: Option<u64>,
     /// The commit this open stood on after dropping a damaged newest commit.
@@ -276,6 +277,8 @@ pub(crate) struct Open {
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
     extra_room_target: std::sync::atomic::AtomicU64,
+    /// Lower bound on saved timestamps, refreshed only by a complete age scan under the turn.
+    earliest_event: std::sync::atomic::AtomicI64,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
@@ -329,10 +332,9 @@ impl Staged {
         }
     }
 
-    /// Lets a refused write go: its storage transaction, its memory and its changes. Answers
-    /// the two things its refusal still needs, the pages it missed and its firings.
-    fn release(self) -> (Option<std::num::NonZeroU64>, crate::events::AuditQueue) {
-        (self.changes.missing_pages, self.audit)
+    /// Lets the refused write's storage transaction and memory go, returning the pages it missed.
+    fn release(self) -> Option<std::num::NonZeroU64> {
+        self.changes.missing_pages
     }
 }
 
@@ -354,8 +356,6 @@ pub(crate) struct Staged {
     pub(crate) partitions: Tally,
     /// The transaction's number; zero for one that runs no statement of a host.
     pub(crate) number: TxId,
-    /// Its firings, until it commits or is refused.
-    pub(crate) audit: crate::events::AuditQueue,
     pub(crate) source: CommitSource,
     /// How much of `changes.rows_read` the handle's total work already has.
     pub(crate) counted: u64,
@@ -367,9 +367,6 @@ pub(crate) struct Staged {
     /// [`crate::sql::Plan::runs_alone`] names may run.
     pub(crate) alone: bool,
 }
-
-/// The sink a DROP SINK removes: its name and the declaration it removes.
-pub(crate) type DroppingSink<'a> = (&'a str, &'a Weak<crate::memory::Owned<schema::Named>>);
 
 /// The code a DROP SINK took away from its sink, handed back to the statement that ran the drop
 /// so that it lets the code go once it holds no lock: what the code holds may run a statement
@@ -482,10 +479,6 @@ impl Open {
         &self.plans
     }
 
-    pub(crate) fn subscribers(&self) -> &Mutex<observers::Sent> {
-        &self.subscribers.0
-    }
-
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -522,7 +515,7 @@ impl Open {
             });
         }
         if let Some(limit) = options.disk_limit {
-            let unset = [Declared::Default; 8];
+            let unset = [Declared::Default; crate::settings::SETTINGS.len()];
             crate::settings::check(DiskLimit, limit.into(), &unset)?;
         }
         // "You choose" is resolved once the store's remembered limit can be read.
@@ -586,6 +579,7 @@ impl Open {
         if let Some(plugin) = &options.plugin {
             plugin.on_open()?;
         }
+        let access_denials = crate::events::AccessDenials::default();
         let open = Arc::new_cyclic(|this| Open {
             closes: Closes(options.plugin.clone()),
             this: this.clone(),
@@ -599,7 +593,10 @@ impl Open {
             plugin: options.plugin,
             subscribers: Default::default(),
             triggers,
-            deliveries: Default::default(),
+            deliveries: access_denials.deliveries.clone(),
+            access_denials,
+            active_sink: Mutex::new(None),
+            earliest_event: i64::MIN.into(),
             path: path.into(),
             storage: options.storage.clone(),
             live: Mutex::new(live),
@@ -617,7 +614,6 @@ impl Open {
             clock: options.clock.unwrap_or_else(system::machine_clock),
             committing: turn::Turn(Mutex::new(false), Default::default()),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
-            audit_retention: (7 * 86_400_000).into(),
             newest: Mutex::new(newest),
             store,
         });

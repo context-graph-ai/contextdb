@@ -12,7 +12,7 @@ pub use crate::types::{
 pub enum Statement {
     CreateTable(CreateTable),
     /// A trigger, an event type, a sink, a route, a schedule or a function, declared under its
-    /// name. `CREATE OR REPLACE FUNCTION` is read as [`IfDeclared::Replace`].
+    /// name. `CREATE OR REPLACE` is read as [`IfDeclared::Replace`].
     DeclareNamed(NamedDeclaration, IfDeclared),
     /// `DROP` of one of those: `table` is the `ON table` of `DROP TRIGGER`.
     DropNamed {
@@ -37,6 +37,14 @@ pub enum Statement {
     ShowReport(Show),
     /// `RESET STATEMENT_STATISTICS`: empties the record of statements.
     ResetStatements,
+    /// End the failed deliveries of an event still owed to a sink.
+    SkipEvent {
+        sink: String,
+        event: crate::types::event::EventId,
+        route: Option<String>,
+    },
+    /// Give the store a new persistent identity.
+    RegenerateStoreId,
 }
 
 /// A report `SHOW` names. Its wording, access rule and allowed clauses live in `Report::entry`.
@@ -52,6 +60,7 @@ pub enum Report {
     Functions,
     /// Reports each schedule's name and ability to run.
     Schedules,
+    StoreId,
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +404,8 @@ pub struct ColumnDef {
     pub vector: VectorClauses,
     pub references: Option<Reference>,
     pub immutable: bool,
+    /// The column is declared `NOT IN EVENTS`.
+    pub not_in_events: bool,
     pub context_id: bool,
     pub scope_labels: Option<ScopeLabels>,
     /// The table and column of `ACL REFERENCES table (column)`.

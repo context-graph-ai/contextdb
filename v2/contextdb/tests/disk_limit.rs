@@ -422,7 +422,9 @@ fn at_a_spent_limit_an_update_runs_each_hook_once_and_a_refused_one_goes_in_when
             "a statement at a spent disk limit deletes the oldest in the end"
         );
         let counts = told.counts();
-        let run = db.execute(&format!("UPDATE t SET tag = {n} WHERE id = 2"), &params! {});
+        // The trigger no longer writes a history record. Give the update its own page-sized values.
+        let args = params! {"name" => support::letters(n, 12 << 10), "tag" => n};
+        let run = db.execute("UPDATE t SET name = $name, tag = $tag WHERE id = 2", &args);
         let after = told.counts();
         let told_of = std::array::from_fn::<u64, 6, _>(|i| after[i] - counts[i]);
         if let Err(error) = run {

@@ -21,9 +21,9 @@ use crate::types::{Result, TxId};
 const POSITION: u8 = b'P';
 const PENDING: u8 = b'Q';
 /// The bytes of a sink's position: `next` (12), `waiting` (8), flags (1), the time of the last
-/// delivery (8), `missed_before` (12) and the last failure (1). The flags say which of the last
-/// three are there.
-const POSITION_BYTES: usize = 42;
+/// delivery (8), `missed_before` (12), the last failure (1), `waiting_bytes` (8) and
+/// `missed_deliveries` (8). The flags say which of the time, mark and failure are present.
+const POSITION_BYTES: usize = 58;
 /// The bytes of a pending delivery: its attempts (8) and its state (1).
 const PENDING_BYTES: usize = 9;
 
@@ -37,8 +37,12 @@ pub(crate) struct SinkPosition {
     /// those from `next` on. Every commit that adds, finishes, deletes or erases one changes the
     /// count with it, so it is read without looking at an event.
     pub(crate) waiting: u64,
+    /// The saved event bill of each delivery counted in `waiting`.
+    pub(crate) waiting_bytes: u64,
+    /// Deliveries the sink lost while they were still owed.
+    pub(crate) missed_deliveries: u64,
     pub(crate) last_delivered_at_ms: Option<i64>,
-    /// Events for this sink older than this one were deleted before it finished them.
+    /// The mark just past the latest delivery the sink lost to retention or overflow.
     pub(crate) missed_before: Option<EventId>,
     pub(crate) last_failure: Option<DeliveryFailure>,
 }
@@ -49,10 +53,20 @@ impl SinkPosition {
         Self {
             next,
             waiting: 0,
+            waiting_bytes: 0,
+            missed_deliveries: 0,
             last_delivered_at_ms: None,
             missed_before: None,
             last_failure: None,
         }
+    }
+
+    /// Settles one owed delivery. A count that would fall below zero is damage.
+    pub(crate) fn settle(&mut self, bytes: u64) -> Option<()> {
+        let waiting = self.waiting.checked_sub(1)?;
+        let waiting_bytes = self.waiting_bytes.checked_sub(bytes)?;
+        (self.waiting, self.waiting_bytes) = (waiting, waiting_bytes);
+        Some(())
     }
 }
 
@@ -66,15 +80,17 @@ pub(crate) enum DeliveryFailure {
     /// A SQL function was refused. SHOW SINKS prints `function failed` without
     /// quoting SQL or row values. Later success can leave this history in place.
     Function,
+    CascadeLimit,
 }
 
 impl DeliveryFailure {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Transient,
         Self::Uncertain,
         Self::Permanent,
         Self::OutOfMemory,
         Self::Function,
+        Self::CascadeLimit,
     ];
 
     /// The word `SHOW SINKS` prints.
@@ -98,6 +114,7 @@ impl DeliveryFailure {
             Self::Permanent => (3, "permanent"),
             Self::OutOfMemory => (4, "out of memory"),
             Self::Function => (5, "function failed"),
+            Self::CascadeLimit => (6, "cascade limit"),
         }
     }
 }
@@ -151,12 +168,16 @@ impl PendingDelivery {
         attempts: 0,
         state: PendingState::Idle,
     };
+
+    /// Whether a delivery was tried or left in flight or uncertain.
+    pub(crate) fn failed(self) -> bool {
+        self.attempts > 0 || self.state != PendingState::Idle
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingState {
-    /// No call in flight and none uncertain: hidden from the sink's reader, refused for memory,
-    /// or to be tried again.
+    /// No call in flight and none uncertain: waiting for a call or a retry.
     Idle,
     /// The sink's code was called and its answer is not saved yet.
     InFlight,
@@ -169,7 +190,7 @@ fn position_key(sink: &str) -> Key {
 }
 
 /// What every pending record of `sink` begins with.
-fn pending_prefix(sink: &str) -> Vec<u8> {
+pub(super) fn pending_prefix(sink: &str) -> Vec<u8> {
     let length = (sink.len() as u32).to_be_bytes();
     [&[SINK_POS, PENDING][..], &length, sink.as_bytes()].concat()
 }
@@ -184,7 +205,7 @@ fn pending_key(id: PendingId<'_>) -> Key {
 }
 
 /// The pending delivery a key of `sink` names.
-fn pending_id<'k>(sink: &'k str, key: &'k [u8]) -> Option<PendingId<'k>> {
+pub(super) fn pending_id<'k>(sink: &'k str, key: &'k [u8]) -> Option<PendingId<'k>> {
     let rest = key.get(pending_prefix(sink).len()..)?;
     let (commit, rest) = rest.split_first_chunk::<8>()?;
     let (index, route) = rest.split_first_chunk::<4>()?;
@@ -212,6 +233,8 @@ fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
     Some(SinkPosition {
         next: EventId::new(TxId(at(0)), index(8)),
         waiting: at(12),
+        waiting_bytes: at(42),
+        missed_deliveries: at(50),
         last_delivered_at_ms: (flags & 1 != 0).then(|| at(21) as i64),
         missed_before: (flags & 2 != 0).then(|| EventId::new(TxId(at(29)), index(37))),
         last_failure: failure,
@@ -320,20 +343,27 @@ impl ChangeSet {
         })
     }
 
-    /// Adds `deliveries` to what the sink waits for. `first` is where a sink with no record starts.
-    /// If `waiting` would overflow its integer type, the stored position must be corrupt, and the
-    /// write is refused as damaged.
+    /// Adds the deliveries and their billed bytes. `first` is where a sink with no record starts.
+    /// Overflow of either count is damage.
     pub(crate) fn add_waiting(
         &mut self,
         sink: &str,
         first: EventId,
         deliveries: u64,
+        bytes: u64,
     ) -> Result<()> {
         let mut position = self
             .staged_position(sink)?
             .unwrap_or(SinkPosition::new(first));
-        position.waiting = (position.waiting.checked_add(deliveries))
-            .ok_or_else(|| self.damaged("inconsistent sink position"))?;
+        let damaged = || self.damaged("inconsistent sink position");
+        position.waiting = position
+            .waiting
+            .checked_add(deliveries)
+            .ok_or_else(damaged)?;
+        position.waiting_bytes = position
+            .waiting_bytes
+            .checked_add(bytes)
+            .ok_or_else(damaged)?;
         self.put_sink_position(sink, &position)
     }
 
@@ -464,5 +494,7 @@ fn encode_position(position: &SinkPosition) -> Vec<u8> {
     out.extend(missed.commit().get().to_le_bytes());
     out.extend(missed.index().to_le_bytes());
     out.push(position.last_failure.map_or(0, DeliveryFailure::code));
+    out.extend(position.waiting_bytes.to_le_bytes());
+    out.extend(position.missed_deliveries.to_le_bytes());
     out
 }

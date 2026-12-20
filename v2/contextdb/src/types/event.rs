@@ -105,13 +105,17 @@ pub enum EventType {
     RowUpdate,
     /// A row a route selected was deleted.
     RowDelete,
+    /// A row a route selected was purged.
+    RowPurge,
+    /// A handle was refused permission to write.
+    AccessDenied,
     /// A schedule emitted a durable tick, even if no route selected it.
     ScheduleDue,
 }
 
 impl EventType {
     /// The event types that `from_code` decodes from the event log.
-    pub(crate) const ALL: [EventType; 9] = [
+    pub(crate) const ALL: [EventType; 11] = [
         Self::Commit,
         Self::SettingSet,
         Self::SchemaCreate,
@@ -120,14 +124,16 @@ impl EventType {
         Self::RowInsert,
         Self::RowUpdate,
         Self::RowDelete,
+        Self::RowPurge,
+        Self::AccessDenied,
         Self::ScheduleDue,
     ];
 
     /// Whether `name` is kept for the engine's own event types, in any letter case: `commit`,
-    /// and every name under `setting.`, `schema.`, `row.` and `schedule.`.
+    /// and every name under `setting.`, `schema.`, `row.`, `schedule.` and `access.`.
     pub(crate) fn is_reserved(name: &str) -> bool {
         let name = name.to_ascii_lowercase();
-        let families = ["setting.", "schema.", "row.", "schedule."];
+        let families = ["setting.", "schema.", "row.", "schedule.", "access."];
         name == "commit" || families.iter().any(|family| name.starts_with(family))
     }
 
@@ -157,7 +163,9 @@ impl EventType {
             Self::RowInsert => (10, "row.insert"),
             Self::RowUpdate => (11, "row.update"),
             Self::RowDelete => (12, "row.delete"),
+            Self::RowPurge => (13, "row.purge"),
             Self::ScheduleDue => (20, "schedule.due"),
+            Self::AccessDenied => (30, "access.denied"),
         }
     }
 }
@@ -191,6 +199,8 @@ impl SchemaOp {
             | EventType::RowInsert
             | EventType::RowUpdate
             | EventType::RowDelete
+            | EventType::RowPurge
+            | EventType::AccessDenied
             | EventType::ScheduleDue => None,
         }
     }
@@ -273,10 +283,11 @@ impl From<Kind> for SchemaObject {
 
 /// The value a `setting.set` event records for a database setting, before or after the `SET`.
 ///
-/// The settings are the eight `SET` statements: `SET MEMORY_LIMIT`, `SET DISK_LIMIT`,
+/// The settings include `SET MEMORY_LIMIT`, `SET DISK_LIMIT`,
 /// `SET STORAGE_COMPACTION START_RATIO`, `SET STORAGE_COMPACTION STOP_RATIO`,
 /// `SET STORAGE_COMPACTION MIN_INTERVAL`, `SET UNINDEXED_VECTOR_LIMIT`,
-/// `SET STATEMENT_STATISTICS_LIMIT` and `SET MAINTENANCE_POLL_INTERVAL` (`SETTINGS` in
+/// `SET STATEMENT_STATISTICS_LIMIT`, `SET MAINTENANCE_POLL_INTERVAL` and the event
+/// retention, cascade and inline settings (`SETTINGS` in
 /// `settings.rs`; `events/notes.rs` makes the event).
 ///
 /// This is a record of what was set, not a way to set anything. To change the memory or disk
@@ -371,17 +382,31 @@ impl PartialEq for NameList<'_> {
 
 impl Eq for NameList<'_> {}
 
-/// A whole row: one value for each column the table had at the commit, in column order.
+/// A row image in column order. It may hold only some columns, or only the key of a purge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowImage<'a> {
     names: NameList<'a>,
     values: &'a [Value],
+    omitted: NameList<'a>,
 }
 
 impl<'a> RowImage<'a> {
     /// The row of the columns `names`, one value for each.
-    pub(crate) fn new(names: NameList<'a>, values: &'a [Value]) -> Option<Self> {
-        (names.len() == values.len()).then_some(Self { names, values })
+    pub(crate) fn new(
+        names: NameList<'a>,
+        values: &'a [Value],
+        omitted: NameList<'a>,
+    ) -> Option<Self> {
+        (names.len() == values.len()).then_some(Self {
+            names,
+            values,
+            omitted,
+        })
+    }
+
+    /// The columns the event does not carry. Read their values from the row by key.
+    pub fn omitted_columns(&self) -> impl Iterator<Item = &str> {
+        self.omitted.iter()
     }
 
     /// Each column's name with its value, in column order.
@@ -429,17 +454,41 @@ pub(crate) fn take_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(taken)
 }
 
+/// The event a commit answered, and how many reactions separate it from an uncaused commit.
+/// The engine sets this when it makes the commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitCause {
+    pub event_id: EventId,
+    pub depth: u32,
+}
+
 /// The commit layer: what every event of one commit shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Commit<'a> {
     id: TxId,
     at: i64,
     principal: PrincipalRef<'a>,
+    cause: Option<CommitCause>,
 }
 
 impl<'a> Commit<'a> {
-    pub(crate) const fn new(id: TxId, at: i64, principal: PrincipalRef<'a>) -> Self {
-        Self { id, at, principal }
+    pub(crate) const fn new(
+        id: TxId,
+        at: i64,
+        principal: PrincipalRef<'a>,
+        cause: Option<CommitCause>,
+    ) -> Self {
+        Self {
+            id,
+            at,
+            principal,
+            cause,
+        }
+    }
+
+    /// The event this commit answered, if any.
+    pub const fn cause(&self) -> Option<CommitCause> {
+        self.cause
     }
 
     /// The commit's number.
@@ -460,6 +509,17 @@ impl<'a> Commit<'a> {
     pub const fn principal(&self) -> PrincipalRef<'a> {
         self.principal
     }
+}
+
+/// The access rule that refused a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum AccessDenialRule {
+    Context = 1,
+    ScopeLabel = 2,
+    Grant = 3,
+    Principal = 4,
+    Admin = 5,
 }
 
 /// The change layer: what one event changed.
@@ -483,11 +543,19 @@ pub enum Change<'a> {
     },
     /// A row was inserted: the row as the commit left it.
     RowInsert { table: &'a str, row: RowImage<'a> },
-    /// A row was updated: the row as the commit left it. The row before the update is not
-    /// saved.
+    /// A row was updated: the row image as the commit left it.
     RowUpdate { table: &'a str, row: RowImage<'a> },
     /// A row was deleted: the row as it was before the commit removed it.
     RowDelete { table: &'a str, row: RowImage<'a> },
+    /// A row was erased. The event carries its primary key.
+    RowPurge { table: &'a str, key: RowImage<'a> },
+    /// Writes were refused because their handle may not make them. The target is the table, or
+    /// the statement for `AdminRequired`. The count is how many since the last saved refusal.
+    AccessDenied {
+        target: &'a str,
+        rule: AccessDenialRule,
+        count: u64,
+    },
     /// A due tick saved with the schedule's next due time.
     ScheduleDue {
         /// The name of the schedule that emitted this tick.
@@ -505,6 +573,8 @@ impl Change<'_> {
             Self::RowInsert { .. } => EventType::RowInsert,
             Self::RowUpdate { .. } => EventType::RowUpdate,
             Self::RowDelete { .. } => EventType::RowDelete,
+            Self::RowPurge { .. } => EventType::RowPurge,
+            Self::AccessDenied { .. } => EventType::AccessDenied,
             Self::ScheduleDue { .. } => EventType::ScheduleDue,
         }
     }

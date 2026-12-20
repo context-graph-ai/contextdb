@@ -316,6 +316,7 @@ pub(super) fn column_def(pair: Pair<'_>) -> Result<ColumnDef> {
         vector,
         references: None,
         immutable: false,
+        not_in_events: false,
         context_id: false,
         scope_labels: None,
         acl: None,
@@ -327,6 +328,10 @@ pub(super) fn column_def(pair: Pair<'_>) -> Result<ColumnDef> {
             Rule::expires => {
                 once(column.expires, "EXPIRES")?;
                 column.expires = true;
+            }
+            Rule::not_in_events => {
+                once(column.not_in_events, "NOT IN EVENTS")?;
+                column.not_in_events = true;
             }
             Rule::not_null => {
                 once(!column.nullable, "NOT NULL")?;
@@ -465,18 +470,18 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
 /// `EVERY <n> SECONDS` or `EVERY '<n> <unit>'`: a positive interval in milliseconds. A schedule
 /// with no TX saves ticks in whole seconds only.
 fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
+    use crate::settings::interval_ms;
     let (every_ms, text) = match child(pair.clone(), Rule::schedule_seconds) {
-        Some(seconds) => (
-            first(seconds.clone())
-                .as_str()
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| n.checked_mul(1000)),
-            seconds.as_str().to_owned(),
-        ),
+        Some(seconds) => {
+            let text = seconds.as_str().to_owned();
+            (
+                interval_ms(&format!("{} seconds", first(seconds).as_str())),
+                text,
+            )
+        }
         None => {
             let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
-            (crate::settings::interval_ms(&text), text)
+            (interval_ms(&text), text)
         }
     };
     let text = crate::types::excerpt(&text);
@@ -521,28 +526,51 @@ fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<ScheduleKind> {
     })
 }
 
-/// `CREATE [OR REPLACE] FUNCTION name [()] AS '<statement>'`. Its text is read when the
-/// catalog declares it.
-fn function(pair: Pair<'_>) -> Result<Statement> {
-    if child(pair.clone(), Rule::function_arguments)
-        .is_some_and(|arguments| has(&arguments, Rule::function_argument_text))
-    {
-        return Err(Error::PlanError(
-            "a function with arguments is not supported in this version of the library".into(),
-        ));
+/// Reads the sink's action and policies. Each policy can be declared once.
+fn sink(pair: Pair<'_>, name: String) -> Result<crate::types::SinkDecl> {
+    use crate::types::{SinkDecl, SinkOverflowPolicy, SinkType};
+    let mut sink_type = SinkType::Callback;
+    let (mut max_waiting_bytes, mut overflow_policy, mut max_attempts) = (None, None, None);
+    for clause in pair.into_inner() {
+        match clause.as_rule() {
+            Rule::sink_function => {
+                sink_type = SinkType::Function {
+                    name: first_ident(clause),
+                };
+            }
+            Rule::max_waiting_bytes => {
+                once(max_waiting_bytes.is_some(), "MAX_WAITING_BYTES")?;
+                let bytes = crate::settings::parse_size(first(clause).as_str())
+                    .map_err(|_| refuse("MAX_WAITING_BYTES is not a size in bytes, K, M or G"))?;
+                max_waiting_bytes = Some(bytes as u64);
+            }
+            Rule::overflow_policy => {
+                once(overflow_policy.is_some(), "OVERFLOW_POLICY")?;
+                overflow_policy =
+                    Some(match string(&first(clause)).to_ascii_lowercase().as_str() {
+                        "drop-oldest" => SinkOverflowPolicy::DropOldest,
+                        "refuse-writes" => SinkOverflowPolicy::RefuseWrites,
+                        _ => {
+                            return Err(refuse(
+                                "OVERFLOW_POLICY takes 'drop-oldest' or 'refuse-writes'",
+                            ));
+                        }
+                    });
+            }
+            Rule::max_attempts => {
+                once(max_attempts.is_some(), "MAX_ATTEMPTS")?;
+                max_attempts = Some(number(&first(clause), "MAX_ATTEMPTS")?);
+            }
+            _ => {}
+        }
     }
-    let replace = match has(&pair, Rule::or_replace) {
-        true => IfDeclared::Replace,
-        false => IfDeclared::Refuse,
-    };
-    let declared = crate::types::FunctionDecl {
-        name: first_ident(pair.clone()),
-        text: string(&child(pair, Rule::string).expect("the function's text")),
-    };
-    Ok(Statement::DeclareNamed(
-        NamedDeclaration::Function(declared),
-        replace,
-    ))
+    Ok(SinkDecl {
+        name,
+        sink_type,
+        max_waiting_bytes,
+        overflow_policy: overflow_policy.unwrap_or_default(),
+        max_attempts,
+    })
 }
 
 /// The named declarations, and their DROP, use the same decoded identifiers and strings as
@@ -550,14 +578,24 @@ fn function(pair: Pair<'_>) -> Result<Statement> {
 pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
     use crate::types::*;
     use NamedDeclaration::*;
-    if pair.as_rule() == Rule::create_function_stmt {
-        return function(pair);
-    }
     let mut names = idents(pair.clone()).into_iter();
     let name = names.next().expect("a declaration name");
-    let get = |rule| child(pair.clone(), rule).expect("a grammar clause");
-    let event = || event_word(&get(Rule::event_trigger));
     let declaration = match pair.as_rule() {
+        // `CREATE [OR REPLACE] FUNCTION name [()] AS '<statement>'`. The catalog reads its text.
+        Rule::create_function_stmt => {
+            if child(pair.clone(), Rule::function_arguments)
+                .is_some_and(|arguments| has(&arguments, Rule::function_argument_text))
+            {
+                return Err(Error::PlanError(
+                    "a function with arguments is not supported in this version of the library"
+                        .into(),
+                ));
+            }
+            Function(FunctionDecl {
+                name,
+                text: string(&child(pair.clone(), Rule::string).expect("the function's text")),
+            })
+        }
         Rule::create_trigger_stmt => Trigger(trigger(pair.clone())?),
         Rule::create_event_type_stmt => EventType(EventTypeDecl {
             name,
@@ -565,21 +603,20 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
                 Some(schedule) => EventSource::Schedule {
                     schedule: first_ident(schedule),
                 },
-                None => EventSource::Row {
-                    table: names.next().expect("a table"),
-                    operation: event(),
-                },
+                None => {
+                    let table = names.next().expect("a table");
+                    match child(pair.clone(), Rule::event_trigger) {
+                        Some(operation) => EventSource::Row {
+                            table,
+                            operation: event_word(&operation),
+                        },
+                        None => EventSource::Purge { table },
+                    }
+                }
             },
+            include_columns: child(pair.clone(), Rule::columns).map_or_else(Vec::new, idents),
         }),
-        Rule::create_sink_stmt => Sink(SinkDecl {
-            name,
-            sink_type: match child(pair.clone(), Rule::sink_function) {
-                Some(function) => SinkType::Function {
-                    name: first_ident(function),
-                },
-                None => SinkType::Callback,
-            },
-        }),
+        Rule::create_sink_stmt => Sink(sink(pair.clone(), name)?),
         Rule::create_route_stmt => Route(RouteDecl {
             name,
             event_type: names.next().expect("an event type"),
@@ -617,5 +654,10 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
             });
         }
     };
-    Ok(Statement::DeclareNamed(declaration, IfDeclared::Refuse))
+    let replace = if has(&pair, Rule::or_replace) {
+        IfDeclared::Replace
+    } else {
+        IfDeclared::Refuse
+    };
+    Ok(Statement::DeclareNamed(declaration, replace))
 }

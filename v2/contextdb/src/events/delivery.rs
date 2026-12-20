@@ -2,13 +2,17 @@
 //! What a sink is owed is in the store: `store/sinks.rs` keeps its position in the log and its
 //! pending deliveries, and `maintenance/deliver/` hands the events over.
 use super::*;
-use crate::memory::Owned;
+use crate::memory::{Lease, Quota};
 use crate::query::Reader;
-use crate::schema::Named;
+use crate::schema::Catalog;
+use crate::sql::ast::NamedDeclaration;
 use crate::store::{PendingState, Read as _, View};
-use crate::types::event::EventId;
+use crate::system::locked;
+use crate::types::event::{CommitCause, EventId};
+use crate::types::{Error, Result};
 use crate::types::{Principal, SinkError, SinkEvent};
-use std::sync::Weak;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod tests;
@@ -20,9 +24,6 @@ pub(crate) struct ConnectedSink {
     pub(crate) code: Box<Handler>,
     pub(crate) reader: Reader,
     pub(crate) generation: u64,
-    /// The sink's declaration it connected to. A DROP SINK disconnects only code connected to
-    /// the declaration it dropped, never code connected to one declared again since.
-    declared: Weak<Owned<Named>>,
     _held: Lease,
 }
 
@@ -44,11 +45,12 @@ pub(crate) struct SinkCounters {
 
 #[derive(Default)]
 pub(crate) struct Deliveries {
+    pub(super) access_denials_dropped: std::sync::atomic::AtomicU64,
     pub(crate) callbacks: Mutex<BTreeMap<String, Arc<ConnectedSink>>>,
     /// Held by a delivery pass, a `PURGE` and a seek, so that one runs at a time.
     pub(crate) active: Mutex<()>,
-    /// The thread currently inside one of this store's host sink callbacks, if any.
-    active_thread: Mutex<Option<std::thread::ThreadId>>,
+    /// The thread inside this store's host sink callback and the cause of its reactions.
+    active_thread: Mutex<Option<(std::thread::ThreadId, Option<CommitCause>)>>,
     counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
     next: std::sync::atomic::AtomicU64,
@@ -131,15 +133,15 @@ impl Deliveries {
     {
         let mut callbacks = locked(&self.callbacks);
         let catalog = newest()?;
-        let declared = match catalog.sink(name) {
-            Some((entry, sink)) if sink.sink_type.function().is_none() => Arc::downgrade(entry),
+        match catalog.sink(name) {
+            Some((_, sink)) if sink.sink_type.function().is_none() => {}
             Some(_) => return Err(Error::SinkIsSqlFunction { sink: name.into() }),
             None => {
                 return Err(Error::SinkNotDeclared {
                     sink_name: name.into(),
                 });
             }
-        };
+        }
         // A handle that declared a principal delivers as it, and may not ask for anyone else.
         // Any principal the sink retains (supplied here or inherited from a scoped handle) is
         // charged to this sink's registration lease.
@@ -147,20 +149,22 @@ impl Deliveries {
         {
             return Err(Error::SinkPrincipalMismatch);
         }
-        let mut reader = reader.clone();
-        reader.principal = reader.principal.or_else(|| principal.map(Arc::new));
         let principal_bytes = reader
             .principal
             .as_deref()
+            .or(principal.as_ref())
             .map_or(0, Principal::shared_bytes);
         let bytes = (name.len() + size_of::<F>() + 256) as u64 + principal_bytes;
         let held = quota.lease(bytes, "sink registration")?;
+        let mut reader = reader.clone();
+        reader.principal = reader.principal.or_else(|| principal.map(Arc::new));
+        // Choosing a principal narrows delivery even when the connecting handle is an admin.
+        reader.admin &= reader.principal.is_none();
         let generation = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let entry = Arc::new(ConnectedSink {
             code: Box::new(deliver),
             reader,
             generation,
-            declared,
             _held: held,
         });
         let replaced = callbacks.insert(name.into(), entry);
@@ -183,22 +187,13 @@ impl Deliveries {
         drop(removed);
     }
 
-    /// Forgets a dropped sink, under the turn of the commit that dropped it: the code connected
-    /// to the declaration `dropped`, and the sink's counters, so a sink declared again under the
-    /// name starts disconnected and counts from nothing. A pass or readiness check that began
-    /// before sees the sinks moved. The code taken away is returned for the caller to let go
-    /// once it holds no lock, since what it holds may run code that needs one.
-    pub(crate) fn forget(
-        &self,
-        name: &str,
-        dropped: &Weak<Owned<Named>>,
-    ) -> Option<Arc<ConnectedSink>> {
-        let mut callbacks = locked(&self.callbacks);
-        let ours = callbacks
-            .get(name)
-            .is_some_and(|entry| entry.declared.ptr_eq(dropped));
-        let removed = ours.then(|| callbacks.remove(name)).flatten();
-        drop(callbacks);
+    /// Forgets a dropped sink after publication and under the writer's turn. Registration
+    /// reads the published catalog under the callback lock, so a registration for this name
+    /// still belongs to the dropped sink across policy replacements. Redeclaration needs
+    /// the writer's turn. A pass or readiness check that began before sees the sinks moved.
+    /// Returns the removed code for the caller to let go once it holds no lock.
+    pub(crate) fn forget(&self, name: &str) -> Option<Arc<ConnectedSink>> {
+        let removed = locked(&self.callbacks).remove(name);
         locked(&self.counters).remove(name);
         self.forget_stop(name);
         self.bump_passes_and_seeks();
@@ -341,6 +336,12 @@ impl Deliveries {
         view.valid()?;
         let mut held = catalog.answering(quota, 1)?;
         let mut status = EventBusStatus {
+            access_denials_dropped: if live {
+                self.access_denials_dropped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            },
             live,
             event_types: Vec::new(),
             sinks: Vec::new(),
@@ -386,13 +387,24 @@ impl Deliveries {
 impl Deliveries {
     /// Whether this thread is inside one of this store's host sink callbacks.
     pub(crate) fn in_sink_call(&self) -> bool {
-        *locked(&self.active_thread) == Some(std::thread::current().id())
+        locked(&self.active_thread).is_some_and(|(thread, _)| thread == std::thread::current().id())
+    }
+
+    /// The cause of a commit on this thread while it handles an event.
+    pub(crate) fn cause_here(&self) -> Option<CommitCause> {
+        locked(&self.active_thread)
+            .filter(|(thread, _)| *thread == std::thread::current().id())
+            .and_then(|(_, cause)| cause)
     }
 
     /// Runs a host sink with [`Deliveries::in_sink_call`] true for this store and catches its
-    /// panic, restoring the earlier thread id however the sink ends.
-    pub(crate) fn during_sink_call<T>(&self, run: impl FnOnce() -> T) -> std::thread::Result<T> {
-        let earlier = locked(&self.active_thread).replace(std::thread::current().id());
+    /// panic, restoring the earlier thread and cause however the sink ends.
+    pub(crate) fn during_sink_call<T>(
+        &self,
+        cause: Option<CommitCause>,
+        run: impl FnOnce() -> T,
+    ) -> std::thread::Result<T> {
+        let earlier = locked(&self.active_thread).replace((std::thread::current().id(), cause));
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         *locked(&self.active_thread) = earlier;
         ran
@@ -403,6 +415,6 @@ impl Deliveries {
     /// destructor that runs a statement needing the delivery lock the caller holds is refused
     /// `CallbackReentry` instead of waiting on its own thread. A destructor's panic is caught.
     pub(crate) fn release<T>(&self, held: T) {
-        let _ = self.during_sink_call(move || drop(held));
+        let _ = self.during_sink_call(None, move || drop(held));
     }
 }

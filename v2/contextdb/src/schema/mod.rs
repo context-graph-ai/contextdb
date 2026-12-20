@@ -380,6 +380,7 @@ impl Table {
             ..t.meta.clone()
         };
         meta(self) == meta(other)
+            && self.rules.event_excluded_columns == other.rules.event_excluded_columns
             && indexes(self).eq(indexes(other))
             && vectors(self).eq(vectors(other))
             && (&self.key, self.key_is_element) == (&other.key, other.key_is_element)
@@ -870,13 +871,13 @@ impl Catalog {
         let table = match decl {
             Trigger(d) => &d.table,
             EventType(d) => match &d.source {
-                EventSource::Row { table, .. } => table,
+                EventSource::Row { table, .. } | EventSource::Purge { table } => table,
                 _ => return Ok(()),
             },
             Route(d) => match self.named_entry(&(Kind::EventType, d.event_type.clone())) {
                 Some((
                     EventType(EventTypeDecl {
-                        source: EventSource::Row { table, .. },
+                        source: EventSource::Row { table, .. } | EventSource::Purge { table },
                         ..
                     }),
                     _,
@@ -1005,6 +1006,12 @@ impl Catalog {
         meta.edge_discard = table.rules.edge_discard;
         let name = |&at: &usize| meta.columns[at].name.clone();
         meta.immutable_columns = table.rules.immutable_columns.iter().map(name).collect();
+        meta.event_excluded_columns = table
+            .rules
+            .event_excluded_columns
+            .iter()
+            .map(name)
+            .collect();
         meta.expires_column = table.rules.expires_column.as_ref().map(name);
         meta.propagation_rules = table
             .rules

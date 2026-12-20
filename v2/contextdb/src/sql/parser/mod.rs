@@ -197,6 +197,15 @@ fn statement(pair: Pair) -> Result<Statement> {
         })),
         Rule::select_stmt => select(pair).map(Statement::Select),
         Rule::reset_stmt => Ok(Statement::ResetStatements),
+        Rule::regenerate_store_id_stmt => Ok(Statement::RegenerateStoreId),
+        Rule::skip_event_stmt => {
+            let mut parts = pair.into_inner();
+            Ok(Statement::SkipEvent {
+                sink: ident(&parts.next().expect("a sink")),
+                event: string(&parts.next().expect("an event id")).parse()?,
+                route: parts.next().as_ref().map(ident),
+            })
+        }
         Rule::set_setting => {
             let mut parts = pair.into_inner();
             let at = crate::settings::named("SET", parts.next().unwrap().as_str())?;
@@ -299,7 +308,10 @@ fn creates_sink(text: &str) -> Option<bool> {
         Some(matches)
     };
     while word("EXPLAIN")? {}
-    Some(word("CREATE")? && word("SINK").unwrap_or(false))
+    if !word("CREATE")? || (word("OR").unwrap_or(false) && !word("REPLACE").unwrap_or(false)) {
+        return Some(false);
+    }
+    Some(word("SINK").unwrap_or(false))
 }
 
 pub(crate) fn depth_error(depth: usize) -> Error {

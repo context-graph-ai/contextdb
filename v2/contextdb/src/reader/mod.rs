@@ -344,10 +344,15 @@ impl ReadSession {
         self.statements.ran(form.as_deref(), &work, 0);
         handoff((&self.store, self.writer.as_ref()), seen.as_ref(), result)
     }
-    /// Copies the newest committed view through the existing purge-fenced exporter.
+    /// Copies the newest committed view through the purge-fenced exporter, giving it a new store id.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         admin(&self.reader, Some("export_snapshot"))?;
-        crate::maintenance::export(&self.store.view()?, dest.as_ref(), &self.quota)
+        crate::maintenance::export(
+            &self.store.view()?,
+            dest.as_ref(),
+            &self.quota,
+            system::new_store_id(),
+        )
     }
     /// The store format its data file's lines name, read now.
     pub fn store_format(&self) -> Result<crate::StoreFormat> {

@@ -3,36 +3,40 @@
 //! selected it, so a later DROP ROUTE does not take a delivery back. A row that no route selects
 //! saves nothing.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::select::{ListeningRoute, row_routes, schedule_routes};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Table};
-use crate::store::{ChangeSet, ChangedRow, ChangedTable, EventRoute, Read as _, TableId};
+use crate::schema::{Catalog, RowRead, Table};
+use crate::store::{
+    Access, Cell, ChangeSet, ChangedRow, ChangedTable, EventRoute, Key, PurgedRow, Read as _, Row,
+    StoredEvent, TableId, View,
+};
 use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
-use crate::types::{Result, Value};
+use crate::types::{
+    Ceiling, ColumnType, ContextId, Error, Result, SinkOverflowPolicy, TxId, Value,
+};
 
-/// How many row events a commit saved. More than zero wakes the delivery pass.
-pub(crate) struct SavedRows {
-    pub(crate) count: u64,
-}
-
-/// Saves the row events, by table and then by key. It asks each route's WHERE of the row as the
-/// commit leaves it, or of the removed row for a delete.
+/// Saves routed rows by table and key. Returns whether to wake delivery. An ordinary write asks each route's WHERE of the row
+/// as the commit leaves it, or of the removed row for a delete. A purge saves key-only notices.
 pub(crate) fn save_rows(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
     catalog: &Catalog,
     quota: &Quota,
-) -> Result<SavedRows> {
+    inline: Ceiling,
+    purge: bool,
+) -> Result<bool> {
+    if purge {
+        return save_purges(changes, commit, catalog, quota);
+    }
     let mut held = quota.lease(0, "routed rows")?;
     let listens = |table: &ChangedTable| {
-        let listening = |operation| {
-            let routed = row_routes(catalog, table.id, operation).next().is_some();
-            table.ops.may_include(operation) && routed
-        };
-        [Insert, Update, Delete].into_iter().any(listening)
+        [Insert, Update, Delete].into_iter().any(|op| {
+            table.ops.may_include(op) && row_routes(catalog, table.id, Some(op)).next().is_some()
+        })
     };
     let mut routed = Vec::new();
     for table in changes.changed_tables().filter(listens) {
@@ -40,7 +44,7 @@ pub(crate) fn save_rows(
         routed.push(table.id);
     }
     if routed.is_empty() {
-        return Ok(SavedRows { count: 0 });
+        return Ok(false);
     }
     // In id order, as the changed tables are.
     let is_routed = |id: TableId| routed.binary_search(&id).is_ok();
@@ -54,12 +58,12 @@ pub(crate) fn save_rows(
     }
     // A transaction written through to disk finds its rows by their notes. A key absent when
     // the transaction began is new; a deleted row is read as it was when it began.
-    let (first_view, mut after) = (changes.first().clone(), vec![b'N']);
+    let (first, mut after) = (changes.first().clone(), vec![b'N']);
     let mut read = quota.peak_lease("routed row")?;
     let mut staged = staged.into_iter();
     let (mut chosen, mut loaded) = (Vec::new(), quota.lease(0, "routed row value")?);
     let mut waiting = BTreeMap::new();
-    let mut count = 0;
+    let mut always = Vec::new();
     loop {
         let (id, key, present, new_key) = match staged.next() {
             Some(row) => row,
@@ -69,7 +73,7 @@ pub(crate) fn save_rows(
                 let Some((id, key, row)) = next else {
                     break;
                 };
-                let new_key = !first_view.contains(id, &key)?;
+                let new_key = !first.contains(id, &key)?;
                 (id, key, row.is_some(), new_key)
             }
             None => break,
@@ -80,25 +84,46 @@ pub(crate) fn save_rows(
         let Some(table) = catalog.by_id(id) else {
             continue;
         };
-        let row = ChangedRow {
+        let mut row = ChangedRow {
             table: id,
             table_name: &table.name,
             key: &key,
             operation: op,
             columns: &table.meta.columns,
             missing: &table.missing,
+            access: Access::default(),
+            access_before: None,
+            event_excluded: &table.rules.event_excluded_columns,
         };
-        let given = (&*changes, catalog, table);
-        select_routes(given, &row, &mut chosen, (&mut held, &mut loaded))?;
+        let routes = (&mut chosen, &mut always);
+        let leases = (&mut held, &mut loaded);
+        select_routes((changes, catalog, table), &row, routes, leases)?;
         if chosen.is_empty() {
             continue;
         }
-        let event = changes.put_row_event(commit, &row, &chosen)?;
-        count += 1;
-        count_routes(&mut waiting, &chosen, event, &mut held)?;
+        let mut access_lease = held.split(0);
+        let values = access_values(table, |at| {
+            let value = changes.changed_value(&row, at, &mut access_lease)?;
+            if let Cow::Borrowed(value) = value {
+                access_lease.grow(crate::types::heap_bytes(value))?;
+            }
+            Ok(value.into_owned())
+        })?;
+        row.access = access(&values);
+        // Compare with the first view even if the transaction updated this key several times.
+        let (old, before);
+        if op == Update && values.iter().any(Option::is_some) {
+            old = first
+                .row(id, &key, &mut read)?
+                .ok_or_else(|| first.damaged("an updated row was not present"))?;
+            before = stored_access(&first, table, &old, &mut access_lease)?;
+            let previous = access(&before);
+            row.access_before = (previous != row.access).then_some(previous);
+        }
+        let event = changes.put_row_event(commit, &row, &chosen, &always, inline)?;
+        count_routes(changes, &mut waiting, &chosen, event, &mut held)?;
     }
-    save_waiting(changes, waiting)?;
-    Ok(SavedRows { count })
+    save_waiting(changes, catalog, waiting, false)
 }
 
 /// Saves one tick and counts every selected route at its destination.
@@ -117,13 +142,16 @@ pub(crate) fn save_schedule_due(
     }
     let event = changes.put_schedule_due(commit, schedule, &chosen)?;
     let mut waiting = BTreeMap::new();
-    count_routes(&mut waiting, &chosen, event, &mut held)?;
-    save_waiting(changes, waiting)?;
+    count_routes(changes, &mut waiting, &chosen, event, &mut held)?;
+    save_waiting(changes, catalog, waiting, false)?;
     Ok(chosen.len())
 }
 
-type Waiting<'a> = BTreeMap<&'a str, (EventId, u64)>;
+/// First event, number of deliveries and bytes billed, counted once per route.
+type Waiting<'a> = BTreeMap<&'a str, (EventId, u64, u64)>;
+
 fn count_routes<'a>(
+    changes: &ChangeSet,
     waiting: &mut Waiting<'a>,
     chosen: &[EventRoute<'a>],
     event: EventId,
@@ -133,15 +161,199 @@ fn count_routes<'a>(
         if !waiting.contains_key(route.sink) {
             held.grow(route.sink.len() as u64 + 96)?;
         }
-        waiting.entry(route.sink).or_insert((event, 0)).1 += 1;
+        let (_, count, bytes) = waiting.entry(route.sink).or_insert((event, 0, 0));
+        *count += 1;
+        *bytes = bytes
+            .checked_add(changes.last_event_bill)
+            .ok_or(Error::EventTooLarge)?;
     }
     Ok(())
 }
-fn save_waiting(changes: &mut ChangeSet, waiting: Waiting<'_>) -> Result<()> {
-    for (sink, (first, count)) in waiting {
-        changes.add_waiting(sink, first, count)?;
+
+fn save_waiting(
+    changes: &mut ChangeSet,
+    catalog: &Catalog,
+    waiting: Waiting<'_>,
+    purge: bool,
+) -> Result<bool> {
+    let routed = !waiting.is_empty();
+    for (sink, (first, count, bytes)) in waiting {
+        let (_, declared) = catalog
+            .sink(sink)
+            .ok_or_else(|| changes.damaged("a selected route has no sink"))?;
+        changes.add_waiting(sink, first, count, bytes)?;
+        let Some(limit) = declared.max_waiting_bytes else {
+            continue;
+        };
+        if declared.overflow_policy == SinkOverflowPolicy::DropOldest {
+            changes.drop_oldest_deliveries(sink, limit)?;
+        } else if !purge
+            && changes
+                .staged_position(sink)?
+                .is_some_and(|p| p.waiting_bytes > limit)
+        {
+            return Err(Error::SinkBacklogFull {
+                sink: sink.to_owned(),
+            });
+        }
     }
-    Ok(())
+    Ok(routed)
+}
+
+/// Access columns come from the same values SELECT would read, including defaults of older rows.
+fn access_values<T>(
+    table: &Table,
+    mut read: impl FnMut(usize) -> Result<T>,
+) -> Result<[Option<T>; 3]> {
+    let rules = &table.rules;
+    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
+    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
+    Ok([
+        rules.context_column.map(&mut read).transpose()?,
+        label.map(&mut read).transpose()?,
+        grant.map(read).transpose()?,
+    ])
+}
+
+fn access<T: std::borrow::Borrow<Value>>(values: &[Option<T>; 3]) -> Access<'_> {
+    let [context, label, grant] = values
+        .each_ref()
+        .map(|value| value.as_ref().map(std::borrow::Borrow::borrow));
+    let uuid = |value: Option<&Value>| match value {
+        Some(Value::Uuid(id)) => Some(*id),
+        _ => None,
+    };
+    Access {
+        context: uuid(context).map(ContextId),
+        label: match label {
+            Some(Value::Text(label)) => Some(label),
+            _ => None,
+        },
+        grant: uuid(grant),
+    }
+}
+
+fn stored_access<'a>(
+    view: &View,
+    table: &'a Table,
+    row: &'a Row,
+    held: &mut Lease,
+) -> Result<[Option<Cow<'a, Value>>; 3]> {
+    access_values(table, |column| match row.cells.get(column) {
+        Some(Cell::Here(value)) => Ok(Cow::Borrowed(value)),
+        Some(Cell::Beside(place)) => view.load(place, held).map(Cow::Owned),
+        None => Ok(Cow::Borrowed(&table.missing[column])),
+    })
+}
+
+/// Saves notices for the erased live rows and versions, followed by keys found in saved events
+/// alone. Those notes point to the copy that matched the condition in the purge's first view.
+fn save_purges(
+    changes: &mut ChangeSet,
+    commit: Commit<'_>,
+    catalog: &Catalog,
+    quota: &Quota,
+) -> Result<bool> {
+    let routed = changes
+        .changed_tables()
+        .any(|t| row_routes(catalog, t.id, None).next().is_some());
+    if !routed {
+        return Ok(false);
+    }
+    let first = changes.first().clone();
+    let mut cover = quota.peak_lease("purged row access")?;
+    let mut held = quota.lease(0, "purge routes")?;
+    let mut waiting = BTreeMap::new();
+    let mut chosen = Vec::new();
+    for kind in [b'N', b'P'] {
+        let mut after = vec![kind];
+        while let Some((id, noted, _note)) = changes.next_note(kind, &mut after, quota)? {
+            let Some(table) = catalog.by_id(id) else {
+                continue;
+            };
+            chosen.clear();
+            for listening in row_routes(catalog, id, None) {
+                choose(&mut chosen, listening, &mut held)?;
+            }
+            if chosen.is_empty() {
+                continue;
+            }
+            let damaged = || first.damaged("a purged row is not where it was");
+            let mut scratch = held.split(0);
+            let mut save = |key: &Key, access: Access<'_>| {
+                let row = (key, access);
+                let event = put_purged(changes, commit, table, row, &chosen, &mut held.split(0))?;
+                count_routes(changes, &mut waiting, &chosen, event, &mut held)
+            };
+            if kind == b'N' {
+                let row = match first.row(id, &noted, &mut cover)? {
+                    Some(row) => row,
+                    None => {
+                        let mut versions = first.versions(id, &noted, &mut cover)?;
+                        versions.next().transpose()?.ok_or_else(damaged)?.1
+                    }
+                };
+                let fields = stored_access(&first, table, &row, &mut scratch)?;
+                save(&noted, access(&fields))?;
+            } else {
+                let bytes = noted.as_bytes();
+                let (commit, index) = bytes.split_first_chunk::<8>().ok_or_else(damaged)?;
+                let index = u32::from_le_bytes(index.try_into().map_err(|_| damaged())?);
+                let saved = EventId::new(TxId(u64::from_le_bytes(*commit)), index);
+                let found = first.with_event(saved, |bytes| {
+                    let StoredEvent::Kept(record) = first.read_event(bytes)? else {
+                        return Err(damaged());
+                    };
+                    let header = record
+                        .row_header()
+                        .filter(|h| h.table == id)
+                        .ok_or_else(damaged)?;
+                    scratch.grow(header.key.len() as u64)?;
+                    save(&Key::from_bytes(header.key), header.access)
+                })?;
+                if !found {
+                    return Err(damaged());
+                }
+            }
+        }
+    }
+    save_waiting(changes, catalog, waiting, true)
+}
+
+fn put_purged(
+    changes: &mut ChangeSet,
+    commit: Commit<'_>,
+    table: &Table,
+    (key, access): (&Key, Access<'_>),
+    routes: &[EventRoute<'_>],
+    held: &mut Lease,
+) -> Result<EventId> {
+    // A child following its parent's purge can have only a hidden storage key.
+    // Keep it in the header. Only declared primary-key columns go to the sink.
+    let width = table.key.len();
+    let values = if width == 0 {
+        Vec::new()
+    } else {
+        held.grow(
+            key.as_bytes().len() as u64
+                + (width * (size_of::<Value>() + size_of::<(&str, Value)>())) as u64,
+        )?;
+        let damaged = || changes.damaged("invalid primary key of purged row");
+        if !key.has_arity(width) {
+            return Err(damaged());
+        }
+        key.values().ok_or_else(damaged)?
+    };
+    let column = |&at: &usize| table.meta.columns[at].name.as_str();
+    let primary_key: Vec<_> = table.key.iter().map(column).zip(values).collect();
+    let row = PurgedRow {
+        table: table.id,
+        table_name: &table.name,
+        key,
+        primary_key: &primary_key,
+        access,
+    };
+    changes.put_purge_event(commit, &row, routes)
 }
 
 /// What a commit did to a row, by whether the row is there after it and whether its key was new
@@ -157,15 +369,21 @@ fn row_operation(present: bool, new_key: bool) -> Option<RowOperation> {
 
 /// Puts in `chosen` the routes that select `row`: each route listening to its change whose
 /// `WHERE column IN (...)` holds for the row as the commit leaves it, or as it was for a delete.
-/// `chosen` is charged to `held`, and a value read for a `WHERE` to `loaded` while it is asked.
+/// `always` holds the key, INCLUDE columns and text or JSON a selected function reads.
+/// Both lists are charged to `held`, and a value read for a `WHERE` to `loaded` while it is asked.
 fn select_routes<'c>(
     (changes, catalog, table): (&ChangeSet, &'c Catalog, &Table),
     row: &ChangedRow<'_>,
-    chosen: &mut Vec<EventRoute<'c>>,
+    (chosen, always): (&mut Vec<EventRoute<'c>>, &mut Vec<usize>),
     (held, loaded): (&mut Lease, &mut Lease),
 ) -> Result<()> {
     chosen.clear();
-    for listening in row_routes(catalog, row.table, row.operation) {
+    always.clear();
+    for &at in &table.key {
+        held.room(always, usize::MAX)?;
+        always.push(at);
+    }
+    for listening in row_routes(catalog, row.table, Some(row.operation)) {
         if let Some(predicate) = &listening.route.where_in {
             let value = changes.changed_value(row, table.column(&predicate.column)?, loaded)?;
             let selected =
@@ -174,6 +392,29 @@ fn select_routes<'c>(
             loaded.shrink(loaded.bytes());
             if !selected {
                 continue;
+            }
+        }
+        let mut keep = |name: &str, included: bool| -> Result<()> {
+            let at = table.column(name)?;
+            let kind = &table.meta.columns[at].column_type;
+            if (included || matches!(kind, ColumnType::Text | ColumnType::Json))
+                && !always.contains(&at)
+            {
+                held.room(always, usize::MAX)?;
+                always.push(at);
+            }
+            Ok(())
+        };
+        for name in &listening.event_type.include_columns {
+            keep(name, true)?;
+        }
+        if let Some((_, sink)) = catalog.sink(&listening.route.sink)
+            && let Some(function) = sink.sink_type.function()
+            && let RowRead::Columns { columns, .. } =
+                &catalog.function_entry(function, changes)?.reads
+        {
+            for name in columns {
+                keep(name, false)?;
             }
         }
         choose(chosen, listening, held)?;
@@ -187,11 +428,16 @@ fn choose<'a>(
     held: &mut Lease,
 ) -> Result<()> {
     held.room(chosen, usize::MAX)?;
-    chosen.push(EventRoute {
-        sink: &listening.route.sink,
-        event_type: &listening.event_type.name,
-        route: &listening.route.name,
-    });
+    // Both delivery and overflow take siblings in route-name order.
+    let at = chosen.partition_point(|r| r.route < listening.route.name.as_str());
+    chosen.insert(
+        at,
+        EventRoute {
+            sink: &listening.route.sink,
+            event_type: &listening.event_type.name,
+            route: &listening.route.name,
+        },
+    );
     Ok(())
 }
 

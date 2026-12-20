@@ -30,6 +30,16 @@ impl TxId {
     }
 }
 
+/// The id of a store. A reopened, moved or restored store keeps it. A snapshot export has its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoreId(pub(crate) Uuid);
+
+impl fmt::Display for StoreId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
 /// One stored or bound value.
 ///
 /// `params!` and `Value::from` take these Rust types: `bool`, `i64` (not `i32`), `f64`, `&str`,
@@ -692,6 +702,12 @@ pub enum EventSource {
         /// The change the commit left for that key.
         operation: RowOperation,
     },
+    /// A row was permanently erased from the table.
+    #[non_exhaustive]
+    Purge {
+        /// The table that owned the row.
+        table: String,
+    },
     /// A tick of the named schedule.
     #[non_exhaustive]
     Schedule {
@@ -701,11 +717,11 @@ pub enum EventSource {
 }
 
 impl EventSource {
-    /// The schedule a tick source names; `None` for a row source.
+    /// The schedule a tick source names.
     pub(crate) fn schedule(&self) -> Option<&str> {
         match self {
             Self::Schedule { schedule } => Some(schedule),
-            Self::Row { .. } => None,
+            Self::Row { .. } | Self::Purge { .. } => None,
         }
     }
 }
@@ -790,6 +806,8 @@ pub struct EventTypeDecl {
     pub name: String,
     /// The changes this name selects.
     pub source: EventSource,
+    /// Columns carried even when the default event payload would leave them in the row.
+    pub include_columns: Vec<String>,
 }
 
 /// A named destination whose place in the log survives a restart.
@@ -800,6 +818,22 @@ pub struct SinkDecl {
     pub name: String,
     /// Whether this sink calls Rust code or runs a SQL function after commit.
     pub sink_type: SinkType,
+    /// The most event bytes this sink may be owed. An unset limit holds no events past retention.
+    pub max_waiting_bytes: Option<u64>,
+    /// What to do when a commit would take the sink past its limit.
+    pub overflow_policy: SinkOverflowPolicy,
+    /// End a delivery at this many failed attempts. An unset limit allows retries indefinitely.
+    pub max_attempts: Option<std::num::NonZeroU32>,
+}
+
+/// What a commit does when a sink would be owed more than its declared byte limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SinkOverflowPolicy {
+    /// End the oldest deliveries until the sink is within its limit.
+    #[default]
+    DropOldest,
+    /// Refuse writes that would add to the backlog over its limit, except for purge notices.
+    RefuseWrites,
 }
 
 /// A schedule that emits a tick or runs Rust code registered with
@@ -967,8 +1001,11 @@ pub struct TableMeta {
     pub immutable: bool,
     /// Each of these is `None`, or empty, when the table's declaration does not write it.
     pub state_machine: Option<StateMachine>,
-    /// The columns declared `IMMUTABLE`, and the one declared `EXPIRES`.
+    /// The columns declared `IMMUTABLE`.
     pub immutable_columns: Vec<String>,
+    /// The columns declared `NOT IN EVENTS`.
+    pub event_excluded_columns: Vec<String>,
+    /// The column declared `EXPIRES`.
     pub expires_column: Option<String>,
     /// The edge types of `DAG(...)`.
     pub dag: Vec<String>,
@@ -1064,15 +1101,25 @@ impl ScopeLabel {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum SinkPayload {
-    /// A row as saved, or its old values for a deletion.
+    /// Carried values of a changed row. A visibility change can be delivered as an insert or delete.
     #[non_exhaustive]
     Row {
         /// The table name saved with the event.
         table: String,
-        /// The net change. Delete carries values from before the transaction.
+        /// The net change as seen by the sink.
         operation: RowOperation,
         /// Saved values in column-name order, including explicit NULLs.
         values: std::collections::BTreeMap<String, Value>,
+        /// Names of columns omitted from the saved event.
+        omitted_columns: Vec<String>,
+    },
+    /// A notice carrying the identity of an erased row.
+    #[non_exhaustive]
+    Purge {
+        /// The table name saved with the event.
+        table: String,
+        /// The primary-key values of the erased row.
+        key: std::collections::BTreeMap<String, Value>,
     },
     /// A tick that committed before this call.
     #[non_exhaustive]

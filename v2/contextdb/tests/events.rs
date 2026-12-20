@@ -249,9 +249,6 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             } else if outcome == "refused" {
                 let result = tx.commit();
                 assert!(matches!(result, Err(Error::ForeignKeyViolation { .. })));
-                let log = format!("{:?}", db.trigger_audit_log().unwrap());
-                let rolled = log.contains("RolledBack") && !log.contains("Fired");
-                assert!(rolled, "a late failure rolls every entry back");
             } else if outcome == "narrowed" {
                 assert!(
                     matches!(tx.commit(), Err(Error::ScopeLabelViolation { table }) if table == "parents")
@@ -328,8 +325,6 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             drop((handle, strong));
             close(db);
             let db = open_with(&folder, coded(DatabaseOpenOptions::default())).unwrap();
-            let last = format!("{:?}", db.trigger_audit_log().unwrap().last());
-            assert!(outcome != "panic" || last.contains("panic: callback"));
             assert_eq!(rows(&db, "SELECT * FROM notes ORDER BY id"), expected);
             let parents = int(&db, "SELECT COUNT(*) FROM parents");
             assert_eq!(parents, if committed { 3 } else { 1 });
@@ -349,18 +344,10 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
 fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it() {
     for extra in [-1_i64, 0, 1] {
         let folder = folder(&format!("trigger-depth-{extra}"));
-        let cap = contextdb::Database::TRIGGER_CASCADE_DEPTH_CAP;
+        let cap = 16_u32;
         let end = i64::from(cap) + extra;
         let depths = Arc::new(Mutex::new(Vec::new()));
         let observed = depths.clone();
-        let (started, entered) = std::sync::mpsc::sync_channel(0);
-        let (release, resume) = std::sync::mpsc::sync_channel(0);
-        let held = Arc::new(Mutex::new((started, resume)));
-        // The refusal's text is long: kept once, not once a firing, it fits the limit. The
-        // ring's 1,024 copies of it would be 20 MiB, past the 16 MiB above the floor.
-        let long = "x".repeat(20 << 10);
-        let reason = format!("the last firing refuses {long}");
-        let refused = reason.clone();
         let mut options = DatabaseOpenOptions::default();
         options.trigger("next", move |host, ctx| {
             observed.lock().unwrap().push(ctx.depth);
@@ -375,23 +362,6 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
                 )?;
             }
             Ok(())
-        });
-        options.trigger("wide", move |host, ctx| match ctx.values["id"] {
-            Value::Int64(1100) => host
-                .execute("INSERT INTO chain VALUES (101),(102),(103)", &params! {})
-                .map(drop),
-            Value::Int64(1101) => host
-                .execute("DELETE FROM chain WHERE id > 100", &params! {})
-                .map(drop),
-            // Held until a second handle has read the log.
-            Value::Int64(2000) => {
-                let held = held.lock().unwrap();
-                held.0.send(()).unwrap();
-                held.1.recv().unwrap();
-                Ok(())
-            }
-            Value::Int64(3099) => Err(Error::PlanError(refused.clone())),
-            _ => Ok(()),
         });
         options.trigger("lone", |_, _| Ok(()));
         options.trigger("kin", |_, _| Ok(()));
@@ -417,90 +387,10 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             (1..=cap.min(end as u32)).collect::<Vec<_>>()
         );
         let expected = if extra > 0 { 0 } else { end };
-        let tx = format!("{:?}", support::watermark(&db));
         run(&db, "DROP TRIGGER next");
-        let shown = |db: &contextdb::Database| {
-            let log = db.trigger_audit_log().unwrap();
-            let kinds = log.iter().map(|e| format!("{:?}", e.status).remove(0));
-            (kinds.collect::<String>(), format!("{log:?}"))
-        };
-        let (kinds, before) = shown(&db);
-        let refused = extra > 0;
-        let want = if refused {
-            "R".repeat(cap as usize) + "D"
-        } else {
-            "F".repeat(end as usize)
-        };
-        let export = folder.join("export");
-        db.export_snapshot(&export).unwrap();
         let db = reopen(db);
-        let log = db.trigger_audit_log().unwrap();
-        let cascade = log.iter().map(|e| (e.depth, e.cascade_row_count));
-        let n = log.len() as u32;
-        let each = (1..=n).map(|depth| (depth, u64::from(depth < n)));
-        assert!(
-            cascade.eq(each),
-            "each firing's depth and rows written, reopened"
-        );
-        let kept = shown(&db).1 == before && shown(&self::open(&export)).1 == before;
-        let carried = refused || before.matches(&tx).count() == kinds.len();
-        assert_eq!(
-            (kinds, kept, carried),
-            (want, true, true),
-            "one entry per trigger taken, RolledBack with the refused one DepthExceeded; it carries the callback's transaction, and survives a restart and an export"
-        );
         assert_eq!(int(&db, "SELECT COUNT(*) FROM chain"), expected);
         if extra == 0 {
-            declare(&db);
-            run(&db, "CREATE TRIGGER wide ON t WHEN INSERT");
-            insert_together(&db, 0..1100);
-            insert_together(&db, 1100..1102);
-            let log = db.trigger_audit_log().unwrap().to_vec();
-            let (first, last) = (log[0].firing_tx, log[1023].firing_tx);
-            assert!(
-                log.len() == 1024 && first == log[1021].firing_tx && first != last,
-                "the ring keeps 1,024, oldest first"
-            );
-            // 1,100 rows, held on the first firing and refused on the last: a second handle
-            // reads the earlier log while held, then the refused write's newest 1,024.
-            let second = db.clone();
-            db.set_memory_limit((support::opening::open_floor() + (16 << 20)) as u64)
-                .unwrap();
-            std::thread::scope(|scope| {
-                let release = release;
-                let running = scope.spawn(|| {
-                    let tx = db.transaction().unwrap();
-                    insert(&tx, 2000..3100);
-                    tx.commit()
-                });
-                entered.recv().unwrap();
-                assert_eq!(*second.trigger_audit_log().unwrap(), log, "held");
-                release.send(()).unwrap();
-                let refused = running.join().unwrap();
-                db.set_memory_limit(256 << 20).unwrap();
-                let after = second.trigger_audit_log().unwrap();
-                assert!(matches!(refused, Err(Error::PlanError(_))) && after.len() == 1024);
-                let reason = format!("plan error: {reason}");
-                let rolled = contextdb::TriggerAuditStatus::RolledBack { reason };
-                assert!(after.iter().all(|e| e.status == rolled));
-            });
-            // Reopened at once, the history holds every one of the refused write's firings.
-            drop(second);
-            let db = reopen(db);
-            let tx = db.trigger_audit_log().unwrap()[1023].firing_tx;
-            let history = db.trigger_audit_history(|e| e.firing_tx == tx).unwrap();
-            assert_eq!(history.len(), 1100, "none of 1,100 refused firings is lost");
-            let rows = |e: &contextdb::TriggerAuditEntry| (e.depth, e.cascade_row_count);
-            let wrote = db
-                .trigger_audit_history(|e| e.trigger_name == "wide" && e.cascade_row_count > 0)
-                .unwrap();
-            let none = db.trigger_audit_history(|e| e.firing_tx == first).unwrap();
-            assert!(
-                wrote.iter().map(rows).eq([(1, 3), (1, 3)])
-                    && none.iter().all(|e| rows(e) == (1, 0)),
-                "the firings that wrote and deleted three rows say so, and those that wrote none say 0: {:?}",
-                wrote.iter().map(rows).collect::<Vec<_>>()
-            );
             // Opened without code, a table whose only trigger has no code refuses writes on
             // both routes, at the statement.
             run(&db, "CREATE TRIGGER lone ON chain WHEN INSERT");
@@ -584,7 +474,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
                   acl_id UUID ACL REFERENCES acl_grants(acl_id), lane TEXT DEFAULT 'a', doc JSON)",
         );
         let when = ["INSERT", "DELETE"][usize::from(case == "evolved")];
-        let sql = format!("CREATE EVENT TYPE added WHEN {when} ON notices");
+        let sql = format!("CREATE EVENT TYPE added WHEN {when} ON notices INCLUDE (doc)");
         run(&db, &sql);
         run(&db, "CREATE SINK outgoing TYPE callback");
         let route = "CREATE ROUTE notify EVENT added TO outgoing WHERE lane IN ('a')";
@@ -659,6 +549,9 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         let doc = Value::Json(serde_json::json!("x".repeat(bytes)));
         let json = case.starts_with("json");
         if json {
+            run(&db, "SET EVENT_INLINE_LIMIT UNLIMITED");
+        }
+        if json {
             run(&db, "SET MEMORY_LIMIT 64M");
         }
         let baseline = used(&db) as u64;
@@ -714,7 +607,7 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         charged.lock().unwrap().1.take();
         let db = reopen(db, &folder);
         register(&db, "delivered");
-        let retry = matches!(case, "transient" | "uncertain" | "pending" | "denied") || json;
+        let retry = matches!(case, "transient" | "uncertain" | "pending") || json;
         let delivered = db.run_maintenance_cycle().unwrap().delivered;
         assert_eq!(delivered, Some(u64::from(retry || count > 256)));
         assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
@@ -833,6 +726,28 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
         "the pass reads delivery records in order"
     );
 }
+fn queue_with_bodies(
+    path: &std::path::Path,
+    sizes: impl IntoIterator<Item = usize>,
+) -> contextdb::Database {
+    let db = open(path);
+    for sql in [
+        "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
+        "CREATE EVENT TYPE added WHEN INSERT ON queued INCLUDE (body)",
+        "CREATE SINK outgoing TYPE callback",
+        "CREATE ROUTE notify EVENT added TO outgoing",
+    ] {
+        run(&db, sql);
+    }
+    for (id, bytes) in (1_i64..).zip(sizes) {
+        db.execute(
+            "INSERT INTO queued VALUES ($id,$body)",
+            &params! {"id" => id, "body" => "x".repeat(bytes)},
+        )
+        .unwrap();
+    }
+    db
+}
 fn insert_events(db: &contextdb::Database) -> Vec<contextdb::event::EventId> {
     let mut ids = listed_event_ids(&rows(
         db,
@@ -844,7 +759,7 @@ fn insert_events(db: &contextdb::Database) -> Vec<contextdb::event::EventId> {
 #[test]
 fn unloadable_head_defers_and_later_deliveries_arrive() {
     let path = folder("unloadable-head");
-    let db = queue_with_sizes(&path, [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
+    let db = queue_with_bodies(&path, [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
     let seen = connect(&db, "outgoing").events;
     run(
         &db,
@@ -886,7 +801,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     for terminal in ["success", "permanent", "purge"] {
         let path = folder(&format!("delivery-slices-{terminal}"));
-        let db = delivery_queue(&path, 1 << 20, 1);
+        let db = queue_with_bodies(&path, [1 << 20]);
         close(db);
         let bytes = Arc::new(AtomicU64::new(0));
         let writes = bytes.clone();
@@ -950,7 +865,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         }
         db.set_memory_limit(256 << 20).unwrap();
         assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
-        let empty = delivery_queue(&path.join("empty"), 0, 0);
+        let empty = queue_with_bodies(&path.join("empty"), []);
         let before = empty.export_snapshot(path.join("empty-export")).unwrap();
         let after = db.export_snapshot(path.join("clean-export")).unwrap();
         // Each store's export also copies the events its commits saved, one record each.
@@ -1193,7 +1108,7 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
 }
 
 #[test]
-fn hidden_events_wait_while_later_visible_events_are_delivered_first() {
+fn hidden_events_are_settled_and_only_visible_events_are_delivered() {
     let db = open(&folder("hidden-events"));
     let table = "CREATE TABLE notes (id INT PRIMARY KEY, c UUID CONTEXT_ID, label TEXT \
                  SCOPE_LABEL_READ ('public', 'secret') WRITE ('public', 'secret'))";
@@ -1217,10 +1132,10 @@ fn hidden_events_wait_while_later_visible_events_are_delivered_first() {
     );
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(row_ids(&narrowed.events), [3]);
-    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 2);
+    assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
     let whole = connect(&db, "outgoing");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    assert_eq!(row_ids(&whole.events), [1, 2]);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert!(row_ids(&whole.events).is_empty());
 }
 
 #[test]

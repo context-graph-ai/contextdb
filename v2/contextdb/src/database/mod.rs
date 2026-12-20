@@ -10,7 +10,7 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, Erasure, Open};
+use crate::commit::{CommitKind, Erasure, Open, Sent};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
@@ -43,9 +43,9 @@ use crate::reader::{defer, listening_here, retiring_here};
 use crate::schema;
 use crate::sql::ast::{BinOp, ColumnRef};
 use crate::sql::{self, Effect, Expr, Plan};
-use crate::store::{Cell, Read};
+use crate::store::{Cell, Read, STORE_ID, View};
 use crate::system;
-use crate::types::{Error, Result, TableMeta, TxId, Value};
+use crate::types::{Error, Result, StoreId, TableMeta, TxId, Value};
 
 /// One store folder, held for writing.
 ///
@@ -491,12 +491,20 @@ impl Database {
     }
 
     /// Exports one committed moment to a new store folder, retaining every record kind.
-    /// The copy omits `identity.key`. Copy the whole folder with no writer open to keep it.
+    /// The copy has a new store id and omits `identity.key`. Copy the whole folder with
+    /// no writer open to keep `identity.key`.
     /// Refuses an existing destination, damaged source data, or insufficient MEMORY_LIMIT.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.opened()?;
         let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.quota)
+        maintenance::export(&view, dest.as_ref(), &open.quota, system::new_store_id())
+    }
+
+    /// Exports one committed moment as a backup that keeps the source's store id.
+    pub fn export_backup(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
+        let open = self.opened()?;
+        let view = open.store.view()?;
+        maintenance::export(&view, dest.as_ref(), &open.quota, store_id(&view)?)
     }
 
     /// Runs one cycle of maintenance and returns what it did.
@@ -592,6 +600,12 @@ impl Handle {
     }
 }
 
+fn store_id(view: &View) -> Result<StoreId> {
+    let high = view.number(STORE_ID.0)?;
+    let low = view.number(STORE_ID.1)?;
+    Ok(StoreId(crate::Uuid::from_u64_pair(high, low)))
+}
+
 impl<A> Database<A> {
     fn of(inner: Handle) -> Self {
         Database {
@@ -603,6 +617,11 @@ impl<A> Database<A> {
     /// The open store, refused as [`Handle::opened`] refuses it.
     fn opened(&self) -> Result<&Arc<Open>> {
         self.inner.opened()
+    }
+
+    /// The id kept by this store across reopen, move and restore.
+    pub fn store_id(&self) -> Result<StoreId> {
+        store_id(&self.opened()?.newest()?.0)
     }
 
     /// Cancels the statement or the maintenance cycle this handle is running; later ones run.
@@ -766,18 +785,36 @@ impl<A> Database<A> {
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let open = self.opened()?;
         let generation = open.cancelled.load(Relaxed);
-        let mut seen = None;
+        let (mut seen, mut writes) = (None, false);
+        let reader = &self.inner.reader;
         // The code a DROP SINK disconnects, let go once no lock is held.
         let mut released = None;
         let attempt = || {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
-            if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
+            let effect = plan.effect();
+            writes = effect != Effect::Reads;
+            if effect == Effect::Bookkeeps {
+                query::admin(reader, plan.admin_only())?;
+                let statement = plan.runs_alone().expect("bookkeeping runs alone");
+                let moved = match &plan {
+                    Plan::SkipEvent { sink, .. } => Some(sink.as_str()),
+                    _ => None,
+                };
+                events::bookkeep(open, statement, moved, |changes, _| match &plan {
+                    Plan::SkipEvent { sink, event, route } => {
+                        let now = system::now_millis(&*open.clock);
+                        maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
+                    }
+                    Plan::RegenerateStoreId => changes.put_store_id(system::new_store_id()),
+                    _ => unreachable!("only bookkeeping statements have this effect"),
+                })?;
+                Ok(QueryResult::affected(0, 0))
+            } else if matches!(effect, Effect::Declares | Effect::WritesRows) {
                 // Checked before the writing turn and before `on_ddl`, so an unauthorized
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
-                let reader = &self.inner.reader;
                 let admit = || open.admit_statement(&plan, reader, None);
                 admit()?;
-                if matches!(plan.effect(), Effect::Declares) {
+                if effect == Effect::Declares {
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
@@ -791,18 +828,9 @@ impl<A> Database<A> {
                 let _delivery = alone.map(|_| locked(&open.deliveries.active));
                 let held = open.writing_turn_with_room(&admit)?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
-                let through = through || plan.effect() == Effect::Declares;
+                let through = through || effect == Effect::Declares;
                 let mut staged = held.stage(through, reader)?;
                 staged.alone(alone.is_some());
-                let dropping = match &plan {
-                    Plan::DropNamed {
-                        kind: crate::types::Kind::Sink,
-                        name,
-                        ..
-                    } => (staged.catalog.sink(name))
-                        .map(|(dropped, _)| (name, Arc::downgrade(dropped))),
-                    _ => None,
-                };
                 let quota = &staged.quota;
                 let selection = match &plan {
                     Plan::Purge(selections) => Some((selections.as_slice(), Erasure::Purge)),
@@ -833,9 +861,13 @@ impl<A> Database<A> {
                 let (staged, result) =
                     staged.finish_staging(staging).map_err(|r| r.into_error())?;
                 let quota = staged.quota.clone();
-                let (committed, detached) = match &dropping {
-                    Some((name, dropped)) => staged.commit_dropping_sink((name, dropped)),
-                    None => (staged.commit(CommitKind::User), None),
+                let (committed, detached) = match &plan {
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Sink,
+                        name,
+                        ..
+                    } => staged.commit_dropping_sink(name),
+                    _ => (staged.commit(CommitKind::User), None),
                 };
                 released = detached;
                 committed?;
@@ -844,7 +876,7 @@ impl<A> Database<A> {
                 // A statement that stages nothing has nothing to commit. A read is checked
                 // against the view it read; a setting has committed its own change by then.
                 let mut staged = open.begin()?;
-                let reads = plan.effect() == Effect::Reads;
+                let reads = effect == Effect::Reads;
                 seen = reads.then(|| staged.changes.base().clone());
                 open.run(
                     &plan,
@@ -858,7 +890,12 @@ impl<A> Database<A> {
         };
         let result = open.observed(sql, attempt);
         drop(released);
-        query::handed(result, seen.as_ref())
+        query::handed(result, seen.as_ref()).inspect_err(|error| {
+            if writes {
+                open.access_denials
+                    .note(&open.quota, CommitKind::User.principal(reader), error);
+            }
+        })
     }
 
     /// Begins a transaction over the newest commit. Nothing it does is visible to anyone else
@@ -1041,11 +1078,11 @@ impl Transaction<'_> {
     /// `SET MEMORY_LIMIT` is not part of the transaction. It takes hold at once, and a rollback
     /// does not undo it.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let (open, mut reads) = (self.db.opened()?, false);
+        let (open, mut effect) = (self.db.opened()?, None);
         let result = open.observed(sql, || {
             let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-            reads = plan.effect() == Effect::Reads;
-            if matches!(plan.effect(), Effect::Declares) {
+            effect = Some(plan.effect());
+            if effect == Some(Effect::Declares) {
                 // A declaration the handle may not run never reaches the plug-in.
                 query::admin(&self.staged.borrow().reader, plan.admin_only())?;
                 open.host(|plugin| plugin.on_ddl(sql))?;
@@ -1061,7 +1098,17 @@ impl Transaction<'_> {
             }
             result
         });
-        query::handed(result, reads.then_some(self.staged.borrow().changes.base()))
+        match effect {
+            Some(Effect::Reads) => query::handed(result, Some(self.staged.borrow().changes.base())),
+            Some(_) => result.inspect_err(|error| {
+                open.access_denials.note(
+                    &open.quota,
+                    CommitKind::User.principal(&self.db.reader),
+                    error,
+                );
+            }),
+            None => result,
+        }
     }
 
     /// Commits and consumes this transaction. Success is on disk; refused growth writes nothing
@@ -1093,8 +1140,14 @@ impl Transaction<'_> {
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
     /// or `CallbackReentry` or `CallbackActive`.
     pub fn commit(self) -> Result<()> {
-        self.db.opened()?;
-        self.staged.into_inner().commit()
+        let open = self.db.opened()?;
+        self.staged.into_inner().commit().inspect_err(|error| {
+            open.access_denials.note(
+                &open.quota,
+                CommitKind::User.principal(&self.db.reader),
+                error,
+            );
+        })
     }
 
     /// The transaction's number, taken when it began: above every commit there was then and
@@ -1203,13 +1256,13 @@ impl Database {
             .quota
             .lease(bytes.saturating_add(128), "commit subscription")?;
         let (tx, rx) = mpsc::sync_channel(capacity);
-        locked(open.subscribers()).0.push((tx, held));
+        locked(&open.subscribers).0.push((Sent::Full(tx), held));
         Ok(rx)
     }
     /// The open subscriptions and the notices sent and dropped since the store was opened.
     pub fn subscription_health(&self) -> Result<SubscriptionMetrics> {
         let open = self.opened()?;
-        let (subscribers, sent, dropped) = &*locked(open.subscribers());
+        let (subscribers, sent, dropped) = &*locked(&open.subscribers);
         Ok(SubscriptionMetrics {
             active_channels: subscribers.len(),
             events_sent: *sent,
@@ -1230,5 +1283,17 @@ impl Database {
         let open = self.opened()?;
         let (view, _) = open.newest()?;
         open.deliveries.metrics(&open.quota, &view, sink)
+    }
+}
+
+impl Database<Scoped> {
+    /// A best-effort wake-up carrying only the commit number, with one slot.
+    pub fn subscribe_commit_ids(&self) -> Result<Receiver<TxId>> {
+        let open = self.opened()?;
+        let bytes = (size_of::<TxId>() + 64 + 128) as u64;
+        let held = open.quota.lease(bytes, "commit subscription")?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        locked(&open.subscribers).0.push((Sent::Scoped(tx), held));
+        Ok(rx)
     }
 }

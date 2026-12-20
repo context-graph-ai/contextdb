@@ -1,6 +1,6 @@
 //! One dispatcher for declared settings and table-driven reports.
 
-use crate::settings::{MemoryLimit, exact};
+use crate::settings::{DiskLimit, MemoryLimit, exact};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
@@ -15,8 +15,10 @@ use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn};
 use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
-use crate::store::{Key, Read, VectorNumber};
-use crate::types::{Error, Maintenance, Result, Value, VectorIndexRef, VectorSearchMode};
+use crate::store::{Key, Read, STORE_ID, VectorNumber};
+use crate::types::{
+    Error, Maintenance, Result, SinkOverflowPolicy, Uuid, Value, VectorIndexRef, VectorSearchMode,
+};
 use crate::vector::{self, Inspected, Nearest, Route, State};
 
 const INDEX_FIELDS: [&str; 32] = [
@@ -151,6 +153,7 @@ const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str
         Report::Sinks => (&crate::sql::plan::SINK_FIELDS, sinks),
         Report::Functions => (&crate::sql::plan::FUNCTION_FIELDS, functions),
         Report::Schedules => (&crate::sql::plan::SCHEDULE_FIELDS, schedules),
+        Report::StoreId => (&["store_id"], store_id),
     }
 }
 
@@ -199,7 +202,7 @@ pub(super) fn show(
             let stored = read.setting(at)?;
             let value = stored.number().unwrap_or(SETTINGS[at].2);
             let fields = match SETTINGS[at].1 {
-                Kind::Bytes => {
+                Kind::Bytes if at == MemoryLimit as usize || at == DiskLimit as usize => {
                     let handle = quota.session();
                     let memory = at == MemoryLimit as usize;
                     let row = if memory {
@@ -242,15 +245,14 @@ pub(super) fn show(
                     }
                     &["setting", "value", "source"][..]
                 }
-                Kind::Seconds | Kind::Count | Kind::Many => {
-                    let value =
-                        if matches!(SETTINGS[at].1, Kind::Count) && stored == Declared::Default {
-                            text("block")
-                        } else {
-                            crate::settings::value(at, value)
-                        };
+                kind => {
+                    let value = match (kind, stored) {
+                        (Kind::Count, Declared::Default) => text("block"),
+                        (_, Declared::Unlimited) => text(stored.word()),
+                        _ => crate::settings::value(at, value),
+                    };
                     push(vec![value], &mut rows)?;
-                    if matches!(SETTINGS[at].1, Kind::Seconds) {
+                    if matches!(kind, Kind::Seconds | Kind::Age) {
                         &["milliseconds"][..]
                     } else {
                         &["limit"][..]
@@ -311,10 +313,13 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
             continue;
         };
         let position = view.sink_position(&sink.name, &mut held)?;
-        let mut attempts = 0;
-        view.pending_deliveries(&sink.name, None, &mut |_, oldest| {
-            attempts = oldest.attempts;
-            Ok(false)
+        let (mut attempts, mut blocked) = (None, None);
+        view.pending_deliveries(&sink.name, None, &mut |id, pending| {
+            attempts.get_or_insert(pending.attempts);
+            if pending.failed() {
+                blocked = Some(id.event);
+            }
+            Ok(blocked.is_none())
         })?;
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
@@ -327,13 +332,30 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
             exact(position.map_or(0, |position| position.waiting)),
             (position.and_then(|position| position.last_delivered_at_ms))
                 .map_or(Value::Null, Value::Timestamp),
-            exact(attempts),
+            exact(attempts.unwrap_or(0)),
             (position.and_then(|position| position.last_failure))
                 .map_or(Value::Null, |failure| text(failure.as_str())),
             (position.and_then(|position| position.missed_before)).map_or(Value::Null, id),
+            blocked.map_or(Value::Null, id),
+            exact(position.map_or(0, |position| position.waiting_bytes)),
+            sink.max_waiting_bytes.map_or(Value::Null, exact),
+            sink.max_attempts
+                .map_or(Value::Null, |n| exact(u64::from(n.get()))),
+            text(match sink.overflow_policy {
+                SinkOverflowPolicy::DropOldest => "drop-oldest",
+                SinkOverflowPolicy::RefuseWrites => "refuse-writes",
+            }),
+            exact(position.map_or(0, |position| position.missed_deliveries)),
         ])?;
     }
     Ok(())
+}
+
+/// The UUID in the two metadata slots of the report's committed view.
+fn store_id(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+    let view = from.read.committed();
+    let id = Uuid::from_u64_pair(view.number(STORE_ID.0)?, view.number(STORE_ID.1)?);
+    push(vec![Value::Uuid(id)])
 }
 
 /// One row for each schedule, by name: its name and whether the writer can run it.

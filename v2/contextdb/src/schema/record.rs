@@ -10,6 +10,8 @@
 //! Reading trusts no byte: a length past the record's end, a byte that names no kind, a column
 //! number that is no column and bytes left over are all damage.
 
+use std::num::NonZeroU32;
+
 use super::check::MAX_VECTOR_DIMENSIONS;
 use super::rules::{Count, RankPolicy, Reference};
 use super::{Compaction, Kind, Quantization, Rules, Table, VectorColumn};
@@ -19,9 +21,9 @@ use crate::store::{CountId, IndexId, Read, TableId, VectorId, View};
 use crate::types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, Error, EventSource, EventTypeDecl,
     FunctionDecl, History, IndexDecl, KeptCounts, MissedTickPolicy, Result, Retain, RetainUnit,
-    RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl, SinkType,
-    SortDirection, StateMachine, SyncDirection, TableMeta, TriggerDecl, TriggerType, Value,
-    VectorSearchMode,
+    RouteDecl, RouteWhereIn, RowOperation, ScheduleDecl, ScheduleKind, SinkDecl,
+    SinkOverflowPolicy, SinkType, SortDirection, StateMachine, SyncDirection, TableMeta,
+    TriggerDecl, TriggerType, Value, VectorSearchMode,
 };
 
 /// The kind of a table's record, and the only one this code reads.
@@ -78,6 +80,20 @@ fn agrees(table: &Table) -> bool {
         .chain(rules.acl.iter().map(|(column, ..)| column))
         .chain(policies.flat_map(|policy| [&policy.column, &policy.anchor]));
     columns.all(|column| *column < meta.columns.len())
+        && rules.event_excluded_columns.iter().all(|&column| {
+            column < meta.columns.len()
+                && !table.key.contains(&column)
+                && rules.context_column != Some(column)
+                && rules
+                    .scope_labels
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at != column)
+                && rules.acl.as_ref().is_none_or(|(at, ..)| *at != column)
+        })
+        && rules
+            .event_excluded_columns
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
         && meta
             .indexes
             .iter()
@@ -281,7 +297,7 @@ fields! {
     Table { id, name, meta, index_ids, vectors, key, key_is_element, missing, rules; shapes, stored, heap }
     TableMeta {
         columns, unique_constraints, indexes, immutable, state_machine, dag, retain, history,
-        sync, conflict, kept_counts; immutable_columns, expires_column, delivery_manifest, edge_discard, propagation_rules, propagate_edges, exclude_vector_states, vectors, scope_label
+        sync, conflict, kept_counts; immutable_columns, event_excluded_columns, expires_column, delivery_manifest, edge_discard, propagation_rules, propagate_edges, exclude_vector_states, vectors, scope_label
     }
     ColumnDef { name, column_type, nullable, primary_key, unique, default }
     IndexDecl { name, columns, json_path }
@@ -294,7 +310,7 @@ fields! {
     Rules {
         immutable_columns, references, propagate_edges, exclude_vector_states,
         delivery_manifest, edge_discard, counts, context_column, scope_labels, acl,
-        rank_policies, expires_column, retain_since
+        rank_policies, expires_column, retain_since, event_excluded_columns
     }
     Reference { columns, parent, parent_columns, on_state, index, follows_parent_purge }
     Count { id, index, prefix }
@@ -474,7 +490,7 @@ impl Stored for TriggerType {
 
 /// Stores the source of an event type with its own tag.
 impl Stored for EventSource {
-    /// Writes 0, the row table and operation, or 1 and the schedule name.
+    /// Writes 0, the row table and operation, 1 and the schedule name, or 2 and the purge table.
     fn put(&self, out: &mut Encoded) {
         match self {
             EventSource::Row { table, operation } => {
@@ -486,6 +502,10 @@ impl Stored for EventSource {
                 out.0.push(1);
                 schedule.put(out);
             }
+            EventSource::Purge { table } => {
+                out.0.push(2);
+                table.put(out);
+            }
         }
     }
 
@@ -494,6 +514,7 @@ impl Stored for EventSource {
         match u8::get(read)? {
             0 => Stored::get(read).map(|(table, operation)| EventSource::Row { table, operation }),
             1 => Stored::get(read).map(|schedule| EventSource::Schedule { schedule }),
+            2 => Stored::get(read).map(|table| EventSource::Purge { table }),
             _ => None,
         }
     }
@@ -560,8 +581,8 @@ impl Stored for ScheduleKind {
 fields! {
     TriggerDecl { name, table, operation, including_sync, trigger_type }
     FunctionDecl { name, text }
-    EventTypeDecl { name, source }
-    SinkDecl { name, sink_type }
+    EventTypeDecl { name, source, include_columns }
+    SinkDecl { name, sink_type, max_waiting_bytes, overflow_policy, max_attempts }
     RouteWhereIn { column, values }
     RouteDecl { name, event_type, sink, where_in }
     ScheduleDecl { name, every_ms, kind }
@@ -570,6 +591,16 @@ kinds! {
     Kind { Table, Trigger, EventType, Sink, Route, Schedule, Function }
     MissedTickPolicy { SkipAndAudit, CatchUp, FailLoud }
     RowOperation { Insert, Update, Delete }
+    SinkOverflowPolicy { DropOldest, RefuseWrites }
+}
+impl Stored for NonZeroU32 {
+    fn put(&self, out: &mut Encoded) {
+        self.get().put(out);
+    }
+
+    fn get(read: &mut Reader) -> Option<Self> {
+        Self::new(u32::get(read)?)
+    }
 }
 pub(super) fn encode_named(event: &ast::NamedDeclaration) -> Encoded {
     use ast::NamedDeclaration::*;

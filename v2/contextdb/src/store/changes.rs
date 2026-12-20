@@ -61,6 +61,10 @@ pub struct ChangeSet {
     /// The index the commit's next saved event takes. It lives outside the staged records, so
     /// a part written through keeps counting from where the last part stopped.
     pub(super) next_event_index: u32,
+    /// What each route owes for the last event, even if staging flushed it to disk.
+    pub(crate) last_event_bill: u64,
+    /// Continue a bounded retention scan after the commit releases its memory.
+    pub(crate) more_retention: bool,
     /// The bytes of the large value a refused write left unwritten.
     pub(super) unwritten: u64,
     /// The extra pages a write refused at the disk limit needs to run again.
@@ -239,6 +243,8 @@ impl ChangeSet {
             deleting_old_events: None,
             erased_event_bytes: 0,
             next_event_index: 0,
+            last_event_bill: 0,
+            more_retention: false,
             unwritten: 0,
             missing_pages: None,
             copied: Vec::new(),
@@ -557,26 +563,11 @@ impl ChangeSet {
         Ok(())
     }
 
-    /// Stages the record under `key`: the `length` bytes that `fill` writes, charged before
-    /// they are made, or no record when `value` is `None`.
-    pub(crate) fn put_audit_record(
-        &mut self,
-        key: Vec<u8>,
-        value: Option<(usize, impl FnOnce(&mut Vec<u8>))>,
-    ) -> Result<()> {
-        let key = Key(key);
-        let bytes = self.counted(&key, value.as_ref().map_or(0, |(length, _)| *length) as u64)?;
-        let value = value.map(|(length, fill)| {
-            let mut value = Vec::with_capacity(length);
-            fill(&mut value);
-            value
-        });
-        self.stage_record(key, value, bytes)
-    }
-
-    /// Stages the number of the last audit record.
-    pub(crate) fn put_last_audit(&mut self, value: u64) -> Result<()> {
-        self.put_number(disk::LAST_AUDIT, value)
+    /// Stages the store id as the high and low halves of its UUID.
+    pub(crate) fn put_store_id(&mut self, id: StoreId) -> Result<()> {
+        let (high, low) = id.0.as_u64_pair();
+        self.put_number(disk::STORE_ID_HIGH, high)?;
+        self.put_number(disk::STORE_ID_LOW, low)
     }
 
     /// The commit number after numbering and rebase. The writer refuses MAX.
@@ -628,22 +619,6 @@ impl ChangeSet {
         }))
     }
 
-    /// Rows written or removed since a mark, each with its staging operation (`None` for a
-    /// row leaving its key); a write whose row leaves its key later is told by that removal.
-    pub(super) fn touched_since(
-        &self,
-        mark: usize,
-    ) -> impl Iterator<Item = (&u32, &Key, Option<RowOperation>)> {
-        (mark..self.calls.len()).filter_map(move |i| match &self.calls[i].0 {
-            Undo::Row(t, k, _, op) => (op.is_none()
-                || self.calls[i + 1..]
-                    .iter()
-                    .all(|(u, _)| !matches!(u, Undo::Row(a, b, _, None) if a == t && b == k)))
-            .then_some((t, k, *op)),
-            _ => None,
-        })
-    }
-
     /// Visits trigger inputs since the mark in staging order. DELETE lends
     /// its previous values even though the key now has no row. An INSERT or
     /// UPDATE that a later removal of its key supersedes gives no input.
@@ -674,11 +649,6 @@ impl ChangeSet {
             };
             Some((TableId(*t), k, row))
         })
-    }
-
-    /// How many rows were written or removed since a mark.
-    pub(crate) fn rows_written_since(&self, mark: usize) -> usize {
-        self.touched_since(mark).count()
     }
 
     /// The charge of a commit notice naming `tables` tables, taken from what the write holds.

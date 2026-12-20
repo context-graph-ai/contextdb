@@ -34,7 +34,7 @@ pub(crate) struct ReportEntry {
 
 impl Report {
     /// Every `SHOW` report the parser recognises.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::VectorIndexes,
         Self::VectorPartitions,
         Self::ContentSize,
@@ -44,6 +44,7 @@ impl Report {
         Self::Sinks,
         Self::Functions,
         Self::Schedules,
+        Self::StoreId,
     ];
 
     /// The wording, access rule and allowed clauses for this report.
@@ -58,6 +59,7 @@ impl Report {
             Self::Sinks => ("SHOW SINKS", true, [false; 3]),
             Self::Functions => ("SHOW FUNCTIONS", true, [false; 3]),
             Self::Schedules => ("SHOW SCHEDULES", true, [false; 3]),
+            Self::StoreId => ("SHOW STORE_ID", false, [false; 3]),
         };
         let [for_column, filter, limit] = clauses;
         ReportEntry {
@@ -71,21 +73,23 @@ impl Report {
 }
 /// The columns of `SHOW EVENTS`, the ones its `WHERE` may name. Their types are `columns` in
 /// `query/events.rs`, which prints the rows.
-pub(crate) const EVENT_FIELDS: [&str; 7] = [
+pub(crate) const EVENT_FIELDS: [&str; 9] = [
     "commit",
     "index",
     "at",
     "type",
     "subject",
     "principal",
+    "caused_by",
+    "cascade_depth",
     "body",
 ];
 
 /// SHOW SINKS lists each sink by name. `type` says callback or function.
 /// `connected` reports a live host connection. `attempts` counts tries on the
-/// oldest pending delivery. With no pending record it is zero, even on
-/// the first SQL failure from the log. `last_failure` is a category, never SQL.
-pub(crate) const SINK_FIELDS: [&str; 9] = [
+/// oldest pending delivery. With no pending record it is zero. A failed SQL attempt that leaves
+/// the event owed creates that record on the first try. `last_failure` is a category, never SQL.
+pub(crate) const SINK_FIELDS: [&str; 15] = [
     "name",
     "type",
     "connected",
@@ -95,6 +99,12 @@ pub(crate) const SINK_FIELDS: [&str; 9] = [
     "attempts",
     "last_failure",
     "missed_before",
+    "blocked_on_event",
+    "waiting_bytes",
+    "max_waiting_bytes",
+    "max_attempts",
+    "overflow_policy",
+    "missed_deliveries",
 ];
 
 /// The columns of SHOW SCHEDULES, one row per declared schedule.
@@ -112,6 +122,8 @@ pub(crate) enum Effect {
     WritesRows,
     /// Changes one declared setting in its own commit.
     Sets(crate::settings::Setting, crate::settings::Declared),
+    /// Changes bookkeeping without saving an event.
+    Bookkeeps,
     /// Changes nothing that is stored.
     Reads,
 }
@@ -133,6 +145,7 @@ impl Statement {
             | Statement::Update(_)
             | Statement::Purge(_) => Effect::WritesRows,
             Statement::SetSetting(at, n) => Effect::Sets(*at, *n),
+            Statement::SkipEvent { .. } | Statement::RegenerateStoreId => Effect::Bookkeeps,
             Statement::Select(_)
             | Statement::ShowSetting(_)
             | Statement::Explain(_)
@@ -146,6 +159,8 @@ impl Statement {
     pub(crate) fn runs_alone(&self) -> Option<&'static str> {
         match self {
             Statement::Purge(_) => Some("PURGE"),
+            Statement::SkipEvent { .. } => Some("ALTER SINK"),
+            Statement::RegenerateStoreId => Some("REGENERATE STORE_ID"),
             Statement::DropNamed {
                 kind: crate::types::Kind::Sink,
                 ..
@@ -167,6 +182,7 @@ impl Statement {
             Statement::DropIndex(_) => "DROP INDEX",
             Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at as usize].0,
             Statement::ResetStatements => "RESET STATEMENT_STATISTICS",
+            Statement::SkipEvent { .. } | Statement::RegenerateStoreId => return self.runs_alone(),
             Statement::ShowReport(show) => {
                 let entry = show.report.entry();
                 return entry.admin_only.then_some(entry.statement);

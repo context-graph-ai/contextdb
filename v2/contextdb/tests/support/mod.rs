@@ -1649,7 +1649,7 @@ pub fn queue_with_sizes(path: &Path, sizes: impl IntoIterator<Item = usize>) -> 
     for sql in [
         "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT) \
          HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
-        "CREATE EVENT TYPE added WHEN INSERT ON queued",
+        "CREATE EVENT TYPE added WHEN INSERT ON queued INCLUDE (body)",
         "CREATE SINK outgoing TYPE callback",
         "CREATE ROUTE notify EVENT added TO outgoing",
     ] {

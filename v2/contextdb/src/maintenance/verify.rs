@@ -8,18 +8,17 @@
 //! - A version of a row belongs to a declared table and has no undeclared cells either.
 //! - An index entry points at a row that exists, and that row gives back the same entry. A
 //!   kept count over the index checks each of its groups as the index's entries go by.
-//! - An audit record reads as it should, and a schedule's cursor belongs to a declared schedule.
+//! - A schedule's cursor belongs to a declared schedule.
 //! - A sink's pending delivery comes before the sink's next event and names a kept event that
 //!   routes to that sink by that route.
 //! - A vector record agrees with its column (`vector::verify_record`).
-//! - The saved events follow each other with no gap: their indexes rise by one inside a commit,
-//!   and every commit ends with its summary. An erased event keeps its place and is never a
-//!   summary. Only the oldest event kept may start part-way into its commit, where deleting the
-//!   oldest events stopped. The large body of a kept event loads from its slices.
+//! - The saved events' indexes rise inside a commit and every retained commit ends with its
+//!   summary. Retention can leave gaps between kept events. A purged event's tombstone keeps
+//!   its place. The large body of a kept event loads from its slices.
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
-//! and its count of their bytes, each sink's `waiting` against its pending deliveries and the
-//! deliveries the log holds for it from its next event on, and each table's row count, index
+//! and its count of their bytes, each sink's waiting deliveries and bytes against the pending
+//! records and log entries it is owed, and each table's row count, index
 //! entry counts and kept counts against what the walk met.
 
 use std::collections::BTreeMap;
@@ -28,8 +27,9 @@ use std::ops::Bound::Included;
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{
-    Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row, SinkRecord,
-    StoredEvent, TableId, VectorId, VectorRecord, View, event_bill, read_record, reading,
+    Cell, CountId, Entry, EventScratch, IndexId, Key, PendingState, Read, Record, Row,
+    SinkPosition, SinkRecord, StoredEvent, TableId, VectorId, VectorRecord, View, event_bill,
+    read_record, reading,
 };
 use crate::types::event::{EventId, EventType};
 use crate::types::{ContentSize, Kind, Result, Value, VerifyReport};
@@ -67,9 +67,8 @@ struct Walk<'a> {
     /// For each vector column: its table, the column, and the owners of its partitions.
     vectors: BTreeMap<VectorId, (usize, &'a VectorColumn, Owners)>,
     events: EventsMet,
-    /// For each sink with a position in the log: its next event, its `waiting`, and the pending
-    /// deliveries met.
-    sinks: BTreeMap<String, (EventId, u64, u64)>,
+    /// Each sink's position and the count and bytes of its pending deliveries.
+    sinks: BTreeMap<String, (SinkPosition, u64, u64)>,
 }
 
 /// What the walk has met of one index.
@@ -179,10 +178,6 @@ impl<'a> Walk<'a> {
                 let record = read_record(key, value);
                 self.sink(record.ok_or_else(|| view.damaged("an invalid sink record"))?)
             }
-            Record::Audit(value) => match crate::events::read_audit(value) {
-                Some(_) => Ok(()),
-                None => Err(view.damaged("an invalid audit record")),
-            },
             Record::Schedule(name, _) => {
                 match self
                     .catalog
@@ -346,10 +341,13 @@ impl<'a> Walk<'a> {
     /// totals agree with what the walk met.
     fn finish(self) -> Result<crate::Owned<VerifyReport>> {
         self.events.finish(self.view)?;
-        for (sink, &(next, waiting, pending)) in &self.sinks {
-            let owed = pending + self.view.deliveries_from(sink, next)?;
-            if owed != waiting {
-                let damage = format!("sink {sink} waits for {waiting} deliveries, not {owed}");
+        for (sink, &(position, pending, pending_bytes)) in &self.sinks {
+            let (from_log, log_bytes) = self.view.deliveries_from(sink, position.next)?;
+            if pending.checked_add(from_log) != Some(position.waiting)
+                || pending_bytes.checked_add(log_bytes) != Some(position.waiting_bytes)
+            {
+                let damage =
+                    format!("sink {sink} has an inconsistent count of queued deliveries or bytes");
                 return Err(self.view.damaged(&damage));
             }
         }
@@ -398,25 +396,30 @@ impl<'a> Walk<'a> {
                     let damage = format!("a place is kept for sink {sink}, which is not declared");
                     return Err(view.damaged(&damage));
                 }
-                self.held.grow((sink.len() + 64) as u64)?;
-                let met = (position.next, position.waiting, 0);
+                self.held.grow(
+                    sink.len() as u64 + crate::memory::node::<(String, SinkPosition, u64, u64)>(),
+                )?;
+                let met = (position, 0, 0);
                 self.sinks.insert(sink.to_owned(), met);
             }
             SinkRecord::Pending(id, delivery) => {
                 let place = self.sinks.get_mut(id.sink);
                 let bad = || view.damaged("a pending delivery names no saved event for its sink");
-                let (next, _, pending) = place.ok_or_else(bad)?;
+                let (position, pending, pending_bytes) = place.ok_or_else(bad)?;
                 let mut routed = 0;
+                let mut bill = 0;
                 view.with_event(id.event, |bytes| {
                     routed = view.count_routes_to(bytes, id.sink, Some(id.route))?;
+                    bill = event_bill(bytes);
                     Ok(())
                 })?;
                 // A delivery is uncertain only once a call was made.
                 let uncertain = delivery.state == PendingState::Uncertain;
-                if id.event >= *next || routed != 1 || uncertain && delivery.attempts == 0 {
+                if id.event >= position.next || routed != 1 || uncertain && delivery.attempts == 0 {
                     return Err(bad());
                 }
                 *pending += 1;
+                *pending_bytes = pending_bytes.checked_add(bill).ok_or_else(bad)?;
             }
         }
         Ok(())
@@ -444,10 +447,8 @@ struct EventsMet {
 
 impl EventsMet {
     /// Checks one saved event: its header and body must read as an event, and it must follow
-    /// the event before it. Inside a commit the indexes rise by one; a commit ends with its
-    /// summary, and the next commit starts at index 0. A commit with no events in between is
-    /// one that saved none. Only the first event kept may start part-way into its commit,
-    /// where the deletion of the oldest events stopped.
+    /// the event before it. Inside a commit the indexes rise across gaps left by retention.
+    /// A retained commit ends with its summary.
     fn meet(&mut self, view: &View, id: EventId, value: &[u8], lease: &mut Lease) -> Result<()> {
         let invalid = || view.damaged("an invalid event record");
         if id.commit() == crate::types::TxId(0) || id.commit() > view.commit() {
@@ -463,10 +464,8 @@ impl EventsMet {
         };
         let follows = match self.last {
             None => true,
-            Some((last, true)) => id.commit() > last.commit() && id.index() == 0,
-            Some((last, false)) => {
-                id.commit() == last.commit() && last.index().checked_add(1) == Some(id.index())
-            }
+            Some((last, true)) => id.commit() > last.commit(),
+            Some((last, false)) => id.commit() == last.commit() && id.index() > last.index(),
         };
         if !follows {
             return Err(view.damaged("a saved event is missing"));

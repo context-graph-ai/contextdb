@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use super::{Open, Staged};
-use crate::events::{CASCADE_DEPTH_CAP, audit_fired, triggers_on};
+use crate::events::triggers_on;
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
 use crate::schema::{Catalog, Table};
+use crate::settings::CascadeDepthLimit;
 use crate::sql::ast::NamedDeclaration;
 use crate::sql::{Effect, Plan};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
@@ -235,7 +236,7 @@ impl Drop for Firing<'_> {
 struct Fired {
     trigger_name: String,
     tx: TxId,
-    depth: u32,
+    depth: u64,
     run: FiredRun,
 }
 
@@ -277,10 +278,10 @@ pub(crate) struct HostRun<W> {
 /// comes back at once: no row is read and no memory is taken.
 ///
 /// A trigger fires once for each table and key, however often the row was staged. A row written
-/// by a trigger's code is looked at after that code returns, one level deeper. Past 16 levels the
-/// whole write is refused with `TriggerCascadeDepthExceeded`. Written through, the statement's
-/// rows are read one at a time from their notes, as the statement left them, or, for a DELETE,
-/// as the statement found them.
+/// by a trigger's code is looked at after that code returns, one level deeper. A firing beyond
+/// `CASCADE_DEPTH_LIMIT` refuses the write with `TriggerCascadeDepthExceeded`. Written through,
+/// the statement's rows are read one at a time from their notes, as the statement left them,
+/// or, for a DELETE, as the statement found them.
 ///
 /// A trigger that runs a function runs the catalog's plan of it inside the firing transaction,
 /// by the part of `InSave::execute` that runs a planned statement. Only the columns the
@@ -303,9 +304,10 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
         RowOperation::Update,
         RowOperation::Delete,
     ];
-    if !any
-        .into_iter()
-        .any(|op| changes.changed_tables().any(|t| fires(op)(&t)))
+    if staged.erasing == super::Erasure::Purge
+        || !any
+            .into_iter()
+            .any(|op| changes.changed_tables().any(|t| fires(op)(&t)))
     {
         return HostRun {
             write: staged,
@@ -326,6 +328,11 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
             through,
         };
         let first = save.staged.borrow();
+        let limit = first
+            .changes
+            .setting(CascadeDepthLimit as usize)?
+            .number()
+            .unwrap_or(CascadeDepthLimit.default());
         dispatch.enqueue(&first, first.changes.rows_changed_since(0), 1)?;
         drop(first);
         let mut after = vec![b'N'];
@@ -341,16 +348,11 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                 depth,
                 run,
             } = fired;
-            audit_fired(
-                &mut save.staged.borrow_mut().audit,
-                &trigger_name,
-                tx,
-                depth,
-            )?;
-            if depth > CASCADE_DEPTH_CAP {
+            let reported_depth = u32::try_from(depth).unwrap_or(u32::MAX);
+            if depth > limit {
                 return Err(Error::TriggerCascadeDepthExceeded {
                     trigger_name,
-                    depth,
+                    depth: reported_depth,
                 });
             }
             let mark = save.staged.borrow().changes.mark();
@@ -367,7 +369,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                         table,
                         operation,
                         tx,
-                        depth,
+                        depth: reported_depth,
                         values,
                     },
                 )?,
@@ -381,10 +383,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                 .ok_or(Error::QueryCanceled {
                     statement_timeout: false,
                 })?;
-            let staged = &mut *save.staged.borrow_mut();
-            let written = staged.changes.rows_written_since(mark);
-            let last = staged.audit.0.0.last_mut().expect("this firing's entry");
-            last.2 = u32::try_from(written).unwrap_or(u32::MAX);
+            let staged = &*save.staged.borrow();
             let rows = staged.changes.rows_changed_since(mark);
             dispatch.enqueue(staged, rows, depth + 1)?;
         }
@@ -398,9 +397,12 @@ fn run_code(open: &Open, save: &InSave<'_>, context: TriggerContext) -> Result<(
     set_firing(open, Some(context.trigger_name.clone()), false);
     catch_unwind(AssertUnwindSafe(|| callback(save, &context))).or_else(|payload| {
         let text = crate::system::panic_text(&*payload);
-        // The engine's copy is charged to the write's firings, before it is made.
         let bytes = "panic: ".len() + text.len();
-        save.staged.borrow_mut().audit.1.grow(bytes as u64)?;
+        let _held = save
+            .staged
+            .borrow()
+            .quota
+            .lease(bytes as u64, "trigger panic reason")?;
         Err(Error::TriggerCallbackFailed {
             trigger_name: context.trigger_name,
             reason: format!("panic: {text}"),
@@ -440,7 +442,7 @@ fn fired(
     table: &Table,
     row: (StagedValues<'_>, &dyn Read),
     staged: &Staged,
-    (operation, depth): (RowOperation, u32),
+    (operation, depth): (RowOperation, u64),
 ) -> Result<(Fired, Lease)> {
     let mut held = staged.quota.lease(
         (trigger.name.len() + trigger.table.len()) as u64,
@@ -532,7 +534,7 @@ impl Dispatch {
         &mut self,
         staged: &'s Staged,
         rows: impl Iterator<Item = (TableId, &'s Key, TriggerRow<'s>)>,
-        depth: u32,
+        depth: u64,
     ) -> Result<()> {
         let noted = depth == 1 && self.through.is_some();
         let changes = &staged.changes;

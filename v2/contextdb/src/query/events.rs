@@ -1,10 +1,10 @@
 //! `SHOW EVENTS` prints the events the store's commits saved, newest first, one row each.
 //! It is an inspection report, not a forward position-based consumer read.
 //!
-//! A row has seven columns. Six come from the record's header, which is never compressed: the
-//! commit's number, the event's index in it, when it happened, its type, its subject and who
-//! made it. The seventh, `body`, is the rest of the change as one JSON object, and it may have
-//! to be unpacked first.
+//! A row has nine columns. Eight come from the record's header: the commit's number, the
+//! event's index in it, when it happened, its type, its subject, who made it, the event that
+//! caused it and its cascade depth. The last, `body`, is the rest of the change as one JSON
+//! object, and it may have to be unpacked first.
 //!
 //! If `WHERE` reads only header columns, the scan checks them before it decodes the body, so an
 //! event the filter turns away is never unpacked or made into JSON. If `WHERE` reads `body`, the
@@ -28,19 +28,21 @@ use crate::sql::ast::Report;
 use crate::sql::ast::Show;
 use crate::sql::plan::EVENT_FIELDS;
 use crate::store::{EventScratch, Read as _, Saved, View};
-use crate::types::event::{Change, EventId, SettingValue};
+use crate::types::event::{AccessDenialRule, Change, EventId, SettingValue};
 use crate::types::{ColumnDef, ColumnType, JSON_MEMBER, JSON_OBJECT, Result, Value};
 
 /// The rows `SHOW EVENTS` gives without `LIMIT`.
 const DEFAULT_LIMIT: u64 = 100;
 /// The bytes charged for the text of the report's column names beside their definitions: the
-/// seven names take 37, with room to spare.
+/// nine names take 59, with room to spare.
 const COLUMN_NAME_BYTES: u64 = 64;
 /// Where `body` is among the columns, the one column not read from the header.
-const BODY: usize = 6;
-/// The longest event type's name, `schema.create`, and the longest word a setting's value is
-/// printed as, `unlimited`.
+const BODY: usize = EVENT_FIELDS.len() - 1;
+/// The longest event type's name, `schema.create`.
 const TYPE_NAME_BYTES: u64 = 13;
+/// An event id in decimal: 20 digits for the commit, a dot and 10 digits for the index.
+const EVENT_ID_BYTES: u64 = 31;
+/// The longest word a setting prints, `unlimited`.
 const SETTING_WORD_BYTES: u64 = 9;
 
 /// Where a `SHOW EVENTS` stands between the calls that read it.
@@ -211,12 +213,14 @@ fn prepare(
     })
 }
 
-/// The seven columns of the report, as a condition reads them.
+/// The columns of the report, as a condition reads them.
 fn columns(held: &mut Lease) -> Result<Vec<ColumnDef>> {
     use ColumnType::{Integer, Json, Text, Timestamp};
-    let types = [Integer, Integer, Timestamp, Text, Text, Text, Json];
-    // Only `subject`, which a summary has none of, and `body`, before it is read, are NULL.
-    let nullable = [false, false, false, false, true, false, true];
+    let types = [
+        Integer, Integer, Timestamp, Text, Text, Text, Text, Integer, Json,
+    ];
+    // A summary has no subject, an independent commit has no cause, and the body may be unread.
+    let nullable = [false, false, false, false, true, false, true, false, true];
     held.grow((EVENT_FIELDS.len() * size_of::<ColumnDef>()) as u64 + COLUMN_NAME_BYTES)?;
     let column = |((name, column_type), nullable): ((&&str, ColumnType), bool)| ColumnDef {
         name: (*name).to_owned(),
@@ -246,20 +250,45 @@ fn with_body(
     let Some(change) = saved.record.change(view, &mut scratch)? else {
         return Ok(None);
     };
-    lease.grow(body_bytes(&change))?;
-    // A row's values are moved into the JSON, not copied: the names are taken first, so the
-    // scratch that holds the values is free to give them up.
-    let row_names: Option<Vec<String>> = match &change {
-        Change::RowInsert { row, .. }
-        | Change::RowUpdate { row, .. }
-        | Change::RowDelete { row, .. } => {
-            Some(row.iter().map(|(name, _)| name.to_owned()).collect())
-        }
+    use Change::{RowDelete, RowInsert, RowPurge, RowUpdate};
+    let image = match change {
+        RowInsert { row, .. } | RowUpdate { row, .. } | RowDelete { row, .. } => Some(("row", row)),
+        RowPurge { key, .. } => Some(("key", key)),
         _ => None,
     };
-    let json = match row_names {
-        Some(names) => row_json(names, scratch.take_values()),
-        None => body(&change),
+    use serde_json::{Map, Value as Json};
+    let json = if let Some((field, image)) = image {
+        let item = size_of::<Json>() as u64;
+        let cells = image.iter().map(|(name, value)| {
+            let value = match value {
+                Value::Vector(values) => values.len() as u64 * item,
+                _ => crate::types::heap_bytes(value),
+            };
+            JSON_MEMBER + name.len() as u64 + item + value
+        });
+        lease.grow(2 * JSON_OBJECT + JSON_MEMBER + field.len() as u64 + cells.sum::<u64>())?;
+        let (count, bytes) = image
+            .omitted_columns()
+            .fold((0, 0), |(count, bytes), name| {
+                (count + 1, bytes + name.len() as u64)
+            });
+        let mut members = Map::new();
+        if count != 0 {
+            lease.grow("omitted_columns".len() as u64 + JSON_MEMBER + count * item + bytes)?;
+            let mut omitted = Vec::with_capacity(count as usize);
+            omitted.extend(image.omitted_columns().map(Json::from));
+            members.insert("omitted_columns".to_owned(), Json::Array(omitted));
+        }
+        // Take the names before giving up the scratch values, then move those values into JSON.
+        let names: Vec<_> = image.iter().map(|(name, _)| name.to_owned()).collect();
+        let cells = names
+            .into_iter()
+            .zip(scratch.take_values().into_iter().map(value_json));
+        members.insert(field.to_owned(), Json::Object(cells.collect()));
+        Json::Object(members)
+    } else {
+        lease.grow(body_bytes(&change))?;
+        body(&change)
     };
     row[BODY] = Value::Json(json);
     Ok(Some(()))
@@ -271,7 +300,10 @@ fn head_row(saved: &Saved<'_>, lease: &mut Lease) -> Result<Vec<Value>> {
     let (record, principal) = (&saved.record, saved.commit.principal());
     let subject = record.subject();
     let principal_bytes = principal.printed_len() as u64;
-    let texts = TYPE_NAME_BYTES + subject.map_or(0, |subject| subject.len() as u64);
+    let cause = saved.commit.cause();
+    let texts = TYPE_NAME_BYTES
+        + subject.map_or(0, |subject| subject.len() as u64)
+        + cause.map_or(0, |_| EVENT_ID_BYTES);
     lease.grow(row_overhead(EVENT_FIELDS.len()) + texts + principal_bytes)?;
     let text = |text: Option<String>| text.map_or(Value::Null, Value::Text);
     Ok(vec![
@@ -281,6 +313,8 @@ fn head_row(saved: &Saved<'_>, lease: &mut Lease) -> Result<Vec<Value>> {
         Value::Text(record.event_type().as_str().to_owned()),
         text(subject.map(str::to_owned)),
         Value::Text(principal.printed()),
+        cause.map_or(Value::Null, |cause| Value::Text(cause.event_id.to_string())),
+        Value::Int64(cause.map_or(0, |cause| i64::from(cause.depth))),
         Value::Null,
     ])
 }
@@ -301,23 +335,15 @@ fn body_bytes(change: &Change<'_>) -> u64 {
             let keys = "object".len() + "statement".len();
             (keys + object.as_str().len() + statement.len()) as u64
         }
-        Change::RowInsert { row, .. }
-        | Change::RowUpdate { row, .. }
-        | Change::RowDelete { row, .. } => {
-            let cells = row.iter().map(|(name, value)| {
-                JSON_MEMBER + name.len() as u64 + item + crate::types::heap_bytes(value)
-            });
-            "row".len() as u64 + JSON_OBJECT + cells.sum::<u64>()
-        }
-        // A tick's body is an empty object.
-        Change::ScheduleDue { .. } => return JSON_OBJECT,
+        Change::AccessDenied { .. } => ("rule".len() + "count".len() + "scope label".len()) as u64,
+        // A tick's body is an empty object. Row bodies use the image path above.
+        _ => return JSON_OBJECT,
     };
     JSON_OBJECT + 2 * JSON_MEMBER + held
 }
 
 /// The rest of the change as one JSON object: the rows and tables of a commit, the values
-/// before and after of a setting, and the object and statement of a declaration. A row event's
-/// body is `row_json`, which takes the values the scratch owns; here it is an empty object.
+/// before and after of a setting, the object and statement of a declaration, or a refusal.
 fn body(change: &Change<'_>) -> serde_json::Value {
     use serde_json::Value as J;
     let object = |members: [(&str, J); 2]| {
@@ -342,22 +368,18 @@ fn body(change: &Change<'_>) -> serde_json::Value {
             ("object", J::from(kind.as_str())),
             ("statement", J::from(*statement)),
         ]),
-        Change::RowInsert { .. }
-        | Change::RowUpdate { .. }
-        | Change::RowDelete { .. }
-        | Change::ScheduleDue { .. } => J::Object(serde_json::Map::new()),
+        Change::AccessDenied { rule, count, .. } => {
+            let rule = match rule {
+                AccessDenialRule::Context => "context",
+                AccessDenialRule::ScopeLabel => "scope label",
+                AccessDenialRule::Grant => "grant",
+                AccessDenialRule::Principal => "principal",
+                AccessDenialRule::Admin => "admin",
+            };
+            object([("rule", J::from(rule)), ("count", J::from(*count))])
+        }
+        _ => J::Object(serde_json::Map::new()),
     }
-}
-
-/// A row event's body: `{"row": {...}}`, the values by column, moved into the JSON.
-fn row_json(names: Vec<String>, values: Vec<Value>) -> serde_json::Value {
-    use serde_json::Value as J;
-    let cells = names.into_iter().zip(values.into_iter().map(value_json));
-    J::Object(
-        [("row".to_owned(), J::Object(cells.collect()))]
-            .into_iter()
-            .collect(),
-    )
 }
 
 /// A value as JSON, as Postgres's `to_json` gives it: a timestamp is its milliseconds, and a

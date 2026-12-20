@@ -1,5 +1,5 @@
-//! The saved events form one unbroken run from the oldest kept to the newest, and the store
-//! counts their bytes: `verify` checks the run against its counts, and an export copies both. At
+//! Retention may leave gaps between saved events. Every kept commit ends in a summary. The store
+//! counts their bytes: `verify` checks the log against its counts, and an export copies both. At
 //! a full disk limit the oldest events are deleted so writes go on. While a reader that started
 //! before the deletion is still open, the pages the deleted events freed cannot be reused; they
 //! can once that reader closes.
@@ -36,7 +36,7 @@ fn verified_after(folder: &Path, name: &str, change: impl FnOnce(&Path)) -> cont
 }
 
 #[test]
-fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
+fn verify_checks_the_summaries_and_counts_of_the_saved_events() {
     // A store that never saved an event counts none, and is sound.
     let fresh = support::folder("event-counts-fresh");
     let db = support::open(&fresh);
@@ -51,13 +51,14 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
     assert_eq!((saved.len(), oldest), (9, saved[0]));
     assert!(verified_after(&folder, "event-counts-sound", |_| ()).is_ok());
     // The last commit holds the CREATE INDEX event and its summary. Retirement may stop
-    // inside the oldest commit or just past the last summary. A gap elsewhere is damage.
+    // inside the oldest commit or just past the last summary. A pinned earlier event may leave
+    // a gap before this summary.
     let summary = saved[8];
     let past = EventId::new(summary.commit(), summary.index() + 1);
     for (name, gone, marks, sound) in [
         ("part-way", &saved[..1], (Some(saved[1]), None), true),
         ("retired", &saved[..], (Some(past), None), true),
-        ("missing", &saved[7..8], (None, None), false),
+        ("gap", &saved[7..8], (None, None), true),
         ("no-summary", &saved[8..9], (None, None), false),
         ("stale-oldest", &saved[..1], (None, None), false),
         ("late-oldest", &[][..], (Some(saved[1]), None), false),
@@ -428,8 +429,8 @@ fn at_the_smallest_memory_a_setting_commits_after_a_200_kib_event() {
     support::close(db);
 }
 
-/// Stores whose saved events reach their 64 MiB cap (EVENT_LOG_MAX). These run in the release
-/// profile: each writes over 64 MiB of events.
+/// Stores whose saved events reach the default 64 MiB retention limit. These run in the
+/// release profile: each writes over 64 MiB of events.
 mod at_the_cap {
     use super::support;
     use contextdb::{Database, DatabaseOpenOptions, DiskLimit};
@@ -914,4 +915,149 @@ mod at_the_cap {
 fn smallest_writer(folder: &Path) -> Database {
     let limit = support::opening::opening_charge(folder, None) + support::limit_commit_bytes();
     support::open_limited(folder, limit)
+}
+
+#[test]
+fn sink_limits_account_for_overflow_and_keep_owed_events_past_retention() {
+    use support::{int, refusal, run, sink_row, whole};
+
+    let db = support::open(&support::folder("event-policy-overflow"));
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE TABLE unrelated (id INTEGER PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK bounded MAX_WAITING_BYTES 4K",
+        "CREATE SINK other",
+        "CREATE ROUTE a EVENT made TO bounded",
+        "CREATE ROUTE b EVENT made TO other",
+    ] {
+        run(&db, sql);
+    }
+    let count = 16;
+    for id in 0..count {
+        let body = support::letters(id, 500);
+        run(&db, &format!("INSERT INTO t VALUES ({id}, '{body}')"));
+    }
+    let bounded = sink_row(&db, "bounded");
+    let waiting = whole(&bounded, "waiting");
+    let bytes = whole(&bounded, "waiting_bytes");
+    assert!((1..count).contains(&waiting));
+    assert!((1..=4096).contains(&bytes));
+    assert_eq!(whole(&bounded, "missed_deliveries"), count - waiting);
+    assert_eq!(whole(&sink_row(&db, "other"), "waiting"), count);
+
+    run(&db, "SET EVENT_RETENTION_SIZE 4K");
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(whole(&sink_row(&db, "bounded"), "waiting"), waiting);
+    assert!(whole(&sink_row(&db, "other"), "missed_deliveries") > 0);
+
+    let replace = format!(
+        "CREATE OR REPLACE SINK bounded MAX_WAITING_BYTES {bytes} OVERFLOW_POLICY 'refuse-writes'"
+    );
+    run(&db, &replace);
+    assert!(matches!(
+        refusal(&db, "INSERT INTO t VALUES (99, 'refused')"),
+        Error::SinkBacklogFull { sink } if sink == "bounded"
+    ));
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM t"), count);
+    assert_eq!(whole(&sink_row(&db, "bounded"), "waiting_bytes"), bytes);
+    run(&db, "INSERT INTO unrelated VALUES (1)");
+    db.verify().unwrap();
+    support::close(db);
+}
+
+#[test]
+fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refused() {
+    use contextdb::serde_json::json;
+    use support::{refusal, rows, run, shown, text};
+
+    let db = support::open(&support::folder("event-policy-function-fetch"));
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, secret TEXT NOT IN EVENTS)",
+        "CREATE TABLE result (id INTEGER PRIMARY KEY, secret TEXT)",
+        "CREATE FUNCTION copy_secret AS 'INSERT INTO result VALUES ($t.id, $t.secret)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE EVENT TYPE removed WHEN DELETE ON t",
+        "CREATE SINK out FUNCTION copy_secret",
+        "CREATE ROUTE r EVENT made TO out",
+    ] {
+        run(&db, sql);
+    }
+    for sql in [
+        "CREATE TABLE bad (id INTEGER PRIMARY KEY NOT IN EVENTS)",
+        "CREATE EVENT TYPE bad_purge WHEN PURGE ON t INCLUDE (secret)",
+        "CREATE ROUTE bad_delete EVENT removed TO out",
+    ] {
+        assert!(
+            matches!(refusal(&db, sql), Error::SchemaInvalid { .. }),
+            "{sql}"
+        );
+    }
+    run(&db, "INSERT INTO t VALUES (1, 'private')");
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(rows(&db, "SELECT secret FROM result"), [[text("private")]]);
+    let events = shown(
+        &db,
+        "SHOW EVENTS WHERE type = 'row.insert' AND subject = 't'",
+    );
+    let [event] = events.as_slice() else {
+        panic!("expected one insert event: {events:?}");
+    };
+    assert_eq!(
+        support::json(event, "body"),
+        json!({"row": {"id": 1}, "omitted_columns": ["secret"]})
+    );
+    support::close(db);
+}
+
+#[test]
+fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    };
+    use support::{rows, run, saved_range, still_saved};
+
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let db = support::open_with(
+        &support::folder("event-policy-age"),
+        support::clock_options(Arc::new(support::At(now.clone()))),
+    )
+    .unwrap();
+    for sql in [
+        "SET EVENT_RETENTION_SIZE UNLIMITED",
+        "SET EVENT_RETENTION_AGE '1 day'",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK pinned MAX_WAITING_BYTES 4K",
+        "CREATE ROUTE r EVENT made TO pinned",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE unpinned (id INTEGER PRIMARY KEY)",
+    ] {
+        run(&db, sql);
+    }
+    let pinned = rows(&db, "SHOW EVENTS WHERE type = 'row.insert'");
+    assert_eq!(pinned.len(), 1);
+    let pinned = support::listed_event_id(&pinned[0]);
+    let old = saved_range(&db);
+    // A fresh commit before an expired one cannot stop the age scan after a clock rollback.
+    now.fetch_add(2 * 24 * 60 * 60, SeqCst);
+    run(&db, "INSERT INTO unpinned VALUES (1)");
+    let fresh = saved_range(&db).newest;
+    now.store(1_000_000, SeqCst);
+    run(&db, "INSERT INTO unpinned VALUES (2)");
+    let rolled_back = saved_range(&db).newest;
+    now.fetch_add(2 * 24 * 60 * 60, SeqCst);
+    db.run_maintenance_cycle().unwrap();
+    assert!(!still_saved(&db, old.oldest));
+    assert!(still_saved(&db, pinned));
+    assert!(!still_saved(&db, old.newest));
+    assert!(still_saved(&db, fresh));
+    assert!(!still_saved(&db, rolled_back));
+    db.verify().unwrap();
+
+    let code = support::connect(&db, "pinned");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(support::row_ids(&code.events), [1]);
+    support::close(db);
 }

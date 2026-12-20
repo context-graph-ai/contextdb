@@ -22,6 +22,8 @@ stmt = _{
     | set_setting
     | show_setting
     | reset_stmt
+    | regenerate_store_id_stmt
+    | skip_event_stmt
     | explain_stmt
     | select_stmt
     | create_trigger_stmt | create_event_type_stmt | create_sink_stmt | create_route_stmt
@@ -58,8 +60,9 @@ subquery = @{ ^"SELECT" ~ !ident_char }
 // of the text unread.
 vector_options = { "(" }
 
-setting_known = _{ ^"MEMORY_LIMIT" | ^"DISK_LIMIT" | ^"MAINTENANCE_POLL_INTERVAL" | ^"UNINDEXED_VECTOR_LIMIT" | ^"STATEMENT_STATISTICS_LIMIT" }
+setting_known = _{ ^"MEMORY_LIMIT" | ^"DISK_LIMIT" | ^"MAINTENANCE_POLL_INTERVAL" | ^"UNINDEXED_VECTOR_LIMIT" | ^"STATEMENT_STATISTICS_LIMIT" | ^"EVENT_RETENTION_SIZE" | ^"EVENT_RETENTION_AGE" | ^"CASCADE_DEPTH_LIMIT" | ^"EVENT_INLINE_LIMIT" }
 reset_stmt = { ^"RESET" ~ ^"STATEMENT_STATISTICS" ~ &(";" | EOI) }
+regenerate_store_id_stmt = { ^"REGENERATE" ~ ^"STORE_ID" ~ &(";" | EOI) }
 set_setting = { ^"SET" ~ setting_name ~ "="? ~ setting_value }
 show_setting = { ^"SHOW" ~ setting_name ~ (^"FOR" ~ identifier ~ "." ~ identifier)? ~ where_clause? ~ (limit_clause ~ offset_clause?)? ~ &(";" | EOI) }
 setting_name = @{ ^"STORAGE_COMPACTION" ~ (SPACE+ ~ identifier)? | identifier }
@@ -190,9 +193,10 @@ tombstone_percent = { ^"TOMBSTONE_PERCENT" ~ "=" ~ signed }
 signed = @{ "-"? ~ ASCII_DIGIT+ }
 column_constraint = _{
     not_null | nullable_marker | primary_key | unique | default_clause
-    | references | immutable | context_id | scope_labels | acl | rank_policy | expires
+    | references | immutable | context_id | scope_labels | acl | rank_policy | expires | not_in_events
 }
 expires = { ^"EXPIRES" }
+not_in_events = { ^"NOT" ~ ^"IN" ~ ^"EVENTS" }
 not_null = { ^"NOT" ~ ^"NULL" }
 nullable_marker = { ^"NULL" }
 primary_key = { ^"PRIMARY" ~ ^"KEY" }
@@ -417,15 +421,24 @@ create_trigger_stmt = {
 after_events = { ^"AFTER" ~ event_trigger ~ (^"OR" ~ event_trigger)* }
 including_sync_clause = { ^"INCLUDING" ~ ^"SYNC" }
 drop_trigger_stmt = { ^"DROP" ~ ^"TRIGGER" ~ if_exists? ~ identifier ~ on_table? }
-// A row change on a table, or the ticks of a schedule. `SCHEDULE` is its own branch, so a
+// A row change or purge on a table, or the ticks of a schedule. `SCHEDULE` is its own branch, so a
 // table named `schedule` still reads after `ON`.
 create_event_type_stmt = {
-    ^"CREATE" ~ ^"EVENT" ~ ^"TYPE" ~ identifier ~ ^"WHEN" ~ (schedule_source | event_trigger ~ ^"ON" ~ identifier)
+    ^"CREATE" ~ ^"EVENT" ~ ^"TYPE" ~ identifier ~ ^"WHEN"
+    ~ (schedule_source | (event_trigger | ^"PURGE") ~ ^"ON" ~ identifier) ~ (^"INCLUDE" ~ columns)?
 }
 schedule_source = { ^"SCHEDULE" ~ identifier }
 event_trigger = { ^"INSERT" | ^"UPDATE" | ^"DELETE" }
 // With no kind, the sink calls the host's Rust code.
-create_sink_stmt = { ^"CREATE" ~ ^"SINK" ~ identifier ~ (^"TYPE" ~ ^"callback" | sink_function)? }
+create_sink_stmt = {
+    ^"CREATE" ~ or_replace? ~ ^"SINK" ~ identifier ~ (^"TYPE" ~ ^"callback" | sink_function)?
+    ~ (max_waiting_bytes | overflow_policy | max_attempts)*
+}
+max_waiting_bytes = { ^"MAX_WAITING_BYTES" ~ sink_size }
+sink_size = @{ ASCII_DIGIT+ ~ (^"K" | ^"M" | ^"G")? }
+overflow_policy = { ^"OVERFLOW_POLICY" ~ string }
+max_attempts = { ^"MAX_ATTEMPTS" ~ integer }
+skip_event_stmt = { ^"ALTER" ~ ^"SINK" ~ identifier ~ ^"SKIP" ~ ^"EVENT" ~ string ~ (^"ROUTE" ~ identifier)? }
 sink_function = { ^"FUNCTION" ~ identifier }
 create_route_stmt = { ^"CREATE" ~ ^"ROUTE" ~ identifier ~ ^"EVENT" ~ identifier ~ ^"TO" ~ identifier ~ route_where_clause? }
 route_where_clause = { ^"WHERE" ~ identifier ~ ^"IN" ~ labels }

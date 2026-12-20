@@ -1,7 +1,7 @@
 //! Machine operations: the host's clock, bounded lock waits, and the maintenance worker.
 //! Scheduling reads time only through `Clock`; a timer wake alone never makes a poll due.
 
-use crate::types::{Error, Result};
+use crate::types::{Error, Result, StoreId, Uuid};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +41,15 @@ pub(crate) fn now_millis(clock: &dyn Clock) -> i64 {
         Ok(after) => after.as_millis() as i64,
         Err(before) => -(before.duration().as_millis() as i64),
     }
+}
+
+/// Makes a store's id. The one place in the engine that draws a random number.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "store ids are generated only here"
+)]
+pub(crate) fn new_store_id() -> StoreId {
+    StoreId(Uuid::new_v4())
 }
 
 /// Pause between lock attempts; the caller owns the deadline and cancellation checks.

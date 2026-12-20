@@ -9,15 +9,16 @@
 //! Each event's key is its commit's number and its index inside the commit, so the log is in
 //! commit order. A commit saves its setting changes and declarations first, then its routed
 //! rows, then a schedule's tick, and its summary last. The summary carries the commit layer:
-//! when the commit happened and who made it.
+//! when the commit happened, who made it and which event caused it, if any.
 //!
 //! A record starts with a header that is never compressed: the record's form, its event type
 //! and the few fields a reader filters on. For the summary these are the time and the
 //! principal; for a setting, its name; for a declaration, the kind and name of what it
-//! declared; for a row, its table, its key and the routes that selected it; for a tick, the
+//! declared; for a row, its table, key, access values and selecting routes; for a tick, the
 //! schedule's name and the routes that selected it. The body comes after the header. It holds
 //! the rest of the change: the commit's rows and tables, the setting's values, the
-//! declaration's statement, or the row's values; a tick's body is empty. A body of 256 bytes or more is kept
+//! declaration's statement, a row's values or purge key, or an access refusal's rule and count;
+//! a tick's body is empty. A body of 256 bytes or more is kept
 //! as one LZ4 block when that saves an eighth of it. A row's body that still takes more than
 //! 1 KiB is kept in slices beside the log, as a large value is beside its row.
 //!
@@ -25,21 +26,19 @@
 //! byte, so its id stays and the ids kept stay without a gap.
 //!
 //! The oldest events are deleted first, and never the events of the commit being written. This
-//! happens past `EVENT_LOG_MAX`, and when a write needs room at the disk limit. Deleting the
-//! oldest keys first means a commit's summary is always the last of its events to go, so an
-//! event that is kept can always find its commit layer.
+//! happens past the retention limits, and when a write needs room at the disk limit. A commit's
+//! summary stays while any of its events are kept, so they can always find their commit layer.
 //!
 //! This file encodes, saves and reads saved events, and keeps the count of their bytes.
 //! `old_events.rs` selects the oldest events to delete. For `PURGE` and `DROP TABLE`, it replaces
 //! each event they reach with a one-byte tombstone under the same key.
 
-use std::io;
-use std::ops::Bound::{self, Excluded, Included, Unbounded};
-
-use redb::ReadableTable as _;
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io;
+use std::ops::Bound::{Excluded, Included};
+
+use redb::ReadableTable as _;
 
 use super::disk::{
     EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, number, remove_slices, save_slices,
@@ -49,11 +48,19 @@ use super::old_events::DeletingOldEvents;
 use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
 use crate::memory::Lease;
 use crate::types::event::{
-    Change, Commit, CommitSummary, Event, EventId, EventType, NameList, Principal, PrincipalRef,
-    RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
+    AccessDenialRule, Change, Commit, CommitCause, CommitSummary, Event, EventId, EventType,
+    NameList, Principal, PrincipalRef, RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
 };
 use crate::types::event::{take_bytes, take_text};
-use crate::types::{ColumnDef, Error, Result, RowOperation, TxId, Value, heap_bytes};
+use crate::types::{
+    Ceiling, ColumnDef, ColumnType, ContextId, Error, Result, RowOperation, TxId, Uuid, Value,
+    heap_bytes,
+};
+
+mod log;
+
+pub(super) use log::CommitLayer;
+pub(crate) use log::Saved;
 
 // Born: an event is given its key, made into bytes and staged in its commit.
 
@@ -61,9 +68,15 @@ use crate::types::{ColumnDef, Error, Result, RowOperation, TxId, Value, heap_byt
 /// tag, the commit's 8-byte number and the event's 4-byte index, both big-endian.
 pub(crate) const EVENT_KEY_BYTES: u64 = 13;
 
+fn key_bytes(id: EventId) -> [u8; 13] {
+    let mut bytes = [EVENT; 13];
+    bytes[1..9].copy_from_slice(&id.commit().get().to_be_bytes());
+    bytes[9..].copy_from_slice(&id.index().to_be_bytes());
+    bytes
+}
+
 pub(super) fn key(id: EventId) -> Key {
-    let (commit, index) = (id.commit().get().to_be_bytes(), id.index().to_be_bytes());
-    Key([&[EVENT][..], &commit, &index].concat())
+    Key::from_bytes(&key_bytes(id))
 }
 
 /// The event a stored key names; `None` for a key that is not an event's.
@@ -80,19 +93,25 @@ pub(super) fn event_id(key: &[u8]) -> Option<EventId> {
 // bytes followed by its UTF-8.
 //
 //   header   form (1), event type code (1), then by type:
-//              commit       at (8), then who made it: the actor, and the one it acted for
+//              commit       at (8), cause flags (1), optional event id (12) and depth (4),
+//                           then who made it: the actor, and the one it acted for
 //                           when the actor's tag has its high bit set
 //              setting.set  the setting's name
 //              schema.*     schema object code (1), the declared thing's name
 //              row.*        table id (4), the table's name, the key (length (4) and bytes),
-//                           route count (4), and each route's sink, event type and name
+//                           access flags (1), then present context (16), label (text) and
+//                           grant (16), then the same for the old access values when present,
+//                           then route count (4), and each route's sink, event type and name
+//              access.denied target (text)
 //   body     plain, or in the packed form its plain length (4) and one LZ4 block; in the
 //            sliced forms, which only a row has, its bytes (8) and its first place (8) among
 //            the slices of large values, holding what the body would be in place:
 //              commit       rows (8), table count (4), each table's name
 //              setting.set  from and to: a kind (1), and 8 bytes for a number
 //              schema.*     the statement, to the end of the body
-//              row.*        column count (4), each column's name, each value as a row's cell
+//              row.*        column count (4), each column's name, each value as a row's cell,
+//                           then omitted count (4) and names (except for row.purge, key only)
+//              access.denied rule (1), count (8)
 //   erased   the form byte alone
 //   subject  a tag (1): host, system, or an id followed by its issuer and its name, neither
 //            empty. The one acted for has its own tag, never with the high bit set, so an
@@ -143,16 +162,26 @@ fn put_head(out: &mut impl io::Write, event: &Event<'_>) -> Result<()> {
     match event.change() {
         Change::CommitSummary(_) => {
             put(out, &event.commit().at().to_le_bytes());
+            let cause = event.commit().cause();
+            put(out, &[u8::from(cause.is_some())]);
+            if let Some(cause) = cause {
+                put(out, &cause.event_id.commit().get().to_le_bytes());
+                put(out, &cause.event_id.index().to_le_bytes());
+                put(out, &cause.depth.to_le_bytes());
+            }
             put_principal(out, event.commit().principal())
         }
-        Change::Setting { name, .. } => put_text(out, name),
+        Change::Setting { name, .. } | Change::AccessDenied { target: name, .. } => {
+            put_text(out, name)
+        }
         Change::Schema { object, name, .. } => {
             put(out, &[object.code()]);
             put_text(out, name)
         }
-        Change::RowInsert { .. } | Change::RowUpdate { .. } | Change::RowDelete { .. } => {
-            Err(row_by_put_event())
-        }
+        Change::RowInsert { .. }
+        | Change::RowUpdate { .. }
+        | Change::RowDelete { .. }
+        | Change::RowPurge { .. } => Err(row_by_put_event()),
         Change::ScheduleDue { .. } => Err(tick_by_put_event()),
     }
 }
@@ -184,8 +213,14 @@ fn put_body(out: &mut impl io::Write, change: &Change<'_>) -> Result<()> {
             put(out, statement.as_bytes());
             Ok(())
         }
-        Change::RowInsert { .. } | Change::RowUpdate { .. } | Change::RowDelete { .. } => {
-            Err(row_by_put_event())
+        Change::RowInsert { .. }
+        | Change::RowUpdate { .. }
+        | Change::RowDelete { .. }
+        | Change::RowPurge { .. } => Err(row_by_put_event()),
+        Change::AccessDenied { rule, count, .. } => {
+            put(out, &[*rule as u8]);
+            put(out, &count.to_le_bytes());
+            Ok(())
         }
         Change::ScheduleDue { .. } => Err(tick_by_put_event()),
     }
@@ -270,9 +305,9 @@ impl ChangeSet {
         self.stage_event(id, encoded, charge)
     }
 
-    /// Saves a summary, setting or declaration. Rows and ticks must be
-    /// saved through their own writers with the routes that matched. The event is charged as a staged record before its bytes are made, and
-    /// it is packed when that saves room.
+    /// Saves a summary, setting, declaration or access refusal. Rows and ticks have their
+    /// own writers for the routes that matched. The event is charged as a staged record
+    /// before its bytes are made and packed when that saves room.
     pub(crate) fn put_event(&mut self, commit: Commit<'_>, change: Change<'_>) -> Result<EventId> {
         let event = Event::new(commit, self.next_event(commit)?.index(), change);
         let len = encoded_len(&event)?;
@@ -293,6 +328,8 @@ impl ChangeSet {
     /// compressor's room stays in the transaction's reservation while the event is staged,
     /// where a write through counts it towards a part, and is given back after.
     fn stage_event(&mut self, id: EventId, encoded: EncodedEvent, charge: u64) -> Result<EventId> {
+        // Staging can flush a streaming part. Count the record while it is still here.
+        self.last_event_bill = event_bill(&encoded.record);
         let staged = self.stage_record(key(id), Some(encoded.record), charge);
         self.reserved.shrink(encoded.compressor_room);
         staged?;
@@ -301,8 +338,11 @@ impl ChangeSet {
     }
 
     /// The bytes of the events this commit has staged and not yet written, as `EVENT_BYTES`
-    /// counts them. An older event it erased is no new event: `erased_event_bytes` counts it.
+    /// counts them. Erased events are accounted for separately.
     pub(super) fn new_event_bytes(&self) -> u64 {
+        if self.vectors.is_empty() {
+            return 0;
+        }
         let own = key(EventId::new(self.commit_number(), 0));
         let staged = self.vectors.range(own..Key(vec![EVENT + 1]));
         let staged = staged.filter_map(|(_, value)| value.as_ref());
@@ -350,17 +390,20 @@ pub(super) fn write_or_remove_body_slices(
     value: Option<&mut Vec<u8>>,
     write: &redb::WriteTransaction,
 ) -> Stored<u64> {
-    let (value, at, form) = match (body_slice_action(value.as_deref()), value) {
-        (BodySlices::RemoveOld, _) => {
-            let old = vectors
-                .get(key.0.as_slice())?
-                .and_then(|old| sliced(old.value()));
-            return old.map_or(Ok(0), |old| remove_slices(beside, &old, write).map(|()| 0));
-        }
-        (BodySlices::Save { at, form }, Some(value)) => (value, at, form),
-        _ => return Ok(0),
+    let Some(value) = value.filter(|v| v.first() != Some(&ERASED)) else {
+        let old = vectors
+            .get(key.0.as_slice())?
+            .and_then(|old| sliced(old.value()));
+        return old.map_or(Ok(0), |old| remove_slices(beside, &old, write).map(|()| 0));
     };
-    let section = &value[at..];
+    // Only a row body past BESIDE_FROM goes to slices. Keep the header in place.
+    let Some((form @ (PLAIN | PACKED), Head::Row(..), section)) = split_head(value) else {
+        return Ok(0);
+    };
+    if section.len() <= record::BESIDE_FROM {
+        return Ok(0);
+    }
+    let at = value.len() - section.len();
     let place = save_slices(beside, free, section, write)?;
     let bytes = section.len() as u64;
     value.truncate(at);
@@ -371,33 +414,6 @@ pub(super) fn write_or_remove_body_slices(
     let held = value.capacity();
     value.shrink_to_fit();
     Ok((held - value.capacity()) as u64)
-}
-
-/// What `write_or_remove_body_slices` does for a record staged under a saved event's key.
-enum BodySlices {
-    /// The event is removed or erased: the old body's slices, if any, go.
-    RemoveOld,
-    /// The record stays as it is.
-    KeepInline,
-    /// A row body past `BESIDE_FROM` bytes, from byte `at`, goes to slices.
-    Save { at: usize, form: u8 },
-}
-
-fn body_slice_action(value: Option<&Vec<u8>>) -> BodySlices {
-    let Some(value) = value.filter(|value| value.first() != Some(&ERASED)) else {
-        return BodySlices::RemoveOld;
-    };
-    match split_head(value) {
-        Some(SplitHead {
-            form: form @ (PLAIN | PACKED),
-            head: Head::Row { .. },
-            body,
-        }) if body.len() > record::BESIDE_FROM => BodySlices::Save {
-            at: value.len() - body.len(),
-            form,
-        },
-        _ => BodySlices::KeepInline,
-    }
 }
 
 // A routed row: the routes that selected it and how its values are read for its event.
@@ -413,6 +429,14 @@ pub(crate) struct EventRoute<'a> {
     pub(crate) route: &'a str,
 }
 
+/// The values of the columns that govern access to a row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Access<'a> {
+    pub context: Option<ContextId>,
+    pub label: Option<&'a str>,
+    pub grant: Option<Uuid>,
+}
+
 /// A row the commit changed, and its table's columns with the value an older row reads for each.
 pub(crate) struct ChangedRow<'a> {
     pub(crate) table: TableId,
@@ -421,6 +445,18 @@ pub(crate) struct ChangedRow<'a> {
     pub(crate) operation: RowOperation,
     pub(crate) columns: &'a [ColumnDef],
     pub(crate) missing: &'a [Value],
+    pub(crate) access: Access<'a>,
+    pub(crate) access_before: Option<Access<'a>>,
+    pub(crate) event_excluded: &'a [usize],
+}
+
+/// The key and access values of an erased row.
+pub(crate) struct PurgedRow<'a> {
+    pub table: TableId,
+    pub table_name: &'a str,
+    pub key: &'a Key,
+    pub primary_key: &'a [(&'a str, Value)],
+    pub access: Access<'a>,
 }
 
 /// Where a changed row's values are: staged in the change set, or stored, as the commit leaves
@@ -428,6 +464,21 @@ pub(crate) struct ChangedRow<'a> {
 enum RowSource<'s> {
     Staged(&'s [Value], &'s [(usize, Beside)]),
     Stored(super::Row, bool),
+}
+
+impl RowSource<'_> {
+    fn beside(&self, column: usize) -> Option<&Beside> {
+        match self {
+            Self::Staged(_, left) => left
+                .iter()
+                .find(|(at, _)| *at == column)
+                .map(|(_, place)| place),
+            Self::Stored(stored, _) => match stored.cells.get(column) {
+                Some(Cell::Beside(place)) => Some(place),
+                _ => None,
+            },
+        }
+    }
 }
 
 impl ChangeSet {
@@ -459,27 +510,25 @@ impl ChangeSet {
         column: usize,
         lease: &mut Lease,
     ) -> Result<Cow<'s, Value>> {
-        let missing = || {
-            row.missing
-                .get(column)
-                .map_or(Cow::Owned(Value::Null), Cow::Borrowed)
-        };
-        match source {
-            RowSource::Staged(values, left) => {
-                match left.iter().find(|(slot, _)| *slot == column) {
-                    Some((_, beside)) => self.base.load(beside, lease).map(Cow::Owned),
-                    None => Ok(values.get(column).map_or_else(missing, Cow::Borrowed)),
-                }
-            }
-            RowSource::Stored(stored, removed) => match stored.cells.get(column) {
-                Some(Cell::Here(value)) => Ok(Cow::Borrowed(value)),
-                Some(Cell::Beside(beside)) => {
-                    let view = if *removed { self.first() } else { &self.base };
-                    view.load(beside, lease).map(Cow::Owned)
-                }
-                None => Ok(missing()),
-            },
+        if let Some(place) = source.beside(column) {
+            let view = match source {
+                RowSource::Stored(_, true) => self.first(),
+                _ => &self.base,
+            };
+            return view.load(place, lease).map(Cow::Owned);
         }
+        let value = match source {
+            RowSource::Staged(values, _) => values.get(column),
+            RowSource::Stored(stored, _) => match stored.cells.get(column) {
+                Some(Cell::Here(value)) => Some(value),
+                _ => None,
+            },
+        };
+        Ok(Cow::Borrowed(
+            value
+                .or_else(|| row.missing.get(column))
+                .unwrap_or(&Value::Null),
+        ))
     }
 
     /// One value of a changed row. A large value is loaded, charged to `lease`.
@@ -491,30 +540,30 @@ impl ChangeSet {
     ) -> Result<Cow<'_, Value>> {
         let mut cover = lease.peak_lease();
         let source = self.row_source(row, &mut cover)?;
-        if let RowSource::Staged(values, left) = &source
-            && !left.iter().any(|(slot, _)| *slot == column)
+        if let RowSource::Staged(values, _) = &source
+            && source.beside(column).is_none()
             && let Some(value) = values.get(column)
         {
             return Ok(Cow::Borrowed(value));
         }
         // A large value is charged as it is loaded, a stored one as it is copied out.
-        let before = lease.bytes();
         let value = self.source_value(&source, row, column, lease)?;
-        let loaded = lease.bytes() > before;
-        let value = value.into_owned();
-        if !loaded {
-            lease.grow(heap_bytes(&value))?;
+        if let Cow::Borrowed(value) = value {
+            lease.grow(heap_bytes(value))?;
         }
-        Ok(Cow::Owned(value))
+        Ok(Cow::Owned(value.into_owned()))
     }
 
-    /// Saves the row as the commit's next event. It reads the row itself, one large value at a
-    /// time, so the row is never held twice.
+    /// Saves the row as the commit's next event, reading one large value at a time so the row
+    /// is never held twice. The key and other required columns are in `always`. Exclusions
+    /// take precedence, and the names of all omitted columns follow the saved values.
     pub(crate) fn put_row_event(
         &mut self,
         commit: Commit<'_>,
         row: &ChangedRow<'_>,
         routes: &[EventRoute<'_>],
+        always: &[usize],
+        inline: Ceiling,
     ) -> Result<EventId> {
         let id = self.next_event(commit)?;
         let mut held = self.reserved.split(0);
@@ -522,27 +571,63 @@ impl ChangeSet {
         let mut cover = self.reserved.peak_lease();
         let (record, head) = {
             let source = self.row_source(row, &mut cover)?;
-            let mut each = |out: &mut dyn io::Write| -> Result<()> {
-                put(out, &checked_len(row.columns.len())?);
-                for column in row.columns {
-                    put_text(out, &column.name)?;
+            let header = (row.table, row.table_name, row.key);
+            let access = (row.access, row.access_before);
+            let kind = row.operation.saved_event_type();
+            let mut head = record::Length(0);
+            put_row_head(&mut head, kind, header, access, routes)?;
+            let mut body = record::Length(8); // The counts of the carried and omitted columns.
+            held.grow(row.columns.len() as u64)?;
+            let mut carried = vec![false; row.columns.len()];
+            for (at, column) in row.columns.iter().enumerate() {
+                put_text(&mut body, &column.name)?;
+                if row.event_excluded.contains(&at) {
+                    continue;
                 }
-                for at in 0..row.columns.len() {
-                    let value = self.source_value(&source, row, at, &mut loaded)?;
-                    record::put_value(&mut Writer(&mut *out), &value);
-                    drop(value);
-                    loaded.shrink(loaded.bytes());
+                let limit = match column.column_type {
+                    _ if always.contains(&at) => None,
+                    ColumnType::Vector(_) => continue,
+                    ColumnType::Text | ColumnType::Json => inline.bytes(),
+                    _ => None,
+                };
+                // Even compressed, the stored value is already too large. Leave it unread.
+                if let Some(limit) = limit
+                    && source.beside(at).is_some_and(|p| p.bytes > limit)
+                {
+                    continue;
+                }
+                let value = self.source_value(&source, row, at, &mut loaded)?;
+                let len = record::value_len(&value);
+                if limit.is_none_or(|max| len as u64 <= max) {
+                    carried[at] = true;
+                    body.0 += len;
+                }
+                drop(value);
+                loaded.shrink(loaded.bytes());
+            }
+            held.grow((head.0 + body.0) as u64)?;
+            let mut record = Vec::with_capacity(head.0 + body.0);
+            put_row_head(&mut record, kind, header, access, routes)?;
+            let names = |out: &mut Vec<u8>, saved| -> Result<()> {
+                let selected = row
+                    .columns
+                    .iter()
+                    .zip(&carried)
+                    .filter(|(_, keep)| **keep == saved);
+                put(out, &checked_len(selected.clone().count())?);
+                for (column, _) in selected {
+                    put_text(out, &column.name)?;
                 }
                 Ok(())
             };
-            let mut head = record::Length(0);
-            put_row_head(&mut head, row, routes)?;
-            let mut body = record::Length(0);
-            each(&mut body)?;
-            held.grow((head.0 + body.0) as u64)?;
-            let mut record = Vec::with_capacity(head.0 + body.0);
-            put_row_head(&mut record, row, routes)?;
-            each(&mut record)?;
+            names(&mut record, true)?;
+            for (at, _) in carried.iter().enumerate().filter(|(_, keep)| **keep) {
+                let value = self.source_value(&source, row, at, &mut loaded)?;
+                record::put_value(&mut record, &value);
+                drop(value);
+                loaded.shrink(loaded.bytes());
+            }
+            names(&mut record, false)?;
             (record, head.0)
         };
         let len = record.len();
@@ -552,30 +637,76 @@ impl ChangeSet {
         let encoded = pack_body(record, head, &mut self.reserved);
         self.stage_event(id, encoded, charge)
     }
-}
 
-/// A writer of `io::Write` for the value encoder, which takes a sized one.
-struct Writer<'w>(&'w mut dyn io::Write);
-impl io::Write for Writer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(bytes)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+    /// Saves the erased row's primary key and the routes selected for it.
+    pub(crate) fn put_purge_event(
+        &mut self,
+        commit: Commit<'_>,
+        row: &PurgedRow<'_>,
+        routes: &[EventRoute<'_>],
+    ) -> Result<EventId> {
+        let id = self.next_event(commit)?;
+        let header = (row.table, row.table_name, row.key);
+        let access = (row.access, None);
+        let mut head = record::Length(0);
+        put_row_head(&mut head, EventType::RowPurge, header, access, routes)?;
+        let mut body = record::Length(4);
+        let count = checked_len(row.primary_key.len())?;
+        for (name, value) in row.primary_key {
+            put_text(&mut body, name)?;
+            record::put_value(&mut body, value);
+        }
+        let len = head.0 + body.0;
+        let charge = self.counted(&key(id), len as u64)?;
+        let mut record = Vec::with_capacity(len);
+        put_row_head(&mut record, EventType::RowPurge, header, access, routes)?;
+        put(&mut record, &count);
+        for (name, _) in row.primary_key {
+            put_text(&mut record, name)?;
+        }
+        for (_, value) in row.primary_key {
+            record::put_value(&mut record, value);
+        }
+        let encoded = pack_body(record, head.0, &mut self.reserved);
+        self.stage_event(id, encoded, charge)
     }
 }
 
 fn put_row_head(
-    out: &mut dyn io::Write,
-    row: &ChangedRow<'_>,
+    out: &mut impl io::Write,
+    kind: EventType,
+    (table, table_name, key): (TableId, &str, &Key),
+    (access, before): (Access<'_>, Option<Access<'_>>),
     routes: &[EventRoute<'_>],
 ) -> Result<()> {
-    put(out, &[PLAIN, row.operation.saved_event_type().code()]);
-    put(out, &row.table.0.to_le_bytes());
-    put_text(out, row.table_name)?;
-    put(out, &checked_len(row.key.as_bytes().len())?);
-    put(out, row.key.as_bytes());
+    put(out, &[PLAIN, kind.code()]);
+    put(out, &table.0.to_le_bytes());
+    put_text(out, table_name)?;
+    put(out, &checked_len(key.as_bytes().len())?);
+    put(out, key.as_bytes());
+    put_access(out, access, u8::from(before.is_some()) << 3)?;
+    if let Some(before) = before {
+        put_access(out, before, 0)?;
+    }
     put_routes(out, routes)
+}
+
+fn put_access(out: &mut impl io::Write, access: Access<'_>, flags: u8) -> Result<()> {
+    let flags = flags
+        | u8::from(access.context.is_some())
+        | (u8::from(access.label.is_some()) << 1)
+        | (u8::from(access.grant.is_some()) << 2);
+    put(out, &[flags]);
+    if let Some(context) = access.context {
+        put(out, context.0.as_bytes());
+    }
+    if let Some(label) = access.label {
+        put_text(out, label)?;
+    }
+    if let Some(grant) = access.grant {
+        put(out, grant.as_bytes());
+    }
+    Ok(())
 }
 
 /// The routes of a row or tick: their count, then each sink, event type and route name.
@@ -643,8 +774,16 @@ pub(super) fn delete_old_events_and_update_log_metadata(
     // The oldest event moves when old events go, or when the log was empty before this part.
     let oldest_moves = retained == 0 || deleting.is_some();
     let mut past_deleted = None;
-    if let Some(DeletingOldEvents { first, last, bytes }) = deleting {
+    if let Some(DeletingOldEvents {
+        first,
+        last,
+        bytes,
+        kept,
+        ..
+    }) = deleting
+    {
         let (from, to) = (key(first), key(last));
+        let stays = |key: &[u8]| event_id(key).is_some_and(|id| kept.binary_search(&id).is_ok());
         // A deleted row's body kept in slices goes with it, found one at a time so that no
         // read of the log is open while its slices are removed.
         let mut after = Included(from.0.clone());
@@ -653,7 +792,9 @@ pub(super) fn delete_old_events_and_update_log_metadata(
             let mut found = None;
             for entry in vectors.range(range)? {
                 let (key, value) = entry?;
-                if let Some(body) = sliced(value.value()) {
+                if !stays(key.value())
+                    && let Some(body) = sliced(value.value())
+                {
                     found = Some((key.value().to_vec(), body));
                     break;
                 }
@@ -664,7 +805,7 @@ pub(super) fn delete_old_events_and_update_log_metadata(
             remove_slices(beside, &body, write)?;
             after = Excluded(key);
         }
-        vectors.retain_in(from.0.as_slice()..=to.0.as_slice(), |_, _| false)?;
+        vectors.retain_in(from.0.as_slice()..=to.0.as_slice(), |key, _| stays(key))?;
         retained = retained.checked_sub(bytes).ok_or_else(|| {
             redb::Error::Corrupted("saved events deleted past their count of bytes".to_owned())
         })?;
@@ -689,246 +830,6 @@ fn first_saved(vectors: &redb::Table<&[u8], &[u8]>) -> Stored<Option<EventId>> {
     };
     let damaged = || redb::Error::Corrupted("an invalid event key".to_owned());
     Ok(Some(event_id(first.0.value()).ok_or_else(damaged)?))
-}
-
-// Read: the log's oldest event and bill, the walks over it, and a record read in place.
-
-impl View {
-    /// The bytes of the saved events kept, each key and value as `EVENT_BYTES` counts them.
-    pub(crate) fn saved_event_bytes(&self) -> Result<u64> {
-        self.number(EVENT_BYTES)
-    }
-
-    /// Where the log begins, as the oldest-event mark says: the oldest saved event kept, or,
-    /// when none is kept, the place just past the last one deleted.
-    pub(crate) fn oldest_event_mark(&self) -> Result<EventId> {
-        let commit = TxId(self.number(OLDEST_EVENT_COMMIT)?);
-        let index = u32::try_from(self.number(OLDEST_EVENT_INDEX)?);
-        let index = index.map_err(|_| self.damaged("an invalid oldest-event mark"))?;
-        Ok(EventId::new(commit, index))
-    }
-
-    /// The newest saved event, `None` when none is kept.
-    pub(crate) fn newest_saved_event(&self) -> Result<Option<EventId>> {
-        let range = [EVENT].as_slice()..[EVENT + 1].as_slice();
-        let Some(newest) = self.told(self.tables.vectors.range(range))?.next_back() else {
-            return Ok(None);
-        };
-        let (newest, _) = self.told(newest)?;
-        let id = event_id(newest.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
-        Ok(Some(id))
-    }
-
-    /// Counts one delivery for each route to `sink` of the saved events from `from` on, `from`
-    /// included.
-    pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<u64> {
-        let mut deliveries = 0;
-        self.events_oldest_first((Included(from), Unbounded), &mut |_, bytes| {
-            deliveries += self.count_routes_to(bytes, sink, None)?;
-            Ok(true)
-        })?;
-        Ok(deliveries)
-    }
-
-    /// Reads the stored record `bytes` of a saved event. A record that does not read is damage.
-    pub(crate) fn read_event<'a>(&self, bytes: &'a [u8]) -> Result<StoredEvent<'a>> {
-        read_event(bytes).ok_or_else(|| self.damaged("an invalid event record"))
-    }
-
-    /// Lends `each` the stored record of event `id`, and answers whether the store keeps one.
-    pub(crate) fn with_event(
-        &self,
-        id: EventId,
-        each: impl FnOnce(&[u8]) -> Result<()>,
-    ) -> Result<bool> {
-        let found = self.told(self.tables.vectors.get(key(id).0.as_slice()))?;
-        let Some(found) = found else {
-            return Ok(false);
-        };
-        if id.index() == u32::MAX {
-            return Err(self.damaged("an invalid event key"));
-        }
-        each(found.value())?;
-        Ok(true)
-    }
-
-    /// Routes from a saved row or tick to this sink. Erased events have none.
-    pub(crate) fn routes_to_sink<'a, 's>(
-        &self,
-        bytes: &'a [u8],
-        sink: &'s str,
-    ) -> Result<impl Iterator<Item = EventRoute<'a>> + use<'a, 's>> {
-        Ok(self.read_event(bytes)?.routes_to(sink))
-    }
-
-    /// How many routes of the stored event `bytes` lead to `sink`, by `route` when one is named.
-    pub(crate) fn count_routes_to(
-        &self,
-        bytes: &[u8],
-        sink: &str,
-        route: Option<&str>,
-    ) -> Result<u64> {
-        let routes = self.routes_to_sink(bytes, sink)?;
-        Ok(routes
-            .filter(|r| route.is_none_or(|route| r.route == route))
-            .count() as u64)
-    }
-
-    /// Hands `each` the saved events from `from` on, oldest first, until `each` answers false
-    /// or the walk passes `to`. The bytes are lent from the page cache.
-    pub(crate) fn events_oldest_first(
-        &self,
-        (from, to): (Bound<EventId>, Bound<EventId>),
-        each: &mut dyn FnMut(EventId, &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        let bounds = KeyBounds::new(from, to);
-        self.runtime_records(bounds.range(), &mut |key, value| {
-            let id = event_id(key).ok_or_else(|| self.damaged("an invalid event key"))?;
-            each(id, value)
-        })
-    }
-
-    /// Hands `each` the saved events older than `below`, newest first, until `each` answers
-    /// false. Each comes with its commit layer, read from its commit's summary. The bytes are
-    /// lent from the page cache; the principal's name is copied once for each commit, charged
-    /// to `lease`.
-    pub(crate) fn events_newest_first(
-        &self,
-        below: Option<EventId>,
-        lease: &mut Lease,
-        each: &mut dyn FnMut(Saved<'_>) -> Result<bool>,
-    ) -> Result<()> {
-        let bounds = KeyBounds::new(Unbounded, below.map_or(Unbounded, Excluded));
-        let range = bounds.range();
-        let mut layer = CommitLayer::default();
-        for stored in self.told(self.tables.vectors.range(range))?.rev() {
-            let (key, value) = self.told(stored)?;
-            let id = event_id(key.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
-            // An erased event is passed over: it keeps its id and nothing to show.
-            let record = match self.read_event(value.value())? {
-                StoredEvent::Kept(record) => record,
-                StoredEvent::Erased => continue,
-            };
-            if layer.id != Some(id.commit()) {
-                match record.commit_layer() {
-                    Some((at, principal)) => layer.keep(id.commit(), at, principal, lease)?,
-                    None => self.load_commit_layer(id.commit(), &mut layer, lease)?,
-                }
-            }
-            let commit = layer.commit(id.commit());
-            if !each(Saved { id, commit, record })? {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads the commit layer of commit `id` from its summary, the last of its saved events.
-    /// A walk does this when it starts inside a commit, after its summary.
-    fn load_commit_layer(
-        &self,
-        id: TxId,
-        layer: &mut CommitLayer,
-        lease: &mut Lease,
-    ) -> Result<()> {
-        let (first, last) = (key(EventId::new(id, 0)), key(EventId::new(id, u32::MAX)));
-        let range = first.0.as_slice()..=last.0.as_slice();
-        let summary = self.told(self.tables.vectors.range(range))?.next_back();
-        let missing = || self.damaged("a saved commit does not end in its summary");
-        let (key, value) = self.told(summary.ok_or_else(missing)?)?;
-        let summary = match (event_id(key.value()), read_event(value.value())) {
-            (Some(_), Some(StoredEvent::Kept(record))) => record.commit_layer(),
-            _ => None,
-        };
-        let (at, principal) = summary.ok_or_else(missing)?;
-        layer.keep(id, at, principal, lease)
-    }
-}
-
-/// The stored keys that bound the saved events from one id to another.
-struct KeyBounds {
-    from: Bound<Vec<u8>>,
-    to: Bound<Vec<u8>>,
-}
-
-impl KeyBounds {
-    fn new(from: Bound<EventId>, to: Bound<EventId>) -> Self {
-        let edge = |bound: Bound<EventId>, open| match bound {
-            Included(id) => Included(key(id).0),
-            Excluded(id) => Excluded(key(id).0),
-            Unbounded => open,
-        };
-        Self {
-            from: edge(from, Included(vec![EVENT])),
-            to: edge(to, Excluded(vec![EVENT + 1])),
-        }
-    }
-
-    fn range(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
-        let from = self.from.as_ref().map(Vec::as_slice);
-        (from, self.to.as_ref().map(Vec::as_slice))
-    }
-}
-
-/// One saved event as a newest-first walk hands it on: its id, its commit layer and its
-/// record, all lent for the one call.
-pub(crate) struct Saved<'a> {
-    pub(crate) id: EventId,
-    pub(crate) commit: Commit<'a>,
-    pub(crate) record: EventRecord<'a>,
-}
-
-/// The commit layer a newest-first walk reads under. A commit's summary is the first of its
-/// events the walk meets, so the layer is read from it and lent to each older event of the
-/// commit. The principal's texts are copied into one buffer the walk reuses, and the principal
-/// is kept as where each text starts and ends in it.
-struct CommitLayer {
-    id: Option<TxId>,
-    at: i64,
-    principal: Principal<(usize, usize)>,
-    texts: String,
-}
-
-impl Default for CommitLayer {
-    fn default() -> Self {
-        Self {
-            id: None,
-            at: 0,
-            principal: Principal::HOST,
-            texts: String::new(),
-        }
-    }
-}
-
-impl CommitLayer {
-    /// Keeps the layer of commit `id`, its principal's texts charged to `lease` when the buffer
-    /// grows for them.
-    fn keep(
-        &mut self,
-        id: TxId,
-        at: i64,
-        principal: PrincipalRef<'_>,
-        lease: &mut Lease,
-    ) -> Result<()> {
-        // The bytes of its texts, counted before the buffer grows for them.
-        let mut len = 0;
-        principal.map(|text| len += text.len());
-        lease.grow(len.saturating_sub(self.texts.capacity()) as u64)?;
-        self.texts.clear();
-        self.texts.reserve_exact(len);
-        let texts = &mut self.texts;
-        self.principal = principal.map(|text| {
-            texts.push_str(text);
-            (texts.len() - text.len(), texts.len())
-        });
-        (self.id, self.at) = (Some(id), at);
-        Ok(())
-    }
-
-    fn commit(&self, id: TxId) -> Commit<'_> {
-        let principal = self.principal.map(|(start, end)| &self.texts[start..end]);
-        Commit::new(id, self.at, principal)
-    }
 }
 
 /// What is stored under an event's id.
@@ -968,6 +869,8 @@ pub(crate) struct RowHeader<'a> {
     pub(crate) table: TableId,
     pub(crate) table_name: &'a str,
     pub(crate) key: &'a [u8],
+    pub(crate) access: Access<'a>,
+    pub(crate) access_before: Option<Access<'a>>,
     routes: &'a [u8],
 }
 
@@ -1020,33 +923,19 @@ impl EventScratch {
 
 #[derive(Clone, Copy)]
 enum Head<'a> {
-    Commit {
-        at: i64,
-        principal: PrincipalRef<'a>,
-    },
-    Setting {
-        name: &'a str,
-    },
-    Schema {
-        op: SchemaOp,
-        object: SchemaObject,
-        name: &'a str,
-    },
-    Row {
-        operation: RowOperation,
-        header: RowHeader<'a>,
-    },
-    Tick {
-        schedule: &'a str,
-        routes: &'a [u8],
-    },
+    Commit(i64, PrincipalRef<'a>, Option<CommitCause>),
+    Setting(&'a str),
+    Schema(SchemaOp, SchemaObject, &'a str),
+    AccessDenied(&'a str),
+    Row(EventType, RowHeader<'a>),
+    Tick { schedule: &'a str, routes: &'a [u8] },
 }
 
 #[derive(Clone, Copy)]
 enum Body<'a> {
     Plain(&'a [u8]),
     Packed {
-        len: u64,
+        len: u32,
         block: &'a [u8],
     },
     /// In slices: what the body would be in place, packed or not, its bytes and first place.
@@ -1064,31 +953,22 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
     if bytes == [ERASED] {
         return Some(StoredEvent::Erased);
     }
-    let SplitHead {
-        form,
-        head,
-        body: mut rest,
-    } = split_head(bytes)?;
+    let (form, head, mut rest) = split_head(bytes)?;
     let body = match form {
-        _ if matches!(head, Head::Tick { .. }) => {
-            return (form == PLAIN && rest.is_empty()).then_some(StoredEvent::Kept(EventRecord {
-                head,
-                body: Body::Plain(rest),
-            }));
+        _ if matches!(head, Head::Tick { .. }) && (form != PLAIN || !rest.is_empty()) => {
+            return None;
         }
         PLAIN => Body::Plain(rest),
         PACKED => Body::Packed {
-            len: u64::from(u32::from_le_bytes(*take(&mut rest)?)),
+            len: u32::from_le_bytes(*take(&mut rest)?),
             block: rest,
         },
-        SLICED | SLICED_PACKED if matches!(head, Head::Row { .. }) => {
+        SLICED | SLICED_PACKED if matches!(head, Head::Row(..)) => {
             let kept = sliced(bytes).filter(|_| rest.len() as u64 == SLICED_BODY)?;
-            let (bytes, place) = (kept.bytes, kept.place);
-            let packed = form == SLICED_PACKED;
             Body::Sliced {
-                bytes,
-                place,
-                packed,
+                bytes: kept.bytes,
+                place: kept.place,
+                packed: form == SLICED_PACKED,
             }
         }
         _ => return None,
@@ -1097,55 +977,90 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
 }
 
 /// A record read as far as its body: its form, its header, and the bytes after the header.
-struct SplitHead<'a> {
-    form: u8,
-    head: Head<'a>,
-    body: &'a [u8],
-}
-
-fn split_head(bytes: &[u8]) -> Option<SplitHead<'_>> {
-    let mut rest = bytes;
+fn split_head(mut rest: &[u8]) -> Option<(u8, Head<'_>, &[u8])> {
     let [form, code] = *take::<2>(&mut rest)?;
     let head = match EventType::from_code(code)? {
-        EventType::Commit => Head::Commit {
-            at: i64::from_le_bytes(*take(&mut rest)?),
-            principal: take_principal(&mut rest)?,
-        },
-        EventType::SettingSet => Head::Setting {
-            name: take_text(&mut rest)?,
-        },
+        EventType::Commit => {
+            let at = i64::from_le_bytes(*take(&mut rest)?);
+            let cause = match *take::<1>(&mut rest)? {
+                [0] => None,
+                [1] => {
+                    let commit = TxId(u64::from_le_bytes(*take(&mut rest)?));
+                    let index = u32::from_le_bytes(*take(&mut rest)?);
+                    let depth = u32::from_le_bytes(*take(&mut rest)?);
+                    if index == u32::MAX || depth == 0 {
+                        return None;
+                    }
+                    Some(CommitCause {
+                        event_id: EventId::new(commit, index),
+                        depth,
+                    })
+                }
+                _ => return None,
+            };
+            Head::Commit(at, take_principal(&mut rest)?, cause)
+        }
+        EventType::SettingSet => Head::Setting(take_text(&mut rest)?),
         schema @ (EventType::SchemaCreate | EventType::SchemaAlter | EventType::SchemaDrop) => {
             let [object] = *take(&mut rest)?;
-            Head::Schema {
-                op: SchemaOp::of(schema)?,
-                object: SchemaObject::from_code(object)?,
-                name: take_text(&mut rest)?,
-            }
+            Head::Schema(
+                SchemaOp::of(schema)?,
+                SchemaObject::from_code(object)?,
+                take_text(&mut rest)?,
+            )
         }
-        row_type @ (EventType::RowInsert | EventType::RowUpdate | EventType::RowDelete) => {
+        EventType::AccessDenied => Head::AccessDenied(take_text(&mut rest)?),
+        kind @ (EventType::RowInsert
+        | EventType::RowUpdate
+        | EventType::RowDelete
+        | EventType::RowPurge) => {
             let table = TableId(u32::from_le_bytes(*take(&mut rest)?));
             let table_name = take_text(&mut rest)?;
             let key = take_bytes(&mut rest)?;
+            let [flags] = *take(&mut rest)?;
+            let access = take_access(flags & !8, &mut rest)?;
+            let access_before = match (flags & 8 != 0, kind) {
+                (false, _) => None,
+                (true, EventType::RowUpdate) => {
+                    let [before] = *take(&mut rest)?;
+                    Some(take_access(before, &mut rest)?)
+                }
+                (true, _) => return None,
+            };
             let routes = take_routes(&mut rest)?;
             let header = RowHeader {
                 table,
                 table_name,
                 key,
+                access,
+                access_before,
                 routes,
             };
-            let operation = RowOperation::from_event_type(row_type)?;
-            Head::Row { operation, header }
+            Head::Row(kind, header)
         }
         EventType::ScheduleDue => Head::Tick {
             schedule: take_text(&mut rest)?,
             routes: take_routes(&mut rest)?,
         },
     };
-    Some(SplitHead {
-        form,
-        head,
-        body: rest,
-    })
+    Some((form, head, rest))
+}
+
+fn take_access<'a>(flags: u8, bytes: &mut &'a [u8]) -> Option<Access<'a>> {
+    if flags & !7 != 0 {
+        return None;
+    }
+    let mut access = Access::default();
+    if flags & 1 != 0 {
+        access.context = Some(ContextId(Uuid::from_bytes(*take(bytes)?)));
+    }
+    if flags & 2 != 0 {
+        access.label = Some(take_text(bytes)?);
+    }
+    if flags & 4 != 0 {
+        access.grant = Some(Uuid::from_bytes(*take(bytes)?));
+    }
+    Some(access)
 }
 
 fn take_principal<'a>(bytes: &mut &'a [u8]) -> Option<PrincipalRef<'a>> {
@@ -1175,10 +1090,11 @@ fn take_subject<'a>(tag: u8, bytes: &mut &'a [u8]) -> Option<Subject<&'a str>> {
 impl<'a> EventRecord<'a> {
     pub(crate) fn event_type(&self) -> EventType {
         match self.head {
-            Head::Commit { .. } => EventType::Commit,
-            Head::Setting { .. } => EventType::SettingSet,
-            Head::Schema { op, .. } => op.event_type(),
-            Head::Row { operation, .. } => operation.saved_event_type(),
+            Head::Commit(..) => EventType::Commit,
+            Head::Setting(_) => EventType::SettingSet,
+            Head::Schema(op, ..) => op.event_type(),
+            Head::Row(kind, _) => kind,
+            Head::AccessDenied(_) => EventType::AccessDenied,
             Head::Tick { .. } => EventType::ScheduleDue,
         }
     }
@@ -1187,7 +1103,7 @@ impl<'a> EventRecord<'a> {
     /// Reading the routes opens no body.
     pub(crate) fn routes(&self) -> impl Iterator<Item = EventRoute<'a>> + use<'a> {
         let routes = match self.head {
-            Head::Row { header, .. } => header.routes,
+            Head::Row(_, header) => header.routes,
             Head::Tick { routes, .. } => routes,
             _ => &[],
         };
@@ -1205,27 +1121,26 @@ impl<'a> EventRecord<'a> {
     /// The object, table or schedule named by the event. Summaries have no subject.
     pub(crate) fn subject(&self) -> Option<&'a str> {
         match self.head {
-            Head::Commit { .. } => None,
-            Head::Setting { name } | Head::Schema { name, .. } => Some(name),
+            Head::Commit(..) => None,
+            Head::Setting(name) | Head::Schema(.., name) => Some(name),
             Head::Tick { schedule, .. } => Some(schedule),
-            Head::Row { header, .. } => Some(header.table_name),
+            Head::AccessDenied(target) => Some(target),
+            Head::Row(_, header) => Some(header.table_name),
         }
     }
 
     /// The commit layer a summary carries; `None` for every other event.
-    pub(super) fn commit_layer(&self) -> Option<(i64, PrincipalRef<'a>)> {
+    pub(super) fn commit_layer(&self) -> Option<(i64, PrincipalRef<'a>, Option<CommitCause>)> {
         match self.head {
-            Head::Commit { at, principal } => Some((at, principal)),
-            Head::Setting { .. } | Head::Schema { .. } | Head::Row { .. } | Head::Tick { .. } => {
-                None
-            }
+            Head::Commit(at, principal, cause) => Some((at, principal, cause)),
+            _ => None,
         }
     }
 
     /// `None` for an event that is not of a row. Does not read the body.
     pub(crate) fn row_header(&self) -> Option<RowHeader<'a>> {
         match self.head {
-            Head::Row { header, .. } => Some(header),
+            Head::Row(_, header) => Some(header),
             _ => None,
         }
     }
@@ -1243,7 +1158,7 @@ impl<'a> EventRecord<'a> {
         };
         let plain = match self.body {
             Body::Plain(body) => return Ok(Some(body)),
-            Body::Packed { len, block } => unpack(block, len, lease)?,
+            Body::Packed { len, block } => unpack(block, u64::from(len), lease)?,
             Body::Sliced {
                 bytes,
                 place,
@@ -1270,32 +1185,38 @@ impl<'a> EventRecord<'a> {
 
     /// The values of the row's columns that `wanted` keeps, by column name, read once into the
     /// map the caller is handed. The map's entries and names are charged to `lease` before it
-    /// is filled, and each value as it is read. A column left out is stepped over undecoded.
+    /// is filled, and each value as it is read. An unwanted value is stepped over undecoded.
+    /// Also returns the names of columns left out when the event was saved.
     pub(crate) fn row_values(
         &self,
         view: &View,
         lease: &mut Lease,
         wanted: impl Fn(&str) -> bool,
-    ) -> Result<BTreeMap<String, Value>> {
+    ) -> Result<(BTreeMap<String, Value>, Vec<String>)> {
         let damaged = || view.damaged("an invalid row event");
         // A separate lease covers the temporary body buffer, so its charge ends here. The
         // caller's lease still covers the returned map.
         let (mut buffer, mut body_lease) = (Vec::new(), lease.split(0));
-        let body = self
+        let mut body = self
             .plain_body(view, &mut buffer, &mut body_lease)?
             .ok_or_else(damaged)?;
-        let row_body = split_row_body(body).ok_or_else(damaged)?;
-        let kept = row_body.names.iter().filter(|name| wanted(name));
-        let (count, name_bytes) = kept.fold((0, 0), |(count, bytes), name| {
-            (count + 1, bytes + name.len())
-        });
+        let names = take_names(&mut body).ok_or_else(damaged)?;
+        let kept = names.iter().filter(|name| wanted(name));
         let entry = crate::memory::node::<(String, Value)>();
-        lease.grow(count * entry + name_bytes as u64)?;
+        lease.grow(kept.map(|name| entry + name.len() as u64).sum())?;
         let mut row = BTreeMap::new();
-        let sound = read_row_values(row_body, lease, &wanted, |name, value| {
+        let purge = self.event_type() == EventType::RowPurge;
+        let omitted = read_row_values((names, body), lease, purge, &wanted, |name, value| {
             row.insert(name.to_owned(), value);
-        })?;
-        sound.then_some(row).ok_or_else(damaged)
+        })?
+        .ok_or_else(damaged)?;
+        let bytes = omitted
+            .iter()
+            .map(|name| (size_of::<String>() + name.len()) as u64);
+        lease.grow(bytes.sum())?;
+        let mut names = Vec::with_capacity(omitted.len());
+        names.extend(omitted.iter().map(str::to_owned));
+        Ok((row, names))
     }
 
     /// The event's change, which borrows from `scratch` what had to be unpacked or decoded.
@@ -1307,96 +1228,111 @@ impl<'a> EventRecord<'a> {
         let EventScratch { body, values, held } = scratch;
         held.shrink(held.bytes());
         (*body, *values) = (Vec::new(), Vec::new());
-        let Some(body) = self.plain_body(view, body, held)? else {
+        let Some(mut body) = self.plain_body(view, body, held)? else {
             return Ok(None);
         };
-        let Head::Row { operation, header } = self.head else {
+        let Head::Row(kind, header) = self.head else {
             return Ok(read_change(self.head, body));
         };
-        let Some(row_body) = split_row_body(body) else {
+        let Some(names) = take_names(&mut body) else {
             return Ok(None);
         };
-        let names = row_body.names;
         held.grow(names.len() as u64 * size_of::<Value>() as u64)?;
         *values = Vec::with_capacity(names.len());
-        if !read_row_values(row_body, held, &|_| true, |_, value| values.push(value))? {
+        let purge = kind == EventType::RowPurge;
+        let Some(omitted) = read_row_values((names, body), held, purge, &|_| true, |_, value| {
+            values.push(value)
+        })?
+        else {
             return Ok(None);
-        }
-        let Some(row) = RowImage::new(names, values) else {
+        };
+        let Some(row) = RowImage::new(names, values, omitted) else {
             return Ok(None);
         };
         let table = header.table_name;
-        Ok(Some(match operation {
-            RowOperation::Insert => Change::RowInsert { table, row },
-            RowOperation::Update => Change::RowUpdate { table, row },
-            RowOperation::Delete => Change::RowDelete { table, row },
+        Ok(Some(match kind {
+            EventType::RowInsert => Change::RowInsert { table, row },
+            EventType::RowUpdate => Change::RowUpdate { table, row },
+            EventType::RowDelete => Change::RowDelete { table, row },
+            EventType::RowPurge => Change::RowPurge { table, key: row },
+            _ => return Ok(None),
         }))
     }
 }
 
-/// A row's body: its column names, and the bytes of its values in the same order.
-struct RowBody<'a> {
-    names: NameList<'a>,
-    values: &'a [u8],
-}
-
-/// Reads a row body's values in column order, charging each to `lease`, and hands each column
-/// `wanted` keeps to `each` with its name; the others are stepped over undecoded. Answers false
-/// when the body is damaged: a value cannot be read or stepped over, or bytes are left over
-/// after the last.
+/// A row's body starts with column names and the values in the same order.
+/// Reads the values, charging each to `lease`, and hands each column
+/// `wanted` keeps to `each` with its name; the others are stepped over undecoded. Returns the
+/// omitted names that follow the values, or `None` when a value or the rest of the body is damaged.
 fn read_row_values<'a>(
-    RowBody { names, mut values }: RowBody<'a>,
+    (names, mut values): (NameList<'a>, &'a [u8]),
     lease: &mut Lease,
+    purge: bool,
     wanted: &dyn Fn(&str) -> bool,
     mut each: impl FnMut(&'a str, Value),
-) -> Result<bool> {
+) -> Result<Option<NameList<'a>>> {
     for name in names.iter() {
         if !wanted(name) {
             if record::skip_event_value(&mut values).is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             continue;
         }
         let Some(value) = record::read_value(&mut values, lease)? else {
-            return Ok(false);
+            return Ok(None);
         };
         each(name, value);
     }
-    Ok(values.is_empty())
+    let omitted = if purge {
+        Some(NameList::staged(&[]))
+    } else {
+        take_names(&mut values)
+    };
+    Ok(omitted.filter(|_| values.is_empty()))
 }
 
-fn split_row_body(mut body: &[u8]) -> Option<RowBody<'_>> {
-    let count = u32::from_le_bytes(*take(&mut body)?);
-    let names = NameList::take_stored(count, &mut body)?;
-    Some(RowBody {
-        names,
-        values: body,
-    })
+fn take_names<'a>(bytes: &mut &'a [u8]) -> Option<NameList<'a>> {
+    NameList::take_stored(u32::from_le_bytes(*take(bytes)?), bytes)
 }
 
 /// The change from a header and its plain body; `None` when the body does not hold exactly
 /// what the header's type says.
 fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
     let change = match head {
-        Head::Commit { .. } => {
+        Head::Commit(..) => {
             let row_count = u64::from_le_bytes(*take(&mut body)?);
-            let count = u32::from_le_bytes(*take(&mut body)?);
-            let tables = NameList::take_stored(count, &mut body)?;
+            let tables = take_names(&mut body)?;
             Change::CommitSummary(CommitSummary::new(row_count, tables))
         }
-        Head::Setting { name } => Change::Setting {
+        Head::Setting(name) => Change::Setting {
             name,
             from: take_setting(&mut body)?,
             to: take_setting(&mut body)?,
         },
-        Head::Schema { op, object, name } => Change::Schema {
+        Head::Schema(op, object, name) => Change::Schema {
             op,
             object,
             name,
             statement: std::str::from_utf8(std::mem::take(&mut body)).ok()?,
         },
         Head::Tick { schedule, .. } => Change::ScheduleDue { schedule },
-        Head::Row { .. } => return None,
+        Head::AccessDenied(target) => {
+            let rule = match *take::<1>(&mut body)? {
+                [1] => AccessDenialRule::Context,
+                [2] => AccessDenialRule::ScopeLabel,
+                [3] => AccessDenialRule::Grant,
+                [4] => AccessDenialRule::Principal,
+                [5] => AccessDenialRule::Admin,
+                _ => return None,
+            };
+            let count = u64::from_le_bytes(*take(&mut body)?);
+            Change::AccessDenied {
+                target,
+                rule,
+                count,
+            }
+        }
+        Head::Row(..) => return None,
     };
     body.is_empty().then_some(change)
 }

@@ -61,7 +61,6 @@ impl Open {
             catalog,
             declared: Vec::new(),
             partitions: Tally::new(&quota)?,
-            audit: (Default::default(), quota.lease(0, "trigger audit")?),
             quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,
@@ -191,7 +190,7 @@ impl Open {
         counted: &query::Work<'_>,
     ) -> Result<QueryResult> {
         if let Some(statement) = plan.runs_alone()
-            && !staged.alone
+            && (!staged.alone || plan.effect() == Effect::Bookkeeps)
         {
             return Err(Error::RequiresStandaloneExecution { statement });
         }
@@ -261,6 +260,7 @@ impl Open {
                     .map(|rows| QueryResult::affected(rows, counted.examined.get()))
                     .map(|done| done.evaluated(counted.evaluations.get()))
             }
+            Effect::Bookkeeps => unreachable!("bookkeeping runs outside a staged statement"),
             Effect::Reads => {
                 let settings = || self.settings();
                 let (catalog, changes) = (&staged.catalog, &staged.changes);

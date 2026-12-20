@@ -3,7 +3,7 @@ use crate::types::event::SettingValue;
 use crate::types::{Ceiling, MemoryLimit};
 use crate::{Error, Result};
 
-pub(crate) type Values = [Declared; 8];
+pub(crate) type Values = [Declared; SETTINGS.len()];
 /// The stored numbers for `DEFAULT` and for no ceiling, the one place they are written down.
 pub(crate) const RESET: u64 = u64::MAX - 1;
 pub(crate) const UNLIMITED: u64 = u64::MAX;
@@ -12,7 +12,7 @@ pub(crate) const UNLIMITED: u64 = u64::MAX;
 pub(crate) enum Declared {
     /// Nothing declared, or `DEFAULT`: the setting's default is in force.
     Default,
-    /// `UNLIMITED`: a byte limit with no ceiling.
+    /// `UNLIMITED`: a byte or age limit with no ceiling.
     Unlimited,
     Value(u64),
 }
@@ -66,10 +66,14 @@ pub(crate) enum Setting {
     UnindexedVectorLimit = 5,
     StatementStatisticsLimit = 6,
     MaintenancePollInterval = 7,
+    EventRetentionSize = 8,
+    EventRetentionAge = 9,
+    CascadeDepthLimit = 10,
+    EventInlineLimit = 11,
 }
 pub(crate) use Setting::*;
 impl Setting {
-    const ALL: [Setting; 8] = [
+    const ALL: [Setting; 12] = [
         MemoryLimit,
         DiskLimit,
         CompactionStart,
@@ -78,6 +82,10 @@ impl Setting {
         UnindexedVectorLimit,
         StatementStatisticsLimit,
         MaintenancePollInterval,
+        EventRetentionSize,
+        EventRetentionAge,
+        CascadeDepthLimit,
+        EventInlineLimit,
     ];
     pub(crate) const fn default(self) -> u64 {
         SETTINGS[self as usize].2
@@ -89,6 +97,7 @@ pub(crate) enum Kind {
     /// A ratio and the other of its pair.
     Ratio(Setting),
     Seconds,
+    Age,
     Count,
     /// A count that may be 0.
     Many,
@@ -96,9 +105,10 @@ pub(crate) enum Kind {
 use Kind::*;
 const START: u64 = 0.05f64.to_bits();
 const STOP: u64 = 0.02f64.to_bits();
-/// Each setting's statement, kind and default number. The byte limits have no default number:
+const DAY_MS: u64 = 86_400_000;
+/// Each setting's statement, kind and default number. Memory and disk have no default number:
 /// memory's default is a share of the machine, and the disk's is no ceiling.
-pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
+pub(crate) const SETTINGS: [(&str, Kind, u64); Setting::ALL.len()] = [
     ("SET MEMORY_LIMIT", Bytes, 0),
     ("SET DISK_LIMIT", Bytes, 0),
     (
@@ -115,6 +125,10 @@ pub(crate) const SETTINGS: [(&str, Kind, u64); 8] = [
     ("SET UNINDEXED_VECTOR_LIMIT", Count, 0),
     ("SET STATEMENT_STATISTICS_LIMIT", Many, 1024),
     ("SET MAINTENANCE_POLL_INTERVAL", Seconds, 60_000),
+    ("SET EVENT_RETENTION_SIZE", Bytes, 64 * crate::types::MIB),
+    ("SET EVENT_RETENTION_AGE", Age, 7 * DAY_MS),
+    ("SET CASCADE_DEPTH_LIMIT", Many, 16),
+    ("SET EVENT_INLINE_LIMIT", Bytes, crate::types::KIB),
 ];
 impl From<Declared> for MemoryLimit {
     fn from(declared: Declared) -> Self {
@@ -233,7 +247,7 @@ pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
     }
     Ok(())
 }
-/// The quoted interval shared by settings and schedules.
+/// The interval shared by settings and schedules.
 pub(crate) fn interval_ms(text: &str) -> Option<u64> {
     let (count, unit) = text.trim().split_once(char::is_whitespace)?;
     let factor = match unit.trim().to_ascii_lowercase().as_str() {
@@ -241,6 +255,7 @@ pub(crate) fn interval_ms(text: &str) -> Option<u64> {
         "second" | "seconds" => 1000,
         "minute" | "minutes" => 60_000,
         "hour" | "hours" => 3_600_000,
+        "day" | "days" => DAY_MS,
         _ => return None,
     };
     count.parse::<u64>().ok()?.checked_mul(factor)
@@ -252,20 +267,20 @@ pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     if at != DiskLimit && text.eq_ignore_ascii_case("DEFAULT") {
         return Ok(Declared::Default);
     }
-    if matches!(row.1, Bytes) && text.eq_ignore_ascii_case("UNLIMITED") {
+    if matches!(row.1, Bytes | Age) && text.eq_ignore_ascii_case("UNLIMITED") {
         return Ok(Declared::Unlimited);
     }
     let bad = || Error::PlanError(format!("{} has an invalid value", row.0));
     let n = match row.1 {
-        Bytes => match text
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|end| &text[end..])
+        Bytes
+            if matches!(at, EventRetentionSize | EventInlineLimit)
+                || text.ends_with(['K', 'M', 'G']) =>
         {
-            Some("K" | "M" | "G") => parse_size(text).map(|n| n as u64).map_err(|_| bad()),
-            _ => Err(bad()),
-        },
+            parse_size(text).map(|n| n as u64).map_err(|_| bad())
+        }
+        Bytes => Err(bad()),
         Ratio(_) => text.parse::<f64>().map(f64::to_bits).map_err(|_| bad()),
-        Seconds => interval_ms(text).ok_or_else(bad),
+        Seconds | Age => interval_ms(text).ok_or_else(bad),
         Count | Many => text.parse().map_err(|_| bad()),
     };
     n.map(Declared::Value)
@@ -297,9 +312,9 @@ pub(crate) fn check(at: Setting, declared: Declared, values: &Values) -> Result<
 pub(crate) fn stored(slot: usize, declared: Declared) -> Option<Declared> {
     use Declared::{Default, Unlimited, Value};
     let valid = match (SETTINGS[slot].1, declared) {
-        (_, Default) | (Bytes, Unlimited) => true,
+        (_, Default) | (Bytes | Age, Unlimited) => true,
         (_, Unlimited) => false,
-        (Bytes, Value(n)) => n < RESET,
+        (Bytes | Age, Value(n)) => n < RESET,
         (Ratio(_), Value(n)) => (0.0..=1.0).contains(&f64::from_bits(n)),
         (Seconds, Value(n)) => (n > 0 || slot == CompactionInterval as usize) && n < RESET,
         (Count, Value(n)) => (1..=u32::MAX as u64).contains(&n),
@@ -309,7 +324,7 @@ pub(crate) fn stored(slot: usize, declared: Declared) -> Option<Declared> {
 }
 
 pub(crate) fn load(mut get: impl FnMut(usize) -> Result<Declared>) -> Result<Values> {
-    let mut values = [Declared::Default; 8];
+    let mut values = [Declared::Default; SETTINGS.len()];
     for (at, value) in values.iter_mut().enumerate() {
         *value = get(at)?;
     }

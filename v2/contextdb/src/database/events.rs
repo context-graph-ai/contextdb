@@ -1,19 +1,16 @@
 //! The sinks a handle connects, what an operator does about a sink — see how far it has got,
-//! and send it back or forward — and the trigger history.
+//! and send it back or forward.
 
 use super::Database;
 use crate::commit::CommitKind::Bookkeeping;
-use crate::events::{CASCADE_DEPTH_CAP, Deliveries, retained};
+use crate::events::Deliveries;
 use crate::memory::Owned;
 use crate::schema::Named;
-use crate::store::{AUDIT, LAST_AUDIT, Read, SinkPosition, View};
+use crate::store::{ChangeSet, SinkPosition, View};
 use crate::system::locked;
 use crate::types::event::EventId;
 use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
-use std::ops::Bound::{Excluded, Included};
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 impl<A> Database<A> {
     /// Connects `deliver` as a declared sink's code, replacing any code connected to it. Every
@@ -84,10 +81,6 @@ impl SinkConnection {
 }
 
 impl Database {
-    /// The deepest a trigger's writes may fire triggers again. Initial firings are at depth
-    /// one; a firing beyond the cap refuses the whole commit.
-    pub const TRIGGER_CASCADE_DEPTH_CAP: u32 = CASCADE_DEPTH_CAP;
-
     /// Sends the sink back or forward: it is handed its events from `to` on, `to` included, also
     /// those delivered before. When `to` was erased, or names no event between two that exist,
     /// the sink goes on from the next event kept after it. `None` starts at the oldest event kept,
@@ -104,78 +97,9 @@ impl Database {
     /// returns `EventNotSaved`.
     pub fn seek_sink(&self, sink: &str, to: Option<EventId>) -> Result<()> {
         let open = self.opened()?;
-        if open.deliveries.in_sink_call() {
-            let operation = "seek_sink inside a sink".into();
-            return Err(Error::CallbackReentry { operation });
-        }
         let asked = asked_sink(open, sink)?;
         seek_declared(open, sink, asked.as_ref(), to)
     }
-
-    /// The newest 1,024 firings, oldest first, whatever their age. A refused write's firings
-    /// are stored `RolledBack` before its refusal returns, under a `firing_tx` no commit
-    /// carries.
-    pub fn trigger_audit_log(&self) -> Result<crate::Owned<Vec<crate::TriggerAuditEntry>>> {
-        let open = self.opened()?;
-        let (view, _) = open.newest()?;
-        let head = view.number(LAST_AUDIT)?;
-        audit(open, &view, head.saturating_sub(1024), &|_, _| true)
-    }
-
-    /// The stored firings `keep` admits, oldest first, each inside the retention period by its
-    /// stamp. One the retention judged expired never returns, whatever the period or the clock
-    /// later.
-    pub fn trigger_audit_history(
-        &self,
-        keep: impl Fn(&crate::TriggerAuditEntry) -> bool,
-    ) -> Result<crate::Owned<Vec<crate::TriggerAuditEntry>>> {
-        let open = self.opened()?;
-        let (view, _) = open.newest()?;
-        let now = crate::system::now_millis(&*open.clock);
-        let period = open.audit_retention.load(Relaxed);
-        audit(open, &view, 0, &|stamp, e| {
-            retained(stamp, now, period) && keep(e)
-        })
-    }
-
-    /// Sets how long a firing stays in the history: seven days on every open, never stored.
-    pub fn set_trigger_audit_retention(&self, period: Duration) -> Result<()> {
-        let millis = u64::try_from(period.as_millis()).unwrap_or(u64::MAX);
-        self.opened()?.audit_retention.store(millis, Relaxed);
-        Ok(())
-    }
-
-    /// How long a firing stays in the history.
-    pub fn trigger_audit_retention(&self) -> Result<Duration> {
-        let millis = self.opened()?.audit_retention.load(Relaxed);
-        Ok(Duration::from_millis(millis))
-    }
-}
-
-/// The stored firings from number `from` that `keep` admits by stamp and entry, charged.
-fn audit(
-    open: &super::Open,
-    view: &crate::store::View,
-    from: u64,
-    keep: &dyn Fn(i64, &crate::TriggerAuditEntry) -> bool,
-) -> Result<crate::Owned<Vec<crate::TriggerAuditEntry>>> {
-    let mut held = open.quota.lease(0, "trigger audit answer")?;
-    let mut answer = Vec::new();
-    let from = [&[AUDIT][..], &from.to_be_bytes()].concat();
-    let span = (Included(&from[..]), Excluded(&[AUDIT + 1][..]));
-    view.runtime_records(span, &mut |_, value| {
-        let bad = || view.damaged("an invalid audit record");
-        held.grow(value.len() as u64)?;
-        let (stamp, entry) = crate::events::read_audit(value).ok_or_else(bad)?;
-        match keep(stamp, &entry) {
-            true => held
-                .room(&mut answer, usize::MAX)
-                .map(|()| answer.push(entry))?,
-            false => held.shrink(value.len() as u64),
-        }
-        Ok(true)
-    })?;
-    Ok(crate::Owned::charged(answer, held))
 }
 
 /// The sink's declaration in force as a seek is asked for: the sink the seek is to move.
@@ -198,31 +122,48 @@ pub(super) fn seek_declared(
     asked: Option<&Weak<Owned<Named>>>,
     to: Option<EventId>,
 ) -> Result<()> {
+    bookkeep(open, "seek_sink", Some(sink), |changes, catalog| {
+        let current = catalog.sink(sink).map(|(entry, _)| Arc::as_ptr(entry));
+        if current.is_none() || asked.map(Weak::as_ptr) != current {
+            return Err(Error::SinkNotDeclared {
+                sink_name: sink.into(),
+            });
+        }
+        let base = changes.base();
+        let next = start_at(base, to)?;
+        let (waiting, waiting_bytes) = base.deliveries_from(sink, next)?;
+        let mut position = changes
+            .staged_position(sink)?
+            .unwrap_or(SinkPosition::new(next));
+        position.next = next;
+        position.waiting = waiting;
+        position.waiting_bytes = waiting_bytes;
+        position.missed_before = None;
+        changes.remove_pending_of(sink)?;
+        changes.put_sink_position(sink, &position)
+    })
+}
+
+/// Stages administrative bookkeeping while delivery and the writing turn are held.
+pub(super) fn bookkeep(
+    open: &super::Open,
+    statement: &str,
+    moved: Option<&str>,
+    stage: impl FnOnce(&mut ChangeSet, &crate::schema::Catalog) -> Result<()>,
+) -> Result<()> {
+    if open.deliveries.in_sink_call() {
+        let operation = format!("{statement} inside a sink");
+        return Err(Error::CallbackReentry { operation });
+    }
     let _pass = locked(&open.deliveries.active);
     let mut staged = open.turn()?.stage(true, &crate::query::Reader::admin())?;
-    let current = staged
-        .catalog
-        .sink(sink)
-        .map(|(entry, _)| Arc::as_ptr(entry));
-    if current.is_none() || asked.map(Weak::as_ptr) != current {
-        return Err(Error::SinkNotDeclared {
-            sink_name: sink.into(),
-        });
-    }
-    let changes = &mut *staged.work().changes;
-    let base = changes.base();
-    let next = start_at(base, to)?;
-    let waiting = base.deliveries_from(sink, next)?;
-    let mut position = changes
-        .staged_position(sink)?
-        .unwrap_or(SinkPosition::new(next));
-    (position.next, position.waiting, position.missed_before) = (next, waiting, None);
-    let result = changes
-        .remove_pending_of(sink)
-        .and_then(|()| changes.put_sink_position(sink, &position));
+    let work = staged.work();
+    let result = stage(work.changes, work.catalog);
     let (staged, ()) = staged.finish_staging(result).map_err(|r| r.into_error())?;
     staged.commit(Bookkeeping)?;
-    open.deliveries.sink_moved(sink);
-    open.signal.wake();
+    if let Some(sink) = moved {
+        open.deliveries.sink_moved(sink);
+        open.signal.wake();
+    }
     Ok(())
 }

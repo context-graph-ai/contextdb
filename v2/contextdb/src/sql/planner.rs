@@ -38,7 +38,7 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
             Err(Error::SchemaInvalid {
                 reason: format!(
                     "event type '{}' is a name kept for the engine's own events: commit, \
-                     setting.*, schema.*, row.* and schedule.*",
+                     setting.*, schema.*, row.*, schedule.* and access.*",
                     declared.name
                 ),
             })
