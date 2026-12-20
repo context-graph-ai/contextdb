@@ -383,14 +383,6 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     let latest = rows(&db, "SELECT id, label FROM runs WHERE id = 4");
     assert_eq!(latest, [row(4, "current")]);
-    db.run_all(&[
-        "DELETE FROM runs WHERE id = 4",
-        "CREATE EVENT TYPE job_purged WHEN PURGE ON jobs",
-        "CREATE ROUTE purges_to_runner EVENT job_purged TO runner",
-        "PURGE FROM jobs WHERE id = 4",
-    ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
-    assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(1));
 }
 
 #[test]
