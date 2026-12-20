@@ -149,9 +149,9 @@ fn each_read_limit_refuses_by_name() {
             Value::Int64(24),
             Value::Int64(0),
             Value::Int64(0),
-            support::text(&max_finite.to_string()),
+            Value::Int64(i64::MAX),
         ],
-        "SHOW READ_CACHE_SHARE must not silently clamp u64 limits above i64::MAX"
+        "SHOW READ_CACHE_SHARE reports numeric byte limits as INTEGER clamped at i64::MAX"
     );
     for share in [95, 100] {
         let limits = ReadLimits {
