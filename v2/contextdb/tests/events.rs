@@ -102,8 +102,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 }
                 options
             };
-            let mut options = contextdb::DatabaseOpenOptions::default();
-            options.clock = Some(Observer::new(Arc::new(Default::default()), 1000, false));
+            let mut options = clock_options(Observer::new(Default::default(), 1000, false));
             options.callback_wait = Some(std::time::Duration::from_millis(10));
             let db = open_with(&folder, coded(options)).unwrap();
             let strong = Arc::new(db.scoped_with_constraints(None, None, None));
@@ -1210,39 +1209,59 @@ fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
 #[test]
 fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let into = seen.clone();
+    let inserted = Arc::new(Mutex::new(Vec::new()));
     let mut options = DatabaseOpenOptions::default();
-    options.trigger("gone", move |_, ctx| {
-        assert_eq!(ctx.operation, RowOperation::Delete);
-        let values = ctx.values.iter().map(|(k, v)| format!("{k}={v:?}"));
-        into.lock()
-            .unwrap()
-            .push(values.collect::<Vec<_>>().join(" "));
-        Ok(())
-    });
+    for (name, operation, rows) in [
+        ("gone", RowOperation::Delete, seen.clone()),
+        ("added", RowOperation::Insert, inserted.clone()),
+    ] {
+        options.trigger(name, move |_, ctx| {
+            assert_eq!(ctx.operation, operation);
+            let values = ctx.values.iter().map(|(k, v)| format!("{k}={v:?}"));
+            rows.lock()
+                .unwrap()
+                .push(values.collect::<Vec<_>>().join(" "));
+            Ok(())
+        });
+    }
     let db = open_with(&folder("trigger-delete"), options).unwrap();
     run(
         &db,
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
     );
     run(&db, "INSERT INTO notes VALUES (1, 'one'), (2, 'two')");
+    run(&db, "INSERT INTO notes VALUES (6, 'six'), (9, 'nine')");
     run(&db, "ALTER TABLE notes ADD COLUMN lane TEXT DEFAULT 'a'");
     run(&db, "CREATE TRIGGER gone ON notes WHEN DELETE");
-    // A stored row reads a column added after it as its default; in one write, an edited row
-    // and a row made and removed each fire once with what the delete removed; PURGE fires none.
+    run(&db, "CREATE TRIGGER added ON notes WHEN INSERT");
+    // DELETE sees stored defaults and staged edits. A transient insert and PURGE fire neither trigger.
     run(&db, "DELETE FROM notes WHERE id = 1");
     let tx = db.transaction().unwrap();
     tx.run_all(&[
         "UPDATE notes SET body = 'edited' WHERE id = 2",
         "DELETE FROM notes WHERE id = 2",
+        "INSERT INTO notes (id, body) VALUES (2, 'brief')",
+        "DELETE FROM notes WHERE id = 2",
         "INSERT INTO notes (id, body) VALUES (3, 'brief')",
         "DELETE FROM notes WHERE id = 3",
-        "INSERT INTO notes (id, body) VALUES (3, 'kept')",
+        "INSERT INTO notes (id, body) VALUES (3, 'kept'), (4, 'brief')",
+        "DELETE FROM notes WHERE id = 4",
     ]);
     tx.commit().unwrap();
     run(&db, "PURGE FROM notes WHERE id = 3");
     let text = |t: &str| format!("Text({t:?})");
     let row = |id, body: &str| format!("body={} id=Int64({id}) lane={}", text(body), text("a"));
-    let wanted = [row(1, "one"), row(2, "edited"), row(3, "brief")];
-    assert_eq!(*seen.lock().unwrap(), wanted);
+    assert_eq!(*seen.lock().unwrap(), [row(1, "one"), row(2, "edited")]);
+    assert_eq!(*inserted.lock().unwrap(), [row(3, "kept")]);
+    // Keys 5 and 9 must wait for their destinations to be vacated. Only 6 and 9 existed.
+    let tx = db.transaction().unwrap();
+    tx.run_all(&[
+        "INSERT INTO notes (id, body) VALUES (5, 'brief'), (10, 'brief')",
+        "UPDATE notes SET id = id + 1, body = 'moved' WHERE id >= 5",
+        "DELETE FROM notes WHERE id >= 5",
+    ]);
+    tx.commit().unwrap();
+    let moved = [row(7, "moved"), row(10, "moved")];
+    assert_eq!(&seen.lock().unwrap()[2..], moved);
+    assert_eq!(*inserted.lock().unwrap(), [row(3, "kept")]);
 }

@@ -558,7 +558,9 @@ fn shown(row: &StagedRow, cover: &mut PeakLease) -> Result<Option<Row>> {
     let Some(values) = &row.values else {
         return Ok(None);
     };
-    let bytes = row.bytes;
+    let bytes = size_of::<Row>() as u64
+        + values.len() as u64 * size_of::<Cell>() as u64
+        + values.iter().map(heap_bytes).sum::<u64>();
     cover.cover(bytes)?;
     Ok(Some(Row {
         cells: join_cells(values.clone(), &row.left),

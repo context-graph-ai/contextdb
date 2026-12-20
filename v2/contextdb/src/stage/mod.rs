@@ -244,6 +244,9 @@ pub(crate) struct Rules<'a> {
     pub(crate) values: query::Values,
 }
 
+/// The key and whether the transaction inserted a row taken out for a UNIQUE check.
+type Lifted<'a> = (&'a Key, bool);
+
 /// One index of a table as a write uses it.
 struct Index<'a> {
     id: IndexId,
@@ -546,6 +549,7 @@ impl<'a> Rules<'a> {
                     let streaming = self.part(changes).is_some();
                     let row = (!streaming).then(|| assign(&old, &mut cover));
                     let cells = old.into_iter().map(Cell::Here).collect();
+                    let inserted = changes.inserted(table.id, &key);
                     self.remove(changes, Some(partitions), visible, &key, cells)?;
                     // Written through, only the key is queued and the row worked out after.
                     let Some(row) = row.transpose()? else {
@@ -553,7 +557,7 @@ impl<'a> Rules<'a> {
                     };
                     reserved.grow(bytes(&row) + key.as_bytes().len() as u64)?;
                     reserved.room(&mut lifted, usize::MAX)?;
-                    lifted.push((key, row));
+                    lifted.push((key, row, inserted));
                 }
                 Err(other) => return Err(other),
             }
@@ -561,9 +565,9 @@ impl<'a> Rules<'a> {
         })?;
         // Put back, a row is refused only by a row the statement leaves.
         // A row put back keeps its key: one under a hidden key is no new row.
-        for (key, row) in lifted {
+        for (key, row, inserted) in lifted {
             reserved.shrink(bytes(&row) + key.as_bytes().len() as u64);
-            let at = (None, Some(&key));
+            let at = (None, Some((&key, inserted)));
             self.put(changes, partitions, visible, at, row, Vec::new())?;
         }
         // Only the statement's own lifted keys: a callback's UPDATE finds none after its start.
@@ -578,7 +582,9 @@ impl<'a> Rules<'a> {
             for (at, beside) in left {
                 old[at] = first.load(&beside, &mut cover)?;
             }
-            let (row, at) = (assign(&old, &mut cover)?, (None, Some(&key)));
+            // A row from the statement's initial view was already committed.
+            let at = (None, Some((&key, false)));
+            let row = assign(&old, &mut cover)?;
             self.put(changes, partitions, visible, at, row, Vec::new())?;
             changes.part_full(self.part(changes))?;
         }
@@ -768,13 +774,13 @@ impl<'a> Rules<'a> {
     /// go back to the store as they came. What the row keeps from before is its own and is
     /// not looked up, an entry whose values stay is left alone, and a row whose key changed
     /// leaves its old key. A table with no primary key keeps a new row under the next row
-    /// number, or under `kept`, the key of a row taken out to be put back.
+    /// number, or under the key of a row taken out to be put back (`kept`).
     fn put(
         &self,
         changes: &mut ChangeSet,
         partitions: &mut Tally,
         visible: &mut Visible,
-        (was, kept): (Option<(&Key, &[Value])>, Option<&Key>),
+        (was, kept): (Option<(&Key, &[Value])>, Option<Lifted<'_>>),
         mut row: Vec<Value>,
         left: Vec<(usize, Beside)>,
     ) -> Result<Option<Key>> {
@@ -805,7 +811,7 @@ impl<'a> Rules<'a> {
             Some((old, _)) if !differs(&table.key) => old.clone(),
             // The transaction's own number, which no other is given, and its count of such rows.
             _ if table.key.is_empty() => match kept {
-                Some(kept) => kept.clone(),
+                Some((key, _)) => key.clone(),
                 None => {
                     let made = [self.given.number.0, changes.next_row_number()];
                     Key::from_values(&made.map(|number| Value::Int64(number as i64)), &[])?
@@ -861,6 +867,10 @@ impl<'a> Rules<'a> {
             });
             partitions.note(table, before.as_ref(), Some((&row, &left)), &*changes)?;
         }
+        let inserted = match was {
+            Some((old, _)) => changes.inserted(table.id, old),
+            None => kept.is_none_or(|(_, inserted)| inserted),
+        };
         let moved = match was {
             Some((old, _)) if new_key => {
                 changes.operation = None;
@@ -872,7 +882,7 @@ impl<'a> Rules<'a> {
         };
         let cells = join_cells(row, &left);
         self.keep(changes)?;
-        changes.put_row(table.id, key, cells, compact, new_key)?;
+        changes.put_row(table.id, key, cells, compact, new_key, inserted)?;
         self.acyclic(&*changes, edge)?;
         Ok(moved)
     }

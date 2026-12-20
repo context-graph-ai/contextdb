@@ -207,7 +207,8 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
     ];
     let folder = fresh_folder("packed-rows");
     let put = |changes: &mut ChangeSet, id: i64, cells: Vec<Cell>, new_key: bool| {
-        changes.put_row(TableId(1), key(&[Value::Int64(id)]), cells, vec![], new_key)
+        let key = key(&[Value::Int64(id)]);
+        changes.put_row(TableId(1), key, cells, vec![], new_key, new_key)
     };
     let here = |id: i64, middle: &str| {
         [Value::Int64(id), text(middle), text(&long)]
@@ -338,8 +339,8 @@ fn fresh_folder(name: &str) -> PathBuf {
 /// Writes a store of this one row (table 1, key 1) with these vector cells kept reduced, under
 /// no memory limit, so that a value the store compresses is compressed, and closes it.
 fn store_row(folder: &Path, cells: Vec<Cell>, reduced: Vec<Compact>) {
-    let (table, row_key) = the_row();
-    try_commit(folder, |c| c.put_row(table, row_key, cells, reduced, true)).unwrap();
+    let (id, key) = the_row();
+    try_commit(folder, |c| c.put_row(id, key, cells, reduced, true, true)).unwrap();
 }
 
 /// Writes a store of one row, the number 1 and then `value`.
@@ -1124,7 +1125,8 @@ fn met(folder: &Path, sound: Sound) -> Vec<(&'static str, Result<()>)> {
     if let Sound::Packed = sound {
         let change =
             |stage: &dyn Fn(&mut ChangeSet) -> Result<()>| try_commit(folder, stage).map(drop);
-        let update = |c: &mut ChangeSet| c.put_row(table, row.clone(), packed(), vec![], false);
+        let update =
+            |c: &mut ChangeSet| c.put_row(table, row.clone(), packed(), vec![], false, false);
         given.extend([
             ("an update", change(&update)),
             ("a delete", change(&|c| c.delete_row(table, &row))),
@@ -1359,7 +1361,7 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
             Cell::Here(text(&scattered(LEN))),
         ];
         changes
-            .put_row(table, row_key.clone(), cells, Vec::new(), n == 0)
+            .put_row(table, row_key.clone(), cells, Vec::new(), n == 0, n == 0)
             .expect("stage");
         store.commit(changes).expect("commit");
     };
@@ -1408,7 +1410,7 @@ fn a_range_read_from_the_far_end_is_the_forward_read_reversed_on_the_file_and_in
     let put = |changes: &mut ChangeSet, n: i64| {
         let cells = vec![Cell::Here(Value::Int64(n))];
         changes
-            .put_row(TableId(1), at(n), cells, Vec::new(), true)
+            .put_row(TableId(1), at(n), cells, Vec::new(), true, true)
             .unwrap();
     };
     let folder = fresh_folder("range-far-end");

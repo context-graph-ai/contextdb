@@ -801,7 +801,9 @@ Declare `CREATE TRIGGER name ON table WHEN INSERT` (or `UPDATE` or `DELETE`) and
 when the store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The code receives
 `(&InSave, &TriggerContext)`, whose `operation` is the change and whose `values` are the row by
 column: as the statement left it, or as the DELETE found it. A row inserted and deleted in one
-transaction fires no DELETE trigger, and `PURGE` fires none. The code uses `InSave::execute`
+transaction fires neither an INSERT nor a DELETE trigger for that row. A later INSERT of the same
+key in that transaction fires the INSERT trigger with the surviving row's values. `PURGE` fires
+no triggers. The code uses `InSave::execute`
 to write inside the firing transaction with the writing handle's permissions. It runs before
 final constraint validation, may supply referenced parents, and cascades up to
 `CASCADE_DEPTH_LIMIT`, which defaults to 16. An error, panic or deeper trigger firing

@@ -177,7 +177,6 @@ pub(crate) enum TriggerRow<'a> {
 }
 
 pub(super) struct StagedRow {
-    pub(super) bytes: u64,
     pub(super) written: Option<u32>,
     /// The new values, or `None` for a removal.
     pub(super) values: Option<Vec<Value>>,
@@ -188,6 +187,10 @@ pub(super) struct StagedRow {
     pub(super) compact: Vec<Compact>,
     /// What the transaction said when it first staged this key: it found no row there.
     pub(super) new_key: bool,
+    /// Whether this transaction inserted the row, even if an UPDATE moved it here.
+    inserted: bool,
+    /// Earliest call whose trigger can still see this key's current values.
+    live_from: usize,
 }
 
 /// What one staging call put aside: the record it changed and what was staged there before,
@@ -331,6 +334,12 @@ impl ChangeSet {
             .shrink(((capacity - self.calls.capacity()) * size_of::<(Undo, u64)>()) as u64);
     }
 
+    /// The origin of the row at this key before an UPDATE moves it or takes it out.
+    pub(crate) fn inserted(&self, table: TableId, key: &Key) -> bool {
+        let row = self.rows.get(&table.0).and_then(|rows| rows.get(key));
+        row.is_some_and(|row| row.inserted)
+    }
+
     /// Stages a row, new or replacing the row with this key. Large text, JSON and vector values
     /// are kept beside the row when it is written; the caller does not split them. A
     /// [`Cell::Beside`] is a value this row holds already, handed back as it was read: it is
@@ -342,6 +351,7 @@ impl ChangeSet {
     ///
     /// `new_key` says the transaction found no row at this key. The answer given the first
     /// time a key is staged is the one kept, and [`ChangeSet::rows_changed`] hands it back.
+    /// `inserted` follows the row instead, for a DELETE trigger.
     pub(crate) fn put_row(
         &mut self,
         table: TableId,
@@ -349,26 +359,27 @@ impl ChangeSet {
         cells: Vec<Cell>,
         compact: Vec<Compact>,
         new_key: bool,
+        inserted: bool,
     ) -> Result<()> {
-        let (values, left) = record::split_cells(cells);
-        self.stage_row(table, key, Some(values), left, compact, new_key)
+        self.stage_row(table, key, Some(cells), compact, new_key, inserted)
     }
 
     /// Stages the removal of a row and of the values kept beside it. A key first staged here
     /// is one a row was at.
     pub(crate) fn delete_row(&mut self, table: TableId, key: &Key) -> Result<()> {
-        self.stage_row(table, key.clone(), None, Vec::new(), Vec::new(), false)
+        self.stage_row(table, key.clone(), None, Vec::new(), false, false)
     }
 
-    pub(super) fn stage_row(
+    fn stage_row(
         &mut self,
         table: TableId,
         key: Key,
-        values: Option<Vec<Value>>,
-        left: Vec<(usize, Beside)>,
+        cells: Option<Vec<Cell>>,
         compact: Vec<Compact>,
         new_key: bool,
+        inserted: bool,
     ) -> Result<()> {
+        let (values, left) = cells.map(record::split_cells).unzip();
         let held: u64 = values.iter().flatten().map(held).sum();
         let codes: usize = compact.iter().map(|cell| cell.codes.len()).sum();
         let bytes = self.counted(&key, held + codes as u64)?;
@@ -377,22 +388,26 @@ impl ChangeSet {
                 .grow(TABLE_SUMMARY + 128 * u64::from(self.rows.is_empty()))?;
         }
         let rows = self.rows.entry(table.0).or_default();
-        let new_key = rows.get(&key).map_or(new_key, |before| before.new_key);
+        let before = rows.get(&key);
+        let new_key = before.map_or(new_key, |row| row.new_key);
+        let call = self.calls.len();
+        let live_from = match self.operation {
+            None | Some(RowOperation::Delete) => call,
+            Some(_) => before.map_or(call, |row| row.live_from.min(call)),
+        };
         let op = match (&values, new_key) {
             (None, _) => RowOperation::Delete,
             (Some(_), true) => RowOperation::Insert,
             (Some(_), false) => RowOperation::Update,
         };
         let row = StagedRow {
-            bytes: size_of::<Row>() as u64
-                + held
-                + values.as_ref().map_or(0, |v| v.len()) as u64
-                    * (size_of::<Cell>() - size_of::<Value>()) as u64,
             written: None,
             values,
-            left,
+            left: left.unwrap_or_default(),
             compact,
             new_key,
+            inserted,
+            live_from,
         };
         let before = rows.insert(key.clone(), row);
         self.remember((Undo::Row(table.0, key, before, self.operation), bytes))?;
@@ -635,16 +650,13 @@ impl ChangeSet {
             let operation = *operation;
             let row = match (operation, before) {
                 (RowOperation::Delete, None) => TriggerRow::DeletedFromBase,
+                (RowOperation::Delete, Some(before)) if before.inserted => return None,
                 (RowOperation::Delete, Some(before)) => TriggerRow::Staged {
                     operation,
                     values: (before.values.as_deref()?, &before.left),
                 },
                 _ => {
-                    let removed = self.calls[i + 1..].iter().any(|(later, _)| {
-                        matches!(later, Undo::Row(a, b, _, by) if a == t && b == k
-                            && matches!(by, None | Some(RowOperation::Delete)))
-                    });
-                    let r = self.rows.get(t)?.get(k).filter(|_| !removed)?;
+                    let r = self.rows.get(t)?.get(k).filter(|row| i >= row.live_from)?;
                     let values = (r.values.as_deref()?, &*r.left);
                     TriggerRow::Staged { operation, values }
                 }

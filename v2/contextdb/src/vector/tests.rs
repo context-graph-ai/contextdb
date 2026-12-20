@@ -1370,7 +1370,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                 .map(Cell::Here)
                 .to_vec();
             changes
-                .put_row(table, key(id), row, compact, false)
+                .put_row(table, key(id), row, compact, false, false)
                 .unwrap();
             store.commit(changes).unwrap();
             Vec::new()
@@ -1422,8 +1422,8 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
             let write: StageWith = &|changes, catalog, quota| {
                 let key = Key::from_values(&[Value::Int64(2)], &[]).expect("a key");
                 let (id, n) = (Value::Int64(2), Value::Int64(20));
-                let row = [id, n, Value::Vector(gathered(2))];
-                changes.put_row(table, key, row.map(Cell::Here).to_vec(), Vec::new(), true)?;
+                let cells = [id, n, Value::Vector(gathered(2))].map(Cell::Here).to_vec();
+                changes.put_row(table, key, cells, Vec::new(), true, true)?;
                 let totals = super::Totals::load(changes.base(), catalog)?;
                 track_unindexed(changes, catalog, quota, &totals).map(drop)
             };
