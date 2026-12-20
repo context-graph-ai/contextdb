@@ -189,3 +189,70 @@ DROP EVENT TYPE IF EXISTS note_added;
 CREATE SINK hook TYPE callback;
 CREATE EVENT TYPE note_added WHEN INSERT ON notes;
 CREATE ROUTE added_to_audit EVENT note_added TO hook;
+
+# The log leaves large text, vectors and excluded columns in the row.
+SET EVENT_RETENTION_SIZE UNLIMITED;
+SET EVENT_RETENTION_AGE '2 days';
+SHOW EVENT_RETENTION_AGE;
+----
+milliseconds  (read 0, compared 0)
+172800000
+
+SET EVENT_RETENTION_AGE UNLIMITED;
+SET CASCADE_DEPTH_LIMIT 2;
+SET EVENT_INLINE_LIMIT 8;
+ALTER TABLE notes ADD COLUMN token TEXT NOT IN EVENTS;
+ALTER TABLE notes ADD COLUMN embedding VECTOR(2);
+CREATE EVENT TYPE with_token WHEN INSERT ON notes INCLUDE (token);
+----
+error: SchemaInvalid
+
+CREATE EVENT TYPE forgotten WHEN PURGE ON notes;
+CREATE ROUTE filtered_purge EVENT forgotten TO hook WHERE body IN ('test');
+----
+error: SchemaInvalid
+
+CREATE ROUTE purge_notice EVENT forgotten TO hook;
+CREATE SINK invalid_policy OVERFLOW_POLICY 'refuse-writes';
+----
+error: SchemaInvalid
+
+CREATE SINK invalid_attempts MAX_ATTEMPTS 0;
+----
+error: ParseError
+
+CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 MAX_ATTEMPTS 3;
+INSERT INTO notes VALUES (1, 'a long body', 'a token', [1.0, 2.0]);
+SHOW EVENTS WHERE type = 'row.insert' LIMIT 1;
+----
+commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 2, compared 0)
+* | 0 | * | row.insert | notes | host | NULL | 0 | {"omitted_columns":["body","token","embedding"],"row":{"id":1}}
+
+SHOW SINKS;
+----
+name | type | connected | next_event | waiting | last_delivered_at | attempts | last_failure | missed_before | blocked_on_event | waiting_bytes | max_waiting_bytes | max_attempts | overflow_policy | missed_deliveries  (read 0, compared 0)
+audit | callback | false | NULL | 0 | NULL | 0 | NULL | NULL | NULL | 0 | NULL | NULL | drop-oldest | 0
+hook | callback | false | * | 0 | NULL | 0 | NULL | * | NULL | 0 | 1 | 3 | drop-oldest | 1
+
+CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 OVERFLOW_POLICY 'refuse-writes';
+INSERT INTO notes VALUES (2, 'short', NULL, NULL);
+----
+error: SinkBacklogFull
+
+ALTER SINK hook SKIP EVENT '1.0' ROUTE added_to_audit;
+----
+error: SinkDeliveryNotOwed
+
+# PURGE still commits and the notice carries the key alone.
+PURGE FROM notes WHERE id = 1;
+SHOW EVENTS WHERE type = 'row.purge' LIMIT 1;
+----
+commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 2, compared 0)
+* | 0 | * | row.purge | notes | host | NULL | 0 | {"key":{"id":1}}
+
+SHOW STORE_ID;
+----
+store_id  (read 0, compared 0)
+*
+
+REGENERATE STORE_ID;

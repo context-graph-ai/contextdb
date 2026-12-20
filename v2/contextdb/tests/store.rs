@@ -989,3 +989,29 @@ fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is
     assert_eq!(support::watermark(&db), next, "and is kept");
     support::close(db);
 }
+
+#[test]
+fn store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_distinct() {
+    let around = support::folder("store-identity");
+    let folder = around.join("source");
+    let db = support::open(&folder);
+    let original = db.store_id().unwrap();
+    db.export_backup(around.join("backup")).unwrap();
+    db.export_snapshot(around.join("copy")).unwrap();
+    assert_eq!(
+        support::open(&around.join("backup")).store_id().unwrap(),
+        original
+    );
+    assert_ne!(
+        support::open(&around.join("copy")).store_id().unwrap(),
+        original
+    );
+    support::close(db);
+    let db = support::open(&folder);
+    assert_eq!(db.store_id().unwrap(), original);
+    run(&db, "REGENERATE STORE_ID");
+    let changed = db.store_id().unwrap();
+    assert_ne!(changed, original);
+    support::close(db);
+    assert_eq!(support::open(&folder).store_id().unwrap(), changed);
+}

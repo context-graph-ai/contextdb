@@ -238,3 +238,19 @@ fn a_commit_summary_is_charged_until_its_last_copy_drops() {
         "the last copy gives back the whole charge, {given} bytes, of what was made, {made}"
     );
 }
+
+#[test]
+fn scoped_commit_wakeups_coalesce_and_report_only_commit_numbers() {
+    let db = open(&folder("scoped-commit-wakeups"));
+    run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    let scoped = in_contexts(&db, &[1]);
+    let wakeups = scoped.subscribe_commit_ids().unwrap();
+    run(&db, "INSERT INTO t VALUES (1)");
+    let first = watermark(&db);
+    run(&db, "INSERT INTO t VALUES (2)");
+    assert_eq!(wakeups.try_recv().unwrap(), first);
+    assert_eq!(wakeups.try_recv(), Err(Empty));
+    run(&db, "INSERT INTO t VALUES (3)");
+    assert_eq!(wakeups.try_recv().unwrap(), watermark(&db));
+    assert_eq!(wakeups.try_recv(), Err(Empty));
+}
