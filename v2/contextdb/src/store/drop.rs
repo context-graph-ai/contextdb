@@ -330,6 +330,17 @@ pub(super) fn reclaim(
 }
 
 impl ChangeSet {
+    /// The tables this change set drops whole.
+    pub(crate) fn dropped_tables(&self) -> Vec<TableId> {
+        self.dropped
+            .iter()
+            .filter_map(|dropped| match dropped {
+                Dropped::Rows(table) => Some(*table),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Stages the removal of one thing whole.
     pub(crate) fn stage_drop(&mut self, dropped: Dropped) -> Result<()> {
         self.write_room(STAGED_BYTES)?;

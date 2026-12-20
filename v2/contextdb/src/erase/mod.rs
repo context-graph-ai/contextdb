@@ -191,9 +191,9 @@ pub(crate) fn stage(
 /// Takes the keys of `table` with no row in the first view whose copy is selected: by `filter`
 /// when the statement names the table, or by meeting the values a parent taken left for it.
 /// Each key is tested by its newest kept version. A key with no version left is tested by each
-/// saved event of its row, one at a time, and only the events that match are erased. Only the
-/// columns the visibility, the condition and the references read are loaded. Returns how many
-/// keys it took.
+/// saved event of its row, one at a time. A visible saved copy is selected if it matches or
+/// omits a column the condition needs. Selected copies must be writable. Only the columns
+/// that visibility, the condition and the references read are loaded. Returns how many keys it took.
 fn rowless(
     changes: &mut ChangeSet,
     given: &Given,
@@ -211,8 +211,7 @@ fn rowless(
     if let Some(f) = filter.flatten() {
         query::reads(f, &query::scope(table), given.params, &mut condition)?;
     }
-    // Visibility and references also read columns, but only a missing condition column
-    // prevents testing a saved copy at all.
+    // A missing condition column selects a visible saved copy for erasure.
     let mut wanted = condition.clone();
     visible.reads(&mut wanted);
     let references = table
@@ -226,17 +225,18 @@ fn rowless(
     }
     followed(given.catalog, table, &mut wanted)?;
     let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
-    let mut passes = |changes: &mut ChangeSet, row: &[Value]| {
+    let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable| {
         if visible.hidden(row, first)?.is_some() {
             return Ok(false);
         }
-        let mut chosen = match filter {
-            Some(Some(f)) => {
-                *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true)
-            }
-            Some(None) => true,
-            None => false,
-        };
+        let mut chosen = undecidable
+            || match filter {
+                Some(Some(f)) => {
+                    *query::eval(f, &query::scope(table), row, &asked.ctx)? == Value::Bool(true)
+                }
+                Some(None) => true,
+                None => false,
+            };
         for (at, r) in references.clone() {
             let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
             let named = follower(at, &values)?;
@@ -279,7 +279,7 @@ fn rowless(
             |at| table.cell(&row, at).into_owned(),
             &mut decoded,
         )?;
-        if passes(changes, &values)? {
+        if passes(changes, &values, false)? {
             changes.operation = None;
             if take(changes, given, table, key, &values, b'N')? {
                 changes.delete_row(table.id, key)?;

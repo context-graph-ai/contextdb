@@ -3,7 +3,7 @@
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use super::{
-    EVENT, EVENT_BYTES, EventRecord, EventRoute, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX,
+    EVENT_BYTES, EVENT_RANGE, EventRecord, EventRoute, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX,
     StoredEvent, event_bill, event_id, key_bytes, read_event,
 };
 use crate::memory::Lease;
@@ -31,14 +31,10 @@ impl View {
 
     /// The newest saved event, `None` when none is kept.
     pub(crate) fn newest_saved_event(&self) -> Result<Option<EventId>> {
-        let bounds = KeyBounds::new(Unbounded, Unbounded);
-        let Some(newest) = self
-            .told(self.tables.vectors.range(bounds.range()))?
-            .next_back()
-        else {
+        let mut events = self.told(self.tables.vectors.range(EVENT_RANGE))?;
+        let Some((newest, _)) = self.told(events.next_back().transpose())? else {
             return Ok(None);
         };
-        let (newest, _) = self.told(newest)?;
         let id = event_id(newest.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
         Ok(Some(id))
     }
@@ -180,26 +176,21 @@ impl View {
 }
 
 /// The stored keys that bound the saved events from one id to another.
-struct KeyBounds {
-    from: Bound<[u8; 13]>,
-    to: Bound<[u8; 13]>,
-}
+struct KeyBounds(Bound<[u8; 13]>, Bound<[u8; 13]>);
 
 impl KeyBounds {
     fn new(from: Bound<EventId>, to: Bound<EventId>) -> Self {
-        Self {
-            from: from.map(key_bytes),
-            to: to.map(key_bytes),
-        }
+        Self(from.map(key_bytes), to.map(key_bytes))
     }
 
     fn range(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
-        let from = match self.from.as_ref().map(<[_; 13]>::as_slice) {
-            Unbounded => Included(&[EVENT][..]),
+        let Self(from, to) = self;
+        let from = match from.as_ref().map(<[_; 13]>::as_slice) {
+            Unbounded => Included(EVENT_RANGE.start),
             from => from,
         };
-        let to = match self.to.as_ref().map(<[_; 13]>::as_slice) {
-            Unbounded => Excluded(&[EVENT + 1][..]),
+        let to = match to.as_ref().map(<[_; 13]>::as_slice) {
+            Unbounded => Excluded(EVENT_RANGE.end),
             to => to,
         };
         (from, to)

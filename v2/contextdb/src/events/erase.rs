@@ -12,6 +12,9 @@ use crate::types::{Result, Value};
 /// What an erase does with the key and row of a saved copy it takes.
 pub(crate) type Taken<'a> = dyn FnMut(&mut ChangeSet, &Key, &[Value]) -> Result<()> + 'a;
 
+/// Chooses a saved copy. The last argument flags a condition undecidable from that copy.
+pub(crate) type Passes<'a> = dyn FnMut(&mut ChangeSet, &[Value], bool) -> Result<bool> + 'a;
+
 /// How many events one walk of the log gathers before it erases them.
 const ERASE_BATCH: usize = 256;
 
@@ -63,14 +66,14 @@ fn erase_where(
 /// For rows that are gone and keep no version: erases each saved copy that `passes`, and hands
 /// `each` its key and row. `reach` lists the keys a condition can reach. The body of any other key
 /// is not read. A saved copy supplies only the columns needed for the condition, visibility
-/// and references. A condition cannot match a copy that omitted a column it names.
+/// and references. `passes` is told when an omitted column makes the condition undecidable.
 pub(crate) fn erase_gone(
     changes: &mut ChangeSet,
     (catalog, table): (&Catalog, &Table),
     reach: Option<&[Key]>,
     (wanted, condition): (&[bool], &[bool]),
     quota: &Quota,
-    passes: &mut dyn FnMut(&mut ChangeSet, &[Value]) -> Result<bool>,
+    passes: &mut Passes<'_>,
     each: &mut Taken<'_>,
 ) -> Result<()> {
     let first = changes.first().clone();
@@ -109,9 +112,7 @@ pub(crate) fn erase_gone(
         };
         let (mut values, omitted) =
             record.row_values(&first, &mut decoded, |name| needs(wanted, name))?;
-        if omitted.iter().any(|name| needs(condition, name)) {
-            return Ok(true);
-        }
+        let undecidable = omitted.iter().any(|name| needs(condition, name));
         decoded.grow((columns.len() * size_of::<Value>()) as u64)?;
         let mut row = vec![Value::Null; columns.len()];
         for (at, column) in columns.iter().enumerate().filter(|(at, _)| wanted[*at]) {
@@ -128,16 +129,13 @@ pub(crate) fn erase_gone(
                 row[at] = Value::Text(text.to_owned());
             }
         }
-        if !passes(changes, &row)? {
+        if !passes(changes, &row, undecidable)? {
             return Ok(true);
         }
         if routed && !changes.noted(b'V', table.id, &key, quota)? {
             // The first view keeps the access header of the matching event until the notice is saved.
             let _held = quota.lease(12, "purged event id")?;
-            let mut saved = [0; 12];
-            saved[..8].copy_from_slice(&id.commit().get().to_le_bytes());
-            saved[8..].copy_from_slice(&id.index().to_le_bytes());
-            changes.queue(b'P', table.id, &Key::from_bytes(&saved))?;
+            changes.queue(b'P', table.id, &Key::from_bytes(&id.to_le_bytes()))?;
         }
         changes.erase_event(id)?;
         each(changes, &key, &row)?;

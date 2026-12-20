@@ -49,6 +49,19 @@ impl EventId {
         self.index
     }
 
+    pub(crate) fn to_le_bytes(self) -> [u8; 12] {
+        let mut bytes = [0; 12];
+        bytes[..8].copy_from_slice(&self.commit.get().to_le_bytes());
+        bytes[8..].copy_from_slice(&self.index.to_le_bytes());
+        bytes
+    }
+
+    pub(crate) fn from_le_bytes(bytes: [u8; 12]) -> Self {
+        let commit = TxId(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+        let index = u32::from_le_bytes(bytes[8..].try_into().unwrap());
+        Self::new(commit, index)
+    }
+
     /// A persisted sink cursor cannot use the reserved index at the end of a commit.
     pub(crate) const fn following(self) -> Self {
         if self.index == u32::MAX - 1 && self.commit.0 < u64::MAX {
@@ -491,6 +504,21 @@ pub enum AccessDenialRule {
     Grant = 3,
     Principal = 4,
     Admin = 5,
+}
+
+impl AccessDenialRule {
+    pub(crate) const ALL: [Self; 5] = {
+        use AccessDenialRule::*;
+        [Context, ScopeLabel, Grant, Principal, Admin]
+    };
+
+    pub(crate) const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|rule| rule.code() == code)
+    }
 }
 
 /// The change layer: what one event changed.

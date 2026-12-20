@@ -7,12 +7,11 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
-use super::disk::EVENT;
 use super::events::{
     CommitLayer, ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, event_id, key,
 };
 use super::sinks::{OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id};
-use super::{ChangeSet, Key, Read as _, STAGED_BYTES, TableId};
+use super::{ChangeSet, Read as _, STAGED_BYTES};
 use crate::memory::Lease;
 use crate::types::event::EventId;
 use crate::types::{Ceiling, Error, Result, TxId};
@@ -450,12 +449,9 @@ impl ChangeSet {
                 })?;
         }
         if more {
-            let end = Key(vec![EVENT + 1]);
             let own = EventId::new(self.commit_number(), 0).max(from);
-            for (event_key, value) in self.vectors.range(key(own)..end) {
-                if let Some(value) = value
-                    && !each(event_id(&event_key.0).ok_or_else(damaged)?, value)?
-                {
+            for (event_key, value) in self.staged_events(own) {
+                if !each(event_id(event_key.as_bytes()).ok_or_else(damaged)?, value)? {
                     break;
                 }
             }
@@ -467,17 +463,6 @@ impl ChangeSet {
         sinks.stage(self)
     }
 
-    /// The tables this change set drops whole.
-    pub(crate) fn dropped_tables(&self) -> Vec<TableId> {
-        self.dropped
-            .iter()
-            .filter_map(|dropped| match dropped {
-                super::Dropped::Rows(table) => Some(*table),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Erases one row event: its values, its slices and its pending deliveries. Sinks still owed
     /// it settle each delivery and keep their missed mark. `EVENT_BYTES` loses what the erased record
     /// no longer takes. Deleting old events later in this commit counts the event at its erased
@@ -486,11 +471,8 @@ impl ChangeSet {
         let at = key(id);
         let mut sinks = SinkChanges::new(self.reserved.split(0));
         // The record is read where it is, staged or stored, and not copied.
-        let bill = self
+        let Some(bill) = self
             .staged_or_stored(&at, None, |bytes| {
-                if id.index() == u32::MAX {
-                    return Err(self.damaged("an invalid event key"));
-                }
                 let record = self.base.read_event(bytes)?;
                 if matches!(record, StoredEvent::Erased) {
                     return Ok(None);
@@ -499,8 +481,8 @@ impl ChangeSet {
                 sinks.drop_deliveries(self, id, record, bill, false, None)?;
                 Ok(Some(bill))
             })?
-            .flatten();
-        let Some(bill) = bill else {
+            .flatten()
+        else {
             return Ok(());
         };
         let erased = self
@@ -542,9 +524,6 @@ impl SinkChanges {
     /// event can add. Existing leases are already deducted from the free memory.
     fn staging_bytes(&self, record: StoredEvent<'_>) -> u64 {
         let staged = (self.positions.len() + self.pending.len()) as u64 * Self::STAGED;
-        let StoredEvent::Kept(record) = record else {
-            return staged;
-        };
         record.routes().fold(staged, |bytes, route| {
             bytes + 2 * Self::STAGED + 2 * route.sink.len() as u64 + route.route.len() as u64 + 192
         })
@@ -583,11 +562,9 @@ impl SinkChanges {
         record: StoredEvent<'_>,
         holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
-        if let StoredEvent::Kept(record) = record {
-            for route in record.routes() {
-                if holds(route.sink) && self.owed(changes, id, route)?.is_some() {
-                    return Ok(true);
-                }
+        for route in record.routes() {
+            if holds(route.sink) && self.owed(changes, id, route)?.is_some() {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -605,9 +582,6 @@ impl SinkChanges {
         missed: bool,
         overflow: Option<(&str, u64)>,
     ) -> Result<()> {
-        let StoredEvent::Kept(record) = record else {
-            return Ok(());
-        };
         let mut advanced = false;
         for route in record.routes() {
             if overflow.is_some_and(|(sink, _)| route.sink != sink) {
@@ -623,15 +597,13 @@ impl SinkChanges {
                     self.released.record(id)?;
                 }
                 let damaged = || changes.damaged("inconsistent sink position");
-                position.settle(bill).ok_or_else(damaged)?;
                 if missed {
-                    position.missed_deliveries = position
-                        .missed_deliveries
-                        .checked_add(1)
-                        .ok_or_else(damaged)?;
+                    position.settle_missed(bill).map_err(|_| damaged())?;
                     let after = id.following();
                     position.missed_before =
                         Some(position.missed_before.map_or(after, |m| m.max(after)));
+                } else {
+                    position.settle(bill).ok_or_else(damaged)?;
                 }
                 match self.positions.get_mut(route.sink) {
                     Some(saved) => *saved = position,
@@ -680,7 +652,7 @@ impl SinkChanges {
 // A write refused for room: what the saved events can do for it.
 
 /// The hint of a write refused for room that deleting every saved event cannot make fit.
-pub(crate) const NEVER_FITS: &str =
+const NEVER_FITS: &str =
     "the write needs more room than deleting every saved event makes; raise the disk limit";
 
 impl ChangeSet {

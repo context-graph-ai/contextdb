@@ -16,10 +16,11 @@ use super::disk::SINK_POS;
 use super::{ChangeSet, Key, Read as _, View, staged_bytes};
 use crate::memory::Lease;
 use crate::types::event::EventId;
-use crate::types::{Result, TxId};
+use crate::types::{Error, Result, TxId};
 
 const POSITION: u8 = b'P';
 const PENDING: u8 = b'Q';
+const PENDING_HEADER: usize = 2 + size_of::<u32>();
 /// The bytes of a sink's position: `next` (12), `waiting` (8), flags (1), the time of the last
 /// delivery (8), `missed_before` (12), the last failure (1), `waiting_bytes` (8) and
 /// `missed_deliveries` (8). The flags say which of the time, mark and failure are present.
@@ -67,6 +68,17 @@ impl SinkPosition {
         let waiting_bytes = self.waiting_bytes.checked_sub(bytes)?;
         (self.waiting, self.waiting_bytes) = (waiting, waiting_bytes);
         Some(())
+    }
+
+    pub(crate) fn settle_missed(&mut self, bytes: u64) -> Result<()> {
+        let damaged = || Error::StoreCorrupted {
+            path: Default::default(),
+            reason: "inconsistent sink position".to_owned(),
+        };
+        let missed = self.missed_deliveries.checked_add(1).ok_or_else(damaged)?;
+        self.settle(bytes).ok_or_else(damaged)?;
+        self.missed_deliveries = missed;
+        Ok(())
     }
 }
 
@@ -183,8 +195,10 @@ fn position_key(sink: &str) -> Key {
 
 /// What every pending record of `sink` begins with.
 fn pending_prefix(sink: &str) -> Vec<u8> {
-    let length = (sink.len() as u32).to_be_bytes();
-    [&[SINK_POS, PENDING][..], &length, sink.as_bytes()].concat()
+    let mut header = [0; PENDING_HEADER];
+    header[..2].copy_from_slice(&[SINK_POS, PENDING]);
+    header[2..].copy_from_slice(&(sink.len() as u32).to_be_bytes());
+    [&header[..], sink.as_bytes()].concat()
 }
 
 fn pending_key(id: PendingId<'_>) -> Key {
@@ -198,7 +212,7 @@ fn pending_key(id: PendingId<'_>) -> Key {
 
 /// The pending delivery a key of `sink` names.
 pub(super) fn pending_id<'k>(sink: &'k str, key: &'k [u8]) -> Option<PendingId<'k>> {
-    let rest = key.get(6 + sink.len()..)?;
+    let rest = key.get(PENDING_HEADER + sink.len()..)?;
     let (commit, rest) = rest.split_first_chunk::<8>()?;
     let (index, route) = rest.split_first_chunk::<4>()?;
     let index = u32::from_be_bytes(*index);
@@ -220,9 +234,12 @@ fn pending_range(sink: &str, after: Option<Key>) -> (Bound<Key>, Bound<Key>) {
 fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
     let bytes: &[u8; POSITION_BYTES] = bytes.try_into().ok()?;
     let at = |from: usize| u64::from_le_bytes(bytes[from..from + 8].try_into().unwrap());
-    let index = |from: usize| u32::from_le_bytes(bytes[from..from + 4].try_into().unwrap());
+    let id = |from: usize| EventId::from_le_bytes(bytes[from..from + 12].try_into().unwrap());
     let flags = bytes[20];
-    if flags > 7 || index(8) == u32::MAX || (flags & 2 != 0 && index(37) == u32::MAX) {
+    let next = id(0);
+    let missed_before = (flags & 2 != 0).then(|| id(29));
+    let invalid = |id: EventId| id.index() == u32::MAX;
+    if flags > 7 || invalid(next) || missed_before.is_some_and(invalid) {
         return None;
     }
     let failure = match flags & 4 {
@@ -230,12 +247,12 @@ fn decode_position(bytes: &[u8]) -> Option<SinkPosition> {
         _ => Some(DeliveryFailure::from_code(bytes[41])?),
     };
     Some(SinkPosition {
-        next: EventId::new(TxId(at(0)), index(8)),
+        next,
         waiting: at(12),
         waiting_bytes: at(42),
         missed_deliveries: at(50),
         last_delivered_at_ms: (flags & 1 != 0).then(|| at(21) as i64),
-        missed_before: (flags & 2 != 0).then(|| EventId::new(TxId(at(29)), index(37))),
+        missed_before,
         last_failure: failure,
     })
 }
@@ -474,13 +491,11 @@ fn encode_position(position: &SinkPosition) -> Vec<u8> {
         | u8::from(position.missed_before.is_some()) << 1
         | u8::from(position.last_failure.is_some()) << 2;
     let missed = position.missed_before.unwrap_or(EventId::new(TxId(0), 0));
-    out.extend(position.next.commit().get().to_le_bytes());
-    out.extend(position.next.index().to_le_bytes());
+    out.extend(position.next.to_le_bytes());
     out.extend(position.waiting.to_le_bytes());
     out.push(flags);
     out.extend(position.last_delivered_at_ms.unwrap_or(0).to_le_bytes());
-    out.extend(missed.commit().get().to_le_bytes());
-    out.extend(missed.index().to_le_bytes());
+    out.extend(missed.to_le_bytes());
     out.push(position.last_failure.map_or(0, |failure| failure as u8));
     out.extend(position.waiting_bytes.to_le_bytes());
     out.extend(position.missed_deliveries.to_le_bytes());

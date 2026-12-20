@@ -15,9 +15,7 @@ use crate::store::{
 };
 use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
-use crate::types::{
-    Ceiling, ColumnType, ContextId, Error, Result, SinkOverflowPolicy, TxId, Value,
-};
+use crate::types::{Ceiling, ColumnType, ContextId, Error, Result, SinkOverflowPolicy, Value};
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
 /// the row as the commit leaves it, or the removed row for a delete.
@@ -291,10 +289,8 @@ pub(crate) fn save_purges(
                 let fields = stored_access(&first, table, &row, &mut scratch)?;
                 save(&noted, access(&fields))?;
             } else {
-                let bytes = noted.as_bytes();
-                let (commit, index) = bytes.split_first_chunk::<8>().ok_or_else(damaged)?;
-                let index = u32::from_le_bytes(index.try_into().map_err(|_| damaged())?);
-                let saved = EventId::new(TxId(u64::from_le_bytes(*commit)), index);
+                let saved =
+                    EventId::from_le_bytes(noted.as_bytes().try_into().map_err(|_| damaged())?);
                 let found = first.with_event(saved, |bytes| {
                     let StoredEvent::Kept(record) = first.read_event(bytes)? else {
                         return Err(damaged());
