@@ -6,9 +6,8 @@ use super::*;
 
 /// Runs the sink's SQL function for `selected` and commits its writes with the sink's position.
 ///
-/// The saved values are bound before the writer's turn is taken, since that reads only the
-/// chosen event. Under the turn it checks that the Rust code the function's write needs is
-/// here, and that the delivery is still owed by the same sink and function. Only then are old
+/// The saved values and column defaults are bound before taking the writer's turn.
+/// Under the turn it checks that the Rust code the function's write needs is here, and that the delivery is still owed by the same sink and function. Only then are old
 /// events deleted for room, without waiting, and the check of the delivery is made again, since
 /// that can delete the event. A delivery no longer owed is chosen afresh from the sink's saved
 /// position.
@@ -21,19 +20,24 @@ pub(super) fn run_sql_delivery(
     let generation = open.cancelled.load(Relaxed);
     let now = crate::system::now_millis(&*open.clock);
     let mut held = open.quota.lease(0, "SQL delivery")?;
-    let params = match bind(&function.reads, &mut selected.event.payload, &mut held) {
+    let params = match bind(
+        open,
+        &function.reads,
+        &mut selected.event.payload,
+        &mut held,
+    ) {
         Ok(params) => params,
         Err(error) => return save_refused_delivery(open, runner, &selected, pass, error.into()),
     };
     let turn = open.turn()?;
-    admit_code(open, function)?;
-    if !still_bound(open, runner, &selected)? {
+    open.admit_statement(&function.plan, &Reader::admin(), None)?;
+    if unavailable(open, runner, &selected, None)?.is_some() {
         drop(turn);
         return pass.reselect(open);
     }
     pass.report.progressed = true;
     let turn = turn.delete_old_events_without_waiting()?;
-    if !still_bound(open, runner, &selected)? {
+    if unavailable(open, runner, &selected, None)?.is_some() {
         drop(turn);
         return pass.reselect(open);
     }
@@ -44,46 +48,25 @@ pub(super) fn run_sql_delivery(
             stage.run(&function.plan, (text, parsing, None), &params, generation)
         })
     });
-    let committed = match ran {
-        Err(error) if stage.changes.missing_pages.is_some() => {
-            Err(stage.release_and_delete_old_events(error))
-        }
-        Err(error) => {
-            drop(stage);
-            Err(Refusal::from(error))
-        }
-        Ok(_) => {
-            let changes = stage.work().changes;
-            match stage_sql_delivered(changes, &mut held, &selected, now) {
-                Ok(()) => stage.commit_delivery(Engine),
-                Err(error) => {
-                    drop(stage);
-                    Err(Refusal::from(error))
-                }
-            }
-        }
-    };
+    let staged = ran.and_then(|_| {
+        let changes = stage.work().changes;
+        advance_past(changes, &mut held, &selected)?;
+        stage_outcome(
+            changes,
+            selected.id.borrowed(),
+            selected.pending,
+            DeliveryOutcome::Delivered,
+            now,
+        )
+    });
+    let committed = stage
+        .finish_staging(staged)
+        .and_then(|(stage, ())| stage.commit_delivery(Engine));
     let Err(refusal) = committed else {
-        pass.report.delivered += 1;
-        open.deliveries.update_counters(&selected.id.sink, |c| {
-            c.metrics.delivered += 1;
-            c.metrics.retried += u64::from(selected.source.record_or_fresh().attempts > 0);
-        });
+        pass.count_saved_outcome(open, &selected.outcome(DeliveryOutcome::Delivered));
         return Ok(());
     };
     save_refused_delivery(open, runner, &selected, pass, refusal)
-}
-
-/// Refuses with `CallbackMissing`, changing nothing, a SQL delivery whose function writes a
-/// table with a trigger that runs Rust code this open was not given. The delivery stays owed.
-pub(super) fn admit_code(open: &Open, function: &Function) -> Result<()> {
-    if !open.triggers.without_code {
-        return Ok(());
-    }
-    match function.plan.written_table() {
-        Some(table) => open.triggers.admit(&open.newest()?.1, table),
-        None => Ok(()),
-    }
 }
 
 /// Handles a SQL sink delivery that failed.
@@ -104,40 +87,48 @@ fn save_refused_delivery(
     pass: &mut PassState,
     refusal: Refusal,
 ) -> Result<()> {
-    let Refusal {
-        error,
-        deleting_old_events,
-        rollback,
-    } = refusal;
-    if deleting_old_events.is_some() || rollback.is_some() {
-        let steps = [
-            (&deleting_old_events, "deleting old events"),
-            (&rollback, "saving the rolled-back firings"),
-        ];
-        let failed: Vec<_> = steps
-            .iter()
-            .filter(|(error, _)| error.is_some())
-            .map(|(_, step)| *step)
-            .collect();
+    let mut cause = &refusal.error;
+    while let Error::TriggerFunctionFailed { error, .. } = cause {
+        cause = error;
+    }
+    let steps = match (
+        refusal.deleting_old_events.is_some(),
+        refusal.rollback.is_some(),
+    ) {
+        (true, true) => Some("deleting old events and saving the rolled-back firings"),
+        (true, false) => Some("deleting old events"),
+        (false, true) => Some("saving the rolled-back firings"),
+        (false, false) => None,
+    };
+    if let Some(steps) = steps {
         let sink = &selected.id.sink;
         pass.failure = Some(format!(
-            "sink '{sink}': the function's write was refused, and then {} failed",
-            failed.join(" and ")
+            "sink '{sink}': the function's write was refused, and then {steps} failed"
         ));
     }
-    match (refused(&error), rollback.or(deleting_old_events)) {
-        (Refused::MemoryOrMissingCode, _) => return Err(error),
-        (_, Some(cleanup)) => return Err(*cleanup),
-        (Refused::Engine, None) => return Err(error),
-        (Refused::Function, None) => {}
+    if matches!(
+        cause,
+        Error::MemoryLimitExceeded { .. } | Error::CallbackMissing { .. }
+    ) {
+        return Err(refusal.error);
+    }
+    if steps.is_some() || cause.is_engine_error() {
+        return Err(refusal.into_error());
     }
     let now = crate::system::now_millis(&*open.clock);
     // Saved only while the same sink and function still owe the same delivery.
     let saved = with_outcome_saved(open, None, |changes, _| {
-        if !same_runner(open, runner, &selected.id.sink)? || !still_owed(changes, selected)? {
+        if unavailable(open, runner, selected, Some(changes))?.is_some() {
             return Ok(false);
         }
-        stage_sql_function_failed(changes, selected, now).map(|()| true)
+        stage_outcome(
+            changes,
+            selected.id.borrowed(),
+            selected.pending,
+            DeliveryOutcome::FunctionFailed,
+            now,
+        )
+        .map(|()| true)
     })?
     .stage_result;
     pass.reselect(open)?;
@@ -150,87 +141,32 @@ fn save_refused_delivery(
     Ok(())
 }
 
-/// What refused a SQL delivery, looked at through any trigger failures around it.
-enum Refused {
-    /// A memory refusal or missing Rust code, returned as it is ahead of any failure to clean
-    /// up after it.
-    MemoryOrMissingCode,
-    /// An engine error.
-    Engine,
-    /// The function's own refusal: a statement error, a broken rule, a veto.
-    Function,
-}
-
-/// What refused a SQL delivery with `error`.
-fn refused(error: &Error) -> Refused {
-    match error {
-        Error::MemoryLimitExceeded { .. } | Error::CallbackMissing { .. } => {
-            Refused::MemoryOrMissingCode
-        }
-        Error::TriggerFunctionFailed { error, .. } => refused(error),
-        error if error.is_engine_error() => Refused::Engine,
-        _ => Refused::Function,
-    }
-}
-
 /// The parameters of a SQL sink's function: the saved values of the columns it reads, moved
 /// out of `payload` under their parameter names. The map and the names are charged to `held`
 /// before any name is made or any value moves. A function that reads no row takes none.
 fn bind(
+    open: &Open,
     reads: &RowRead,
     payload: &mut SinkPayload,
     held: &mut Lease,
 ) -> Result<HashMap<String, Value>> {
-    let RowRead::Columns { table, columns } = reads else {
+    let RowRead::Columns { table, .. } = reads else {
         return Ok(HashMap::new());
     };
-    let values = match payload {
-        SinkPayload::Row {
-            table: saved,
-            values,
-            ..
-        } if *saved == *table => values,
-        _ => {
-            let detail = format!("saved event does not supply table '{table}'");
-            return Err(Error::PlanError(detail));
-        }
-    };
-    let names: usize = columns
-        .iter()
-        .map(|column| table.len() + 1 + column.len())
-        .sum();
-    let entries = columns.len() as u64 * crate::memory::node::<(String, Value)>();
-    held.grow(entries + names as u64)?;
-    let mut params = HashMap::with_capacity(columns.len());
-    for column in columns {
-        let name = crate::schema::param_name(table, column);
-        let Some(value) = values.remove(column) else {
-            let detail = format!("saved event does not contain column '{name}'");
-            return Err(Error::PlanError(detail));
-        };
-        params.insert(name, value);
+    if let SinkPayload::Row {
+        table: saved,
+        values,
+        ..
+    } = payload
+        && saved == table
+    {
+        let catalog = open.newest()?.1;
+        let table = catalog
+            .table(table)
+            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        return reads.bind(table, held, |_, name, _| Ok(values.remove(name)));
     }
-    Ok(params)
-}
-
-/// Marks a SQL delivery done, in the same commit as the function's writes. A delivery taken
-/// from the log moves the sink's position past it first, and any other deliveries the position
-/// passes are saved as pending.
-fn stage_sql_delivered(
-    changes: &mut ChangeSet,
-    held: &mut Lease,
-    selected: &Selected,
-    now: i64,
-) -> Result<()> {
-    advance_past(changes, held, selected)?;
-    let (id, record) = (selected.id.borrowed(), selected.source.saved_record());
-    stage_outcome(changes, id, record, DeliveryOutcome::Delivered, now)
-}
-
-/// Saves `function failed` as the sink's last failure, in a commit of its own. The delivery
-/// stays owed and the sink's position stays where it was.
-fn stage_sql_function_failed(changes: &mut ChangeSet, selected: &Selected, now: i64) -> Result<()> {
-    let id = selected.id.borrowed();
-    let record = selected.source.saved_record();
-    stage_outcome(changes, id, record, DeliveryOutcome::FunctionFailed, now)
+    Err(Error::PlanError(format!(
+        "saved event does not supply table '{table}'"
+    )))
 }

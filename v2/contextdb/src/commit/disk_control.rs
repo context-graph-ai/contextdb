@@ -59,19 +59,6 @@ pub(super) struct DeletedForRoom {
 }
 
 impl Open {
-    /// Refuses `plan` when it no longer passes against the declarations as they are now: what
-    /// it names must exist, a function it declares must read what its sinks and triggers
-    /// supply, and `reader` must hold its write grants.
-    pub(crate) fn statement_still_valid(
-        &self,
-        plan: &crate::sql::Plan,
-        reader: &crate::query::Reader,
-    ) -> Result<()> {
-        let catalog = self.newest()?.1;
-        crate::schema::check_statement_dependencies(plan, &catalog, &self.quota)?;
-        crate::query::check_write_grant_table(plan, &catalog, reader)
-    }
-
     /// Takes the writer's turn for a host write. Each time it gets the turn it runs `check`, and
     /// then, before handing the turn over, deletes the oldest saved events, in commits of their
     /// own, while the disk is short of room or the log is past `EVENT_LOG_MAX`. If `check`
@@ -89,12 +76,12 @@ impl Open {
         loop {
             let held = self.turn()?;
             check()?;
+            if !wait {
+                return held.delete_old_events_without_waiting();
+            }
             let Some(usage) = self.delete_old_events_before_write(&held)? else {
                 return Ok(held);
             };
-            if !wait {
-                return Err(self.no_room_now(usage)?);
-            }
             let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
             let removed = last_cycle.removed_records.unwrap_or(0);
             let expired = last_cycle.expired_rows.unwrap_or(0);

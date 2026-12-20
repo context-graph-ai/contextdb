@@ -222,11 +222,6 @@ impl Deliveries {
         }
     }
 
-    /// Counts a pass begun, and answers the count of passes and seeks it begins at.
-    pub(crate) fn begin_pass(&self) -> u64 {
-        self.bump_passes_and_seeks()
-    }
-
     /// The count of passes begun and sinks moved so far.
     pub(crate) fn passes_and_seeks(&self) -> u64 {
         self.passes_and_seeks
@@ -234,7 +229,7 @@ impl Deliveries {
     }
 
     /// Adds one to the count of passes and seeks, and answers the new count.
-    fn bump_passes_and_seeks(&self) -> u64 {
+    pub(crate) fn bump_passes_and_seeks(&self) -> u64 {
         self.passes_and_seeks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
@@ -250,8 +245,8 @@ impl Deliveries {
         *locked(&self.resume) = resume;
     }
 
-    pub(crate) fn connected(&self, name: &str) -> bool {
-        locked(&self.callbacks).contains_key(name)
+    pub(crate) fn connected(&self, sink: &crate::types::SinkDecl) -> bool {
+        sink.sink_type.function().is_none() && locked(&self.callbacks).contains_key(&sink.name)
     }
 
     /// Whether the sink's code is the connection of `generation`. Takes no hold on the code: the
@@ -285,12 +280,6 @@ impl Deliveries {
             }
         };
         Ok(change(sink_counters))
-    }
-
-    /// Makes the sink's counters if this open has none yet, counting their memory against the
-    /// memory limit.
-    pub(crate) fn reserve_counters(&self, quota: &Quota, sink: &str) -> Result<()> {
-        self.with_or_create_sink_counters(quota, sink, |_| ())
     }
 
     /// Changes the sink's counters when this open has them. Makes none and allocates nothing.
@@ -374,7 +363,7 @@ impl Deliveries {
                     status.sinks.push(SinkStatus {
                         name: sink.name.clone(),
                         sink_type: sink.sink_type.as_str().into(),
-                        callback_registered: live && self.connected(&sink.name),
+                        callback_registered: live && self.connected(sink),
                         metrics: metrics?,
                     });
                 }

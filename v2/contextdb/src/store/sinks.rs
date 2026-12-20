@@ -298,18 +298,6 @@ impl View {
             each(id, decode_pending(value).ok_or_else(bad)?)
         })
     }
-
-    /// The pending delivery `id`, when there is one.
-    pub(crate) fn pending(&self, id: PendingId<'_>) -> Result<Option<PendingDelivery>> {
-        let key = pending_key(id);
-        let found = self.told(self.tables.vectors.get(key.0.as_slice()))?;
-        let found = found.map(|found| decode_pending(found.value()));
-        found.map_or(Ok(None), |found| {
-            found
-                .map(Some)
-                .ok_or_else(|| self.damaged("an invalid pending delivery"))
-        })
-    }
 }
 
 /// How many pending deliveries' keys removing a sink's pending deliveries holds at once.
@@ -318,26 +306,18 @@ const PENDING_BATCH: usize = 256;
 impl ChangeSet {
     /// The sink's position as this change set leaves it.
     pub(crate) fn staged_position(&self, sink: &str) -> Result<Option<SinkPosition>> {
-        match self.vectors.get(&position_key(sink)) {
-            Some(Some(staged)) => decode_position(staged)
-                .map(Some)
-                .ok_or_else(|| self.damaged("an invalid sink record")),
-            Some(None) => Ok(None),
-            None => self
-                .base
-                .sink_position(sink, &mut self.reserved.peak_lease().lease()),
-        }
+        let mut lease = self.reserved.peak_lease().lease();
+        lease.grow(2 + sink.len() as u64)?;
+        self.staged_or_stored(&position_key(sink), None, |bytes| {
+            decode_position(bytes).ok_or_else(|| self.damaged("an invalid sink record"))
+        })
     }
 
     /// The pending delivery `id` as this change set leaves it.
     pub(crate) fn staged_pending(&self, id: PendingId<'_>) -> Result<Option<PendingDelivery>> {
-        match self.vectors.get(&pending_key(id)) {
-            Some(Some(staged)) => decode_pending(staged)
-                .map(Some)
-                .ok_or_else(|| self.damaged("an invalid pending delivery")),
-            Some(None) => Ok(None),
-            None => self.base.pending(id),
-        }
+        self.staged_or_stored(&pending_key(id), None, |bytes| {
+            decode_pending(bytes).ok_or_else(|| self.damaged("an invalid pending delivery"))
+        })
     }
 
     /// Adds `deliveries` to what the sink waits for. `first` is where a sink with no record starts.

@@ -282,30 +282,24 @@ fn syntax_error(text: &str, error: &pest::error::Error<Rule>) -> Error {
 
 /// Whether the statement `text` begins with is a CREATE SINK, after any number of EXPLAIN, or
 /// `None` when nothing but comments and space is left to tell.
-fn creates_sink(mut text: &str) -> Option<bool> {
-    let mut word = |word: &str| {
-        text = skip_trivia(text)?;
-        let head = text.as_bytes().get(..word.len());
-        let found = head.is_some_and(|head| head.eq_ignore_ascii_case(word.as_bytes()));
-        text = &text[word.len() * usize::from(found)..];
-        Some(found)
+fn creates_sink(text: &str) -> Option<bool> {
+    // The grammar accepts adjacent keywords. Redact even EXPLAINCreateSinkx.
+    let mut tokens = Tokens { text, at: 0 };
+    let mut rest = "";
+    let mut word = |keyword: &str| {
+        if rest.is_empty() {
+            rest = tokens.next()?;
+        }
+        let matches = rest
+            .get(..keyword.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(keyword));
+        if matches {
+            rest = &rest[keyword.len()..];
+        }
+        Some(matches)
     };
     while word("EXPLAIN")? {}
     Some(word("CREATE")? && word("SINK").unwrap_or(false))
-}
-
-/// `text` after its leading space and comments, or `None` when nothing else is left.
-fn skip_trivia(mut text: &str) -> Option<&str> {
-    loop {
-        text = text.trim_start();
-        text = if let Some(rest) = text.strip_prefix("--") {
-            rest.split_once('\n')?.1
-        } else if let Some(rest) = text.strip_prefix("/*") {
-            rest.split_once("*/")?.1
-        } else {
-            return (!text.is_empty()).then_some(text);
-        }
-    }
 }
 
 pub(crate) fn depth_error(depth: usize) -> Error {

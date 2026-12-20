@@ -774,13 +774,10 @@ impl<A> Database<A> {
             if matches!(plan.effect(), Effect::Declares | Effect::WritesRows) {
                 // Checked before the writing turn and before `on_ddl`, so an unauthorized
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
-                open.admit_statement(&plan, &self.inner.reader)?;
+                let reader = &self.inner.reader;
+                let admit = || open.admit_statement(&plan, reader, None);
+                admit()?;
                 if matches!(plan.effect(), Effect::Declares) {
-                    crate::schema::check_statement_dependencies(
-                        &plan,
-                        &open.newest()?.1,
-                        &open.quota,
-                    )?;
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
                 // Taken before the statement reads anything, so no other commit can overtake it.
@@ -792,12 +789,10 @@ impl<A> Database<A> {
                     return Err(Error::CallbackReentry { operation });
                 }
                 let _delivery = alone.map(|_| locked(&open.deliveries.active));
-                let reader = &self.inner.reader;
-                let held =
-                    open.writing_turn_with_room(&|| open.statement_still_valid(&plan, reader))?;
+                let held = open.writing_turn_with_room(&admit)?;
                 let through = matches!(plan, Plan::Delete(_) | Plan::Purge(_) | Plan::Update(_));
                 let through = through || plan.effect() == Effect::Declares;
-                let mut staged = held.stage(through, &self.inner.reader)?;
+                let mut staged = held.stage(through, reader)?;
                 staged.alone(alone.is_some());
                 let dropping = match &plan {
                     Plan::DropNamed {
@@ -835,15 +830,8 @@ impl<A> Database<A> {
                 } else {
                     staged.run(&plan, (sql, parse, form), params, generation)
                 };
-                // A part refused for room: the failed change set is dropped to let go of its
-                // pages, and the writing turn is kept while old events are deleted for room, so
-                // no other write takes that room first.
-                let result = match staging {
-                    Err(error) if staged.changes.missing_pages.is_some() => {
-                        return Err(staged.release_and_delete_old_events(error).into_error());
-                    }
-                    staging => staging?,
-                };
+                let (staged, result) =
+                    staged.finish_staging(staging).map_err(|r| r.into_error())?;
                 let quota = staged.quota.clone();
                 let (committed, detached) = match &dropping {
                     Some((name, dropped)) => staged.commit_dropping_sink((name, dropped)),

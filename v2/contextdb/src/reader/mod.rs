@@ -177,9 +177,9 @@ impl WriterSinks {
     }
 
     /// The question a statement is given, `None` when no writer is open.
-    pub(crate) fn connected(&self) -> Option<impl Fn(&str) -> bool + '_> {
+    pub(crate) fn connected(&self) -> Option<impl Fn(&crate::types::SinkDecl) -> bool + '_> {
         let deliveries = self.0.as_ref()?.0.as_ref();
-        Some(move |sink: &str| deliveries.connected(sink))
+        Some(move |sink: &crate::types::SinkDecl| deliveries.connected(sink))
     }
 
     /// The writer's status mode while it is open; offline otherwise.
@@ -372,10 +372,7 @@ impl ReadSession {
         admin(&self.reader, Some("event_bus_status"))?;
         let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
-        let live = self
-            .live
-            .as_ref()
-            .and_then(|(deliveries, mode)| Some((deliveries.upgrade()?, *mode)));
+        let live = WriterSinks::new(self.live.as_ref()).0;
         let (deliveries, mode) = live.unwrap_or_else(|| (Default::default(), StatusMode::Offline));
         let all = deliveries.status(&view, &catalog, &self.quota, mode)?;
         self.fits(all.text_bytes())?;

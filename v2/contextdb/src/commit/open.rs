@@ -123,7 +123,7 @@ impl Open {
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
     ) -> Result<QueryResult> {
         let limits = crate::query::ReadLimits::unlimited();
-        let connected = |sink: &str| self.deliveries.connected(sink);
+        let connected = |sink: &crate::types::SinkDecl| self.deliveries.connected(sink);
         let mut counted =
             query::Work::new(&limits, &*self.clock, &self.cancelled, (None, self.verify))
                 .since(generation);
@@ -144,12 +144,41 @@ impl Open {
     }
 
     /// Checks authority and required host code for a statement before it runs or waits for a turn.
-    pub(crate) fn admit_statement(&self, plan: &Plan, reader: &query::Reader) -> Result<()> {
+    /// Before taking a turn, check dependencies against the latest declarations. In a
+    /// transaction the final declarations are checked together and its own triggers apply.
+    pub(crate) fn admit_statement(
+        &self,
+        plan: &Plan,
+        reader: &query::Reader,
+        staged: Option<&Staged>,
+    ) -> Result<()> {
         admin(reader, plan.admin_only())?;
         if let Plan::DeclareNamed(decl, _) = plan {
             self.triggers.require_callback(decl)?;
         }
-        query::check_write_grant_table(plan, &self.newest()?.1, reader)
+        let catalog = self.newest()?.1;
+        query::check_write_grant_table(plan, &catalog, reader)?;
+        let catalog = match staged {
+            None => {
+                schema::check_statement_dependencies(plan, &catalog, &self.quota)?;
+                &catalog
+            }
+            Some(stage)
+                if matches!(
+                    (stage.kind, plan.effect()),
+                    (Staging::Schema, Effect::WritesRows) | (Staging::Rows, Effect::Declares)
+                ) =>
+            {
+                return Err(Error::MixedSchemaAndRowWrite);
+            }
+            Some(stage) => &stage.catalog,
+        };
+        if self.triggers.without_code
+            && let Some(name) = plan.written_table()
+        {
+            self.triggers.admit(catalog, name)?;
+        }
+        Ok(())
     }
 
     fn statement(
@@ -171,7 +200,7 @@ impl Open {
         parsing.grow(sql::planning(text))?;
         // One time for the whole statement.
         let now = system::now_millis(&*self.clock);
-        self.admit_statement(plan, reader)?;
+        self.admit_statement(plan, reader, Some(staged))?;
         if !matches!(plan.effect(), Effect::Reads) {
             staged
                 .quota
@@ -179,9 +208,6 @@ impl Open {
         }
         let result = match plan.effect() {
             Effect::Declares => {
-                if staged.kind == Staging::Rows {
-                    return Err(Error::MixedSchemaAndRowWrite);
-                }
                 let mut plan = plan.clone();
                 schema::named(&mut plan, &staged.catalog)?;
                 let declared = Self::declare(
@@ -207,9 +233,6 @@ impl Open {
                 }
             }
             Effect::WritesRows => {
-                if staged.kind == Staging::Schema {
-                    return Err(Error::MixedSchemaAndRowWrite);
-                }
                 let (catalog, changes) = (&staged.catalog, &mut staged.changes);
                 let partitions = &mut staged.partitions;
                 let kept = query::Kept::new(staged.quota.peak_lease("expression evaluation")?);
@@ -219,7 +242,6 @@ impl Open {
                 };
                 // A callback's statement is staged in memory, over the rows its commit wrote.
                 let part: stage::Part = &part;
-                let admit = |catalog: &Catalog, table: &str| self.triggers.admit(catalog, table);
                 let given = stage::Given {
                     part: (!self.triggers.firing_here()).then_some(part),
                     params,
@@ -230,7 +252,6 @@ impl Open {
                     now,
                     number: staged.number,
                     examined: Some((&counted.examined, Some(counted))),
-                    absent: self.triggers.without_code.then_some(&admit),
                 };
                 let applied = stage::apply(plan, &given, changes, partitions);
                 if applied.is_ok() && !changes.is_empty() {
@@ -478,8 +499,7 @@ impl Open {
             .then(|| crate::settings::disk_ceiling(n))
             .filter(|next| *next > *locked(&self.disk));
         if raise.is_none() {
-            self.delete_old_events_over_cap(&held, None)?;
-            self.delete_old_events_until_room(&held)?;
+            self.delete_old_events_before_write(&held)?;
         }
         let mut staged = held.begin()?;
         staged.1.memory_limit = memory_limit;

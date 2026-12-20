@@ -268,14 +268,7 @@ pub(crate) fn check_write_grant_table(
     catalog: &Catalog,
     reader: &Reader,
 ) -> Result<()> {
-    use crate::sql::Plan::{Delete, Insert, Update};
-    let name = match plan {
-        Insert(insert) => &insert.table,
-        Update(update) => &update.table,
-        Delete(delete) => &delete.table,
-        _ => return Ok(()),
-    };
-    match catalog.table(name) {
+    match plan.written_table().and_then(|name| catalog.table(name)) {
         Some(table) => grant_table(table, catalog, reader).map(drop),
         None => Ok(()),
     }

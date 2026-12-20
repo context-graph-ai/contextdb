@@ -240,43 +240,17 @@ impl<'a> EvalContext<'a> {
 
 /// True if this expression or a nested SELECT can reach RAISE.
 pub(super) fn contains_raise(expr: &Expr) -> bool {
-    match expr {
+    holds(expr, |e| match e {
         Expr::Raise { .. } => true,
-        Expr::Subquery(query) => select_raises(query),
-        Expr::InSubquery { expr, query, .. } => contains_raise(expr) || select_raises(query),
-        _ => crate::sql::inside(expr).any(contains_raise),
-    }
+        Expr::Subquery(q) | Expr::InSubquery { query: q, .. } => select_raises(q),
+        _ => false,
+    })
 }
 
-/// True if any expression of `select`, or of a SELECT it holds, can reach RAISE.
 fn select_raises(select: &Select) -> bool {
-    use crate::sql::ast::FromItem;
-    let graphs = (select
-        .from
-        .iter()
-        .chain(select.joins.iter().map(|join| &join.item)))
-    .filter_map(|item| match item {
-        FromItem::Graph(graph) => Some(graph),
-        FromItem::Table { .. } => None,
-    });
-    let columns = |columns: &[crate::sql::ast::SelectColumn]| {
-        columns.iter().any(|column| contains_raise(&column.expr))
-    };
-    let exprs = (select
-        .filter
-        .iter()
-        .chain(&select.having)
-        .chain(&select.group_by))
-    .chain(select.joins.iter().filter_map(|join| join.on.as_ref()))
-    .chain(select.order_by.iter().map(|key| &key.expr));
-    columns(&select.columns)
-        || exprs.into_iter().any(contains_raise)
-        || graphs
-            .into_iter()
-            .any(|graph| columns(&graph.columns) || graph.filter.iter().any(contains_raise))
-        || (select.with.iter().map(|(_, inner)| inner))
-            .chain(select.union.iter().map(|(_, inner)| inner))
-            .any(select_raises)
+    super::subquery::expressions(select).any(|(e, _)| contains_raise(e))
+        || select.with.iter().any(|(_, q)| select_raises(q))
+        || select.union.iter().any(|(_, q)| select_raises(q))
 }
 
 /// Works out one expression against one row. The only expression evaluator in the library.
@@ -928,16 +902,9 @@ fn json(left: &Json, right: &Json) -> Ordering {
 /// The order of working keys, independent of SQL's cross-type conversions. Integers and reals
 /// share a numeric rank, and NULL sorts last.
 pub(crate) fn sort_order(left: &Value, right: &Value) -> Ordering {
-    let rank = |value: &Value| match value {
-        Value::Bool(_) => 1,
-        Value::Int64(_) | Value::Float64(_) => 2,
-        Value::Json(_) => 3,
-        Value::Text(_) => 4,
-        Value::Timestamp(_) => 5,
-        Value::TxId(_) => 6,
-        Value::Uuid(_) => 7,
-        Value::Vector(_) => 8,
-        Value::Null => 0xFE,
+    let rank = |value: &Value| match crate::store::form(value) {
+        0 => 0xFE,
+        kind => kind,
     };
     rank(left)
         .cmp(&rank(right))

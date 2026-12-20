@@ -317,7 +317,7 @@ impl<'a> NameList<'a> {
     pub(crate) fn take_stored(count: u32, bytes: &mut &'a [u8]) -> Option<Self> {
         let all = *bytes;
         for _ in 0..count {
-            next_name(bytes)?;
+            take_text(bytes)?;
         }
         let bytes = &all[..all.len() - bytes.len()];
         Some(Self(Names::Stored { count, bytes }))
@@ -357,7 +357,7 @@ impl<'a> Iterator for NameIter<'a> {
     fn next(&mut self) -> Option<&'a str> {
         match &mut self.0 {
             NamesIter::Staged(names) => names.next().map(String::as_str),
-            NamesIter::Stored(bytes) => next_name(bytes),
+            NamesIter::Stored(bytes) => take_text(bytes),
         }
     }
 }
@@ -419,12 +419,14 @@ impl<'a> CommitSummary<'a> {
 }
 
 /// Takes one stored name off the front of `bytes`; `None` when the bytes do not hold one.
-fn next_name<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+pub(crate) fn take_text<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+    std::str::from_utf8(take_bytes(bytes)?).ok()
+}
+pub(crate) fn take_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (len, rest) = bytes.split_first_chunk::<4>()?;
-    let len = usize::try_from(u32::from_le_bytes(*len)).ok()?;
-    let (name, rest) = rest.split_at_checked(len)?;
+    let (taken, rest) = rest.split_at_checked(usize::try_from(u32::from_le_bytes(*len)).ok()?)?;
     *bytes = rest;
-    std::str::from_utf8(name).ok()
+    Some(taken)
 }
 
 /// The commit layer: what every event of one commit shares.

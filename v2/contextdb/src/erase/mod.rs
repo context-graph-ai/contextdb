@@ -30,7 +30,6 @@ pub(crate) fn stage(
         let passes = &mut passes.borrow_mut();
         open.part(changes, staged.catalog, staged.quota, passes)
     };
-    let admit = |catalog: &Catalog, table: &str| open.triggers.admit(catalog, table);
     let given = Given {
         part: Some(&part),
         params,
@@ -41,7 +40,6 @@ pub(crate) fn stage(
         now,
         number: staged.number,
         examined,
-        absent: open.triggers.without_code.then_some(&admit),
     };
     // Every table named is checked before anything is selected.
     let mut tables: Vec<&Table> = Vec::new();
@@ -70,10 +68,10 @@ pub(crate) fn stage(
         at += 1;
     }
     // Admitted once over every table the removal reaches, before anything is selected.
-    if let Some(absent) = given.absent {
+    if purge && open.triggers.without_code {
         tables
             .iter()
-            .try_for_each(|table| absent(given.catalog, &table.name))?;
+            .try_for_each(|table| open.triggers.admit(given.catalog, &table.name))?;
     }
     let mut held = given.quota.lease(0, "removal predicate")?;
     let mut rules = BTreeMap::new();

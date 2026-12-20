@@ -46,12 +46,13 @@ use super::disk::{
 };
 use super::failure::Stored;
 use super::old_events::DeletingOldEvents;
-use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record, staged_bytes};
+use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
 use crate::memory::Lease;
 use crate::types::event::{
     Change, Commit, CommitSummary, Event, EventId, EventType, NameList, Principal, PrincipalRef,
     RowImage, SchemaObject, SchemaOp, SettingValue, Subject,
 };
+use crate::types::event::{take_bytes, take_text};
 use crate::types::{ColumnDef, Error, Result, RowOperation, TxId, Value, heap_bytes};
 
 // Born: an event is given its key, made into bytes and staged in its commit.
@@ -262,8 +263,7 @@ impl ChangeSet {
         };
         let mut len = record::Length(0);
         put_tick(&mut len)?;
-        let charge = staged_bytes(&key(id), len.0 as u64);
-        self.write_room(charge)?;
+        let charge = self.counted(&key(id), len.0 as u64)?;
         let mut record = Vec::with_capacity(len.0);
         put_tick(&mut record)?;
         let encoded = EncodedEvent {
@@ -279,8 +279,7 @@ impl ChangeSet {
     pub(crate) fn put_event(&mut self, commit: Commit<'_>, change: Change<'_>) -> Result<EventId> {
         let event = Event::new(commit, self.next_event(commit)?.index(), change);
         let len = encoded_len(&event)?;
-        let charge = staged_bytes(&key(event.id()), len as u64);
-        self.write_room(charge)?;
+        let charge = self.counted(&key(event.id()), len as u64)?;
         let encoded = encode(&event, len, &mut self.reserved);
         self.stage_event(event.id(), encoded, charge)
     }
@@ -550,9 +549,8 @@ impl ChangeSet {
             (record, head.0)
         };
         let len = record.len();
-        let charge = staged_bytes(&key(id), len as u64);
-        // The record's own bytes are already held: they move over instead of being charged again.
-        self.write_room(charge - len as u64)?;
+        // The row bytes are already reserved. Transfer them without freeing them first.
+        let charge = self.counted(&key(id), 0)? + len as u64;
         held.give(&mut self.reserved, len as u64);
         let encoded = pack_body(record, head, &mut self.reserved);
         self.stage_event(id, encoded, charge)
@@ -1419,17 +1417,6 @@ fn take_setting(bytes: &mut &[u8]) -> Option<SettingValue> {
         }
         _ => return None,
     })
-}
-
-fn take_text<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
-    std::str::from_utf8(take_bytes(bytes)?).ok()
-}
-
-fn take_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let len = usize::try_from(u32::from_le_bytes(*take(bytes)?)).ok()?;
-    let (taken, rest) = bytes.split_at_checked(len)?;
-    *bytes = rest;
-    Some(taken)
 }
 
 fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> Option<&'a [u8; N]> {

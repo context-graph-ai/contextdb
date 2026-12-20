@@ -13,7 +13,7 @@ use super::{Open, Staged};
 use crate::events::{CASCADE_DEPTH_CAP, audit_fired, triggers_on};
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
-use crate::schema::{Catalog, RowRead, Table};
+use crate::schema::{Catalog, Table};
 use crate::sql::ast::NamedDeclaration;
 use crate::sql::{Effect, Plan};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
@@ -97,15 +97,12 @@ impl Triggers {
     /// that run Rust code has no code in this open. A trigger that runs a function needs no
     /// code given at open and is not asked.
     pub(crate) fn admit(&self, catalog: &Catalog, table: &str) -> Result<()> {
-        for (event, _) in catalog.named_values() {
-            if let NamedDeclaration::Trigger(trigger) = event
-                && trigger.table == table
-                && trigger.trigger_type == TriggerType::Callback
-            {
-                self.trigger_callback(&trigger.name)?;
-            }
-        }
-        Ok(())
+        let Some(table) = catalog.table(table) else {
+            return Ok(());
+        };
+        catalog
+            .on(table.id, crate::types::Kind::Trigger)
+            .try_for_each(|(event, _)| self.require_callback(event))
     }
 
     pub(crate) fn firing_here(&self) -> bool {
@@ -420,9 +417,7 @@ fn run_function(
     params: &HashMap<String, Value>,
 ) -> Result<()> {
     let catalog = Arc::clone(&save.staged.borrow().catalog);
-    let found = catalog
-        .function(&function)
-        .expect("a trigger's function is declared");
+    let found = catalog.function_entry(&function, &save.staged.borrow().changes)?;
     let text = &found.declared.text;
     let parsing = crate::sql::charge(text, &save.staged.borrow().quota)?;
     let ran = save.run_planned(&found.plan, (text, parsing, None), params);
@@ -437,27 +432,6 @@ fn run_function(
         })
 }
 
-/// The values of `columns` of a firing row, each under its name as `name` gives it, charged to
-/// `held` with what reading a value stored outside the row takes. A column the stored row has
-/// no cell for reads as the table's stored default.
-fn row_values<Row: Default + Extend<(String, Value)>>(
-    columns: impl Iterator<Item = (usize, String)>,
-    ((values, left), from): (StagedValues<'_>, &dyn Read),
-    table: &Table,
-    held: &mut Lease,
-) -> Result<Row> {
-    let mut row = Row::default();
-    for (at, name) in columns {
-        let value = match left.iter().find(|(slot, _)| *slot == at) {
-            Some((_, beside)) => Some(from.load(beside, held)?),
-            None => values.get(at).or_else(|| table.missing.get(at)).cloned(),
-        }
-        .unwrap_or(Value::Null);
-        row.extend([(name, value)]);
-    }
-    Ok(row)
-}
-
 /// What one trigger runs for a row of `table`. The memory for the trigger's names and the row's
 /// values is charged first, and only then are they copied; the lease is returned with them. A
 /// function gets only the columns it reads.
@@ -468,56 +442,44 @@ fn fired(
     staged: &Staged,
     (operation, depth): (RowOperation, u32),
 ) -> Result<(Fired, Lease)> {
-    let reads = match &trigger.trigger_type {
-        TriggerType::Function { name: function } => {
-            let found = staged.catalog.function(function);
-            Some(&found.expect("a trigger's function").reads)
+    let mut held = staged.quota.lease(
+        (trigger.name.len() + trigger.table.len()) as u64,
+        "trigger row context",
+    )?;
+    let ((values, left), from) = row;
+    let read = |at: usize, _: &str, held: &mut Lease| {
+        if let Some((_, beside)) = left.iter().find(|(slot, _)| *slot == at) {
+            return from.load(beside, held).map(Some);
         }
-        _ => None,
-    };
-    // Each column handed on, borrowed: its place in the row, the table a function names it
-    // with, and its name. Walked once to charge, and once more to make the names.
-    let columns = |each: &mut dyn FnMut(usize, Option<&str>, &str)| -> Result<()> {
-        match reads {
-            Some(RowRead::Columns { table: of, columns }) => {
-                for column in columns {
-                    each(table.column(column)?, Some(of), column);
-                }
-            }
-            Some(RowRead::Nothing) => {}
-            None => {
-                for (at, column) in table.meta.columns.iter().enumerate() {
-                    each(at, None, &column.name);
-                }
-            }
+        if let Some(value) = values.get(at) {
+            held.grow(heap_bytes(value))?;
         }
-        Ok(())
+        Ok(values.get(at).cloned())
     };
-    let mut bytes = (trigger.name.len() + trigger.table.len()) as u64;
-    columns(&mut |at, of, name| {
-        let named = of.map_or(0, |of| of.len() + 1) + name.len() + 128;
-        let value = row.0.0.get(at).or_else(|| table.missing.get(at));
-        bytes += named as u64 + value.map_or(0, heap_bytes);
-    })?;
-    let mut held = staged.quota.lease(bytes, "trigger row context")?;
-    let mut named = Vec::new();
-    columns(&mut |at, of, name| {
-        named.push((
-            at,
-            of.map_or_else(|| name.to_owned(), |of| crate::schema::param_name(of, name)),
-        ));
-    })?;
-    let named = named.into_iter();
     let run = match &trigger.trigger_type {
-        TriggerType::Function { name: function } => FiredRun::Function {
-            function: function.clone(),
-            params: row_values(named, row, table, &mut held)?,
-        },
-        _ => FiredRun::Code {
-            table: trigger.table.clone(),
-            operation,
-            values: row_values(named, row, table, &mut held)?,
-        },
+        TriggerType::Function { name } => {
+            let function = staged.catalog.function_entry(name, &staged.changes)?;
+            FiredRun::Function {
+                function: name.clone(),
+                params: function.reads.bind(table, &mut held, read)?,
+            }
+        }
+        _ => {
+            let mut row = BTreeMap::new();
+            for (at, column) in table.meta.columns.iter().enumerate() {
+                held.grow(column.name.len() as u64 + 128)?;
+                let value = match read(at, &column.name, &mut held)? {
+                    Some(value) => value,
+                    None => table.default_value(at, &mut held)?,
+                };
+                row.insert(column.name.clone(), value);
+            }
+            FiredRun::Code {
+                table: trigger.table.clone(),
+                operation,
+                values: row,
+            }
+        }
     };
     let fired = Fired {
         trigger_name: trigger.name.clone(),

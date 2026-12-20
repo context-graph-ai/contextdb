@@ -254,14 +254,24 @@ impl Stage<'_> {
         committed.map_err(Refusal::into_error)
     }
 
-    /// Lets the refused write's staged work go and, still holding the writer's turn, deletes the
+    /// Keeps successful work for commit. On a write-through shortfall, releases the
+    /// staged work and, still holding the writer's turn, deletes the
     /// oldest saved events to make the room it missed, before another writer can commit or
     /// change the disk limit.
-    pub(crate) fn release_and_delete_old_events(self, error: Error) -> Refusal {
+    pub(crate) fn finish_staging<T>(
+        self,
+        result: Result<T>,
+    ) -> std::result::Result<(Self, T), Refusal> {
+        let error = match result {
+            Ok(value) => return Ok((self, value)),
+            Err(error) if self.changes.missing_pages.is_none() => return Err(error.into()),
+            Err(error) => error,
+        };
         let Stage(held, staged) = self;
         let (missing_pages, _) = staged.release();
-        held.0
-            .delete_old_events_after_refusal(&held, missing_pages, error)
+        Err(held
+            .0
+            .delete_old_events_after_refusal(&held, missing_pages, error))
     }
 }
 

@@ -318,10 +318,7 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         })?;
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
-        let function = sink.sink_type.function().is_some();
-        let connected = from
-            .connected
-            .map(|connected| !function && connected(&sink.name));
+        let connected = from.connected.map(|connected| connected(sink));
         push(vec![
             text(&sink.name),
             text(sink.sink_type.as_str()),

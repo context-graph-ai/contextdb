@@ -166,28 +166,27 @@ impl ChangeSet {
                 }
                 // An event this commit erased is counted at its staged tombstone's size:
                 // `erased_event_bytes` already took its payload off the count.
-                let value = match self.vectors.get(&key(id)) {
-                    Some(Some(staged)) => staged.as_slice(),
-                    _ => value,
-                };
-                let record = self.base.read_event(value)?;
-                if count > 0
-                    && sinks.staging_bytes() + SinkChanges::most_staging_bytes(record) > room
-                {
-                    // The sinks' records would not fit: the batch ends before this event. The
-                    // first event is always taken, so a batch whose first event's records do not
-                    // fit is refused for memory when they are staged, never answered as nothing
-                    // to delete.
-                    return Ok(false);
-                }
-                sinks.drop_deliveries_of_old_event(self, id, record)?;
-                retained = retained
-                    .checked_sub(event_bill(value))
-                    .ok_or_else(damaged)?;
-                count += 1;
-                first = first.or(Some(id));
-                newest = Some(id);
-                Ok(true)
+                self.staged_or_stored(&key(id), Some(value), |value| {
+                    let record = self.base.read_event(value)?;
+                    if count > 0
+                        && sinks.staging_bytes() + SinkChanges::most_staging_bytes(record) > room
+                    {
+                        // The sinks' records would not fit: the batch ends before this event. The
+                        // first event is always taken, so a batch whose first event's records do not
+                        // fit is refused for memory when they are staged, never answered as nothing
+                        // to delete.
+                        return Ok(false);
+                    }
+                    sinks.drop_deliveries_of_old_event(self, id, record)?;
+                    retained = retained
+                        .checked_sub(event_bill(value))
+                        .ok_or_else(damaged)?;
+                    count += 1;
+                    first = first.or(Some(id));
+                    newest = Some(id);
+                    Ok(true)
+                })
+                .map(|keep| keep.unwrap_or(true))
             })?;
         Ok(first.zip(newest).map(|(first, last)| OldestBatch {
             first,
@@ -215,18 +214,14 @@ impl ChangeSet {
         let at = key(id);
         let mut sinks = SinkChanges::new(self.reserved.split(0));
         // The record is read where it is, staged or stored, and not copied.
-        let bill = match self.vectors.get(&at) {
-            Some(Some(staged)) => self.drop_deliveries_of_erased(id, staged, &mut sinks)?,
-            Some(None) => None,
-            None => {
-                let mut bill = None;
-                self.base.with_event(id, |stored| {
-                    bill = self.drop_deliveries_of_erased(id, stored, &mut sinks)?;
-                    Ok(())
-                })?;
-                bill
-            }
-        };
+        let bill = self
+            .staged_or_stored(&at, None, |bytes| {
+                if id.index() == u32::MAX {
+                    return Err(self.damaged("an invalid event key"));
+                }
+                self.drop_deliveries_of_erased(id, bytes, &mut sinks)
+            })?
+            .flatten();
         let Some(bill) = bill else {
             return Ok(());
         };

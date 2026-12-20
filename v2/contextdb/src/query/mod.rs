@@ -597,9 +597,9 @@ pub(crate) struct Figures<'a> {
 /// The whole-store check `SHOW CONTENT_SIZE` reports from.
 pub(crate) type Verify = fn(&View, &Catalog, &Quota) -> Result<Owned<VerifyReport>>;
 
-/// Whether a sink has code connected, asked by name. A session that knows of no running writer
+/// Whether a sink has code connected, asked by declaration. A session that knows of no running writer
 /// gives none, and the report prints NULL.
-pub(crate) type Connected<'a> = &'a dyn Fn(&str) -> bool;
+pub(crate) type Connected<'a> = &'a dyn Fn(&crate::types::SinkDecl) -> bool;
 
 /// What a write reads the SELECTs inside its statement with.
 #[derive(Clone, Copy)]

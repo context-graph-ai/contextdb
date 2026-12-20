@@ -217,15 +217,10 @@ pub(super) fn seek_declared(
         .staged_position(sink)?
         .unwrap_or(SinkPosition::new(next));
     (position.next, position.waiting, position.missed_before) = (next, waiting, None);
-    match changes
+    let result = changes
         .remove_pending_of(sink)
-        .and_then(|()| changes.put_sink_position(sink, &position))
-    {
-        Err(error) if staged.changes.missing_pages.is_some() => {
-            return Err(staged.release_and_delete_old_events(error).into_error());
-        }
-        result => result?,
-    }
+        .and_then(|()| changes.put_sink_position(sink, &position));
+    let (staged, ()) = staged.finish_staging(result).map_err(|r| r.into_error())?;
     staged.commit(Bookkeeping)?;
     open.deliveries.sink_moved(sink);
     open.signal.wake();

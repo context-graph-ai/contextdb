@@ -417,6 +417,40 @@ pub(crate) fn param_name(table: &str, column: &str) -> String {
     format!("{table}.{column}")
 }
 
+impl RowRead {
+    /// Bind only requested columns. Rows and events can predate ALTER TABLE.
+    pub(crate) fn bind(
+        &self,
+        table: &Table,
+        held: &mut Lease,
+        mut read: impl FnMut(usize, &str, &mut Lease) -> Result<Option<Value>>,
+    ) -> Result<std::collections::HashMap<String, Value>> {
+        let Self::Columns { table: of, columns } = self else {
+            return Ok(Default::default());
+        };
+        let entry = memory::node::<(String, Value)>() + of.len() as u64 + 1;
+        held.grow(columns.iter().map(|c| entry + c.len() as u64).sum())?;
+        let mut params = std::collections::HashMap::with_capacity(columns.len());
+        for column in columns {
+            let at = table.column(column)?;
+            let value = match read(at, column, held)? {
+                Some(value) => value,
+                None => table.default_value(at, held)?,
+            };
+            params.insert(param_name(of, column), value);
+        }
+        Ok(params)
+    }
+}
+
+impl Table {
+    pub(crate) fn default_value(&self, at: usize, held: &mut Lease) -> Result<Value> {
+        let default = &self.missing[at];
+        held.grow(crate::types::heap_bytes(default))?;
+        Ok(default.clone())
+    }
+}
+
 /// A function as the catalog keeps it. The plan is made when the function is declared and when
 /// the store is opened, and is charged with the entry, so a firing plans nothing.
 pub(crate) struct Function {
@@ -549,8 +583,14 @@ impl Catalog {
 
     /// The shared entry of the function of this name, whose identity changes when it is
     /// declared again.
-    pub(crate) fn function_entry(&self, name: &str) -> Option<&Arc<Owned<Function>>> {
-        self.functions.get(name)
+    pub(crate) fn function_entry(
+        &self,
+        name: &str,
+        from: &dyn Read,
+    ) -> Result<&Arc<Owned<Function>>> {
+        self.functions
+            .get(name)
+            .ok_or_else(|| from.damaged("invalid stored event dependency"))
     }
 
     /// The declared sink of this name, with its shared entry, whose identity changes when it is

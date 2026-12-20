@@ -1,5 +1,6 @@
 //! The change set: what one transaction means to change, staged in memory until commit.
 use super::*;
+use redb::ReadableTable as _;
 
 /// The change set to write with: everything one transaction means to change, held in memory
 /// until it is committed or dropped.
@@ -256,6 +257,25 @@ impl ChangeSet {
         self.reserved.grow(bytes + drain)?;
         self.drain = true;
         Ok(())
+    }
+
+    /// A staged change wins over a record already read by a scan. Otherwise look it up here.
+    pub(super) fn staged_or_stored<T>(
+        &self,
+        key: &Key,
+        stored: Option<&[u8]>,
+        read: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if let Some(value) = self.vectors.get(key) {
+            return value.as_deref().map(read).transpose();
+        }
+        if let Some(bytes) = stored {
+            return read(bytes).map(Some);
+        }
+        let found = self
+            .base
+            .told(self.base.tables.vectors.get(key.0.as_slice()))?;
+        found.map(|value| read(value.value())).transpose()
     }
 
     /// The committed moment the staged changes are laid over.

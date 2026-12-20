@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::select::{row_routes, schedule_routes};
+use super::select::{ListeningRoute, row_routes, schedule_routes};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::store::{ChangeSet, ChangedRow, ChangedTable, EventRoute, Read as _, TableId};
@@ -58,7 +58,7 @@ pub(crate) fn save_rows(
     let mut read = quota.peak_lease("routed row")?;
     let mut staged = staged.into_iter();
     let (mut chosen, mut loaded) = (Vec::new(), quota.lease(0, "routed row value")?);
-    let mut waiting: BTreeMap<&str, (EventId, u64)> = BTreeMap::new();
+    let mut waiting = BTreeMap::new();
     let mut count = 0;
     loop {
         let (id, key, present, new_key) = match staged.next() {
@@ -95,16 +95,9 @@ pub(crate) fn save_rows(
         }
         let event = changes.put_row_event(commit, &row, &chosen)?;
         count += 1;
-        for route in &chosen {
-            if !waiting.contains_key(route.sink) {
-                held.grow(route.sink.len() as u64 + 96)?;
-            }
-            waiting.entry(route.sink).or_insert((event, 0)).1 += 1;
-        }
+        count_routes(&mut waiting, &chosen, event, &mut held)?;
     }
-    for (sink, (first_event, deliveries)) in waiting {
-        changes.add_waiting(sink, first_event, deliveries)?;
-    }
+    save_waiting(changes, waiting)?;
     Ok(SavedRows { count })
 }
 
@@ -120,25 +113,35 @@ pub(crate) fn save_schedule_due(
     let mut held = quota.lease(0, "routed tick")?;
     let mut chosen = Vec::new();
     for listening in schedule_routes(catalog, schedule) {
-        held.room(&mut chosen, usize::MAX)?;
-        chosen.push(EventRoute {
-            sink: &listening.route.sink,
-            event_type: &listening.event_type.name,
-            route: &listening.route.name,
-        });
+        choose(&mut chosen, listening, &mut held)?;
     }
     let event = changes.put_schedule_due(commit, schedule, &chosen)?;
-    let mut waiting: BTreeMap<&str, u64> = BTreeMap::new();
-    for route in &chosen {
+    let mut waiting = BTreeMap::new();
+    count_routes(&mut waiting, &chosen, event, &mut held)?;
+    save_waiting(changes, waiting)?;
+    Ok(chosen.len())
+}
+
+type Waiting<'a> = BTreeMap<&'a str, (EventId, u64)>;
+fn count_routes<'a>(
+    waiting: &mut Waiting<'a>,
+    chosen: &[EventRoute<'a>],
+    event: EventId,
+    held: &mut Lease,
+) -> Result<()> {
+    for route in chosen {
         if !waiting.contains_key(route.sink) {
             held.grow(route.sink.len() as u64 + 96)?;
         }
-        *waiting.entry(route.sink).or_default() += 1;
+        waiting.entry(route.sink).or_insert((event, 0)).1 += 1;
     }
-    for (sink, deliveries) in waiting {
-        changes.add_waiting(sink, event, deliveries)?;
+    Ok(())
+}
+fn save_waiting(changes: &mut ChangeSet, waiting: Waiting<'_>) -> Result<()> {
+    for (sink, (first, count)) in waiting {
+        changes.add_waiting(sink, first, count)?;
     }
-    Ok(chosen.len())
+    Ok(())
 }
 
 /// What a commit did to a row, by whether the row is there after it and whether its key was new
@@ -173,13 +176,22 @@ fn select_routes<'c>(
                 continue;
             }
         }
-        held.room(chosen, usize::MAX)?;
-        chosen.push(EventRoute {
-            sink: &listening.route.sink,
-            event_type: &listening.event_type.name,
-            route: &listening.route.name,
-        });
+        choose(chosen, listening, held)?;
     }
+    Ok(())
+}
+
+fn choose<'a>(
+    chosen: &mut Vec<EventRoute<'a>>,
+    listening: ListeningRoute<'a>,
+    held: &mut Lease,
+) -> Result<()> {
+    held.room(chosen, usize::MAX)?;
+    chosen.push(EventRoute {
+        sink: &listening.route.sink,
+        event_type: &listening.event_type.name,
+        route: &listening.route.name,
+    });
     Ok(())
 }
 

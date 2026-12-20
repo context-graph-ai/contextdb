@@ -31,7 +31,7 @@ use crate::types::event::EventId;
 use crate::types::{
     Error, MaintenanceReport, Result, RowOperation, SinkError, SinkEvent, SinkPayload, TxId, Value,
 };
-use sql::{admit_code, run_sql_delivery};
+use sql::run_sql_delivery;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::Ordering::Relaxed;
@@ -144,10 +144,7 @@ enum Runner {
     Callback(Arc<ConnectedSink>),
     /// A SQL function, which reads as an administrator only the values it binds. A memory
     /// refusal is returned.
-    Function {
-        sink: Arc<Owned<Named>>,
-        function: Arc<Owned<Function>>,
-    },
+    Function(Arc<Owned<Named>>, Arc<Owned<Function>>),
 }
 
 /// A runner the pass holds. It may be the last hold on a callback, so it is let go as a sink
@@ -182,12 +179,8 @@ impl Runner {
                 .cloned()
                 .map(Self::Callback),
             Some(function) => {
-                let missing = || view.damaged("invalid stored event dependency");
-                let function = catalog.function_entry(function).ok_or_else(missing)?;
-                Some(Self::Function {
-                    sink: Arc::clone(entry),
-                    function: Arc::clone(function),
-                })
+                let function = catalog.function_entry(function, &view)?;
+                Some(Self::Function(entry.clone(), function.clone()))
             }
         };
         Ok(runner.map(|runner| HeldRunner(open, Some(runner))))
@@ -197,7 +190,7 @@ impl Runner {
     fn identity(&self) -> Identity {
         match self {
             Self::Callback(callback) => Identity::Callback(callback.generation),
-            Self::Function { sink, function } => {
+            Self::Function(sink, function) => {
                 Identity::Function(Arc::downgrade(sink), Arc::downgrade(function))
             }
         }
@@ -218,13 +211,7 @@ impl Identity {
             (Self::Callback(generation), Runner::Callback(callback)) => {
                 *generation == callback.generation
             }
-            (
-                Self::Function(sink, function),
-                Runner::Function {
-                    sink: s,
-                    function: f,
-                },
-            ) => {
+            (Self::Function(sink, function), Runner::Function(s, f)) => {
                 std::ptr::eq(sink.as_ptr(), Arc::as_ptr(s))
                     && std::ptr::eq(function.as_ptr(), Arc::as_ptr(f))
             }
@@ -287,7 +274,7 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                 pass.sinks[at].done = true;
                 continue;
             };
-            if let Runner::Function { .. } = *runner {
+            if let Runner::Function(..) = *runner {
                 // Host outcomes and skipped deliveries are saved before SQL takes the turn.
                 pass.flush(open)?;
             }
@@ -298,23 +285,23 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
             };
             // Made before anything commits, so counting the delivery afterwards cannot fail.
             open.deliveries
-                .reserve_counters(&open.quota, &next.id.sink)?;
+                .with_or_create_sink_counters(&open.quota, &next.id.sink, |_| ())?;
             match &*runner {
-                Runner::Function { function, .. } => {
+                Runner::Function(_, function) => {
                     // Checked before the saved values are bound, and again under the turn.
-                    admit_code(open, function)?;
+                    open.admit_statement(&function.plan, &Reader::admin(), None)?;
                     calls += 1;
                     run_sql_delivery(open, (&runner, function), next, pass)?;
                 }
                 Runner::Callback(callback) => {
-                    let from_log = next.source == Source::Log;
+                    let from_log = next.pending.is_none();
                     // The outcome stays in `last` until the commit that saves it succeeds.
                     let runs = (&*runner, &callback.reader);
                     let admitted = admit_delivery(open, runs, pass.last.as_ref(), next)?;
                     if let Some(last) = pass.last.take().filter(|_| admitted.last_saved) {
                         pass.count_saved_outcome(open, &last);
                     }
-                    match admitted.admission {
+                    let marked = match admitted.stage_result {
                         // Chosen for a callback no longer connected: the sink goes back to its
                         // saved position and waits for the next pass, which runs the callback
                         // connected then.
@@ -330,10 +317,8 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                             defer(open, &mut pass.report.deferred, 1)?;
                             continue;
                         }
-                        Admission::Gone | Admission::Marked => {}
-                    }
-                    let Some(marked) = admitted.marked else {
-                        continue;
+                        Admission::Gone => continue,
+                        Admission::Marked(marked) => marked,
                     };
                     calls += 1;
                     pass.report.progressed = true;
@@ -353,12 +338,6 @@ fn invoke_sink(open: &Open, sink: &ConnectedSink, marked: Marked) -> CallOutcome
     let called = open
         .deliveries
         .during_sink_call(|| (sink.code)(&selected.event));
-    let Selected {
-        id,
-        source,
-        identity,
-        ..
-    } = selected;
     let panicked = |_| Err(SinkError::OutcomeUncertain("host callback panicked".into()));
     let outcome = match called.unwrap_or_else(panicked) {
         Ok(()) => DeliveryOutcome::Delivered,
@@ -366,11 +345,17 @@ fn invoke_sink(open: &Open, sink: &ConnectedSink, marked: Marked) -> CallOutcome
         Err(SinkError::OutcomeUncertain(_)) => DeliveryOutcome::Uncertain,
         Err(SinkError::Permanent(_)) => DeliveryOutcome::Permanent,
     };
-    CallOutcome {
-        id,
-        record: source.record_or_fresh(),
-        outcome,
-        _identity: identity,
+    selected.outcome(outcome)
+}
+
+impl Selected {
+    fn outcome(self, outcome: DeliveryOutcome) -> CallOutcome {
+        CallOutcome {
+            id: self.id,
+            record: self.pending.unwrap_or(PendingDelivery::FRESH),
+            outcome,
+            _identity: self.identity,
+        }
     }
 }
 
@@ -477,7 +462,7 @@ fn owed_sinks(open: &Open, held: &mut Lease, deferred: &mut u64) -> Result<Vec<S
         let Some(position) = view.sink_position(&sink.name, held)? else {
             continue;
         };
-        let runnable = sink.sink_type.function().is_some() || open.deliveries.connected(&sink.name);
+        let runnable = sink.sink_type.function().is_some() || open.deliveries.connected(sink);
         if !runnable || position.waiting == 0 {
             defer(open, deferred, position.waiting)?;
             continue;
@@ -535,7 +520,7 @@ impl PassState {
     /// that pass's last call. Where they were left is kept for the next pass when the memory
     /// limit refuses this one.
     fn begin(open: &Open) -> Result<Self> {
-        let began = open.deliveries.begin_pass();
+        let began = open.deliveries.bump_passes_and_seeks();
         let mut report = PassReport::new(open, began)?;
         let mut held = open.quota.lease(0, "delivery pass")?;
         let mut sinks = owed_sinks(open, &mut held, &mut report.deferred)?;
@@ -580,7 +565,7 @@ impl PassState {
         Ok(())
     }
 
-    /// Counts a host call's outcome, once the commit that saved it is saved, in the pass's and
+    /// Counts a delivery's outcome, once the commit that saved it is saved, in the pass's and
     /// the sink's counters, which were made when the delivery was chosen. Allocates nothing.
     fn count_saved_outcome(&mut self, open: &Open, called: &CallOutcome) {
         let outcome = called.outcome;
@@ -857,7 +842,7 @@ fn next_candidate(
             Ok(())
         })?;
         if let Load::Ready { event, held } = load {
-            let source = (Source::Pending(record), view.commit());
+            let source = (Some(record), view.commit());
             return Selected::new(id, event, source, held).map(Candidate::Selected);
         }
         let memory_refused = MemoryRefusal::of(&load, event, route, &mut probe);
@@ -941,7 +926,7 @@ fn next_candidate(
             state.in_log = false;
             state.from_log += usize::from(matches!(state.wrap, Wrap::AfterLog(..)));
             let seen = view.commit();
-            return Selected::new(id, event, (Source::Log, seen), held).map(Candidate::Selected);
+            return Selected::new(id, event, (None, seen), held).map(Candidate::Selected);
         }
         state.skipped = true;
         let memory_refused = MemoryRefusal::of(&load, event, route, &mut probe);
@@ -1019,7 +1004,7 @@ fn sink_event(
     let Some(header) = record.row_header() else {
         let handed = match runner {
             Runner::Callback(callback) => callback.reader.is_admin(),
-            Runner::Function { .. } => true,
+            Runner::Function(..) => true,
         };
         let (Some(schedule), true) = (record.subject(), handed) else {
             return Ok(None);
@@ -1039,7 +1024,7 @@ fn sink_event(
             }
             values
         }
-        Runner::Function { function, .. } => match &function.reads {
+        Runner::Function(_, function) => match &function.reads {
             RowRead::Columns { columns, .. } => {
                 let wanted = |name: &str| columns.iter().any(|column| column == name);
                 record.row_values(view, held, wanted)?
@@ -1089,25 +1074,18 @@ fn admit_delivery(
     (runner, reader): (&Runner, &Reader),
     last: Option<&CallOutcome>,
     next: Selected,
-) -> Result<Admitted> {
-    let saved = with_outcome_saved(open, last, |changes, held| {
-        if !same_runner(open, runner, &next.id.sink)? {
-            return Ok(Admission::Reconnected);
-        }
-        if !still_owed(changes, &next)? {
-            return Ok(Admission::Gone);
+) -> Result<OutcomeSaved<Admission>> {
+    with_outcome_saved(open, last, |changes, held| {
+        if let Some(reason) = unavailable(open, runner, &next, Some(changes))? {
+            return Ok(reason);
         }
         if !still_seen(open, (changes.base(), reader), &next, held)? {
             return Ok(Admission::Hidden);
         }
-        advance_sink_and_mark_in_flight(changes, held, &next)?;
-        Ok(Admission::Marked)
-    })?;
-    let admission = saved.stage_result;
-    Ok(Admitted {
-        last_saved: saved.last_saved,
-        marked: (admission == Admission::Marked).then_some(Marked(next)),
-        admission,
+        advance_past(changes, held, &next)?;
+        let record = next.pending.unwrap_or(PendingDelivery::FRESH);
+        changes.put_pending(next.id.borrowed(), in_flight(record))?;
+        Ok(Admission::Marked(Marked(next)))
     })
 }
 
@@ -1133,17 +1111,7 @@ fn still_seen(
     sees((view, &catalog), table, reader, values, held)
 }
 
-/// What `admit_delivery` committed.
-struct Admitted {
-    /// The last call's outcome was saved against its delivery.
-    last_saved: bool,
-    admission: Admission,
-    /// The next delivery, marked in flight.
-    marked: Option<Marked>,
-}
-
 /// What admission found of the chosen delivery under the writer's turn.
-#[derive(PartialEq, Eq)]
 enum Admission {
     /// The sink's callback was disconnected or replaced after the choice.
     Reconnected,
@@ -1153,7 +1121,7 @@ enum Admission {
     /// It is no longer owed.
     Gone,
     /// It is marked in flight.
-    Marked,
+    Marked(Marked),
 }
 
 /// What `with_outcome_saved` committed.
@@ -1191,10 +1159,7 @@ fn with_outcome_saved<T>(
 /// meanwhile is left as it is.
 fn stage_call_outcome(changes: &mut ChangeSet, called: &CallOutcome, now: i64) -> Result<bool> {
     let id = called.id.borrowed();
-    let marked = PendingDelivery {
-        attempts: called.record.attempts,
-        state: PendingState::InFlight,
-    };
+    let marked = in_flight(called.record);
     if changes.staged_pending(id)? != Some(marked) {
         return Ok(false);
     }
@@ -1272,26 +1237,17 @@ struct OutcomeUpdate {
     pending: Option<PendingDelivery>,
 }
 
-/// Marks `next` in flight when it is still owed. One chosen from the log moves the sink's `next`
-/// past it, and the deliveries it passes become pending.
-fn advance_sink_and_mark_in_flight(
-    changes: &mut ChangeSet,
-    held: &mut Lease,
-    next: &Selected,
-) -> Result<()> {
-    advance_past(changes, held, next)?;
-    let id = next.id.borrowed();
-    let marked = PendingDelivery {
-        attempts: next.source.record_or_fresh().attempts,
+fn in_flight(record: PendingDelivery) -> PendingDelivery {
+    PendingDelivery {
         state: PendingState::InFlight,
-    };
-    changes.put_pending(id, marked)
+        ..record
+    }
 }
 
 /// Moves the sink's `next` past `selected` when it was chosen from the log. Every other delivery
 /// the move passes, the event's other routes to the sink among them, is saved as pending.
 fn advance_past(changes: &mut ChangeSet, held: &mut Lease, selected: &Selected) -> Result<()> {
-    if selected.source != Source::Log {
+    if selected.pending.is_some() {
         return Ok(());
     }
     let id = selected.id.borrowed();
@@ -1299,13 +1255,21 @@ fn advance_past(changes: &mut ChangeSet, held: &mut Lease, selected: &Selected) 
     advance_sink_and_save_pending(changes, held, to, Some(id))
 }
 
-/// Whether `selected` is still owed and its sink still run by `runner`, as the store is now.
-fn still_bound(open: &Open, runner: &Runner, selected: &Selected) -> Result<bool> {
+/// Why a chosen delivery can no longer run, under the turn.
+fn unavailable(
+    open: &Open,
+    runner: &Runner,
+    selected: &Selected,
+    changes: Option<&ChangeSet>,
+) -> Result<Option<Admission>> {
     if !same_runner(open, runner, &selected.id.sink)? {
-        return Ok(false);
+        return Ok(Some(Admission::Reconnected));
     }
-    let changes = ChangeSet::new(open.newest()?.0, &open.quota)?;
-    still_owed(&changes, selected)
+    let owed = match changes {
+        Some(changes) => still_owed(changes, selected)?,
+        None => still_owed(&ChangeSet::new(open.newest()?.0, &open.quota)?, selected)?,
+    };
+    Ok((!owed).then_some(Admission::Gone))
 }
 
 /// Whether `sink` is still run by `runner`: the same connection, or the same declaration and
@@ -1316,14 +1280,16 @@ fn same_runner(open: &Open, runner: &Runner, sink: &str) -> Result<bool> {
         Runner::Callback(callback) => {
             return Ok(open.deliveries.connected_as(sink, callback.generation));
         }
-        Runner::Function { sink, function } => (sink, function),
+        Runner::Function(sink, function) => (sink, function),
     };
-    let catalog = open.newest()?.1;
+    let (view, catalog) = open.newest()?;
     let Some((entry, declared)) = catalog.sink(sink) else {
         return Ok(false);
     };
     let now = declared.sink_type.function();
-    let now = now.and_then(|name| catalog.function_entry(name));
+    let now = now
+        .map(|name| catalog.function_entry(name, &view))
+        .transpose()?;
     Ok(Arc::ptr_eq(entry, sink_entry) && now.is_some_and(|now| Arc::ptr_eq(now, function)))
 }
 
@@ -1341,11 +1307,9 @@ fn still_owed(changes: &ChangeSet, next: &Selected) -> Result<bool> {
     let Some(position) = changes.staged_position(id.sink)? else {
         return Ok(false);
     };
-    let owed = match next.source {
-        Source::Log => id.event >= position.next,
-        Source::Pending(record) => {
-            id.event < position.next && changes.staged_pending(id)? == Some(record)
-        }
+    let owed = match next.pending {
+        None => id.event >= position.next,
+        Some(record) => id.event < position.next && changes.staged_pending(id)? == Some(record),
     };
     Ok(routed && position.waiting > 0 && owed)
 }
@@ -1406,35 +1370,12 @@ struct SkippedDelivery {
     route: String,
 }
 
-/// Where a chosen delivery came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    /// The log, at or past the sink's `next`: never tried.
-    Log,
-    /// A pending record, in the state it was found in.
-    Pending(PendingDelivery),
-}
-
-impl Source {
-    /// The pending record the delivery was chosen from, `None` for one taken from the log.
-    fn saved_record(self) -> Option<PendingDelivery> {
-        match self {
-            Self::Log => None,
-            Self::Pending(record) => Some(record),
-        }
-    }
-
-    /// The delivery as it stood when it was chosen: its pending record, or a fresh one.
-    fn record_or_fresh(self) -> PendingDelivery {
-        self.saved_record().unwrap_or(PendingDelivery::FRESH)
-    }
-}
-
 /// A chosen delivery: its id, its SinkEvent with the memory it holds, and where it came from.
 struct Selected {
     id: OwnedPendingId,
     event: Box<SinkEvent>,
-    source: Source,
+    /// None when chosen directly from the log.
+    pending: Option<PendingDelivery>,
     /// The commit of the view it was chosen from.
     seen: TxId,
     /// Charges the names in `id`, which outlive the event as a call's outcome.
@@ -1448,7 +1389,7 @@ impl Selected {
     fn new(
         id: PendingId<'_>,
         event: SinkEvent,
-        (source, seen): (Source, TxId),
+        (pending, seen): (Option<PendingDelivery>, TxId),
         mut held: Lease,
     ) -> Result<Self> {
         let names = (id.sink.len() + id.route.len()) as u64;
@@ -1457,7 +1398,7 @@ impl Selected {
         Ok(Self {
             id: id.owned(),
             event: Box::new(event),
-            source,
+            pending,
             seen,
             identity,
             _held: held,

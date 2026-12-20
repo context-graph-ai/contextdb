@@ -467,29 +467,15 @@ fn select_tables(
 /// stands for one value or the list after IN. An ORDER BY alias can copy an occurrence.
 fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
     let mut found = Vec::new();
-    let columns = select.columns.iter().map(|column| &column.expr);
-    let joins = select.joins.iter().filter_map(|join| join.on.as_ref());
-    let order = select.order_by.iter().map(|key| &key.expr);
-    let rest = (select.filter.iter().chain(&select.group_by)).chain(&select.having);
-    let patterns = select
-        .from
-        .iter()
-        .chain(select.joins.iter().map(|join| &join.item));
-    for expr in columns.chain(joins).chain(rest).chain(order) {
+    for (expr, graph) in expressions(select) {
+        let held = found.len();
         gather(expr, &mut found);
-    }
-    let held = found.len();
-    for item in patterns {
-        if let FromItem::Graph(pattern) = item {
-            let columns = pattern.columns.iter().map(|column| &column.expr);
-            for expr in pattern.filter.iter().chain(columns) {
-                gather(expr, &mut found);
+        if graph {
+            for (_, purpose) in &mut found[held..] {
+                if *purpose == Purpose::Membership {
+                    *purpose = Purpose::Held;
+                }
             }
-        }
-    }
-    for (_, purpose) in &mut found[held..] {
-        if *purpose == Purpose::Membership {
-            *purpose = Purpose::Held;
         }
     }
     let mut seen = std::collections::BTreeMap::new();
@@ -501,6 +487,33 @@ fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
         false
     });
     found
+}
+
+/// Each expression of this SELECT and whether it belongs to a graph pattern.
+pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = (&Expr, bool)> {
+    let columns = select.columns.iter().map(|c| &c.expr);
+    let joins = select.joins.iter().filter_map(|j| j.on.as_ref());
+    let order = select.order_by.iter().map(|k| &k.expr);
+    let rest = select
+        .filter
+        .iter()
+        .chain(&select.group_by)
+        .chain(&select.having);
+    let graphs = select
+        .from
+        .iter()
+        .chain(select.joins.iter().map(|j| &j.item))
+        .filter_map(|item| match item {
+            FromItem::Graph(g) => Some(g),
+            _ => None,
+        })
+        .flat_map(|g| g.filter.iter().chain(g.columns.iter().map(|c| &c.expr)));
+    columns
+        .chain(joins)
+        .chain(rest)
+        .chain(order)
+        .map(|e| (e, false))
+        .chain(graphs.map(|e| (e, true)))
 }
 
 /// Adds the SELECTs written in `expr`, at any depth, to `found`.

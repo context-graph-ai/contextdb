@@ -338,6 +338,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let columns: Vec<_> = shown.keys().cloned().collect();
     assert_eq!(columns.len(), 9);
     assert_eq!(shown["type"], text("function"));
+    assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
     assert_eq!(shown["connected"], Value::Bool(false));
     assert_eq!(shown["waiting"], Value::Int64(2));
     assert_eq!(shown["attempts"], Value::Int64(0));
@@ -345,10 +346,15 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     // A refused delivery is tried again in a later cycle, in order, until the function takes it.
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
+    // The pending events predate the new column. The replacement reads its default.
+    run(
+        &db,
+        "ALTER TABLE jobs ADD COLUMN fallback TEXT DEFAULT 'none'",
+    );
     run(
         &db,
         "CREATE OR REPLACE FUNCTION record_run AS \
-         'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, ''none''))'",
+         'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, $jobs.fallback))'",
     );
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(report.delivered, Some(2));

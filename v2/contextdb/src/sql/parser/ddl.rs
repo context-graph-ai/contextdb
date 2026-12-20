@@ -465,38 +465,22 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
 /// `EVERY <n> SECONDS` or `EVERY '<n> <unit>'`: a positive interval in milliseconds. A schedule
 /// with no TX saves ticks in whole seconds only.
 fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
-    let (count, multiplier, text) = match child(pair.clone(), Rule::schedule_seconds) {
+    let (every_ms, text) = match child(pair.clone(), Rule::schedule_seconds) {
         Some(seconds) => (
-            first(seconds.clone()).as_str().to_owned(),
-            1000,
+            first(seconds.clone())
+                .as_str()
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(1000)),
             seconds.as_str().to_owned(),
         ),
         None => {
             let text = string(&child(pair.clone(), Rule::string).expect("the interval"));
-            let words: Vec<_> = text.split_whitespace().collect();
-            let [count, unit] = words[..] else {
-                let text = crate::types::excerpt(&text);
-                return Err(Error::PlanError(format!(
-                    "invalid schedule interval: {text}"
-                )));
-            };
-            let multiplier = match unit.to_ascii_lowercase().as_str() {
-                "millisecond" | "milliseconds" => 1,
-                "second" | "seconds" => 1000,
-                "minute" | "minutes" => 60_000,
-                "hour" | "hours" => 3_600_000,
-                _ => 0,
-            };
-            (count.to_owned(), multiplier, text)
+            (crate::settings::interval_ms(&text), text)
         }
     };
-    let every_ms = count
-        .parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(multiplier))
-        .filter(|ms| *ms > 0);
     let text = crate::types::excerpt(&text);
-    match every_ms {
+    match every_ms.filter(|ms| *ms > 0) {
         Some(ms) if saves_ticks && ms % 1000 != 0 => Err(Error::PlanError(format!(
             "a schedule with no TX runs in whole seconds: {text}"
         ))),

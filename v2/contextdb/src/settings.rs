@@ -233,6 +233,18 @@ pub(crate) fn sized(limit: MemoryLimit) -> Result<()> {
     }
     Ok(())
 }
+/// The quoted interval shared by settings and schedules.
+pub(crate) fn interval_ms(text: &str) -> Option<u64> {
+    let (count, unit) = text.trim().split_once(char::is_whitespace)?;
+    let factor = match unit.trim().to_ascii_lowercase().as_str() {
+        "millisecond" | "milliseconds" => 1,
+        "second" | "seconds" => 1000,
+        "minute" | "minutes" => 60_000,
+        "hour" | "hours" => 3_600_000,
+        _ => return None,
+    };
+    count.parse::<u64>().ok()?.checked_mul(factor)
+}
 pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
     let row = &SETTINGS[at as usize];
     let text = text.trim().trim_matches('\'');
@@ -253,20 +265,7 @@ pub(crate) fn read(at: Setting, text: &str) -> Result<Declared> {
             _ => Err(bad()),
         },
         Ratio(_) => text.parse::<f64>().map(f64::to_bits).map_err(|_| bad()),
-        Seconds => {
-            let (n, unit) = text.split_once(char::is_whitespace).ok_or_else(bad)?;
-            let factor = match unit.trim().to_ascii_lowercase().as_str() {
-                "hours" => 3_600_000,
-                "minutes" => 60_000,
-                "seconds" => 1000,
-                "milliseconds" => 1,
-                _ => return Err(bad()),
-            };
-            n.parse::<u64>()
-                .ok()
-                .and_then(|n| n.checked_mul(factor))
-                .ok_or_else(bad)
-        }
+        Seconds => interval_ms(text).ok_or_else(bad),
         Count | Many => text.parse().map_err(|_| bad()),
     };
     n.map(Declared::Value)
