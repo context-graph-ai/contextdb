@@ -3,6 +3,7 @@ use contextdb::{DatabaseOpenOptions, DiskLimit, Error, Value, params};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use support::Child;
+use support::Run;
 #[test]
 fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     let folder = support::folder("disk-limit");
@@ -600,12 +601,11 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     // In Engine mode a writer at the limit waits while maintenance gives
     // space back, and is refused once a cycle moved nothing, with the hint naming the cause.
     let folder = support::folder("engine-wait");
-    let mut options = DatabaseOpenOptions::default();
-    options.maintenance = contextdb::Maintenance::Engine;
     // The clock stands still, so no tidy-up window ever ends: the worker's cycles move no page
     // into the free pages below, whenever they run.
     let still = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
-    options.clock = Some(std::sync::Arc::new(support::At(still)));
+    let mut options = support::clock_options(std::sync::Arc::new(support::At(still)));
+    options.maintenance = contextdb::Maintenance::Engine;
     let db = contextdb::Database::open_with_options(&folder, options).unwrap();
     // A reader on the older commit keeps every page the delete frees, and the writer starts at
     // zero free pages, so admission itself waits.
@@ -712,11 +712,10 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         support::run(&db, spare);
         support::run(&db, &format!("INSERT INTO s VALUES (1, '{first}', [1, 0])"));
         db.run_maintenance_cycle().unwrap();
-        support::run(
-            &db,
+        db.run_all(&[
             "CREATE TABLE other (id INTEGER PRIMARY KEY, n INTEGER)",
-        );
-        support::run(&db, "INSERT INTO other VALUES (1, 0)");
+            "INSERT INTO other VALUES (1, 0)",
+        ]);
         support::declare_docs(&db, 1024, "PARTITION_KEY (ctx) INDEXING_THRESHOLD 100000");
         let ids = |ctx| if ctx == "a" { 1..=40 } else { 41..=80 };
         for ctx in [first, second] {

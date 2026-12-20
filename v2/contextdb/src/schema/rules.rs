@@ -3,6 +3,7 @@
 
 use super::Catalog;
 use super::check::{allocate_id, engine_index, invalid};
+use super::dependencies::{check_purge_parent, purge_event_exclusion};
 use crate::memory::Quota;
 use crate::sql::ast;
 use crate::sql::plan::CreateTablePlan;
@@ -189,6 +190,9 @@ pub(super) fn of(
                 )));
             }
         }
+        if written.follows_parent_purge {
+            check_purge_parent(written, create, catalog)?;
+        }
         let leads = |index: &crate::types::IndexDecl| {
             let names = index.columns.iter().map(|(name, _)| name);
             names.take(columns.len()).eq(&columns)
@@ -267,6 +271,13 @@ pub(super) fn of(
             rules.immutable_columns.push(at);
         }
         if column.not_in_events {
+            if rules
+                .references
+                .iter()
+                .any(|r| r.follows_parent_purge && r.columns.contains(&at))
+            {
+                return Err(purge_event_exclusion(table, &column.name));
+            }
             if meta.columns[at].primary_key
                 || column.context_id
                 || column.scope_labels.is_some()

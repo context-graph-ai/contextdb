@@ -181,9 +181,8 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
         run(&db, "DROP TABLE copies");
         if mode == Maintenance::Engine {
             close(db);
-            let mut options = DatabaseOpenOptions::default();
+            let mut options = at(100);
             options.maintenance = mode;
-            options.clock = Some(Arc::new(At(Arc::new(AtomicU64::new(100)))));
             db = Database::open_with_options(&folder, options).unwrap();
         }
         let ids = erased
@@ -351,15 +350,14 @@ fn a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects() {
     for (name, purges, rows, kept, gone_sent) in cases {
         let folder = support::folder(&format!("purge-earlier-{name}"));
         let db = open(&folder);
-        run(
-            &db,
+        db.run_all(&[
             "CREATE TABLE docs (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, cx UUID CONTEXT_ID, \
              v VECTOR(16) INDEXING_THRESHOLD 1000 COMPACTION NONE) HISTORY CURRENT ONLY SYNC OFF",
-        );
-        run(&db, "CREATE EVENT TYPE added WHEN INSERT ON docs");
-        run(&db, "CREATE SINK absent TYPE callback");
-        run(&db, "CREATE ROUTE notify EVENT added TO absent");
-        run(&db, "CREATE TABLE many (n INTEGER PRIMARY KEY)");
+            "CREATE EVENT TYPE added WHEN INSERT ON docs",
+            "CREATE SINK absent TYPE callback",
+            "CREATE ROUTE notify EVENT added TO absent",
+            "CREATE TABLE many (n INTEGER PRIMARY KEY)",
+        ]);
         let many: Vec<_> = (1..=10_000).map(|n| format!("({n})")).collect();
         run(&db, &format!("INSERT INTO many VALUES {}", many.join(", ")));
         let _told = db.subscribe().unwrap();
@@ -434,14 +432,7 @@ fn a_purge_follows_every_generation_and_every_clause() {
         run(&db, &table("grandchildren", &follows("children")));
         run(&db, "CREATE SINK absent TYPE callback");
         for (event, table) in [("born", "children"), ("hatched", "grandchildren")] {
-            run(
-                &db,
-                &format!("CREATE EVENT TYPE {event} WHEN INSERT ON {table}"),
-            );
-            run(
-                &db,
-                &format!("CREATE ROUTE {event}_to EVENT {event} TO absent"),
-            );
+            route_to_absent(&db, event, &format!("INSERT ON {table}"));
         }
         db.run_all(&[
             "INSERT INTO parents VALUES (1), (2), (3)",
@@ -466,11 +457,7 @@ fn a_purge_follows_every_generation_and_every_clause() {
             child.rows.rows().is_empty(),
             "{name}: child 30 keeps no version"
         );
-        let mut sent: Vec<i64> = delivered(&db, |_| ())
-            .into_iter()
-            .map(|(id, ())| id)
-            .collect();
-        sent.sort();
+        let sent = delivered_ids(&db);
         let left: &[i64] = if kept { &[20, 200] } else { &[20, 30, 200] };
         assert_eq!(sent, left, "{name}: deliveries left");
         run(&db, "CREATE TABLE loose (n INTEGER)");
@@ -497,8 +484,8 @@ fn a_purge_follows_every_generation_and_every_clause() {
 
 /// A parent deleted earlier follows only values no row holds now in any context, and every
 /// value its copies name: a 500-byte name reused by a parent the reader cannot see keeps that
-/// parent's child, and names A and B of one parent's two queued deliveries both take their
-/// children's. A condition that names a key reads no other key's queued body: an 8 MiB one of
+/// parent's child, and both names in one parent's queued deliveries take their children's.
+/// A condition that names a key reads no other key's queued body: an 8 MiB one of
 /// key 2 is passed by within 16 MiB.
 #[test]
 fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
@@ -506,6 +493,7 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     let db = open(&folder);
     let long = letters(500, 500);
     db.run_all(&[
+        "SET EVENT_INLINE_LIMIT 8",
         "CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT UNIQUE, cx UUID CONTEXT_ID) \
          HISTORY CURRENT ONLY SYNC OFF",
         "CREATE TABLE children (id INTEGER PRIMARY KEY, \
@@ -516,14 +504,12 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     for (event, when) in [
         ("named", "INSERT ON parents"),
         ("renamed", "UPDATE ON parents"),
+        ("parent_deleted", "DELETE ON parents"),
         ("born", "INSERT ON children"),
-        ("written", "INSERT ON bodies"),
+        ("child_deleted", "DELETE ON children"),
+        ("written", "INSERT ON bodies INCLUDE (body)"),
     ] {
-        run(&db, &format!("CREATE EVENT TYPE {event} WHEN {when}"));
-        run(
-            &db,
-            &format!("CREATE ROUTE {event}_to EVENT {event} TO absent"),
-        );
+        route_to_absent(&db, event, when);
     }
     let parent = |id: i64, name: &str, cx: u128| {
         let given = params! { "id" => id, "name" => name, "cx" => context(cx) };
@@ -539,11 +525,11 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     run(&db, "DELETE FROM parents WHERE id = 1");
     parent(2, &long, 2);
     child(20, &long);
-    parent(3, "A", 1);
-    child(30, "A");
+    parent(3, "first name", 1);
+    child(30, "first name");
     run(&db, "DELETE FROM children WHERE id = 30");
-    run(&db, "UPDATE parents SET name = 'B' WHERE id = 3");
-    child(31, "B");
+    run(&db, "UPDATE parents SET name = 'second name' WHERE id = 3");
+    child(31, "second name");
     run(&db, "DELETE FROM children WHERE id = 31");
     run(&db, "DELETE FROM parents WHERE id = 3");
     let body = support::large_text(support::Kind::Scattered, 2, 8 << 20);
@@ -567,16 +553,28 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     }
     db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
         .unwrap();
-    let mut sent: Vec<i64> = delivered(&db, |_| ())
-        .into_iter()
-        .map(|(id, ())| id)
-        .collect();
-    sent.sort();
+    let sent = delivered_ids(&db);
     assert_eq!(
         sent,
         [2, 2, 20],
         "deliveries left: parent 2, body 2, child 20"
     );
+}
+
+fn route_to_absent(db: &Database, event: &str, when: &str) {
+    db.run_all(&[
+        &format!("CREATE EVENT TYPE {event} WHEN {when}"),
+        &format!("CREATE ROUTE {event}_to EVENT {event} TO absent"),
+    ]);
+}
+
+fn delivered_ids(db: &Database) -> Vec<i64> {
+    let mut ids: Vec<_> = delivered(db, |_| ())
+        .into_iter()
+        .map(|(id, ())| id)
+        .collect();
+    ids.sort();
+    ids
 }
 
 /// Registers the sink `absent`, runs maintenance until no work is left, and gives the id of each

@@ -5,29 +5,12 @@
 
 mod support;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contextdb::serde_json::json;
-use contextdb::{Clock, Database, DatabaseOpenOptions, Error, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, Error, Value, params};
 use support::{Call, Run, data_file, printed, words};
-
-/// A clock that always shows the same second.
-struct At(u64);
-
-impl Clock for At {
-    fn now(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(self.0)
-    }
-}
-
-fn open_at(folder: &Path, second: u64) -> Database {
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(At(second)));
-    support::open_with(folder, options).expect("open the store with a clock")
-}
 
 /// Whether a printed declaration says this clause: the clause's words, one after the other.
 fn says(declaration: &str, clause: &str) -> bool {
@@ -38,15 +21,13 @@ fn says(declaration: &str, clause: &str) -> bool {
 #[test]
 fn an_added_column_reads_its_default_from_a_row_written_before_it() {
     let folder = support::folder("added-column-default");
-    let db = open_at(&folder, 1_700_000_000);
-    support::run(
-        &db,
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let options = support::clock_options(Arc::new(support::At(now)));
+    let db = support::open_with(&folder, options).expect("open the store with a clock");
+    db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-    );
-    support::run(
-        &db,
         "INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
-    );
+    ]);
     for column in [
         "plain TEXT",
         "n INTEGER DEFAULT 7",
@@ -118,12 +99,13 @@ fn an_added_column_reads_its_default_from_a_row_written_before_it() {
 
     // Under a later clock the older rows read the time they read before, a row written now
     // takes its defaults as any row does, and a NULL written is a NULL.
-    let db = open_at(&folder, 1_800_000_000);
-    support::run(&db, "INSERT INTO t (id, name) VALUES (4, 'd')");
-    support::run(
-        &db,
+    let now = Arc::new(AtomicU64::new(1_800_000_000));
+    let options = support::clock_options(Arc::new(support::At(now)));
+    let db = support::open_with(&folder, options).expect("open the store with a clock");
+    db.run_all(&[
+        "INSERT INTO t (id, name) VALUES (4, 'd')",
         "INSERT INTO t (id, name, n, ok) VALUES (5, 'e', NULL, NULL)",
-    );
+    ]);
     let mut fourth = older(4, "d");
     fourth[8] = Value::Timestamp(1_800_000_000_000);
     let mut fifth = fourth.clone();
@@ -200,15 +182,11 @@ fn adding_a_column_writes_no_row_again() {
 fn an_added_vector_column_is_null_on_older_rows_and_no_search_returns_them() {
     let folder = support::folder("added-vector-column");
     let db = support::open(&folder);
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, body TEXT)",
-    );
-    support::run(
-        &db,
         "INSERT INTO docs (id, ctx, body) VALUES (1, 'a', 'x'), (2, 'a', 'x'), (3, 'a', 'x'), \
          (4, 'b', 'x'), (5, 'b', 'x'), (6, 'b', 'x')",
-    );
+    ]);
     let column = "v VECTOR(4) PARTITION_KEY (ctx) MAX_PARTITIONS 4 SEARCH_MODE EXACT \
          INDEXING_THRESHOLD 5000 COMPACTION NONE";
     support::run(&db, &format!("ALTER TABLE docs ADD COLUMN {column}"));
@@ -294,31 +272,38 @@ fn fill(db: &Database, table: &str, column: &str, insert: bool, seed: i64) {
     }
 }
 
+fn store_with_notes(test: &str, column: &str, seed: i64, exercise: impl FnOnce(&Database)) -> u64 {
+    let folder = support::folder(test);
+    let db = support::open(&folder);
+    support::run(&db, support::NOTES);
+    fill(&db, "notes", "body", true, 0);
+    exercise(&db);
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM notes"), ROWS);
+    let query = format!("SELECT {column} FROM notes WHERE id = 77");
+    assert_eq!(
+        support::rows(&db, &query),
+        [[support::text(&support::letters(seed + 77, LETTERS))]]
+    );
+    support::close(db);
+    data_file(&folder)
+}
+
 #[test]
 fn a_dropped_columns_bytes_leave_the_store() {
     // Two stores take the same writes: a large column filled, then a second large column
     // added and filled. One of them drops the first column in between.
-    let store = |test: &str, drop: bool| -> u64 {
-        let folder = support::folder(test);
-        let db = support::open(&folder);
-        support::run(&db, support::NOTES);
-        fill(&db, "notes", "body", true, 0);
-        if drop {
-            support::run(&db, "ALTER TABLE notes DROP COLUMN body");
-            assert!(matches!(
-                support::refusal(&db, "SELECT body FROM notes"),
-                Error::ColumnNotFound { .. }
-            ));
-        }
-        support::run(&db, "ALTER TABLE notes ADD COLUMN other TEXT");
-        fill(&db, "notes", "other", false, ROWS);
-        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM notes"), ROWS);
-        assert_eq!(
-            support::rows(&db, "SELECT other FROM notes WHERE id = 77"),
-            [[support::text(&support::letters(ROWS + 77, LETTERS))]]
-        );
-        support::close(db);
-        data_file(&folder)
+    let store = |test: &str, drop: bool| {
+        store_with_notes(test, "other", ROWS, |db| {
+            if drop {
+                support::run(db, "ALTER TABLE notes DROP COLUMN body");
+                assert!(matches!(
+                    support::refusal(db, "SELECT body FROM notes"),
+                    Error::ColumnNotFound { .. }
+                ));
+            }
+            support::run(db, "ALTER TABLE notes ADD COLUMN other TEXT");
+            fill(db, "notes", "other", false, ROWS);
+        })
     };
     let kept = store("dropped-column-kept", false);
     let dropped = store("dropped-column-dropped", true);
@@ -357,11 +342,7 @@ fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     };
     make(0);
     // A reader holds a view while a row is updated and the table dropped (entry 2).
-    let held = db
-        .read_session(Default::default())
-        .unwrap()
-        .into_one_moment()
-        .unwrap();
+    let held = support::snapshot_reader(db);
     support::run(db, "UPDATE big SET note = 'changed' WHERE id = 1");
     support::run(db, "DROP TABLE big");
     make(1000);
@@ -476,11 +457,10 @@ fn a_dropped_table_leaves_no_record() {
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM one"), 0);
     assert!(support::rows(&db, "SELECT id FROM one WHERE tag = 'old'").is_empty());
     assert!(support::rows(&db, "SELECT id FROM one ORDER BY v <=> [1.0, 0.0] LIMIT 5").is_empty());
-    support::run(
-        &db,
+    db.run_all(&[
         "INSERT INTO one (id, tag, v) VALUES (1, 'new', [0.0, 1.0])",
-    );
-    support::run(&db, "CREATE INDEX by_tag ON one (tag)");
+        "CREATE INDEX by_tag ON one (tag)",
+    ]);
     assert_eq!(
         support::rows(&db, "SELECT id FROM one ORDER BY v <=> [1.0, 0.0] LIMIT 5"),
         [[Value::Int64(1)]]
@@ -1214,42 +1194,33 @@ fn a_vector_column_far_larger_than_the_memory_limit_is_dropped_under_it() {
 fn a_column_added_and_dropped_in_one_transaction_leaves_nothing_stored() {
     // Two stores hold the same 400 rows. One of them adds a column whose default is 8,000
     // letters, 3,200,000 bytes over its rows, and drops it again in the same transaction.
-    let store = |test: &str, churn: bool| -> u64 {
-        let folder = support::folder(test);
-        let db = support::open(&folder);
-        support::run(&db, support::NOTES);
-        fill(&db, "notes", "body", true, 0);
-        if churn {
-            let before = printed(&db, "notes");
-            let default = support::letters(7, LETTERS);
-            let tx = db.transaction().expect("begin");
-            support::run(
-                &tx,
-                &format!("ALTER TABLE notes ADD COLUMN extra TEXT DEFAULT '{default}'"),
-            );
-            support::run(&tx, "ALTER TABLE notes DROP COLUMN extra");
-            tx.commit().expect("commit the column added and dropped");
-            // The table declares what it declared before, and has no such column.
-            assert_eq!(printed(&db, "notes"), before);
-            assert!(matches!(
-                support::refusal(&db, "SELECT extra FROM notes"),
-                Error::ColumnNotFound { .. }
-            ));
-            // A column of that name added now finds nothing kept for it in any row.
-            support::run(&db, "ALTER TABLE notes ADD COLUMN extra TEXT");
-            assert_eq!(
-                support::int(&db, "SELECT COUNT(*) FROM notes WHERE extra IS NULL"),
-                ROWS
-            );
-            support::run(&db, "ALTER TABLE notes DROP COLUMN extra");
-        }
-        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM notes"), ROWS);
-        assert_eq!(
-            support::rows(&db, "SELECT body FROM notes WHERE id = 77"),
-            [[support::text(&support::letters(77, LETTERS))]]
-        );
-        support::close(db);
-        data_file(&folder)
+    let store = |test: &str, churn: bool| {
+        store_with_notes(test, "body", 0, |db| {
+            if churn {
+                let before = printed(db, "notes");
+                let default = support::letters(7, LETTERS);
+                let tx = db.transaction().expect("begin");
+                support::run(
+                    &tx,
+                    &format!("ALTER TABLE notes ADD COLUMN extra TEXT DEFAULT '{default}'"),
+                );
+                support::run(&tx, "ALTER TABLE notes DROP COLUMN extra");
+                tx.commit().expect("commit the column added and dropped");
+                // The table declares what it declared before, and has no such column.
+                assert_eq!(printed(db, "notes"), before);
+                assert!(matches!(
+                    support::refusal(db, "SELECT extra FROM notes"),
+                    Error::ColumnNotFound { .. }
+                ));
+                // A column of that name added now finds nothing kept for it in any row.
+                support::run(db, "ALTER TABLE notes ADD COLUMN extra TEXT");
+                assert_eq!(
+                    support::int(db, "SELECT COUNT(*) FROM notes WHERE extra IS NULL"),
+                    ROWS
+                );
+                support::run(db, "ALTER TABLE notes DROP COLUMN extra");
+            }
+        })
     };
     let plain = store("added-and-dropped-plain", false);
     let churned = store("added-and-dropped-churned", true);
@@ -1264,17 +1235,15 @@ fn a_column_added_and_dropped_in_one_transaction_leaves_nothing_stored() {
 fn a_table_dropped_and_declared_again_in_one_transaction_reads_none_of_the_old_rows() {
     let folder = support::folder("dropped-and-declared-again");
     let db = support::open(&folder);
-    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)");
-    support::run(
-        &db,
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)",
         "INSERT INTO t (id, a) VALUES (1, 'x'), (2, 'y'), (3, 'z')",
-    );
+    ]);
     let tx = db.transaction().expect("begin");
-    support::run(&tx, "DROP TABLE t");
-    support::run(
-        &tx,
+    tx.run_all(&[
+        "DROP TABLE t",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, b TEXT)",
-    );
+    ]);
     // Inside the transaction the new table is empty: no row of the old one is counted or read.
     assert_eq!(support::int(&tx, "SELECT COUNT(*) FROM t"), 0);
     // Until it commits, everyone else reads the old table.
@@ -1298,15 +1267,14 @@ fn a_table_dropped_and_declared_again_in_one_transaction_reads_none_of_the_old_r
 #[test]
 fn dropping_a_column_never_shifts_what_the_other_columns_hold() {
     let db = support::open(&support::folder("alter-drop-no-shift"));
-    support::run(&db, "CREATE TABLE p (c INTEGER PRIMARY KEY)");
-    support::run(
-        &db,
+    db.run_all(&[
+        "CREATE TABLE p (c INTEGER PRIMARY KEY)",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, b INTEGER, c INTEGER REFERENCES p(c), \
          c_d INTEGER, part INTEGER, d INTEGER, UNIQUE (b, c_d), UNIQUE (part, d), UNIQUE (c, b))",
-    );
-    support::run(&db, "INSERT INTO p (c) VALUES (200)");
-    support::run(&db, "INSERT INTO t VALUES (1, 100, 200, 300, 400, 500)");
-    support::run(&db, "ALTER TABLE t RENAME COLUMN part TO b_c");
+        "INSERT INTO p (c) VALUES (200)",
+        "INSERT INTO t VALUES (1, 100, 200, 300, 400, 500)",
+        "ALTER TABLE t RENAME COLUMN part TO b_c",
+    ]);
     let found =
         |db: &dyn support::Run| support::rows(&db, "SELECT c FROM t WHERE b_c = 400 AND d = 500");
     assert_eq!(found(&db), [[Value::Int64(200)]]);
@@ -1332,11 +1300,10 @@ fn dropping_a_column_never_shifts_what_the_other_columns_hold() {
     );
 
     // Rows shorter than the table, drops in the middle, adds after: each cell is its column's.
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
-    );
-    support::run(&db, "INSERT INTO u (id, a, b) VALUES (1, 10, 20)");
+        "INSERT INTO u (id, a, b) VALUES (1, 10, 20)",
+    ]);
     let tx = db.transaction().expect("begin");
     for change in [
         "ADD COLUMN c INTEGER DEFAULT 30",

@@ -357,12 +357,11 @@ fn a_conditions_subquery_names_its_tables_and_its_list_moves_to_work_directly_an
     // `tables_read` names it, a reader limited to other tables is refused it, and an IN list past
     // the reader's memory spills to the `work/` folder on disk.
     let db = support::open(&support::folder("show-events-subquery-tables"));
-    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
-    support::run(&db, "CREATE TABLE u (id INTEGER PRIMARY KEY)");
-    support::run(
-        &db,
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
         "CREATE TABLE secret (id INTEGER PRIMARY KEY, note TEXT)",
-    );
+    ]);
     // Two notes name the tables t and u; 198 of 64 KiB make the list some 12 MiB, past what a
     // reader of 16 MiB has left once it is open.
     let insert = "INSERT INTO secret VALUES ($id, $note)";
@@ -449,8 +448,7 @@ fn each_commit_names_its_principal_and_unchanged_declarations_save_no_schema_eve
     // schedule's callback is the system's. Every commit names someone. A CREATE ... IF NOT EXISTS or DROP ... IF EXISTS that
     // changed nothing saves only its commit's summary.
     let now = Arc::new(AtomicU64::new(100));
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(now.clone())));
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
     options.schedule("tick", |save| {
         save.execute("INSERT INTO t VALUES (100)", &params! {})
             .map(drop)
@@ -599,14 +597,15 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     use contextdb::serde_json::json;
 
     let db = support::open(&support::folder("show-events-access-denied"));
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID)",
-    );
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID)",
+    ]);
     let scoped = support::in_contexts(&db, &[1]);
-    for _ in 0..2 {
-        let result = scoped.execute(
-            "INSERT INTO t VALUES (1, $context)",
+    let ann = support::named(&scoped, support::agent("ann"));
+    for (caller, table) in [(&scoped, "t"), (&ann, "u"), (&scoped, "u"), (&scoped, "t")] {
+        let result = caller.execute(
+            &format!("INSERT INTO {table} VALUES (1, $context)"),
             &params! {"context" => support::context(2)},
         );
         assert!(matches!(result, Err(Error::ContextScopeViolation { .. })));
@@ -615,10 +614,16 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     assert!(support::shown(&db, report).is_empty());
     db.run_maintenance_cycle().unwrap();
     let denied = support::shown(&db, report);
-    assert_eq!(denied.len(), 1);
-    assert_eq!(support::word(&denied[0], "subject"), "t");
+    let field = |name| {
+        denied
+            .iter()
+            .map(|row| support::word(row, name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(field("principal"), ["agent:ann", "host", "host"]);
+    assert_eq!(field("subject"), ["u", "u", "t"]);
     assert_eq!(
-        support::json(&denied[0], "body"),
+        support::json(&denied[2], "body"),
         json!({"rule": "context", "count": 2})
     );
 

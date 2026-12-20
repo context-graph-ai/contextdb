@@ -3,7 +3,7 @@
 
 mod support;
 
-use contextdb::{Database, DatabaseOpenOptions, MaintenanceReport, Value, VerifyReport, params};
+use contextdb::{Database, MaintenanceReport, Value, VerifyReport, params};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -60,20 +60,8 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
     );
     // The versions the ALTER retires are gone to the history read when it returns;
     // the cycles after it give their room back.
-    let held = db
-        .read_session(Default::default())
-        .unwrap()
-        .into_one_moment()
-        .unwrap();
-    let stored = |db: &Database| {
-        let report = db.verify().unwrap();
-        report
-            .tables
-            .iter()
-            .find(|t| t.table == "plain")
-            .unwrap()
-            .versions
-    };
+    let held = support::snapshot_reader(&db);
+    let stored = |db: &Database| verified(db, "plain").versions;
     let before = stored(&db);
     assert!(before > 0, "three replaced versions take content bytes");
     support::run(&db, "ALTER TABLE plain SET HISTORY CURRENT ONLY");
@@ -215,8 +203,7 @@ fn a_cleanup_goes_in_batches_that_each_leave_the_store_whole() {
     // with its entries, a range of kept versions ends at the commit that retired them, a value
     // is freed once with its last holder, and `verify` is clean after every batch.
     let at = Arc::new(AtomicU64::new(100));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(at.clone())));
+    let options = support::clock_options(Arc::new(support::At(at.clone())));
     let (shared, armed) = support::cancelling(&support::folder("history-batches"), options);
     let db = &*shared;
     let records = |batches: &[(MaintenanceReport, VerifyReport)]| {

@@ -1,10 +1,11 @@
 //! Counted write work and eight fixed-clock seasons, through the consumer's real declarations.
 mod support;
-use contextdb::{Database, DatabaseOpenOptions, ReadSession, Value, params};
+use contextdb::{Database, ReadSession, Value, params};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::SeqCst},
 };
+use support::Run;
 
 fn consumer(db: &Database) {
     let schema = include_str!("fixtures/consumer_schema.sql")
@@ -33,8 +34,7 @@ fn passage(tx: &contextdb::Transaction<'_>, id: i64) -> contextdb::QueryResult {
 fn imports_and_one_row_commits_keep_their_counted_write_bounds() {
     let folder = support::folder("consumer-write-pages");
     let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(Arc::default())));
+    let mut options = support::clock_options(Arc::new(support::At(Arc::default())));
     options.storage = Some(support::storage({
         let counts = counts.clone();
         move |call| match call {
@@ -161,25 +161,17 @@ fn a_season_stays_level() {
     const LIVE: i64 = 1000;
     let folder = support::folder("consumer-season");
     let clock = Arc::new(AtomicU64::new(100));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(clock.clone())));
+    let options = support::clock_options(Arc::new(support::At(clock.clone())));
     let db = support::open_with(&folder, options).unwrap();
     consumer(&db);
     // The promise is the size at rest after each turnover, not the interval: MIN_INTERVAL 0 lets
     // a pass start in this short run.
-    support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
-    support::run(
-        &db,
+    db.run_all(&[
+        "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS",
         "ALTER TABLE event_search_passages SET RETAIN 10 SECONDS",
-    );
-    support::run(
-        &db,
         "ALTER TABLE event_search_passages ALTER COLUMN vector_text SET INDEXING_THRESHOLD 1000",
-    );
-    support::run(
-        &db,
         "CREATE TABLE twelve(id INTEGER PRIMARY KEY, host TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, note TEXT NOT NULL) RETAIN 10 SECONDS",
-    );
+    ]);
     let indexes = "host;path;kind;host,path;host,kind;path,kind;kind,host;host,path,kind;path,host;kind,path;host,kind,path;path,host,kind";
     for (i, columns) in indexes.split(';').enumerate() {
         support::run(
@@ -252,9 +244,7 @@ fn a_season_stays_level() {
 #[test]
 fn a_readers_second_run_reuses_its_pages() {
     let folder = support::folder("reader-keeps-pages");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=1000);
+    let db = support::open_with_rows(&folder, 1..=1000);
     let (storage, bytes) = support::counting_bytes_read();
     let mut options = support::reader_options(None);
     options.storage = Some(storage);

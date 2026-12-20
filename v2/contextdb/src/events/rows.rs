@@ -368,7 +368,8 @@ fn row_operation(present: bool, new_key: bool) -> Option<RowOperation> {
 
 /// Puts in `chosen` the routes that select `row`: each route listening to its change whose
 /// `WHERE column IN (...)` holds for the row as the commit leaves it, or as it was for a delete.
-/// `always` holds the key, INCLUDE columns and text or JSON a selected function reads.
+/// `always` holds the key, purge reference columns, INCLUDE columns and text or JSON a selected
+/// function reads.
 /// Both lists are charged to `held`. A predicate releases its value as soon as it has tested it.
 fn select_routes<'c>(
     (changes, catalog, table): (&ChangeSet, &'c Catalog, &Table),
@@ -396,11 +397,8 @@ fn select_routes<'c>(
         let mut keep = |name: &str, included: bool| -> Result<()> {
             let at = table.column(name)?;
             let kind = &table.meta.columns[at].column_type;
-            if (included || matches!(kind, ColumnType::Text | ColumnType::Json))
-                && !always.contains(&at)
-            {
-                held.room(always, usize::MAX)?;
-                always.push(at);
+            if included || matches!(kind, ColumnType::Text | ColumnType::Json) {
+                keep_column(at, always, held)?;
             }
             Ok(())
         };
@@ -417,6 +415,28 @@ fn select_routes<'c>(
             }
         }
         choose(chosen, listening, held)?;
+    }
+    if !chosen.is_empty() {
+        for &at in table
+            .rules
+            .references
+            .iter()
+            .filter(|r| r.follows_parent_purge)
+            .flat_map(|r| &r.columns)
+        {
+            keep_column(at, always, held)?;
+        }
+        for name in catalog.purge_parent_columns(table) {
+            keep_column(table.column(name)?, always, held)?;
+        }
+    }
+    Ok(())
+}
+
+fn keep_column(at: usize, always: &mut Vec<usize>, held: &mut Lease) -> Result<()> {
+    if !always.contains(&at) {
+        held.room(always, usize::MAX)?;
+        always.push(at);
     }
     Ok(())
 }

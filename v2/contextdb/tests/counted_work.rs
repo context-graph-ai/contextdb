@@ -3,6 +3,7 @@
 //! cannot reach; the cases a script can state are in `tests/sql/counted_work.sql`.
 
 mod support;
+use support::Run;
 
 use std::sync::{
     Arc,
@@ -14,11 +15,7 @@ use contextdb::{Database, DatabaseOpenOptions, QueryResult, ReadLimits, ReadSess
 #[test]
 fn a_bound_key_a_page_and_a_write_read_only_their_rows() {
     let folder = support::folder("paging-by-key");
-    let db = support::open(&folder);
-    support::declare(&db);
-    let tx = db.transaction().expect("begin");
-    support::insert(&tx, 1..=1000);
-    tx.commit().expect("commit");
+    let db = support::open_with_rows(&folder, 1..=1000);
     for id in [1_i64, 500, 1000] {
         let found = db
             .execute(
@@ -51,11 +48,10 @@ fn a_bound_key_a_page_and_a_write_read_only_their_rows() {
         assert_eq!(end.rows_examined(), 0);
     }
     // One stream among others: the ten before a place, whatever kinds lie beside it.
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE ev (id INTEGER PRIMARY KEY, kind TEXT, seq INTEGER)",
-    );
-    support::run(&db, "CREATE INDEX ev_kind_seq ON ev (kind, seq)");
+        "CREATE INDEX ev_kind_seq ON ev (kind, seq)",
+    ]);
     let all: Vec<_> = (1..=300)
         .map(|n| format!("({n}, '{}', {n})", ["a", "b", "c"][n % 3]))
         .collect();
@@ -118,10 +114,7 @@ fn a_bound_key_a_page_and_a_write_read_only_their_rows() {
 fn an_append_after(few: i64, many: i64) {
     let reads_of_an_append = |stored: i64| -> (u64, u64, usize) {
         let folder = support::folder(&format!("append-{few}-{many}-after-{stored}"));
-        let db = support::open(&folder);
-        support::declare(&db);
-        support::insert_together(&db, 1..=stored);
-        support::close(db);
+        support::close(support::open_with_rows(&folder, 1..=stored));
         let (storage, bytes) = support::counting_bytes_read();
         let mut options = DatabaseOpenOptions::default();
         options.storage = Some(storage);
@@ -165,14 +158,10 @@ fn an_append_does_not_read_the_rows_stored_before_it_at_a_million_rows() {
 #[test]
 fn statement_work_totals_include_hidden_reads_and_vector_distances() {
     let db = support::open(&support::folder("statement-work-totals"));
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE vm (id INTEGER PRIMARY KEY, reach TEXT SCOPE_LABEL_READ ('public', 'internal') WRITE ('public', 'internal'), v VECTOR(3))",
-    );
-    support::run(
-        &db,
         "INSERT INTO vm VALUES (1, 'public', [1.0, 0.5, 0.0]), (2, 'public', [1.0, 0.0, 0.5]), (3, 'public', [0.0, 1.0, 0.0]), (100, 'internal', [1.0, 0.2, 0.0])",
-    );
+    ]);
     let on = support::with_labels(&db, &["public"]);
     let mut counted = Vec::new();
     for sql in [
@@ -209,9 +198,8 @@ fn read_fixture(
 ) {
     let folder = support::folder(&format!("work-{name}-{rows}"));
     let clock = Arc::new(AtomicU64::new(100));
-    let mut options = DatabaseOpenOptions::default();
+    let mut options = support::clock_options(Arc::new(support::At(clock.clone())));
     options.memory_limit = contextdb::MemoryLimit::from_mib(32);
-    options.clock = Some(Arc::new(support::At(clock.clone())));
     let db = support::open_with(&folder, options.clone()).unwrap();
     for sql in setup.split(';').filter(|sql| !sql.is_empty()) {
         support::run(&db, sql);
@@ -702,11 +690,7 @@ fn table(rows: i64, c: i64) {
             over.push(format!("UPDATE {keys} (table {rows}): examined {}", mine.1));
         }
     }
-    let held = db
-        .read_session(Default::default())
-        .unwrap()
-        .into_one_moment()
-        .unwrap();
+    let held = support::snapshot_reader(&db);
     let gone = counted(&db, || support::run(&db, "DELETE FROM e WHERE id = 5"));
     let seen = support::run(&held, "SELECT id FROM e WHERE id = 5").rows_examined();
     assert_eq!([gone.1, gone.2, seen], [1; 3], "one row read");
@@ -801,15 +785,11 @@ fn a_distance_bound_cuts_the_search_and_answers_as_the_exact_scan_does() {
 fn a_filter_no_row_can_pass_reads_nothing_by_a_parameter_as_by_its_text() {
     let folder = support::folder("filter-no-row");
     let db = support::open(&folder);
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL)",
-    );
-    support::run(&db, "CREATE INDEX t_a ON t (a)");
-    support::run(
-        &db,
+        "CREATE INDEX t_a ON t (a)",
         "INSERT INTO t (id, a) VALUES (1, 1), (2, 3), (3, 5), (4, 7), (5, 9)",
-    );
+    ]);
     // A table with no key and no index has nothing to name a row by, and still reads none.
     support::run(&db, "CREATE TABLE nopk (a INTEGER)");
     for from in (0..2000).step_by(500) {
@@ -1006,17 +986,13 @@ fn a_bound_value_compared_with_a_json_field_is_worked_out_as_the_row_does() {
 #[test]
 fn a_window_over_a_join_gives_the_first_rows_of_its_order() {
     let db = support::open(&support::folder("window-join"));
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE s (id INTEGER PRIMARY KEY, ctx TEXT NOT NULL, at INTEGER NOT NULL)",
-    );
-    support::run(&db, "CREATE INDEX s_ctx_at ON s (ctx, at DESC, id)");
-    support::run(&db, "CREATE TABLE k (ctx TEXT PRIMARY KEY)");
-    support::run(&db, "INSERT INTO k VALUES ('a'), ('b')");
-    support::run(
-        &db,
+        "CREATE INDEX s_ctx_at ON s (ctx, at DESC, id)",
+        "CREATE TABLE k (ctx TEXT PRIMARY KEY)",
+        "INSERT INTO k VALUES ('a'), ('b')",
         "INSERT INTO s (id, ctx, at) VALUES (1, 'a', 30), (2, 'a', 10), (3, 'a', 20), (4, 'b', 5)",
-    );
+    ]);
     let ranked = |from: &str| {
         format!(
             "WITH ranked AS (SELECT s.ctx, s.id, ROW_NUMBER() OVER (PARTITION BY s.ctx ORDER BY s.at ASC, s.id ASC) AS r FROM {from}) \
@@ -1069,12 +1045,11 @@ fn a_composite_key_a_unique_column_and_an_upsert_read_only_the_rows_they_name() 
         assert_eq!(got, (answer, work, work), "{sql}: the rows its key names");
     }
     // With a key of its own, two IN lists and an equality read the rows they match, by the index (a, b, v) and not (a).
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE q (id INT PRIMARY KEY, a INT, b INT, v INT, u INT UNIQUE)",
-    );
-    support::run(&db, "CREATE INDEX q_abv ON q (a, b, v)");
-    support::run(&db, "CREATE INDEX q_a ON q (a)");
+        "CREATE INDEX q_abv ON q (a, b, v)",
+        "CREATE INDEX q_a ON q (a)",
+    ]);
     let rows: Vec<_> = (0..1000)
         .map(|n| format!("({n}, {}, {}, {}, {n})", n / 100, n % 10, n / 10 % 10))
         .collect();

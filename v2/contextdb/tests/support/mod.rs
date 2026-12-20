@@ -136,6 +136,14 @@ pub fn open_limited(folder: &Path, limit: usize) -> Database {
     })
 }
 
+/// Holds a snapshot of the writer's current commit under default read limits.
+pub fn snapshot_reader(db: &Database) -> ReadSession {
+    db.read_session(Default::default())
+        .unwrap()
+        .into_one_moment()
+        .unwrap()
+}
+
 /// Opens a roomy reader under the given memory cap, or 512 MiB for `None`. It must open.
 pub fn open_reader(folder: &Path, limit: Option<usize>) -> ReadSession {
     let options = reader_options(limit);
@@ -720,6 +728,14 @@ pub fn insert_together(db: &Database, numbers: impl IntoIterator<Item = i64>) {
     let tx = db.transaction().expect("begin");
     insert(&tx, numbers);
     tx.commit().expect("commit");
+}
+
+/// Opens a store with the standard table and its rows loaded in one transaction.
+pub fn open_with_rows(folder: &Path, numbers: impl IntoIterator<Item = i64>) -> Database {
+    let db = open(folder);
+    declare(&db);
+    insert_together(&db, numbers);
+    db
 }
 
 /// Asserts that the table holds exactly the rows with these numbers, each one whole, and that

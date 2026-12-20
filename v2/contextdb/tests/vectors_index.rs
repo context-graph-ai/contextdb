@@ -403,6 +403,15 @@ fn nearer(q: &[f32], n: i64) -> Vec<f32> {
     q.iter().zip(moved).map(|(q, m)| q + 0.001 * m).collect()
 }
 
+/// The answer rows and both work counters.
+fn answer_with_work(result: &QueryResult) -> (&[Vec<Value>], u64, u64) {
+    (
+        result.rows(),
+        result.rows_examined(),
+        result.distance_evaluations(),
+    )
+}
+
 /// A find's units: rows read and distances evaluated.
 fn work(found: &QueryResult) -> u64 {
     found.rows_examined() + found.distance_evaluations()
@@ -806,8 +815,8 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
             }
         }
     }
-    // The far case again under a bound that cuts some of its rows: the first answer's rows inside
-    // the bound, read below the same three times its entries (review 13, R6).
+    // Under the distance bound, AUTO and EXACT return the first answer's rows within it.
+    // Both read fewer than three times the 400 index entries reached by the tag filter.
     let first = stored.nearest(
         |row| matches!(row[2], Value::Int64(t) if t < 20 && t % 2 == 0),
         &query,
@@ -870,16 +879,9 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
     );
     let [written, declared] = ["INDEXED", ""]
         .map(|mode| support::answer(&db, &support::by_mode(Some("tag = 7"), mode, 10), &query));
-    let told = |r: &QueryResult| {
-        (
-            r.rows().to_vec(),
-            r.rows_examined(),
-            r.distance_evaluations(),
-        )
-    };
     assert_eq!(
-        told(&declared),
-        told(&written),
+        answer_with_work(&declared),
+        answer_with_work(&written),
         "a declared INDEXED is the written one"
     );
     // Once the index is dropped no index or key gives the rows: INDEXED, written or declared, is
@@ -1073,6 +1075,22 @@ fn read_alone(folder: &Path, sql: &str, query: &[f32]) -> (u64, contextdb::Resul
     (bytes.load(Ordering::SeqCst) - opened, outcome)
 }
 
+fn grouped_docs(
+    name: &str,
+    vector: impl Fn(i64) -> Vec<f32>,
+) -> (contextdb::Database, support::Stored) {
+    let (_, db) = vecsearch::docs(name, DIMENSION, GROUPED);
+    support::load_docs(&db, 1..=2000, "a", vector);
+    support::maintenance(&db);
+    let groups = lists(&support::the_partition(&db));
+    assert!(
+        matches!(groups, Value::Int64(groups) if groups > 1),
+        "the partition has {groups:?} groups"
+    );
+    let stored = support::stored(&db, support::DOCS);
+    (db, stored)
+}
+
 /// One store of [`a_nearer_allowed_row_in_a_group_taken_later_is_in_the_answer`], with row
 /// 507 at these two numbers.
 fn the_nearer_allowed_row_is_first(name: &str, nearer: (f32, f32)) {
@@ -1094,15 +1112,7 @@ fn the_nearer_allowed_row_is_first(name: &str, nearer: (f32, f32)) {
         let moved = support::vector(n, DIMENSION);
         (0..DIMENSION).map(|i| at[i] + 0.02 * moved[i]).collect()
     };
-    let (_, db) = vecsearch::docs(name, DIMENSION, GROUPED);
-    support::load_docs(&db, 1..=2000, "a", fixed);
-    support::maintenance(&db);
-    let groups = lists(&support::the_partition(&db));
-    assert!(
-        matches!(groups, Value::Int64(groups) if groups > 1),
-        "the partition has {groups:?} groups"
-    );
-    let stored = support::stored(&db, support::DOCS);
+    let (db, stored) = grouped_docs(name, fixed);
     let mut query = vec![0.0_f32; DIMENSION];
     query[0] = 1.0;
 
@@ -1137,15 +1147,7 @@ fn a_ivf_whose_codes_cannot_tell_its_vectors_apart_answers_as_exact() {
             .map(|at| f32::from(u8::from(at / 2 == direction)) + 0.25)
             .collect()
     };
-    let (_, db) = vecsearch::docs("codes-all-the-same", DIMENSION, GROUPED);
-    support::load_docs(&db, 1..=2000, "a", same);
-    support::maintenance(&db);
-    let groups = lists(&support::the_partition(&db));
-    assert!(
-        matches!(groups, Value::Int64(groups) if groups > 1),
-        "the partition has {groups:?} groups"
-    );
-    let stored = support::stored(&db, support::DOCS);
+    let (db, stored) = grouped_docs("codes-all-the-same", same);
     let half = |row: &[Value]| matches!(row[0], Value::Int64(id) if id <= 1000);
     for direction in [0, 3, 7] {
         let query = same(direction);
@@ -1520,16 +1522,9 @@ fn a_bound_that_cuts_nothing_answers_as_without_it_and_one_that_cuts_answers_wit
     let sql = support::by_mode(Some(few), "INDEXED", 10);
     let plain = support::assert_nearest(&db, &sql, &query, &wanted, "three rows, however few");
     let none_cut = bounded(3.0).expect("a bound above every distance cuts nothing");
-    let told = |r: &QueryResult| {
-        (
-            r.rows().to_vec(),
-            r.rows_examined(),
-            r.distance_evaluations(),
-        )
-    };
     assert_eq!(
-        told(&none_cut),
-        told(&plain),
+        answer_with_work(&none_cut),
+        answer_with_work(&plain),
         "a bound that drops nothing changes nothing"
     );
     let (near, far) = (wanted[1].distance, wanted[2].distance);

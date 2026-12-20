@@ -1358,10 +1358,7 @@ fn defined_then_inserted(role: support::Role) {
 /// A closed store with the table declared and rows 1 to `rows` committed.
 fn store_with_rows(name: &str, rows: i64) -> PathBuf {
     let folder = support::folder(name);
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=rows);
-    support::close(db);
+    support::close(support::open_with_rows(&folder, 1..=rows));
     folder
 }
 
@@ -1677,9 +1674,7 @@ const WIDE: (i64, usize) = (1200, 1000);
 
 /// Options whose clock stands at `seconds`.
 fn at(seconds: u64) -> DatabaseOpenOptions {
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(Arc::new(AtomicU64::new(seconds)))));
-    options
+    support::clock_options(Arc::new(support::At(Arc::new(AtomicU64::new(seconds)))))
 }
 
 /// A closed store whose three rows of `t` each owe: two deliveries, by routes `a` and `z`, to a
@@ -1738,6 +1733,26 @@ fn sql_sinks_delivered(role: support::Role) {
     }
     support::close(db);
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
+}
+
+fn recover_sql_sinks(folder: &Path, cycles: usize) -> Database {
+    let db = support::open_with(folder, at(RUN_AT)).expect("open");
+    for _ in 0..cycles {
+        let report = db.run_maintenance_cycle().expect("a cycle after the kill");
+        if report.work_remaining == Some(false) {
+            break;
+        }
+    }
+    db
+}
+
+fn assert_no_redelivery(db: &Database, k: u64) {
+    let report = db.run_maintenance_cycle().expect("another cycle");
+    assert_eq!(
+        report.delivered,
+        Some(0),
+        "killed at call {k}: nothing runs twice"
+    );
 }
 
 /// What `SHOW SINKS` says of one sink.
@@ -1871,13 +1886,7 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                 found.updates, updates,
                 "killed at call {k}: one update event each"
             );
-            let db = support::open_with(folder, at(RUN_AT)).expect("open");
-            for _ in 0..8 {
-                let report = db.run_maintenance_cycle().expect("a cycle after the kill");
-                if report.work_remaining == Some(false) {
-                    break;
-                }
-            }
+            let db = recover_sql_sinks(folder, 8);
             // Recovery runs each owed delivery once, the bookmark-only ones included.
             let ran =
                 ["bumps", "looks", "misses"].map(|sink| db.sink_metrics(sink).unwrap().delivered);
@@ -1891,12 +1900,7 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                 assert_eq!((found.ticks, found.updates), (1, 7), "killed at call {k}");
             };
             done(&db);
-            let report = db.run_maintenance_cycle().expect("another cycle");
-            assert_eq!(
-                report.delivered,
-                Some(0),
-                "killed at call {k}: nothing runs twice"
-            );
+            assert_no_redelivery(&db, k);
             done(&db);
             db.verify().unwrap();
             support::close(db);
@@ -1979,20 +1983,9 @@ fn a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_a
             );
             support::close(db);
             assert!(support::raw::pending_deliveries(folder).is_empty());
-            let db = support::open_with(folder, at(RUN_AT)).expect("open");
-            for _ in 0..4 {
-                let report = db.run_maintenance_cycle().expect("a cycle after the kill");
-                if report.work_remaining == Some(false) {
-                    break;
-                }
-            }
+            let db = recover_sql_sinks(folder, 4);
             assert_eq!(tags(&db), (3, 3), "killed at call {k}: recovered");
-            let report = db.run_maintenance_cycle().expect("another cycle");
-            assert_eq!(
-                report.delivered,
-                Some(0),
-                "killed at call {k}: nothing runs twice"
-            );
+            assert_no_redelivery(&db, k);
             assert_eq!((tags(&db), shown_sink(&db, "spreads").waiting), ((3, 3), 0));
             db.verify().unwrap();
             support::close(db);

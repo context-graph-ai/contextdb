@@ -20,22 +20,19 @@ fn cycle(db: &Database) -> (u64, u64) {
     vecmaint::done_left(&support::cycle(db))
 }
 
-/// Options whose storage door counts each write and sync of the store in `writes`.
-fn counting_writes(writes: &Arc<AtomicU64>) -> DatabaseOpenOptions {
-    let (writes, mut options) = (writes.clone(), DatabaseOpenOptions::default());
-    options.storage = Some(support::storage(move |call| {
+/// A storage door that counts each write and sync of the store in `writes`.
+fn counting_writes(writes: &Arc<AtomicU64>) -> contextdb::WrapStorage {
+    let writes = writes.clone();
+    support::storage(move |call| {
         if matches!(call, support::Call::Write(..) | support::Call::Sync) {
             writes.fetch_add(1, Ordering::SeqCst);
         }
-    }));
-    options
+    })
 }
 
 /// Options whose clock reads the second held in `at`.
 fn at_clock(at: &Arc<AtomicU64>) -> DatabaseOpenOptions {
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(at.clone())));
-    options
+    support::clock_options(Arc::new(support::At(at.clone())))
 }
 
 #[test]
@@ -263,8 +260,9 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     }
     support::close(db);
     let writes = Arc::new(AtomicU64::new(0));
-    let db = support::open_with(&folder, counting_writes(&writes))
-        .expect("reopen through the counting door");
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(counting_writes(&writes));
+    let db = support::open_with(&folder, options).expect("reopen through the counting door");
     let logical = support::watermark(&db);
     // Two cycles relocate metadata then retire and trim its pages; the third is idle.
     for step in 0..2 {
@@ -319,8 +317,7 @@ fn open_with_worker(
     }
     let test_thread = std::thread::current().id();
     let (told, syncs) = mpsc::channel();
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(Tick(
+    let mut options = support::clock_options(Arc::new(Tick(
         AtomicU64::new(1_700_000_000),
         if poll { 60 } else { 0 },
         test_thread,
@@ -513,8 +510,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     let io = Arc::new(AtomicU64::new(0));
     let main = std::thread::current().id();
     let shift = Arc::new(AtomicU64::new(0));
-    let mut options = counting_writes(&io);
-    options.clock = Some(Arc::new(PollClock {
+    let mut options = support::clock_options(Arc::new(PollClock {
         calls: calls.clone(),
         main,
         worker_only: false,
@@ -522,6 +518,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         shift: shift.clone(),
         gate: Mutex::new(Vec::new()),
     }));
+    options.storage = Some(counting_writes(&io));
     let db = support::open_with(&folder, options).unwrap();
     db.run_all(&[
         "CREATE TABLE quiet (id INT PRIMARY KEY)",
@@ -575,8 +572,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         let (proceed, drained) = mpsc::channel();
         calls.store(0, Ordering::SeqCst);
         io.store(0, Ordering::SeqCst);
-        let mut options = DatabaseOpenOptions::default();
-        options.clock = Some(Arc::new(PollClock {
+        let mut options = support::clock_options(Arc::new(PollClock {
             calls: calls.clone(),
             main,
             worker_only: true,
@@ -679,8 +675,7 @@ fn faulty(
         watched: Mutex::new(None),
         closing: Mutex::new(None),
     });
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(clock.clone());
+    let options = support::clock_options(clock.clone());
     (clock, calls, options)
 }
 
@@ -1071,6 +1066,29 @@ fn stopped(role: &support::Role) {
     support::say(told(&sealing, &next));
 }
 
+const SIZE_NOTES: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, embedding VECTOR(384) INDEXING_THRESHOLD 1000000000)";
+
+/// Writes notes with five text sizes. Filler at nonpositive keys holds no vector, so deleting it
+/// frees pages without creating vector tombstones. Returns the bytes of notes at positive keys.
+fn insert_size_notes(tx: &contextdb::Transaction<'_>, ids: std::ops::Range<i64>) -> u64 {
+    let mut bytes = 0;
+    for id in ids {
+        let body = support::letters(id, 200 + 1500 * id.rem_euclid(5) as usize);
+        let embedding = if id > 0 {
+            bytes += 8 + body.len() as u64 + 4 * 384;
+            Value::Vector(support::vector(id, 384))
+        } else {
+            Value::Null
+        };
+        tx.execute(
+            "INSERT INTO notes (id, body, embedding) VALUES ($id, $body, $embedding)",
+            &params! { "id" => id, "body" => body, "embedding" => embedding },
+        )
+        .unwrap_or_else(|error| panic!("note {id} was refused: {error:?}"));
+    }
+    bytes
+}
+
 #[test]
 fn a_small_fixed_store_stays_within_its_recorded_size() {
     // The bytes put in: 1,500 ids of 8 bytes, 1,500 vectors of 1,536 bytes and 4,800,000
@@ -1082,35 +1100,18 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
 
     let folder = support::folder("small-fixed-store");
     let writes = Arc::new(AtomicU64::new(0));
-    let options = || counting_writes(&writes);
+    let options = || {
+        let mut options = DatabaseOpenOptions::default();
+        options.storage = Some(counting_writes(&writes));
+        options
+    };
     let db = support::open_with(&folder, options()).expect("open through the counting door");
-    support::run(
-        &db,
-        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, embedding VECTOR(384) INDEXING_THRESHOLD 1000000000)",
-    );
+    support::run(&db, SIZE_NOTES);
     // The first batch leaves low pages free after its negative keys are removed.
-    let mut put_in = 0_u64;
+    let mut put_in = 0;
     for first in [-500_i64, 1, 501, 1001] {
         let tx = db.transaction().expect("begin");
-        for id in first..first + 500 {
-            // 200, 1,700, 3,200, 4,700 or 6,200 lower-case letters: one size that stays in
-            // its row and four that do not.
-            let body = support::letters(id, 200 + 1500 * id.rem_euclid(5) as usize);
-            // Filler frees pages without leaving vector tombstones that trigger a rebuild.
-            let embedding = if id > 0 {
-                Value::Vector(support::vector(id, 384))
-            } else {
-                Value::Null
-            };
-            if id > 0 {
-                put_in += 8 + body.len() as u64 + 4 * 384;
-            }
-            tx.execute(
-                "INSERT INTO notes (id, body, embedding) VALUES ($id, $body, $embedding)",
-                &params! { "id" => id, "body" => body, "embedding" => embedding },
-            )
-            .unwrap_or_else(|error| panic!("note {id} was refused: {error:?}"));
-        }
+        put_in += insert_size_notes(&tx, first..first + 500);
         tx.commit().expect("commit five hundred notes");
     }
     assert_eq!(put_in, PUT_IN, "the bytes this test put in");
@@ -1120,11 +1121,10 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     let partitions = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR notes.embedding");
     let left = support::whole(&partitions[0], "pending_tuples");
     assert_eq!(left, 0, "vectors left unsealed");
-    support::run(&db, "ALTER TABLE notes SET RETAIN 1 DAYS");
-    support::run(
-        &db,
+    db.run_all(&[
+        "ALTER TABLE notes SET RETAIN 1 DAYS",
         "ALTER TABLE notes ADD COLUMN expires TIMESTAMP EXPIRES",
-    );
+    ]);
     db.execute(
         "UPDATE notes SET expires = $due WHERE id < 0",
         &params! { "due" => Value::Timestamp(-1) },
@@ -1238,26 +1238,20 @@ fn the_same_rows_in_more_commits_end_at_the_same_size() {
     let sizes = [1_i64, 2, 4, 8].map(|commits| {
         let folder = support::folder(&format!("same-rows-in-{commits}-commits"));
         let db = support::open(&folder);
-        support::run(
-            &db,
-            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, embedding VECTOR(384) INDEXING_THRESHOLD 1000000000)",
-        );
+        support::run(&db, SIZE_NOTES);
         let each = 2000 * SCALE / commits;
         for first in (0..commits).map(|commit| -500 * SCALE + commit * each) {
             let tx = db.transaction().expect("begin");
-            for id in first..first + each {
-                let body = support::letters(id, 200 + 1500 * id.rem_euclid(5) as usize);
-                let embedding = (id > 0).then(|| Value::Vector(support::vector(id, 384)));
-                let p = params! { "id" => id, "body" => body, "embedding" => embedding.unwrap_or(Value::Null) };
-                tx.execute("INSERT INTO notes (id, body, embedding) VALUES ($id, $body, $embedding)", &p)
-                    .unwrap_or_else(|error| panic!("note {id} was refused: {error:?}"));
-            }
+            insert_size_notes(&tx, first..first + each);
             tx.commit().expect("commit the notes");
         }
         support::run(&db, "DELETE FROM notes WHERE id < 0");
         support::maintenance(&db);
         while db.compact_now().unwrap().work_remaining != Some(false) {}
-        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM notes"), 1500 * SCALE);
+        assert_eq!(
+            support::int(&db, "SELECT COUNT(*) FROM notes"),
+            1500 * SCALE
+        );
         // Measured after maintenance, before a clean close can shorten the file.
         support::data_file(&folder)
     });
@@ -1918,12 +1912,11 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
 fn automatic_compaction_waits_its_interval_after_a_sweep_ends() {
     let clock = Arc::new(AtomicU64::new(1_000_000));
     let db = support::open_with(&support::folder("compact-interval"), at_clock(&clock)).unwrap();
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT NOT NULL) \
          HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
-    );
-    support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
+        "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS",
+    ]);
     let body = support::letters(1, 6000);
     // The first batch is deleted: free pages low in the file with data above them.
     let slack = |at: i64| {
@@ -1983,8 +1976,7 @@ fn space_no_commit_used_for_an_interval_is_given_back() {
     // one that ends having moved nothing is not started again until a commit frees a page: the
     // store gives back the half it lost with no call, then reads nothing while left alone.
     let at = Arc::new(AtomicU64::new(1_000));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(at.clone())));
+    let options = at_clock(&at);
     let folder = support::folder("interval-surplus");
     let db = support::open_with(&folder, options).unwrap();
     let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT) \

@@ -188,8 +188,7 @@ fn assert_bounded(got: &[Vec<contextdb::Value>], within: &[&Vec<contextdb::Value
     }
 }
 
-/// A search asked for far more rows than its bound lets through keeps fewer rows than it was
-/// asked for, so what it holds to stand in for the last row is short (review 10, question 3.1).
+/// When the bound admits fewer rows than requested, the search keeps a partial set of candidates.
 /// In each mode its rows are rows of the exact scan inside the bound, at their exact distances;
 /// EXACT gives all of them.
 fn short_bound_answers_rows_inside_the_bound(sightings: &Sightings, db: &contextdb::Database) {

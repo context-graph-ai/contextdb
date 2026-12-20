@@ -1,5 +1,5 @@
 mod support;
-use contextdb::{DatabaseOpenOptions, Error, params};
+use contextdb::{Error, params};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use support::workev;
@@ -176,8 +176,7 @@ fn a_schedule_runs_its_callback_on_any_handle() {
 
 #[test]
 fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Observer::new(Arc::new(AtomicU64::new(0)), 1000, false));
+    let mut options = clock_options(Observer::new(Arc::new(AtomicU64::new(0)), 1000, false));
     options.callback_wait = Some(std::time::Duration::from_millis(10));
     // The schedule's code writes through a handle made after the open, taken back at the end.
     let writer: Arc<Mutex<Option<contextdb::ScopedDatabase>>> = Default::default();
@@ -293,12 +292,11 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     close(db);
     let runs = Arc::new(AtomicU64::new(0));
     let ran = runs.clone();
-    let mut options = DatabaseOpenOptions::default();
+    let mut options = clock_options(Arc::new(At(now.clone())));
     options.schedule("advance", move |_| {
         ran.fetch_add(1, SeqCst);
         Ok(())
     });
-    options.clock = Some(Arc::new(At(now.clone())));
     let db = open_with(&folder, options).unwrap();
     run(&db, "CREATE SCHEDULE tx_beat EVERY '1 minute' TX (advance)");
     let refused = [

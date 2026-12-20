@@ -1,6 +1,6 @@
 //! Setup shared by the reader tests.
 use crate::support::{self, Millis};
-use contextdb::{Database, DatabaseOpenOptions};
+use contextdb::Database;
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicU64};
 
@@ -8,8 +8,7 @@ use std::sync::{Arc, atomic::AtomicU64};
 /// it with rows `1..=rows` written together. Gives the store and the clock.
 pub fn clocked(folder: &Path, rows: i64) -> (Database, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(0));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(Millis(now.clone())));
+    let options = support::clock_options(Arc::new(Millis(now.clone())));
     let db = support::open_with(folder, options).unwrap();
     support::declare(&db);
     support::insert_together(&db, 1..=rows);

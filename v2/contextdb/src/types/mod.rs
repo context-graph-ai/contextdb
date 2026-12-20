@@ -827,6 +827,7 @@ pub struct SinkDecl {
 }
 
 impl SinkDecl {
+    #[must_use]
     pub(crate) fn holds_events(&self, for_room: bool) -> bool {
         self.max_waiting_bytes.is_some()
             && (!for_room || self.overflow_policy == SinkOverflowPolicy::RefuseWrites)

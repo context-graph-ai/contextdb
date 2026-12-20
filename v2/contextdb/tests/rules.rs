@@ -431,6 +431,22 @@ fn a_reference_refusal_names_every_column_of_the_reference() {
         &db,
         "CREATE TABLE parts (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parts(id))",
     );
+    support::run(&db, "CREATE TABLE src (n TEXT UNIQUE NOT IN EVENTS)");
+    let declarations = [
+        "CREATE TABLE fk (machine TEXT, slot INT NOT IN EVENTS, FOREIGN KEY (machine, slot) REFERENCES windows(machine, slot) FOLLOWS PARENT PURGE)",
+        "CREATE TABLE fk (n TEXT UNIQUE NOT IN EVENTS, up TEXT REFERENCES fk(n) FOLLOWS PARENT PURGE)",
+        "CREATE TABLE fk (up TEXT REFERENCES src(n) FOLLOWS PARENT PURGE)",
+        "ALTER TABLE parts ADD COLUMN up INT REFERENCES parts(id) FOLLOWS PARENT PURGE NOT IN EVENTS",
+        "ALTER TABLE parts ADD COLUMN up TEXT REFERENCES src(n) FOLLOWS PARENT PURGE",
+    ];
+    let columns = ["fk.slot", "fk.n", "src.n", "parts.up", "src.n"];
+    for (sql, column) in declarations.into_iter().zip(columns) {
+        let error = support::refusal(&db, sql);
+        assert!(
+            matches!(&error, Error::SchemaInvalid { reason } if [column, "NOT IN EVENTS", "FOLLOWS PARENT PURGE"].into_iter().all(|text| reason.contains(text))),
+            "{sql}: {error}"
+        );
+    }
     support::run(
         &db,
         "INSERT INTO windows (machine, slot) VALUES ('m1', 1), ('m2', 2)",

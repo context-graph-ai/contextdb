@@ -654,6 +654,7 @@ impl ChangeSet {
     }
 }
 
+#[must_use]
 pub(crate) fn event_omits_column(kind: ColumnType, excluded: bool, included: bool) -> bool {
     excluded || (matches!(kind, ColumnType::Vector(_)) && !included)
 }

@@ -215,8 +215,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     let (folder, db) = support::built("export-source", 16, "INDEXING_THRESHOLD 1000", 2000);
     support::close(db);
     let now = Arc::new(AtomicU64::new(100));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(now.clone())));
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
     let runs = Arc::new(AtomicU64::new(0));
     let counted = runs.clone();
     options.schedule("advance", move |_| {
@@ -228,15 +227,11 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     run(&db, "CREATE INDEX docs_tag ON docs (ctx, tag)");
     run(&db, "ALTER TABLE docs SET MAINTAIN COUNT (ctx)");
     support::insert_doc(&db, 2001, "a", Some(support::gathered(2001, 16))).unwrap();
-    run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE edges (source_id INTEGER REFERENCES docs(id), \
         target_id INTEGER REFERENCES docs(id), edge_type TEXT, PRIMARY KEY (source_id, target_id))",
-    );
-    run(
-        &db,
         "INSERT INTO edges VALUES (1, 2, 'CITES'), (2, 2001, 'CITES')",
-    );
+    ]);
     db.run_all(&[
         "CREATE TABLE links (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL)",
         "INSERT INTO links VALUES (1, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'CITES')",
@@ -441,9 +436,8 @@ fn the_thread_count_follows_open_handles_only() {
     // The clock given at open is held by every thread the handle starts; once the handle closes
     // none holds it, so the engine's worker is gone with it.
     let clock = Arc::new(support::At(Arc::default()));
-    let mut options = DatabaseOpenOptions::default();
+    let mut options = support::clock_options(clock.clone());
     options.maintenance = contextdb::Maintenance::Engine;
-    options.clock = Some(clock.clone());
     let db = Database::open_with_options(support::folder("threads-engine"), options).unwrap();
     assert!(
         Arc::strong_count(&clock) > 2,
@@ -524,10 +518,7 @@ fn the_content_size_is_the_live_bytes_and_its_walk_reads_each_record_once() {
     // The walk reads each record once: no more bytes than the store holds, at either size.
     for rows in [500, 5000] {
         let folder = support::folder(&format!("content-walk-{rows}"));
-        let db = support::open(&folder);
-        support::declare(&db);
-        support::insert_together(&db, 1..=rows);
-        support::close(db);
+        support::close(support::open_with_rows(&folder, 1..=rows));
         let (door, read) = support::counting_bytes_read();
         let mut options = DatabaseOpenOptions::default();
         options.storage = Some(door);

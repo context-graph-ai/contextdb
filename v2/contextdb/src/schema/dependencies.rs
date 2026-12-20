@@ -1,14 +1,65 @@
 //! The bindings between declarations: what a trigger, sink, event type and route need to exist,
 //! what a DROP may not take from under them, and whether the row a route supplies is the row its
-//! sink's function reads.
+//! sink's function reads. A purge reference also needs both sides in saved row events.
 
-use super::{Catalog, Function, RowRead, check};
+use super::{Catalog, Function, RowRead, Table, check};
 use crate::memory::Quota;
 use crate::sql::Plan;
-use crate::sql::ast::{AlterAction, NamedDeclaration};
+use crate::sql::ast::{AlterAction, NamedDeclaration, Reference};
+use crate::sql::plan::CreateTablePlan;
 use crate::types::{
     Error, EventSource, Kind, Result, RowOperation, ScheduleKind, SinkOverflowPolicy,
 };
+
+impl Catalog {
+    /// Columns of this parent named by references that follow its purge.
+    pub(crate) fn purge_parent_columns<'a>(
+        &'a self,
+        parent: &'a Table,
+    ) -> impl Iterator<Item = &'a str> {
+        self.children(parent)
+            .flat_map(|child| &child.rules.references)
+            .filter(|r| r.follows_parent_purge && r.parent == parent.name)
+            .flat_map(|r| r.parent_columns.iter().map(String::as_str))
+    }
+}
+
+pub(super) fn purge_event_exclusion(table: &str, column: &str) -> Error {
+    check::invalid(format!(
+        "column '{table}.{column}' is used by FOLLOWS PARENT PURGE and cannot declare NOT IN EVENTS"
+    ))
+}
+
+/// A self-reference reads the declaration being made, including its event exclusions.
+pub(super) fn check_purge_parent(
+    reference: &Reference,
+    create: &CreateTablePlan,
+    catalog: Option<&Catalog>,
+) -> Result<()> {
+    let parent = catalog.and_then(|catalog| catalog.table(&reference.table));
+    for name in &reference.columns {
+        let excluded = if reference.table == create.name {
+            create
+                .columns
+                .iter()
+                .any(|c| c.name == *name && c.not_in_events)
+        } else {
+            parent.is_some_and(|parent| excludes(parent, name))
+        };
+        if excluded {
+            return Err(purge_event_exclusion(&reference.table, name));
+        }
+    }
+    Ok(())
+}
+
+fn excludes(table: &Table, column: &str) -> bool {
+    table
+        .rules
+        .event_excluded_columns
+        .iter()
+        .any(|&at| table.meta.columns[at].name == column)
+}
 
 /// Refuses a declaration whose table, function, schedule, event type or sink is missing, or
 /// whose schedule runs `TX`, and a DROP that would leave a user without its target: a function
@@ -204,6 +255,11 @@ pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
             ) =>
         {
             if let Some(table) = catalog.table(&alter.table) {
+                for name in catalog.purge_parent_columns(table) {
+                    if excludes(table, name) {
+                        return Err(purge_event_exclusion(&table.name, name));
+                    }
+                }
                 for (route, _) in catalog.on(table.id, Kind::Route) {
                     check_pairing(route, catalog, None)?;
                 }

@@ -16,12 +16,11 @@ const SAVED: &str = "SHOW EVENTS LIMIT 100000";
 fn store_with_saved_events(name: &str) -> std::path::PathBuf {
     let folder = support::folder(name);
     let db = support::open(&folder);
-    support::run(
-        &db,
+    db.run_all(&[
         "CREATE TABLE ledger (id INTEGER PRIMARY KEY, note TEXT)",
-    );
-    support::run(&db, "INSERT INTO ledger VALUES (1, 'first')");
-    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 777");
+        "INSERT INTO ledger VALUES (1, 'first')",
+        "SET STATEMENT_STATISTICS_LIMIT 777",
+    ]);
     let tx = db.transaction().expect("begin");
     support::run(&tx, "INSERT INTO ledger VALUES (2, 'second')");
     support::run(&tx, "INSERT INTO ledger VALUES (3, 'third')");
@@ -270,8 +269,7 @@ fn a_schedule_callback_refuses_ddl() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let folder = support::folder("ddl-only-schedule");
     let now = Arc::new(AtomicU64::new(100));
-    let mut options = contextdb::DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(Arc::clone(&now))));
+    let mut options = support::clock_options(Arc::new(support::At(Arc::clone(&now))));
     options.schedule("make_table", |save| {
         save.execute(
             "CREATE TABLE IF NOT EXISTS scheduled_tbl (id INTEGER PRIMARY KEY)",

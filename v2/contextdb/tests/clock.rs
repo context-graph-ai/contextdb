@@ -9,12 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use contextdb::{Clock, Database, DatabaseOpenOptions, Value, params};
+use contextdb::{Clock, Database, Value, params};
 
 fn open_ticking(folder: &Path, second: u64) -> (Database, Arc<AtomicU64>) {
     let second = Arc::new(AtomicU64::new(second));
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(support::At(second.clone())));
+    let options = support::clock_options(Arc::new(support::At(second.clone())));
     let db = workev::open_with(folder, options).expect("open the store with a clock");
     (db, second)
 }
@@ -85,8 +84,7 @@ fn default_now_stores_the_time_the_clock_door_gives() {
             UNIX_EPOCH - Duration::from_millis(1_500)
         }
     }
-    let mut options = DatabaseOpenOptions::default();
-    options.clock = Some(Arc::new(Before));
+    let options = support::clock_options(Arc::new(Before));
     let early = support::open_with(&support::folder("clock-before-1970"), options)
         .expect("open the store under a clock before 1970");
     let declared = "CREATE TABLE e (id INTEGER PRIMARY KEY, made TIMESTAMP NOT NULL DEFAULT NOW())";
@@ -183,11 +181,7 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
             );
             let removed = present && due.is_some_and(|due| at >= due);
             let before = db.work_done().unwrap();
-            let held = db
-                .read_session(Default::default())
-                .unwrap()
-                .into_one_moment()
-                .unwrap();
+            let held = support::snapshot_reader(&db);
             assert_eq!(expired(&db), u64::from(removed), "{name} at {at}");
             let count = "SELECT COUNT(*) FROM t";
             let seen = support::run(&held, count);

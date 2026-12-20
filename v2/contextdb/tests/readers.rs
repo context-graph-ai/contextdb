@@ -84,8 +84,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
             armed: AtomicBool::default(),
             purged: Mutex::default(),
         });
-        let mut options = DatabaseOpenOptions::default();
-        options.clock = Some(purging.clone());
+        let mut options = support::clock_options(purging.clone());
         // Armed, the first sync after the purge's header write (its commit's own sync, not one a file
         // growth makes before the commit) moves the live cursor's file aside and leaves a folder
         // of its name, so the sweep fails at that name, whatever order it lists the files in,
@@ -244,9 +243,7 @@ fn a_statement_reads_one_moment_while_commits_land_under_it() {
     // The writer is there from the start, or no writer exists until the statement is stopped.
     for absent in [false, true] {
         let folder = support::folder(&format!("statement-one-moment-{absent}"));
-        let db = support::open(&folder);
-        support::declare(&db);
-        support::insert_together(&db, 1..=ROWS);
+        let db = support::open_with_rows(&folder, 1..=ROWS);
         let db = Some(db).filter(|_| !absent);
         let mut reader = scanner_stopped_inside_its_scan(test, &folder, ROWS);
         let db = db.unwrap_or_else(|| support::open(&folder));
@@ -397,10 +394,7 @@ fn a_reader_keeps_answering_when_the_writer_is_killed_and_follows_the_restarted_
     let test =
         "a_reader_keeps_answering_when_the_writer_is_killed_and_follows_the_restarted_writer";
     let folder = support::folder("reader-outlives-writer");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=ROWS);
-    support::close(db);
+    support::close(support::open_with_rows(&folder, 1..=ROWS));
 
     // A writer in another process, and this process as a reader of its store.
     let mut writer = Child::start(
@@ -500,10 +494,7 @@ fn a_killed_reader_leaves_one_file_that_the_next_open_clears() {
     let test = "a_killed_reader_leaves_one_file_that_the_next_open_clears";
     let folder = support::folder("killed-reader");
     let readers = folder.join("readers");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=ROWS);
-    support::close(db);
+    support::close(support::open_with_rows(&folder, 1..=ROWS));
 
     #[cfg(target_os = "linux")]
     {

@@ -744,6 +744,7 @@ impl View {
         self.told(number(&self.tables.numbers, at))
     }
 
+    #[must_use = "the store identity or its read failure must be handled"]
     pub(crate) fn store_id(&self) -> Result<StoreId> {
         let high = self.number(STORE_ID_HIGH)?;
         let low = self.number(STORE_ID_LOW)?;
