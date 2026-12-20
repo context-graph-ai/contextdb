@@ -26,12 +26,15 @@ use crate::store::{self, CountId, Read};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Error, Result, SortDirection, Value};
 
-/// A grouped statement's keys, aggregates and expressions over the resulting rows.
+/// How a grouped statement is answered: what its rows are grouped by, the aggregates it
+/// writes, and its HAVING, ORDER BY and select list written over a row of one group, which
+/// holds the grouping values and then the answer of each aggregate.
 pub(super) struct Groups {
     keys: Vec<Expr>,
     /// For each grouping value, whether its groups leave greatest first.
     descending: Vec<bool>,
     calls: Vec<Call>,
+    /// The columns of a group's row. Each aggregate supplies its result type.
     columns: Vec<ColumnDef>,
     having: Option<Expr>,
     order: Vec<SortKey>,
@@ -89,8 +92,13 @@ fn made_as(table: Option<&str>, name: &str, column_type: ColumnType) -> (ColumnD
 }
 
 impl Groups {
-    /// Binds a SELECT with GROUP BY, HAVING or aggregates, marking the columns it reads.
-    /// Groups leave in key order, descending where a count list declares DESC.
+    /// The grouping of a SELECT that has GROUP BY, HAVING or an aggregate; `None` for any
+    /// other. Everything it names is bound against `scope`, the columns of the rows it reads,
+    /// and each column it reads is marked in `wanted`. An item that is neither a grouping
+    /// expression nor inside an aggregate is refused here, whatever rows there are.
+    ///
+    /// Groups leave in the order of their grouping values, each going up unless a count list
+    /// of `table` declares that column DESC, NULL last.
     pub(super) fn of(
         select: &SelectPlan,
         scope: &Scope,
@@ -349,8 +357,11 @@ fn over_group(
     Ok(())
 }
 
-/// HAVING, ORDER BY and projection read one entry per group. A stored total or kept
-/// count supplies those entries without reading the input rows.
+/// The rows of a grouped statement: its input, whose columns are `scope`, taken into one entry
+/// for each group, then HAVING, ORDER BY and the select list over the groups. Reads every row
+/// of its input and holds the row it is taking in and, for each group, its grouping values and
+/// each aggregate's answer so far. With `counted`, the number of rows the input has, or `kept`,
+/// the count records that are its groups, the input is not read.
 pub(super) struct Grouped<'a> {
     pub(super) input: Box<dyn Source + 'a>,
     pub(super) scope: Scope<'a>,
@@ -474,7 +485,9 @@ impl Source for Entries<'_, '_> {
     }
 }
 
-/// Adds one row to the aggregate, returning bytes charged and released. Only COUNT(*) counts NULLs.
+/// Takes one row into an aggregate's rows that took part and its answer so far, `running`,
+/// and answers the bytes the answer grew by, charged to `lease`, and the bytes it shrank by. A NULL takes no part
+/// in any aggregate but `COUNT(*)`. A count of nothing is zero, every other aggregate of nothing NULL.
 fn add(
     call: &Call,
     (scope, row, ctx): (&Scope, &[Value], &EvalContext),

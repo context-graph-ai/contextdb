@@ -10,17 +10,25 @@ use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, Key, Read, Row, StagedValues, VectorId, VectorNumber};
 use crate::types::{Error, Result, Value};
 
-/// A transaction's live vector counts by partition key and partition totals by column.
-/// Each count starts from the transaction's snapshot and follows its staged rows.
-/// [`super::track_unindexed`] counts again at commit against the latest snapshot.
+/// What the rows a transaction has staged mean for the partition count of each VECTOR column
+/// that has a PARTITION_KEY: for every key tuple a staged row has put a vector under or taken
+/// one from, how many vectors the transaction now has there, and for every column, how many
+/// partitions it would have if the transaction were committed as it stands.
+///
+/// It is kept in step with the staged rows, row by row, and is exact for the moment the
+/// transaction began at together with what the transaction has staged. A partition that
+/// another transaction commits meanwhile is not seen here: [`super::track_unindexed`] counts again
+/// inside the commit function, over the newest moment.
 pub(crate) struct Tally {
-    /// Live vectors under each key tuple a statement has touched.
+    /// Vectors under each key tuple a statement has touched: what the committed moment has
+    /// there, changed by what the transaction has staged.
     live: BTreeMap<(VectorId, Key), u64>,
-    /// Live partitions of each column a statement has touched.
+    /// Partitions of each column a statement has touched, counted the same way.
     partitions: BTreeMap<VectorId, u64>,
     /// What the statement that is running has noted, in order, so that it can be undone.
     noted: Vec<Note>,
     notes: Lease,
+    /// Never read: holds what the three lists above take.
     reserved: Lease,
 }
 
@@ -56,9 +64,16 @@ impl Tally {
         })
     }
 
-    /// Counts the departures and arrivals of a staged row in partitioned VECTOR columns.
-    /// An insert has no `before`, a delete has no `after`, and a vector that stays under the
-    /// same tuple changes no count. `read` supplies the initial counters and any beside cells.
+    /// Notes one row a statement stages in a table with a VECTOR column: `before` is the row as
+    /// the transaction had it until now, `None` when there was none, and `after` is the row as
+    /// staged, `None` for a removal. For each VECTOR column with a PARTITION_KEY, a vector that
+    /// leaves its key tuple, arrives under one, or moves from one to another changes the count
+    /// of both tuples; a row whose vector stays under the same tuple, or has none before and
+    /// after, changes nothing, and its vector is never loaded.
+    ///
+    /// `read` is the transaction's change set: a tuple is looked up in the committed moment
+    /// the first time the transaction touches it, and a key column kept beside the row is
+    /// loaded from it. `write` calls this for every row, before or after it stages the row.
     pub(crate) fn note(
         &mut self,
         table: &Table,
@@ -126,7 +141,11 @@ impl Tally {
         Ok(())
     }
 
-    /// Keeps a statement's tally once its new partitions fit. On refusal the caller rewinds it.
+    /// The last act of a statement that wrote rows, after the rows that follow it. Refuses
+    /// with `VectorPartitionLimitExceeded` when the statement put a vector under a key tuple
+    /// that had none and the column, found in `catalog`, would then have more partitions than
+    /// its limit; what the statement noted is then forgotten by `database`, as for any
+    /// refusal. Otherwise keeps it.
     pub(crate) fn settle(&mut self, catalog: &Catalog) -> Result<()> {
         let began = self.noted.iter().filter(|note| note.began);
         for (table, column) in began.filter_map(|note| catalog.vector(note.place.0)) {
@@ -145,7 +164,8 @@ impl Tally {
         Ok(())
     }
 
-    /// Rewinds the running statement's partition counts on refusal.
+    /// Undoes what the running statement has noted. `database` calls this beside the rewind
+    /// of the change set when a statement is refused, whatever refused it.
     pub(crate) fn forget(&mut self) {
         while let Some(note) = self.noted.pop() {
             if let Some(live) = self.live.get_mut(&note.place)
@@ -166,9 +186,16 @@ pub(super) fn position(table: &Table, name: &str, read: &dyn Read) -> Result<usi
         .map_err(|_| read.damaged("a VECTOR column or its PARTITION_KEY names no column"))
 }
 
-/// A row's partition before and after staging. An absent row, NULL vector or excluded state
-/// has no tuple. The tuple holds the ascending key values, or no values for an unpartitioned
-/// column. Beside cells are loaded only for the key and state.
+/// The key tuple a row's vector was under in a VECTOR column, and the one it is under now.
+///
+/// `before` is the row as it was and `after` its values as they are staged, with the large
+/// cells it left where they are; `None` is no row. A row that is not there, a row whose vector
+/// is NULL, and a row in a state its table declares `EXCLUDE VECTOR` has its vector under no
+/// tuple.
+/// The tuple is the values of the PARTITION_KEY columns as [`Key::from_values`] encodes them,
+/// ascending; a column with no PARTITION_KEY has the one tuple of no values. A key column
+/// kept beside its row is loaded from `read` through `held`, which is given back what the
+/// load took. No vector is loaded.
 pub(super) fn tuples(
     table: &Table,
     column: &VectorColumn,

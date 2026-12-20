@@ -248,6 +248,7 @@ fn vector_partition_identity_is_typed_sql_equality() {
         let keys: std::collections::HashSet<_> = listed.iter().map(key).collect();
         assert_eq!((keys.len(), listed.len()), (5, 5), "a key per tuple");
         let queries = [81_001, 81_002].map(|seed| support::vector(seed, DIMENSION));
+        // Before sealing, each of the twenty matches costs a pending read and a row read.
         let each_alone = |on: &dyn Run, unsealed: bool, state: &str| {
             let stored = support::stored(&on, NOTES);
             for (ctx, kind) in tuples {
@@ -269,6 +270,8 @@ fn vector_partition_identity_is_typed_sql_equality() {
         support::seal_all(&db);
         each_alone(&db, false, "sealed");
 
+        // Row 5 moves between keys differing only in case. Only its writer sees it move
+        // before commit, and it must never appear under both keys.
         let found_under = |on: &dyn Run, (current, absent): (&str, &str), state: &str| {
             let stored = support::stored(&on, NOTES);
             let query = support::vector(5, DIMENSION);
@@ -356,6 +359,7 @@ fn vector_partition_limit_counts_and_refuses() {
     let folder = support::folder("partition-limit");
     let db = support::open(&folder);
 
+    // With no MAX_PARTITIONS written the limit is 256.
     support::run(
         &db,
         "CREATE TABLE wide (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, state TEXT DEFAULT 'open', \

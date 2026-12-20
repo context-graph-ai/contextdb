@@ -1,7 +1,13 @@
 //! The change set: what one transaction means to change, staged in memory until commit.
 use super::*;
 
-/// Staged changes and their quota charges. Dropping the set discards its work.
+/// The change set to write with: everything one transaction means to change, held in memory
+/// until it is committed or dropped.
+///
+/// Its memory is charged to the quota it was made with, and every `put` refuses with
+/// `MemoryLimitExceeded` rather than grow past the limit. Dropping it discards the changes.
+/// `write` decides which index entries and count changes go with a row; this type records them
+/// and nothing more.
 pub struct ChangeSet {
     pub(crate) rows_read: Counter<u64>,
     pub(super) base: View,
@@ -297,9 +303,17 @@ impl ChangeSet {
             .shrink(((capacity - self.calls.capacity()) * size_of::<(Undo, u64)>()) as u64);
     }
 
-    /// Stages a row. Large inline values are sliced at commit and existing beside cells keep
-    /// their slices. `compact` supplies reduced vector cells. The first stage for a key records
-    /// whether the transaction originally found a row there.
+    /// Stages a row, new or replacing the row with this key. Large text, JSON and vector values
+    /// are kept beside the row when it is written; the caller does not split them. A
+    /// [`Cell::Beside`] is a value this row holds already, handed back as it was read: it is
+    /// written as the same place and none of its bytes is read or written.
+    ///
+    /// `compact` names the vector cells to keep in one byte a number, each with its scale and
+    /// codes: such a cell is written as the tag `0x88`, its count of numbers, the scale and one
+    /// signed byte a number, and every other vector as its numbers.
+    ///
+    /// `new_key` says the transaction found no row at this key. The answer given the first
+    /// time a key is staged is the one kept, and [`ChangeSet::rows_changed`] hands it back.
     pub(crate) fn put_row(
         &mut self,
         table: TableId,

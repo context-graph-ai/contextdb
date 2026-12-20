@@ -65,9 +65,13 @@ impl Store {
         })
     }
 
-    /// Measures room under the writer's turn. A write can take unused room under the disk limit,
-    /// free pages and pages earlier commits freed that no reader holds. While recovery is still
-    /// finding pages, no write is counted as below its target.
+    /// Measures the room a write has under the disk limit, against a target of `pages` pages.
+    /// It is asked under the writer's turn, so nothing else of this process grows `data`.
+    ///
+    /// The folder is counted again first when its count is not the length of `data`, and the
+    /// storage library's limit is taken from it. The pages a write can take are the growth left
+    /// under the limit, the free pages, and the pages earlier commits freed that no reader holds.
+    /// While recovery is still finding free pages, no write is counted as below its target.
     pub(crate) fn measure_write_room(&self, pages: u64) -> Result<DiskRoom> {
         self.recount();
         self.fit();

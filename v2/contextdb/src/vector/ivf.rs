@@ -100,7 +100,12 @@ impl Ivf {
         numbers.flat_map(u32::to_le_bytes).collect()
     }
 
-    /// Reads the IVF's group boundaries and measured search settings.
+    /// The IVF kept under `grouped.number`. A record that is missing, of a length other
+    /// than `12 + 8 * (grouped.groups + 1) + 4 * LEVELS`, with a `gap` above 20,000, with
+    /// `probes` outside `1..=grouped.groups`, with a
+    /// `width` of 1 or above 16, with a first place other than the first slot, with a place
+    /// before the one ahead of it or a last place past `grouped.blocks`, or with a reach past
+    /// `grouped.groups` or above the reach of a lower level, is damage.
     pub(super) fn read(
         read: &dyn Read,
         vector: VectorId,
@@ -184,7 +189,8 @@ pub(super) fn put_centroids_at(
     changes.put_vector(VectorRecord::Centroids(vector, number, place), value)
 }
 
-/// Reads the requested centroid range in place and checks its framing.
+/// Hands `each` the bytes of every centroid of an IVF, in the order of the groups, read in
+/// place. Records that do not hold `groups` centroids of this dimension are damage.
 fn each_centroid(
     read: &dyn Read,
     (vector, number, groups, dimension): (VectorId, u32, u32, usize),
@@ -324,7 +330,9 @@ pub(super) fn put_mean(
     changes.put_vector(VectorRecord::Mean(vector, ivf), value.collect())
 }
 
-/// Reads a packed mean's count and finite sum into leased memory.
+/// The total of an IVF's packed members, read into memory that `held` is grown by first. A
+/// record that is missing for a partition whose entry says it has one, of another length, or
+/// with a number that is not finite, is damage.
 pub(super) fn total(
     read: &dyn Read,
     vector: VectorId,

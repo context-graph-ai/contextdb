@@ -14,7 +14,9 @@ use crate::sql::ast::SortDirection;
 use crate::sql::plan::SortKey;
 use crate::types::{ColumnType, Result, Value};
 
-/// A single storage type for a key. Mixed expressions and computed vectors may lack one.
+/// A type whose stored keys can be used for ordering and lookup. COALESCE needs every
+/// non-NULL alternative to agree. MIN and MAX preserve their input type, while COUNT,
+/// SUM and AVG use the numeric order.
 fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
     if let Expr::FunctionCall { name, args } = expr {
         if matches!(scalar(name), Some(Scalar::Coalesce)) {
@@ -174,7 +176,9 @@ impl Source for Sort<'_> {
     }
 }
 
-/// The keys, their descending flags and a payload excluded from comparison.
+/// Values in the order of the keys they were worked out for, each greatest first where the flag
+/// beside it says so (going up where no flag is), and what rides with them, which takes no part
+/// in the order. Values that no key tells apart are equal, as two NULLs are.
 #[derive(Clone)]
 pub(crate) struct Key<'s, T>(pub(super) Vec<Value>, pub(super) &'s [bool], pub(super) T);
 

@@ -42,8 +42,10 @@ trap 'rm -rf -- "$scratch"' EXIT
 minutes() { awk -v seconds="$1" 'BEGIN { printf "%.1f", seconds / 60 }'; }
 
 # What the tree holds, counted the way the check counts it.
-shipped=$(find v2/contextdb/src v2/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | wc -l)
+shipped=$(find v2/contextdb/src v2/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)')
 echo "shipped_lines $shipped lines"
+test_lines=$(find v2/*/tests v2/*/src -type f \( -name '*.rs' -o -name '*.sql' \) \( -path '*/tests/*' -o -name tests.rs \) -exec cat {} + | grep -cvE '^[[:space:]]*(//|--|$)')
+echo "test_lines $test_lines lines"
 if listed=$(cargo nextest list --manifest-path v2/Cargo.toml --workspace --locked -T oneline 2>/dev/null); then
   # A test is one the runner lists, or one script file.
   echo "tests_listed $(($(printf '%s\n' "$listed" | grep -c .) + $(find v2/contextdb/tests/sql -name '*.sql' | wc -l))) tests"

@@ -840,10 +840,16 @@ fn truth(value: &Value) -> Option<bool> {
     }
 }
 
-/// SQL comparison, or `None` for NULL or incompatible values. Integers compare to REAL by
-/// exact value. REAL equates both zeros and all NaNs, with NaN above infinity. UUID, TIMESTAMP
-/// and VECTOR can compare with their text spelling. Vectors compare lexicographically.
+/// How two values compare, or `None` when either is NULL or their types do not compare.
+///
+/// A REAL has one rule for `=`, ORDER BY and the bytes of a key: the two zeros are one value,
+/// and every NaN is one value, equal to itself and above positive infinity. A whole number
+/// compares with a REAL by exact value, and a UUID or a TIMESTAMP with the text that
+/// spells one; two JSON values compare as [`json`] says. Two vectors compare number by number,
+/// the shorter first when it is the other's beginning, as pgvector compares them; a vector
+/// compares with the text that spells one.
 pub(super) fn compare(left: &Value, right: &Value) -> Option<Ordering> {
+    // Each mixed pair is written one way round. Reverse the result for the other.
     ordered(left, right).or_else(|| ordered(right, left).map(Ordering::reverse))
 }
 

@@ -1,4 +1,8 @@
-//! Vector arithmetic, record round trips, and damage the public API cannot write.
+//! The pure functions of the vector part: the range a slot proves for its vector's similarity,
+//! the bytes of a block, and the record of a partition. And what sealing makes of a store whose
+//! records do not agree, and what a write and sealing make of a schema record whose VECTOR
+//! column is not one: no public call writes such a store, so the last tests here write one
+//! through the store itself.
 
 #[path = "../../tests/support/report.rs"]
 pub(crate) mod report;
@@ -25,6 +29,7 @@ use crate::store::{Cell, ChangeSet, Key, Read, Store, VectorId, VectorRecord, Vi
 use crate::types::{Ceiling, Error, Value};
 use crate::{Database, DatabaseOpenOptions, Maintenance, StorageBackend, WrapStorage};
 
+/// A fixed scatter of numbers: a xorshift that starts from a seed.
 struct Fixed(u64);
 
 impl Fixed {
@@ -68,7 +73,9 @@ fn written_out(stored: &[f32], query: &[f32]) -> f64 {
     }
 }
 
-/// Checks the promised similarity interval and exact distance.
+/// Asserts that the slot written from `stored` gives a range that holds the similarity of
+/// `stored` to `query`, one minus their distance, and that the distance is the design's to
+/// the bit.
 fn the_range_holds(stored: &[f32], query: &[f32], what: &str) {
     let found = distance(stored, query);
     assert_eq!(
@@ -139,6 +146,7 @@ fn the_range_of_a_slot_holds_the_similarity_of_its_vector() {
     }
 }
 
+/// A key of one of several lengths: an INTEGER, or a TEXT of 1 to 40 letters.
 fn key(n: i64) -> Key {
     let value = if n % 3 == 0 {
         Value::Text("k".repeat((n % 40) as usize + 1))
@@ -151,6 +159,7 @@ fn key(n: i64) -> Key {
 #[test]
 fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     const DIMENSION: usize = 16;
+    // Every slot and key of a block, as they were pushed.
     let reads_back = |block: &[u8], pushed: &[(Key, Vec<f32>)]| {
         let reader = BlockReader::new(block, DIMENSION);
         assert_eq!(reader.len(), pushed.len());
@@ -162,6 +171,8 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
         }
     };
 
+    // Slots are pushed for as many keys as the writer says its block takes, of more keys than
+    // a block has room for.
     let offered: Vec<Key> = (0..(BLOCK_BYTES / slot_len(DIMENSION)) as i64)
         .map(key)
         .collect();
@@ -178,16 +189,19 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     }
     let refused = &offered[taken];
     let block = writer.finish();
+    // A block is its count, the slots, one key end for each slot, and the keys.
     let keys: usize = pushed.iter().map(|(key, _)| key.as_bytes().len()).sum();
     assert_eq!(
         block.len(),
         4 + pushed.len() * (slot_len(DIMENSION) + 4) + keys
     );
     assert_eq!(block[..4], (pushed.len() as u32).to_le_bytes());
+    // It is within the most a block may be, and the slot that was refused would have passed it.
     assert!(block.len() <= BLOCK_BYTES);
     assert!(block.len() + slot_len(DIMENSION) + 4 + refused.as_bytes().len() > BLOCK_BYTES);
     reads_back(&block, &pushed);
 
+    // A writer that starts from a block goes on where the block ends.
     let (mut first, _) = BlockWriter::new(DIMENSION, None, &offered[..10]);
     for (key, vector) in &pushed[..10] {
         first.push(key, vector);
@@ -208,12 +222,17 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     }
     assert_eq!(second, at_once.finish(), "same block in two writes");
 
+    // A writer with no slot takes any key, so that a row is never left without a block.
     let long = Key::from_values(&[Value::Text("k".repeat(BLOCK_BYTES))], &[]).expect("a key");
     assert_eq!(takes(DIMENSION, 4, &[long]).0, 0);
 }
 
+// ---- the records of an IVF ----
+
+/// The column every record of the tests below is kept for.
 const COLUMN: VectorId = VectorId(3);
 
+/// An empty store in a folder of its own.
 fn a_store(test: &str) -> (PathBuf, Store, Quota) {
     let folder = fresh(test);
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
@@ -231,6 +250,7 @@ fn put(store: &Store, quota: &Quota, record: VectorRecord<'_>, value: Vec<u8>) -
     store.view().expect("the newest commit")
 }
 
+/// A record with four of its bytes, from `at` on, set to this number.
 fn with(record: &[u8], at: usize, number: u32) -> Vec<u8> {
     let mut record = record.to_vec();
     record[at..at + 4].copy_from_slice(&number.to_le_bytes());
@@ -256,6 +276,7 @@ fn slot_of(vector: &[f32]) -> Vec<u8> {
     slot
 }
 
+/// A slot written by hand: this scale, no rounding error, these codes.
 fn hand_slot(scale: f32, codes: &[i8]) -> Vec<u8> {
     let mut slot = scale.to_le_bytes().to_vec();
     slot.extend(0.0_f32.to_le_bytes());
@@ -263,6 +284,7 @@ fn hand_slot(scale: f32, codes: &[i8]) -> Vec<u8> {
     slot
 }
 
+/// The vector a slot keeps: its scale times each code.
 fn kept_by(slot: &[u8]) -> Vec<f32> {
     let scale = f32::from_le_bytes(std::array::from_fn(|at| slot[at]));
     let codes = slot[8..].iter();
@@ -281,7 +303,8 @@ fn close_to(found: &[f32], wanted: &[f32], what: &str) {
     }
 }
 
-/// A partition with a populated tail, IVF and active build.
+/// A partition with tail blocks 2 through 5, an IVF of 17
+/// groups in force, another being built, and 23 outside slots assigned.
 fn a_partition() -> Partition {
     Partition {
         number: 7,
@@ -306,7 +329,8 @@ fn a_partition() -> Partition {
     }
 }
 
-/// Three groups in two blocks.
+/// What a partition entry says of the IVF of the next tests, and that IVF: three
+/// groups in two blocks.
 const GROUPED: Grouped = Grouped {
     number: 9,
     blocks: 2,
@@ -340,6 +364,7 @@ fn centroids_read_back_in_records_of_a_block() {
     put_centroids(&mut changes, COLUMN, 9, DIMENSION, &all).expect("stage the centroids");
     store.commit(changes).expect("commit");
 
+    // One full record and the rest in the next.
     let view = store.view().expect("the newest commit");
     let mut records = Vec::new();
     let from = VectorRecord::Centroids(COLUMN, 9, 0);
@@ -358,7 +383,8 @@ fn centroids_read_back_in_records_of_a_block() {
     assert!(read == all, "the centroids read back");
     assert_eq!(held.bytes(), 4 * DIMENSION as u64 * u64::from(GROUPS));
 
-    // Group 1,234 is first. Ties keep group order.
+    // Ranked for the vector that is centroid 1,234: that group first, then by product, groups
+    // of one product in the order of their numbers.
     let grouped = Grouped {
         groups: GROUPS,
         ..GROUPED
@@ -375,6 +401,8 @@ fn centroids_read_back_in_records_of_a_block() {
     drop((view, store));
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
 }
+
+// ---- finding centroids ----
 
 #[test]
 fn the_groups_of_a_partition_follow_the_square_root() {
@@ -402,6 +430,7 @@ fn the_first_centroids_are_the_same_for_the_same_numbers() {
     assert!(first.windows(2).all(|pair| pair[0] < pair[1]), "{first:?}");
     assert!(first[9] < 1000, "{first:?}");
     assert_eq!(first_centroids(10, 10), (0..10).collect::<Vec<u64>>());
+    // The sample: every slot of a small partition, and 64 a group evenly spread of a large.
     assert_eq!(
         sampled(10, 1).collect::<Vec<u64>>(),
         (0..10).collect::<Vec<u64>>()
@@ -424,6 +453,7 @@ fn a_round_moves_each_centroid_to_its_slots() {
         slot_of(&[1.0, -0.2, 0.0, 0.0]),
     ];
     let near_second = slot_of(&[0.0, 1.0, 0.5, 0.0]);
+    // The nearest centroid is the one with the greatest product, the lower number of two alike.
     assert_eq!(nearest(&found, DIMENSION, &near_first[0]).0, 0);
     let (group, greatest) = nearest(&found, DIMENSION, &near_second);
     assert_eq!(group, 1);
@@ -443,6 +473,7 @@ fn a_round_moves_each_centroid_to_its_slots() {
         round.take(&found, slot);
     }
     round.finish(&mut found);
+    // Each centroid that drew a slot is the direction of its slots' sum; the third drew none.
     close_to(&found[..4], &[1.0, 0.0, 0.0, 0.0], "the first centroid");
     close_to(&found[4..8], &[0.0, 0.894, 0.447, 0.0], "second centroid");
     assert_eq!(found[8..], [0.0, 0.0, 1.0, 0.0]);
@@ -454,6 +485,7 @@ fn a_round_moves_each_centroid_to_its_slots() {
         );
     }
 
+    // The mean is not brought to length one, and is zeros when nothing was taken.
     let mut middle = Mean::new(DIMENSION, &mut held).expect("a mean");
     middle.take(&near_first[0]);
     middle.take(&near_second);
@@ -462,6 +494,9 @@ fn a_round_moves_each_centroid_to_its_slots() {
     assert_eq!(nothing.finish(), [0.0; DIMENSION]);
 }
 
+// ---- the record of a build ----
+
+/// A build of 45 groups over the one tail block of 2,000 slots, at this phase.
 fn a_build(phase: Phase) -> Build {
     Build {
         number: 12,
@@ -484,6 +519,7 @@ fn a_build(phase: Phase) -> Build {
     }
 }
 
+/// The slots each group was given, and where each group then begins in the one new block.
 fn given() -> (Vec<u32>, Vec<Place>) {
     let mut counts = vec![44_u32; 45];
     counts[0] = 64;
@@ -495,9 +531,12 @@ fn given() -> (Vec<u32>, Vec<Place>) {
     (counts, starts)
 }
 
+// ---- binary codes ----
+
 #[test]
 fn a_code_holds_the_signs_and_the_factor_of_its_slot() {
-    // The slot keeps an eighth of each code.
+    // Sixteen numbers worked out by hand. The slot keeps an eighth of each code; the
+    // reference is a half for the first eight numbers and zero for the rest.
     let codes = [8, -8, 4, -4, 2, -2, 1, -1, 0, 0, 8, 8, -8, -8, 4, 4];
     let slot = hand_slot(0.125, &codes);
     let reference = [[0.5_f32; 8], [0.0; 8]].concat();
@@ -513,7 +552,8 @@ fn a_code_holds_the_signs_and_the_factor_of_its_slot() {
     write_code(&slot, &kept_by(&slot), &mut code);
     assert_eq!(code, [0xFF, 0xFF, 0, 0]);
 
-    // Padding bits stay zero and the factor caps at 65,535.
+    // Twelve numbers: the four bits past them stay zero. Differences of one give a factor
+    // of 32,768, and differences of two one that is held to 65,535.
     assert_eq!(code_len(12), 4);
     for (code, factor) in [(8_i8, 32_768_u16), (16, u16::MAX)] {
         let mut binary = [0xAA_u8; 4];
@@ -523,10 +563,12 @@ fn a_code_holds_the_signs_and_the_factor_of_its_slot() {
     }
 }
 
+/// The vector of a search at length one, as numbers of 32 bits.
 fn asked_unit(query: &[f32]) -> Vec<f32> {
     unit(query)
 }
 
+/// The record of the binary codes of these slots, each from this reference.
 fn record_of(slots: &[Vec<u8>], reference: &[f32]) -> Vec<u8> {
     let mut record = (slots.len() as u32).to_le_bytes().to_vec();
     for slot in slots {
@@ -565,6 +607,7 @@ fn a_code_estimates_a_product_within_its_factor() {
         let [(low, high)] = ranges[..] else {
             panic!("pair {pair}: {} ranges for one code", ranges.len())
         };
+        // At the widest, a range is four factors to each side of the estimate.
         let (low, high) = (f64::from(low), f64::from(high));
         assert!(
             ((high - low) - 8.0 * factor).abs() < 1e-4,
@@ -579,6 +622,7 @@ fn a_code_estimates_a_product_within_its_factor() {
 
 #[test]
 fn the_ranges_of_a_run_of_codes_are_those_of_the_plain_arithmetic() {
+    // A hundred numbers: a binary code's second word is completed with zeros.
     const DIMENSION: usize = 100;
     const WIDTH: u8 = 6;
     let reference: Vec<f32> = vector(500, DIMENSION).iter().map(|x| 0.1 * x).collect();
@@ -621,8 +665,11 @@ fn the_ranges_of_a_run_of_codes_are_those_of_the_plain_arithmetic() {
     }
 }
 
+// ---- damage in a built store, through the public calls ----
+
 const BUILT: usize = 16;
 
+/// Row `n` of a built store: one of eight directions at right angles, moved a little.
 fn gathered(n: u64) -> Vec<f32> {
     let moved = vector(n, BUILT);
     let direction = (n % 8) as usize;
@@ -650,6 +697,7 @@ fn insert_gathered(db: &Database, ids: std::ops::RangeInclusive<u64>) {
     tx.commit().expect("commit");
 }
 
+/// Opens the store in a folder with every maintenance cycle left to the test.
 fn opened(folder: &Path) -> Database {
     let options = crate::DatabaseOpenOptions {
         maintenance: crate::Maintenance::Caller,
@@ -658,10 +706,13 @@ fn opened(folder: &Path) -> Database {
     Database::open_with_options(folder, options).expect("open the store")
 }
 
+/// Whether the one partition, with its build's phase (`None` with no build), is as wanted.
 type Reached = fn(&Partition, Option<Phase>) -> bool;
 
+/// The IVF of 45 groups is in force and no build is under way.
 const IN_FORCE: Reached = |entry, phase| entry.ivf.is_some() && phase.is_none();
 
+/// A 2,000-vector store advanced to the requested maintenance state.
 fn a_store_with_vectors(test: &str, reached: Reached) -> (PathBuf, Database) {
     let (folder, db) = vectors_for_damage(test, 2000);
     let db = advance_to(&folder, db, reached);
@@ -701,6 +752,7 @@ fn advance_to(folder: &Path, mut db: Database, reached: Reached) -> Database {
     unreachable!("the loop returns or fails")
 }
 
+// Extends the centroid record roundtrip to records written by first builds and rebuilds.
 #[test]
 fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
     let (folder, mut db) = a_store_with_vectors("member-means", IN_FORCE);
@@ -734,7 +786,8 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
         let wanted = average(0, block.len());
         let found = mean(&view, column, g.number, BUILT, held).expect("the IVF's mean");
         assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6));
-        // A cutoff exactly at a reach level uses that level, shifted above the margin.
+        // The build measured a reach; a cutoff exactly at a level takes that level's, and from
+        // the margin's floor up the level's below it.
         assert!(
             shape.reach[0] > 0,
             "a reach at the lowest level: {:?}",
@@ -749,6 +802,7 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
         db = opened(&folder);
     }
 }
+/// The first record of the kind of `from` that the column of `from` keeps, with its value.
 fn first_record(view: &View, from: VectorRecord<'static>) -> (VectorRecord<'static>, Vec<u8>) {
     let mut found = None;
     view.vectors(from, &mut |record, value| {
@@ -793,6 +847,7 @@ fn damaged(
     opened(folder)
 }
 
+/// The ids a search of ten returns under this mode.
 fn ten(db: &Database, mode: &str) -> crate::types::Result<Vec<Value>> {
     let sql = format!(
         "SELECT id, v <=> $q AS distance FROM docs ORDER BY distance USE VECTOR {mode} LIMIT 10"
@@ -801,7 +856,8 @@ fn ten(db: &Database, mode: &str) -> crate::types::Result<Vec<Value>> {
     Ok(result.rows().iter().map(|row| row[0].clone()).collect())
 }
 
-/// Reopens a database through its backing store to read or alter vector records.
+/// Closes the store and opens it as these tests write to it: the store, its quota, the
+/// column of `docs.v` and the entry of its one partition.
 fn beneath(folder: &Path, db: Database) -> (Store, Quota, VectorId, Partition) {
     db.close().expect("close");
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
@@ -818,12 +874,14 @@ fn beneath(folder: &Path, db: Database) -> (Store, Quota, VectorId, Partition) {
     (store, quota, column, entry.expect("the one partition"))
 }
 
+/// The build the one partition of a store is making, read as [`beneath`] opens the store.
 fn build_under_way(store: &Store, column: VectorId, entry: &Partition, held: &mut Lease) -> Build {
     let view = store.view().expect("the newest commit");
     let build = Build::read(&view, column, entry.number, BUILT, held).expect("read the build");
     build.expect("a build under way")
 }
 
+/// How many records of the kind of `from` the column of `from` keeps, from `from` on.
 fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
     let column = |record: VectorRecord<'_>| match record {
         VectorRecord::Partition(column, _)
@@ -873,13 +931,16 @@ fn loose(folder: &Path, db: Database) -> (usize, usize) {
 #[test]
 fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
     for later in [false, true] {
+        // An IVF in force; then more vectors sealed into its tail, a row that left
+        // its slot, and the regrouping those make due begun.
         let (folder, mut db) =
             a_store_with_vectors(&format!("emptied-partition-{later}"), IN_FORCE);
         insert_gathered(&db, 2001..=5000);
         let changed = crate::params! { "v" => gathered(50_000) };
         db.execute("UPDATE docs SET v = $v WHERE id = 5", &changed)
             .expect("change a vector");
-        // The cycle seals the new rows before the next cycle can begin the rebuild.
+        // A cycle advances builds before it seals what commits left (K1): the first seals the
+        // new rows, the second begins the regrouping it made due.
         db.run_maintenance_cycle().expect("a maintenance cycle");
         db.run_maintenance_cycle().expect("a maintenance cycle");
         if later {
@@ -889,6 +950,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             db.execute("DELETE FROM docs WHERE id = 5", &HashMap::new())
                 .unwrap();
         }
+        // Every kind of record the column may keep, and how many of each it keeps at a moment.
         let counts = |folder: &Path| -> Vec<usize> {
             let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
             let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
@@ -940,8 +1002,12 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
 fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     let wide = |record: &mut Vec<u8>| record[..4].copy_from_slice(&20_001_u32.to_le_bytes());
     let in_force = |column| VectorRecord::Ivf(column, 0);
-    // Reach can end clumped searches early because the measured gap spans many groups.
-    // For the gathered vectors below, reach and gap take the same groups.
+    // The reach on and off (an IVF of no reach walks as before it): rows and units both ways,
+    // full, short under a bound that cut, full under a bound that cut nothing, and filtered.
+    // The store is a hundred tight clumps of twenty in scattered directions, so the ten nearest
+    // of a question near one clump lie in few groups while the gap the build measured covers
+    // many: there the reach has a walk to end. In the gathered store below the gap covers no
+    // more groups than the reach, and the reach ends no walk.
     let clumped = |id: u64| -> Vec<f32> {
         let (base, moved) = (vector(7_000_000 + id % 100, BUILT), vector(id, BUILT));
         (0..BUILT).map(|at| base[at] + 0.05 * moved[at]).collect()
@@ -1108,6 +1174,8 @@ enum Kind {
     Build,
 }
 
+/// Sound stores saved once, with one vector except where binary codes and two nonempty
+/// groups need three. Each damaged case gets its own copy of a closed data file.
 fn damage_stores() -> HashMap<&'static str, Vec<u8>> {
     let mut saved = HashMap::new();
     for count in [0, 1, 3, 2000] {
@@ -1169,6 +1237,7 @@ fn damage_stores() -> HashMap<&'static str, Vec<u8>> {
     saved
 }
 
+/// Runs a step, checking that a refusal leaves no staged records or memory charge.
 fn staged(store: &Store, quota: &Quota, stage: StageWith) -> crate::types::Result<()> {
     let view = store.view().expect("the newest commit");
     let mut changes = ChangeSet::new(view.clone(), quota).expect("a change set");
@@ -1179,7 +1248,8 @@ fn staged(store: &Store, quota: &Quota, stage: StageWith) -> crate::types::Resul
         given.is_ok() || changes.is_empty(),
         "the refusal left records staged"
     );
-    // A write may retain its drain workspace until the transaction drops.
+    // A refusal before any write holds nothing; after its first write this transaction
+    // retains exactly the drain workspace, including when its staged records rewind.
     let held = quota.used() - counted;
     assert!(
         given.is_ok() || [0, crate::store::DRAIN_BYTES as u64].contains(&held),
@@ -1436,6 +1506,7 @@ fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) -> (PathBuf, 
                 db = opened(&folder);
                 ("a search USE VECTOR INDEXED", ten(&db, "INDEXED").map(drop))
             } else if building {
+                // A build's damage is told by its reads, and the cycles build it again.
                 let read = db.execute("SHOW VECTOR_PARTITIONS FOR docs.v", &HashMap::new());
                 assert!(matches!(read, Err(Error::StoreCorrupted { .. })));
                 let check = db.verify().map(drop);
@@ -1491,12 +1562,14 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     let binary = |column| VectorRecord::Binary(column, 0, 0);
     let in_force = |column| VectorRecord::Ivf(column, 0);
     let assigned = |column| VectorRecord::Assigned(column, 0, 0);
+    // One binary code fewer than the block has slots, and the record saying so.
     let fewer = |record: &mut Vec<u8>| {
         let count = u32::from_le_bytes(std::array::from_fn(|at| record[at])) - 1;
         record[..4].copy_from_slice(&count.to_le_bytes());
         record.truncate(record.len() - code_len(BUILT));
     };
     let wide = |record: &mut Vec<u8>| record[..4].copy_from_slice(&20_001_u32.to_le_bytes());
+    // Every slot is given its group in two bytes.
     let two = |record: &mut Vec<u8>| record.extend([0, 0]);
     let one = |record: &mut Vec<u8>| record.push(0);
     let swapped = |mut build: Build| {
@@ -1509,6 +1582,8 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     let orphan = |b: &mut Vec<u8>| *b.last_mut().unwrap() = 127;
     let past_build = Place("assigned", assigned, Some(u32::MAX));
     let no_centroids = Place("training", |v| VectorRecord::Centroids(v, 0, 0), None);
+    // A checkpoint of the reach that no build measures: a level above a lower one, or more
+    // groups than the build has.
     let rising = |mut build: Build| {
         build.reach[LEVELS - 1] = build.reach[0] + 1;
         build
@@ -1611,6 +1686,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
         ("build assigning past blocks", builds(assign)),
         ("build packing a missing group", builds(pack.encode())),
         ("build cut short", builds(train[..train.len() - 1].to_vec())),
+        // The first pending row and a later one, each with no vector.
         ("first pending row, no vector", NoVector(1)),
         ("later pending row, no vector", NoVector(2)),
         ("VECTOR entry of no column", Named(b'w')),
@@ -1683,6 +1759,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     }
     let mut failures = Vec::new();
     for (at, (what, damage)) in rows.into_iter().enumerate() {
+        // A record never written leaves an empty store, which is sound: its reader alone meets it.
         let query_only = matches!(&damage, Built(_, from, _) if matches!(from(COLUMN), VectorRecord::Centroids(..)));
         let unwritten = matches!(&damage, Alone(_, bytes) if bytes.is_empty());
         let (folder, mut given) = met(&format!("vector-damage-{at}"), damage, &saved);
@@ -1700,6 +1777,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
 
     assert!(failures.is_empty(), "{failures:#?}");
 
+    // A mean as it is put reads back.
     let (folder, store, quota) = a_store("mean");
     let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
     let sum = vector(77, 16).iter().map(|n| 2.0 * f64::from(*n)).collect();

@@ -16,6 +16,7 @@ pub(super) const SLOT_HEADER: usize = 8;
 /// vector of fewer than ten million numbers.
 const UP: f64 = 1.0 + 1e-9;
 
+/// The scale of a slot.
 pub(super) fn scale(slot: &[u8]) -> f32 {
     f32::from_le_bytes(slot[..4].try_into().unwrap())
 }

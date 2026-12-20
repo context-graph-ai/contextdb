@@ -183,6 +183,8 @@ fn of_two_transactions_changing_one_row_the_first_commits_and_the_second_is_refu
     support::declare(&db);
     support::insert(&db, 1..=3);
 
+    // Losing the update also rolls back the unrelated insert. Retrying both after the
+    // winner commits saves both. In the last case the retry finds no row left to update.
     let cases = [
         (
             "UPDATE t SET tag = 7 WHERE id = 1",
@@ -347,6 +349,7 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
         support::assert_rows_are(&db, 1..=1);
     }
 
+    // A key that is taken, by a committed row and by a row of this transaction.
     for taken in [1, 2] {
         let sql = format!("INSERT INTO t (id, name, tag) VALUES ({taken}, 'again', 0)");
         let error = support::refusal(&tx, &sql);
@@ -355,6 +358,7 @@ fn a_refused_statement_changes_nothing_and_leaves_the_transaction_usable() {
             "{error:?}"
         );
     }
+    // No value where one is required, on the way in and in a change to a stored row.
     for sql in [
         "INSERT INTO t (id, name, tag) VALUES (3, NULL, 3)",
         "UPDATE t SET name = NULL WHERE id = 1",

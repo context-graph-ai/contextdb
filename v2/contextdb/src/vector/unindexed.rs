@@ -90,10 +90,23 @@ struct Count {
     made: u64,
 }
 
-/// Compares staged rows with the latest committed view under the commit lock. Changed
-/// vectors leave the pending list or log a sealed departure, then join their new pending
-/// lists. Departures go first, so the last row of a partition can move at the partition limit.
-/// Empty partitions are removed. A concurrent write that fills the limit can refuse the commit.
+/// Stages the vector records that the rows staged in `changes` call for.
+///
+/// For every staged row of a table with a VECTOR column, the row as the change set's committed
+/// moment has it is compared with the row as staged. A vector that is new, changed, or under
+/// other partition key values goes on its partition's pending list; the list it was on, if it
+/// was on one, lets it go, and a vector that was on none leaves a sealed slot, which a `Left`
+/// record says from then on. A partition is made when its first vector arrives and removed,
+/// with every record kept for it, when its last one leaves. A row whose vector and partition
+/// key values are as they were stages nothing.
+///
+/// Every vector that leaves is taken out before any arrives, so at the limit a commit may
+/// move the last vector of one partition into a new one.
+///
+/// The commit function calls this under the commit lock, after the change set is laid over the
+/// newest moment and every other rule has passed. Refuses with `VectorPartitionLimitExceeded`
+/// when a column would end the commit with more partitions than it may have, and stages
+/// nothing for a change set that staged no row.
 pub(crate) fn track_unindexed(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -803,7 +816,7 @@ fn regroup(
                 starts[group] = starts[group + 1];
             }
         }
-        // Empty groups start together. Keep the final block boundary even if all are empty.
+        // The first groups that are empty begin, with the first that is not, at the start.
         let first =
             (0..groups).position(|group| !empty[group] && starts[group] != starts[group + 1]);
         starts[..=first.unwrap_or(groups - 1)].fill(Place::default());

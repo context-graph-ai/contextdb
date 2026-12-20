@@ -415,8 +415,10 @@ fn distinct_holds_one_entry_for_each_different_value() {
     let all = loaded("distinct-of-every-value", 16 * MIB, "c", ROWS, |n| {
         padded(n, LEN)
     });
+    // The whole answer is 24 MiB, handed back whole by `execute`.
     assert_refused_by_the_memory_limit(&all, "SELECT DISTINCT c FROM t");
-    // OFFSET skips the rows whose DISTINCT, UNION or groups spill.
+    // The offset skips rows of the answer; the entries the dedup holds go to disk, through a
+    // DISTINCT, a UNION, and a DISTINCT over groups.
     for sql in [
         "SELECT DISTINCT c FROM t OFFSET 383",
         "SELECT c FROM t GROUP BY c ORDER BY COALESCE(AVG(id), 0) LIMIT 1 OFFSET 383",
@@ -432,7 +434,7 @@ fn distinct_holds_one_entry_for_each_different_value() {
             "{sql}"
         );
     }
-    // Each 64 KiB group is read back from disk for its second row.
+    // 384 groups of 64 KiB, each group's entry read back and written again for its second row.
     let grouped = "WITH twice AS (SELECT id, c FROM t UNION ALL SELECT id + 1000 AS id, c FROM t) \
                    SELECT COUNT(*) AS n, MAX(id) AS last, COALESCE(1, AVG(id)), AVG(1e308) \
                    FROM twice GROUP BY c ORDER BY last LIMIT 2";
@@ -957,6 +959,7 @@ fn an_in_subquery_preserves_order_and_distinct_across_ram_and_spill() {
     ];
     // DISTINCT retains the vector as well as the text. Only the vector matches '[1.0]'.
     let distinct = "SELECT DISTINCT COALESCE(t, v) FROM tv";
+    // Padding forces the IN list to spill for the smaller reader.
     let padded = format!("{distinct} UNION ALL SELECT t FROM mixed WHERE id BETWEEN 2 AND 41");
     let probes = [distinct, &padded].map(|rows| {
         [

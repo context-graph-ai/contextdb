@@ -867,6 +867,8 @@ impl<'a> Rules<'a> {
                     self.identity(vector, &pick(&group[1..*end], &row), &[])?;
                 }
             }
+            // The row as it was read: a statement that reaches here read all of it that the
+            // tally looks at.
             let before = was.map(|(_, old)| Row {
                 bytes: 0,
                 written: None,

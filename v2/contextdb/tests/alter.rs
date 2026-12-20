@@ -1315,7 +1315,7 @@ fn dropping_a_column_never_shifts_what_the_other_columns_hold() {
         |db: &dyn support::Run| support::rows(&db, "SELECT c FROM t WHERE b_c = 400 AND d = 500");
     assert_eq!(found(&db), [[Value::Int64(200)]]);
 
-    // Inside the transaction that ran the ALTER, the remaining unique index still finds c.
+    // Inside the transaction that ran the ALTER, the remaining unique index still finds c = 200.
     let tx = db.transaction().expect("begin");
     support::run(&tx, "ALTER TABLE t DROP COLUMN b CASCADE");
     assert_eq!(found(&tx), [[Value::Int64(200)]]);

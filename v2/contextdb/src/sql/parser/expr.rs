@@ -205,9 +205,11 @@ fn arithmetic(op: &str, left: Expr, right: Expr) -> Result<Expr> {
     })
 }
 
-/// Reads arithmetic and rank formulas with multiplication, division and remainder first.
+/// `{-} primary {(+ | - | * | / | %) {-} primary}`, read left to right with `*`, `/` and `%` binding
+/// tighter; a rank formula's sum the same way.
 pub(super) fn additive_expr(pair: Pair<'_>) -> Result<Expr> {
-    // A pending sum or product carries the operator waiting for its right side.
+    // `sum` is everything before the last `+` or `-`, with that operator; `product` is the run
+    // of `*`, `/` and `%` being read, with the operator that waits for its right side.
     let mut sum: Option<(Expr, &str)> = None;
     let mut product: Option<(Expr, &str)> = None;
     let mut minuses = 0;

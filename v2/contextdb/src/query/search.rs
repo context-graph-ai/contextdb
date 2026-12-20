@@ -518,9 +518,11 @@ pub(super) fn refusal(
     unserved.then_some(Error::VectorIndexedFilterUnindexed { index })
 }
 
-/// Keeps the best pairs by distance or rank, breaking ties by key. Hold all cutoff ties
-/// while a later sort can still use them. A dropped pair releases its key immediately,
-/// and the list keeps its capacity until `let_go`.
+/// Keeps the best `most` pairs in distance or rank order, breaking ties by key. With `ties`,
+/// keep every pair tied at the cutoff so a later sort can apply its remaining keys.
+/// A repeated row has the same value and key, so checking the insertion point suffices.
+/// Dropping a pair releases its key immediately. The list keeps its capacity until [`let_go`]
+/// replaces it with a smaller list once the extra ties are no longer needed.
 pub(super) fn keep(
     best: &mut Vec<(Value, Key)>,
     (most, ties): (usize, Option<usize>),

@@ -1,5 +1,12 @@
-//! Store keys, row and event codecs, memory charges and recovery. Damage tests change
-//! records through redb so the page checksum passes and the engine checks the payload.
+//! Checks of the pure parts of the store: the order keys take as bytes, the span a pair of
+//! bounds stands for, and a row written and read back. And the store's own checks of stored
+//! bytes that disagree with themselves: the storage library checks every page it reads, so these
+//! tests write the wrong bytes into the data file as a commit of the storage library, which no
+//! public call can: a large value with a slice missing, a block that decodes to the recorded
+//! length of bytes that are no value of its kind, a reduced vector of another length, a kept
+//! count, and an index entry with the place its first long value is cut at. And the one rule by
+//! which an index entry is made: never longer than the limit, in the order of its values, and
+//! the same bytes every time.
 
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -190,7 +197,9 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
         assert!(record::without_cell(&broken, 1).is_err());
     }
 
-    // Packing starts at 256 bytes and must save an eighth.
+    // Through a store. A row's record (35 bytes, the text, and a large text beside the row) of
+    // 256 bytes or more is kept as one block when that saves an eighth; a shorter one, and one
+    // that does not shrink, as is.
     let (same, scatter, long) = ("packs well, ".repeat(100), scattered(600), scattered(2000));
     let cases = [
         (&same[..220], false),
@@ -222,6 +231,7 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
             assert_eq!(stored, plain);
         }
     }
+    // The large text a row's cell keeps beside it, loaded.
     let large = |read: &dyn Read, cell: &Cell| {
         let Cell::Beside(at) = cell else {
             panic!("the large text is kept beside its row")
@@ -243,6 +253,8 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
         scan
     });
 
+    // An UPDATE that does not assign the large text hands its cell back as read: the text stays
+    // where it is, inside a row that is packed.
     let (second, kept) = (&before[1].0, &before[1].1.cells[2]);
     commit_staged(&folder, |changes| {
         let cells = [&here(2, &same[..300])[..2], std::slice::from_ref(kept)].concat();
@@ -258,6 +270,7 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
         assert_eq!(&row.cells[2], kept, "the large text is kept where it was");
         large(read, &row.cells[2]);
     });
+    // Dropping the text column rewrites both packed and plain rows with the remaining cells.
     commit_staged(&folder, |c| {
         c.stage_drop(Dropped::Cell(TableId(1), 1)).unwrap()
     });
@@ -323,7 +336,8 @@ fn fresh_folder(name: &str) -> PathBuf {
     folder
 }
 
-/// Writes one row under an unlimited quota, then closes its store.
+/// Writes a store of this one row (table 1, key 1) with these vector cells kept reduced, under
+/// no memory limit, so that a value the store compresses is compressed, and closes it.
 fn store_row(folder: &Path, cells: Vec<Cell>, reduced: Vec<Compact>) {
     let (table, row_key) = the_row();
     try_commit(folder, |c| c.put_row(table, row_key, cells, reduced, true)).unwrap();
@@ -882,8 +896,13 @@ fn the_records_of_an_ivf_keep_their_keys_apart() {
 
 // ---- damaged records ----
 
-/// The original stored value before one fault is introduced. Declared records come
-/// from SQL tables with indexes, a kept count and a partition.
+/// A record the store writes sound. The large value of the one row: a text or JSON of letters
+/// no compressor makes shorter, kept plain; a vector of 384 numbers; a text or JSON of 16 KiB
+/// of one letter, or a text of a sentence repeated to 16 KiB, kept compressed; a vector of
+/// 2,000 numbers kept reduced. Or the plain text's row, the row packed into one block, the row
+/// with a short text or JSON as its last cell, a kept count, or the short (0) or the cut (1) of
+/// two index entries. Or, of a store declared through SQL, the record of the named table at this
+/// place: the count of `c`, the row of `i` or the entry of `i`'s index, after `c`'s.
 #[derive(Clone, Copy)]
 enum Sound {
     Plain,
@@ -902,7 +921,10 @@ enum Sound {
     Declared(&'static str, usize),
 }
 
-/// Damage written as a redb commit so the page checksums still pass.
+/// What is done to a sound record as a commit of the storage library: the last slice of a
+/// large value taken away; the block of a compressed value replaced by the block of these
+/// bytes, as many as the value has; the recorded length made this, from the recorded length
+/// and the bytes of the block; the record's bytes made these; the record taken away.
 #[derive(Clone, Copy)]
 enum Fault<'a> {
     LastSlice,
@@ -961,7 +983,8 @@ fn plant(folder: &Path, sound: Sound) {
     store_one_row(folder, value);
 }
 
-/// Changes a packed row's four-byte length or a large value's eight-byte length.
+/// The record with the fault, which for a packed row records its length in four bytes and for
+/// a large value in eight.
 fn changed(record: &[u8], width: usize, fault: Fault) -> Vec<u8> {
     if let Fault::Bytes(wrong) = fault {
         return wrong(record);
@@ -1037,7 +1060,9 @@ fn damage(folder: &Path, sound: Sound, fault: Fault) {
     });
 }
 
-/// Reads the record under the given quota and checks that the load gives its charge back.
+/// What the reader that meets the record first gave. A large value is loaded with `room` under
+/// the memory limit, or with no limit, and once the load is over the statement holds nothing and nothing stays
+/// counted.
 fn read(folder: &Path, sound: Sound, room: Option<u64>) -> Result<()> {
     if let Sound::Declared(..) = sound {
         return crate::Database::open(folder)?.verify().map(drop);
@@ -1071,7 +1096,9 @@ fn read(folder: &Path, sound: Sound, room: Option<u64>) -> Result<()> {
     }
 }
 
-/// Results from verification and every read or write that meets the damaged record.
+/// What every path that meets the record gave: the whole-store check (which walks every record,
+/// owned by a declared table or not), the first reader, for a row's own record a scan,
+/// and for the packed row an update, a delete and a drop of the table and of a column.
 fn met(folder: &Path, sound: Sound) -> Vec<(&'static str, Result<()>)> {
     let check = crate::Database::open(folder).and_then(|db| db.verify());
     let mut given = vec![("the whole-store check", check.map(drop))];
@@ -1187,16 +1214,24 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     std::fs::remove_dir_all(&events).unwrap();
 
     use {Fault::*, Sound::*};
+    // The JSON text with a brace where each of its quotation marks is.
     let braced = format!("{{{}}}", "a".repeat(LEN - 2)).into_bytes();
     let (more, less) = (Length(|n, _| n + 1), Length(|n, _| n - 1));
+    // 255 times its bytes is the most a block decodes to; past it is damage before any memory
+    // is asked for.
     let past = Length(|_, b| 255 * b + 1);
     let (three, longer) = (Bytes(|b| b[..3].to_vec()), Bytes(|b| [b, &[0]].concat()));
     let (none, eight) = (Bytes(|_| Vec::new()), Bytes(|b| [b, &[0; 8]].concat()));
+    // A row's own record: its last byte made one no text or JSON ends with, or taken away, or
+    // a cell after its last whose tag names no kind of value.
     let unended = Bytes(|b| [&b[..b.len() - 1], &[0xFF]].concat());
     let cut = Bytes(|b| b[..b.len() - 1].to_vec());
     let unknown = Bytes(|b| [b, &[0xEE; 9]].concat());
-    // Increase the large-value length by 2^63 while keeping its slice place.
+    // The plain text's row, the length it records of its large value made 2^63 bytes more,
+    // the last byte of the eight before the value's place: within no memory limit, past what
+    // any machine can hold.
     let longest = Bytes(|b| [&b[..b.len() - 9], &[0x80], &b[b.len() - 8..]].concat());
+    // A kept count's first byte one more.
     let one = Bytes(|b| [&[b[0] + 1], &b[1..]].concat());
     let orphan = Place("counts", true, |k| [&k[..k.len() - 1], &[2]].concat());
     let wrong_table = Place("vector_blocks", false, |k| k.to_vec());
@@ -1272,6 +1307,7 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     let folder = fresh_folder("damaged-limit");
     plant(&folder, Repeated);
     damage(&folder, Repeated, Length(|_, block| 255 * block));
+    // Room for the value and its record, and for no more than that.
     match read(&folder, Repeated, Some(17 << 10)) {
         Err(Error::MemoryLimitExceeded { operation, .. }) => assert_eq!(operation, "query"),
         other => panic!("a length of 255 times the block gave {other:?}"),
@@ -1345,6 +1381,7 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
     assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));
     assert_eq!(quota.used(), used, "a refused pin left memory charged");
     quota.set_ceiling(Ceiling::Unlimited).unwrap();
+    // Dropping pins returns the charges immediately. The next pin prunes dead entries.
     drop(pins);
     assert_eq!(quota.used(), dropped, "pins released their charges");
     put(PINS as i64 + 2);
@@ -1479,6 +1516,7 @@ fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
     let folder = fresh_folder("space-written-again");
     let (store, _) = opened(&folder);
     let read = || super::Space::read(&std::fs::File::open(&folder).unwrap()).full;
+    // A folder where the replacement goes refuses the write, and the file stays as it was.
     std::fs::create_dir(folder.join("space.tmp")).unwrap();
     store.remember(|space| space.full = vec![(VectorId(1), 2, 3, true)]);
     assert!(read().is_empty());

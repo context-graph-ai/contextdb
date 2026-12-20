@@ -24,25 +24,31 @@ pub(crate) struct Partition {
     pub pending_bytes: u64,
     /// Bytes still available in the last tail block, while it is open.
     pub tail_room: u32,
-    /// The exclusive end of the tail block range.
+    /// The number after the partition's last tail block. The tail blocks are the blocks
+    /// sealing adds to: they are kept under `number` and numbered from `first`.
     pub blocks: u32,
-    /// The first tail block after the IVF took over earlier blocks.
+    /// The number of the partition's first tail block. The tail blocks before it went into the
+    /// IVF in force and are gone.
     pub first: u32,
-    /// Blocks below this are closed to appends while a build reads them.
+    /// Tail blocks numbered below this are never added to again: an IVF being built reads
+    /// them. Every tail block from here on but the last is full.
     pub closed: u32,
     /// How many slots the tail blocks hold, the slots rows have left behind among them.
     pub slots: u64,
-    /// Total slots ever sealed. The tail holds the last `slots` of them.
+    /// How many slots have ever been sealed into the partition's tail. It only rises: the tail
+    /// slots are the last `slots` of that count, in the order they were sealed.
     pub sealed: u64,
     /// The IVF in force, `None` until one has been built.
     pub ivf: Option<Grouped>,
-    /// The build number and source commit. Only departures through that commit belong to it.
+    /// The number an IVF being built is kept under and the committed view it reads, whose
+    /// departures alone belong to it; `None` when none is.
     pub building: Option<(u32, u64)>,
     /// Live outside slots assigned since the centroids were last found anew.
     pub assigned: u64,
 }
 
-/// The ownership and bounds of an IVF.
+/// Where an IVF's records are and how many it has: all a search of every slot, and a
+/// commit that removes the IVF, need of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Grouped {
     /// The number its blocks, its centroids and its record are kept under.
@@ -67,7 +73,11 @@ impl Grouped {
 }
 
 impl Partition {
-    /// Writes the 105-byte little-endian partition record. Unset fields are zero.
+    /// The record of the partition, 105 bytes, every number low byte first: `number`, `live`,
+    /// `blocks`, `first`, `closed`, `slots`, `sealed`, one byte of flags (1: it has an IVF;
+    /// 2: it is building one), the five numbers of the IVF in force, the number being
+    /// built, the pending counts, tail room, assigned count and the view being built from. An
+    /// unset field is zero.
     pub(super) fn encode(&self) -> Vec<u8> {
         let ivf = self.ivf.unwrap_or(Grouped {
             number: 0,
@@ -101,7 +111,10 @@ impl Partition {
         record
     }
 
-    /// Decodes a partition and bounds its counters by the records that can hold them.
+    /// The partition a stored record was written from. A record of another length, with a
+    /// flag above the two, with more slots in its tail than were ever sealed, building from a
+    /// view after the reader's, with its first tail block after its closed one or its closed
+    /// one after its last, with an IVF of no group, is damage.
     pub(super) fn read(
         read: &dyn Read,
         column: &VectorColumn,
@@ -200,8 +213,11 @@ pub(super) fn kept<T>(
 /// while the partitions are gathered and its entry in the list they are answered in.
 pub(super) const HELD: u64 = 2 * size_of::<(Key, Partition)>() as u64;
 
-/// Reads partitions under the selected prefixes, or all when none are given.
-/// Each number appears once in numeric order. The lease pays for entries and their keys.
+/// The partitions a search covers: those whose key tuple begins with one of `scope`, or every
+/// partition of the column when `scope` is empty. Each comes once with its key tuple, in the
+/// order of the numbers, whatever the order of `scope`. A tuple no row has a vector under
+/// selects nothing. [`HELD`] bytes and those of its key tuple are taken from `lease` for
+/// each before it is kept; the caller gives them back when it lets the list go.
 pub(super) fn selected(
     read: &dyn Read,
     column: &VectorColumn,
@@ -233,8 +249,11 @@ pub(super) fn selected(
     Ok(found.into_values().collect())
 }
 
-/// Updates a row's slot notes, dropping notes for the blocks its partition no longer owns.
-/// The lease covers the replacement until it is staged.
+/// Notes in `key`'s `Slot` record of partition `p` the slot `at` when given: the number its
+/// block is kept under, the block's and the slot's. Of the slots noted before, those in no
+/// block of `p` any more are let go: only its tail from `first`, its IVF and the IVF being
+/// built hold blocks. A key left with no slot has no record. The copy is allocated at its exact
+/// length, charged to `held` before it is made and given back once it is staged.
 pub(super) fn hold(
     changes: &mut ChangeSet,
     (vector, p): (VectorId, &Partition),

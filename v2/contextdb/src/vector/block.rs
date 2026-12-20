@@ -14,6 +14,7 @@ use crate::store::Key;
 /// run and one byte more would take a run twice as long.
 pub(super) const BLOCK_BYTES: usize = (256 << 10) - 64;
 
+/// Bytes of a block's count, and of each key end.
 const NUMBER: usize = 4;
 
 /// Each slot needs a header, at least one code byte, and a key end.
@@ -24,7 +25,7 @@ pub(super) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES
 pub(super) const BROKEN: &str = "a block of the vector part does not hold what it counts";
 
 /// How many of `keys`, in their order, a block of `bytes` bytes takes within [`BLOCK_BYTES`],
-/// and the bytes of those keys together.
+/// and the bytes of those keys together. Even the first slot must fit.
 pub(super) fn takes(dimension: usize, bytes: usize, keys: &[Key]) -> (usize, usize) {
     let (mut count, mut key_bytes) = (0, 0);
     for key in keys {
@@ -111,7 +112,9 @@ impl<'a> BlockReader<'a> {
         BlockReader { bytes, dimension }
     }
 
-    /// Checks framing and slot headers before anything reads a slot or key.
+    /// Checks the size limit, nonzero count, slot headers and key ends. No end comes
+    /// before the preceding one, and the last must land at the end of the block. Check this
+    /// before reading a slot or key so a malformed offset cannot take a read past the block.
     pub(super) fn is_whole(&self) -> bool {
         let Some(count) = self.bytes.first_chunk::<NUMBER>() else {
             return false;

@@ -37,6 +37,7 @@ fn verified_after(folder: &Path, name: &str, change: impl FnOnce(&Path)) -> cont
 
 #[test]
 fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
+    // A store that never saved an event counts none, and is sound.
     let fresh = support::folder("event-counts-fresh");
     let db = support::open(&fresh);
     db.verify().expect("a store with no saved event is sound");
@@ -49,6 +50,8 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
     let (oldest, bytes) = support::raw::saved_event_numbers(&folder);
     assert_eq!((saved.len(), oldest), (9, saved[0]));
     assert!(verified_after(&folder, "event-counts-sound", |_| ()).is_ok());
+    // The last commit holds the CREATE INDEX event and its summary. Retirement may stop
+    // inside the oldest commit or just past the last summary. A gap elsewhere is damage.
     let summary = saved[8];
     let past = EventId::new(summary.commit(), summary.index() + 1);
     for (name, gone, marks, sound) in [
@@ -58,6 +61,7 @@ fn verify_holds_the_saved_events_to_one_run_and_to_their_counts() {
         ("no-summary", &saved[8..9], (None, None), false),
         ("stale-oldest", &saved[..1], (None, None), false),
         ("late-oldest", &[][..], (Some(saved[1]), None), false),
+        // The byte count must agree even when every event has been retired.
         ("bill", &[][..], (None, Some(bytes + 1)), false),
         ("empty-bill", &saved[..], (None, Some(bytes + 1)), false),
     ] {

@@ -239,7 +239,7 @@ around it. Before writing a line:
 The check holds the line where no judgement is needed (`.github/workflows/check.yml`):
 
 - It states three sizes: `SHIPPED_LINES` (the shipped code, rounded up to 500 lines), `TESTS`
-  (the tests, rounded up to 10) and `TEST_LINES` (the lines of tests, rounded up to 500). Each
+  (the tests, rounded up to 10) and `TEST_LINES` (test code lines, rounded up to 500). Each
   holds from both sides, at most the number and within one rounding of it, so a cleanup
   lowers it for good. Reaching one means a refactor first. A number is raised only when a
   planned stage of the work ends, by the maintainer who owns the plan, against that stage's
@@ -250,7 +250,10 @@ The check holds the line where no judgement is needed (`.github/workflows/check.
   under `contextdb/src` and `contextdb-cli/src`, excluding `tests.rs`; examples
   are outside those counts. Tests count every workspace nextest case, ignoring its default
   filter, plus one per SQL script; documentation tests are outside that test count.
-  Test lines count every file in `v2/*/tests` and all `tests.rs`.
+  Test lines cover `.rs` and `.sql` files in `v2/*/tests` and all `tests.rs`.
+  Both line totals skip blank lines and lines starting with `//` after optional whitespace.
+  Test lines also skip lines starting with `--` after optional whitespace. The 1,500-line
+  file cap still counts every line.
   The exact current ceilings live in `check.yml`'s `SHIPPED_LINES`, `TESTS` and `TEST_LINES`
   environment entries; read them before changing code.
 - It refuses a shipped file longer than 1,500 lines, a test-only name in shipped code, an

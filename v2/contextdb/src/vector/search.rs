@@ -114,9 +114,19 @@ impl Planned {
     }
 }
 
-/// Plans each selected partition from its metadata, without reading rows or blocks.
-/// AUTO can switch to IVF search at the column's indexing threshold. EXACT reads no IVF
-/// metadata. The lease covers the plans and the group boundaries they hold.
+/// What a search would do with each partition it selects, in the order of their numbers:
+/// the one plan [`search`] runs and `.explain` prints. EXACT searches every slot of every
+/// one. INDEXED searches the nearest groups of every one, which for a partition with no
+/// IVF or an IVF of one group is every slot, through the slot screen alone. AUTO
+/// searches every slot of every one while the rows with a vector in all of them together are
+/// fewer than the column's `INDEXING_THRESHOLD`, and from there on the nearest groups of each
+/// partition that has an IVF and is usable, and every slot of the others. A filter on
+/// rows changes no route: it is asked of each row as the search visits it.
+///
+/// Only partition, pending and IVF records are read; EXACT reads no IVF record and
+/// answers no `probes`. What the list takes is taken from `lease` first and stays taken
+/// until the caller lets it go: [`directory::HELD`], its key tuple and the bytes of a `Planned`
+/// for each.
 pub(crate) fn plan(
     nearest: &Nearest<'_>,
     read: &dyn Read,

@@ -1183,8 +1183,10 @@ pub(super) fn write(
     changes: &mut ChangeSet,
     surplus: &std::sync::Mutex<Option<u64>>,
 ) -> Stored<u64> {
-    // Skipping repair after a kill would cost a rewrite of the free-page table at each commit
-    // (about 133 KB per GiB). A clean reopen already reads almost nothing.
+    // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
+    // kill skip its repair. It is not used: with it every commit rewrites the library's whole
+    // free-page table, about 133 KB for each GiB of file. So an open after a kill reads every
+    // page in use, while an open after a clean close reads almost nothing.
     let mut write = match changes.data {
         Some(_) => changes.writing()?,
         None => begin(data, changes)?,
@@ -1195,7 +1197,8 @@ pub(super) fn write(
     *fewest = Some(fewest.map_or(low, |fewest| fewest.min(low)));
     drop(fewest);
     put(&write, changes)?;
-    // Write-through deletes remove versions at commit when the table keeps no deleted rows.
+    // A key whose last write removed its row from a table that keeps no removed row's
+    // versions takes its versions with it, as it would have in one part.
     if changes.data.is_some() && changes.keeps.values().any(|removed| !removed) {
         let mut cover = changes.reserved.peak_lease();
         let (mut versions, mut beside) = (write.open_table(VERSIONS)?, write.open_table(BESIDE)?);
@@ -1272,7 +1275,8 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             let keeps = changes.keeps.get(table).filter(|_| !changes.erasing);
             for (key, row) in staged {
                 let key = stored(*table, &key.0);
-                // A write-through note distinguishes this key's first write from later parts.
+                // Written through, each row leaves its key's note written (see `WRITTEN`); a
+                // key taken but not yet written is written for the first time here.
                 let again = match &mut notes {
                     Some(notes) => {
                         use super::through::{ERASED, WRITTEN};

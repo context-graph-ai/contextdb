@@ -1,4 +1,7 @@
-//! Binds and runs WITH queries and subqueries before reading the SELECT that uses them.
+//! A SELECT that reads more than one relation of its own: its WITH names, then the values of
+//! the SELECTs written inside its expressions, each worked out once before its first row, and
+//! then the statement itself over them. What such a statement borrows lives while its rows
+//! are read, so it is bound once when it is planned and put together when it is run.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -132,8 +135,10 @@ impl<'a> Named<'a> {
     }
 }
 
-/// Binds the remaining WITH names, UNION arms and subqueries and lends their source to `then`.
-/// The nesting limit counts enclosing statements and joins.
+/// Puts `select` together from its WITH name at `at` on and hands it to `then`: each name in
+/// written order, the SELECTs of its UNION, the values of its subqueries and its own source
+/// over them; what names and values hold goes back when `then` is done. `depth` statements and
+/// joins hold it; one more for it and each of its joins past the limit of nesting is refused.
 pub(super) fn frame<R>(
     select: &SelectPlan,
     at: usize,
@@ -232,7 +237,8 @@ pub(super) fn frame<R>(
     framed
 }
 
-/// Evaluates the subqueries of `outer` at `depth`, keeping their values by source position.
+/// Works out each SELECT of `found`, written inside a statement whose relations FROM names
+/// `outer`, `depth` statements deep: its values, under the place its text begins.
 pub(super) fn values(
     found: &[(&Select, Purpose)],
     outer: &[&String],
@@ -457,7 +463,8 @@ fn select_tables(
     }
 }
 
-/// The SELECTs inside expressions, each once. ORDER BY aliases can copy the same occurrence.
+/// The SELECTs written inside the expressions of `select` itself, each once, with whether it
+/// stands for one value or the list after IN. An ORDER BY alias can copy an occurrence.
 fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
     let mut found = Vec::new();
     let columns = select.columns.iter().map(|column| &column.expr);
@@ -506,7 +513,8 @@ pub(super) fn gather<'s>(expr: &'s Expr, found: &mut Vec<(&'s Select, Purpose)>)
     inside(expr).for_each(|inner| gather(inner, found));
 }
 
-/// How often a WITH name is read by this SELECT and its remaining queries.
+/// How many FROM items and joins name `name` in the WITH SELECTs of `select` from `from` on, in
+/// `select` itself, and in the SELECTs of its UNION and inside its expressions, at any depth.
 fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
     let items = select
         .from

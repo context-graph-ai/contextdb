@@ -1,9 +1,14 @@
 //! The store a statement moves its working rows to when they do not fit in its memory.
 //!
-//! Sorts, groups, DISTINCT, joins, WITH names, IN lists, graph walks and cursors share one
-//! spill store per statement. Each active holder takes a table and a 64 KiB batch. The first
-//! holder also pays for the page cache and the maps of the first 4 GiB (about 1.06 MiB total).
-//! Reads hold no range between batches, so another table can write.
+//! A sort, a GROUP BY, a DISTINCT, the right side of a join, a WITH name, an IN list, a graph
+//! walk and a cursor's answer each hold rows while a statement runs. When memory runs short, a
+//! holder writes its rows to a store in the database's `work/` folder. A statement has at most one
+//! such store open at a time: the first holder to move opens it, overlapping holders share it
+//! (each in a table of its own), and its folder and opening charge (page cache, page maps of its
+//! first 4 GiB, and a 64 KiB batch: about 1.06 MiB) are released when the last active holder
+//! drops. While it stays open, each additional holder pays only its own 64 KiB batch. A holder
+//! reads its table a bounded piece at a time and keeps no read open between pieces, so one table
+//! can be read while another is written.
 //!
 //! The store lives in `work/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
 //! A live store holds its `lock`; open and spill sweep folders without a live owner. A PURGE
@@ -20,7 +25,10 @@ use crate::system::{self, Opening};
 use redb::ReadableTable as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
 
-/// The page cache per statement and the batch target per holder. Larger rows write singly.
+/// Page-cache budget (256 KiB, one per statement spill store) and flush/scan batch target
+/// (64 KiB, one per holder; large rows and `put_new` still write singly). Guesstimate: small
+/// enough that spilling does not consume the RAM it is trying to free, large enough to batch
+/// small rows.
 const CACHE: u64 = 256 * crate::types::KIB;
 const WRITE: usize = (64 * crate::types::KIB) as usize;
 const LENGTH_BYTES: usize = size_of::<u64>();
@@ -146,7 +154,9 @@ pub(crate) struct Perishable {
 }
 
 impl Store {
-    /// Opens a statement's store under the shared readers gate, charging its cache and page maps.
+    /// A store of its own in `work/` of the folder `view` holds open, made under the readers
+    /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
+    /// charged to `lease`'s quota. A refusal names `operation`.
     fn open(view: &View, lease: &mut Lease, operation: &'static str) -> Result<Store> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut lease = lease.split(0);

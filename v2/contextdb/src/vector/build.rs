@@ -29,7 +29,9 @@ pub(super) const STEP_SLOTS: u64 = 4096;
 /// measures: 4,194,304. A round over the sample is one step whatever it compares.
 pub(super) const STEP_COMPARISONS: u64 = 1 << 22;
 
-/// Questions sampled from a packed IVF to measure reach and binary-code width.
+/// How many questions a build asks of its new IVF to measure how far a search scans
+/// and how wide it takes a binary code's estimate to be. Odd questions use one stored
+/// direction. Even questions use the normalized sum of two separated directions.
 pub(super) const MEASURED: u32 = 128;
 
 /// Bytes of a build's record before its lists.
@@ -112,7 +114,13 @@ pub(super) struct Build {
 }
 
 impl Build {
-    /// Writes the checkpoint, little-endian, with zeroes for unused fields.
+    /// The record of the build, every number low byte first. Eight numbers of eight bytes:
+    /// `steps`, `needing`, `slots`, `upto`, the `slots` and `upto` of `from`, outside assignments
+    /// and sum length. Flags (1: stale; 2: has `from`; 4: kept centroids) and one phase byte,
+    /// counted from zero in the order of [`Phase`]. Then numbers of four bytes: `number`, the
+    /// two of `tail`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
+    /// fields of the phase in their order, `reach`, the count of `starts`, `counts`, and the two
+    /// numbers of every place of `starts` and `tens`, then the f64 sum. Unfilled fields are zero.
     pub(super) fn encode(&self) -> Vec<u8> {
         let from = self.from.map(|from| {
             let short = [from.number, from.blocks, from.groups];
@@ -157,6 +165,8 @@ impl Build {
     }
 
     /// Reads the build's lists and verifies that its checkpoint can resume its phase.
+    /// Group boundaries start at the first slot and advance in order. The phase determines
+    /// how many boundaries and sampled answers must already be present.
     fn decode(record: &[u8], dimension: usize) -> Option<Build> {
         let (head, lists) = record.split_at_checked(HEAD)?;
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| head[8 * at + byte]));
@@ -271,6 +281,7 @@ impl Build {
             && build.starts.iter().all(Place::fits)
             && u64::from(end.blocks()) <= packed;
         let sweeping = matches!(phase, Phase::Sweep { .. });
+        // A sweep no longer reads the source. Departures can leave fewer packed slots than groups.
         let source = sweeping
             || (groups as u64 <= build.slots
                 && build.outside <= tail
@@ -314,7 +325,9 @@ impl Build {
             .transpose()
     }
 
-    /// Enumerates records owned by the build. An IVF switched in owns its own data.
+    /// Every record the build has written so far, for the commit that removes them: its own
+    /// record, the groups it gave, its centroids and the blocks it packed with their binary codes.
+    /// Once its IVF is in force those are the IVF's and it has its record alone.
     pub(super) fn written(
         &self,
         vector: VectorId,
@@ -427,10 +440,22 @@ pub(super) struct Ground<'a> {
     pub build: Build,
 }
 
-/// A column at its indexing threshold or in INDEXED mode builds an IVF once its tail
-/// reaches `grouped_from`, and can grow a one-group IVF. Compaction also rebuilds at
-/// `CHANGE_PERCENT` (tail, pending and stale slots) or `TOMBSTONE_PERCENT` (stale alone).
-/// Below the threshold only tombstones count, and the rebuild has one group.
+/// True when an IVF is due for a partition that is building none. `vectors` is how many
+/// rows have a vector in the column, every partition together; the column is at its size when
+/// that is its `index_at` or more, or when it declares `SEARCH_MODE INDEXED`.
+///
+/// In a column at its size: the partition has no IVF and its tail holds at least the
+/// column's `grouped_from` slots (a hundredth of `index_at`, and one at least); or it has a
+/// IVF of one group, holds that many slots, and a build now would give it more than one
+/// group, the square root of its slots rounding to two or more, so that a partition whose
+/// IVF already has the groups a new build would give it is never due on its size alone;
+/// or it has an IVF and the vectors outside it (in tail blocks and pending) together with
+/// the slots left behind come to `CHANGE_PERCENT` of its slots, or the slots left behind alone
+/// to `TOMBSTONE_PERCENT`. In any other column only the
+/// slots left behind count, against every slot the partition has: the build then has one
+/// group and writes no centroid and no binary code. Under `COMPACTION NONE` only a first IVF
+/// of a column at its size is ever due. The slots left behind are the slots of the IVF
+/// and the tail less the rows with a vector that are not pending.
 pub(super) fn due(
     partition: &Partition,
     pending: u64,
@@ -456,7 +481,10 @@ pub(super) fn due(
     slots > 0 && pending < partition.live && column.compaction().is_some_and(reached)
 }
 
-/// Tests the tombstone threshold against the IVF at indexing size, and all slots below it.
+/// True when the slots rows have left behind are alone enough for an IVF to be due: they
+/// come to the column's `TOMBSTONE_PERCENT` of the slots of the IVF in force in a column
+/// at its size, and of every slot of the partition in any other. [`due`] asks it, and
+/// inspection gives it as the reason.
 pub(super) fn left_behind(
     partition: &Partition,
     pending: u64,
@@ -480,8 +508,11 @@ fn sized(column: &VectorColumn, vectors: u64) -> bool {
     vectors >= column.index_at() || column.mode() == VectorSearchMode::Indexed
 }
 
-/// A partition is usable until its tail and pending slots reach twice its rebuild
-/// threshold, or it is marked damaged. COMPACTION NONE has no such threshold for an IVF.
+/// True while a search of the nearest groups may be given this partition: the vectors
+/// outside its IVF, in tail blocks and pending, are fewer than twice what makes a
+/// IVF due. A partition with no IVF, or with one of one group, is searched whole,
+/// and so while the vectors outside its IVF are fewer than twice the column's
+/// `index_at`. Under `COMPACTION NONE` an IVF of more groups is usable unless it is marked damaged.
 pub(super) fn usable(read: &dyn Read, p: &Partition, pending: u64, column: &VectorColumn) -> bool {
     let out = p.slots + pending;
     match p.ivf.filter(|ivf| ivf.groups > 1) {
@@ -586,7 +617,10 @@ pub(crate) fn unindexed_work(
         .collect())
 }
 
-/// Prepares a step from a committed view, holding its records under the maintenance quota.
+/// Works out the next step for one partition from this moment: the beginning of a build that
+/// is due, or the next step of the one under way. `None` when the partition has no work left.
+/// It reads and works out only, and holds what it made through a lease named
+/// `maintenance`; a refusal for memory is the step's answer, with nothing changed.
 pub(crate) fn prepare(
     work: &Work,
     read: &dyn Read,
@@ -663,8 +697,16 @@ pub(crate) fn prepare(
     Ok(Some(step))
 }
 
-/// Stages a step only if its partition, build and step number still match under the lock.
-/// The first step allocates a build number and closes the tail.
+/// Stages a step, under the commit lock, over the newest moment. Stages nothing and answers
+/// zero when the partition is gone or has another number, or is not building the IVF,
+/// at the count of steps, the step was worked out for: the one place that is checked. A step
+/// that begins a build stages nothing either when no IVF is due any more. Otherwise
+/// answers how many vectors the step finished.
+///
+/// The step that begins a build takes the build's number from the column's run of partition
+/// numbers, writes the build's record, and closes the partition's tail blocks. Any other
+/// stages its records, and writes the partition's record again, from what it says now, when
+/// it stages the mean, puts an IVF in force or removes the build's record.
 pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> Result<u64> {
     let (vector, tuple, dimension) = (step.work.vector, &step.work.tuple, step.dimension);
     let found = directory::partition(&*changes, &step.column, tuple)?;
@@ -819,7 +861,11 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     Ok(step.done)
 }
 
-/// Scans away a damaged build's records. A build already switched in restarts its sweep.
+/// Stages the removal of a build whose record does not decode: the record and every record
+/// numbered for the build, found by scanning; the partition then builds none, and the notes
+/// of slots in the build's blocks are let go of as the next build packs their rows. A build
+/// that has switched in its IVF owes its sweep: it is answered with the sweep begun again,
+/// from the IVF's first block, and the rest of its records are the IVF's.
 fn discard(
     changes: &mut ChangeSet,
     vector: VectorId,
@@ -1056,7 +1102,9 @@ fn train(ground: &Ground<'_>, step: &mut Step, round: u32) -> Result<()> {
     Ok(())
 }
 
-/// Reads the last departure of this key through the build's source commit.
+/// When the row of this key last left a sealed slot of the partition through the build's
+/// source view: how many slots had been sealed into the partition's tail by then, `None` when
+/// it never did. A record that disagrees with its partition or view is damage.
 fn left(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
     let record = VectorRecord::Left(ground.column.id, ground.partition.number, key);
     let at = |v: &[u8]| left_at(ground.read, &ground.partition, v);
@@ -1066,7 +1114,9 @@ fn left(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
     Ok(found.and_then(through).map(|(s, _)| s))
 }
 
-/// Decodes the last departure and the last through the build source, in seal and commit order.
+/// A row's last departure and, while a build runs, the last through its source view: each a
+/// sealed position and commit fence, the second zero when unset. A record that is not 32
+/// bytes, or is not bounded by its partition and view, is damage.
 pub(super) fn left_at(read: &dyn Read, p: &Partition, value: &[u8]) -> Result<[(u64, u64); 2]> {
     let pairs = <&[u8; 32]>::try_from(value).ok().map(|v| {
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| v[8 * at + byte]));
@@ -1078,9 +1128,19 @@ pub(super) fn left_at(read: &dyn Read, p: &Partition, value: &[u8]) -> Result<[(
     pairs.filter(sound).ok_or_else(|| read.damaged(damage))
 }
 
-/// Assigns whole blocks until the comparison budget is spent, one block at least.
-/// Each slot takes its nearest centroid, or uses `0xFFFF` if it was already stale at
-/// the build's source view. The lease covers the checkpoint, centroids and assignments.
+/// The step that gives the slots of the next blocks their groups: whole blocks while their
+/// slots times the build's groups come to at most `STEP_COMPARISONS`, and one block at least.
+/// A block's groups are one record, two bytes a slot, `0xFFFF` for a stale slot. After the
+/// last block the build packs, from the first place.
+///
+/// A slot goes to the group whose centroid is nearest; a build of one group reads no centroid.
+/// A build with stale slots first looks up when the row of the slot's key last left a slot,
+/// and the slot is stale when it was sealed before then: a slot of the IVF the build
+/// reads, all sealed before that IVF's `upto`, when the row left at that count or
+/// later; a tail slot when its own place among the slots ever sealed is below the count.
+///
+/// The step's lease is grown first by the build's record and its copy, the centroids,
+/// and two bytes for each slot of a block.
 fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<()> {
     let (build, read, dimension) = (&ground.build, ground.read, ground.dimension);
     let (vector, groups, held) = (ground.column.id, build.groups, &mut step.held);

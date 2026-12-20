@@ -16,13 +16,31 @@ use crate::types::{Error, Result};
 /// partition of a VECTOR column, which [`super::track_unindexed`] keeps true of every one.
 const UNINDEXED: &str = "a pending record of the vector part is of no row with a vector";
 
-/// Moves at most `most` pending slots in column, partition and row-key order, without
-/// reading rows. Slots fill the open tail block, then start a new one. Each new block gets
-/// binary codes when its partition has a mean.
+/// Stages the sealing of the first `most` pending vectors, in the order of column number,
+/// partition number and row key.
 ///
-/// The maintenance lease reserves workspace before allocation. The change set pays for
-/// records as they are staged. A memory refusal leaves that partition unchanged and
-/// returns earlier progress when there is any. Damage is reported as StoreCorrupted.
+/// Returns the vectors moved. No row is read.
+///
+/// The vectors of a partition are added to its last tail block while that block has room and
+/// is not closed, and to new blocks after it, so every block from the first that is not closed
+/// on but the last is full. Each is the slot its pending record holds, copied as it is, and
+/// its pending record is removed. In a partition that has a mean every block that is staged
+/// comes with the record of its binary codes, each taken from the mean. Nothing is staged when
+/// nothing is pending.
+///
+/// Every byte is reserved before it is taken. The blocks, the removals and the partition
+/// records it stages are charged to the change set's lease as they are staged. What it
+/// works with is held by one lease it takes from `quota`, named `maintenance`: the keys
+/// and slots of the pending records it collected, one block being put together (`BLOCK_BYTES`, taken once
+/// and kept for the call), the partition record it is adding to, the partition's mean,
+/// and the record of one block's binary codes until it is staged.
+///
+/// A pending record, a partition record, a block or a count with inconsistent
+/// metadata yields `StoreCorrupted`.
+///
+/// It works a partition at a time. When the memory limit has no room for a further partition,
+/// that partition is left as it was and the call ends with those before it staged. It is
+/// refused only when there is no room for the first partition, and then nothing is staged.
 pub(crate) fn seal(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -83,8 +101,11 @@ pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
 /// A column and partition number on the pending list.
 type PartitionAt = (VectorId, u32);
 
-/// Seals up to `most` slots from the first partition at or after `from`.
-/// Returns the number sealed, the next pending partition and the partition changed.
+/// Stages the sealing of one partition: the first that has a pending record at `from`, a
+/// column and a partition number, or after it. Seals at most `most` of its vectors, of the
+/// `remaining` that are pending over every column. Answers how many it sealed and the next
+/// column and partition number with a pending record, `None` when it met none, and the column
+/// and key tuple of the partition it sealed.
 pub(super) fn seal_partition(
     changes: &mut ChangeSet,
     catalog: &Catalog,
