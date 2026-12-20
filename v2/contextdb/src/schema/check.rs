@@ -81,7 +81,7 @@ pub(super) fn new_table(
     let unique = create
         .columns
         .iter()
-        .filter(|c| c.unique && !key.contains(&c.name));
+        .filter(|c| c.unique && (key.len() != 1 || !key.contains(&c.name)));
     let rules = create.unique_constraints.iter().cloned();
     let behind = (!key.is_empty())
         .then(|| ("__pk_", key.clone()))
@@ -307,11 +307,9 @@ pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<
             index: index.name,
         });
     }
-    let id = catalog.numbers[1];
-    id.checked_add(1).ok_or_else(exhausted)?;
-    table
-        .index_ids
-        .insert(table.meta.indexes.len(), IndexId(id));
+    let mut next = catalog.numbers[1];
+    let id = IndexId(allocate_id(&mut next)?);
+    table.index_ids.insert(table.meta.indexes.len(), id);
     table.meta.indexes.push(index);
     // A table that keeps a count for every beginning of every index keeps the new index's.
     table.rules.counts = rules::counts(&table.name, &table.meta, &table.rules.counts, catalog)?;
@@ -394,7 +392,7 @@ pub(super) fn default(expr: &Expr) -> Option<ColumnDefault> {
         Expr::Literal(Value::Null) => Value::Null,
         Expr::Literal(Value::Bool(flag)) => Value::Bool(*flag),
         Expr::Literal(Value::Int64(whole)) => Value::Int64(*whole),
-        Expr::Literal(Value::Float64(real)) if real.is_finite() => Value::Float64(*real),
+        Expr::Literal(Value::Float64(real)) => Value::Float64(*real),
         Expr::Literal(Value::Text(words)) => Value::Text(words.clone()),
         _ => return None,
     };

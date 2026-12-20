@@ -10,7 +10,7 @@
 //! Reading trusts no byte: a length past the record's end, a byte that names no kind, a column
 //! number that is no column and bytes left over are all damage.
 
-use std::num::NonZeroU32;
+use std::{io::Write, num::NonZeroU32};
 
 use super::check::MAX_VECTOR_DIMENSIONS;
 use super::rules::{Count, RankPolicy, Reference};
@@ -29,15 +29,34 @@ use crate::types::{
 /// The kind of a table's record, and the only one this code reads.
 const VERSION: u8 = 1; // Event records prepend their own kind to this one.
 
-type Encoded = (Vec<u8>, u64);
+type Encoded<W = Vec<u8>> = (W, u64);
+
+fn write_table<W: Write>(table: &mut Table, mut out: Encoded<W>) -> W {
+    VERSION.put(&mut out);
+    table.put(&mut out);
+    table.heap = out.1 + table.shape_bytes();
+    out.0
+}
+
+pub(super) fn measure(table: &mut Table) {
+    struct Length(usize);
+    impl Write for Length {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    table.stored = write_table(table, (Length(0), 0)).0 as u32;
+}
 
 /// The schema record of a table.
 pub(super) fn encode(table: &mut Table) -> Vec<u8> {
-    let mut out = (vec![VERSION], 0);
-    table.put(&mut out);
-    table.stored = out.0.len() as u32;
-    table.heap = out.1 + table.shape_bytes();
-    out.0
+    let bytes = write_table(table, (Vec::new(), 0));
+    table.stored = bytes.len() as u32;
+    bytes
 }
 
 /// The table a schema record was written from; damage when the bytes are not a record.
@@ -164,7 +183,7 @@ impl<'a, 'b> Reader<'a, 'b> {
 
 /// A value as a schema record holds it.
 trait Stored: Sized {
-    fn put(&self, out: &mut Encoded);
+    fn put(&self, out: &mut Encoded<impl Write>);
 
     /// The value at the front of what is left; `None` when the bytes there are not one.
     fn get(read: &mut Reader) -> Option<Self>;
@@ -173,8 +192,8 @@ trait Stored: Sized {
 macro_rules! numbers {
     ($($number:ty),*) => {$(
         impl Stored for $number {
-            fn put(&self, out: &mut Encoded) {
-                out.0.extend(self.to_le_bytes());
+            fn put(&self, out: &mut Encoded<impl Write>) {
+                out.0.write_all(&self.to_le_bytes()).unwrap();
             }
 
             fn get(read: &mut Reader) -> Option<Self> {
@@ -187,7 +206,7 @@ macro_rules! numbers {
 numbers!(u8, u32, u64, u128, i64, f32, f64);
 
 impl Stored for usize {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         (*self as u32).put(out);
     }
 
@@ -197,8 +216,8 @@ impl Stored for usize {
 }
 
 impl Stored for bool {
-    fn put(&self, out: &mut Encoded) {
-        out.0.push(u8::from(*self));
+    fn put(&self, out: &mut Encoded<impl Write>) {
+        u8::from(*self).put(out);
     }
 
     fn get(read: &mut Reader) -> Option<Self> {
@@ -211,10 +230,10 @@ impl Stored for bool {
 }
 
 impl Stored for String {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         out.1 += self.len() as u64;
         self.len().put(out);
-        out.0.extend(self.as_bytes());
+        out.0.write_all(self.as_bytes()).unwrap();
     }
 
     fn get(read: &mut Reader) -> Option<Self> {
@@ -226,7 +245,7 @@ impl Stored for String {
 }
 
 impl<T: Stored> Stored for Vec<T> {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         out.1 += (self.len() * size_of::<T>()) as u64;
         self.len().put(out);
         self.iter().for_each(|item| item.put(out));
@@ -243,7 +262,7 @@ impl<T: Stored> Stored for Vec<T> {
 }
 
 impl<T: Stored> Stored for Option<T> {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         self.is_some().put(out);
         self.iter().for_each(|value| value.put(out));
     }
@@ -259,7 +278,7 @@ impl<T: Stored> Stored for Option<T> {
 macro_rules! tuples {
     ($(($($item:ident $at:tt),*))*) => {$(
         impl<$($item: Stored),*> Stored for ($($item,)*) {
-            fn put(&self, out: &mut Encoded) {
+            fn put(&self, out: &mut Encoded<impl Write>) {
                 $(self.$at.put(out);)*
             }
 
@@ -276,7 +295,7 @@ tuples!((A 0, B 1) (A 0, B 1, C 2));
 macro_rules! fields {
     ($($name:ty { $($field:tt),* $(; $($made:ident),*)? })*) => {$(
         impl Stored for $name {
-            fn put(&self, out: &mut Encoded) {
+            fn put(&self, out: &mut Encoded<impl Write>) {
                 $(self.$field.put(out);)*
             }
 
@@ -325,8 +344,8 @@ fields! {
 macro_rules! kinds {
     ($($name:ty { $($kind:ident),* })*) => {$(
         impl Stored for $name {
-            fn put(&self, out: &mut Encoded) {
-                out.0.push(*self as u8);
+            fn put(&self, out: &mut Encoded<impl Write>) {
+                (*self as u8).put(out);
             }
 
             fn get(read: &mut Reader) -> Option<Self> {
@@ -348,7 +367,7 @@ kinds! {
 }
 
 impl Stored for ColumnType {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         let kind: (u8, usize) = match *self {
             ColumnType::Integer => (0, 0),
             ColumnType::Real => (1, 0),
@@ -381,10 +400,13 @@ impl Stored for ColumnType {
 }
 
 impl Stored for ColumnDefault {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
-            ColumnDefault::Now => out.0.push(0),
-            ColumnDefault::Literal(value) => (1u8, value.clone()).put(out),
+            ColumnDefault::Now => 0u8.put(out),
+            ColumnDefault::Literal(value) => {
+                1u8.put(out);
+                value.put(out);
+            }
         }
     }
 
@@ -407,7 +429,7 @@ impl Stored for ColumnDefault {
 
 /// A default's value, and what a row with no cell for a column reads as.
 impl Stored for Value {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         out.1 += crate::types::heap_bytes(self);
         crate::store::put_value(&mut out.0, self);
     }
@@ -428,9 +450,9 @@ impl Stored for Value {
 }
 
 impl Stored for Compaction {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match *self {
-            Compaction::None => out.0.push(0),
+            Compaction::None => 0u8.put(out),
             Compaction::Percent { change, tombstone } => (1u8, change, tombstone).put(out),
         }
     }
@@ -448,11 +470,14 @@ impl Stored for Compaction {
 }
 
 impl Stored for KeptCounts {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
-            KeptCounts::None => out.0.push(0),
-            KeptCounts::AllPrefixes => out.0.push(1),
-            KeptCounts::Lists(lists) => (2u8, lists.clone()).put(out),
+            KeptCounts::None => 0u8.put(out),
+            KeptCounts::AllPrefixes => 1u8.put(out),
+            KeptCounts::Lists(lists) => {
+                2u8.put(out);
+                lists.put(out);
+            }
         }
     }
 
@@ -469,11 +494,11 @@ impl Stored for KeptCounts {
 /// What a trigger runs: one byte, 0 for the program's Rust code and 1 for a function, then the
 /// function's name.
 impl Stored for TriggerType {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
-            TriggerType::Callback => out.0.push(0),
+            TriggerType::Callback => 0u8.put(out),
             TriggerType::Function { name } => {
-                out.0.push(1);
+                1u8.put(out);
                 name.put(out);
             }
         }
@@ -491,19 +516,19 @@ impl Stored for TriggerType {
 /// Stores the source of an event type with its own tag.
 impl Stored for EventSource {
     /// Writes 0, the row table and operation, 1 and the schedule name, or 2 and the purge table.
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
             EventSource::Row { table, operation } => {
-                out.0.push(0);
+                0u8.put(out);
                 table.put(out);
                 operation.put(out);
             }
             EventSource::Schedule { schedule } => {
-                out.0.push(1);
+                1u8.put(out);
                 schedule.put(out);
             }
             EventSource::Purge { table } => {
-                out.0.push(2);
+                2u8.put(out);
                 table.put(out);
             }
         }
@@ -523,11 +548,11 @@ impl Stored for EventSource {
 /// Stores a callback tag or a function tag followed by its name.
 impl Stored for SinkType {
     /// Writes the sink action and counts any function name in the heap charge.
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
-            SinkType::Callback => out.0.push(0),
+            SinkType::Callback => 0u8.put(out),
             SinkType::Function { name } => {
-                out.0.push(1);
+                1u8.put(out);
                 name.put(out);
             }
         }
@@ -546,15 +571,15 @@ impl Stored for SinkType {
 /// Stores only the fields that apply to this schedule.
 impl Stored for ScheduleKind {
     /// Writes the SaveTick tag alone or the Callback tag, name, policy and window.
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
-            ScheduleKind::SaveTick => out.0.push(0),
+            ScheduleKind::SaveTick => 0u8.put(out),
             ScheduleKind::Callback {
                 name,
                 missed_tick_policy,
                 catch_up_within_seconds,
             } => {
-                out.0.push(1);
+                1u8.put(out);
                 name.put(out);
                 missed_tick_policy.put(out);
                 catch_up_within_seconds.put(out);
@@ -594,7 +619,7 @@ kinds! {
     SinkOverflowPolicy { DropOldest, RefuseWrites }
 }
 impl Stored for NonZeroU32 {
-    fn put(&self, out: &mut Encoded) {
+    fn put(&self, out: &mut Encoded<impl Write>) {
         self.get().put(out);
     }
 

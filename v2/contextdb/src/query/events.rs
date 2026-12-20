@@ -384,7 +384,7 @@ fn body(change: &Change<'_>) -> serde_json::Value {
 
 /// A value as JSON, as Postgres's `to_json` gives it: a timestamp is its milliseconds, and a
 /// `NaN` or infinite `REAL` is the string `"NaN"`, `"Infinity"` or `"-Infinity"`.
-fn value_json(value: Value) -> serde_json::Value {
+pub(super) fn value_json(value: Value) -> serde_json::Value {
     use serde_json::Value as J;
     match value {
         Value::Null => J::Null,

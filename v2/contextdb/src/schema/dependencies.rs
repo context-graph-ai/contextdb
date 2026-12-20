@@ -343,30 +343,31 @@ fn check_pairing(
                          row of table '{reads_table}'"
                     )));
                 }
-                if matches!(
-                    source,
+                let operation = match source {
                     EventSource::Row {
                         operation: RowOperation::Delete,
                         ..
-                    }
-                ) {
-                    for column in columns {
-                        let reason = match found.column(column) {
-                            Ok(at)
-                                if found.rules.event_excluded_columns.contains(&at)
-                                    || (found.vector(column).is_some()
-                                        && !event_type.include_columns.contains(column)) =>
-                            {
-                                "is omitted and the row will be gone"
-                            }
-                            Ok(_) => continue,
-                            Err(_) => "does not exist",
-                        };
-                        return Err(check::invalid(format!(
-                            "route '{name}' cannot run function '{function}' on DELETE: column \
-                             '{table}.{column}' {reason}"
-                        )));
-                    }
+                    } => "DELETE",
+                    EventSource::Purge { .. } => "PURGE",
+                    _ => continue,
+                };
+                let purge = matches!(source, EventSource::Purge { .. });
+                for column in columns {
+                    let omitted = |at| {
+                        found.rules.event_excluded_columns.contains(&at)
+                            || (found.vector(column).is_some()
+                                && !event_type.include_columns.contains(column))
+                    };
+                    let reason = match found.column(column) {
+                        Err(_) => "does not exist",
+                        Ok(at) if purge && !found.key.contains(&at) => "is outside the primary key",
+                        Ok(at) if !purge && omitted(at) => "is omitted and the row will be gone",
+                        Ok(_) => continue,
+                    };
+                    return Err(check::invalid(format!(
+                        "route '{name}' cannot run function '{function}' on {operation}: column \
+                         '{table}.{column}' {reason}"
+                    )));
                 }
             }
             EventSource::Schedule { .. } => {

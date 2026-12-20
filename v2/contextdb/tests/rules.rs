@@ -410,6 +410,15 @@ fn a_reference_refusal_names_every_column_of_the_reference() {
     let db = support::open(&support::folder("reference-columns-named"));
     support::run(
         &db,
+        "CREATE TABLE pairs (a INT UNIQUE, b INT, PRIMARY KEY (a, b))",
+    );
+    support::run(&db, "INSERT INTO pairs VALUES (1, 1)");
+    assert!(matches!(
+        support::refusal(&db, "INSERT INTO pairs VALUES (1, 2)"),
+        Error::UniqueViolation { .. }
+    ));
+    support::run(
+        &db,
         "CREATE TABLE windows (machine TEXT NOT NULL, slot INTEGER NOT NULL, \
          PRIMARY KEY (machine, slot))",
     );
@@ -692,4 +701,17 @@ fn a_table_another_table_references_is_not_dropped_until_the_reference_is_gone()
         support::refusal(&db, "SELECT id FROM projects"),
         Error::TableNotFound(table) if table == "projects"
     ));
+    support::run(
+        &db,
+        "CREATE SINK large MAX_WAITING_BYTES 9223372036854775808",
+    );
+    let rows = support::shown(&db, "SHOW SINKS");
+    for (column, expected) in [
+        ("waiting", 0),
+        ("waiting_bytes", 0),
+        ("max_waiting_bytes", i64::MAX),
+        ("missed_deliveries", 0),
+    ] {
+        assert_eq!(rows[0][column], Value::Int64(expected), "{column}");
+    }
 }

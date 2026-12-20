@@ -344,12 +344,16 @@ impl Table {
 
     /// How many numbers a vector of this VECTOR column has.
     pub(crate) fn dimension(&self, column: &VectorColumn) -> usize {
-        let columns = self.meta.columns.iter();
-        let mut sizes = columns.filter_map(|declared| match declared.column_type {
-            ColumnType::Vector(size) if declared.name == column.column => Some(size),
+        self.nonzero_dimension(column).get()
+    }
+
+    pub(crate) fn nonzero_dimension(&self, column: &VectorColumn) -> std::num::NonZeroUsize {
+        let mut columns = self.meta.columns.iter();
+        let size = columns.find_map(|c| match c.column_type {
+            ColumnType::Vector(n) if c.name == column.column => std::num::NonZeroUsize::new(n),
             _ => None,
         });
-        sizes.next().unwrap_or_default()
+        size.expect("a VECTOR column has a positive declared dimension")
     }
 
     /// The column as a refusal names it.
@@ -1310,7 +1314,7 @@ pub(crate) fn stage_index_metadata(
     )?;
     let mut next = catalog.next(quota)?;
     let mut table = check::with_index(create, catalog)?;
-    let _ = record::encode(&mut table);
+    record::measure(&mut table);
     drop(copying);
     let held = quota.lease(table.heap, "a declaration")?;
     next.put(table.shaped(), held, quota)?;
@@ -1405,14 +1409,7 @@ pub(crate) fn declare(
         }
         Plan::CreateTable(create) if !next.tables.contains_key(&create.name) => {
             let mut table = check::new_table(create, Some(catalog), quota)?;
-            let [mut vector, mut index, _] = catalog.numbers;
-            table.index_ids = (0..table.meta.indexes.len()
-                + usize::from(table.meta.retain.is_some()))
-                .map(|_| check::allocate_id(&mut index).map(IndexId))
-                .collect::<Result<_>>()?;
-            for column in &mut table.vectors {
-                column.id = VectorId(check::allocate_id(&mut vector)?);
-            }
+            alter::number(&mut table, catalog, None, Vec::new(), Vec::new())?;
             table.id = changes.take_table_number()?;
             table
         }

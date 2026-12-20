@@ -25,7 +25,10 @@ fn error(slot: &[u8]) -> f32 {
     f32::from_le_bytes(slot[4..8].try_into().unwrap())
 }
 
-pub(super) fn valid_slot(slot: &[u8]) -> bool {
+pub(super) fn valid_slot(slot: &[u8], dimension: usize) -> bool {
+    if slot.len() != slot_len(dimension) {
+        return false;
+    }
     let (scale, error) = (scale(slot), error(slot));
     (0.0..=1.0 / 127.0).contains(&scale)
         && (0.0..=1.0).contains(&error)

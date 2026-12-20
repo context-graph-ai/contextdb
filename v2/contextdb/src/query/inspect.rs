@@ -1,6 +1,6 @@
 //! One dispatcher for declared settings and table-driven reports.
 
-use crate::settings::{DiskLimit, MemoryLimit, exact};
+use crate::settings::{DiskLimit, MemoryLimit};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 
@@ -15,9 +15,9 @@ use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn};
 use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
-use crate::store::{Key, Read, STORE_ID, VectorNumber};
+use crate::store::{Key, Read, VectorNumber};
 use crate::types::{
-    Error, Maintenance, Result, SinkOverflowPolicy, Uuid, Value, VectorIndexRef, VectorSearchMode,
+    Error, Maintenance, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
 };
 use crate::vector::{self, Inspected, Nearest, Route, State};
 
@@ -85,10 +85,11 @@ pub(crate) const MEMORY_FIELDS: [&str; 3] = ["limit", "used", "available"];
 pub(crate) fn disk_row(limit: Option<u64>, measured: crate::store::DiskMeasurement) -> Vec<Value> {
     let (used, free) = (measured.used_bytes, measured.free_bytes);
     let room = limit.map_or(free, |n| n.saturating_sub(used).min(free));
+    let value = |n| crate::settings::value(DiskLimit as usize, n);
     vec![
-        limit.map_or(text("unlimited"), exact),
-        exact(used),
-        exact(room),
+        limit.map_or(text("unlimited"), value),
+        value(used),
+        value(room),
     ]
 }
 const SHARE_FIELDS: [&str; 5] = [
@@ -139,7 +140,8 @@ pub(crate) struct Source<'a> {
     status_mode: crate::types::StatusMode,
 }
 pub(crate) type Push<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
-type Fill = fn(&Show, &mut Source<'_>, &mut dyn FnMut(Vec<Value>) -> Result<()>) -> Result<()>;
+type ReportRow<'a> = &'a mut dyn FnMut(Vec<Value>, Option<(&mut Lease, u64)>) -> Result<()>;
+type Fill = fn(&Show, &mut Source<'_>, ReportRow<'_>) -> Result<()>;
 /// The columns and filler function for each `SHOW` report.
 const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str], Fill) {
     use crate::sql::ast::Report;
@@ -151,8 +153,8 @@ const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str
         Report::ReadCacheShare => (&SHARE_FIELDS, share),
         Report::Events => (&crate::sql::plan::EVENT_FIELDS, events),
         Report::Sinks => (&crate::sql::plan::SINK_FIELDS, sinks),
-        Report::Functions => (&crate::sql::plan::FUNCTION_FIELDS, functions),
-        Report::Schedules => (&crate::sql::plan::SCHEDULE_FIELDS, schedules),
+        Report::Functions => (&crate::sql::plan::FUNCTION_FIELDS, declarations),
+        Report::Schedules => (&crate::sql::plan::SCHEDULE_FIELDS, declarations),
         Report::StoreId => (&["store_id"], store_id),
     }
 }
@@ -179,18 +181,20 @@ pub(super) fn show(
     let held = &mut quota.lease(0, "query")?;
     let mut assembled = quota.lease(0, "materialize_answer")?;
     let setting = matches!(plan, Plan::ShowSetting(_));
-    let mut push = |row: Vec<Value>, rows: &mut Vec<Vec<Value>>| -> Result<()> {
-        super::result_row(&row, (!setting).then_some(&mut assembled), work)?;
-        if setting {
-            rows.push(row);
-            Ok(())
-        } else {
-            assembled.room(rows, usize::MAX)?;
-            rows.push(row);
-            Ok(())
+    let mut rows = Vec::new();
+    let mut push = |row: Vec<Value>, charge: Option<(&mut Lease, u64)>| -> Result<()> {
+        let funded = charge.is_some();
+        if let Some((held, bytes)) = charge {
+            held.give(&mut assembled, bytes);
         }
+        super::result_row(&row, (!setting && !funded).then_some(&mut assembled), work)?;
+        if !setting {
+            assembled.room(&mut rows, usize::MAX)?;
+        }
+        rows.push(row);
+        Ok(())
     };
-    let (fields, rows) = match plan {
+    let fields = match plan {
         Plan::ShowSetting(selected) => {
             let current = figures.map(|figures| (figures.settings)()).transpose()?;
             let (read, figures) = match current.as_ref() {
@@ -198,21 +202,21 @@ pub(super) fn show(
                 None => (read, None),
             };
             use crate::settings::{Declared, Kind, SETTINGS};
-            let (at, mut rows) = (selected.start, Vec::new());
+            let at = selected.start;
             let stored = read.setting(at)?;
             let value = stored.number().unwrap_or(SETTINGS[at].2);
-            let fields = match SETTINGS[at].1 {
+            match SETTINGS[at].1 {
                 Kind::Bytes if at == MemoryLimit as usize || at == DiskLimit as usize => {
                     let handle = quota.session();
                     let memory = at == MemoryLimit as usize;
                     let row = if memory {
                         let limit = handle.ceiling().bytes();
                         let used = handle.used().saturating_sub(parsing);
-                        let bytes = |n: Option<u64>| n.map_or(text("unlimited"), exact);
+                        let value = |n| crate::settings::value(MemoryLimit as usize, n);
                         vec![
-                            bytes(limit),
-                            exact(used),
-                            bytes(limit.map(|n| n - n.min(used))),
+                            limit.map_or(text("unlimited"), value),
+                            value(used),
+                            limit.map_or(text("unlimited"), |n| value(n.saturating_sub(used))),
                         ]
                     } else {
                         // A writer's live disk limit, else the stored setting.
@@ -226,7 +230,7 @@ pub(super) fn show(
                             },
                         )
                     };
-                    push(row, &mut rows)?;
+                    push(row, None)?;
                     &MEMORY_FIELDS
                 }
                 Kind::Ratio(_) => {
@@ -240,7 +244,7 @@ pub(super) fn show(
                                 crate::settings::value(i, value),
                                 text(n.word()),
                             ],
-                            &mut rows,
+                            None,
                         )?;
                     }
                     &["setting", "value", "source"][..]
@@ -251,19 +255,17 @@ pub(super) fn show(
                         (_, Declared::Unlimited) => text(stored.word()),
                         _ => crate::settings::value(at, value),
                     };
-                    push(vec![value], &mut rows)?;
+                    push(vec![value], None)?;
                     if matches!(kind, Kind::Seconds | Kind::Age) {
                         &["milliseconds"][..]
                     } else {
                         &["limit"][..]
                     }
                 }
-            };
-            (fields, rows)
+            }
         }
 
         Plan::ShowReport(show) => {
-            let mut rows = Vec::new();
             let from = &mut Source {
                 catalog,
                 statements: work.and_then(|work| work.statements),
@@ -288,8 +290,8 @@ pub(super) fn show(
                 },
             };
             let (fields, fill) = report_fill(show.report);
-            fill(show, from, &mut |row| push(row, &mut rows))?;
-            (fields, rows)
+            fill(show, from, &mut push)?;
+            fields
         }
         _ => return Ok(None),
     };
@@ -305,7 +307,7 @@ pub(super) fn show(
 
 /// One row for each declared sink, by name: whether its code is connected, where it is in the
 /// saved events, and what it is owed. A function sink reads as not connected.
-fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
     for (declared, _) in from.catalog.named_values() {
@@ -324,71 +326,58 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
         let connected = from.connected.map(|connected| connected(sink));
-        push(vec![
+        let row = vec![
             text(&sink.name),
             text(sink.sink_type.as_str()),
             connected.map_or(Value::Null, Value::Bool),
             position.map_or(Value::Null, |position| id(position.next)),
-            exact(position.map_or(0, |position| position.waiting)),
+            whole(position.map_or(0, |position| position.waiting)),
             (position.and_then(|position| position.last_delivered_at_ms))
                 .map_or(Value::Null, Value::Timestamp),
-            exact(attempts.unwrap_or(0)),
+            whole(attempts.unwrap_or(0)),
             (position.and_then(|position| position.last_failure))
                 .map_or(Value::Null, |failure| text(failure.as_str())),
             (position.and_then(|position| position.missed_before)).map_or(Value::Null, id),
             blocked.map_or(Value::Null, id),
-            exact(position.map_or(0, |position| position.waiting_bytes)),
-            sink.max_waiting_bytes.map_or(Value::Null, exact),
+            whole(position.map_or(0, |position| position.waiting_bytes)),
+            sink.max_waiting_bytes.map_or(Value::Null, whole),
             sink.max_attempts
-                .map_or(Value::Null, |n| exact(u64::from(n.get()))),
+                .map_or(Value::Null, |n| whole(u64::from(n.get()))),
             text(match sink.overflow_policy {
                 SinkOverflowPolicy::DropOldest => "drop-oldest",
                 SinkOverflowPolicy::RefuseWrites => "refuse-writes",
             }),
-            exact(position.map_or(0, |position| position.missed_deliveries)),
-        ])?;
+            whole(position.map_or(0, |position| position.missed_deliveries)),
+        ];
+        push(row, None)?;
     }
     Ok(())
 }
 
 /// The UUID in the two metadata slots of the report's committed view.
-fn store_id(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
-    let view = from.read.committed();
-    let id = Uuid::from_u64_pair(view.number(STORE_ID.0)?, view.number(STORE_ID.1)?);
-    push(vec![Value::Uuid(id)])
+fn store_id(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
+    push(vec![Value::Uuid(from.read.committed().store_id()?.0)], None)
 }
 
-/// One row for each schedule, by name: its name and whether the writer can run it.
-fn schedules(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+/// A schedule's name and state, or a function's name and text, charged before copying either.
+fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
+    use crate::sql::ast::NamedDeclaration::{Function, Schedule};
     for (declared, _) in from.catalog.named_values() {
-        if let crate::sql::ast::NamedDeclaration::Schedule(schedule) = declared {
-            let state = from.status_mode.schedule_state(&schedule.kind).as_str();
-            let bytes = (schedule.name.len() + state.len()) as u64;
-            let making = from.quota.lease(bytes + super::row_overhead(2), "query")?;
-            let row = vec![text(&schedule.name), text(state)];
-            drop(making);
-            push(row)?;
-        }
+        let (name, detail) = match (show.report, declared) {
+            (Report::Schedules, Schedule(s)) => {
+                (&s.name, from.status_mode.schedule_state(&s.kind).as_str())
+            }
+            (Report::Functions, Function(f)) => (&f.name, f.text.as_str()),
+            _ => continue,
+        };
+        let bytes = super::row_overhead(2) + (name.len() + detail.len()) as u64;
+        let mut held = from.quota.lease(bytes, "query")?;
+        push(vec![text(name), text(detail)], Some((&mut held, bytes)))?;
     }
     Ok(())
 }
 
-/// One row for each function, by name: its name and its statement's text, charged before the
-/// row is made.
-fn functions(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
-    for (declared, _) in from.catalog.named_values() {
-        if let crate::sql::ast::NamedDeclaration::Function(function) = declared {
-            let bytes = (function.name.len() + function.text.len()) as u64;
-            let making = from.quota.lease(bytes + super::row_overhead(2), "query")?;
-            let row = vec![text(&function.name), text(&function.text)];
-            drop(making);
-            push(row)?;
-        }
-    }
-    Ok(())
-}
-
-fn events(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (kept, evaluated) = (
         Kept::new(from.quota.peak_lease("expression evaluation")?),
         Cell::new(0),
@@ -410,11 +399,8 @@ fn events(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         bound: None,
     };
     let mut scan = super::events::Scan::of(show).expect("SHOW EVENTS");
-    // Each row is handed on with its charge. The scan lets the charge go first and the answer
-    // takes it again as it keeps the row, so a row is never charged twice.
     let each = &mut |row, charge, held: &mut Lease| {
-        held.shrink(charge);
-        push(row)?;
+        push(row, Some((held, charge)))?;
         Ok(true)
     };
     scan.rows(
@@ -424,16 +410,17 @@ fn events(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         each,
     )
 }
-fn indexes(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+fn indexes(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     for (table, column) in columns(from.catalog, None, from.allowed)? {
         let parts = vector::partitions(read, column, table.dimension(column), 0, None, held)?;
         let row = index_row(table, column, &parts, from.wait);
-        push(row.ok_or_else(|| read.damaged("vector index totals overflow"))?)?;
+        let row = row.ok_or_else(|| read.damaged("vector index totals overflow"))?;
+        push(row, None)?;
     }
     Ok(())
 }
-fn parts(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+fn parts(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     let (mut skip, mut left) = (show.offset, show.limit);
     for (table, column) in columns(from.catalog, show.column.as_ref(), from.allowed)? {
@@ -442,14 +429,14 @@ fn parts(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         skip = skip.saturating_sub(has.max(u64::from(column.partition_key.is_empty())));
         left = left.map(|left| left - parts.len() as u64);
         for part in &parts {
-            push(partition_row(table, column, part, from.wait))?;
+            push(partition_row(table, column, part, from.wait), None)?;
         }
     }
     Ok(())
 }
-fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+fn share(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let Some(l) = from.limits else {
-        return push(vec![Value::Null; 5]);
+        return push(vec![Value::Null; 5], None);
     };
     use crate::types::Ceiling;
     let limit = crate::memory::reader_ceiling(l.memory);
@@ -459,22 +446,20 @@ fn share(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
         Ceiling::Bytes(b) => whole((u128::from(bytes) * 100 / u128::from(b.max(1))) as u64),
         Ceiling::Unlimited => Value::Null,
     };
-    let session_memory = match limit {
-        Ceiling::Bytes(b) => exact(b),
-        Ceiling::Unlimited => text("unlimited"),
-    };
-    push(vec![
+    let row = vec![
         share.map_or(Value::Null, whole),
         percent(cache(None)),
         percent(cache(share)),
-        exact(cache(share)),
-        session_memory,
-    ])
+        whole(cache(share)),
+        bytes(limit.bytes()),
+    ];
+    push(row, None)
 }
-fn runs(show: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
-    from.statements.map_or(Ok(()), |kept| kept.rows(show, push))
+fn runs(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
+    from.statements
+        .map_or(Ok(()), |kept| kept.rows(show, &mut |row| push(row, None)))
 }
-fn content(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
+fn content(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     // Every handle's statement and cursor page gives the check.
     let Some(verify) = from.verify else {
         return Ok(());
@@ -495,6 +480,7 @@ fn content(_: &Show, from: &mut Source<'_>, push: Push<'_>) -> Result<()> {
                 .into_iter()
                 .chain(values.into_iter().chain([values.iter().sum()]).map(whole))
                 .collect(),
+            None,
         )?;
     }
     Ok(())
@@ -532,6 +518,10 @@ fn columns<'a>(
         found.extend(vectors);
     }
     Ok(found)
+}
+
+fn bytes(n: Option<u64>) -> Value {
+    n.map_or_else(|| text("unlimited"), whole)
 }
 
 fn whole(number: u64) -> Value {
@@ -582,22 +572,8 @@ fn key_object(column: &VectorColumn, tuple: &Key) -> String {
     let members = column
         .partition_key
         .iter()
-        .zip(&values)
-        .map(|(name, value)| {
-            let value = match value {
-                Value::Bool(value) => json!(value),
-                Value::Int64(value) | Value::Timestamp(value) => json!(value),
-                Value::Float64(f64::INFINITY) => json!("Infinity"),
-                Value::Float64(f64::NEG_INFINITY) => json!("-Infinity"),
-                Value::Float64(value) if value.is_nan() => json!("NaN"),
-                Value::Float64(value) => json!(value),
-                Value::TxId(value) => json!(value.get()),
-                Value::Text(value) => json!(value),
-                Value::Uuid(value) => json!(value.to_string()),
-                _ => serde_json::Value::Null,
-            };
-            format!("{}:{value}", json!(name))
-        });
+        .zip(values)
+        .map(|(name, value)| format!("{}:{}", json!(name), super::events::value_json(value)));
     format!("{{{}}}", members.collect::<Vec<_>>().join(","))
 }
 

@@ -49,7 +49,7 @@ struct Call {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Function {
+pub(super) enum Function {
     Count,
     Sum,
     Min,
@@ -59,7 +59,7 @@ enum Function {
 
 impl Function {
     /// Whether `expr` calls one of the planner's aggregates.
-    fn of(expr: &Expr) -> Option<Function> {
+    pub(super) fn of(expr: &Expr) -> Option<Function> {
         let Expr::FunctionCall { name, .. } = expr else {
             return None;
         };
@@ -67,6 +67,14 @@ impl Function {
             .iter()
             .position(|known| known.eq_ignore_ascii_case(name))?;
         Some([Self::Count, Self::Sum, Self::Min, Self::Max, Self::Avg][at])
+    }
+
+    fn result_type(self) -> Option<ColumnType> {
+        match self {
+            Self::Count => Some(ColumnType::Integer),
+            Self::Avg => Some(ColumnType::Real),
+            _ => None,
+        }
     }
 }
 
@@ -262,11 +270,13 @@ pub(super) fn spelled(expr: &Expr, scope: &Scope) -> String {
 /// Puts in place of each aggregate inside `expr` something of the type of its answer, so that
 /// what is written over the groups binds as any expression does.
 pub(super) fn typed(expr: &mut Expr) {
-    let function = Function::of(expr);
-    *expr = match (function, &mut *expr) {
-        (Some(Function::Count), _) => Expr::Literal(Value::Int64(0)),
-        (Some(Function::Avg), _) => Expr::Literal(Value::Float64(0.0)),
-        (Some(_), Expr::FunctionCall { args, .. }) if args.len() == 1 => args.remove(0),
+    let Some(function) = Function::of(expr) else {
+        return inside_mut(expr).for_each(typed);
+    };
+    *expr = match (function.result_type(), &mut *expr) {
+        (Some(ColumnType::Integer), _) => Expr::Literal(Value::Int64(0)),
+        (Some(ColumnType::Real), _) => Expr::Literal(Value::Float64(0.0)),
+        (_, Expr::FunctionCall { args, .. }) if args.len() == 1 => args.remove(0),
         (_, other) => return inside_mut(other).for_each(typed),
     };
 }
@@ -339,9 +349,7 @@ fn over_group(
                 name.to_lowercase()
             )));
         }
-        (Function::Count, _, _) => ColumnType::Integer,
-        (Function::Avg, _, _) => ColumnType::Real,
-        (_, _, kind) => kind.unwrap_or(ColumnType::Text),
+        (_, _, kind) => function.result_type().or(kind).unwrap_or(ColumnType::Text),
     };
     let (column, read) = made_as(None, &columns.len().to_string(), column_type);
     columns.push(column);

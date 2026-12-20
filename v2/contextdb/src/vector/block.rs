@@ -24,6 +24,11 @@ pub(super) const MAX_SLOTS: u64 = (BLOCK_BYTES - NUMBER) as u64 / MIN_SLOT_BYTES
 /// What a store is told when a stored block is not [`BlockReader::is_whole`].
 pub(super) const BROKEN: &str = "a block of the vector part does not hold what it counts";
 
+/// The block after `last`. Its number must leave room for the partition's block count.
+pub(super) fn next(last: u32) -> Option<u32> {
+    last.checked_add(1).filter(|n| *n < u32::MAX)
+}
+
 /// How many of `keys`, in their order, a block of `bytes` bytes takes within [`BLOCK_BYTES`],
 /// and the bytes of those keys together. Even the first slot must fit.
 pub(super) fn takes(dimension: usize, bytes: usize, keys: &[Key]) -> (usize, usize) {
@@ -134,7 +139,7 @@ impl<'a> BlockReader<'a> {
         let (ends, _) = ends.as_chunks::<NUMBER>();
         let end = slots.zip(ends).try_fold(0, |last, (slot, end)| {
             let end = u32::from_le_bytes(*end) as usize;
-            (last <= end && valid_slot(slot)).then_some(end)
+            (last <= end && valid_slot(slot, self.dimension)).then_some(end)
         });
         end == Some(self.bytes.len() - keys_at)
     }

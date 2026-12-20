@@ -85,8 +85,6 @@ pub(crate) use changes::TriggerRow;
 use changes::*;
 use disk::{CommittedTables, Tables};
 pub(crate) use disk::{OWED, READERS, Record, SCHEDULE, reading};
-/// Number slots for the two halves of the store id.
-pub(crate) const STORE_ID: (u64, u64) = (disk::STORE_ID_HIGH, disk::STORE_ID_LOW);
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
 pub(crate) use events::{
     Access, ChangedRow, EventRecord, EventRoute, EventScratch, PurgedRow, RowHeader, Saved,

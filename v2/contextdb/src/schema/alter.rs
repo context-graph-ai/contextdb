@@ -467,63 +467,22 @@ fn again(
     // those indexes are back.
     let mut bare = old.clone();
     bare.meta.kept_counts = None;
-    bare.meta.indexes.clear();
+    let indexes = std::mem::take(&mut bare.meta.indexes);
     let text = render::declaration(&bare);
     let text = text.trim_end().trim_end_matches(';');
     let (statement, ..) = sql::parse(text, quota)?;
     let Statement::CreateTable(mut create) = statement else {
         unreachable!("a table is printed back as a CREATE TABLE");
     };
-    let indexes = old
-        .meta
-        .indexes
-        .iter()
-        .cloned()
-        .zip(old.index_ids.iter().copied());
-    let (mut prior, mut made): (Vec<_>, Vec<_>) = indexes.partition(|(index, _)| engine(index));
+    let indexes = indexes.into_iter().zip(bare.index_ids);
+    let (prior, mut made): (Vec<_>, Vec<_>) = indexes.partition(|(index, _)| engine(index));
     create.options.kept_counts.clone_from(&old.meta.kept_counts);
     edit(&mut create, &mut made);
     let kept_counts = create.options.kept_counts.take();
 
     let mut table = check::new_table(&create, Some(catalog), quota)?;
     table.id = old.id;
-    let [mut vector_id, mut index_id, _] = catalog.numbers;
-    let mut next_index = || check::allocate_id(&mut index_id).map(IndexId);
-    for index in &table.meta.indexes {
-        let id = prior.iter().position(|(had, _)| {
-            engine_kind(had) == engine_kind(index)
-                && had.columns == index.columns
-                && had.json_path == index.json_path
-        });
-        table.index_ids.push(match id {
-            Some(at) => prior.remove(at).1,
-            None => next_index()?,
-        });
-    }
-    for (index, id) in made {
-        table.meta.indexes.push(index);
-        table.index_ids.push(id);
-    }
-    if table.meta.retain.is_some() {
-        fn expiry(t: &Table) -> Option<&str> {
-            t.rules
-                .expires_column
-                .map(|at| t.meta.columns[at].name.as_str())
-        }
-        table.rules.retain_since = old.rules.retain_since;
-        let kept = old.meta.retain.is_some() && expiry(old) == expiry(&table);
-        table.index_ids.push(if kept {
-            old.index_ids[old.meta.indexes.len()]
-        } else {
-            next_index()?
-        });
-    }
-    for vector in &mut table.vectors {
-        vector.id = match old.vector(&vector.column) {
-            Some(had) => had.id,
-            None => VectorId(check::allocate_id(&mut vector_id)?),
-        };
-    }
+    number(&mut table, catalog, Some(old), prior, made)?;
     let meta = &table.meta;
     let was = |column: &str| old.meta.columns.iter().position(|c| c.name == column);
     let missing = meta.columns.iter().map(|column| match was(&column.name) {
@@ -549,6 +508,54 @@ fn again(
     table.meta.kept_counts = kept_counts;
     table.rules.counts = rules::counts(&table.name, &table.meta, &had, catalog)?;
     Ok(table)
+}
+
+/// Assigns numbers to a table's indexes and vectors, preserving those already in the catalog.
+pub(super) fn number(
+    table: &mut Table,
+    catalog: &Catalog,
+    old: Option<&Table>,
+    mut prior: Vec<(IndexDecl, IndexId)>,
+    made: Vec<(IndexDecl, IndexId)>,
+) -> Result<()> {
+    let [mut vector_id, mut index_id, _] = catalog.numbers;
+    let mut next_index = || check::allocate_id(&mut index_id).map(IndexId);
+    for index in &table.meta.indexes {
+        let id = prior.iter().position(|(had, _)| {
+            engine_kind(had) == engine_kind(index)
+                && had.columns == index.columns
+                && had.json_path == index.json_path
+        });
+        table.index_ids.push(match id {
+            Some(at) => prior.remove(at).1,
+            None => next_index()?,
+        });
+    }
+    for (index, id) in made {
+        table.meta.indexes.push(index);
+        table.index_ids.push(id);
+    }
+    if table.meta.retain.is_some() {
+        fn expiry(t: &Table) -> Option<&str> {
+            t.rules
+                .expires_column
+                .map(|at| t.meta.columns[at].name.as_str())
+        }
+        table.rules.retain_since = old.and_then(|t| t.rules.retain_since);
+        let kept = old.filter(|t| t.meta.retain.is_some() && expiry(t) == expiry(table));
+        table.index_ids.push(if let Some(old) = kept {
+            old.index_ids[old.meta.indexes.len()]
+        } else {
+            next_index()?
+        });
+    }
+    for vector in &mut table.vectors {
+        vector.id = match old.and_then(|t| t.vector(&vector.column)) {
+            Some(had) => had.id,
+            None => VectorId(check::allocate_id(&mut vector_id)?),
+        };
+    }
+    Ok(())
 }
 
 /// Refuses to drop or rename a column that something of its table is declared by: a VECTOR

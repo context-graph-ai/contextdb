@@ -161,7 +161,7 @@ fn numbers(bytes: &[u8]) -> impl Iterator<Item = f32> {
 
 /// How many centroids of this dimension one record holds: as many as fit the bytes of a block.
 pub(super) fn centroids_per_record(dimension: usize) -> usize {
-    (BLOCK_BYTES / (4 * dimension).max(1)).max(1)
+    (BLOCK_BYTES / (4 * dimension)).max(1)
 }
 
 /// Stages the centroids of an IVF, `centroids_per_record` to a record, in the order of the
@@ -198,7 +198,7 @@ fn each_centroid(
     each: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     let damage = || read.damaged("the centroids of an IVF are not as many as its groups");
-    if dimension == 0 || range.start > range.end || range.end > groups {
+    if range.start > range.end || range.end > groups {
         return Err(damage());
     }
     let per = centroids_per_record(dimension) as u32;

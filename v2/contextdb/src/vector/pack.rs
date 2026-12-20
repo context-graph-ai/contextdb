@@ -278,14 +278,8 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
             if writer.len() > 0 {
                 put(step, &build, place.block, writer)?;
             }
-            place = Place {
-                block: place
-                    .block
-                    .checked_add(1)
-                    .filter(|n| *n < u32::MAX)
-                    .ok_or_else(|| read.damaged(BROKEN))?,
-                slot: 0,
-            };
+            place.block = super::block::next(place.block).ok_or_else(|| read.damaged(BROKEN))?;
+            place.slot = 0;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }
         // The slot's group begins here if this is its first, and so does every group before

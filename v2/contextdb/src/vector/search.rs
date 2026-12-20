@@ -942,7 +942,7 @@ impl Found<'_> {
         let from = VectorRecord::Pending(run.0, run.1, &first);
         asked.read.vectors(from, &mut |record, slot| match record {
             VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
-                if slot.len() != slot_len(asked.dimension) || !super::slot::valid_slot(slot) {
+                if !super::slot::valid_slot(slot, asked.dimension) {
                     return Err(asked.read.damaged("a pending record is not a slot"));
                 }
                 self.look(asked, slot, key).map(|()| true)

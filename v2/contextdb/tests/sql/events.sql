@@ -267,3 +267,20 @@ store_id  (read 0, compared 0)
 *
 
 REGENERATE STORE_ID;
+
+CREATE FUNCTION note_body AS 'SELECT $notes.body';
+CREATE SINK read_note FUNCTION note_body;
+CREATE ROUTE read_key EVENT forgotten TO read_note;
+----
+error: SchemaInvalid | schema invalid: route 'read_key' cannot run function 'note_body' on PURGE: column 'notes.body' is outside the primary key
+
+CREATE FUNCTION note_key AS 'SELECT $notes.id';
+CREATE OR REPLACE SINK read_note FUNCTION note_key;
+CREATE ROUTE read_key EVENT forgotten TO read_note;
+CREATE OR REPLACE FUNCTION note_key AS 'SELECT $notes.body';
+----
+error: SchemaInvalid | schema invalid: route 'read_key' cannot run function 'note_key' on PURGE: column 'notes.body' is outside the primary key
+
+CREATE OR REPLACE SINK read_note FUNCTION note_body;
+----
+error: SchemaInvalid | schema invalid: route 'read_key' cannot run function 'note_body' on PURGE: column 'notes.body' is outside the primary key

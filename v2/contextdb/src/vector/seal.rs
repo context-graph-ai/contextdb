@@ -1,7 +1,7 @@
 //! Sealing: moving the vectors on pending lists into blocks.
 
 use super::binary::{code_len, codes_of};
-use super::block::{BLOCK_BYTES, BROKEN, BlockReader, BlockWriter};
+use super::block::{self, BLOCK_BYTES, BROKEN, BlockReader, BlockWriter};
 use super::build::Work;
 use super::directory;
 use super::ivf;
@@ -125,26 +125,21 @@ pub(super) fn seal_partition(
                 return Ok(false);
             };
             let dimension = match found {
-                Some((column, part, dimension)) if (column.id, part) == (vector, number) => {
-                    dimension
-                }
-                Some(_) => {
+                Some((column, part, _)) if (column.id, part) != (vector, number) => {
                     following = Some((vector, number));
                     return Ok(false);
                 }
+                Some((_, _, dimension)) => dimension,
                 None => {
                     let (table, column) = catalog
                         .vector(vector)
                         .ok_or_else(|| changes.damaged(UNINDEXED))?;
-                    let dimension = table.dimension(column);
-                    if dimension == 0 {
-                        return Err(changes.damaged(UNINDEXED));
-                    }
+                    let dimension = table.nonzero_dimension(column).get();
                     found = Some((column, number, dimension));
                     dimension
                 }
             };
-            if slot.len() != slot_len(dimension) || !super::slot::valid_slot(slot) {
+            if !super::slot::valid_slot(slot, dimension) {
                 return Err(changes.damaged(UNINDEXED));
             }
             held.room(&mut keys, most)?;
@@ -190,9 +185,11 @@ pub(super) fn seal_partition(
     // the block before it is staged, with room for exactly the slots still to come, which
     // `left` counts.
     let open = partition.blocks > partition.closed && partition.tail_room > 0;
-    let mut block = partition.blocks - u32::from(open);
-    let next_block = |block: u32| block.checked_add(1).ok_or(BROKEN);
-    let mut next = next_block(block).map_err(|why| changes.damaged(why))?;
+    let mut block = match partition.blocks.checked_sub(1) {
+        Some(last) if open => last,
+        Some(last) => block::next(last).ok_or_else(|| changes.damaged(BROKEN))?,
+        None => 0,
+    };
     let begun = |b: &[u8]| {
         pack::block(&*changes, b, dimension).map(|_| BlockWriter::new(dimension, Some(b), &keys))
     };
@@ -208,8 +205,7 @@ pub(super) fn seal_partition(
             if writer.len() > 0 {
                 put(changes, held, block, writer)?;
             }
-            block = next;
-            next = next_block(block).map_err(|why| changes.damaged(why))?;
+            block = block::next(block).ok_or_else(|| changes.damaged(BROKEN))?;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }
         writer.push_slot(key, slot);
@@ -220,7 +216,7 @@ pub(super) fn seal_partition(
     }
     partition.tail_room = BLOCK_BYTES.saturating_sub(writer.bytes()) as u32;
     put(changes, held, block, writer)?;
-    partition.blocks = next;
+    partition.blocks = block + 1;
     let sealed = keys.len() as u64;
     partition.slots += sealed;
     partition.sealed += sealed;

@@ -171,7 +171,7 @@ impl Build {
         let (head, lists) = record.split_at_checked(HEAD)?;
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| head[8 * at + byte]));
         let size = usize::try_from(long(7)).ok()?;
-        if dimension == 0 || ![0, dimension].contains(&size) {
+        if ![0, dimension].contains(&size) {
             return None;
         }
         let size = size.checked_mul(8)?;
@@ -404,7 +404,7 @@ pub(crate) struct Step {
     /// The column as it was declared when the step was worked out: what the step that begins
     /// a build asks [`due`] of again under the lock.
     pub(super) column: VectorColumn,
-    pub(super) dimension: usize,
+    pub(super) dimension: std::num::NonZeroUsize,
     /// The partition's number when the step was worked out, and the build's number and count
     /// of steps then; `None` for the step that begins a build.
     pub(super) at: (u32, Option<(u32, u64)>),
@@ -635,10 +635,11 @@ pub(crate) fn prepare(
     let Some(partition) = directory::partition(read, column, &work.tuple)? else {
         return Ok(None);
     };
+    let dimension = table.nonzero_dimension(column);
     let mut step = Step {
         work: work.clone(),
         column: column.clone(),
-        dimension: table.dimension(column),
+        dimension,
         at: (partition.number, None),
         puts: Vec::new(),
         removes: Vec::new(),
@@ -651,13 +652,8 @@ pub(crate) fn prepare(
         compared: 0,
         held: quota.lease(0, "maintenance")?,
     };
-    let found = Build::read(
-        read,
-        vector,
-        partition.number,
-        step.dimension,
-        &mut step.held,
-    );
+    let dimension = dimension.get();
+    let found = Build::read(read, vector, partition.number, dimension, &mut step.held);
     // A build record that does not decode is damage the cycles rebuild, as a damaged IVF is.
     let Some(build) = (match found {
         Err(crate::types::Error::StoreCorrupted { .. }) => return Ok(Some(step)),
@@ -669,7 +665,6 @@ pub(crate) fn prepare(
         return Ok(due.then_some(step));
     };
     step.at.1 = Some((build.number, build.steps));
-    let dimension = table.dimension(column);
     let ground = Ground {
         read,
         column,
@@ -708,7 +703,7 @@ pub(crate) fn prepare(
 /// stages its records, and writes the partition's record again, from what it says now, when
 /// it stages the mean, puts an IVF in force or removes the build's record.
 pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> Result<u64> {
-    let (vector, tuple, dimension) = (step.work.vector, &step.work.tuple, step.dimension);
+    let (vector, tuple, dimension) = (step.work.vector, &step.work.tuple, step.dimension.get());
     let found = directory::partition(&*changes, &step.column, tuple)?;
     let Some(mut partition) = found.filter(|partition| partition.number == step.at.0) else {
         return Ok(0);

@@ -3,11 +3,11 @@
 
 use std::cmp::Ordering;
 
-use super::bind;
 use super::expression::{EvalContext, Scalar, Scope, eval, holds, most_bytes, scalar, sort_order};
 use super::held::Sorted;
 use super::plan::{Each, Source};
 use super::row_overhead;
+use super::{aggregate::Function, bind};
 use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::sql::ast::SortDirection;
@@ -27,12 +27,11 @@ fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
             let first = types.next()??;
             return types.all(|of| of == Some(first)).then_some(first);
         }
-        if let [arg] = &args[..] {
-            match name.to_ascii_lowercase().as_str() {
-                "min" | "max" => return proven(arg, scope, ctx),
-                "count" | "sum" | "avg" => return Some(ColumnType::Real),
-                _ => {}
-            }
+        if let ([arg], Some(function)) = (&args[..], Function::of(expr)) {
+            return match function {
+                Function::Min | Function::Max => proven(arg, scope, ctx),
+                Function::Count | Function::Sum | Function::Avg => Some(ColumnType::Real),
+            };
         }
     }
     if let Expr::UnaryOp {
