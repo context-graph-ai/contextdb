@@ -131,13 +131,13 @@ CREATE TABLE [IF NOT EXISTS] name (
          [EXPIRES]  -- one TIMESTAMP column; acts only with RETAIN
          [CONTEXT_ID]
          [SCOPE_LABEL ('label', ...) | SCOPE_LABEL_READ ('label', ...) WRITE ('label', ...)]
-         [ACL REFERENCES table (column)],
+         [ACL REFERENCES table (column)] [NOT IN EVENTS],
   column VECTOR(n) [WITH (quantization = 'F32' | 'SQ8')]             -- F32 when left out
                    [PARTITION_KEY (column, ...) [MAX_PARTITIONS m]]  -- m is 256 when left out
                    [SEARCH_MODE AUTO | EXACT | INDEXED]
                    [INDEXING_THRESHOLD a]                                 -- a is 100000 when left out
                    [COMPACTION NONE | COMPACTION (CHANGE_PERCENT = c, TOMBSTONE_PERCENT = t)]
-                   [NOT NULL] [DEFAULT value] [IMMUTABLE]
+                   [NOT NULL] [DEFAULT value] [IMMUTABLE] [NOT IN EVENTS]
                    [RANK_POLICY (JOIN table ON column, FORMULA 'formula', SORT_KEY name)],
   ...,
   [PRIMARY KEY (column, ...)],
@@ -159,7 +159,7 @@ CREATE TABLE [IF NOT EXISTS] name (
   [EDGE DISCARD NEVER | AFTER OUTCOME | ALWAYS];
 CREATE INDEX name ON table (column [ASC | DESC], ...);
 CREATE INDEX name ON table ((column -> 'key'));
-ALTER TABLE table ADD [COLUMN] column type ...;
+ALTER TABLE table ADD [COLUMN] column type ... [NOT IN EVENTS];
 ALTER TABLE table DROP [COLUMN] column [RESTRICT | CASCADE];
 ALTER TABLE table RENAME COLUMN column TO column;
 ALTER TABLE table SET RETAIN ... | SET HISTORY ... | SET SYNC ... | SET SYNC CONFLICT ...
@@ -193,16 +193,24 @@ SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
 SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
-SHOW SINKS;   SHOW SCHEDULES;
+SHOW SINKS;   SHOW SCHEDULES;   SHOW STORE_ID;
+SET EVENT_RETENTION_SIZE size | UNLIMITED;
+SET EVENT_RETENTION_AGE 'duration' | UNLIMITED;
+SET CASCADE_DEPTH_LIMIT count;
+SET EVENT_INLINE_LIMIT size | UNLIMITED;
+REGENERATE STORE_ID;
 SET STATEMENT_STATISTICS_LIMIT count;
 CREATE TRIGGER name ON table WHEN INSERT | UPDATE | DELETE [INCLUDING SYNC];
 CREATE TRIGGER name AFTER INSERT | UPDATE | DELETE ON table FOR EACH ROW EXECUTE FUNCTION function();
 CREATE [OR REPLACE] FUNCTION name AS 'select | insert | update | delete';
 DROP FUNCTION [IF EXISTS] name;
 SHOW FUNCTIONS;
-CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table;
+CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table [INCLUDE (column, ...)];
+CREATE EVENT TYPE name WHEN PURGE ON table;
 CREATE EVENT TYPE name WHEN SCHEDULE schedule;
-CREATE SINK name [TYPE callback | FUNCTION function];
+CREATE [OR REPLACE] SINK name [TYPE callback | FUNCTION function]
+  [MAX_WAITING_BYTES size] [OVERFLOW_POLICY 'drop-oldest' | 'refuse-writes'] [MAX_ATTEMPTS n];
+ALTER SINK name SKIP EVENT 'commit.index' [ROUTE route];
 CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
 CREATE SCHEDULE name EVERY n SECONDS | 'duration';
 CREATE SCHEDULE name EVERY n SECONDS | 'duration' TX (callback)
@@ -608,27 +616,54 @@ handle that is not narrowed; a narrowed one gets `AdminRequired`. `CREATE SINK n
 row, and a row no route selects saves nothing. Each sink keeps its own place in that one log, so
 a row is stored once however many sinks it goes to.
 
+A row event carries its primary-key columns and lists the columns it leaves in the row as
+`omitted_columns`. `EVENT_INLINE_LIMIT` defaults to 1 KiB and applies to the encoded size of
+each text or JSON value. `UNLIMITED` carries text and JSON of any size. Vectors are left in the
+row unless an event type selecting the change names them with `INCLUDE`, which can also carry
+text or JSON above the inline limit. `NOT IN EVENTS` always leaves the column in the row and
+adds its name to `omitted_columns`. An event type cannot include an excluded column, and primary
+keys and access columns cannot declare `NOT IN EVENTS`. A consumer can use the key to read the
+current values it needs. Rust event readers can use `RowImage::omitted_columns()`.
+`INCLUDE` applies to insert, update and delete event types.
+
 A callback sink delivers after commit through the code connected with
 `connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
 returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the connection
 leaves it connected. A sink without connected code keeps its place, and a pass does not read
-what it is owed. Each `SinkEvent` carries its `event_id`, whose `commit()` is the commit that saved it, and a
-payload: `SinkPayload::Row` with the
-table, the operation and the row's values by column, or `SinkPayload::ScheduleDue` with the
-schedule's name. A tick goes only to code connected through a handle that is not narrowed.
+what it is owed. Each `SinkEvent` carries its `event_id`, whose `commit()` is the commit that
+saved it. `SinkPayload::Row` carries the table, operation, values by column and
+`omitted_columns`. `SinkPayload::Purge` carries the table and primary key.
+`SinkPayload::ScheduleDue` carries the schedule name and goes only to code connected through
+an unnarrowed handle.
+
+A callback sink uses the row visibility rules of its connection. Delivery checks the saved
+access columns before reading the body and rechecks access if another write commits before
+admission. If an update moves a row out of the reader's view, the sink receives a delete with
+its key alone. If an update moves it into view, the sink receives an insert with the carried
+values. A revoked grant can hide an event before delivery. A hidden delivery is settled without
+a call, failure or missed-delivery count, and restoring access does not revive it.
 
 `CREATE SINK name FUNCTION f` delivers by running the SQL function `f` in its own transaction,
 under the writer's turn, with no host code, so it also works in `contextdb --write`. The function
-reads the saved row as `$table.column` and runs with the engine's full authority, as `system`;
-only the saved values it reads are decoded.
+reads the saved row as `$table.column` and runs with the engine's full authority, as `system`.
+A selecting route carries the text or JSON its function reads, even over the inline limit,
+unless the column declares `NOT IN EVENTS`. Only saved values the function reads are decoded.
+When the function reads an omitted vector or excluded column, it gets the current value by key.
+If the row is gone the delivery is missed and the function is not called. A delete route
+refuses a function that needs values it would have to read by key.
 The function runs under the database writer lock, so keep it small and index the columns it
 uses to find rows because a slow update stalls concurrent writers.
 Its writes and the sink's position commit together: a delivery is done exactly when its effects
 are saved, and a crash before that runs it again. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
 stays, nothing of the attempt is saved, and `SHOW SINKS` shows `function failed` as the sink's
-last failure, without the SQL or the row; the delivery is tried again in a later cycle, in
-order, and nothing after it passes it. An engine failure, missing Rust code or a memory refusal
+last failure, without the SQL or the row. The failed event is tried in a later cycle and holds
+up later events for that sink. `ALTER SINK name SKIP EVENT 'commit.index'` ends the failed
+deliveries still owed for that event, or only the named route with `ROUTE route`, and counts
+them as missed. If no matching failed delivery is owed, the statement returns
+`SinkDeliveryNotOwed`. Skipping requires an admin, runs alone and saves no event.
+With `MAX_ATTEMPTS n`, the nth failed try ends the delivery as missed for either kind of
+sink. Omit the setting for no attempt limit. An engine failure, missing Rust code or a memory refusal
 is returned from the cycle instead, with nothing saved: a store opened without code refuses a
 delivery whose function writes a table with a Rust trigger with `CallbackMissing`, before any
 event is deleted for room, and the delivery stays owed. `connect_sink` on a function sink is
@@ -655,20 +690,42 @@ Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_i
 in the order of the routes' names. Code that asks to be tried again waits for a later poll: the
 report's `work_remaining` does not count it until other code is connected. Maintenance run from
 inside a sink's code does not count the pass that called that code as work remaining.
-A delivered event stays in the log until it is removed for room or erased; `PURGE` and
-`DROP TABLE` erase the row events of the rows they remove and keep each commit's own events.
-The log keeps its newest 64 MiB and gives its oldest events way at the disk limit, so a sink
-whose code is away can lose events; `SHOW SINKS` then shows where its loss ends in
-`missed_before`. `seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
+`PURGE` and `DROP TABLE` erase earlier row events for the rows they remove and keep each commit's
+own events. `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for
+each erased row, including children declared `FOLLOWS PARENT PURGE`. The notice carries only
+the key and the table name. A purge route takes no `WHERE`. When `PURGE` looks for previously
+deleted rows, it passes over a saved image that omits a column the purge condition needs.
+
+`EVENT_RETENTION_SIZE` defaults to 64 MiB and `EVENT_RETENTION_AGE` to 7 days. The log removes
+old events when either limit is exceeded, oldest first, and `UNLIMITED` disables the named
+limit. A sink with `MAX_WAITING_BYTES` holds the events it still owes past retention while
+other old events can be deleted. At the disk limit only events owed to a `'refuse-writes'`
+sink are held back. A sink with no declared byte limit holds nothing back.
+
+A write that feeds a sink with `MAX_WAITING_BYTES` enforces that sink's limit even when the log
+has room. The default `'drop-oldest'` policy discards the sink's oldest owed deliveries until
+they fit, recording the gap while keeping the events for other sinks. `'refuse-writes'` requires
+a byte limit and refuses a write that would exceed it with `SinkBacklogFull`; purge notices
+can still be saved. `CREATE OR REPLACE SINK` keeps the sink's place. A replacement waiting
+limit takes effect on the next write that feeds it, and a replacement attempt limit takes
+effect on the next failed try. `MAX_ATTEMPTS` must be positive. Setting changes require an
+admin and save a `setting.set` event.
+
+`seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
 events from that one on, and `seek_sink(name, None)` from the oldest kept; a place before the
 oldest event kept is refused with `HistoryTrimmed`, one past the newest with `EventNotSaved`.
 `SHOW SINKS` prints, for each declared sink, `name`, `type` (`callback` or `function`),
 `connected` (false for a function sink), `next_event`, `waiting` (the deliveries it is still
 owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero with none),
-`last_failure` (`transient`, `uncertain`, `permanent`, `out of memory` or `function failed`) and
-`missed_before`. `CREATE EVENT TYPE` refuses the names the engine saves its
-own events under, `commit` and those beginning `setting.`, `schema.`, `row.` and `schedule.`,
-with `SchemaInvalid`.
+`last_failure` (`transient`, `uncertain`, `permanent`, `out of memory`, `function failed` or
+`cascade limit`), and `missed_before`, where a recorded backlog gap ends. It also prints
+`blocked_on_event`, the oldest failed event still owed or NULL, `waiting_bytes`, the size of
+the deliveries still owed, and the declared `max_waiting_bytes`, `max_attempts` and
+`overflow_policy`. Rust exposes these on `SinkDecl`, with `SinkOverflowPolicy::DropOldest`
+or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitted. `missed_deliveries` counts deliveries
+lost to retention, a sink's byte limit, the cascade limit, a skip, the last allowed try or a
+row the function needed that is gone. `CREATE EVENT TYPE` reserves `commit` and names beginning
+`setting.`, `schema.`, `row.`, `schedule.` and `access.`; these return `SchemaInvalid`.
 <!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
 
 
@@ -689,13 +746,19 @@ when the store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The c
 column: as the statement left it, or as the DELETE found it. A row inserted and deleted in one
 transaction fires no DELETE trigger, and `PURGE` fires none. The code writes through `InSave::execute` inside the firing transaction,
 with the writing handle's permissions. It runs before final constraint validation, may supply
-referenced parents, and cascades through `Database::TRIGGER_CASCADE_DEPTH_CAP` (16); an error,
-panic or deeper cascade refuses the complete commit. An open of a store with a trigger whose code
+referenced parents, and cascades up to `CASCADE_DEPTH_LIMIT`, which defaults to 16. An error,
+panic or deeper trigger firing refuses the complete commit. The same setting bounds a separate
+chain when a sink's commit feeds another sink. A delivery at the limit ends with
+`cascade limit` and the sink continues with later events. A deeper write by sink code returns
+`SinkCascadeDepthExceeded`. A limit of zero permits no trigger or reaction.
+The engine records the event a reaction answered and its depth in `Commit::cause()` as a
+`contextdb::event::CommitCause`. An open of a store with a trigger whose code
 it was not given is refused with `CallbackMissing`, and so is a `CREATE TRIGGER` whose code was
 not given. Failure kinds are `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed` for a panic,
 or the error the code returned. `InSave` permits SQL only, is neither `Send` nor `Sync`, and
 lives only for the call; `SET MEMORY_LIMIT` and control calls are refused.
-`declared_events()?.triggers` lists the declarations. Trigger code prepares database rows;
+`declared_events()?.triggers` lists the declarations. The separate trigger firing history and
+its Rust methods were removed. Trigger code prepares database rows;
 external notifications must wait for durable commit.
 <!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it -->
 
@@ -781,15 +844,20 @@ confirmed lean `TxId`), sorted `tables_changed` and `row_count`. Delivery is bes
 channel or exhausted notification allowance drops the notification and never blocks the commit.
 Receivers should use it to wake and re-query, rather than as a durable event log. A queued
 event retains its memory charge until dropped; disconnected channels are removed on publication.
+A scoped handle can call `subscribe_commit_ids()` for a `Receiver<TxId>` that holds at most one
+confirmed commit number. Use it to wake and re-query under that handle's permissions. The
+notification carries no row or table information and writes nothing to disk.
 
 `event_bus_status()?` lists declared event types, routes and sinks, whether each sink has
 connected code (`callback_registered`), and its counters. Its `live` is true when the counts are the running
 writer's: on a writer handle, or on a session opened through a writer that is still open; it is
 false when they are read from the store. `sink_metrics(name)?` returns that sink's confirmed
 outcome counters for this open and, in `queued`, the deliveries it is still owed, read from its
-saved place, so they remain visible after reopen. The two reports and the two subscription calls are the full handle's; a
-`ScopedDatabase` has none of them. Each event type's status names its `source` (`row` with the
-table and operation, or `schedule`), and each schedule's `state` is `running`,
+saved place, so they remain visible after reopen. The full handle has these reports and the
+subscriptions carrying `CommitEvent`. `event_bus_status()` also reports
+`access_denials_dropped`, the number of refusals the engine had no memory to count.
+Each event type's status names its `source` (a row change, a purge or a schedule),
+and each schedule's `state` is `running`,
 `waiting_for_code` or `unknown`, as `SHOW SCHEDULES` prints it.
 <!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
 
@@ -807,9 +875,18 @@ administrative: only the full handle `Database::open` gives may run `CREATE`, `A
 `SET MEMORY_LIMIT`, `SHOW EVENTS`, `SHOW SINKS`, `SHOW FUNCTIONS`, `SHOW SCHEDULES`, and the two
 `SHOW VECTOR_*` statements, and only it has `declared_events` and the
 store's control calls, such as `set_memory_limit` and `run_maintenance_cycle`. `SHOW EVENTS`
-prints each saved commit's events newest first (default `LIMIT 100`, capped at 64 MiB and
-retiring oldest-first under `DISK_LIMIT`). `scoped_with_constraints(None,
-None, None)` sees every row and administers nothing. On this page every `ScopedDatabase`, that
+prints the retained events newest first (default `LIMIT 100`). Its columns are `commit`,
+`index`, `at`, `type`, `subject`, `principal`, `caused_by`, `cascade_depth` and `body`.
+Every event in a commit shares its cause and depth, which are NULL and zero for an
+independent commit. A row change carries `{"row":{...}}` with an `omitted_columns` list when
+needed, and a purge carries `{"key":{...}}`. A write refused by an access rule is counted in
+memory without delaying the refusal. Maintenance saves one admin-only `access.denied` event
+per principal, target and rule, with `{"rule":"...", "count":n}` and no row values. The target
+is the table, or the statement when admin access was required. The rules are `context`,
+`scope label`, `grant`, `principal` and `admin`. A refused read produces no event, and counts
+that were still in memory when the process stopped are lost.
+
+`scoped_with_constraints(None, None, None)` sees every row and administers nothing. On this page every `ScopedDatabase`, that
 one included, is a narrowed handle; the full handle, and a `ReadSession` opened by path that
 declares no Contexts, labels or principal, are unnarrowed. A handle made from a
 narrowed handle keeps the Contexts and labels both name and the principal the first had, and a
@@ -1849,8 +1926,15 @@ compressed when that saves an eighth or more, and read back byte for byte, with 
 switch on or off, so a store of long text is usually smaller than the text. While no process has the folder open for writing it is a plain
 folder: copy it, move it or delete it with ordinary tools. Do not copy it while a writer is
 running; `Database::export_snapshot(dest)` copies one committed moment of every record kind to a
-new folder beside a live writer, refusing an existing destination, and leaves out `identity.key`.
-It writes the copy in a hidden folder, `.contextdb-export-<process>-<n>`, in the folder that held
+new folder beside a live writer, refusing an existing destination, leaving out `identity.key`
+and giving the copy a new store id. `Database::export_backup(dest)` uses the same export path
+and preserves the source id for restoration. The store id is generated on the first writing
+open and lives in `data`. It stays the same when a folder is reopened, moved, restored or
+copied by hand. Every handle can read it with `SHOW STORE_ID`, and Rust database handles
+return it as a `StoreId` from `store_id()`. An admin can give a hand-copied folder its own id
+with `REGENERATE STORE_ID`, which runs alone and saves no event.
+
+Export writes the copy in a hidden folder, `.contextdb-export-<process>-<n>`, in the folder that held
 `dest` when the export began, and moves it to `dest` whole, refusing a `dest` made in the
 meantime. A failure before that move leaves nothing behind; only a killed export leaves the
 hidden folder, which may be deleted. If releasing the source after the move fails, the export
