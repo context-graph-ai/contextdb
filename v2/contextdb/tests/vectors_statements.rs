@@ -1213,7 +1213,7 @@ fn a_filtered_search_reads_its_index_range_and_a_ranked_one_asks_every_vector() 
     assert_eq!(ranked.rows_examined(), read, "one lookup per candidate");
     // With a key range, and a formula under which the farthest row wins, EXACT with USE RANK
     // answers the farthest of the ten rows the range reaches first, reading those rows and their
-    // joined rows and no other (section 6, F3).
+    // joined rows and no other.
     let range = "FROM tasks WHERE id <= 10 ORDER BY v <=> $q USE VECTOR EXACT";
     let farthest = ask(format!("SELECT id {range} LIMIT 10")).rows()[9][0].clone();
     let far = "JOIN results ON task_id, FORMULA '{w} + {vector_score}', SORT_KEY far";

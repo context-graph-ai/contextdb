@@ -20,6 +20,11 @@ fn row_events(db: &Database) -> Vec<Shown> {
     saved.into_iter().filter(row).collect()
 }
 
+/// The id of the event a `SHOW EVENTS` row lists.
+fn shown_event_id(event: &Shown) -> EventId {
+    listed_event_id(&[event["commit"].clone(), event["index"].clone()])
+}
+
 #[test]
 fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
     let path = folder("sinks-unrouted");
@@ -57,7 +62,7 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
 fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name() {
     let path = folder("sinks-seek");
     let db = open(&path);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
         "CREATE TABLE fill(id INTEGER PRIMARY KEY, body TEXT)",
         "CREATE EVENT TYPE added WHEN INSERT ON notes",
@@ -65,9 +70,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         "CREATE SINK late TYPE callback",
         "CREATE ROUTE to_early EVENT added TO early",
         "CREATE ROUTE to_late EVENT added TO late",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     // With no TYPE, a sink takes code; before any code connects, both are owed every row.
     for id in 1..=3 {
         db.execute(
@@ -191,7 +194,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
 fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers() {
     let path = folder("sinks-paused");
     let db = open(&path);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE bulk(id INTEGER PRIMARY KEY)",
         "CREATE TABLE small(id INTEGER PRIMARY KEY)",
         "CREATE EVENT TYPE piled WHEN INSERT ON bulk",
@@ -200,9 +203,7 @@ fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_
         "CREATE SINK active",
         "CREATE ROUTE pile EVENT piled TO paused",
         "CREATE ROUTE send EVENT added TO active",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let tx = db.transaction().unwrap();
     for id in 1..=10_000 {
         tx.execute("INSERT INTO bulk VALUES ($id)", &params! { "id" => id })
@@ -244,8 +245,7 @@ fn purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_
     let [third, _, purged] = saved.as_slice() else {
         panic!("three saved row events, not {}", saved.len())
     };
-    let place = |event: &Shown| listed_event_id(&[event["commit"].clone(), event["index"].clone()]);
-    let (third, purged) = (place(third), place(purged));
+    let (third, purged) = (shown_event_id(third), shown_event_id(purged));
     let commits = listed(&db, "commit");
     run(&db, "PURGE FROM queued WHERE id = 1");
     assert_eq!(
@@ -305,7 +305,7 @@ fn an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under() {
 fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text() {
     let folder = folder("function-sink");
     let db = open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
         "CREATE TABLE runs (id INT PRIMARY KEY, label TEXT NOT NULL)",
         "CREATE FUNCTION record_run AS 'INSERT INTO runs (id, label) VALUES ($jobs.id, $jobs.label)'",
@@ -316,9 +316,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         // The function's insert breaks NOT NULL for this row.
         "INSERT INTO jobs VALUES (2, NULL)",
         "INSERT INTO jobs VALUES (3, 'c')",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let refused = db.connect_sink("runner", None, |_| Ok(())).err();
     assert!(
         matches!(refused, Some(Error::SinkIsSqlFunction { .. })),
@@ -342,8 +340,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(shown["connected"], Value::Bool(false));
     assert_eq!(shown["waiting"], Value::Int64(2));
     assert_eq!(shown["attempts"], Value::Int64(1));
-    let failed = &row_events(&db)[1];
-    let failed = listed_event_id(&[failed["commit"].clone(), failed["index"].clone()]);
+    let failed = shown_event_id(&row_events(&db)[1]);
     assert_eq!(shown["blocked_on_event"], text(&failed.to_string()));
     assert_eq!(shown["last_failure"], text("function failed"));
     // A refused delivery is tried again in a later cycle, in order, until the function takes it.
@@ -388,7 +385,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
 #[test]
 fn skip_and_attempt_limits_settle_failed_deliveries() {
     let db = open(&folder("sink-skip"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
         "CREATE TABLE runs (id INT PRIMARY KEY, label TEXT NOT NULL)",
         "CREATE FUNCTION record_run AS 'INSERT INTO runs VALUES ($jobs.id, $jobs.label)'",
@@ -397,9 +394,7 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
         "CREATE ROUTE to_out EVENT made TO out",
         "INSERT INTO jobs VALUES (1, NULL)",
         "INSERT INTO jobs VALUES (2, 'good')",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
     let blocked = sink_row(&db, "out");
     let Value::Text(event) = &blocked["blocked_on_event"] else {
@@ -445,7 +440,7 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
 #[test]
 fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
     let db = open(&folder("sink-cascade"));
-    for sql in [
+    db.run_all(&[
         "SET CASCADE_DEPTH_LIMIT 2",
         "CREATE TABLE jobs (id INT PRIMARY KEY, n INT NOT NULL)",
         "CREATE FUNCTION advance AS 'UPDATE jobs SET n = n + 1 WHERE id = $jobs.id'",
@@ -454,9 +449,7 @@ fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
         "CREATE ROUTE to_out EVENT changed TO out",
         "INSERT INTO jobs VALUES (1, 0)",
         "UPDATE jobs SET n = 10 WHERE id = 1",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     assert_eq!(int(&db, "SELECT n FROM jobs"), 12);
     let events = row_events(&db);
@@ -465,8 +458,8 @@ fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
         assert_eq!(whole(event, "cascade_depth"), depth as i64);
     }
     for pair in events.windows(2) {
-        let prior = listed_event_id(&[pair[1]["commit"].clone(), pair[1]["index"].clone()]);
-        assert_eq!(pair[0]["caused_by"], text(&prior.to_string()));
+        let prior = shown_event_id(&pair[1]).to_string();
+        assert_eq!(pair[0]["caused_by"], text(&prior));
     }
     assert_eq!(events[2]["caused_by"], Value::Null);
     let sink = sink_row(&db, "out");
@@ -515,7 +508,7 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
 fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     let folder = folder("sibling-order");
     let db = open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE EVENT TYPE first WHEN INSERT ON t",
         "CREATE EVENT TYPE second WHEN INSERT ON t",
@@ -523,9 +516,7 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
         "CREATE ROUTE z EVENT first TO out",
         "CREATE ROUTE a EVENT second TO out",
         "INSERT INTO t VALUES (1)",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let called = Arc::new(Mutex::new(Vec::new()));
     let into = called.clone();
     let uncertain = db
@@ -594,16 +585,14 @@ fn a_function_sink_decodes_only_the_values_it_reads() {
     let body = letters(1, 9 << 20);
     let folder = folder("function-sink-memory");
     let db = open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)",
         "CREATE TABLE seen (id INT PRIMARY KEY)",
         "CREATE FUNCTION note_id AS 'INSERT INTO seen (id) VALUES ($big.id)'",
         "CREATE EVENT TYPE made WHEN INSERT ON big INCLUDE (body)",
         "CREATE SINK ids FUNCTION note_id",
         "CREATE ROUTE to_ids EVENT made TO ids",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let insert = |db: &Database, id: i64| {
         let values = params! {"id" => id, "body" => body.clone()};
         db.execute("INSERT INTO big VALUES ($id, $body)", &values)
@@ -616,13 +605,11 @@ fn a_function_sink_decodes_only_the_values_it_reads() {
     assert_eq!(rows(&db, "SELECT id FROM seen"), [[Value::Int64(1)]]);
     close(db);
     let db = open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE FUNCTION check_body AS 'UPDATE seen SET id = id WHERE $big.body IS NULL'",
         "CREATE SINK bodies FUNCTION check_body",
         "CREATE ROUTE to_bodies EVENT made TO bodies",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     insert(&db, 2);
     close(db);
     let db = open_limited(&folder, LIMIT);
@@ -659,7 +646,7 @@ fn open_audited(folder: &std::path::Path, code: bool) -> Database {
 fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event() {
     let folder = folder("full-disk-refusals");
     let db = open_audited(&folder, true);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY)",
         "CREATE TABLE other (id INT PRIMARY KEY)",
         "CREATE TABLE audit (id INT PRIMARY KEY)",
@@ -669,9 +656,7 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
         "CREATE EVENT TYPE job_made WHEN INSERT ON jobs",
         "CREATE SINK recorder FUNCTION record",
         "CREATE ROUTE jobs_to_recorder EVENT job_made TO recorder",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     fill_to_limit(&db, &folder);
     run(&db, "INSERT INTO jobs VALUES (1)");
     let saved = saved_events(&db);
@@ -743,7 +728,7 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
 fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
     let folder = folder("answer-kept-on-failure");
     let db = open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE bad_grants (id UUID PRIMARY KEY, issuer INTEGER, subject TEXT, acl_id UUID)",
         "CREATE TABLE secret (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES bad_grants(acl_id))",
         "CREATE EVENT TYPE made WHEN INSERT ON secret",
@@ -752,9 +737,7 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
         "CREATE ROUTE to_first EVENT made TO first",
         "CREATE ROUTE to_second EVENT made TO second",
         "INSERT INTO secret VALUES (1, NULL)",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let first = connect(&db, "first");
     let narrowed = db.connect_sink("second", Some(agent("reader")), |_| Ok(()));
     let narrowed = narrowed.expect("connect code that reads as an agent");
@@ -814,13 +797,6 @@ fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
     drop(code);
     close(Arc::into_inner(db).unwrap());
     assert!(raw::pending_deliveries(&folder).is_empty());
-}
-
-/// The callback sink used by tests of delivery and concurrent changes to its declaration.
-fn declare_out(db: &Database) {
-    run(db, "CREATE TABLE t (id INT PRIMARY KEY)");
-    run(db, "CREATE EVENT TYPE made WHEN INSERT ON t");
-    run(db, "CREATE SINK out TYPE callback");
 }
 
 /// Maintenance run from inside a sink's own code does not report the pass that called the code
@@ -1080,7 +1056,7 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
 #[test]
 fn scoped_sinks_see_a_move_and_purge_from_their_own_contexts() {
     let db = open(&folder("sink-context-move"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE notes (id INT PRIMARY KEY, ctx UUID CONTEXT_ID, body TEXT)",
         "CREATE EVENT TYPE moved WHEN UPDATE ON notes",
         "CREATE EVENT TYPE erased WHEN PURGE ON notes",
@@ -1090,21 +1066,9 @@ fn scoped_sinks_see_a_move_and_purge_from_their_own_contexts() {
         "CREATE ROUTE move_b EVENT moved TO b",
         "CREATE ROUTE purge_a EVENT erased TO a",
         "CREATE ROUTE purge_b EVENT erased TO b",
-    ] {
-        run(&db, sql);
-    }
-    let (a, b) = (
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Mutex::new(Vec::new())),
-    );
-    for (name, id, seen) in [("a", 1, a.clone()), ("b", 2, b.clone())] {
-        let _connection = in_contexts(&db, &[id])
-            .connect_sink(name, None, move |event| {
-                seen.lock().unwrap().push(event.payload.clone());
-                Ok(())
-            })
-            .unwrap();
-    }
+    ]);
+    let a = connect(&in_contexts(&db, &[1]), "a").events;
+    let b = connect(&in_contexts(&db, &[2]), "b").events;
     db.execute(
         "INSERT INTO notes VALUES (1, $ctx, 'private')",
         &params! {"ctx" => context(1)},
@@ -1118,7 +1082,14 @@ fn scoped_sinks_see_a_move_and_purge_from_their_own_contexts() {
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     run(&db, "PURGE FROM notes WHERE id = 1");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
+    let payloads = |kept: &Mutex<Vec<SinkEvent>>| -> Vec<SinkPayload> {
+        kept.lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.payload.clone())
+            .collect()
+    };
+    let (a, b) = (payloads(&a), payloads(&b));
     let [
         SinkPayload::Row {
             operation: RowOperation::Delete,
@@ -1162,7 +1133,7 @@ fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
     let clock = Arc::new(Hooked::default());
     let options = clock_options(clock.clone());
     let db = Arc::new(open_with(&folder, options).expect("open"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE TABLE u (id INT PRIMARY KEY)",
         "CREATE EVENT TYPE made_t WHEN INSERT ON t",
@@ -1173,9 +1144,7 @@ fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
         "CREATE ROUTE to_b EVENT made_u TO b",
         "INSERT INTO t VALUES (1), (2), (3)",
         "INSERT INTO u VALUES (1)",
-    ] {
-        run(&*db, sql);
-    }
+    ]);
     // Each call to `b`'s code records which connection it was, counted from 0.
     let called = Arc::new(Mutex::new(Vec::new()));
     let mut connect_b = {
@@ -1291,13 +1260,11 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
     let sinks = records.keys().filter(|key| key.first() == Some(&14));
     assert_eq!(sinks.count(), 0, "no place or pending delivery is left");
     let db = open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE SINK out TYPE callback",
         "CREATE ROUTE a EVENT made TO out",
         "INSERT INTO t VALUES (3)",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let next = connect(&db, "out");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(
@@ -1850,15 +1817,13 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
     for rows in [1_000, 4_000, 16_000] {
         let folder = folder(&format!("backlog-under-one-limit-{rows}"));
         let db = open(&folder);
-        for sql in [
+        db.run_all(&[
             "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID)",
             "CREATE TABLE t (id INT PRIMARY KEY, c UUID ACL REFERENCES grants(acl_id))",
             "CREATE EVENT TYPE made WHEN INSERT ON t",
             "CREATE SINK out TYPE callback",
             "CREATE ROUTE r_out EVENT made TO out",
-        ] {
-            run(&db, sql);
-        }
+        ]);
         pending_backlog(&db, rows, 1000);
         run(&db, "DROP ROUTE r_out");
         close(db);
@@ -1879,37 +1844,8 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
             );
         }
     }
-    seek_at_disk_limit();
-}
-
-/// Make every grant lookup exceed the remaining quota, so the pass leaves all routes pending.
-/// The principal is shared. The filter would have to make several copies of its name.
-fn pending_backlog(db: &Database, rows: usize, batch: usize) {
-    let other = context(2);
-    for first in (0..rows).step_by(batch) {
-        let values: Vec<_> = (first..first + batch)
-            .map(|id| format!("({id}, '{other}')"))
-            .collect();
-        run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
-    }
-    let room = if rows == 8000 { 256 } else { 24 };
-    let principal = agent(&"x".repeat(room << 19));
-    let code = db
-        .connect_sink("out", Some(principal), |_| {
-            panic!("grant lookup should fail")
-        })
-        .unwrap();
-    db.set_memory_limit(db.memory_used().unwrap() + (room << 20) as u64)
-        .unwrap();
-    db.run_maintenance_cycle().unwrap();
-    code.disconnect();
-    db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
-        .unwrap();
-}
-
-/// A long backlog makes the seek write several parts before commit. At the disk limit,
-/// a refused part must release its pages and make room for the next seek.
-fn seek_at_disk_limit() {
+    // A long backlog makes the seek write several parts before commit. At the disk limit,
+    // a refused part must release its pages and make room for the next seek.
     let folder = folder("many-routes");
     let db = open(&folder);
     run(
@@ -1951,6 +1887,31 @@ fn seek_at_disk_limit() {
     db.seek_sink("out", None).expect("retry after making room");
     close(db);
     assert!(raw::pending_deliveries(&folder).is_empty());
+}
+
+/// Make every grant lookup exceed the remaining quota, so the pass leaves all routes pending.
+/// The principal is shared. The filter would have to make several copies of its name.
+fn pending_backlog(db: &Database, rows: usize, batch: usize) {
+    let other = context(2);
+    for first in (0..rows).step_by(batch) {
+        let values: Vec<_> = (first..first + batch)
+            .map(|id| format!("({id}, '{other}')"))
+            .collect();
+        run(db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+    }
+    let room = if rows == 8000 { 256 } else { 24 };
+    let principal = agent(&"x".repeat(room << 19));
+    let code = db
+        .connect_sink("out", Some(principal), |_| {
+            panic!("grant lookup should fail")
+        })
+        .unwrap();
+    db.set_memory_limit(db.memory_used().unwrap() + (room << 20) as u64)
+        .unwrap();
+    db.run_maintenance_cycle().unwrap();
+    code.disconnect();
+    db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
+        .unwrap();
 }
 
 /// Refuses the first commit once armed, and arms its clock when it hears that refusal.
@@ -2010,7 +1971,7 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
     options.plugin = Some(plugin.clone());
     options.clock = Some(plugin.clock.clone());
     let db = Arc::new(open_with(&folder, options).expect("open"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY)",
         "CREATE TABLE runs (id INT PRIMARY KEY)",
         "CREATE FUNCTION record_run AS 'INSERT INTO runs (id) VALUES ($jobs.id)'",
@@ -2018,9 +1979,7 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
         "CREATE SINK runner FUNCTION record_run",
         "CREATE ROUTE jobs_to_runner EVENT job_made TO runner",
         "INSERT INTO jobs VALUES (1)",
-    ] {
-        run(&*db, sql);
-    }
+    ]);
     let (handle, replaced) = (Arc::downgrade(&db), Arc::new(Mutex::new(None)));
     let into = replaced.clone();
     *plugin.clock.action.lock().unwrap() = Some(Box::new(move || {

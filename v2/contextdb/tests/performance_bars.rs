@@ -51,7 +51,9 @@ fn imports_and_one_row_commits_keep_their_counted_write_bounds() {
     consumer(&db);
     let (mut work, mut imported, mut level) = (Vec::new(), None, Vec::new());
     // consumer_schema.sql: 87 tables, 9 passage indexes, 512-byte text and VECTOR(768); bounds count 4 KiB units written, including repeats.
-    // Refill grows a compacted file: 1,829 with the 0.05/0.02 defaults on bbfc7f0ec. Lowest-address recovery bookkeeping lets small stores shrink after deletes. Refill rose from 1,830 to 1,835 writes (+3 beside writes, +2 row writes, metadata still 7). The old ceiling had 1 write of slack, so the ceiling rises by 4.
+    // Refill grows a compacted file, so its ceiling is above the import's: 1,835 writes under the
+    // 0.05/0.02 defaults. Lowest-address recovery bookkeeping lets small stores shrink after
+    // deletes.
     // Each statement form runs once before the first measure, so the capped statement record gains no line later.
     support::run(
         &db,
@@ -68,11 +70,10 @@ fn imports_and_one_row_commits_keep_their_counted_write_bounds() {
     // compare like for like.
     let asked = 2;
     find(asked);
-    // With each sealed row's slot record kept in the vector part, a one-row commit writes 29
-    // pages, one more than before. The pending record carries the row's 776-byte slot,
-    // where it held only the key: 31 pages since the Find merge 0acee6147.
-    // A commit saves its own event after the newest saved one: 32 pages, the one more the page
-    // of the newest saved events (measured: 31 when no event is saved).
+    // A one-row commit writes 32 pages. Each sealed row's slot record is kept in the vector part,
+    // and the pending record carries the row's 776-byte slot. The commit saves its own event
+    // after the newest saved one, which adds the page of the newest saved events (31 pages when
+    // no event is saved).
     for (first, rows, pages) in [(1, 1000, 1815), (1001, 1, 32), (1002, 1000, 1835)] {
         if first == 1002 {
             support::run(

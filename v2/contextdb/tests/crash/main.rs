@@ -1052,7 +1052,7 @@ fn children(committed: bool) -> Vec<(i64, i64, String)> {
 fn store_with_children(name: &str) -> PathBuf {
     let folder = support::folder(name);
     let db = support::open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
         "CREATE TABLE children (id INTEGER PRIMARY KEY, \
          parent_id INTEGER NOT NULL REFERENCES parents(id), body TEXT NOT NULL)",
@@ -1060,9 +1060,7 @@ fn store_with_children(name: &str) -> PathBuf {
         "CREATE INDEX children_body ON children (body)",
         "ALTER TABLE children SET MAINTAIN COUNT (parent_id)",
         "INSERT INTO parents (id) VALUES (1), (2)",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let tx = db.transaction().expect("begin");
     for child in children(false) {
         insert_child(&tx, child).expect("insert a child");
@@ -1692,7 +1690,7 @@ fn at(seconds: u64) -> DatabaseOpenOptions {
 fn store_with_sql_sinks(name: &str) -> PathBuf {
     let folder = support::folder(name);
     let db = support::open_with(&folder, at(MADE_AT)).expect("open");
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE TABLE marks (id INT PRIMARY KEY, n INT)",
         "CREATE TABLE counter (id INT PRIMARY KEY, n INT)",
@@ -1719,9 +1717,7 @@ fn store_with_sql_sinks(name: &str) -> PathBuf {
         "CREATE SINK watch TYPE callback",
         "CREATE ROUTE watched EVENT marked TO watch",
         "CREATE ROUTE counted_out EVENT counted TO watch",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     for id in ROWS {
         support::run(&db, &format!("INSERT INTO t VALUES ({id})"));
     }
@@ -1755,11 +1751,8 @@ struct ShownSink {
 /// What `SHOW SINKS` says of sink `sink`. A next event that is not an event id fails the test.
 fn shown_sink(db: &Database, sink: &str) -> ShownSink {
     let row = support::sink_row(db, sink);
-    let Value::Int64(waiting) = row["waiting"] else {
-        panic!("expected a waiting count")
-    };
-    let next = &row["next_event"];
-    let next = match next {
+    let waiting = support::whole(&row, "waiting");
+    let next = match &row["next_event"] {
         Value::Null => None,
         Value::Text(next) => Some(next.parse().expect("SHOW SINKS names an event id")),
         other => panic!("SHOW SINKS names {sink}'s next event: {other:?}"),
@@ -1795,13 +1788,6 @@ impl SqlSinks {
 }
 
 /// The events the rows of `t` saved, in the order they were inserted.
-fn row_events(db: &Database) -> Vec<contextdb::event::EventId> {
-    let shown = support::rows(db, "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000");
-    let mut saved = support::listed_event_ids(&shown);
-    saved.sort();
-    saved
-}
-
 #[test]
 fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
     if let Some(role) = support::role() {
@@ -1821,7 +1807,7 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
             let db = support::open_with(folder, at(RUN_AT)).expect("open");
             db.verify().expect("sound as the kill left it");
             let found = SqlSinks::read(&db);
-            let events = row_events(&db);
+            let events = support::insert_events(&db);
             support::close(db);
             // Routes `a` then `z` of each row in turn, each increment saved with its bookmark:
             // the marks are a run of twos, at most one one, then zeros.
@@ -1924,16 +1910,14 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
 fn store_with_wide_sink(name: &str) -> PathBuf {
     let folder = support::folder(name);
     let db = support::open_with(&folder, at(MADE_AT)).expect("open");
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE TABLE wide (id INT PRIMARY KEY, tag INT, body TEXT)",
         "CREATE FUNCTION spread AS 'UPDATE wide SET tag = tag + $t.id'",
         "CREATE SINK spreads FUNCTION spread",
         "CREATE EVENT TYPE added WHEN INSERT ON t",
         "CREATE ROUTE wide_out EVENT added TO spreads",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let tx = db.transaction().unwrap();
     for id in 0..WIDE.0 {
         let row = params! { "id" => id, "body" => support::letters(id, WIDE.1) };

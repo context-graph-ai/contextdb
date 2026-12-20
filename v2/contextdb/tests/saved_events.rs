@@ -6,6 +6,7 @@ mod support;
 
 use contextdb::serde_json::json;
 use contextdb::{Error, Value};
+use support::Run;
 
 /// Every event the store's commits saved, newest first.
 const SAVED: &str = "SHOW EVENTS LIMIT 100000";
@@ -34,14 +35,12 @@ fn store_with_saved_events(name: &str) -> std::path::PathBuf {
 fn store_with_a_sliced_row_event(name: &str) -> std::path::PathBuf {
     let folder = support::folder(name);
     let db = support::open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE wide (id TEXT PRIMARY KEY, note TEXT)",
         "CREATE EVENT TYPE made WHEN INSERT ON wide",
         "CREATE SINK out TYPE callback",
         "CREATE ROUTE r EVENT made TO out",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let letter = |at: u32| char::from(b'a' + (at.wrapping_mul(2_654_435_761) >> 24) as u8 % 26);
     let note: String = (0..4096).map(letter).collect();
     let insert = "INSERT INTO wide VALUES ('sliced-row', $note)";

@@ -1744,14 +1744,12 @@ fn thirteen_alternatives_beside_a_key_name_one_row_for_every_rule() {
 /// under Context 2, and a vector row the same way. A reader of Context 1 may not see them.
 fn hidden_far_node() -> Database {
     let db = support::open(&support::folder("visibility-hidden-far-node"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE edges (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, \
          edge_type TEXT NOT NULL, context_id UUID CONTEXT_ID)",
         "CREATE TABLE things (id UUID PRIMARY KEY, label TEXT, context_id UUID CONTEXT_ID)",
         "CREATE TABLE vecs (id INTEGER PRIMARY KEY, v VECTOR(2), context_id UUID CONTEXT_ID)",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let (near, far) = (Uuid::from_u128(1), Uuid::from_u128(2));
     for (id, label, of) in [(near, "near", 1), (far, "far", 2)] {
         let values = params! { "id" => id, "label" => label, "context" => context(of) };

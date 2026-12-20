@@ -543,7 +543,7 @@ fn contexts_case(rows: usize, contexts: usize, folder: &Path) -> Fallible<()> {
 
 /// `measure bound <rows> <store>`: on the store `measure sightings <rows>` built, in one read
 /// session under the reader's limit, the fixture's hundred questions with `LIMIT 8` and a bound
-/// on the distance at 0.5, under AUTO and under INDEXED (design section 6, review 13 R7). First,
+/// on the distance at 0.5, under AUTO and under INDEXED. First,
 /// untimed, each is asked under EXACT with no bound: that gives its rows inside the bound and
 /// the premise that 0.5 parts the two kinds (a stored subject's nearest row inside it, a never
 /// stored one's outside); the run stops if the premise fails. Then each question is asked with

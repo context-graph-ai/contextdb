@@ -403,14 +403,14 @@ fn nearer(q: &[f32], n: i64) -> Vec<f32> {
     q.iter().zip(moved).map(|(q, m)| q + 0.001 * m).collect()
 }
 
-/// A find's units: rows read and distances evaluated (section 6, F4, as today).
+/// A find's units: rows read and distances evaluated.
 fn work(found: &QueryResult) -> u64 {
     found.rows_examined() + found.distance_evaluations()
 }
 
 /// Five rows nearer the question than any of 2,000 under a second partition: named in either
 /// order the two give the same rows for the same work, and a find of the first counts the same
-/// whatever the second holds (section 6, F2).
+/// whatever the second holds.
 #[test]
 fn two_partitions_give_the_same_rows_and_work_in_either_order() {
     let db = support::open(&support::folder("either-order"));
@@ -581,7 +581,7 @@ fn writes_after_a_ivf_are_found_at_once() {
 /// An index damaged after a find has begun costs that find only the work already spent: AUTO
 /// then answers what EXACT answers within EXACT's work plus what was spent, a read session
 /// limited to that recovers, INDEXED over a damaged partition is refused by name while the sound
-/// one answers, and maintenance rebuilds it (section 6, the guard's damaged-index cases).
+/// one answers, and maintenance rebuilds it.
 #[test]
 fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
     {
@@ -626,7 +626,7 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
         support::run(&db, "UPDATE docs SET tag = 1 WHERE id > 128");
         // The rows read before the second binary block fails: the five pending at distance 0,
         // then at most k = 5 of the first group's kept slots, best first, the walk asking for no
-        // more after a group (e9815ada5).
+        // more after a group.
         let (query, read_before_damage, work_before_damage) = (32..=96)
             .find_map(|n| {
                 let q = support::ringed(n, ROWS, WIDE);
@@ -703,14 +703,13 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
     }
 }
 
-/// The filter cases of the route that gathered passing keys, as one table against section 6's
-/// F3. `tag` has an index, so each filter of the table is countable: AUTO and EXACT take the
-/// direct route or the walk by counted cost, and INDEXED the walk at every size. Each is
-/// answered, and whole where few rows pass; under AUTO and EXACT the rows read to test a filter
-/// whose path reaches `m` entries are fewer than 3m; and one find ranks each centre once and
-/// estimates each code and screens each slot at most once (F2). INDEXED with a filter no index or
-/// key gives is refused when planned, having read nothing; a declared SEARCH_MODE INDEXED is the
-/// written one.
+/// The filter cases of a search narrowed by a row filter, as one table. `tag` has an index, so each
+/// filter of the table is countable: AUTO and EXACT take the direct route or the walk by counted
+/// cost, and INDEXED the walk at every size. Each is answered, and whole where few rows pass; under
+/// AUTO and EXACT the rows read to test a filter whose path reaches `m` entries are fewer than 3m;
+/// and one find ranks each centre once and estimates each code and screens each slot at most once.
+/// INDEXED with a filter no index or key gives is refused when planned, having read nothing; a
+/// declared SEARCH_MODE INDEXED is the written one.
 #[test]
 fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
     let (_, db) = support::built("filter-routes", DIMENSION, GROUPED, 2000);
@@ -774,7 +773,7 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
                 found
             };
             let (evaluations, read) = (found.distance_evaluations(), found.rows_examined());
-            // Nothing done twice (F2): each centre, code and slot once, the mean once, and an
+            // Nothing done twice: each centre, code and slot once, the mean once, and an
             // exact distance only for a row read.
             let most = groups as u64 + 1 + 2 * 2000 + read;
             assert!(
@@ -829,7 +828,7 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
     }
     // Rows written since the last cycle, passing the filter beside grouped ones: AUTO and EXACT
     // give one answer. Below its INDEXING_THRESHOLD AUTO is EXACT (README:1019-1021), and AUTO
-    // never does more work than EXACT (root intent:879-880).
+    // never does more work than EXACT.
     support::run(&db, "UPDATE docs SET tag = 8 WHERE tag = 7 AND id > 1000");
     support::load_docs(&db, 2001..=2002, "a", gathered);
     support::run(&db, "UPDATE docs SET tag = 7 WHERE id > 2000");
@@ -848,7 +847,7 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
     let found = support::answer(&db, tie, &query);
     assert_eq!(found.rows(), [[Value::Int64(3003)]]);
     // A filter the index on `tag` serves in part, beside a condition no index gives, is served:
-    // every mode answers its three rows whole, INDEXED through the walk (F3, "served").
+    // every mode answers its three rows whole, INDEXED through the walk.
     let partly = "tag = 7 AND id + 0 <= 150";
     let three = tagged(150);
     for mode in MODES {
@@ -968,7 +967,7 @@ fn growing_one_context_leaves_anothers_filtered_find_unchanged() {
     assert!(ok, "refused when planned, nothing read:\n{plan}");
 }
 
-/// Asserts the refusal of an INDEXED search whose filter no index or key gives (section 6, F3):
+/// Asserts the refusal of an INDEXED search whose filter no index or key gives:
 /// its own kind, which no maintenance cycle cures, naming the schema's cure and the other modes.
 fn assert_filter_refused(outcome: contextdb::Result<QueryResult>, what: &str) {
     match outcome {
@@ -981,7 +980,7 @@ fn assert_filter_refused(outcome: contextdb::Result<QueryResult>, what: &str) {
     }
 }
 
-/// A pending vector carries its one-byte form (section 6, F1): a find over 5,000 vectors written
+/// A pending vector carries its one-byte form: a find over 5,000 vectors written
 /// and not yet sealed reads no more rows than the same find after sealing, plus the rows asked
 /// for; and a committed row is the first answer for its own vector as soon as its commit
 /// returns, through the writer and through a read session beside it.
@@ -1501,10 +1500,10 @@ fn a_nan_distance_bound_changes_no_row() {
     }
 }
 
-/// A search INDEXED over three rows of a key range, ten asked for, is answered whole however
-/// few, and under a bound that cuts nothing in the same order for the same work (section 6, F2:
-/// a bound that has dropped nothing changes nothing); a bound that cuts a row from
-/// those three answers the rows within it, which are the exact scan's.
+/// A search INDEXED over three rows of a key range, ten asked for, is answered whole however few,
+/// and under a bound that cuts nothing in the same order for the same work (a bound that has
+/// dropped nothing changes nothing); a bound that cuts a row from those three answers the rows
+/// within it, which are the exact scan's.
 #[test]
 fn a_bound_that_cuts_nothing_answers_as_without_it_and_one_that_cuts_answers_within_it() {
     let (_, db) = support::built("bound-refusal", DIMENSION, GROUPED, 2000);
@@ -1674,8 +1673,7 @@ fn a_bound_written_with_the_distance_on_the_right_is_the_same_bound() {
 /// A search short of `k` under a bound, in either mode, answers as the exact scan does and
 /// compares each vector at most twice; once the bound has cut, it stands for the last row while
 /// the answer is short, so INDEXED ends short of the last group, in fewer units than without the
-/// bound. The default mode's route may change during the find, so only its answer is asserted
-/// (section 6, F2).
+/// bound. The default mode's route may change during the find, so only its answer is asserted.
 #[test]
 fn a_search_short_under_a_bound_compares_less_than_without_it() {
     let (_, db) = support::built("bound-short", DIMENSION, GROUPED, 2000);

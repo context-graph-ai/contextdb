@@ -5,43 +5,6 @@ use std::sync::{Arc, Mutex};
 use support::workev;
 use support::*;
 use workev::open_with;
-fn start_timer(
-    folder: &std::path::Path,
-    options: DatabaseOpenOptions,
-    kind: usize,
-    ddl: &str,
-) -> contextdb::Database {
-    let db = open_with(folder, options).unwrap();
-    run(&db, "CREATE TABLE ticks (id INT PRIMARY KEY, calls INT)");
-    run(&db, "INSERT INTO ticks VALUES (1, 0)");
-    run(&db, "CREATE TABLE unrelated (id INT PRIMARY KEY)");
-    run(&db, "CREATE EVENT TYPE tick WHEN UPDATE ON ticks");
-    run(&db, "CREATE SINK audit TYPE callback");
-    run(&db, "CREATE ROUTE ticks_to_audit EVENT tick TO audit");
-    let narrow = |db: &contextdb::Database| match kind % 3 {
-        0 => in_contexts(db, &[]),
-        1 => with_labels(db, &[]),
-        _ => named(db, agent("a")),
-    };
-    let narrowed = narrow(&db);
-    let denied = refusal(&narrowed, ddl);
-    assert!(matches!(denied, Error::AdminRequired { .. }));
-    drop(narrowed);
-    run(&db, ddl);
-    // The status lists the schedule, and says its code runs it.
-    let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
-    let listed = &status["schedules"][0];
-    assert_eq!(listed["name"], "timer");
-    assert_eq!(listed["state"], "running");
-    db.run_maintenance_cycle().unwrap();
-    assert_eq!(
-        int(&db, "SELECT calls FROM ticks"),
-        0,
-        "CREATE SCHEDULE fires nothing"
-    );
-    db
-}
-
 #[test]
 fn a_schedule_runs_its_callback_on_any_handle() {
     for (kind, (policy, within, missed)) in [
@@ -82,7 +45,34 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             _ => format!(" MISSED_TICK_POLICY '{policy}'{within}"),
         };
         let ddl = format!("CREATE SCHEDULE timer EVERY '10 seconds' TX (advance){suffix}");
-        let db = start_timer(&folder, options(), kind, &ddl);
+        let db = open_with(&folder, options()).unwrap();
+        run(&db, "CREATE TABLE ticks (id INT PRIMARY KEY, calls INT)");
+        run(&db, "INSERT INTO ticks VALUES (1, 0)");
+        run(&db, "CREATE TABLE unrelated (id INT PRIMARY KEY)");
+        run(&db, "CREATE EVENT TYPE tick WHEN UPDATE ON ticks");
+        run(&db, "CREATE SINK audit TYPE callback");
+        run(&db, "CREATE ROUTE ticks_to_audit EVENT tick TO audit");
+        let narrow = |db: &contextdb::Database| match kind % 3 {
+            0 => in_contexts(db, &[]),
+            1 => with_labels(db, &[]),
+            _ => named(db, agent("a")),
+        };
+        let narrowed = narrow(&db);
+        let denied = refusal(&narrowed, &ddl);
+        assert!(matches!(denied, Error::AdminRequired { .. }));
+        drop(narrowed);
+        run(&db, &ddl);
+        // The status lists the schedule, and says its code runs it.
+        let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
+        let listed = &status["schedules"][0];
+        assert_eq!(listed["name"], "timer");
+        assert_eq!(listed["state"], "running");
+        db.run_maintenance_cycle().unwrap();
+        assert_eq!(
+            int(&db, "SELECT calls FROM ticks"),
+            0,
+            "CREATE SCHEDULE fires nothing"
+        );
         now.store(109, SeqCst);
         if policy == "drop-other" {
             run(&db, "CREATE ROUTE timer EVENT tick TO audit");
@@ -145,52 +135,45 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         now.store(160, SeqCst);
         close(db);
         if policy.is_empty() {
-            check_without_code(&folder, unnamed, options);
+            // Reopened at a due tick without the schedule's code: the open is refused by name.
+            let refused = open_with(&folder, unnamed()).map(drop);
+            assert!(
+                matches!(&refused, Err(Error::CallbackMissing { code, .. }) if code == "advance"),
+                "{refused:?}"
+            );
+            // Opened without code, as a tool that does not own the store's code opens it, the
+            // schedule is paused and said to be: a cycle the caller runs leaves its due tick
+            // pending, and the next open that has the code runs it.
+            let calls = int(&open_reader(&folder, None), "SELECT calls FROM ticks");
+            let bare = || {
+                let mut options = unnamed();
+                options.without_code();
+                options
+            };
+            let db = open_with(&folder, bare()).unwrap();
+            let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
+            assert_eq!(status["schedules"][0]["state"], "waiting_for_code");
+            db.run_maintenance_cycle().unwrap();
+            assert_eq!(int(&db, "SELECT calls FROM ticks"), calls, "paused");
+            close(db);
+            let db = open_with(&folder, options()).unwrap();
+            db.run_maintenance_cycle().unwrap();
+            assert_eq!(
+                int(&db, "SELECT calls FROM ticks"),
+                calls + 1,
+                "the tick the paused open left pending runs once the code is there"
+            );
+            close(db);
+            // Without code, DROP SCHEDULE drops it: then an open without its code is no longer
+            // refused.
+            let db = open_with(&folder, bare()).unwrap();
+            run(&db, "DROP SCHEDULE timer");
+            close(db);
+            close(open_with(&folder, unnamed()).expect("no schedule is left to need code"));
         }
     }
 }
 
-fn check_without_code(
-    folder: &std::path::Path,
-    unnamed: impl Fn() -> DatabaseOpenOptions,
-    options: impl Fn() -> DatabaseOpenOptions,
-) {
-    // Reopened at a due tick without the schedule's code: the open is refused by name.
-    let refused = open_with(folder, unnamed()).map(drop);
-    assert!(
-        matches!(&refused, Err(Error::CallbackMissing { code, .. }) if code == "advance"),
-        "{refused:?}"
-    );
-    // Opened without code, as a tool that does not own the store's code opens it, the
-    // schedule is paused and said to be: a cycle the caller runs leaves its due tick
-    // pending, and the next open that has the code runs it.
-    let calls = int(&open_reader(folder, None), "SELECT calls FROM ticks");
-    let bare = || {
-        let mut options = unnamed();
-        options.without_code();
-        options
-    };
-    let db = open_with(folder, bare()).unwrap();
-    let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
-    assert_eq!(status["schedules"][0]["state"], "waiting_for_code");
-    db.run_maintenance_cycle().unwrap();
-    assert_eq!(int(&db, "SELECT calls FROM ticks"), calls, "paused");
-    close(db);
-    let db = open_with(folder, options()).unwrap();
-    db.run_maintenance_cycle().unwrap();
-    assert_eq!(
-        int(&db, "SELECT calls FROM ticks"),
-        calls + 1,
-        "the tick the paused open left pending runs once the code is there"
-    );
-    close(db);
-    // Without code, DROP SCHEDULE drops it: then an open without its code is no longer
-    // refused.
-    let db = open_with(folder, bare()).unwrap();
-    run(&db, "DROP SCHEDULE timer");
-    close(db);
-    close(open_with(folder, unnamed()).expect("no schedule is left to need code"));
-}
 #[test]
 fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {
     let mut options = DatabaseOpenOptions::default();
@@ -224,7 +207,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     // Opened without code: an event schedule needs none, and still runs.
     options.without_code();
     let db = open_with(&folder, options).unwrap();
-    for sql in [
+    db.run_all(&[
         "CREATE SCHEDULE beat EVERY 60 SECONDS",
         "CREATE EVENT TYPE beat_due WHEN SCHEDULE beat",
         "CREATE EVENT TYPE also_due WHEN SCHEDULE beat",
@@ -236,9 +219,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         "CREATE FUNCTION count_beat AS 'UPDATE beats SET n = n + 1'",
         "CREATE SINK counter FUNCTION count_beat",
         "CREATE ROUTE beat_to_counter EVENT beat_due TO counter",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     // The type, subject, principal and body of each saved tick.
     let ticks = |db: &contextdb::Database| {
         let saved = rows(db, "SHOW EVENTS WHERE type = 'schedule.due'");
@@ -364,14 +345,12 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     }
     // Either interval form serves both kinds; a schedule that saves ticks runs in whole seconds.
     let declared = now.load(SeqCst);
-    for sql in [
+    db.run_all(&[
         "CREATE SCHEDULE quoted_beat EVERY '2 minutes'",
         "CREATE EVENT TYPE quoted_due WHEN SCHEDULE quoted_beat",
         "CREATE ROUTE quoted_to_pulse EVENT quoted_due TO pulse",
         "CREATE SCHEDULE counted_tx EVERY 30 SECONDS TX (advance)",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     // Each runs at its own deadline: the counted TX interval calls its code at 30 seconds, and
     // the quoted interval saves its tick at two minutes.
     let quoted = |db: &contextdb::Database| {

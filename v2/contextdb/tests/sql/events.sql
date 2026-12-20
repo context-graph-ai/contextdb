@@ -222,17 +222,22 @@ CREATE SINK invalid_attempts MAX_ATTEMPTS 0;
 error: ParseError
 
 CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 MAX_ATTEMPTS 3;
+# A text past EVENT_INLINE_LIMIT, a NOT IN EVENTS column and a vector are named as omitted;
+# under the default limit of 1,024 bytes a short text stays in the event.
 INSERT INTO notes VALUES (1, 'a long body', 'a token', [1.0, 2.0]);
-SHOW EVENTS WHERE type = 'row.insert' LIMIT 1;
+SET EVENT_INLINE_LIMIT 1024;
+INSERT INTO notes VALUES (3, 'ok', NULL, NULL);
+SHOW EVENTS WHERE type = 'row.insert' LIMIT 2;
 ----
-commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 2, compared 0)
+commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 6, compared 0)
+* | 0 | * | row.insert | notes | host | NULL | 0 | {"omitted_columns":["token","embedding"],"row":{"body":"ok","id":3}}
 * | 0 | * | row.insert | notes | host | NULL | 0 | {"omitted_columns":["body","token","embedding"],"row":{"id":1}}
 
 SHOW SINKS;
 ----
 name | type | connected | next_event | waiting | last_delivered_at | attempts | last_failure | missed_before | blocked_on_event | waiting_bytes | max_waiting_bytes | max_attempts | overflow_policy | missed_deliveries  (read 0, compared 0)
 audit | callback | false | NULL | 0 | NULL | 0 | NULL | NULL | NULL | 0 | NULL | NULL | drop-oldest | 0
-hook | callback | false | * | 0 | NULL | 0 | NULL | * | NULL | 0 | 1 | 3 | drop-oldest | 1
+hook | callback | false | * | 0 | NULL | 0 | NULL | * | NULL | 0 | 1 | 3 | drop-oldest | 2
 
 CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 OVERFLOW_POLICY 'refuse-writes';
 INSERT INTO notes VALUES (2, 'short', NULL, NULL);
@@ -243,12 +248,18 @@ ALTER SINK hook SKIP EVENT '1.0' ROUTE added_to_audit;
 ----
 error: SinkDeliveryNotOwed
 
-# PURGE still commits and the notice carries the key alone.
+# PURGE still commits, the purge event carries the key alone, and the purged row's insert
+# event is gone while another row's stays.
 PURGE FROM notes WHERE id = 1;
 SHOW EVENTS WHERE type = 'row.purge' LIMIT 1;
 ----
 commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 2, compared 0)
 * | 0 | * | row.purge | notes | host | NULL | 0 | {"key":{"id":1}}
+
+SHOW EVENTS WHERE type = 'row.insert';
+----
+commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 113, compared 0)
+* | 0 | * | row.insert | notes | host | NULL | 0 | {"omitted_columns":["token","embedding"],"row":{"body":"ok","id":3}}
 
 SHOW STORE_ID;
 ----

@@ -773,7 +773,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT) \
              HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
         );
-        // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once (design 4, S4).
+        // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once.
         support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
         let tx = db.transaction().expect("begin");
         for id in 1..=notes {
@@ -786,7 +786,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         support::run(&db, &format!("DELETE FROM notes WHERE id <= {}", notes / 2));
         support::close(db);
         // What a fresh open uses, and 32 KiB of room over it: less than the step's allowance of
-        // 256 pages, the pages it may read and write (S3), which it reserves before reading one.
+        // 256 pages, the pages it may read and write, which it reserves before reading one.
         let db = opened(MemoryLimit::Default);
         let limit = support::used(&db) + 32 * 1024;
         support::close(db);
@@ -810,7 +810,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
             "a refused step read no page and changed no commit or file"
         );
         support::close(db);
-        // With the memory the pass goes on a step a cycle, and a step moves a page (S3, S4).
+        // With the memory the pass goes on a step a cycle, and a step moves a page.
         let db = opened(MemoryLimit::Default);
         let moved = (0..16).any(|_| {
             let report = db.run_maintenance_cycle().expect("a cycle with memory");

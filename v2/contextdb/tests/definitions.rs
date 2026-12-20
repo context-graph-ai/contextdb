@@ -282,8 +282,9 @@ fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
     let heard = Arc::new(Heard::default());
     let mut options = DatabaseOpenOptions::default();
     options.plugin = Some(heard.clone());
-    options.definition("base.sql", WALKTHROUGH_BASE);
-    options.definition("camera.sql", WALKTHROUGH_CAMERA);
+    for (name, text) in &CAMERA_FILES[..2] {
+        options.definition(name, text);
+    }
     let db = open_with(&path, options).unwrap();
     let ddl: Vec<String> = heard
         .0
@@ -403,7 +404,7 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
 fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
     let path = folder("definitions-plug-in-index");
     let vectors = "CREATE TABLE notes (id INTEGER PRIMARY KEY, ctx INTEGER NOT NULL, v VECTOR(2) PARTITION_KEY (ctx));";
-    let files = [("base.sql", WALKTHROUGH_BASE), ("notes.sql", vectors)];
+    let files = [CAMERA_FILES[0], ("notes.sql", vectors)];
     close(defined(&path, &files).unwrap());
     let mut options = DatabaseOpenOptions::default();
     options.plugin = Some(Arc::new(Heard::default()));
@@ -458,7 +459,7 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     // Accepted, the new store is counted once it is `data`, and the count is marked as made.
     let mut fresh = DatabaseOpenOptions::default();
     fresh.create = Create::Fresh;
-    fresh.definition("base.sql", WALKTHROUGH_BASE);
+    fresh.definition(CAMERA_FILES[0].0, CAMERA_FILES[0].1);
     let db = open_with(&path, fresh).unwrap();
     let page = told(&path);
     assert_eq!(&page[..8], b"counted1");

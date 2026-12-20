@@ -5,8 +5,9 @@ mod support;
 
 use contextdb::{Error, Value, params};
 
-use support::with_labels;
-use support::{GRANTS, acl, agent, context, context_set, grant, ids, in_contexts, named};
+use support::{
+    GRANTS, Run, acl, agent, context, context_set, grant, ids, in_contexts, named, with_labels,
+};
 
 #[test]
 fn a_search_returns_the_nearest_rows_the_handle_may_see_and_no_hidden_row() {
@@ -136,15 +137,13 @@ fn a_search_returns_the_nearest_rows_the_handle_may_see_and_no_hidden_row() {
 #[test]
 fn a_ranked_search_treats_a_hidden_row_joined_by_a_unique_column_as_unmatched() {
     let db = support::open(&support::folder("visibility-rank-unique"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE results (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID, \
          task_id INTEGER UNIQUE, weight REAL)",
         "CREATE TABLE tasks (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN results ON \
          task_id, FORMULA '{vector_score} * coalesce({weight}, 1.0)', SORT_KEY s))",
         "INSERT INTO tasks (id, v) VALUES (1, [1.0, 0.0]), (2, [1.0, 1.0])",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     for (id, task, context_number, weight) in [(10_i64, 1_i64, 2, 0.1_f64), (11, 2, 1, 1.0)] {
         let values =
             params! {"id" => id, "task" => task, "c" => context(context_number), "w" => weight};

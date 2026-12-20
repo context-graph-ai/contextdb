@@ -6,6 +6,7 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use contextdb::{Database, Uuid, params};
+use support::Run;
 
 /// A store with the usual table `t` and its index on `tag`, forty rows.
 fn store(name: &str) -> (PathBuf, Database) {
@@ -58,7 +59,7 @@ fn a_search_is_explained_with_its_mode_and_partition_key() {
     );
     // A filter on a column no index leads with is said to take no path, and the statement that
     // would make it countable for each partition: an index with the partition's column first
-    // (section 6, the recovery line). An index on `tag` alone serves the filter but crosses the
+    // An index on `tag` alone serves the filter but crosses the
     // partitions, so the find walks, prints no cost and the line still names that index (the
     // subquery case below asserts it).
     let by_tag = "SELECT id FROM docs WHERE tag = 3 ORDER BY v <=> [1.0, 0.0, 0.0] LIMIT 3";
@@ -180,15 +181,13 @@ fn explaining_a_write_also_says_the_path_of_the_select_inside_it() {
         assert_says(&db, &write, &["index: __pk_id }", "index: owners_t }"]);
     }
     // Context Graph's receipt read: UUID equality, a residual flag, then the ordinal order.
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE event_search_generations (id UUID PRIMARY KEY)",
         "CREATE TABLE event_search_passages (id UUID PRIMARY KEY, generation_id UUID NOT NULL REFERENCES event_search_generations(id), passage_ordinal INTEGER NOT NULL, content_sha256 TEXT NOT NULL, is_current BOOLEAN NOT NULL)",
         "CREATE INDEX event_search_passages_generation_ordinal_idx ON event_search_passages (generation_id, passage_ordinal)",
         "INSERT INTO event_search_generations VALUES ('00000000-0000-0000-0000-000000000001'), ('00000000-0000-0000-0000-000000000002')",
         "INSERT INTO event_search_passages VALUES ('00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000001', 20, 'active-20', true), ('00000000-0000-0000-0000-000000000004', '00000000-0000-0000-0000-000000000001', 10, 'active-10', true), ('00000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000001', 30, 'retired', false), ('00000000-0000-0000-0000-000000000006', '00000000-0000-0000-0000-000000000002', 5, 'other', true)",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let sql = "SELECT passage_ordinal, content_sha256 FROM event_search_passages WHERE generation_id = $generation_id AND is_current = $current ORDER BY generation_id ASC, passage_ordinal ASC";
     let bound = params! { "generation_id" => Uuid::from_u128(1), "current" => true };
     let rows = db.execute(sql, &bound).unwrap();
@@ -203,13 +202,11 @@ fn explaining_a_write_also_says_the_path_of_the_select_inside_it() {
     );
     assert!(!format!("{:?}", plan.rows()).contains("Sort"));
     // A graph step is explained by the index its run reads: here the one its edge type leads.
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE links (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL)",
         "CREATE INDEX links_type ON links (edge_type, source_id)",
         "INSERT INTO links VALUES (1, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'A'), (2, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000003', 'A'), (3, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000004', 'B')",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let one = "WHERE a.id = '00000000-0000-0000-0000-000000000001' COLUMNS (b.id AS b_id)";
     let step = |arrow| format!("SELECT b_id FROM GRAPH_TABLE(links MATCH (a){arrow}(b) {one})");
     let out = step("-[:B]->");

@@ -23,14 +23,24 @@ This is the first version of contextdb 2. What it has:
   search can be ranked by a formula the column declares (`USE RANK`);
 - `EXPLAIN` of any `SELECT`, `INSERT`, `UPDATE` or `DELETE`, which says how it would be answered;
 - transactions, whose conflicts are decided when they commit;
+- the older versions of a row, kept unless a table declares `HISTORY CURRENT ONLY` and read
+  with `row_versions`, and `PURGE`, which erases rows and what they left behind;
+- triggers that write inside the firing transaction, through host code or a SQL function;
+  functions, one statement kept under a name;
+- a saved event log: each commit saves the row changes its routes select, and sinks receive
+  them after the commit through host code or a SQL function, each from its own place in the
+  log; schedules that run host code or save a tick on a timer;
+- definitions: declarations given as SQL text, applied when the store is opened;
 - one process writing a store while any number of other processes read it;
 - a memory limit that holds.
 
 What it does not have yet: sync between machines, recursive queries, and the SQL named under
 Statements as refused; each of those is refused and changes nothing. Some clauses are accepted,
-kept and printed back by `.schema`, and nothing acts on them yet: `HISTORY`, `SYNC`,
-`SYNC CONFLICT`, `DELIVERY MANIFEST` and `EDGE DISCARD`. Declared `RETAIN` removes due rows
-during maintenance; see [Retention and checking a store](#retention-and-checking-a-store).
+kept and printed back by `.schema`, and nothing acts on them yet beyond a check of the
+declaration: `SYNC`, `SYNC CONFLICT`, `DELIVERY MANIFEST` and `EDGE DISCARD`. Declared `RETAIN`
+removes due rows during maintenance; see
+[Retention and checking a store](#retention-and-checking-a-store), which also says what
+`HISTORY` keeps.
 <!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives -->
 `table_meta` reports `RETAIN`, `HISTORY`, `SYNC` and `SYNC CONFLICT`.
 `Database::declared_table(sql)` returns the normalized table name and the same
@@ -126,7 +136,7 @@ appear in either order; an omitted percentage uses its default.
 ```text
 CREATE TABLE [IF NOT EXISTS] name (
   column type [PRIMARY KEY] [NOT NULL] [UNIQUE] [DEFAULT value] [IMMUTABLE]
-         [REFERENCES table (column)
+         [REFERENCES table (column) [FOLLOWS PARENT PURGE]
             [ON STATE state PROPAGATE SET state [MAX DEPTH n] [ABORT ON FAILURE]]]
          [EXPIRES]  -- one TIMESTAMP column; acts only with RETAIN
          [CONTEXT_ID]
@@ -142,7 +152,7 @@ CREATE TABLE [IF NOT EXISTS] name (
   ...,
   [PRIMARY KEY (column, ...)],
   [UNIQUE (column, ...)],
-  [FOREIGN KEY (column, ...) REFERENCES table (column, ...)]
+  [FOREIGN KEY (column, ...) REFERENCES table (column, ...) [FOLLOWS PARENT PURGE]]
 )
   [IMMUTABLE]
   [STATE MACHINE (column: state -> [state, ...], state -> state, ...)]
@@ -175,6 +185,7 @@ INSERT INTO table (column, ...) VALUES (value, ...), (value, ...)
   [ON CONFLICT (column, ...) DO UPDATE SET column = value, ...];
 UPDATE table SET column = value, ... [WHERE condition];
 DELETE FROM table [WHERE condition];
+PURGE FROM table [WHERE condition], ...;
 [WITH name AS (select), ...]
 SELECT [DISTINCT] expression [AS name], ... | * [FROM table [alias]
     [[INNER | LEFT] JOIN table [alias] ON condition | CROSS JOIN table [alias]] ...]
@@ -606,6 +617,14 @@ old event to make room at the disk limit. When two declarations disagree, the re
 later one.
 <!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, a_refused_definition_saves_nothing_and_names_its_file_and_line, declarations_that_depend_on_each_other_are_replaced_together, a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room -->
 
+In the shell, `--definition <FILE>` requires `--write` and may be given more than once. Each file
+is a definition named by its file name without its folder, applied when the store is opened in
+the order the options are given, as `DatabaseOpenOptions::definition` applies them; a refusal
+names the file and the line (`broken.sql, line 2: ...`) and ends the run with status 1. A
+`--definition` without `--write`, a file that cannot be read, or two files of one name end the
+run with status 2 before the store is opened.
+<!-- enforced by: definition_files_run_the_camera_walkthrough_with_no_rust -->
+
 ## Event declarations and transactional triggers
 
 Event types, sinks, routes and schedules are persisted declarations.
@@ -648,17 +667,29 @@ under the writer's turn, with no host code, so it also works in `contextdb --wri
 reads the saved row as `$table.column` and runs with the engine's full authority, as `system`.
 A selecting route carries the text or JSON its function reads, even over the inline limit,
 unless the column declares `NOT IN EVENTS`. Only saved values the function reads are decoded.
-When the function reads an omitted vector or excluded column, it gets the current value by key.
-If the row is gone the delivery is missed and the function is not called. A delete route
+When the function reads an omitted vector or excluded column, it gets the row's value by key
+as it is when the delivery runs, not as it was at the event's commit. If the row is gone by
+then the delivery is missed and the function is not called. A delete route
 refuses a function that needs values it would have to read by key.
 The function runs under the database writer lock, so keep it small and index the columns it
 uses to find rows because a slow update stalls concurrent writers.
 Its writes and the sink's position commit together: a delivery is done exactly when its effects
-are saved, and a crash before that runs it again. When the function is refused (a broken rule,
+are saved, and a crash before that runs it again. That holds while the event is kept:
+retention deletes an event a sink with no `MAX_WAITING_BYTES` is still owed and counts the
+delivery as missed, so declare `MAX_WAITING_BYTES` on a sink whose owed events must outlast
+retention. When the function is refused (a broken rule,
 a trigger's or plug-in's veto, a saved row that lacks a column it reads), the earlier commit
 stands and the function's writes roll back. `SHOW SINKS` reports `function failed` without the
 SQL or the row. A failed delivery still owed holds up later events for that sink until a retry
 succeeds or the delivery ends.
+<!-- enforced by: excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refused, a_function_sink_decodes_only_the_values_it_reads, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, sink_limits_account_for_overflow_and_keep_owed_events_past_retention -->
+
+A delivery whose event the writer's memory limit cannot hold is not a failure: it is passed
+over and stays owed, later events go ahead of it, `sink_metrics(name)` counts it in
+`window_refusals` and keeps `window_refused` true until the sink's next delivery, and it is
+delivered once the limit admits it. Delivery reads a sink's events from the log in batches as
+it reaches them, so a long backlog is delivered under a small memory limit.
+<!-- enforced by: unloadable_head_defers_and_later_deliveries_arrive, delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit -->
 
 `ALTER SINK name SKIP EVENT 'commit.index'` ends the failed deliveries still owed for that
 event, or only the named route with `ROUTE route`, and counts them as missed. It returns
@@ -697,22 +728,38 @@ Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_i
 in the order of the routes' names. Code that asks to be tried again waits for a later poll: the
 report's `work_remaining` does not count it until other code is connected. Maintenance run from
 inside a sink's code does not count the pass that called that code as work remaining.
-`PURGE` and `DROP TABLE` erase earlier row events for the rows they remove and keep each commit's
-own events. `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for
-each erased row, including children declared `FOLLOWS PARENT PURGE`. The notice carries only
-the key and the table name. A purge route takes no `WHERE`. When `PURGE` looks for previously
-deleted rows, it passes over a saved image that omits a column the purge condition needs.
+
+`PURGE FROM table [WHERE condition], ...` erases the rows it selects in every table it names,
+with their kept versions, their vectors and the payloads of their earlier row events. Each table
+it names needs a primary key, and like `DROP SINK` it runs only as a statement of its own.
+`PURGE` and `DROP TABLE` leave a one-byte tombstone for each row event they erase and keep each
+commit's own events. A reference declared `FOLLOWS PARENT PURGE`, after a column's
+`REFERENCES table (column)` or a table's `FOREIGN KEY`, makes a `PURGE` of a parent row also
+purge the child rows that name it, through every generation, rows deleted earlier included.
+A `PURGE` tests a row deleted earlier by its newest kept version or, with no version left, by
+each of its saved row events, and erases only the events that match. It never erases what a row
+its handle may not see left behind. A saved event that omits a column the purge condition needs
+(left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column) cannot be tested, and
+`PURGE` passes over it: it stays readable until retention deletes it.
+`CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for each erased
+row, including children that follow its erase. The event carries only the key and the table
+name. A purge route takes no `WHERE`.
+<!-- enforced by: a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects, a_purge_follows_every_generation_and_every_clause, a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names, a_purge_is_refused_inside_a_sink, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, every_script_gives_its_expected_output -->
 
 `EVENT_RETENTION_SIZE` defaults to 64 MiB and `EVENT_RETENTION_AGE` to 7 days. The log removes
 old events when either limit is exceeded, oldest first, and `UNLIMITED` disables the named
 limit. A sink with `MAX_WAITING_BYTES` holds the events it still owes past retention while
 other old events can be deleted. At the disk limit only events owed to a `'refuse-writes'`
-sink are held back. A sink with no declared byte limit holds nothing back.
+sink are held back. A sink with no declared byte limit holds nothing back. Age is read from
+the open's clock, the host's unless `DatabaseOpenOptions::clock` gives another, so a forward
+jump of that clock ages every saved event at once; an edge device without a trusted clock can
+`SET EVENT_RETENTION_AGE UNLIMITED` and bound the log by `EVENT_RETENTION_SIZE` alone.
+<!-- enforced by: sink_limits_account_for_overflow_and_keep_owed_events_past_retention, age_retention_removes_old_unpinned_events_but_keeps_owed_ones, writes_skip_pinned_events_between_expirations_and_unrelated_deliveries, every_script_gives_its_expected_output -->
 
 A write that feeds a sink with `MAX_WAITING_BYTES` enforces that sink's limit even when the log
 has room. The default `'drop-oldest'` policy discards the sink's oldest owed deliveries until
 they fit, recording the gap while keeping the events for other sinks. `'refuse-writes'` requires
-a byte limit and refuses a write that would exceed it with `SinkBacklogFull`; purge notices
+a byte limit and refuses a write that would exceed it with `SinkBacklogFull`; purge events
 can still be saved. `CREATE OR REPLACE SINK` keeps the sink's place and refuses a switch
 between a callback and a SQL function while deliveries are waiting. A new waiting limit
 takes effect on the next write that feeds the sink, and a new attempt limit on the next
@@ -735,7 +782,7 @@ or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitte
 limit, a skip, the last allowed try or the loss of a row the function needed.
 `CREATE EVENT TYPE` returns `SchemaInvalid` for the reserved name `commit` and names beginning
 with `setting.`, `schema.`, `row.`, `schedule.` or `access.`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
 
 
 `DROP TRIGGER`, `DROP ROUTE`, `DROP SINK`, `DROP EVENT TYPE` and `DROP SCHEDULE` accept
@@ -758,8 +805,9 @@ to write inside the firing transaction with the writing handle's permissions. It
 final constraint validation, may supply referenced parents, and cascades up to
 `CASCADE_DEPTH_LIMIT`, which defaults to 16. An error, panic or deeper trigger firing
 refuses the complete commit. The same setting bounds a separate chain when a sink's commit
-feeds another sink. A delivery at the limit ends with `cascade limit` and the sink continues
-with later events. A deeper write by sink code returns `SinkCascadeDepthExceeded`. A limit
+feeds another sink. A SQL sink delivery at the limit ends with `cascade limit`, without running
+its function, and the sink continues with later events. A callback sink's code is still called
+at the limit, and a write it makes there returns `SinkCascadeDepthExceeded`. A limit
 of zero permits no trigger or reaction.
 The engine records the event a reaction answered and its depth in `Commit::cause()` as a
 `contextdb::event::CommitCause`. An open of a store with a trigger whose code
@@ -769,7 +817,7 @@ or the error the code returned. `InSave` permits SQL only, is neither `Send` nor
 lives only for the call; `SET MEMORY_LIMIT` and control calls are refused.
 `declared_events()?.triggers` lists the declarations. Trigger code prepares database rows.
 External notifications must wait for durable commit.
-<!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it -->
+<!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it, a_sql_sink_stops_its_own_reactions_at_the_declared_depth, a_callback_can_write_up_to_the_limit_without_leaking_its_cause -->
 
 A trigger may instead run a function: one `SELECT`, `INSERT`, `UPDATE` or `DELETE` kept under a
 name, with no Rust code, so it also runs in `contextdb --write`. The function reads the row that
@@ -1974,6 +2022,26 @@ DELETE's row-removal path and defers a parent still protected by references.
 `SYNC SAFE` is retained in the declaration; its sync-aware retention fence is not active
 in this version. It does not protect unsynced rows from expiry here.
 <!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives, every_script_gives_its_expected_output -->
+
+A table keeps the version of a row that an `UPDATE` replaces or a `DELETE` removes. That is
+`HISTORY ALL`, and it is what a table that declares no `HISTORY` does. A table that declares
+`RETAIN` keeps no version of a deleted row, and one that declares `HISTORY CURRENT ONLY` keeps
+none at all. `HISTORY CURRENT ONLY` is refused beside `IMMUTABLE`, and on a table that sends its
+rows out (one that declares neither `SYNC OFF` nor `SYNC PULL ONLY`) unless it also declares
+`SYNC CONFLICT KEEP LATEST`. `ALTER TABLE ... SET HISTORY CURRENT ONLY` hides the kept versions
+from its own commit on, and maintenance removes them in batches that each leave the store
+whole, counted in the report's `versions_removed`; `SET HISTORY ALL` keeps the versions of later
+changes again. A read session held at one moment (`into_one_moment`) still reads a row as it
+stood, and `PURGE` removes a purged row's versions. `verify` counts their bytes in each table's
+`versions`.
+
+`Database::row_versions(table, key, n)`, and `ReadSession::row_versions` for a read session,
+lists one row's kept versions newest first in a `RowVersions`: each the row as it stood before a
+commit replaced or removed it, with the column `replaced_by_commit` before the table's columns,
+at most `n` of them in `rows`, and `more` true when there are others. `key` is the primary key's
+values in key order; a key of another length is refused with `PlanError`, and a version the
+reader may not see refuses the call with its row rule's refusal.
+<!-- enforced by: a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_goes_in_cycles, a_cleanup_goes_in_batches_that_each_leave_the_store_whole, row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_version_beyond_the_limit, a_purge_of_kept_versions_reads_only_what_it_tests_within_the_memory_limit -->
 
 `Database::verify()` checks a committed view without modifying it and returns a `VerifyReport`
 with tables in name order. Each `ContentSize` counts key/value bytes for `rows`, `large_values`,

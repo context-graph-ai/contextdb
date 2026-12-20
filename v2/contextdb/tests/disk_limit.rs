@@ -559,8 +559,7 @@ fn a_refused_vector_write_changes_no_row_watermark_or_search() {
     let before = (support::watermark(&db), support::rows(&db, search));
     let saved = support::saved_range(&db);
     let sql = "UPDATE docs SET ctx = $big, v = [9.0, 9.0]";
-    let refused = db.execute(sql, &params! {"big" => support::letters(3, 2 << 20)});
-    assert!(matches!(refused, Err(Error::DiskLimitExceeded { .. })));
+    support::assert_disk_refusal(db.execute(sql, &params! {"big" => support::letters(3, 2 << 20)}));
     assert!(before == (support::watermark(&db), support::rows(&db, search)));
     // 2 MiB needs more pages than deleting every saved event frees, so none is deleted for it.
     assert_eq!(

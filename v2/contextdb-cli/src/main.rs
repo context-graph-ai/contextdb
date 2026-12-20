@@ -200,7 +200,7 @@ fn main() -> ExitCode {
     let path = args.path.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
         eprintln!(
-            "give a store path; server arrives with sync in step 6 (use ./server for that folder)"
+            "give a store path; this program has no server or sync (use ./server for that folder)"
         );
         return ExitCode::from(2);
     }

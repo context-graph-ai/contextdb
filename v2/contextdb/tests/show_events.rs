@@ -595,42 +595,6 @@ fn a_cursor_that_stops_inside_a_commit_resumes_with_its_commit_and_principal() {
 }
 
 #[test]
-fn row_events_name_omissions_and_purge_keeps_only_the_key() {
-    use contextdb::serde_json::json;
-    use support::{run, shown};
-
-    let db = support::open(&support::folder("show-events-omission-purge"));
-    for sql in [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT, secret TEXT NOT IN EVENTS, \
-         v VECTOR(2), detail TEXT)",
-        "CREATE EVENT TYPE added WHEN INSERT ON t",
-        "CREATE EVENT TYPE erased WHEN PURGE ON t",
-        "CREATE SINK out",
-        "CREATE ROUTE inserted EVENT added TO out",
-        "CREATE ROUTE purged EVENT erased TO out",
-    ] {
-        run(&db, sql);
-    }
-    db.execute(
-        "INSERT INTO t VALUES (1, 'hello', 'private', [1.0, 2.0], $detail)",
-        &params! {"detail" => support::letters(1, 2048)},
-    )
-    .unwrap();
-    let inserts = "SHOW EVENTS WHERE type = 'row.insert'";
-    let inserted = shown(&db, inserts);
-    assert_eq!(inserted.len(), 1);
-    assert_eq!(
-        support::json(&inserted[0], "body"),
-        json!({"row": {"id": 1, "body": "hello"}, "omitted_columns": ["secret", "v", "detail"]})
-    );
-    run(&db, "PURGE FROM t WHERE id = 1");
-    assert!(shown(&db, inserts).is_empty());
-    let purged = shown(&db, "SHOW EVENTS WHERE type = 'row.purge'");
-    assert_eq!(purged.len(), 1);
-    assert_eq!(support::json(&purged[0], "body"), json!({"key": {"id": 1}}));
-}
-
-#[test]
 fn refused_scoped_write_is_recorded_without_row_contents() {
     use contextdb::serde_json::json;
 

@@ -58,8 +58,8 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
         versions(&db, "current", 128).0.is_empty(),
         "CURRENT ONLY keeps none"
     );
-    // The versions the ALTER retires are gone to the history read when it returns (design 4,
-    // S1 rule 3); the cycles after it give their room back.
+    // The versions the ALTER retires are gone to the history read when it returns;
+    // the cycles after it give their room back.
     let held = db
         .read_session(Default::default())
         .unwrap()
@@ -128,10 +128,10 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
     assert_eq!(
         moved[0][0],
         Value::Text(body.clone()),
-        "a key-assigning UPDATE keeps the large value (LEAN-H04)"
+        "a key-assigning UPDATE keeps the large value"
     );
-    // DROP COLUMN rewrites each version without the cell and removes none (LEAN-H01); a DELETE on
-    // a RETAIN table keeps no version while its UPDATE keeps one (LEAN-H02).
+    // DROP COLUMN rewrites each version without the cell and removes none; a DELETE on
+    // a RETAIN table keeps no version while its UPDATE keeps one.
     support::run(&db, "ALTER TABLE kept DROP COLUMN body");
     let dropped = db.row_versions("kept", &[Value::Int64(1)], 128).unwrap();
     assert_eq!(dropped.rows.rows().len(), 3, "no version removed");
@@ -211,7 +211,7 @@ fn versioned(db: &Database, table: &str, clause: &str, rows: i64, updates: i64, 
 
 #[test]
 fn a_cleanup_goes_in_batches_that_each_leave_the_store_whole() {
-    // Design 4, S1: what can wait leaves in batches of at most 1,024 records, a row leaves whole
+    // What can wait leaves in batches of at most 1,024 records, a row leaves whole
     // with its entries, a range of kept versions ends at the commit that retired them, a value
     // is freed once with its last holder, and `verify` is clean after every batch.
     let at = Arc::new(AtomicU64::new(100));

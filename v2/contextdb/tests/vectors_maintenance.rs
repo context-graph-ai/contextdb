@@ -148,7 +148,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         );
     }
     assert_eq!(examined(&reader, "after the last cycle, a reader"), sealed);
-    // Pending vectors are screened as a block's slots (F1): a scope reads no more rows while
+    // Pending vectors are screened as a block's slots: a scope reads no more rows while
     // some wait than once all are sealed, plus the ten asked for (as vectors_memory.rs).
     for ((pending, partly), sealed) in pending.into_iter().zip(partly).zip(sealed) {
         let fewer = pending.max(partly) <= sealed + 10;
@@ -421,15 +421,13 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     let folder = support::folder("worker-expiry-continuation");
     let frozen = Arc::new(AtomicU64::new(1_699_999_999));
     let db = support::open_with(&folder, at_clock(&frozen)).unwrap();
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE marks (id INT PRIMARY KEY)",
         "CREATE TABLE a_parent (id INT PRIMARY KEY) RETAIN 1 SECONDS",
         "CREATE TABLE b_child (id INT PRIMARY KEY, p INT REFERENCES a_parent(id), expires TIMESTAMP EXPIRES) RETAIN 1 SECONDS",
         "INSERT INTO a_parent VALUES (1), (2)",
         "INSERT INTO b_child VALUES (1, 1, NULL)",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     db.execute(
         "INSERT INTO b_child VALUES (2, 2, $pin)",
         &params! {"pin"=>Value::Timestamp(i64::MAX)},
@@ -525,20 +523,18 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         gate: Mutex::new(Vec::new()),
     }));
     let db = support::open_with(&folder, options).unwrap();
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE quiet (id INT PRIMARY KEY)",
         "INSERT INTO quiet VALUES (1)",
         "SET STORAGE_COMPACTION STOP_RATIO 0",
         "SET STORAGE_COMPACTION START_RATIO 0.000001",
         "SET MAINTENANCE_POLL_INTERVAL 60 SECONDS",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     // Each drain cycle runs one MIN_INTERVAL (60 seconds by default) after the last, so every
     // one is at a window's end and a pass may start. A window whose commits used its free pages
     // has no surplus at its end, so one quiet cycle proves nothing; a window with no commit
     // starts from nothing, and when the cycle at its end also moves nothing the fixture is
-    // drained (design 4, S4).
+    // drained.
     let mut idle = false;
     let mut quiet = 0;
     for _ in 0..32 {
@@ -1079,8 +1075,8 @@ fn stopped(role: &support::Role) {
 fn a_small_fixed_store_stays_within_its_recorded_size() {
     // The bytes put in: 1,500 ids of 8 bytes, 1,500 vectors of 1,536 bytes and 4,800,000
     // bytes of text. The generated letters do not compress by an eighth, so their stored bytes
-    // stay exact. And the most bytes the data file may have: bar 1, a store at most 1.5 times
-    // its data once maintenance rests (design 8.1).
+    // stay exact. And the most bytes the data file may have: the store is at most 1.5 times
+    // its data once maintenance rests.
     const PUT_IN: u64 = 7_116_000;
     const RECORDED: u64 = PUT_IN * 3 / 2;
 
@@ -1135,7 +1131,7 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     )
     .unwrap();
     // The bar is the size at rest, not the interval: MIN_INTERVAL 0 keeps a window of one
-    // commit, so passes start in this short session with no clock (design 4, S4).
+    // commit, so passes start in this short session with no clock.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     let mut expired = 0;
     let done = (0..1000).any(|_| {
@@ -1165,7 +1161,7 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
                     support::text("declared")
                 ],
                 // The interval is shown beside the ratios, in whole milliseconds, and the
-                // one declared above survives reopen with them (design 4, S4).
+                // one declared above survives reopen with them.
                 vec![
                     support::text("min_interval"),
                     Value::Int64(0),
@@ -1190,14 +1186,14 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     };
     let db = configured(db, 1.0, 0.99);
     stopped(&db);
-    // Bar 1: the fixed load, with maintenance at rest, is within its recorded size.
+    // The fixed load, with maintenance at rest, is within its recorded size.
     let rested = support::data_file(&folder);
     assert!(
         rested <= RECORDED,
         "the data file is {rested} bytes long; the most recorded is {RECORDED} for {PUT_IN} put in"
     );
     // A store that loses half its rows gives the space back with no call from the user: the
-    // cycles alone bring the file within the recorded bar for what is left (design 4, S4).
+    // cycles alone bring the file within the recorded bar for what is left.
     let db = configured(db, 0.05, 0.02);
     support::run(&db, "DELETE FROM notes WHERE id > 750");
     let kept: u64 = (1..=750_u64)
@@ -1352,12 +1348,10 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
     // have outside an IVF and still be searched INDEXED: every search below is served.
     support::declare_docs(&db, GROUPED, "INDEXING_THRESHOLD 2000");
     support::load_docs(&db, 1..=2000, "a", gathered);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE edges (id INT PRIMARY KEY, source_id UUID, target_id UUID, edge_type TEXT)",
         "INSERT INTO edges VALUES (1, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'D')",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let walk = "SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[e]->(b) COLUMNS (b.id AS b_id))";
     let query = gathered(60_000);
     let late = support::vector(60_001, GROUPED);
@@ -1433,8 +1427,8 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         } else {
             assert_eq!(state_of(&partition).0, "idle", "after cycle {number}");
             assert_eq!(lists_of(&partition), Some(45), "round(sqrt(2000))");
-            // Recorded from the first run, within the 45 groups; 16 since the reach's distinct
-            // middles (7364fc08b) changed the measured width.
+            // The recorded figure, within the 45 groups: it follows from the width measured over
+            // the reach's distinct middles.
             assert_eq!(probes, Value::Int64(16), "probes after the switch");
             assert_eq!(progress(&partition), [0, 0, 0]);
         }
@@ -1562,7 +1556,7 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
         }
         assert!(ran < 100, "regrouping must drain");
     }
-    // Metadata counts the partition, IVF (with its reach of 16 levels, 7364fc08b) and mean, and
+    // Metadata counts the partition, IVF (with its reach of 16 levels) and mean, and
     // each of the 1,850 rows left its one slot: 12 bytes under its key of 18. Codes and
     // centroids are block bytes.
     let expected: u64 = support::shown(&db, "SHOW VECTOR_PARTITIONS")
@@ -1908,7 +1902,7 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
         "a stalled partition does not hold back expiry"
     );
     // Only the refused partition is stalled; the other due ones are built in the same cycle
-    // and not marked (design 4, S2 rule 1).
+    // and not marked.
     assert!(
         count(cycle.vector.stalled_partitions) == 1,
         "only the large partition is stalled: {cycle:?}"
@@ -1959,14 +1953,13 @@ fn automatic_compaction_waits_its_interval_after_a_sweep_ends() {
     let end = |_| db.run_maintenance_cycle().unwrap().work_remaining == Some(false);
     assert!((0..1000).any(end), "no end of work in 1,000 cycles");
     slack(10_000);
-    // The interval is stamped when the pass ends, and new free pages inside it start no pass
-    // (design 4, S4).
+    // The interval is stamped when the pass ends, and new free pages inside it start no pass.
     assert_eq!(moved(), 0, "slack again, but the last sweep ended just now");
     clock.fetch_add(3599, Ordering::SeqCst);
     assert_eq!(moved(), 0, "one second short of the interval from that end");
     // The window's statistic is the fewest free pages any commit of it left: the slack's
     // inserts used every free page before its delete freed more, so the first window to fall
-    // due after the end has no surplus (design 4, S4).
+    // due after the end has no surplus.
     clock.fetch_add(1, Ordering::SeqCst);
     assert_eq!(
         moved(),
@@ -1974,7 +1967,7 @@ fn automatic_compaction_waits_its_interval_after_a_sweep_ends() {
         "the window that held the slack's commits ends with no surplus"
     );
     // A new window starts from nothing, so space a large removal freed counts as surplus one
-    // window later, and the sweep starts at that window's end (design 4, S4).
+    // window later, and the sweep starts at that window's end.
     clock.fetch_add(3599, Ordering::SeqCst);
     assert_eq!(moved(), 0, "one second short of the next window's end");
     clock.fetch_add(1, Ordering::SeqCst);
@@ -1986,7 +1979,7 @@ fn automatic_compaction_waits_its_interval_after_a_sweep_ends() {
 
 #[test]
 fn space_no_commit_used_for_an_interval_is_given_back() {
-    // Design 4, S4: a pass starts at a window's end for space no commit of the window used, and
+    // A pass starts at a window's end for space no commit of the window used, and
     // one that ends having moved nothing is not started again until a commit frees a page: the
     // store gives back the half it lost with no call, then reads nothing while left alone.
     let at = Arc::new(AtomicU64::new(1_000));

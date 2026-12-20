@@ -74,8 +74,8 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
             output.refusal(
                 "not_supported",
                 match command {
-                    Inspect::Blob { .. } => "inspect blob: media arrives in step 8",
-                    _ => "inspect sync-apply-state: sync arrives in step 6",
+                    Inspect::Blob { .. } => "inspect blob: not available in this version",
+                    _ => "inspect sync-apply-state: not available in this version",
                 },
             );
             return Ok(false);

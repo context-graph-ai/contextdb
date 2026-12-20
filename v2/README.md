@@ -1,5 +1,9 @@
 # contextdb 2
 
+Everything outside `v2/` (`crates/`, root `docs/`, root `skills/`, root `README.md`) is contextdb 1, retired and frozen:
+never read it for v2 truth, never edit it for a v2 change, never compare v2 against it. All v2 truth lives inside `v2/`;
+the one exception is the v1 parity fixture `contextdb/tests/docs.rs`, which reads root `README.md` and `docs/*.md` read-only.
+
 This folder is contextdb 2: the library (`contextdb/`) and the `contextdb` program
 (`contextdb-cli/`). The storage library both are built on is `contextdb-redb`, redb 5.0.0 with a
 few changes listed in its own README; it is tested in its own repository,
@@ -33,7 +37,7 @@ first). The workflow also states three sizes: the library and the program in lin
 up to 500 (`TEST_LINES`). It fails when one is passed or is no longer within that distance, and
 `AGENTS.md` says when a number may be moved. It also refuses a shipped file longer
 than 1,500 lines, a test-only name in shipped code, an ignored test and an `allow` attribute
-beyond the seven `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
+beyond the nine `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
 
 ## Hosted checks
 
@@ -52,14 +56,17 @@ examples are excluded. The test-case count adds all nextest cases (including
 those outside the default filter) and one per SQL script, excluding doc tests.
 Test lines include all `v2/*/tests` files and every `tests.rs`.
 
-The default nextest run skips four scale cases and the three consumer performance bars.
-On each pull request a release-profile job runs the 100,000-sighting recall/work/length test,
-million-row 64 MiB load test and all three tests in `performance_bars.rs`.
-The standalone `DELETE` membership comparison and the test that verifies `PURGE` leaves no copy
-in either commit slot also run in that job and are excluded from the default profile.
-Scheduled and manually dispatched runs add the nightly million-row load/append profile,
-a release million-sighting job and 16 mutation shards. The default command alone does
-not exercise these jobs. Read `v2/.config/nextest.toml` for their exact filters.
+The default nextest filter in `v2/.config/nextest.toml` leaves out 17 terms: the million-row
+load and the million-row append, the 100,000- and million-sighting scale tests, the whole
+`performance_bars` binary, every `streaming::` and every `at_the_cap::` test, the two damage
+tables of `store::tests` and `schema::tests`, the standalone `DELETE` membership comparison, the
+test that verifies `PURGE` leaves no copy in either commit slot, the same-rows size test, the
+vector-build kill test, the event-route kill test, the two bound tests of `bound_find.rs` and
+the auto-over-ten-thousand test of `vectors_index.rs`. On each pull request the `release` job
+runs all of them in release mode except the million-row append and the million-sighting test,
+which no hosted job runs; run those with `--cargo-profile release --profile release`. A
+manually dispatched run adds 16 mutation shards. The default command alone does not exercise
+these jobs. Read `v2/.config/nextest.toml` and the `release` job for their exact filters.
 
 The pull-request release job also compares instructions per consumer statement between
 the merge base and head, using each revision's own `measure` example. Removing a workload

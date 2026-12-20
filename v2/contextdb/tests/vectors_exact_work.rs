@@ -1,5 +1,5 @@
 //! An exact search with a row condition: it compares the rows its condition reaches where that
-//! costs no more than its walk, and otherwise screens every vector once (design F3).
+//! costs no more than its walk, and otherwise screens every vector once.
 
 mod support;
 #[path = "support/vecsearch.rs"]
@@ -51,7 +51,7 @@ fn an_exact_search_compares_the_vectors_of_the_rows_its_condition_reaches() {
                 let wanted = every.nearest(|row| row[1] == support::text(ctx), &query, 10);
                 let found = support::answer(&db, &sql, &query);
                 support::assert_same_rows(&support::found(&found, when), &wanted, when);
-                // The route is chosen by counted cost (design F3): comparing the m rows the key's
+                // The route is chosen by counted cost: comparing the m rows the key's
                 // path reaches costs m, and the walk, with no index a screen of the table, a 16th
                 // of its N vectors plus 3 rows read for each of the 10 asked for in every N/m.
                 let (n, m) = (rows as u64, c as u64);

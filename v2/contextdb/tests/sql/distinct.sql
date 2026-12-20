@@ -93,7 +93,7 @@ SELECT DISTINCT (SELECT 1) AS k FROM marks ORDER BY (SELECT 1);
 k  (read 6, compared 0)
 1
 
-# A UUID and its text spelling are different sort keys. Three keys used to form a cycle.
+# A UUID and its text spelling are different sort keys, ordered consistently.
 CREATE TABLE mixed (id INTEGER PRIMARY KEY, u UUID, t TEXT);
 INSERT INTO mixed VALUES (1, 'b0000000-0000-0000-0000-000000000000', NULL), (2, NULL, 'C0000000-0000-0000-0000-000000000000'),
                          (3, NULL, 'a0000000-0000-0000-0000-000000000000'), (4, NULL, 'b0000000-0000-0000-0000-000000000000');

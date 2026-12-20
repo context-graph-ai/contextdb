@@ -113,7 +113,7 @@ fn a_million_rows_load_and_scan_under_64_mib() {
         db.export_snapshot(&exported).unwrap();
         let records = vector_records(&exported);
         let ivf = records.iter().find(|(k, _)| k[0] == 3).unwrap().1;
-        // The record ends with the reach, a count for each of 16 levels (7364fc08b).
+        // The record ends with the reach, a count for each of 16 levels.
         let starts: Vec<_> = ivf[12..ivf.len() - 4 * 16]
             .chunks_exact(8)
             .map(|p| {

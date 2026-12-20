@@ -423,7 +423,7 @@ fn a_text_longer_than_one_mebibyte_and_a_vector_are_stored_as_they_are() {
         }
     }));
     let db = support::open_with(&folder, options).unwrap();
-    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once (design 4, S4).
+    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     support::run(&db, NOTES);
     insert_note(&db, 1, &body);
@@ -550,7 +550,7 @@ fn a_text_longer_than_one_mebibyte_and_a_vector_are_stored_as_they_are() {
 /// each its own commit; closed.
 fn store_of_one_large_note(folder: &Path, body: &str) {
     let db = support::open(folder);
-    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once (design 4, S4).
+    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     support::run(&db, NOTES);
     insert_note(&db, 1, body);

@@ -311,7 +311,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
             (Some(1), Some(10)),
             "expiry exposes untouched partition a"
         );
-        // The cycle that expires rows starts work on the partition they expose (9a13449e1).
+        // The cycle that expires rows starts work on the partition they expose.
         let shown = run(&db, "SHOW VECTOR_PARTITIONS FOR docs.v");
         assert!(
             shown

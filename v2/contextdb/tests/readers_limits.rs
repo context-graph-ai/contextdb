@@ -407,7 +407,7 @@ fn a_file_sessions_declaration_hides_rows_counts_and_inspection() {
 /// A count through an index counts its entries as work, so a read session's work limit holds
 /// it: ten entries answer under a limit of ten and are refused under nine, by name. Asked for
 /// one more than the work left, a count of a thousand entries reads eleven before it is refused
-/// (the sheet's section 7, point 2), and with LIMIT 0 none; the work the observer is last told
+/// and with LIMIT 0 none; the work the observer is last told
 /// is the entries read.
 #[test]
 fn a_count_of_entries_is_work_the_limit_holds() {

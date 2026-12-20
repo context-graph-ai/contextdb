@@ -2,6 +2,7 @@
 //! `Database::declared_table` names the table a `CREATE TABLE` text declares, without running it.
 
 mod support;
+use support::Run;
 
 use contextdb::Database;
 use std::mem::discriminant as kind;
@@ -18,7 +19,7 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         support::open_with(&folder, options).expect("open the store for writing")
     };
     let db = open();
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
         "CREATE TABLE tags (id INTEGER PRIMARY KEY)",
         "CREATE TRIGGER on_note ON notes WHEN INSERT",
@@ -32,9 +33,7 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         "CREATE EVENT TYPE hour_passed WHEN SCHEDULE hourly",
         "CREATE ROUTE to_audit EVENT note_added TO audit WHERE body IN ('urgent', 'late')",
         "CREATE ROUTE to_hook EVENT note_added TO hook",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     // Each kind's list with every field, in name order whatever order the store keeps.
     fn sorted(list: impl Iterator<Item = impl std::fmt::Debug>) -> String {
         let mut list: Vec<String> = list.map(|item| format!("{item:?}")).collect();

@@ -3,6 +3,7 @@
 //! are counted in `tests/sql/query_work.sql`.
 
 mod support;
+use support::Run;
 
 use contextdb::{Database, DatabaseOpenOptions, Error, Value, params};
 
@@ -582,14 +583,12 @@ fn a_grouped_nearest_search_is_answered_or_refused_on_a_small_stack() {
 #[test]
 fn parentheses_and_not_nested_to_the_limit_are_read_and_one_past_it_is_refused_on_a_small_stack() {
     on_a_small_stack("long-parentheses", |db| {
-        for sql in [
+        db.run_all(&[
             "CREATE TABLE nodes (id UUID PRIMARY KEY)",
             "CREATE TABLE edges (id INT PRIMARY KEY, source_id UUID, target_id UUID, edge_type TEXT)",
             "INSERT INTO nodes VALUES ('00000000-0000-0000-0000-000000000001'),('00000000-0000-0000-0000-000000000002'),('00000000-0000-0000-0000-000000000003'),('00000000-0000-0000-0000-000000000004'),('00000000-0000-0000-0000-000000000005')",
             "INSERT INTO edges VALUES (1,'00000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-000000000001','BASED_ON'),(2,'00000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-000000000001','ABOUT'),(3,'00000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-000000000004','SERVES'),(4,'00000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-000000000005','SERVES')",
-        ] {
-            support::run(db, sql);
-        }
+        ]);
         let graph = "WITH based AS (SELECT d_id FROM GRAPH_TABLE (edges MATCH (e)<-[:BASED_ON]-(d) WHERE e.id = '00000000-0000-0000-0000-000000000001' COLUMNS (d.id AS d_id))), about AS (SELECT d_id FROM GRAPH_TABLE (edges MATCH (e)<-[:ABOUT]-(d) WHERE e.id = '00000000-0000-0000-0000-000000000001' COLUMNS (d.id AS d_id))), served_by_based AS (SELECT i_id FROM GRAPH_TABLE (edges MATCH (d)-[:SERVES]->(i) WHERE d.id IN (SELECT d_id FROM based) COLUMNS (i.id AS i_id))), served_by_about AS (SELECT i_id FROM GRAPH_TABLE (edges MATCH (d)-[:SERVES]->(i) WHERE d.id IN (SELECT d_id FROM about) COLUMNS (i.id AS i_id))) SELECT id FROM nodes WHERE id IN (SELECT i_id FROM served_by_based) OR id IN (SELECT i_id FROM served_by_about) ORDER BY id";
         let expected: Vec<_> = [4, 5]
             .map(|n| vec![Value::Uuid(contextdb::Uuid::from_u128(n))])

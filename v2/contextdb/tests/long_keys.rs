@@ -836,7 +836,7 @@ fn a_store_with_twelve_indexes_stays_under_twice_its_bytes_and_under_its_recorde
     }
     tx.commit().expect("commit the events");
     // The promise is the size at rest, not the interval: MIN_INTERVAL 0 lets the pass start in
-    // this short session (design 4, S4).
+    // this short session.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     // Before packing, the store sits just under the default 5 % ratio at which packing starts, so
     // the ratio is set to 0.04.

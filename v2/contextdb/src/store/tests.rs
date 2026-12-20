@@ -288,7 +288,7 @@ fn a_row_reads_back_as_written_packed_or_not_with_its_large_values_beside_it() {
             std::mem::drop(t.insert(2, next).unwrap())
         });
         let wrote = try_commit(&folder, |c| put(c, 4, here(4, "a new row"), true));
-        assert_damage(&folder, wrote);
+        assert_damage(&folder, wrote, "the write");
         assert_eq!(records(&folder, ROWS), before);
         tamper(&folder, BESIDE, |t| {
             assert!(t.range(next..).unwrap().next().is_none())
@@ -415,10 +415,14 @@ fn commit_staged(folder: &Path, stage: impl FnOnce(&mut ChangeSet)) {
     .expect("commit");
 }
 
-fn assert_damage<T: std::fmt::Debug>(folder: &Path, result: Result<T>) {
+fn assert_damage<T: std::fmt::Debug>(
+    folder: &Path,
+    result: Result<T>,
+    detail: impl std::fmt::Display,
+) {
     match result {
-        Err(Error::StoreCorrupted { path, .. }) => assert_eq!(path, folder),
-        other => panic!("expected damage at {folder:?}, got {other:?}"),
+        Err(Error::StoreCorrupted { path, .. }) => assert_eq!(path, folder, "{detail}"),
+        other => panic!("expected damage at {folder:?} for {detail}, got {other:?}"),
     }
 }
 
@@ -1137,8 +1141,11 @@ fn met(folder: &Path, sound: Sound) -> Vec<(&'static str, Result<()>)> {
     given
 }
 
+/// A saved event wider than the memory left, an erased-event count past its largest value, a
+/// stored setting out of its range, a pending vector count past its largest and a commit number at
+/// its largest are each refused or told as damage by every path that meets them.
 #[test]
-fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
+fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     let events = fresh_folder("event-boundaries");
     let options = DatabaseOpenOptions {
         maintenance: crate::Maintenance::Caller,
@@ -1194,7 +1201,7 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
         tamper(&events, NUMBERS, |t| {
             t.insert(slot, bad).unwrap();
         });
-        assert_damage(&events, open().and_then(|db| db.compact_now()));
+        assert_damage(&events, open().and_then(|db| db.compact_now()), bad);
         tamper(&events, NUMBERS, |t| drop(t.remove(slot).unwrap()));
     }
     let db = open().unwrap();
@@ -1212,6 +1219,24 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     db.close().unwrap();
     std::fs::remove_dir_all(&events).unwrap();
 
+    let folder = fresh_folder("exhausted-commit-number");
+    drop(opened(&folder));
+    tamper(&folder, NUMBERS, |t| {
+        drop(t.insert(0, u64::MAX - 1).unwrap())
+    });
+    let db = crate::Database::open(&folder).unwrap();
+    assert_damage(&folder, db.transaction().map(drop), "a transaction");
+    let insert = db.execute("INSERT INTO absent VALUES (1)", &crate::params! {});
+    assert_damage(&folder, insert, "an insert");
+    drop(db);
+    assert_damage(&folder, try_commit(&folder, |_| Ok(())), "a commit");
+    tamper(&folder, NUMBERS, |t| drop(t.insert(0, u64::MAX).unwrap()));
+    assert_damage(&folder, crate::Database::open(&folder).map(drop), "an open");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     use {Fault::*, Sound::*};
     // The JSON text with a brace where each of its quotation marks is.
     let braced = format!("{{{}}}", "a".repeat(LEN - 2)).into_bytes();
@@ -1313,21 +1338,6 @@ fn every_damaged_record_is_told_as_damage_by_each_path_that_meets_it() {
     }
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");
     assert!(failures.is_empty(), "{failures:#?}");
-
-    let folder = fresh_folder("exhausted-commit-number");
-    drop(opened(&folder));
-    tamper(&folder, NUMBERS, |t| {
-        drop(t.insert(0, u64::MAX - 1).unwrap())
-    });
-    let db = crate::Database::open(&folder).unwrap();
-    assert_damage(&folder, db.transaction().map(drop));
-    let insert = db.execute("INSERT INTO absent VALUES (1)", &crate::params! {});
-    assert_damage(&folder, insert);
-    drop(db);
-    assert_damage(&folder, try_commit(&folder, |_| Ok(())));
-    tamper(&folder, NUMBERS, |t| drop(t.insert(0, u64::MAX).unwrap()));
-    assert_damage(&folder, crate::Database::open(&folder).map(drop));
-    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// A pinned commit is charged for the roots of its tables at their own size, before anything of
@@ -1474,10 +1484,7 @@ fn a_batch_with_no_allowance_left_keeps_the_mark_of_the_slices_it_reaches() {
     ] {
         write_record(&folder, vectors, &key, &value);
         for (reader, result) in [("verify", verify()), ("reclaim", reclaim().map(drop))] {
-            match result {
-                Err(Error::StoreCorrupted { path, .. }) => assert_eq!(path, folder, "{what}"),
-                other => panic!("{reader} on {what}: {other:?}"),
-            }
+            assert_damage(&folder, result, format_args!("{reader} on {what}"));
         }
         assert_eq!(records(&folder, vectors), [(key, value)], "{what}");
         tamper(&folder, vectors, |t| drop(t.pop_first().unwrap()));

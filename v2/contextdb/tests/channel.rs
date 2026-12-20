@@ -91,8 +91,7 @@ fn a_request_is_answered_between_two_processes() {
         child.end();
     }
     writer.ask("threads", "4");
-    // One process's hundred requests leave the writer's threads as its first left them
-    // (intent:55-59, design 8.3).
+    // One process's hundred requests leave the writer's threads as its first left them.
     let mut hundred = Child::start(TEST, "hundred", &folder);
     hundred.expect("first");
     writer.tell("census");

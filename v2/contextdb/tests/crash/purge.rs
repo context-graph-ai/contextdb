@@ -213,7 +213,7 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
                 }
                 assert!(
                     after.get(k).is_some_and(|now| now.len() == v.len()
-                        // The record ends with the reach, 16 counts (7364fc08b).
+                        // The record ends with the reach, 16 counts.
                         && (0..(v.len() - 20 - 4 * 16) / 8).all(|g| {
                             let empty = |at| {
                                 members
@@ -443,16 +443,14 @@ fn a_purge_follows_every_generation_and_every_clause() {
                 &format!("CREATE ROUTE {event}_to EVENT {event} TO absent"),
             );
         }
-        for sql in [
+        db.run_all(&[
             "INSERT INTO parents VALUES (1), (2), (3)",
             "INSERT INTO children VALUES (10, 1), (11, 1), (20, 2), (30, 3)",
             "INSERT INTO grandchildren VALUES (100, 10), (110, 11), (200, 20)",
             "DELETE FROM grandchildren WHERE id IN (100, 200)",
             "DELETE FROM children WHERE id IN (10, 20, 30)",
             "DELETE FROM parents WHERE id = 3",
-        ] {
-            run(&db, sql);
-        }
+        ]);
         let purge = "PURGE FROM parents WHERE id = 1, children WHERE id = 999";
         assert_eq!(
             run(&db, purge).rows_affected(),
@@ -507,16 +505,14 @@ fn a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names() {
     let folder = support::folder("purge-follow-values");
     let db = open(&folder);
     let long = letters(500, 500);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT UNIQUE, cx UUID CONTEXT_ID) \
          HISTORY CURRENT ONLY SYNC OFF",
         "CREATE TABLE children (id INTEGER PRIMARY KEY, \
          up TEXT REFERENCES parents(name) FOLLOWS PARENT PURGE) HISTORY CURRENT ONLY SYNC OFF",
         "CREATE TABLE bodies (id INTEGER PRIMARY KEY, up TEXT REFERENCES parents(name) FOLLOWS PARENT PURGE, body TEXT) HISTORY CURRENT ONLY SYNC OFF",
         "CREATE SINK absent TYPE callback",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     for (event, when) in [
         ("named", "INSERT ON parents"),
         ("renamed", "UPDATE ON parents"),

@@ -95,7 +95,7 @@ done
 
 # A flat open of an 8 GiB store, and the camera day: 500 sightings a second for 86,400 seconds,
 # each turnover's store size and the last over the first (sustained writing reads its early
-# against late line from this run). CAMERA_SECONDS=<seconds> runs a shorter day, for a smoke.
+# against late line from this run). CAMERA_SECONDS=<seconds> runs a shorter day, for a quick check.
 example measure -- opens 8G "$scratch/opens" || echo "opens_measurements unavailable -"
 rm -rf -- "$scratch/opens"
 example measure -- camera 500 "${CAMERA_SECONDS:-86400}" "$scratch/camera" || echo "camera_measurements unavailable -"

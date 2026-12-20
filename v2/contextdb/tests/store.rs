@@ -6,7 +6,7 @@ mod support;
 use contextdb::{Database, DatabaseOpenOptions, Error, Value, params};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use support::{answer, int, printed, rows, run};
+use support::{Run, answer, int, printed, rows, run};
 
 #[test]
 fn a_fresh_store_is_one_folder_and_works_with_no_configuration() {
@@ -237,13 +237,11 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
         &db,
         "INSERT INTO edges VALUES (1, 2, 'CITES'), (2, 2001, 'CITES')",
     );
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE links (id INTEGER PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL)",
         "INSERT INTO links VALUES (1, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'CITES')",
         "ALTER TABLE links RENAME COLUMN edge_type TO kind",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     run(
         &db,
         "CREATE TABLE payloads (id INTEGER PRIMARY KEY, body TEXT, doc JSON)",

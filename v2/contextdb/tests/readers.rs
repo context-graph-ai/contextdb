@@ -943,7 +943,7 @@ fn a_replaced_grouping_is_freed_when_its_last_reader_goes() {
     const DIMENSION: usize = 512;
     let folder = support::folder("replaced-ivf");
     let db = support::open(&folder);
-    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once (design 4, S4).
+    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     support::declare_docs(&db, DIMENSION, "INDEXING_THRESHOLD 1000");
     support::load_docs(&db, 1..=1000, "a", |n| support::gathered(n, DIMENSION));
@@ -983,7 +983,7 @@ fn a_replaced_grouping_is_freed_when_its_last_reader_goes() {
 fn rows_deleted_under_a_reader_return_their_file_when_it_ends_cycle_after_cycle() {
     let folder = support::folder("freed-under-reader");
     let db = support::open(&folder);
-    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once (design 4, S4).
+    // Not about the interval: MIN_INTERVAL 0 keeps a pass starting at once.
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     support::declare_current_only(&db);
     let mut ends = Vec::new();

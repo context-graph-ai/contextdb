@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contextdb::serde_json::json;
 use contextdb::{Clock, Database, DatabaseOpenOptions, Error, Value, params};
-use support::{Call, data_file, printed, words};
+use support::{Call, Run, data_file, printed, words};
 
 /// A clock that always shows the same second.
 struct At(u64);
@@ -492,7 +492,7 @@ fn a_dropped_table_leaves_no_record() {
 /// A store with a table for each thing a drop or an ALTER may depend on, and rows in them.
 fn store_with_dependents(test: &str) -> Database {
     let db = support::open(&support::folder(test));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT)",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, kind TEXT NOT NULL IMMUTABLE, \
          tenant TEXT NOT NULL, parent_id INTEGER REFERENCES parents(id), \
@@ -511,9 +511,7 @@ fn store_with_dependents(test: &str) -> Database {
         "INSERT INTO parents (id, name) VALUES (1, 'p')",
         "INSERT INTO t (id, a, b, kind, tenant, parent_id, v) VALUES \
          (1, 'x', 10, 'k', 'north', 1, [1.0, 0.0]), (2, 'y', 20, 'k', 'south', 1, [0.0, 1.0])",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     db
 }
 
@@ -767,7 +765,7 @@ fn an_altered_table_is_printed_as_what_it_now_declares() {
     }
     let folder = support::folder("altered-printed");
     let db = support::open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT UNIQUE)",
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, tenant TEXT NOT NULL, \
          parent TEXT REFERENCES parents(code), \
@@ -776,9 +774,7 @@ fn an_altered_table_is_printed_as_what_it_now_declares() {
         "CREATE INDEX t_by_a ON t (a DESC, id)",
         "INSERT INTO parents (id, code) VALUES (1, 'p')",
         "INSERT INTO t (id, a, tenant, parent, v) VALUES (1, 'x', 'north', 'p', [1.0, 0.0])",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     // Repeated renames must release their dependent-record working allowance each time.
     let child = format!(
         "CREATE TABLE dependent (id INTEGER PRIMARY KEY, parent TEXT REFERENCES parents(code), \

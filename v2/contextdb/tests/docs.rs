@@ -16,6 +16,10 @@
 //! of the refusal's `Debug` text; `*` is every statement not named). A block that is not listed
 //! and differs from its page fails, and so does a listed block that does what its page shows.
 
+// Root `README.md` and `docs/*.md` describe contextdb 1 and are read-only v1 parity fixtures
+// here: never edit a root page for a v2 change. Update `tests/docs/expected.tsv` only when v2
+// intentionally differs from a page or closes one of its `later` rows.
+
 use std::collections::HashMap;
 use std::path::Path;
 

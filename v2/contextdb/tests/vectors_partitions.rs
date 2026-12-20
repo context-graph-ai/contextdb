@@ -136,7 +136,7 @@ fn multi_partition_search_returns_one_global_answer() {
     ];
     // Every scope of both tables equals the reference, for ten rows and for more rows than
     // there are. Pending vectors are screened as a block's slots are, so a find reads no more
-    // rows while they are pending than once they are sealed, plus the rows asked for (F1).
+    // rows while they are pending than once they are sealed, plus the rows asked for.
     let check = |state: &str| -> Vec<(u64, u64)> {
         let mut read = Vec::new();
         for (table, plain, scopes) in [

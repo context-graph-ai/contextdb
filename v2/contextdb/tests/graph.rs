@@ -232,19 +232,6 @@ fn dag(name: &str) -> Database {
     store(name, &[table.as_str()])
 }
 
-fn assert_cycle(result: contextdb::Result<impl std::fmt::Debug>, what: &str) {
-    match result {
-        Err(Error::CycleDetected { table, edge_type }) => {
-            assert_eq!(
-                (table.as_str(), edge_type.as_str()),
-                ("edges", "E"),
-                "{what}"
-            );
-        }
-        other => panic!("{what} got {other:?}"),
-    }
-}
-
 /// An INSERT of one edge of type `E`, written out.
 fn insert_edge(id: i64, from: u128, to: u128) -> String {
     format!(
@@ -267,7 +254,12 @@ fn an_edge_that_closes_a_cycle_with_another_commits_edge_is_refused_at_commit() 
     first
         .commit()
         .expect("the first of two transactions commits");
-    assert_cycle(second.commit(), "the commit of the other half of a cycle");
+    // The commit of the other half of a cycle is refused.
+    let refused = second.commit().map(drop);
+    assert!(
+        matches!(&refused, Err(Error::CycleDetected { table, edge_type }) if (table.as_str(), edge_type.as_str()) == ("edges", "E")),
+        "{refused:?}"
+    );
     assert_eq!(
         support::rows(&db, "SELECT id FROM edges"),
         [[Value::Int64(1)]]

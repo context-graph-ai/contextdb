@@ -210,7 +210,7 @@ fn vector_search_ends_complete_or_refused() {
 fn a_find_keeps_one_batch_of_slots_whatever_the_coded_tail_it_walks() {
     const DIMENSION: usize = 64;
     let query = support::vector(96_000, DIMENSION);
-    // A find keeps one batch of 1,024 slots, whatever the coded tail it walks (design F4a).
+    // A find keeps one batch of 1,024 slots, whatever the coded tail it walks.
     // 1,000 rows are grouped, then a tail of 2,000 or 20,000 is sealed and, under COMPACTION
     // NONE, never grouped. Five rows of tag 99 pass a served filter, short of ten, so nothing
     // tightens the bound: every live slot is kept and verified a batch at a time. Four hold the
@@ -758,7 +758,7 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
         })
     };
     let wanted = wanted_now();
-    // Every vector is pending, screened as a block's slots are (design F1): a search reads no
+    // Every vector is pending, screened as a block's slots are: a search reads no
     // more rows than once all are sealed, plus the ten asked for.
     let (pending, mut sealed) = (searched(&wanted, "nothing sealed"), [0, 0]);
 

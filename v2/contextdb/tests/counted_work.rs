@@ -497,13 +497,13 @@ const PARTS: [(&str, &str); 8] = [
     ("{o}", "(s BETWEEN 10 AND 20 OR s BETWEEN 15 AND 25)"),
     ("{w}", "FROM {t} WHERE x = {k}"),
 ];
-/// A named exception, at today's figure: a join with ORDER BY and LIMIT is not built (sheet
-/// section 14, LEAN-B47), so it reads its Context on each side. The row stays so that the day the
-/// join's order is built, this figure is replaced by the design's 20.
+/// A named exception, at today's figure: a join with ORDER BY and LIMIT is not built, so it
+/// reads its Context on each side. The row stays so that the day the join's order is built, this
+/// figure is replaced by 20.
 const JOIN_TODAY: u64 = u64::MAX - 4;
 /// The whole table: today's figure for `MAX(id)`. A MAX or MIN answered from one index row, and
 /// an UPDATE that gathers its keys from an index on a column it assigns, are named exceptions at
-/// today's figures: no product statement sends them (sheet section 14, LEAN-B47).
+/// today's figures: no product statement sends them.
 const TABLE: u64 = u64::MAX - 5;
 const TWO: u64 = u64::MAX - 6;
 const FORMS: [(&str, u64, u64); 42] = [

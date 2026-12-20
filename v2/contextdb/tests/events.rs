@@ -726,40 +726,10 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
         "the pass reads delivery records in order"
     );
 }
-fn queue_with_bodies(
-    path: &std::path::Path,
-    sizes: impl IntoIterator<Item = usize>,
-) -> contextdb::Database {
-    let db = open(path);
-    for sql in [
-        "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
-        "CREATE EVENT TYPE added WHEN INSERT ON queued INCLUDE (body)",
-        "CREATE SINK outgoing TYPE callback",
-        "CREATE ROUTE notify EVENT added TO outgoing",
-    ] {
-        run(&db, sql);
-    }
-    for (id, bytes) in (1_i64..).zip(sizes) {
-        db.execute(
-            "INSERT INTO queued VALUES ($id,$body)",
-            &params! {"id" => id, "body" => "x".repeat(bytes)},
-        )
-        .unwrap();
-    }
-    db
-}
-fn insert_events(db: &contextdb::Database) -> Vec<contextdb::event::EventId> {
-    let mut ids = listed_event_ids(&rows(
-        db,
-        "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000",
-    ));
-    ids.reverse();
-    ids
-}
 #[test]
 fn unloadable_head_defers_and_later_deliveries_arrive() {
     let path = folder("unloadable-head");
-    let db = queue_with_bodies(&path, [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
+    let db = queue_sizes_on(open(&path), [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
     let seen = connect(&db, "outgoing").events;
     run(
         &db,
@@ -801,7 +771,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     for terminal in ["success", "permanent", "purge"] {
         let path = folder(&format!("delivery-slices-{terminal}"));
-        let db = queue_with_bodies(&path, [1 << 20]);
+        let db = queue_sizes_on(open(&path), [1 << 20]);
         close(db);
         let bytes = Arc::new(AtomicU64::new(0));
         let writes = bytes.clone();
@@ -865,7 +835,7 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         }
         db.set_memory_limit(256 << 20).unwrap();
         assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
-        let empty = queue_with_bodies(&path.join("empty"), []);
+        let empty = queue_sizes_on(open(&path.join("empty")), []);
         let before = empty.export_snapshot(path.join("empty-export")).unwrap();
         let after = db.export_snapshot(path.join("clean-export")).unwrap();
         // Each store's export also copies the events its commits saved, one record each.
@@ -1112,14 +1082,12 @@ fn hidden_events_are_settled_and_only_visible_events_are_delivered() {
     let db = open(&folder("hidden-events"));
     let table = "CREATE TABLE notes (id INT PRIMARY KEY, c UUID CONTEXT_ID, label TEXT \
                  SCOPE_LABEL_READ ('public', 'secret') WRITE ('public', 'secret'))";
-    for sql in [
+    db.run_all(&[
         table,
         "CREATE EVENT TYPE added WHEN INSERT ON notes",
         "CREATE SINK outgoing TYPE callback",
         "CREATE ROUTE notify EVENT added TO outgoing",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     // Note 1 is hidden by its context, note 2 by its label, note 3 is visible.
     for (id, c, label) in [(1, 2, "public"), (2, 1, "secret"), (3, 1, "public")] {
         let values = params! { "id" => id, "c" => context(c), "label" => label };
@@ -1262,15 +1230,13 @@ fn a_delete_trigger_is_handed_the_row_as_the_delete_found_it() {
     // and a row made and removed each fire once with what the delete removed; PURGE fires none.
     run(&db, "DELETE FROM notes WHERE id = 1");
     let tx = db.transaction().unwrap();
-    for sql in [
+    tx.run_all(&[
         "UPDATE notes SET body = 'edited' WHERE id = 2",
         "DELETE FROM notes WHERE id = 2",
         "INSERT INTO notes (id, body) VALUES (3, 'brief')",
         "DELETE FROM notes WHERE id = 3",
         "INSERT INTO notes (id, body) VALUES (3, 'kept')",
-    ] {
-        run(&tx, sql);
-    }
+    ]);
     tx.commit().unwrap();
     run(&db, "PURGE FROM notes WHERE id = 3");
     let text = |t: &str| format!("Text({t:?})");

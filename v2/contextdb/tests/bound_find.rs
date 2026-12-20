@@ -42,10 +42,10 @@ fn stored_sightings(name: &str) -> (Sightings, contextdb::Database) {
     (sightings, db)
 }
 
-/// The promise of a distance bound (sheet section 5, point 4): every row answered is inside the
+/// The promise of a distance bound: every row answered is inside the
 /// bound at its exact distance, nearest first; EXACT is the exact scan cut at the bound; and
 /// across the questions the AUTO and INDEXED answers hold at least 95 in 100 of the exact scan's
-/// rows inside the bound (contextdb-intent.md:863-865), the share taken over all questions
+/// rows inside the bound, the share taken over all questions
 /// together, bare and with row conditions apart.
 #[test]
 fn a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored() {
@@ -80,7 +80,7 @@ fn a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored() {
                         .unwrap_or_else(|e| panic!("question {j}, {mode:?}{extra}: {e:?}"));
                     // With nothing inside it, the answer is empty, and under AUTO and INDEXED
                     // the bound stands for the last row and ends the walk short of the last
-                    // group (section 6, the bound on the distance).
+                    // group.
                     if !expected {
                         assert!(
                             got.rows().is_empty(),

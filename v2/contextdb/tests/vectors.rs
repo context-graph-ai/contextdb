@@ -831,7 +831,7 @@ fn a_row_two_entries_lead_to_is_in_the_answer_once_and_pushes_no_row_out() {
     // Pending vectors are screened exactly as a block's slots: sealed, the find reads the same.
     assert_eq!(support::seal_all(&db), 20);
     let sealed = nearest_ten(&db, "the twenty rows sealed").1;
-    assert_eq!(pending, sealed, "rows read pending and sealed (design F1)");
+    assert_eq!(pending, sealed, "rows read pending and sealed");
 
     // A row on the pending list whose earlier vector has a slot. Twenty far rows and row 30
     // are in a block. Then nine rows arrive on the pending list, and row 30 is given a vector
@@ -886,16 +886,14 @@ fn a_row_two_entries_lead_to_is_in_the_answer_once_and_pushes_no_row_out() {
 fn a_row_excluded_from_search_stays_out_after_a_reopen_and_for_a_reader_and_stays_a_row() {
     let folder = support::folder("excluded-reopen");
     let db = support::open(&folder);
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE sources (id INTEGER PRIMARY KEY, status TEXT NOT NULL) STATE MACHINE (status: active -> [archived])",
         "CREATE TABLE claims (id INTEGER PRIMARY KEY, status TEXT NOT NULL, source_id INTEGER REFERENCES sources(id) ON STATE archived PROPAGATE SET superseded, v VECTOR(2)) STATE MACHINE (status: active -> [invalidated, superseded], invalidated -> [active], superseded -> [active]) PROPAGATE ON STATE invalidated EXCLUDE VECTOR PROPAGATE ON STATE superseded EXCLUDE VECTOR",
         "INSERT INTO sources VALUES (1, 'active')",
         "INSERT INTO claims VALUES (1, 'active', 1, [1.0, 0.0]), (2, 'active', 1, [0.9, 0.1]), (3, 'active', NULL, [0.5, 0.5]), (4, 'active', NULL, [-1.0, 0.0])",
         "UPDATE claims SET status = 'invalidated' WHERE id = 3",
         "UPDATE sources SET status = 'archived' WHERE id = 1",
-    ] {
-        support::run(&db, sql);
-    }
+    ]);
     let search = "SELECT id FROM claims ORDER BY v <=> [1.0, 0.0] LIMIT 10";
     let (db, reader) = (
         support::reopen(db, &folder),

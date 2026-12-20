@@ -221,6 +221,14 @@ pub fn watermark(db: &Database) -> contextdb::TxId {
 /// Whatever runs a statement: the writer, one of its transactions, or a reader.
 pub trait Run {
     fn run(&self, sql: &str, params: &HashMap<String, Value>) -> contextdb::Result<QueryResult>;
+
+    /// Runs each statement in order; each must succeed.
+    fn run_all(&self, statements: &[&str])
+    where
+        Self: Sized,
+    {
+        statements.iter().for_each(|sql| drop(run(self, sql)));
+    }
 }
 
 impl<A> Run for Database<A> {
@@ -1642,10 +1650,14 @@ impl Clock for Observer {
     }
 }
 pub fn delivery_queue(path: &Path, bytes: usize, count: i64) -> Database {
-    queue_with_sizes(path, (1..=count).map(|id| if id == 1 { bytes } else { 8 }))
+    queue_sizes_on(
+        open(path),
+        (1..=count).map(|id| if id == 1 { bytes } else { 8 }),
+    )
 }
-pub fn queue_with_sizes(path: &Path, sizes: impl IntoIterator<Item = usize>) -> Database {
-    let db = open(path);
+/// Declares the `queued` table routed to the callback sink `outgoing` on `db` and inserts one
+/// row for each size, its body that many bytes.
+pub fn queue_sizes_on(db: Database, sizes: impl IntoIterator<Item = usize>) -> Database {
     for sql in [
         "CREATE TABLE queued(id INTEGER PRIMARY KEY, body TEXT) \
          HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
@@ -1664,6 +1676,16 @@ pub fn queue_with_sizes(path: &Path, sizes: impl IntoIterator<Item = usize>) -> 
         .unwrap();
     }
     db
+}
+
+/// The saved `row.insert` events, oldest first.
+pub fn insert_events(db: &Database) -> Vec<EventId> {
+    let mut saved = listed_event_ids(&rows(
+        db,
+        "SHOW EVENTS WHERE type = 'row.insert' LIMIT 1000000",
+    ));
+    saved.sort();
+    saved
 }
 
 /// The documented vector records from a public exported store.
@@ -1812,6 +1834,13 @@ pub fn clock_options(clock: Arc<dyn Clock>) -> DatabaseOpenOptions {
 }
 
 /// The new route prevents the older transaction from dropping its event type.
+/// The callback sink `out` and the event type `made` on inserts into `t`, unrouted.
+pub fn declare_out(db: &Database) {
+    run(db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    run(db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    run(db, "CREATE SINK out TYPE callback");
+}
+
 pub fn overtaken_drop(db: &Database, intervening: impl FnOnce()) {
     let dropping = db.transaction().unwrap();
     run(&dropping, "DROP EVENT TYPE made");

@@ -10,7 +10,7 @@ use contextdb::{Database, Error, params};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use support::{rows, run, saved_events, saved_range, still_saved};
+use support::{Run, rows, run, saved_events, saved_range, still_saved};
 
 #[track_caller]
 fn verify_and_close(db: Database) {
@@ -154,14 +154,8 @@ fn a_transaction_whose_drop_another_write_overtook_is_refused_at_its_disk_limit_
  {
     let folder = support::folder("full-disk-refused-drop-deletes-nothing");
     let db = support::open(&folder);
-    for sql in [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
-        "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)",
-        "CREATE EVENT TYPE made WHEN INSERT ON t",
-        "CREATE SINK out TYPE callback",
-    ] {
-        support::run(&db, sql);
-    }
+    support::declare_out(&db);
+    support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
     support::overtaken_drop(&db, || support::fill_to_limit(&db, &folder));
     support::close(db);
 }
@@ -353,15 +347,12 @@ fn a_disk_limit_raise_retires_no_saved_event_and_a_lowering_at_a_full_limit_give
         limit += u64::from(raised.is_none());
         raised.map(|error| (n, error))
     });
-    let Some((n, Error::DiskLimitExceeded { .. })) = refused else {
+    let Some((_, Error::DiskLimitExceeded { .. })) = refused else {
         panic!("a byte more gives no page, so the pages run out for a raise: {refused:?}")
     };
     let sql = format!("SET DISK_LIMIT {}K", limit.div_ceil(1024) + 1);
-    let again = db.execute(&sql, &params! {}).map(drop);
-    assert!(
-        matches!(again, Err(Error::DiskLimitExceeded { .. })),
-        "a raise by SQL after raise {n} is refused too: {again:?}"
-    );
+    // A raise by SQL after the refused raise is refused too.
+    support::assert_disk_refusal(db.execute(&sql, &params! {}));
     assert_eq!(
         support::saved_range(&db).oldest,
         first,
@@ -502,13 +493,7 @@ mod at_the_cap {
         // past the cap, so the transaction's writing turn would delete the oldest events before
         // its commit. The drop is refused first, and every saved event stays.
         let (folder, db) = begun("cap-refused-drop-deletes-nothing");
-        for sql in [
-            "CREATE TABLE t (id INT PRIMARY KEY)",
-            "CREATE EVENT TYPE made WHEN INSERT ON t",
-            "CREATE SINK out TYPE callback",
-        ] {
-            support::run(&db, sql);
-        }
+        support::declare_out(&db);
         support::overtaken_drop(&db, || exceed_cap(&db));
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
@@ -899,7 +884,7 @@ fn sink_limits_account_for_overflow_and_keep_owed_events_past_retention() {
     use support::{int, refusal, sink_row, whole};
 
     let db = support::open(&support::folder("event-policy-overflow"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)",
         "CREATE TABLE unrelated (id INTEGER PRIMARY KEY)",
         "CREATE EVENT TYPE made WHEN INSERT ON t",
@@ -907,9 +892,7 @@ fn sink_limits_account_for_overflow_and_keep_owed_events_past_retention() {
         "CREATE SINK other",
         "CREATE ROUTE a EVENT made TO bounded",
         "CREATE ROUTE b EVENT made TO other",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     let count = 16;
     for id in 0..count {
         let body = support::letters(id, 500);
@@ -948,7 +931,7 @@ fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refuse
     use support::{refusal, shown, text};
 
     let db = support::open(&support::folder("event-policy-function-fetch"));
-    for sql in [
+    db.run_all(&[
         "CREATE TABLE t (id INTEGER PRIMARY KEY, secret TEXT NOT IN EVENTS)",
         "CREATE TABLE result (id INTEGER PRIMARY KEY, secret TEXT)",
         "CREATE FUNCTION copy_secret AS 'INSERT INTO result VALUES ($t.id, $t.secret)'",
@@ -956,9 +939,7 @@ fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refuse
         "CREATE EVENT TYPE removed WHEN DELETE ON t",
         "CREATE SINK out FUNCTION copy_secret",
         "CREATE ROUTE r EVENT made TO out",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     for sql in [
         "CREATE TABLE bad (id INTEGER PRIMARY KEY NOT IN EVENTS)",
         "CREATE EVENT TYPE bad_purge WHEN PURGE ON t INCLUDE (secret)",
@@ -992,7 +973,7 @@ fn pinned_log(name: &str) -> (Database, Arc<AtomicU64>, Arc<AtomicU64>) {
     let mut options = support::clock_options(Arc::new(support::At(now.clone())));
     options.storage = Some(storage);
     let db = support::open_with(&support::folder(name), options).unwrap();
-    for sql in [
+    db.run_all(&[
         "SET EVENT_RETENTION_SIZE UNLIMITED",
         "SET EVENT_RETENTION_AGE '1 day'",
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",
@@ -1001,9 +982,7 @@ fn pinned_log(name: &str) -> (Database, Arc<AtomicU64>, Arc<AtomicU64>) {
         "CREATE ROUTE r EVENT made TO pinned",
         "INSERT INTO t VALUES (1)",
         "CREATE TABLE unpinned (id INTEGER PRIMARY KEY)",
-    ] {
-        run(&db, sql);
-    }
+    ]);
     (db, now, reads)
 }
 

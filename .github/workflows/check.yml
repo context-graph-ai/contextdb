@@ -26,8 +26,8 @@ env:
   # The shipped code, rounded up to 500 lines; the tests, rounded up to 10; the lines of tests,
   # rounded up to 500. Each holds from both sides, at most the number and within one rounding of
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
-  # only when a planned stage of the work ends, never inside a fix (v2/AGENTS.md). Neither size
-  # ever passes 150,000 lines or 1,000 tests.
+  # only by the maintainer, never inside a fix (v2/AGENTS.md). Neither size ever passes 150,000
+  # lines or 1,000 tests.
   SHIPPED_LINES: 46000
   TESTS: 760
   TEST_LINES: 57000
@@ -75,6 +75,14 @@ jobs:
           old+=$(grep -nE '^\| `waiting`' v2/AGENTS.md || true)
           echo "$old"
           test -z "$old"
+      # Comments, messages and pages say what the code does. A plan's ticket, step, section or
+      # review round, a commit id or a pointer to the change that made a line ages the moment the
+      # work lands.
+      - name: No plan, ticket, review round or commit id in the code, its tests or its pages
+        run: |
+          leaks=$(git grep -nIP 'LEAN-[A-Z]*[0-9]|\bPR[ ][0-9]|(?i:\b(same|this|that|the|next|later)[ ]pull[ ]request)|(?i:\bstep[ ][0-9])|(?i:\bdesign([ ]section)?[ ][0-9F])|(?i:\bsection[ ][0-9]+,)|\bF[1-9]\b|\(S[0-9]|\bS[0-9][ ]rule|(?i:fix[ ]round)|(?i:\bround[ ][0-9])|\breview[ ][0-9]+[ ]R[0-9]|planned[ ]stage|is[ ]planned[ ]at|(?i:root[ ]intent)|\bintent:[0-9]|(?i:sheet[ ]section)|(?i:the[ ]sheet)|\bbar[ ][0-9]|(?i:\bslice[- ]?[0-9])|\b(?=[0-9a-f]{9}\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{9}\b' -- v2 .github/workflows/check.yml ':!v2/Cargo.lock' || true)
+          echo "$leaks"
+          test -z "$leaks"
 
   test:
     strategy:
@@ -110,7 +118,12 @@ jobs:
           export LC_ALL=C
           fork=$(cargo metadata --format-version 1 --locked --manifest-path v2/Cargo.toml | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path | rtrimstr("/Cargo.toml")')
           { cargo nextest list --color never --manifest-path v2/Cargo.toml --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; find "$fork/src" "$fork/tests" -name '*.rs' -exec awk '/#\[test\]/ {t=1; next} t && /fn [a-z]/ {sub(/.*fn /, ""); sub(/[(<].*/, ""); print; t=0}' {} +; find v2/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
-          tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" v2/AGENTS.md docs/performance/README.md | tr -d '\140' | sort -u > "$RUNNER_TEMP/named-guards"
+          tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" v2/AGENTS.md docs/performance/README.md | tr -d '\140' > "$RUNNER_TEMP/named-guards"
+          # Each page's anchor names the tests or SQL scripts that hold the sentence above it; an
+          # anchor is one line, so a malformed one fails here rather than being read as none.
+          test -z "$(grep -rnE --include='*.md' '<!--[^>]*enforced' v2 | grep -vE ':[0-9]+: *<!-- enforced by: [a-z0-9_.]+(, [a-z0-9_.]+)* -->$')"
+          grep -rhoE --include='*.md' '<!-- enforced by: [^>]*-->' v2 | sed -E 's/^<!-- enforced by: //; s/ -->$//' | tr ',' '\n' | sed -E 's/^ +//; s/\.sql$//' >> "$RUNNER_TEMP/named-guards"
+          sort -u -o "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/named-guards"
           comm -23 "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/listed-guards" > "$RUNNER_TEMP/missing-guards"
           cat "$RUNNER_TEMP/missing-guards"
           test ! -s "$RUNNER_TEMP/missing-guards"
@@ -216,7 +229,7 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.138
-      - name: Mutate the lines this pull request changed
+      - name: Mutate the lines changed since the base branch
         env:
           BASE_REF: ${{ inputs.base_ref || 'dev' }}
           NEXTEST_PROFILE: mutants

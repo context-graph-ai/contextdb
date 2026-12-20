@@ -537,13 +537,11 @@ fn a_count_with_every_column_given_is_its_own_group_and_never_one_its_text_begin
 
     // Staged inserts and deletes in the groups counted, one group emptied and one row moved.
     let tx = db.transaction().expect("begin");
-    for sql in [
+    tx.run_all(&[
         "INSERT INTO marks (id, day, kind) VALUES (6, 5, 'a'), (7, 5, 'abc'), (8, 7, 'ab')",
         "DELETE FROM marks WHERE id IN (1, 5)",
         "UPDATE marks SET kind = 'abc' WHERE id = 4",
-    ] {
-        support::run(&tx, sql);
-    }
+    ]);
     for (filter, rows) in [
         ("day = 5 AND kind = 'a'", 1),
         ("day = 5 AND kind = 'ab'", 1),
