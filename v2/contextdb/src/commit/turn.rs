@@ -435,11 +435,8 @@ impl Open {
                 cause.depth,
             )
         {
-            let sink = locked(&self.active_sink)
-                .clone()
-                .ok_or_else(|| Error::PlanError("a callback write has no active sink".into()))?;
             let error = Error::SinkCascadeDepthExceeded {
-                sink,
+                sink: self.deliveries.active_sink(),
                 depth: cause.depth,
             };
             return Err(self.refuse_write(held, staged, error));

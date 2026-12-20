@@ -975,7 +975,15 @@ fn grant(db: &Database, id: i64) {
 fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let folder = folder("disconnected-after-choice");
     let clock = Arc::new(Hooked::default());
-    let options = clock_options(clock.clone());
+    let mut options = clock_options(clock.clone());
+    let during_admission = Arc::new(Mutex::new(None::<SinkConnection>));
+    let armed = during_admission.clone();
+    options.plugin = Some(refusing_plugin(move || {
+        if let Some(connection) = armed.lock().unwrap().take() {
+            connection.disconnect();
+        }
+        None
+    }));
     // Agent `a` may see rows 1 and 3; row 2 is passed over.
     let db = store_with_grants(&folder, options, &[], &[(1, 1), (2, 2), (3, 1)]);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -998,7 +1006,30 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let next = connect(&db, "out");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     assert_eq!(row_ids(&next.events), [2, 3]);
-    drop(next);
+    // After an idle gap the sink starts at its first new delivery. Disconnect this time
+    // from before_commit, after selection and the check under the turn but before the call.
+    run(&db, "CREATE TABLE quiet (id INT PRIMARY KEY)");
+    db.execute(
+        "INSERT INTO notes VALUES (4, $acl)",
+        &params! { "acl" => acl(1) },
+    )
+    .unwrap();
+    let event = shown_event_id(&row_events(&db)[0]);
+    assert_eq!(sink_row(&db, "out")["next_event"], text(&event.to_string()));
+    *during_admission.lock().unwrap() = Some(next.connection);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(row_ids(&next.events), [2, 3]);
+    let metrics = db.sink_metrics("out").unwrap();
+    assert_eq!((metrics.queued, metrics.uncertain), (1, 0));
+    let pending = sink_row(&db, "out");
+    assert_ne!(pending["next_event"], text(&event.to_string()));
+    assert_eq!(whole(&pending, "attempts"), 0);
+    db.verify().unwrap();
+    let replacement = connect(&db, "out");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(row_ids(&replacement.events), [4]);
+    assert_eq!(replacement.events.lock().unwrap()[0].event_id, event);
+    drop(replacement);
     close(db);
 }
 

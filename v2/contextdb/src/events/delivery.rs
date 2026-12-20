@@ -53,8 +53,7 @@ pub(crate) struct Deliveries {
     pub(crate) callbacks: Mutex<BTreeMap<String, Arc<ConnectedSink>>>,
     /// Held by a delivery pass, a `PURGE` and a seek, so that one runs at a time.
     pub(crate) active: Mutex<()>,
-    /// The thread inside this store's host sink callback and the cause of its reactions.
-    active_thread: Mutex<Option<(std::thread::ThreadId, Option<CommitCause>)>>,
+    active_thread: Mutex<ActiveCall>,
     counters: Mutex<BTreeMap<String, SinkCounters>>,
     /// The generation the next connection is given.
     next: AtomicU64,
@@ -65,6 +64,24 @@ pub(crate) struct Deliveries {
     /// Where the last pass that made all its calls left its sinks, for the next pass to go on
     /// from.
     resume: Mutex<Option<Resume>>,
+}
+
+/// The thread inside a sink callback or releasing its code. Only a callback has a cause.
+/// Its name stays charged to the delivery and goes back to it even on unwind.
+#[derive(Default)]
+struct ActiveCall {
+    thread: Option<std::thread::ThreadId>,
+    sink: String,
+    cause: Option<CommitCause>,
+}
+
+struct Restore<'a>(&'a Mutex<ActiveCall>, ActiveCall, &'a mut String);
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        std::mem::swap(&mut *locked(self.0), &mut self.1);
+        *self.2 = std::mem::take(&mut self.1.sink);
+    }
 }
 
 /// Where the last delivery pass that made all its calls left each of its sinks, and which sink
@@ -375,27 +392,37 @@ impl Deliveries {
 
     /// Whether this thread is inside one of this store's host sink callbacks.
     pub(crate) fn in_sink_call(&self) -> bool {
-        locked(&self.active_thread).is_some_and(|(thread, _)| thread == std::thread::current().id())
+        locked(&self.active_thread).thread == Some(std::thread::current().id())
     }
 
     /// The cause of a commit on this thread while it handles an event.
     pub(crate) fn cause_here(&self) -> Option<CommitCause> {
-        locked(&self.active_thread)
-            .filter(|(thread, _)| *thread == std::thread::current().id())
-            .and_then(|(_, cause)| cause)
+        let call = locked(&self.active_thread);
+        call.cause
+            .filter(|_| call.thread == Some(std::thread::current().id()))
+    }
+
+    /// Copies the name only for a refused write with a cause on this thread.
+    pub(crate) fn active_sink(&self) -> String {
+        locked(&self.active_thread).sink.clone()
     }
 
     /// Runs a host sink with [`Deliveries::in_sink_call`] true for this store and catches its
     /// panic, restoring the earlier thread and cause however the sink ends.
     pub(crate) fn during_sink_call<T>(
         &self,
+        name: &mut String,
         cause: Option<CommitCause>,
         run: impl FnOnce() -> T,
     ) -> std::thread::Result<T> {
-        let earlier = locked(&self.active_thread).replace((std::thread::current().id(), cause));
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-        *locked(&self.active_thread) = earlier;
-        ran
+        let mut call = ActiveCall {
+            thread: Some(std::thread::current().id()),
+            sink: std::mem::take(name),
+            cause,
+        };
+        std::mem::swap(&mut *locked(&self.active_thread), &mut call);
+        let _restore = Restore(&self.active_thread, call, name);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
     }
 
     /// Lets go of `held`, which may be the last hold on a sink's callback, as a sink call is
@@ -403,6 +430,6 @@ impl Deliveries {
     /// destructor that runs a statement needing the delivery lock the caller holds is refused
     /// `CallbackReentry` instead of waiting on its own thread. A destructor's panic is caught.
     pub(crate) fn release<T>(&self, held: T) {
-        let _ = self.during_sink_call(None, move || drop(held));
+        let _ = self.during_sink_call(&mut String::new(), None, move || drop(held));
     }
 }

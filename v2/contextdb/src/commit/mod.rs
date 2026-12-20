@@ -248,8 +248,6 @@ pub(crate) struct Open {
     pub(crate) subscribers: Mutex<observers::Subscribers>,
     pub(crate) deliveries: Arc<crate::events::Deliveries>,
     pub(crate) access_denials: crate::events::AccessDenials,
-    /// The name of the callback sink whose call can cause a write on its thread.
-    pub(crate) active_sink: Mutex<Option<String>>,
     pub(crate) triggers: Triggers,
     path: PathBuf,
     storage: Option<WrapStorage>,
@@ -597,7 +595,6 @@ impl Open {
                 deliveries.access_denials_dropped.clone(),
             ),
             deliveries,
-            active_sink: Mutex::new(None),
             retention: Mutex::default(),
             path: path.into(),
             storage: options.storage.clone(),

@@ -353,7 +353,8 @@ impl ChangeSet {
         })
     }
 
-    /// Adds the deliveries and their billed bytes. `first` is where a sink with no record starts.
+    /// Adds the deliveries and their billed bytes. An idle sink can skip the unrelated
+    /// events up to the first new delivery without losing its record of earlier misses.
     /// Overflow of either count is damage.
     pub(crate) fn add_waiting(
         &mut self,
@@ -365,6 +366,9 @@ impl ChangeSet {
         let mut position = self
             .staged_position(sink)?
             .unwrap_or(SinkPosition::new(first));
+        if position.waiting == 0 && deliveries > 0 {
+            position.next = position.next.max(first);
+        }
         let add = |count: u64, extra| {
             count
                 .checked_add(extra)

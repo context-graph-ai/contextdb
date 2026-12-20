@@ -1,6 +1,7 @@
 //! A SQL sink's function uses values saved in the event or read from the row by key.
 //! Its writes commit with the sink's position. A refusal becomes the sink's last failure.
 
+use super::settle::{stage_outcome, unavailable, with_outcome_saved};
 use super::*;
 use crate::settings::{Declared, Setting};
 
