@@ -1864,7 +1864,15 @@ INSERT INTO notes (id, tag) VALUES (1, 'a'), (2, 'b');
     let trigger_syntax = "CREATE TRIGGER <name> AFTER INSERT|UPDATE|DELETE [OR ...] \
                           ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();";
     assert!(
-        help.stdout.lines().any(|line| line == trigger_syntax),
+        help.stdout
+            .lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|lines| lines
+                == [
+                    trigger_syntax,
+                    "  AFTER takes one change per trigger. Use separate triggers instead of OR."
+                ]),
         "{}",
         help.stdout
     );
