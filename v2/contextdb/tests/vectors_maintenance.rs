@@ -94,8 +94,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     // Before any cycle every vector is pending; a reopen and a reader read the same rows.
     let pending = examined(&db, "nothing sealed");
     // Nothing seals unless a cycle is called: not a search, not a close, not an open.
-    support::close(db);
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     assert_eq!(examined(&db, "nothing sealed, after reopen"), pending);
     let reader = support::open_reader(&folder, None);
     assert_eq!(examined(&reader, "nothing sealed, a reader"), pending);
@@ -156,9 +155,13 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     }
 
     // A cycle reports exactly the vectors that came to wait since the one before.
-    let position = |db: &Database| support::watermark(db);
     // Ten new rows.
     support::insert_docs(&db, 4197..=4206, DIMENSION, |_| "a".to_owned());
+    db.run_all(&[
+        "CREATE TABLE other (id INT PRIMARY KEY, v VECTOR(8))",
+        "INSERT INTO other VALUES (1, [1, 0, 0, 0, 0, 0, 0, 0])",
+        "DROP TABLE other",
+    ]);
     assert_eq!(cycle(&db), (10, 0));
     // A sealed row whose vector changes, twice, waits once.
     for fresh in [94_101, 94_102] {
@@ -177,10 +180,13 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     // A row with no vector, and a sealed row that is deleted, leave nothing to seal.
     support::insert_doc(&db, 4212, "a", None).expect("a row with no vector");
     support::run(&db, "DELETE FROM docs WHERE id = 2");
-    let before = position(&db);
+    let before = support::watermark(&db);
+    let deleted = support::run(&db, "DELETE FROM docs WHERE FALSE");
+    assert_eq!(deleted.rows_affected(), 0);
+    assert_eq!(support::watermark(&db), before);
     assert_eq!(cycle(&db), (0, 0));
     // Deleted vector pages may compact without changing the logical position.
-    assert_eq!(position(&db), before);
+    assert_eq!(support::watermark(&db), before);
     // A sealed row that moves to the other partition waits there.
     support::run(&db, "UPDATE docs SET ctx = 'b' WHERE id = 3");
     assert_eq!(cycle(&db), (1, 0));
@@ -189,7 +195,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     // An empty store seals nothing; its internal metadata can still compact.
     let folder = support::folder("sealing-nothing");
     let db = support::open(&folder);
-    let before = position(&db);
+    let before = support::watermark(&db);
     let report = db
         .run_maintenance_cycle()
         .expect("a cycle of an empty store");
@@ -207,13 +213,13 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         .map(count),
         [0; 7]
     );
-    assert_eq!(position(&db), before);
+    assert_eq!(support::watermark(&db), before);
     support::declare(&db);
     support::insert(&db, 1..=10);
-    let before = position(&db);
+    let before = support::watermark(&db);
     assert_eq!(cycle(&db), (0, 0));
     // This table has no vectors; physical maintenance leaves the logical position alone.
-    assert_eq!(position(&db), before);
+    assert_eq!(support::watermark(&db), before);
     support::assert_rows_are(&db, 1..=10);
 
     // A commit that leaves a partition at its limit of unindexed vectors, one block of the
@@ -400,8 +406,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     let (db, _) = open_with_worker(&folder, true, Some((checked, allowed)));
     entered.recv().unwrap();
     release.send(()).unwrap();
-    support::close(db);
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     let pending = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR docs.v").remove(1);
     assert_eq!(support::whole(&pending, "pending_tuples"), 1);
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 30 SECONDS");

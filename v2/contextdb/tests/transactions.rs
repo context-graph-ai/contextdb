@@ -96,8 +96,7 @@ fn a_transaction_sees_its_own_writes_and_a_dropped_or_rolled_back_one_leaves_not
         newest,
         "a transaction whose DELETE matched no row",
     );
-    support::close(db);
-    support::assert_rows_are(&support::open(&folder), 1..=3);
+    support::assert_rows_are(&support::reopen(db, &folder), 1..=3);
 }
 
 #[test]
@@ -616,9 +615,7 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
 
 #[test]
 fn a_delete_of_thousands_of_rows_fits_the_default_limit() {
-    let db = support::open(&support::folder("big-delete"));
-    support::declare(&db);
-    support::insert_together(&db, 1..=4096);
+    let db = support::open_with_rows(&support::folder("big-delete"), 1..=4096);
     support::run(&db, &format!("UPDATE t SET name = '{}'", "x".repeat(544)));
     assert_eq!(support::run(&db, "DELETE FROM t").rows_affected(), 4096);
 }

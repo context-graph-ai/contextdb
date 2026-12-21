@@ -146,8 +146,7 @@ fn a_creation_cut_anywhere_leaves_no_store_or_the_old_one_whole() {
                 used, data,
                 "{what}: room counts the data the open ended with"
             );
-            support::close(db);
-            support::assert_rows_are(&support::open(&folder), 1..=3);
+            support::assert_rows_are(&support::reopen(db, &folder), 1..=3);
         }
     }
 }
@@ -160,15 +159,12 @@ fn what_was_committed_is_there_after_close_and_reopen() {
     support::insert(&db, 1..=20);
     support::insert_together(&db, 21..=40);
     support::run(&db, "DELETE FROM t WHERE id > 35");
-    support::close(db);
-
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     support::assert_rows_are(&db, 1..=35);
 
     // The reopened store goes on from there.
     support::insert(&db, 36..=36);
-    support::close(db);
-    support::assert_rows_are(&support::open(&folder), 1..=36);
+    support::assert_rows_are(&support::reopen(db, &folder), 1..=36);
 
     // Closes of every clone from many threads at once let go of the store, and the folder then
     // opens for writing.
@@ -200,9 +196,7 @@ fn an_ivf_is_there_after_close_and_reopen() {
     };
     let before = state(&db);
     assert_eq!(support::field(&before.0[0], "lists"), &Value::Int64(45));
-    support::close(db);
-
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     assert!(state(&db) == before, "the IVF after reopen");
     // Nothing is left to build: a cycle makes no commit.
     assert_eq!(support::maintenance(&db), (1, 0));
@@ -325,8 +319,7 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
         ["raced"],
         "the winner's destination is all the race added"
     );
-    support::close(copy);
-    let copy = support::open(&dest);
+    let copy = support::reopen(copy, &dest);
     assert_eq!(int(&copy, "SELECT COUNT(*) FROM docs"), 2002);
     assert_eq!(int(&db, "SELECT COUNT(*) FROM docs"), 2001);
     support::close(copy);
@@ -502,9 +495,7 @@ fn the_content_size_is_the_live_bytes_and_its_walk_reads_each_record_once() {
     run(&db, "PURGE FROM t WHERE id > 200");
     assert_eq!(size(&db), twin("content-200", 1..=200), "live rows only");
     // A table that declares no history keeps a deleted row's versions, there to read (entry 5).
-    let kept = support::open(&support::folder("content-kept"));
-    support::declare(&kept);
-    support::insert_together(&kept, 1..=1);
+    let kept = support::open_with_rows(&support::folder("content-kept"), [1]);
     run(&kept, "DELETE FROM t WHERE id = 1");
     let versions = kept.row_versions("t", &[Value::Int64(1)], 1).unwrap();
     assert!(!versions.rows.rows().is_empty(), "history is kept");
@@ -629,11 +620,10 @@ fn the_last_close_returns_the_first_failure_and_closes_the_file() {
     }
     // A transaction that is never ended keeps the store open: the close is refused for as long
     // as it is counted, and every refusal gives back a handle that answers.
-    let db = support::open(&support::folder("last-close-forgotten"));
+    let mut db = support::open(&support::folder("last-close-forgotten"));
     support::declare(&db);
     support::insert(&db, 1..=3);
     std::mem::forget(db.transaction().expect("begin"));
-    let mut db = db;
     for attempt in 1..=2 {
         let Err(contextdb::CloseError::StillHeld(back)) = db.close() else {
             panic!("close {attempt} tore the store down under a transaction that is still open");
@@ -659,22 +649,21 @@ fn a_failed_open_hook_runs_no_close_hook_and_on_query_sees_every_statement() {
     options.plugin = Some(failing.clone());
     let opened = support::open_with(&support::folder("hook-open-fails"), options);
     assert!(opened.is_err(), "the open hook's failure refuses the open");
-    assert_eq!(
-        failing.closes.load(SeqCst),
-        0,
-        "no on_close after a failed on_open"
-    );
+    assert_eq!(failing.closes.load(SeqCst), 0, "no close after failed open");
     let hooks = Arc::new(Hooks::default());
     let mut options = DatabaseOpenOptions::default();
     options.plugin = Some(hooks.clone());
-    let db = support::open_with(&support::folder("hook-hears-all"), options).unwrap();
+    let folder = support::folder("hook-hears-all");
+    let db = support::open_with(&folder, options.clone()).unwrap();
     support::refusal(&db, "SELEC 1");
     let heard = hooks.heard.lock().unwrap().clone();
-    assert!(
-        heard.iter().any(|s| s.contains("SELEC 1")),
-        "on_query sees bad SQL: {heard:?}"
-    );
+    let saw_bad_sql = heard.iter().any(|s| s.contains("SELEC 1"));
+    assert!(saw_bad_sql, "on_query sees bad SQL: {heard:?}");
     support::close(db);
+    let before = hooks.closes.load(SeqCst);
+    let db = support::open_with(&folder, options).unwrap();
+    drop(db);
+    assert_eq!(hooks.closes.load(SeqCst), before + 1);
 }
 
 /// An open that dropped a damaged newest commit and then fails (here, the host's `on_open`) still
@@ -943,8 +932,7 @@ fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is
     tx.commit().unwrap();
     // A clean close gives back the free pages at the end of the file, so the pages the delete
     // frees are the only room below the end, and they wait for the next commit.
-    support::close(db);
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     run(&db, "DELETE FROM notes WHERE id < 3");
     let before = support::watermark(&db);
     for step in 0.. {
@@ -959,8 +947,7 @@ fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is
             break;
         }
     }
-    support::close(db);
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     assert_eq!(
         support::watermark(&db),
         before,
@@ -973,8 +960,7 @@ fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is
         before.get() + 1,
         "the user's next commit is the next number"
     );
-    support::close(db);
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     assert_eq!(support::watermark(&db), next, "and is kept");
     support::close(db);
 }
@@ -995,12 +981,10 @@ fn store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_dis
         support::open(&around.join("copy")).store_id().unwrap(),
         original
     );
-    support::close(db);
-    let db = support::open(&folder);
+    let db = support::reopen(db, &folder);
     assert_eq!(db.store_id().unwrap(), original);
     run(&db, "REGENERATE STORE_ID");
     let changed = db.store_id().unwrap();
     assert_ne!(changed, original);
-    support::close(db);
-    assert_eq!(support::open(&folder).store_id().unwrap(), changed);
+    assert_eq!(support::reopen(db, &folder).store_id().unwrap(), changed);
 }

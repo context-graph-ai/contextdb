@@ -11,9 +11,7 @@ fn pinned(db: &Database) -> ReadSession {
 #[test]
 fn a_pinned_moment_survives_changes_and_reopen_under_the_handles_memory_cap() {
     let folder = support::folder("pinned-moment-cap");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=3);
+    let db = support::open_with_rows(&folder, 1..=3);
     let snapshot = pinned(&db);
     let receipt = snapshot.committed_watermark().unwrap();
     assert_eq!(receipt, db.committed_watermark().unwrap());

@@ -261,8 +261,7 @@ fn a_row_whose_indexed_value_is_60_000_bytes_is_stored_and_found_reading_one_row
         .expect("look a row up through the new index");
     assert_eq!((ids(&found), found.rows_examined()), (vec![5], 1));
 
-    support::close(db);
-    check(&support::open(&folder));
+    check(&support::reopen(db, &folder));
 }
 
 #[test]

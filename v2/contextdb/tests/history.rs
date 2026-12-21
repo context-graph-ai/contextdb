@@ -42,6 +42,11 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
         3,
     );
     updated(&db, "kept", "SYNC CONFLICT KEEP LATEST", 3);
+    let before = support::watermark(&db);
+    let purged = support::run(&db, "PURGE FROM kept WHERE n = 2");
+    assert_eq!(purged.rows_affected(), 0);
+    assert_eq!(support::watermark(&db), before);
+    assert_eq!(support::int(&db, "SELECT n FROM kept WHERE id = 1"), 3);
     let newest_first = [2, 1, 0].map(Value::Int64).to_vec();
     assert_eq!(versions(&db, "plain", 128), (newest_first.clone(), false));
     assert_eq!(

@@ -225,9 +225,7 @@ fn a_cursors_pages_carry_their_own_charge() {
     const BODY: usize = 64 << 10;
     for file in [false, true] {
         let folder = support::folder(&format!("cursor-page-charge-{file}"));
-        let db = support::open(&folder);
-        support::declare(&db);
-        support::insert_together(&db, 1..=6);
+        let db = support::open_with_rows(&folder, 1..=6);
         let q = params! {"body" => support::letters(1, BODY)};
         db.execute("UPDATE t SET name = $body", &q).unwrap();
         let mut limits = support::reader_options(None).limits;
@@ -434,9 +432,7 @@ fn a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limi
 #[test]
 fn a_default_cursor_gives_a_hundred_rows_a_page_and_leaves_nothing() {
     let folder = support::folder("cursor-default-page");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=101);
+    let _db = support::open_with_rows(&folder, 1..=101);
     let s = contextdb::ReadSession::open(&folder, Default::default()).unwrap();
     let (sql, q) = ("SELECT id FROM t", params! {});
     let idle = (drop(s.open_cursor(sql, &q)), support::memory_used(&s)).1;

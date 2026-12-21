@@ -85,6 +85,10 @@ CREATE TABLE roots (id INTEGER PRIMARY KEY);
 CREATE TABLE leaves (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES roots(id));
 INSERT INTO roots VALUES (1), (2);
 INSERT INTO leaves VALUES (10, 1), (20, 2);
+PURGE FROM roots WHERE id = 1;
+----
+error: ForeignKeyViolation | foreign key violation: roots is still referenced by leaves (pid) = (1)
+
 PURGE FROM roots WHERE id = 1, leaves WHERE pid = 1;
 SELECT id FROM roots ORDER BY id;
 ----

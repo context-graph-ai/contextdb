@@ -58,8 +58,7 @@ fn a_statement_that_would_cross_the_limit_is_refused_by_name_and_committed_rows_
     support::assert_rows_are(&db, 1..=10);
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM big"), 0);
     support::insert(&db, 11..=11);
-    support::close(db);
-    support::assert_rows_are(&support::open(&folder), 1..=11);
+    support::assert_rows_are(&support::reopen(db, &folder), 1..=11);
 }
 
 #[test]
@@ -230,9 +229,7 @@ fn the_large_value_is_refused_and_its_row_counted(on: &impl Run, limit: usize) {
 #[test]
 fn memory_in_use_goes_back_when_a_result_is_dropped() {
     let folder = support::folder("memory-goes-back");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=1000);
+    let db = support::open_with_rows(&folder, 1..=1000);
     // Run the scan once before measuring, so that anything the first statement sets up for good
     // is already there.
     let _ = support::run(&db, support::SCAN);
@@ -350,9 +347,7 @@ fn memory_in_use_goes_back_when_a_result_is_dropped() {
 /// keeps of its right sides, thirty rows, and a tenth of the 10,000 joined rows.
 #[test]
 fn an_in_list_over_a_join_needs_the_room_of_the_same_list_over_a_table() {
-    let db = support::open(&support::folder("in-list-over-a-join"));
-    support::declare(&db);
-    support::insert_together(&db, 1..=10_000);
+    let db = support::open_with_rows(&support::folder("in-list-over-a-join"), 1..=10_000);
     support::run(&db, "CREATE TABLE d (n INTEGER PRIMARY KEY)");
     support::run(
         &db,
@@ -399,9 +394,7 @@ fn an_in_list_over_a_join_needs_the_room_of_the_same_list_over_a_table() {
 #[test]
 fn a_list_is_charged_as_it_grows_and_given_back_when_its_select_is_done() {
     let folder = support::folder("memory-lists");
-    let db = support::open(&folder);
-    support::declare(&db);
-    support::insert_together(&db, 1..=20_000);
+    let db = support::open_with_rows(&folder, 1..=20_000);
     let limit = support::used(&db) + MIB;
     db.set_memory_limit(limit as u64)
         .expect("1 MiB above what is in use");

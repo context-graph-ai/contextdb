@@ -18,10 +18,10 @@ const RECORDS: [&str; 3] = ["entities", "incidents", "notifications"];
 fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
     for event in [RowOperation::Insert, RowOperation::Update] {
         let updating = event == RowOperation::Update;
-        let outcomes = "commit rollback refused narrowed reentry panic control rewind self overtaken swap reuse";
+        let outcomes = "commit rollback refused narrowed reentry panic control rewind self streaming overtaken swap reuse";
         for outcome in outcomes.split_whitespace() {
             let probe = matches!(outcome, "swap" | "reuse");
-            if (outcome == "overtaken" && !updating) || (probe && updating) {
+            if (matches!(outcome, "overtaken" | "streaming") && !updating) || (probe && updating) {
                 continue;
             }
             let moved = 2 * i64::from(updating && outcome == "commit");
@@ -86,7 +86,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                         refusal(host, "INSERT INTO parents VALUES (99), (99)");
                         refusal(host, "INSERT INTO parents VALUES (NULL)");
                     }
-                    "self" => {
+                    "self" | "streaming" => {
                         host.execute(
                             "UPDATE notes SET pid = 0 WHERE id = $id",
                             &params! { "id" => ctx.values["id"].clone() },
@@ -205,59 +205,63 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 run(&handle, "INSERT INTO parents VALUES (99)");
                 continue;
             }
-            let tx = handle.transaction().expect("begin");
-            if !updating && outcome == "rewind" {
-                run(&tx, "UPDATE notes SET pid = 0");
-            }
-            if !updating && matches!(outcome, "commit" | "rewind") {
-                run(&tx, "DELETE FROM notes");
-            }
-            if moved > 0 {
-                run(&tx, "UPDATE notes SET id = id + 2");
-            }
-            run(&tx, sql);
-            assert!(seen.lock().unwrap().is_empty(), "only fires at commit");
-            if outcome == "overtaken" {
-                run(&db, "DELETE FROM notes WHERE id = 1");
-                let result = tx.commit();
-                assert!(
-                    matches!(result, Err(Error::ConditionalUpdateConflict { count: 1 })),
-                    "{result:?}"
-                );
-                assert!(seen.lock().unwrap().is_empty());
-                continue;
-            }
-            if outcome == "rollback" {
-                tx.rollback();
-            } else if matches!(outcome, "panic" | "control") {
-                let error = tx.commit().unwrap_err();
-                let shown = error.to_string();
-                if outcome == "panic" {
-                    let Error::TriggerCallbackFailed {
-                        trigger_name,
-                        reason,
-                    } = error
-                    else {
-                        panic!("{outcome}: {shown}");
-                    };
-                    assert_eq!(trigger_name, "derive");
-                    assert_eq!(reason, format!("panic: {}... (4103 bytes)", "x".repeat(57)));
-                    assert!(shown.contains(&format!("derive: {reason}")), "{shown}");
-                } else {
-                    assert!(matches!(error, Error::CallbackReentry { .. }), "{shown}");
-                    assert!(shown.contains("refused in a callback"), "{shown}");
-                }
-            } else if outcome == "refused" {
-                let result = tx.commit();
-                assert!(matches!(result, Err(Error::ForeignKeyViolation { .. })));
-            } else if outcome == "narrowed" {
-                assert!(
-                    matches!(tx.commit(), Err(Error::ScopeLabelViolation { table }) if table == "parents")
-                );
+            if outcome == "streaming" {
+                assert_eq!(run(&handle, sql).rows_affected(), 2);
             } else {
-                tx.commit().expect("callback supplies referenced parents");
+                let tx = handle.transaction().expect("begin");
+                if !updating && outcome == "rewind" {
+                    run(&tx, "UPDATE notes SET pid = 0");
+                }
+                if !updating && matches!(outcome, "commit" | "rewind") {
+                    run(&tx, "DELETE FROM notes");
+                }
+                if moved > 0 {
+                    run(&tx, "UPDATE notes SET id = id + 2");
+                }
+                run(&tx, sql);
+                assert!(seen.lock().unwrap().is_empty(), "only fires at commit");
+                if outcome == "overtaken" {
+                    run(&db, "DELETE FROM notes WHERE id = 1");
+                    let result = tx.commit();
+                    assert!(
+                        matches!(result, Err(Error::ConditionalUpdateConflict { count: 1 })),
+                        "{result:?}"
+                    );
+                    assert!(seen.lock().unwrap().is_empty());
+                    continue;
+                }
+                if outcome == "rollback" {
+                    tx.rollback();
+                } else if matches!(outcome, "panic" | "control") {
+                    let error = tx.commit().unwrap_err();
+                    let shown = error.to_string();
+                    if outcome == "panic" {
+                        let Error::TriggerCallbackFailed {
+                            trigger_name,
+                            reason,
+                        } = error
+                        else {
+                            panic!("{outcome}: {shown}");
+                        };
+                        assert_eq!(trigger_name, "derive");
+                        assert_eq!(reason, format!("panic: {}... (4103 bytes)", "x".repeat(57)));
+                        assert!(shown.contains(&format!("derive: {reason}")), "{shown}");
+                    } else {
+                        assert!(matches!(error, Error::CallbackReentry { .. }), "{shown}");
+                        assert!(shown.contains("refused in a callback"), "{shown}");
+                    }
+                } else if outcome == "refused" {
+                    let result = tx.commit();
+                    assert!(matches!(result, Err(Error::ForeignKeyViolation { .. })));
+                } else if outcome == "narrowed" {
+                    assert!(
+                        matches!(tx.commit(), Err(Error::ScopeLabelViolation { table }) if table == "parents")
+                    );
+                } else {
+                    tx.commit().expect("callback supplies referenced parents");
+                }
             }
-            let committed = matches!(outcome, "commit" | "rewind" | "self");
+            let committed = matches!(outcome, "commit" | "rewind" | "self" | "streaming");
             assert!(delivered.lock().unwrap().is_empty());
             let expected = usize::from(committed) * 2;
             assert_eq!(
@@ -281,6 +285,10 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
                 assert!(calls.iter().all(|call| call.0 == calls[0].0));
                 let primary: Vec<_> = calls.iter().filter(|call| call.2 == event).collect();
                 assert_ne!(primary[0].1, primary[1].1, "each changed row fires once");
+                if outcome == "streaming" {
+                    assert!(primary.iter().any(|call| call.1 == Value::Int64(1)));
+                    assert!(primary.iter().any(|call| call.1 == Value::Int64(2)));
+                }
             }
             let v = |n| Value::Int64(n + moved);
             let mut expected = if committed {
@@ -288,7 +296,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             } else {
                 before
             };
-            if outcome == "self" {
+            if matches!(outcome, "self" | "streaming") {
                 expected.iter_mut().for_each(|row| row[1] = v(0));
             }
             if committed {
@@ -906,17 +914,21 @@ fn the_event_bus_status_is_charged_by_entry_and_given_back() {
             format!("event_with_a_long_name_{n:04}"),
             format!("sink_with_a_long_name_{n:04}"),
         );
-        run(
-            &tx,
+        tx.run_all(&[
             &format!("CREATE EVENT TYPE {event} WHEN INSERT ON notes"),
-        );
-        run(&tx, &format!("CREATE SINK {sink} TYPE callback"));
-        run(
-            &tx,
+            &format!("CREATE SINK {sink} TYPE callback"),
             &format!("CREATE ROUTE route_with_a_long_name_{n:04} EVENT {event} TO {sink}"),
-        );
+        ]);
     }
     tx.commit().unwrap();
+    let limits = contextdb::ReadLimits {
+        result_bytes: Some(1024),
+        ..Default::default()
+    };
+    let reader = db.read_session(limits).unwrap();
+    assert!(matches!(reader.event_bus_status(),
+        Err(Error::ReadLimitExceeded { field, limit }) if (field, limit) == ("result_bytes", 1024)
+    ));
     drop(db.event_bus_status().unwrap());
     let base = used(&db);
     let status = db.event_bus_status().unwrap();
@@ -937,11 +949,7 @@ fn the_event_bus_status_is_charged_by_entry_and_given_back() {
         "a status of {text} bytes of names was charged {held}: entries are not charged"
     );
     drop(status);
-    assert_eq!(
-        used(&db),
-        base,
-        "the status was not given back when dropped"
-    );
+    assert_eq!(used(&db), base, "the status kept memory after drop");
     // Setting a limit takes room of its own, so the room is set first and then used up by held
     // statuses until one byte less (or exactly) one status's charge is left.
     let whole = (1 << 20) / held + 1;
