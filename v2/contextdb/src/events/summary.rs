@@ -10,7 +10,7 @@ use crate::store::ChangeSet;
 use crate::types::{CommitSource, Result, TxId};
 
 /// A durable commit's summary, as subscribers receive it live after the commit. The saved log
-/// keeps its own records of commits (`types::event`).
+/// keeps its own records of commits, shown by `SHOW EVENTS`.
 ///
 /// Receivers keep its memory charge until the last copy is dropped. Its private lease keeps
 /// queued bytes charged; instances come from subscriptions.

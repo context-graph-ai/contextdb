@@ -161,6 +161,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         );
         let versions = r2.row_versions("t", &[Value::Int64(1)], 4).map(drop);
         assert_eq!(erased(versions), "AuthoritativeErasure");
+        assert_eq!(erased(r2.store_id().map(drop)), "AuthoritativeErasure");
         if turn.is_empty() {
             // A read with no handoff after it checks the frozen view's own emptied file.
             let status = r2.event_bus_status().map(drop);

@@ -360,10 +360,12 @@ impl ReadSession {
     }
     /// The store id at this session's current view, including a pinned view.
     pub fn store_id(&self) -> Result<crate::StoreId> {
-        self.newest()?
-            .newest(&*self.store, &self.quota)?
-            .0
-            .store_id()
+        let (view, _) = self.newest()?.newest(&*self.store, &self.quota)?;
+        handoff(
+            (&self.store, self.writer.as_ref()),
+            Some(&view),
+            view.store_id(),
+        )
     }
     /// Whether a writer currently holds this store, independent of reader admission.
     pub fn writer_running(&self) -> Result<bool> {
@@ -518,10 +520,10 @@ impl ReadSession {
         Ok(())
     }
     fn newest(&self) -> Result<Core> {
+        self.writer.as_ref().map_or(Ok(()), Health::valid)?;
         if let Some(core) = &self.pinned {
             return Ok(core.clone());
         }
-        self.writer.as_ref().map_or(Ok(()), Health::valid)?;
         let view = self.store.view_on(self.quota.standing(), false)?;
         if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
             self.statements.set_limit(limit);
