@@ -456,10 +456,11 @@ impl fmt::Display for Error {
             Error::SinkNotDeclared { sink_name } => write!(f, "sink not declared: {sink_name}; declare it with CREATE SINK"),
             Error::SinkBacklogFull { sink } => write!(
                 f,
-                "sink '{sink}' is owed its byte limit; this write would add to it, so it was \
-                 refused. Deliver the events the sink is owed, end a failed one with ALTER SINK \
-                 {sink} SKIP EVENT 'commit.index', raise its MAX_WAITING_BYTES, or declare it \
-                 with OVERFLOW_POLICY 'drop-oldest' to drop its oldest owed events instead"
+                "sink '{sink}' would be owed more than its MAX_WAITING_BYTES after this write, \
+                 so the write was refused. Let the sink deliver what it is owed, end a failed \
+                 delivery with ALTER SINK {sink} SKIP EVENT 'commit.index', raise its \
+                 MAX_WAITING_BYTES, or declare it with OVERFLOW_POLICY 'drop-oldest' to drop \
+                 its oldest owed events instead"
             ),
             Error::SinkDeliveryNotOwed { sink, event_id } => write!(
                 f,
@@ -480,8 +481,8 @@ impl fmt::Display for Error {
             Error::HistoryTrimmed { requested, oldest } => write!(
                 f,
                 "event {requested} was removed from the log, which begins at event {oldest} now. \
-                 Seek from event {oldest} or later, or pass no event id to start at the oldest \
-                 event kept"
+                 Pass no event id to start at the oldest event kept, or seek from event \
+                 {oldest} or later once the log holds it"
             ),
             Error::EventNotSaved {
                 requested,
@@ -508,9 +509,10 @@ impl fmt::Display for Error {
                 "the engine's own principal, `system`, cannot be given to a handle, reader or sink",
             ),
             Error::EventTooLarge => f.write_str(
-                "an event is too large to save: a text or a list in it is longer than an event \
-                 can hold. Shorten the values the write saves, or declare the long columns NOT \
-                 IN EVENTS so the event leaves them out",
+                "an event is too large to save: a text or a list in it, or the number of events \
+                 its transaction saves, is past what a saved event can hold. Shorten the values \
+                 the write saves, declare the long columns NOT IN EVENTS so the event leaves \
+                 them out, or split the write into smaller transactions",
             ),
             Error::SinkIsSqlFunction { sink } => {
                 write!(f, "sink '{sink}' runs a SQL function and cannot accept a callback")

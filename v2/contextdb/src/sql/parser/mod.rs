@@ -254,9 +254,10 @@ fn statement(pair: Pair) -> Result<Statement> {
 
 /// The refusal for a CREATE SINK the grammar does not read. It lists the clauses a sink takes
 /// and repeats none of the statement's text, which can hold a secret.
-const SINK_CLAUSES: &str = "invalid CREATE SINK clause; after its name a sink takes TYPE \
-                            callback or FUNCTION function, then any of MAX_WAITING_BYTES size, \
-                            OVERFLOW_POLICY 'drop-oldest' or 'refuse-writes', and MAX_ATTEMPTS n";
+const SINK_CLAUSES: &str = "invalid CREATE SINK clause; after its name a sink may take TYPE \
+                            callback or FUNCTION function, then MAX_WAITING_BYTES size, \
+                            OVERFLOW_POLICY 'drop-oldest' or 'refuse-writes' (which needs \
+                            MAX_WAITING_BYTES) and MAX_ATTEMPTS n, each optional";
 
 /// The refusal for text the grammar does not read: where it stopped and the word it stopped at.
 /// In a CREATE SINK statement, or when the statement it stopped in is not known, no word is
