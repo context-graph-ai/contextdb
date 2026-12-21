@@ -2,6 +2,14 @@
 //! `PURGE` and `DROP TABLE` instead replace each row event they reach with a one-byte tombstone,
 //! keeping its id. When a write is refused for room, this works out whether
 //! deleting saved events could make it fit. The events themselves are in `events.rs`.
+//!
+//! A sink is owed an event while its scan of the log has not yet passed the event, or while a
+//! delivery of the event to it is still pending. An event is protected, and so cannot be
+//! deleted, while it is owed to a sink whose declaration keeps its owed events (any sink with a
+//! backlog limit, against the retention limits; only one that refuses writes past that limit,
+//! when a write needs disk room). The summary that records when the event's commit happened
+//! and who made it is protected with it. The code calls a protected
+//! event pinned, and a stretch of protected events within one commit a pinned run.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
@@ -16,11 +24,11 @@ use crate::memory::{Lease, Quota};
 use crate::types::event::EventId;
 use crate::types::{Ceiling, Error, Result, TxId};
 
-// Deleting old events: the oldest saved events are chosen to go, and what deleting them takes.
+// Deleting old events: which of the oldest saved events go, and the memory deleting them needs.
 
 /// The most saved events one batch examines before or during a write. Each
 /// adds at most a page number to the storage library's list of freed pages, so the memory a
-/// batch takes is bounded however large its events. A guesstimate; one at the least.
+/// batch needs has a fixed ceiling however large its events. A rough estimate; one at the least.
 pub(crate) const DELETE_BATCH_KEYS: u64 = 64;
 /// The most saved events one batch examines to make room for a write at the disk limit: as
 /// many as keep the storage library's list of freed pages within the 8,192 that `DRAIN_BYTES`
@@ -28,15 +36,18 @@ pub(crate) const DELETE_BATCH_KEYS: u64 = 64;
 /// pages, more than the room a write is given.
 pub(crate) const DELETE_ROOM_KEYS: u64 = (8_192 - 4_095 - 2 * TREE_DEPTH) / 2;
 
+/// Where a scan of the oldest events goes on from.
 #[derive(Clone, Copy)]
 struct Resume {
     from: EventId,
-    /// Last pinned event that needs its summary, even in the next window.
+    /// The last protected event read so far. Its commit's summary must be kept too, even when
+    /// the scan reaches that summary only in a later batch.
     protected: Option<EventId>,
 }
 
-/// A run of pinned events and deleted gaps within a commit. The next window
-/// can skip it even if earlier events were too new to delete on the previous pass.
+/// A stretch of protected events within one commit, together with any events this scan
+/// deleted between them. A later batch skips the whole stretch without reading its events
+/// again, even if events before it were too new to delete when it was recorded.
 #[derive(Clone, Copy)]
 struct Pinned {
     first: EventId,
@@ -52,17 +63,20 @@ pub(crate) enum Earliest {
     At(i64),
 }
 
-/// The writer takes the scan under its turn and publishes only committed progress.
+/// What the scan of the oldest events has learned, kept between writes. The writer takes it
+/// while it holds its turn and puts it back only with progress that was committed.
 #[derive(Default)]
 pub(crate) struct Retention {
     /// Tables that may have saved row events. Unknown after open, until a full walk or
     /// an empty log. A dropped route can leave events, so only the log proves absence.
     pub(crate) row_events: Option<u128>,
-    /// Minimum time of unpinned events after a complete age scan. Appends can only
-    /// lower the bound, even when the clock rolls back.
+    /// The earliest time of any unprotected event, known once an age scan has read the whole
+    /// log. A new event can only make it earlier, even when the clock goes back.
     pub(crate) earliest: Earliest,
-    /// The sum of the cached runs' bytes, a lower bound on pinned bytes.
+    /// The total bytes of the protected events recorded in `pinned`. Some protected events may
+    /// not be recorded, so the protected events take at least this many bytes.
     pub(crate) pinned_bytes: u64,
+    /// The recorded stretches of protected events, oldest first, so a scan can skip them.
     pinned: VecDeque<Pinned>,
     held: Option<Lease>,
     resume: Option<Resume>,
@@ -90,15 +104,19 @@ impl Retention {
         }
     }
 
-    /// Recheck the settled event's run and any detached summary it protected.
+    /// Forgets what was recorded about an event that may no longer be protected, because a
+    /// delivery of it was settled, so the next scan reads it again. This forgets the event's
+    /// own stretch and, when the commit summary it protected was recorded in a separate stretch
+    /// in a later batch, that stretch too.
     pub(crate) fn release(&mut self, id: EventId) {
         let at = if self.pinned.front().is_some_and(|run| id < run.after.from) {
             0
         } else {
             self.pinned.partition_point(|run| run.after.from <= id)
         };
-        // The detached summary follows its last protecting pin, even if that pin
-        // itself was uncached or its run has already been removed.
+        // A summary recorded in a separate stretch is forgotten with the last protected event
+        // of its commit, even if that event's own stretch was never recorded or is already
+        // forgotten.
         while let Some(run) = self
             .pinned
             .get(at)
@@ -111,13 +129,15 @@ impl Retention {
                 self.pinned.remove(at);
             }
         }
-        // A partial cache may miss a settled event that a scan already passed.
+        // The record may be missing a settled event that a scan already passed, so the
+        // earliest time and the place to go on from are no longer known.
         self.earliest = Earliest::Unknown;
         self.resume = None;
     }
 
-    /// Advance the scan even when the cache cannot grow. A run can span missing
-    /// keys and keys deleted in this scan. A summary after a live gap keeps its own run.
+    /// Moves the scan past `id`, even when there is no memory to record another stretch. A
+    /// stretch can span keys that are missing and keys this scan deleted. A protected summary
+    /// that comes after events kept only for being too new starts a stretch of its own.
     fn advance(
         &mut self,
         cursor: &mut Resume,
@@ -269,7 +289,9 @@ impl DeletingOldEvents {
     }
 }
 
-/// Events that may have lost a pin. Separate overflows can be far apart in the log.
+/// Events that may no longer be protected, because deliveries of them were dropped to bring a
+/// sink back under its backlog limit. Such events can be far apart in the log, so each is
+/// listed on its own rather than as a range.
 pub(crate) struct Released {
     pub(crate) events: Vec<EventId>,
     held: Lease,
@@ -291,9 +313,9 @@ impl Released {
 }
 
 impl ChangeSet {
-    /// Deletes the oldest saved events past the size or age limit, one scan window at a time.
-    /// A window examines at most `keys` entries, including those kept. A sink for which
-    /// `holds` answers true pins its outstanding events and their summaries.
+    /// Deletes the oldest saved events past the size or age limit, reading at most `keys`
+    /// events in this call, kept ones included. When `holds` answers true for a sink, every
+    /// event that sink is still owed is protected, and so is the summary of that event's commit.
     /// Returns whether any events were deleted.
     ///
     /// It reads `self.base`, the moment the commit's current part sits on, because the count and
@@ -370,7 +392,8 @@ impl ChangeSet {
             kept_lease: self.reserved.split(0),
         };
         let mut age = None;
-        // End the deletion range before a known run so its keys need no exception list.
+        // End the deletion range before the next recorded stretch of protected events, so its
+        // keys need not be listed as kept.
         let next = next.filter(|run| run.first.commit() <= through);
         let end = next.map_or(Included(EventId::new(through, u32::MAX)), |run| {
             Excluded(run.first)
@@ -435,8 +458,8 @@ impl ChangeSet {
         if !scan.more() && (!within_size(retained) || saved_before.is_some()) {
             scan.resume = next.map(|run| run.after);
         }
-        // A full window may end exactly at the last old key. Never reacquire
-        // the writer's turn merely to check an empty suffix or this write's own events.
+        // A batch that read its full `keys` may end exactly at the last old event. Never take
+        // the writer's turn again only to find nothing after it, or only this write's events.
         self.more_retention = !within_size(retained)
             && scan.more()
             && retained.checked_sub(added) != Some(scan.pinned_bytes)
@@ -445,7 +468,7 @@ impl ChangeSet {
         deleting.stage(self, sinks)
     }
 
-    /// Look up a commit's time at most once per window, only for age retention.
+    /// Looks up a commit's time at most once per call, and only for age retention.
     fn saved_at(
         &self,
         commit: TxId,
@@ -570,7 +593,7 @@ struct SinkChanges {
 }
 
 impl SinkChanges {
-    /// What a staged record of a sink's takes, with its two entries in the undo list.
+    /// The memory one staged sink record needs, with its two entries in the undo list.
     const STAGED: u64 = STAGED_BYTES + 2 * 64 + 2 * size_of::<(super::Undo, u64)>() as u64;
 
     fn new(mut held: Lease) -> Self {
@@ -591,8 +614,9 @@ impl SinkChanges {
         })
     }
 
-    /// A delivery is owed until the sink passes it, or longer if it is pending. Only
-    /// changed positions are kept in the batch, so reading a hold stages nothing.
+    /// A sink is owed an event until its scan passes it, or longer while a delivery of it is
+    /// pending. Only changed positions are kept in the batch, so checking whether an event is
+    /// owed stages nothing.
     fn owed<'a>(
         &self,
         changes: &ChangeSet,
@@ -616,7 +640,8 @@ impl SinkChanges {
         Ok(owed.then_some((id, position)))
     }
 
-    /// A pending delivery, or one the sink's scan has yet to reach, holds the event.
+    /// Whether the event is protected: a sink for which `holds` answers true has a pending
+    /// delivery of it, or has not yet scanned past it.
     fn event_is_held(
         &self,
         changes: &ChangeSet,
@@ -632,9 +657,10 @@ impl SinkChanges {
         Ok(false)
     }
 
-    /// Settles every owed delivery of a deleted or erased event. For overflow, settles only the
-    /// named sink's oldest deliveries until its byte limit holds. Remaining siblings in the
-    /// event that reached the limit become pending so only the settled ones are dropped.
+    /// Settles every owed delivery of a deleted or erased event. When `overflow` names a sink
+    /// and its backlog byte limit, settles only that sink's deliveries, oldest first, until its
+    /// waiting bytes are within the limit. That sink's other deliveries of the same event, left
+    /// once the limit is met, become pending, so only the settled ones are dropped.
     fn drop_deliveries(
         &mut self,
         changes: &ChangeSet,

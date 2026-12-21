@@ -26,10 +26,19 @@ struct Caller {
 
 const INDEX_BYTES: u64 = node::<(u64, usize)>();
 
-/// Subtracting the current front id gives the position of an indexed arrival.
+/// A first-in, first-out queue that can also find an entry by its hash.
+///
+/// Every entry gets a number when it joins the queue, one more than the entry before it, and
+/// that number never changes while the entry waits. `index` maps each entry's hash to its
+/// number. `front` is the number of the entry now at the front of the queue, so an entry's
+/// place in `entries` is its number minus `front`. Taking the front entry off only adds one to
+/// `front`; no other entry's number has to change.
 struct Fifo<T> {
     entries: VecDeque<(u64, T)>,
+    /// Each entry's hash and its number, so the entries with one hash are found together.
     index: BTreeSet<(u64, usize)>,
+    /// The number of the entry at the front of the queue. Numbers wrap around at the end of
+    /// `usize`, so subtraction from them wraps too.
     front: usize,
     held: Lease,
 }
@@ -209,7 +218,9 @@ impl AccessDenials {
                     resume_unwind(panic);
                 }
             }
-            // A full rotation retains the first arrival order of counts received during the save.
+            // Take every count off the front once and put back those still above zero, so the
+            // saved ones are dropped and the rest, including counts first noted during the save,
+            // stay in the order they were first noted.
             let counts = &mut caller.counts;
             for _ in 0..counts.entries.len() {
                 let (hash, count) = counts.pop();

@@ -1,3 +1,7 @@
+//! Tests of how the work store, where a statement moves rows that do not fit in its memory,
+//! writes a batch's length and reads rows back: a whole row reads back as written, and a row cut
+//! short or followed by an unknown byte is refused instead of read.
+
 use super::{Quota, Value, batch_length, record, row, take};
 use crate::types::Ceiling;
 

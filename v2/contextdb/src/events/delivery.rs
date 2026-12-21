@@ -31,8 +31,10 @@ pub(crate) struct ConnectedSink {
 }
 
 impl ConnectedSink {
-    /// Whether this is the connection of `generation`. It is lent, never held: a caller under the
-    /// writer's turn that compares connections never becomes the last holder of the code.
+    /// Whether this is the connection of `generation`. Callers only borrow the connection to
+    /// compare it and never keep their own reference to it. So a caller that holds the writer's
+    /// turn can never end up with the last reference to the sink's code, whose drop would run
+    /// the code's destructor while the turn is held.
     pub(crate) fn is(&self, generation: u64) -> bool {
         self.generation == generation
     }
@@ -66,8 +68,10 @@ pub(crate) struct Deliveries {
     resume: Mutex<Option<Resume>>,
 }
 
-/// The thread inside a sink callback or releasing its code. Only a callback has a cause.
-/// Its name stays charged to the delivery and goes back to it even on unwind.
+/// The thread that is running a sink callback, or dropping a sink's code. Only a running
+/// callback has a cause. The sink's name is moved here from the delivery's own string rather
+/// than copied, so no new memory is allocated for it, and it is moved back to the delivery when
+/// the call ends, even when the call panics.
 #[derive(Default)]
 struct ActiveCall {
     thread: Option<std::thread::ThreadId>,
@@ -256,8 +260,8 @@ impl Deliveries {
         sink.sink_type.function().is_none() && locked(&self.callbacks).contains_key(&sink.name)
     }
 
-    /// Whether the sink's code is the connection of `generation`. Takes no hold on the code: the
-    /// registry's entry is only lent to [`ConnectedSink::is`].
+    /// Whether the sink's code is the connection of `generation`. Keeps no reference to the
+    /// code: the registry's entry is only borrowed for the comparison in [`ConnectedSink::is`].
     pub(crate) fn connected_as(&self, name: &str, generation: u64) -> bool {
         let callbacks = locked(&self.callbacks);
         callbacks.get(name).is_some_and(|e| e.is(generation))
