@@ -287,9 +287,11 @@ pub enum Create {
     /// Opens the store that is there and never makes one: a missing `data` file returns
     /// `StoreMissing`. A `data` file that is empty is made a store where it is.
     Never,
-    /// Throws the store that is there away and opens a new, empty one in its place. Its rows
-    /// and declarations are gone once the open succeeds; until then the old store is left
-    /// whole. A missing `data` file returns `StoreMissing`, so this only ever replaces a store.
+    /// Throws the store that is there away and opens a new, empty one in its place. The new
+    /// store is made beside the old one and takes its place once its definitions are applied;
+    /// an open refused before then leaves the old store whole, and one refused after leaves the
+    /// new, empty store. A missing `data` file returns `StoreMissing`, so this only ever
+    /// replaces a store.
     Fresh,
 }
 
