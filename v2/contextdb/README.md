@@ -2138,7 +2138,8 @@ the tables, `.schema <table>` prints a table's declaration, `.explain <sql>` pri
 statement would be answered without running it, and `.help` lists the commands.
 `DECLARE <name> [NO SCROLL] CURSOR FOR <query>;`, `FETCH [<n> | NEXT] [FROM | IN] <name>;` and
 `CLOSE <name>;` or `CLOSE ALL;` page a read as PostgreSQL's do. `FETCH` gives one row unless
-given a count, and a finished cursor gives empty pages until it is closed. One cursor is open at
+given a count, and a finished cursor gives empty pages until it is closed or a new `DECLARE`
+takes its place; a cursor with rows left must be closed first. One cursor is open at
 a time and never beside a transaction, since it reads committed data only: `DECLARE` in a
 transaction and `BEGIN` with a cursor open are refused, and so are `SCROLL` and `WITH HOLD`. A
 name with no cursor is refused with `cursor "<name>" does not exist`; `CLOSE ALL` always

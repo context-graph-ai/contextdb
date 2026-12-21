@@ -2322,22 +2322,23 @@ fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
     let dir = folder("a-cursor-session");
     let store = notes_store(&dir, "store", 2);
     let declare = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\n";
-    let after = "FETCH c;\nFETCH 5 IN c;\nFETCH NEXT FROM c;\nCLOSE c;\nFETCH c;\nDECLARE w CURSOR FOR INSERT INTO notes VALUES (3, 'x');\nDECLARE e CURSOR FOR EXPLAIN SELECT 1;\n";
+    let after = "FETCH c;\nFETCH 5 IN c;\nFETCH NEXT FROM c;\nDECLARE d CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH d;\nCLOSE d;\nFETCH c;\nDECLARE w CURSOR FOR INSERT INTO notes VALUES (3, 'x');\nDECLARE e CURSOR FOR EXPLAIN SELECT 1;\n";
     let run = shell(
         &dir,
         &[arg(&store), "--json"],
         format!("{declare}{declare}{after}"),
     );
     // FETCH with no count gives one row; a finished cursor keeps its name and gives empty
-    // pages until CLOSE.
-    let pages: Vec<Json> = documents(&run.stdout)
+    // pages until CLOSE or until the next DECLARE takes its place, which then reads from the
+    // start and leaves no cursor named c.
+    let pages: Json = documents(&run.stdout)
         .iter()
         .filter_map(|document| Some(document.get("cursor")?["rows"].clone()))
         .collect();
     assert_eq!(
         pages,
-        [json!([{"id": 1}]), json!([{"id": 2}]), json!([])],
-        "a second DECLARE is refused, so the cursor keeps its place: {}",
+        json!([[{"id": 1}], [{"id": 2}], [], [{"id": 1}]]),
+        "a DECLARE beside a cursor with rows left is refused, so it keeps its place: {}",
         run.stdout
     );
     let kinds = "cursor_already_open cursor_not_found write_requires_flag cursor_invalid_statement";
