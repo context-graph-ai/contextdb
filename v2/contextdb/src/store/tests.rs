@@ -1167,6 +1167,37 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     ] {
         db.execute(sql, &Default::default()).unwrap();
     }
+    for sql in [
+        "SET STORAGE_COMPACTION STOP_RATIO 0.05",
+        "SET STORAGE_COMPACTION STOP_RATIO 0.1",
+    ] {
+        assert!(matches!(
+            db.execute(sql, &Default::default()),
+            Err(Error::PlanError(_))
+        ));
+    }
+    for sql in [
+        "SET STORAGE_COMPACTION START_RATIO 0.2",
+        "SET STORAGE_COMPACTION STOP_RATIO 0.1",
+    ] {
+        db.execute(sql, &Default::default()).unwrap();
+    }
+    for sql in [
+        "SET STORAGE_COMPACTION START_RATIO 0.1",
+        "SET STORAGE_COMPACTION START_RATIO 0.05",
+        "SET STORAGE_COMPACTION START_RATIO DEFAULT",
+    ] {
+        assert!(matches!(
+            db.execute(sql, &Default::default()),
+            Err(Error::PlanError(_))
+        ));
+    }
+    for sql in [
+        "SET STORAGE_COMPACTION STOP_RATIO DEFAULT",
+        "SET STORAGE_COMPACTION START_RATIO DEFAULT",
+    ] {
+        db.execute(sql, &Default::default()).unwrap();
+    }
     db.close().unwrap();
     let (id, row) = records(&events, redb::TableDefinition::new("vectors"))
         .into_iter()
@@ -1200,6 +1231,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
         (CompactionStart, f64::NAN.to_bits()),
         (CompactionStart, CompactionStop.default()),
         (CompactionStart, 0.01f64.to_bits()),
+        (CompactionStop, CompactionStart.default()),
         (CompactionStop, 0.1f64.to_bits()),
         (MaintenancePollInterval, 0),
     ] {
@@ -1207,7 +1239,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
         tamper(&events, NUMBERS, |t| {
             t.insert(slot, bad).unwrap();
         });
-        assert_damage(&events, open().and_then(|db| db.compact_now()), bad);
+        assert_damage(&events, open().map(|_| ()), bad);
         tamper(&events, NUMBERS, |t| drop(t.remove(slot).unwrap()));
     }
     let db = open().unwrap();
