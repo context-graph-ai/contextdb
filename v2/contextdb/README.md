@@ -802,9 +802,11 @@ when the store is opened, with `DatabaseOpenOptions::trigger(name, code)`. The c
 `(&InSave, &TriggerContext)`, whose `operation` is the change and whose `values` are the row by
 column: as the statement left it, or as the DELETE found it. A row inserted and deleted in one
 transaction fires neither an INSERT nor a DELETE trigger for that row. A later INSERT of the same
-key in that transaction fires the INSERT trigger with the surviving row's values. `PURGE` fires
-no triggers. The code uses `InSave::execute`
-to write inside the firing transaction with the writing handle's permissions. It runs before
+key in that transaction fires the INSERT trigger with the surviving row's values. Triggers fire
+at `tx.commit()`, not as each statement runs, over the rows every statement of the transaction
+staged, so an `AFTER INSERT` trigger on one table sees rows that a later statement of the same
+transaction inserted into another table. `PURGE` fires no triggers. The code uses
+`InSave::execute` to write inside the firing transaction with the writing handle's permissions. It runs before
 final constraint validation, may supply referenced parents, and cascades up to
 `CASCADE_DEPTH_LIMIT`, which defaults to 16. An error, panic or deeper trigger firing
 refuses the complete commit. The same setting bounds a separate chain when a sink's commit
@@ -1216,6 +1218,10 @@ FROM notes ORDER BY distance LIMIT 10;
   is closer: 0 for vectors that point the same way, 1 for vectors at a right angle, 2 for
   opposite ones, as Postgres with pgvector reads the operator. Rows come nearest first, and
   rows at the same distance in primary-key order.
+- `<=>` is an ordinary SQL expression: in `WHERE` it filters rows as the table is scanned, while
+  `ORDER BY column <=> vector LIMIT k` is the nearest-row search, the one form the column's
+  vector index can answer. On a table that declares `EXCLUDE VECTOR` states, `<=>` is accepted
+  only as `ORDER BY column <=> vector LIMIT k`.
 - A search returns the columns the statement wrote and no other. To get a row's distance, write
   the expression in the select list, alone or inside another expression, and name it as you
   like: `1 - (embedding <=> $q) AS similarity` is a similarity. `ORDER BY` takes the expression
@@ -1620,8 +1626,8 @@ and `building` the `recovery_action` is `run a maintenance cycle`; for `stalled`
 The action is computed from state alone: `maintenance_reason = damaged` can accompany
 `idle` and `recovery_action = none`. In that case drive maintenance anyway: its work list
 checks the damaged IVF and queues a rebuild. Use the writing worker or an embedded
-`Database::run_maintenance_cycle`; the shell has no command for it. This repairs a derived
-IVF only. A `StoreCorrupted` error from another record needs the store-damage procedure
+`Database::run_maintenance_cycle`, or `.maintenance run` in a `contextdb --write` shell. This
+repairs a derived IVF only. A `StoreCorrupted` error from another record needs the store-damage procedure
 below, rather than repeated maintenance calls.
 
 ## Reading in order, paging and what a route decides

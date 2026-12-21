@@ -54,7 +54,8 @@ ignored tests, allow attributes and named documentation guards. Exact ceilings a
 1,500-line file limit cover the two workspace members' source trees, excluding `tests.rs`;
 examples are excluded. The test-case count adds all nextest cases (including
 those outside the default filter) and one per SQL script, excluding doc tests.
-Test lines include all `v2/*/tests` files and every `tests.rs`.
+Test lines count the `.rs` and `.sql` files under `v2/*/tests` and every `tests.rs`, skipping
+blank lines and lines that begin with `//` or `--`.
 
 The default nextest filter in `v2/.config/nextest.toml` leaves out 17 terms: the million-row
 load and the million-row append, the 100,000- and million-sighting scale tests, the whole
