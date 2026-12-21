@@ -12,9 +12,13 @@ use super::{Store, Stored, VectorId, failure, locked};
 use crate::system::{self, Folder, Opening};
 use crate::types::Result;
 
-/// A compaction step's room: its allowance of 256 pages, counted at 256 bytes each, and 8 bytes
-/// for each page address the release before it stages.
-pub(crate) const COMPACTION_ROOM: u64 = 256 * 256 + redb::RELEASE_PAGES as u64 * 8;
+/// The most pages one compaction step reads.
+const COMPACTION_PAGES: usize = 256;
+
+/// A compaction step's room: its allowance of pages, counted at 256 bytes each, and 8 bytes for
+/// each page address the release before it stages.
+pub(crate) const COMPACTION_ROOM: u64 =
+    COMPACTION_PAGES as u64 * 256 + redb::RELEASE_PAGES as u64 * 8;
 
 /// Whether one look at `data` finds a live reader holding back freed pages.
 pub(super) fn readers_hold(data: &redb::Database) -> Stored<bool> {
@@ -184,8 +188,13 @@ impl Store {
             let mut write = data.begin_write()?;
             let from = write.compaction_position(false)?.0;
             let at = from.as_deref();
-            let (step, _) =
-                write.compact_pages_choosing(256, at, stop, k as usize, &mut selected)?;
+            let (step, _) = write.compact_pages_choosing(
+                COMPACTION_PAGES,
+                at,
+                stop,
+                k as usize,
+                &mut selected,
+            )?;
             read = step.read;
             write.prepare_compaction_commit()?;
             write.commit()?;

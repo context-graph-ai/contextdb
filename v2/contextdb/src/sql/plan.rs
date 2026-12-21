@@ -226,7 +226,14 @@ impl Statement {
 
 /// Exact-text, FIFO retention of unbound plans within the room reserved at open.
 pub(crate) const HELD_PER_TEXT_BYTE: u64 = 128;
-type Kept = (Vec<(Box<str>, Plan, Option<Arc<str>>)>, u64);
+/// One plan kept: the statement's exact text, its plan, and its form when it has one.
+type KeptPlan = (Box<str>, Plan, Option<Arc<str>>);
+type Kept = (Vec<KeptPlan>, u64);
+/// The most plans the cache keeps. Its list is made this long at open, and the room of every
+/// slot is counted against the cache's lease whether a slot is filled or not.
+const PLANS_KEPT: usize = 1024;
+/// The bytes of the cache's list of `PLANS_KEPT` slots.
+const SLOTS_BYTES: u64 = (PLANS_KEPT * size_of::<KeptPlan>()) as u64;
 /// A statement planned, its parse's charge, and its form when the record of statements keeps it.
 pub(crate) type Planned = (Plan, Lease, Option<Arc<str>>);
 pub(crate) struct KeptPlans(pub(crate) Mutex<Kept>, Lease);
@@ -234,7 +241,7 @@ impl KeptPlans {
     pub(crate) fn new(quota: &Quota, limit: Option<u64>) -> Result<Self> {
         let cap = crate::memory::statement_plan_cache_bytes(limit);
         let held = quota.lease(cap, "statement plan cache needed to open the store")?;
-        Ok(Self(Mutex::new((Vec::with_capacity(1024), 0)), held))
+        Ok(Self(Mutex::new((Vec::with_capacity(PLANS_KEPT), 0)), held))
     }
 
     pub(crate) fn planned(&self, text: &str, quota: &Quota) -> Result<Planned> {
@@ -249,13 +256,12 @@ impl KeptPlans {
         let kind = matches!(plan, Plan::Select(_) | Plan::Insert(_) | Plan::Update(_));
         let form = (kind || matches!(plan, Plan::Delete(_))).then(|| Arc::from(form));
         let bytes = text.len() as u64 * HELD_PER_TEXT_BYTE;
-        let slots = 1024 * size_of::<(Box<str>, Plan, Option<Arc<str>>)>() as u64;
         if !(plan.effect() == Effect::WritesRows || matches!(plan, Plan::Select(_)))
-            || bytes + slots > self.1.bytes()
+            || bytes + SLOTS_BYTES > self.1.bytes()
         {
             return Ok((plan, held, form));
         }
-        while kept.len() == 1024 || *used + bytes + slots > self.1.bytes() {
+        while kept.len() == PLANS_KEPT || *used + bytes + SLOTS_BYTES > self.1.bytes() {
             *used -= kept.remove(0).0.len() as u64 * HELD_PER_TEXT_BYTE;
         }
         *used += bytes;
