@@ -2769,12 +2769,14 @@ fn definition_files_run_the_camera_walkthrough_with_no_rust() {
         let run = shell(&dir, args, "");
         assert_eq!(run.code, Some(2), "{args:?}: {}", run.stderr);
     }
-    // So do two files of one name.
+    // So do two files of one name, and the refusal says to rename one.
     let run = with("store", &["base.sql", "./base.sql"], "");
     assert_eq!(run.code, Some(2), "{}", run.stderr);
     assert!(
-        run.stderr
-            .contains("two definition files are named 'base.sql'"),
+        run.stderr.contains(
+            "two definition files are named 'base.sql': --definition knows a file by its name \
+             alone, not its folder, so rename one of them"
+        ),
         "{}",
         run.stderr
     );

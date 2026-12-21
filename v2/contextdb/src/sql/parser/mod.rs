@@ -252,6 +252,12 @@ fn statement(pair: Pair) -> Result<Statement> {
     }
 }
 
+/// The refusal for a CREATE SINK the grammar does not read. It lists the clauses a sink takes
+/// and repeats none of the statement's text, which can hold a secret.
+const SINK_CLAUSES: &str = "invalid CREATE SINK clause; after its name a sink takes TYPE \
+                            callback or FUNCTION function, then any of MAX_WAITING_BYTES size, \
+                            OVERFLOW_POLICY 'drop-oldest' or 'refuse-writes', and MAX_ATTEMPTS n";
+
 /// The refusal for text the grammar does not read: where it stopped and the word it stopped at.
 /// In a CREATE SINK statement, or when the statement it stopped in is not known, no word is
 /// shown: a sink clause can hold a secret.
@@ -271,7 +277,7 @@ fn syntax_error(text: &str, error: &pest::error::Error<Rule>) -> Error {
         .flatten()
         .and_then(|start| creates_sink(&text[start..]))
     {
-        Some(true) => return refuse(format!("{place}: invalid CREATE SINK clause")),
+        Some(true) => return refuse(format!("{place}: {SINK_CLAUSES}")),
         None => return refuse(place),
         Some(false) => {}
     }

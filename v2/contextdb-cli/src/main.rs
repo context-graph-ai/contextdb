@@ -240,7 +240,10 @@ fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, String> {
         // open would refuse them too, but here it is a mistake in the command line: it ends
         // the run with status 2, as an unreadable file does, before the store is opened.
         if read.iter().any(|known| known.name == name) {
-            return Err(format!("two definition files are named '{name}'"));
+            return Err(format!(
+                "two definition files are named '{name}': --definition knows a file by its \
+                 name alone, not its folder, so rename one of them"
+            ));
         }
         let text = std::fs::read_to_string(file);
         let text = text.map_err(|e| format!("cannot read {}: {e}", file.display()))?;

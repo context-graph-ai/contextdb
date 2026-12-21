@@ -161,7 +161,9 @@ fn a_refused_sink_clause_is_neither_repeated_nor_saved() {
     let folder = support::folder("sink-clause-refused");
     let db = support::open(&folder);
     let saved = format!("{:?}", support::run(&db, SAVED).rows());
-    let sink = ": invalid CREATE SINK clause";
+    let sink = ": invalid CREATE SINK clause; after its name a sink takes TYPE callback or \
+                FUNCTION function, then any of MAX_WAITING_BYTES size, OVERFLOW_POLICY \
+                'drop-oldest' or 'refuse-writes', and MAX_ATTEMPTS n";
     // A URL or a quoted function in any CREATE SINK is refused at its place, and never shown.
     // One statement alone stops at the `;` after a first one, a definition reads on.
     for (sql, line, (column, read_on), tail) in [

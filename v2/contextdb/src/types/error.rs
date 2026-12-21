@@ -456,32 +456,49 @@ impl fmt::Display for Error {
             Error::SinkNotDeclared { sink_name } => write!(f, "sink not declared: {sink_name}; declare it with CREATE SINK"),
             Error::SinkBacklogFull { sink } => write!(
                 f,
-                "sink '{sink}' is owed its byte limit; this write would add to it"
+                "sink '{sink}' is owed its byte limit; this write would add to it, so it was \
+                 refused. Deliver the events the sink is owed, end a failed one with ALTER SINK \
+                 {sink} SKIP EVENT 'commit.index', raise its MAX_WAITING_BYTES, or declare it \
+                 with OVERFLOW_POLICY 'drop-oldest' to drop its oldest owed events instead"
             ),
-            Error::SinkDeliveryNotOwed { sink, event_id } => {
-                write!(f, "sink '{sink}' owes no matching failed delivery of event {event_id}")
-            }
-            Error::SinkCascadeDepthExceeded { sink, depth } => {
-                write!(f, "a write by sink '{sink}' at depth {depth} exceeds the cascade limit")
-            }
+            Error::SinkDeliveryNotOwed { sink, event_id } => write!(
+                f,
+                "sink '{sink}' owes no matching failed delivery of event {event_id}, so nothing \
+                 was skipped. SHOW SINKS gives the sink's oldest failed event as \
+                 blocked_on_event; skip that id, and with ROUTE pass the name of the route \
+                 whose delivery failed, or leave ROUTE out"
+            ),
+            Error::SinkCascadeDepthExceeded { sink, depth } => write!(
+                f,
+                "a write by sink '{sink}' at depth {depth} exceeds the cascade limit. Raise it \
+                 with SET CASCADE_DEPTH_LIMIT, or stop the sink writing to a table a route \
+                 sends back to it"
+            ),
             Error::EventIdInvalid { text } => {
                 write!(f, "'{text}' is not an event id: an id is <commit>.<index>, such as 41.0")
             }
             Error::HistoryTrimmed { requested, oldest } => write!(
                 f,
-                "event {requested} was removed from the log, which begins at event {oldest} now"
+                "event {requested} was removed from the log, which begins at event {oldest} now. \
+                 Seek from event {oldest} or later, or pass no event id to start at the oldest \
+                 event kept"
             ),
             Error::EventNotSaved {
                 requested,
                 newest: Some(newest),
             } => write!(
                 f,
-                "event {requested} is past the newest event kept, {newest}"
+                "event {requested} is past the newest event kept, {newest}. Seek to event \
+                 {newest} or earlier, or pass no event id to start at the oldest event kept"
             ),
             Error::EventNotSaved {
                 requested,
                 newest: None,
-            } => write!(f, "event {requested} is not saved: the log keeps no event"),
+            } => write!(
+                f,
+                "event {requested} is not saved: the log keeps no event. Pass no event id to \
+                 start at the next event saved"
+            ),
             Error::PrincipalEmpty => write!(
                 f,
                 "a principal needs an issuer and a subject that are not empty: an empty one names \
@@ -490,9 +507,11 @@ impl fmt::Display for Error {
             Error::PrincipalSystem => f.write_str(
                 "the engine's own principal, `system`, cannot be given to a handle, reader or sink",
             ),
-            Error::EventTooLarge => {
-                f.write_str("an event exceeded the 32-bit limit its stored form can hold")
-            }
+            Error::EventTooLarge => f.write_str(
+                "an event is too large to save: a text or a list in it is longer than an event \
+                 can hold. Shorten the values the write saves, or declare the long columns NOT \
+                 IN EVENTS so the event leaves them out",
+            ),
             Error::SinkIsSqlFunction { sink } => {
                 write!(f, "sink '{sink}' runs a SQL function and cannot accept a callback")
             }
