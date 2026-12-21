@@ -3,6 +3,7 @@
 //! cycle runs at most eight batches, taking the sources in turn, and looks for a cancel between
 //! them.
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::Mutex;
 
 use super::{MaintenanceReport, State};
 use crate::commit::Open;
@@ -11,6 +12,41 @@ use crate::store::{BATCH, IndexId, Key, Read, Reclaim};
 use crate::system::locked;
 use crate::types::{Error, Result, RetainUnit, Value};
 use crate::{query, stage, system};
+
+/// The rotation is absent while a cycle holds it.
+pub(super) struct Sweep(Option<Rotation>);
+
+impl Default for Sweep {
+    fn default() -> Self {
+        Self(Some(Rotation::default()))
+    }
+}
+
+#[derive(Default)]
+struct Rotation {
+    // Busy sources carry over to the next cycle. A changed index list starts a new sweep.
+    sources: Vec<(IndexId, bool)>,
+    at: usize,
+    owed_tried: bool,
+    expired: bool,
+    deferred: bool,
+}
+
+struct Held<'a>(&'a Mutex<Sweep>, Rotation);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        *locked(self.0) = Sweep(Some(std::mem::take(&mut self.1)));
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Remaining {
+    Done,
+    Ready,
+    /// Only owed work that has had a turn in this sweep may remain.
+    Owed,
+}
 
 fn bound(table: &Table, id: IndexId, now: i64) -> Result<Option<Key>> {
     let value = if table.index_ids.last() == Some(&id) {
@@ -35,13 +71,18 @@ fn add(field: &mut Option<u64>, n: u64) {
     *field = Some(field.unwrap_or(0) + n);
 }
 
-/// Runs the cycle's batches into `report`; true when more is due or owed.
+/// Runs the cycle's batches into `report`, carrying unfinished sources to the next cycle.
 pub(super) fn run(
     open: &Open,
     state: &State,
     report: &mut MaintenanceReport,
     check: &dyn Fn() -> Result<()>,
-) -> Result<bool> {
+) -> Result<Remaining> {
+    let Some(rotation) = locked(&state.removal).0.take() else {
+        return Ok(Remaining::Ready);
+    };
+    let mut held = Held(&state.removal, rotation);
+    let sweep = &mut held.1;
     let now = system::now_millis(&*open.clock);
     let (_, catalog) = open.newest()?;
     let tables = catalog.tables();
@@ -51,44 +92,75 @@ pub(super) fn run(
         let ids = table.index_ids.iter().enumerate().filter(|(at, _)| {
             *at == table.meta.indexes.len() || table.meta.indexes[*at].name.starts_with("__retain_")
         });
-        units.extend(ids.map(|(_, id)| Some((table.name.clone(), *id))));
+        units.extend(ids.map(|(_, id)| (*id, table.name.clone())));
     }
-    units.push(None);
     drop(catalog);
+    let ids = units.iter().map(|&(id, _)| id);
+    if sweep.sources.iter().map(|&(id, _)| id).ne(ids.clone()) {
+        *sweep = Rotation {
+            sources: ids.map(|id| (id, true)).collect(),
+            ..Rotation::default()
+        };
+    }
+
     for field in [&mut report.expired_rows, &mut report.versions_removed] {
         add(field, 0);
     }
     add(&mut report.removed_records, 0);
-    // The cycle starts at the source after the last one the cycle before it served.
-    let mut at = *locked(&state.removal_from) % units.len();
-    let (mut busy, mut batches) = (vec![true; units.len()], 0);
-    while batches < 8 && busy.contains(&true) {
-        if busy[at] {
-            let batch = match &units[at] {
-                Some((name, id)) => expire(open, state, name, *id, now, report),
-                None => owed(open, report),
-            };
-            // A refusal is this source's alone; the cycle goes on.
-            let (committed, more) = match batch {
-                Err(Error::MemoryLimitExceeded { .. }) => {
-                    report.memory_refused = Some(true);
-                    (false, false)
-                }
-                Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })
-                | Err(Error::SinkBacklogFull { .. }) => (false, false),
-                other => other?,
-            };
-            (busy[at], batches) = (more, batches + usize::from(committed));
-            if committed {
-                *locked(&state.removal_from) = at + 1;
-                check()?;
+    let mut pending = sweep.sources.iter().filter(|(_, busy)| *busy).count();
+    let (mut batches, mut owing) = (0, true);
+    while batches < 8 && (pending > 0 || owing) {
+        let at = sweep.at;
+        let next = (at + 1) % (units.len() + 1);
+        let batch = match units.get(at) {
+            Some((id, name)) if sweep.sources[at].1 => expire(open, state, name, *id, now, report),
+            None if owing => owed(open, report),
+            _ => {
+                sweep.at = next;
+                continue;
             }
+        };
+        // A refusal is this source's alone; the cycle goes on.
+        let (committed, more) = match batch {
+            Err(Error::MemoryLimitExceeded { .. }) => {
+                report.memory_refused = Some(true);
+                (false, false)
+            }
+            Err(Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })
+            | Err(Error::SinkBacklogFull { .. }) => (false, false),
+            other => other?,
+        };
+        if let Some((_, busy)) = sweep.sources.get_mut(at) {
+            *busy = more;
+            pending -= usize::from(!more);
+            sweep.expired |= report.expired_rows > Some(0);
+            sweep.deferred |= report.deferred > Some(0);
+        } else {
+            sweep.owed_tried = true;
+            owing = more;
         }
-        at = (at + 1) % units.len();
+        sweep.at = next;
+        if committed {
+            batches += 1;
+            check()?;
+        }
     }
-    // A row a removed one held is free for the next walk.
-    let freed = report.expired_rows > Some(0) && report.deferred > Some(0);
-    Ok(busy.contains(&true) || freed)
+    if pending > 0 || !sweep.owed_tried {
+        return Ok(Remaining::Ready);
+    }
+    // A deletion may free a deferred row, even when they were seen in different cycles.
+    let remaining = if sweep.expired && sweep.deferred {
+        Remaining::Ready
+    } else if owing {
+        Remaining::Owed
+    } else {
+        Remaining::Done
+    };
+    sweep.sources.iter_mut().for_each(|(_, busy)| *busy = true);
+    sweep.owed_tried = false;
+    sweep.expired = false;
+    sweep.deferred = false;
+    Ok(remaining)
 }
 
 /// One batch of rows past `id`'s bound, from where the last batch of the walk stopped: rows until

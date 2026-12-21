@@ -115,9 +115,9 @@ impl ChangeSet {
             self.dropped = Vec::new();
             self.copied = Vec::new();
             self.calls.clear();
-            let drain = u64::from(self.drain) * super::DRAIN_BYTES as u64;
+            let held_drain = if self.drain { DRAIN_BYTES as u64 } else { 0 };
             self.reserved
-                .shrink(self.reserved.bytes().saturating_sub(drain));
+                .shrink(self.reserved.bytes().saturating_sub(held_drain));
         }
         let first = &self.first().tables;
         let moment = CommittedTables::open(

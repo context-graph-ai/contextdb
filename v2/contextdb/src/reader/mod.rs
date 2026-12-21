@@ -436,7 +436,11 @@ impl ReadSession {
     }
     /// An answer past `result_bytes` is refused whole.
     fn fits(&self, bytes: usize) -> Result<()> {
-        let bytes = bytes as u64 * u64::from(!self.limits.caller_checks_metadata);
+        let bytes = if self.limits.caller_checks_metadata {
+            0
+        } else {
+            bytes as u64
+        };
         query::limit("result_bytes", bytes, self.limits.result_bytes)
     }
     /// The newest stored table metadata, including typed scope rules, within table admission.

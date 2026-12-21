@@ -280,7 +280,7 @@ pub(super) fn contains_raise(expr: &Expr) -> bool {
 }
 
 fn select_raises(select: &Select) -> bool {
-    super::subquery::expressions(select).any(|(e, _)| contains_raise(e))
+    super::subquery::expressions(select).any(|expression| contains_raise(expression.expr))
         || select.with.iter().any(|(_, q)| select_raises(q))
         || select.union.iter().any(|(_, q)| select_raises(q))
 }

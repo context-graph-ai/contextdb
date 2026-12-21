@@ -266,4 +266,54 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
         assert!(support::watermark(&db).get() - before >= removed.div_ceil(1024));
     }
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
+
+    for (protected, releases_first) in [(8, false), (9, false), (8, true)] {
+        let folder = support::folder(&format!("expiry-protected-{protected}-{releases_first}"));
+        let (db, second) = open_ticking(&folder, 100);
+        for id in 0..9 {
+            let table = format!("retained_{id}");
+            let reference = if releases_first && id == 8 {
+                " REFERENCES retained_0(id)"
+            } else {
+                ""
+            };
+            support::run(
+                &db,
+                &format!(
+                    "CREATE TABLE {table} (id INTEGER PRIMARY KEY{reference}) RETAIN 1 SECONDS"
+                ),
+            );
+            support::run(&db, &format!("INSERT INTO {table} VALUES (1)"));
+            if id < protected && !(releases_first && id == 0) {
+                let child = format!("child_{id}");
+                support::run(
+                    &db,
+                    &format!(
+                        "CREATE TABLE {child} (id INTEGER PRIMARY KEY REFERENCES {table}(id))"
+                    ),
+                );
+                support::run(&db, &format!("INSERT INTO {child} VALUES (1)"));
+            }
+        }
+        second.store(101, Ordering::SeqCst);
+        let first = db.run_maintenance_cycle().unwrap();
+        assert_eq!(first.expired_rows, Some(0));
+        assert_eq!(first.deferred, Some(8));
+        assert_eq!(first.work_remaining, Some(true));
+
+        let second = db.run_maintenance_cycle().unwrap();
+        assert_eq!(second.expired_rows, Some(u64::from(protected == 8)));
+        if protected == 9 {
+            assert_eq!(second.work_remaining, Some(false));
+        }
+        if releases_first {
+            assert_eq!(second.work_remaining, Some(true));
+            assert_eq!(expired(&db), 1);
+        }
+        for id in 0..9 {
+            let count = format!("SELECT COUNT(*) FROM retained_{id}");
+            let kept = id < protected && !(releases_first && id == 0);
+            assert_eq!(support::int(&db, &count), i64::from(kept));
+        }
+    }
 }

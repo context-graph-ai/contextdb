@@ -231,10 +231,9 @@ impl DeletingOldEvents {
         record: StoredEvent<'_>,
         bill: u64,
     ) -> Result<bool> {
-        let drain = u64::from(!changes.drain) * super::DRAIN_BYTES as u64;
         if self.count == 0 {
             self.first = id;
-        } else if sinks.staging_bytes(record) + delete_bill(self.count + 1) + drain
+        } else if sinks.staging_bytes(record) + delete_bill(self.count + 1) + changes.drain_due()
             > changes.reserved.free()
         {
             return Ok(false);

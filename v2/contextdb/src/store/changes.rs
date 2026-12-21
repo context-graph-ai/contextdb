@@ -262,10 +262,14 @@ impl ChangeSet {
         })
     }
 
+    /// The drain bytes still to be reserved for this write.
+    pub(super) fn drain_due(&self) -> u64 {
+        if self.drain { 0 } else { DRAIN_BYTES as u64 }
+    }
+
     pub(super) fn write_room(&mut self, bytes: u64) -> Result<()> {
         self.undo.room(&mut self.calls, usize::MAX)?;
-        let drain = u64::from(!self.drain) * DRAIN_BYTES as u64;
-        self.reserved.grow(bytes + drain)?;
+        self.reserved.grow(bytes + self.drain_due())?;
         self.drain = true;
         Ok(())
     }
@@ -384,8 +388,8 @@ impl ChangeSet {
         let codes: usize = compact.iter().map(|cell| cell.codes.len()).sum();
         let bytes = self.counted(&key, held + codes as u64)?;
         if self.data.is_none() && !self.rows.contains_key(&table.0) {
-            self.held
-                .grow(TABLE_SUMMARY + 128 * u64::from(self.rows.is_empty()))?;
+            let first_table_bytes = if self.rows.is_empty() { 128 } else { 0 };
+            self.held.grow(TABLE_SUMMARY + first_table_bytes)?;
         }
         let rows = self.rows.entry(table.0).or_default();
         let before = rows.get(&key);

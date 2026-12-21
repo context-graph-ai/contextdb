@@ -153,13 +153,16 @@ impl AccessDenials {
         save: &mut dyn FnMut(PrincipalRef<'_>, &[Count]) -> Result<()>,
     ) -> Result<u64> {
         let mut pending = locked(&self.pending);
-        let Some(queue) = pending.as_ref().filter(|q| !q.entries[0].1.saving) else {
+        let Some(queue) = pending.as_ref() else {
             return Ok(0);
         };
         let callers = queue.entries.len();
-        for _ in 0..callers {
-            let queue = pending.as_mut().expect("pending callers");
-            let caller = &mut queue.entries[0].1;
+        for saved_callers in 0..callers {
+            let Some((_, caller @ Caller { saving: false, .. })) =
+                pending.as_mut().and_then(|queue| queue.entries.front_mut())
+            else {
+                return Ok(saved_callers as u64);
+            };
             let counts = caller.counts.entries.iter().map(|(_, count)| count);
             let bytes = counts.len() * size_of::<Count>()
                 + counts.clone().map(|c| c.target.len()).sum::<usize>();
@@ -175,17 +178,37 @@ impl AccessDenials {
             let result = catch_unwind(AssertUnwindSafe(|| save(principal.as_deref(), &saved)));
             drop(principal);
             pending = locked(&self.pending);
-            let queue = pending.as_mut().expect("pending callers");
-            let caller = &mut queue.entries[0].1;
+            // While saving, the caller stays at the front of the queue.
+            let finish_without_caller = |pending, result: std::thread::Result<Result<()>>| {
+                drop(pending);
+                result
+                    .unwrap_or_else(|panic| resume_unwind(panic))
+                    .map(|()| saved_callers as u64)
+            };
+            let Some(queue) = pending.as_mut() else {
+                return finish_without_caller(pending, result);
+            };
+            let Some((_, caller)) = queue.entries.front_mut() else {
+                return finish_without_caller(pending, result);
+            };
             caller.saving = false;
-            let Ok(Ok(())) = result else {
+            let mut restore = || {
                 for ((_, count), old) in caller.counts.entries.iter_mut().zip(&saved) {
                     count.count = count.count.saturating_add(old.count);
                 }
-                drop(pending);
-                let failed = result.unwrap_or_else(|panic| resume_unwind(panic));
-                return Err(failed.expect_err("save failed"));
             };
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    restore();
+                    return Err(error);
+                }
+                Err(panic) => {
+                    restore();
+                    drop(pending);
+                    resume_unwind(panic);
+                }
+            }
             // A full rotation retains the first arrival order of counts received during the save.
             let counts = &mut caller.counts;
             for _ in 0..counts.entries.len() {

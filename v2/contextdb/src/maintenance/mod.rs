@@ -35,8 +35,7 @@ pub(crate) struct State {
     /// When the tidy-up's window began, the commit and file length a pass that moved nothing
     /// ended at, and whether the pass under way has moved a page.
     pub(crate) last_sweep: Mutex<Option<std::time::SystemTime>>,
-    /// The source of removal the next cycle starts at.
-    pub(crate) removal_from: Mutex<usize>,
+    removal: Mutex<remove::Sweep>,
     pub(crate) expiry: Mutex<Expiry>,
     /// Whether, with no disk limit, a commit of nothing was made for a refused step and no step
     /// has moved a page since: one per pass end, and one more after each open.
@@ -281,7 +280,9 @@ fn stages(
         partitions += waiting;
         stalled += blocked;
     }
-    let runnable = partitions > stalled || (partial && remaining > 0) || more_removal;
+    let runnable = partitions > stalled
+        || (partial && remaining > 0)
+        || more_removal == remove::Remaining::Owed;
     report.vector = VectorMaintenanceReport {
         maintenance_vectors_done: Some(done),
         maintenance_vectors_remaining: Some(remaining),
@@ -290,9 +291,12 @@ fn stages(
     };
     deliver::defer(open, report.deferred.get_or_insert(0), delivery_deferred)?;
     // Recovery leaves vector work and compaction for the following cycle, even
-    // when this step classified the final page; delivery and removal still run. A delivery
-    // ready now asks for another cycle even when this one made no progress.
-    Ok(recovery.is_some() || more_delivery || changed && (runnable || more_compaction))
+    // when this step classified the final page. Deliveries ready now and unfinished removal
+    // sweeps can go on even when this cycle removed nothing.
+    Ok(recovery.is_some()
+        || more_delivery
+        || more_removal == remove::Remaining::Ready
+        || changed && (runnable || more_compaction))
 }
 
 /// Keeps in the folder's `space` file the partitions refused for room, each with the stamp of

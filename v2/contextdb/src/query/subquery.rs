@@ -261,12 +261,12 @@ pub(super) fn values(
         let one = std::cell::Cell::new(None);
         let mut column_type = None;
         let single = &mut |columns: &[ColumnDef], source: &dyn Source, pass: &mut Pass<'_>| {
-            if columns.len() != 1 {
+            let [column] = columns else {
                 return Err(Error::PlanError(
                     "a SELECT inside an expression gives one column".to_owned(),
                 ));
-            }
-            column_type = Some(columns[0].column_type);
+            };
+            column_type = Some(column.column_type);
             let mut found = List::Memory(Vec::new());
             let mut disk = (
                 given.ctx.disk.filter(|_| purpose == Purpose::Membership),
@@ -483,10 +483,10 @@ fn select_tables(
 /// stands for one value or the list after IN. An ORDER BY alias can copy an occurrence.
 fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
     let mut found = Vec::new();
-    for (expr, graph) in expressions(select) {
+    for SelectExpression { expr, in_graph } in expressions(select) {
         let held = found.len();
         gather(expr, &mut found);
-        if graph {
+        if in_graph {
             for (_, purpose) in &mut found[held..] {
                 if *purpose == Purpose::Membership {
                     *purpose = Purpose::Held;
@@ -499,8 +499,13 @@ fn subqueries(select: &SelectPlan) -> Vec<(&Select, Purpose)> {
     found
 }
 
+pub(super) struct SelectExpression<'a> {
+    pub(super) expr: &'a Expr,
+    pub(super) in_graph: bool,
+}
+
 /// Each expression of this SELECT and whether it belongs to a graph pattern.
-pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = (&Expr, bool)> {
+pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = SelectExpression<'_>> {
     let columns = select.columns.iter().map(|c| &c.expr);
     let joins = select.joins.iter().filter_map(|j| j.on.as_ref());
     let order = select.order_by.iter().map(|k| &k.expr);
@@ -522,8 +527,14 @@ pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = (&Expr, b
         .chain(joins)
         .chain(rest)
         .chain(order)
-        .map(|e| (e, false))
-        .chain(graphs.map(|e| (e, true)))
+        .map(|expr| SelectExpression {
+            expr,
+            in_graph: false,
+        })
+        .chain(graphs.map(|expr| SelectExpression {
+            expr,
+            in_graph: true,
+        }))
 }
 
 /// Adds the SELECTs written in `expr`, at any depth, to `found`.
