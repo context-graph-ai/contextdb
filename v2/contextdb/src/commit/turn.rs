@@ -25,7 +25,6 @@
 //! disk limit raised for the commit that saves it.
 
 use super::disk_control::retention_size_ceiling;
-use super::observers::Sent;
 use super::*;
 use crate::events;
 use crate::settings::{
@@ -615,8 +614,7 @@ impl Open {
 
     /// Stages the commit's statements, selected row or purge events, schedule tick and summary.
     /// The summary is the subscriber notice, and selected routes wake delivery. Bookkeeping
-    /// saves a summary only when a route selects its rows, and names the tables it changed only
-    /// when a subscriber that receives those names is listening.
+    /// saves a summary only when a route selects its rows.
     fn stage_events(
         &self,
         staged: &mut Staged,
@@ -624,7 +622,7 @@ impl Open {
         cause: Option<CommitCause>,
     ) -> Result<StagedEvents> {
         let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
-        let mut event = events::summary(changes, staged.source);
+        let event = events::summary(changes, catalog, staged.source)?;
         let at = system::now_millis(&*self.clock);
         let principal = kind.principal(&staged.reader);
         let commit = Commit::new(changes.commit_number(), at, principal, cause);
@@ -678,9 +676,6 @@ impl Open {
         }
         retention.row_events = tables;
         let summary_saved = kind != CommitKind::Bookkeeping || routed;
-        if summary_saved || self.subscribed_to_table_names() {
-            event.name_tables(changes, catalog)?;
-        }
         if summary_saved {
             events::save_summary(changes, commit, &event)?;
             retention.include_time(at);
@@ -691,16 +686,6 @@ impl Open {
             retention,
             summary_saved,
         })
-    }
-
-    /// Whether a subscription that receives each commit's table names is open. One opened after
-    /// this is asked may receive the notice of a bookkeeping commit no route selected without
-    /// those names, as subscriptions are best-effort wake-ups.
-    fn subscribed_to_table_names(&self) -> bool {
-        let (subscribers, ..) = &*locked(&self.subscribers);
-        subscribers
-            .iter()
-            .any(|(sent, _)| matches!(sent, Sent::Full(_)))
     }
 
     /// Stages the deletion of at most one batch of the oldest saved events past the log's

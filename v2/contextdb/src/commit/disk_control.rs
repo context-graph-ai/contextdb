@@ -265,7 +265,7 @@ impl Open {
     }
 
     /// Deletes one batch of the oldest saved events to make room for a write at the disk limit,
-    /// as `commit_oldest_events_batch` does, reading at most `DELETE_ROOM_KEYS` events. Only a
+    /// as `commit_oldest_events_batch` does, deleting at most `DELETE_ROOM_KEYS` events. Only a
     /// sink that refuses writes past its backlog limit keeps the events it is owed. Answers
     /// false when there was nothing to delete.
     fn delete_oldest_batch_for_room(
@@ -286,7 +286,7 @@ impl Open {
     }
 
     /// Deletes one batch of the oldest saved events past the log's retention limits, as
-    /// `commit_oldest_events_batch` does, reading at most `DELETE_BATCH_KEYS` events. Every sink
+    /// `commit_oldest_events_batch` does, deleting at most `DELETE_BATCH_KEYS` events. Every sink
     /// with a backlog limit keeps the events it is owed. Answers false when there was nothing to
     /// delete.
     fn delete_oldest_retention_batch(
@@ -302,11 +302,12 @@ impl Open {
     }
 
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
-    /// within the age limit, or a batch of `keys` fills. A sink whose declaration `holds` says
-    /// so keeps the events it is still owed. The deletion is a commit of its own, synced so that
-    /// the next write can reuse the pages it freed. When `last` is given, no event of a later
-    /// commit is deleted. Answers false when there was nothing to delete. Only the two callers
-    /// above call it, each under the writer's turn.
+    /// within the age limit, or a batch of `keys` events fills. A window of kept events moves
+    /// the scan on to the next window without a commit. A sink whose declaration `sink_holds`
+    /// says so keeps the events it is still owed. The deletion is a commit of its own, synced so
+    /// that the next write can reuse the pages it freed. When `last` is given, no event of a
+    /// later commit is deleted. Answers false when there was nothing to delete. Only the two
+    /// callers above call it, each under the writer's turn.
     ///
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
     /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or

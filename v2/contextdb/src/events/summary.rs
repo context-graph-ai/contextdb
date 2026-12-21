@@ -50,50 +50,44 @@ impl PartialEq for CommitEvent {
     }
 }
 
-/// What a commit changed: its row count. The names of its tables are added by
-/// `CommitEvent::name_tables` when something reads them.
-pub(crate) fn summary(changes: &ChangeSet, source: CommitSource) -> CommitEvent {
-    let row_count = changes
-        .changed_tables()
-        .map(|changed| changed.rows as usize)
-        .sum();
-    CommitEvent {
+/// What a commit changed: its row count, and the names of its tables in name order.
+///
+/// The memory for the names is charged in two parts. The write already reserved a charge as
+/// it staged each table. If the names take more than that reserve, the extra is charged here,
+/// before the names are copied. The notice holds both parts, and the last copy of the notice
+/// to be dropped gives them back.
+pub(crate) fn summary(
+    changes: &mut ChangeSet,
+    catalog: &Catalog,
+    source: CommitSource,
+) -> Result<CommitEvent> {
+    let (mut row_count, mut tables, mut names_bytes) = (0, 0, 0);
+    for changed in changes.changed_tables() {
+        row_count += changed.rows as usize;
+        if let Some(table) = catalog.by_id(changed.id) {
+            tables += 1;
+            names_bytes += table.name.len();
+        }
+    }
+    let mut event = CommitEvent {
         source,
         commit: TxId(0),
         row_count,
         tables_changed: None,
-    }
-}
-
-impl CommitEvent {
-    /// Gives the notice the names of the tables the commit changed, in name order.
-    ///
-    /// The memory for the names is charged in two parts. The write already reserved a charge
-    /// as it staged each table. If the names take more than that reserve, the extra is charged
-    /// here, before the names are copied. The notice holds both parts, and the last copy of
-    /// the notice to be dropped gives them back.
-    pub(crate) fn name_tables(&mut self, changes: &mut ChangeSet, catalog: &Catalog) -> Result<()> {
-        let (mut tables, mut names_bytes) = (0, 0);
-        for changed in changes.changed_tables() {
-            if let Some(table) = catalog.by_id(changed.id) {
-                tables += 1;
-                names_bytes += table.name.len();
-            }
-        }
-        let Some(mut held) = changes.summary_charge(tables as u64) else {
-            return Ok(());
-        };
-        // An `Arc` keeps its two reference counts beside the value it shares.
-        let shared = size_of::<(usize, usize, Named)>();
-        let bytes = shared + tables * size_of::<String>() + names_bytes;
-        held.grow((bytes as u64).saturating_sub(held.bytes()))?;
-        let mut names = Vec::with_capacity(tables);
-        let changed = changes
-            .changed_tables()
-            .filter_map(|changed| catalog.by_id(changed.id));
-        names.extend(changed.map(|table| table.name.clone()));
-        names.sort_unstable();
-        self.tables_changed = Some(Arc::new((names.into_boxed_slice(), held)));
-        Ok(())
-    }
+    };
+    let Some(mut held) = changes.summary_charge(tables as u64) else {
+        return Ok(event);
+    };
+    // An `Arc` keeps its two reference counts beside the value it shares.
+    let shared = size_of::<(usize, usize, Named)>();
+    let bytes = shared + tables * size_of::<String>() + names_bytes;
+    held.grow((bytes as u64).saturating_sub(held.bytes()))?;
+    let mut names = Vec::with_capacity(tables);
+    let changed = changes
+        .changed_tables()
+        .filter_map(|changed| catalog.by_id(changed.id));
+    names.extend(changed.map(|table| table.name.clone()));
+    names.sort_unstable();
+    event.tables_changed = Some(Arc::new((names.into_boxed_slice(), held)));
+    Ok(event)
 }
