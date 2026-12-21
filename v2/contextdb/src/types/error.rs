@@ -459,8 +459,9 @@ impl fmt::Display for Error {
                 "sink '{sink}' would be owed more than its MAX_WAITING_BYTES after this write, \
                  so the write was refused. Let the sink deliver what it is owed, end a failed \
                  delivery with ALTER SINK ... SKIP EVENT 'commit.index', or declare the sink \
-                 again with CREATE OR REPLACE SINK, giving a larger MAX_WAITING_BYTES or \
-                 OVERFLOW_POLICY 'drop-oldest' to drop its oldest owed events instead"
+                 again with CREATE OR REPLACE SINK, repeating its clauses and keeping \
+                 MAX_WAITING_BYTES: give it a larger size, or add OVERFLOW_POLICY 'drop-oldest' to drop the sink's oldest \
+                 owed events instead. Left out, MAX_WAITING_BYTES puts no limit on the sink"
             ),
             Error::SinkDeliveryNotOwed { sink, event_id } => write!(
                 f,
@@ -482,9 +483,9 @@ impl fmt::Display for Error {
             }
             Error::HistoryTrimmed { requested, oldest } => write!(
                 f,
-                "event {requested} was removed from the log, which begins at event {oldest} now. \
-                 Pass no event id to start at the oldest event kept, or seek from event \
-                 {oldest} or later once the log holds it"
+                "event {requested} was removed from the log, which now begins at {oldest}. Pass \
+                 no event id to start at the oldest event kept, or seek to an event from \
+                 {oldest} on once the log holds one"
             ),
             Error::EventNotSaved {
                 requested,
