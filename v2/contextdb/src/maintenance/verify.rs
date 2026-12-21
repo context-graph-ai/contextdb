@@ -342,9 +342,9 @@ impl<'a> Walk<'a> {
     fn finish(self) -> Result<crate::Owned<VerifyReport>> {
         self.events.finish(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
-            let (from_log, log_bytes) = self.view.deliveries_from(sink, position.next)?;
-            if pending.checked_add(from_log) != Some(position.waiting)
-                || pending_bytes.checked_add(log_bytes) != Some(position.waiting_bytes)
+            let owed = self.view.deliveries_from(sink, position.next)?;
+            if pending.checked_add(owed.deliveries) != Some(position.waiting)
+                || pending_bytes.checked_add(owed.bytes) != Some(position.waiting_bytes)
             {
                 let damage =
                     format!("sink {sink} has an inconsistent count of queued deliveries or bytes");

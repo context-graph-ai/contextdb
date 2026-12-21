@@ -44,12 +44,23 @@ struct Pinned {
     bytes: u64,
 }
 
+#[derive(Default)]
+pub(crate) enum Earliest {
+    #[default]
+    Unknown,
+    Empty,
+    At(i64),
+}
+
 /// The writer takes the scan under its turn and publishes only committed progress.
 #[derive(Default)]
 pub(crate) struct Retention {
+    /// Tables that may have saved row events. Unknown after open, until a full walk or
+    /// an empty log. A dropped route can leave events, so only the log proves absence.
+    pub(crate) row_events: Option<u128>,
     /// Minimum time of unpinned events after a complete age scan. Appends can only
-    /// lower the bound, even when the clock rolls back. None means unknown.
-    pub(crate) earliest: Option<i64>,
+    /// lower the bound, even when the clock rolls back.
+    pub(crate) earliest: Earliest,
     /// The sum of the cached runs' bytes, a lower bound on pinned bytes.
     pub(crate) pinned_bytes: u64,
     pinned: VecDeque<Pinned>,
@@ -57,7 +68,22 @@ pub(crate) struct Retention {
     resume: Option<Resume>,
 }
 
+impl super::TableId {
+    /// A collision only costs a log walk. Erasure always checks the full table id.
+    pub(crate) fn event_bit(self) -> u128 {
+        1 << (self.0 % u128::BITS)
+    }
+}
+
 impl Retention {
+    pub(crate) fn include_time(&mut self, at: i64) {
+        self.earliest = match self.earliest {
+            Earliest::Unknown => Earliest::Unknown,
+            Earliest::Empty => Earliest::At(at),
+            Earliest::At(min) => Earliest::At(min.min(at)),
+        };
+    }
+
     pub(crate) fn cache(&mut self, quota: &Quota) {
         if self.held.is_none() {
             self.held = quota.lease(0, "event retention pins").ok();
@@ -86,7 +112,7 @@ impl Retention {
             }
         }
         // A partial cache may miss a settled event that a scan already passed.
-        self.earliest = None;
+        self.earliest = Earliest::Unknown;
         self.resume = None;
     }
 
@@ -304,8 +330,11 @@ impl ChangeSet {
             .checked_add(added)
             .and_then(|bytes| bytes.checked_sub(self.erased_event_bytes))
             .ok_or_else(damaged)?;
-        let keep = keep.bytes().unwrap_or(u64::MAX);
-        if retained <= keep && saved_before.is_none()
+        let within_size = |retained| match keep {
+            Ceiling::Bytes(limit) => retained <= limit,
+            Ceiling::Unlimited => true,
+        };
+        if within_size(retained) && saved_before.is_none()
             || scan.pinned_bytes > 0 && retained.checked_sub(added) == Some(scan.pinned_bytes)
         {
             scan.resume = None;
@@ -365,13 +394,13 @@ impl ChangeSet {
                 || sinks.event_is_held(self, id, record, holds)?;
             let mut keep_event = pinned;
             if !pinned
-                && retained <= keep
+                && within_size(retained)
                 && let Some(before) = saved_before
             {
                 let at = self.saved_at(commit, summary, &mut age)?;
                 if at >= before {
                     keep_event = true;
-                    scan.earliest = scan.earliest.map(|min| min.min(at));
+                    scan.include_time(at);
                 }
             }
             if keep_event {
@@ -396,7 +425,7 @@ impl ChangeSet {
                 pinned.then(|| event_bill(value)),
             );
             keys -= 1;
-            if retained <= keep && saved_before.is_none() {
+            if within_size(retained) && saved_before.is_none() {
                 return Ok(false);
             }
             if keys == 0 {
@@ -404,12 +433,12 @@ impl ChangeSet {
             }
             Ok(!scan.more())
         })?;
-        if !scan.more() && (retained > keep || saved_before.is_some()) {
+        if !scan.more() && (!within_size(retained) || saved_before.is_some()) {
             scan.resume = next.map(|run| run.after);
         }
         // A full window may end exactly at the last old key. Never reacquire
         // the writer's turn merely to check an empty suffix or this write's own events.
-        self.more_retention = retained > keep
+        self.more_retention = !within_size(retained)
             && scan.more()
             && retained.checked_sub(added) != Some(scan.pinned_bytes)
             && self.next_event_index > 0

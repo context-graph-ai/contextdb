@@ -97,6 +97,7 @@ pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel
 pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
 use layers::{overlay, staged_in};
+pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
 pub(crate) use perishable::{Perishable, Working, form};
 pub(crate) use reader::ReadStore;

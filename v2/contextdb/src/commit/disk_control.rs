@@ -45,7 +45,7 @@
 
 use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};
-use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention};
+use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use std::num::NonZeroU64;
 
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
@@ -337,11 +337,20 @@ impl Open {
             .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age));
         let bytes = view.saved_event_bytes()?;
         let mut cached = locked(&self.retention);
-        let saved_before =
-            saved_before.filter(|&before| cached.earliest.is_none_or(|at| at < before));
-        if bytes == cached.pinned_bytes
-            || saved_before.is_none() && bytes <= keep.bytes().unwrap_or(u64::MAX)
-        {
+        // A damaged byte count must not hide a saved row event.
+        if bytes == 0 && view.newest_saved_event()?.is_none() {
+            cached.row_events = Some(0);
+        }
+        let saved_before = saved_before.filter(|&before| match cached.earliest {
+            Earliest::Unknown => true,
+            Earliest::Empty => false,
+            Earliest::At(at) => at < before,
+        });
+        let within_size = match keep {
+            Ceiling::Bytes(limit) => bytes <= limit,
+            Ceiling::Unlimited => true,
+        };
+        if bytes == cached.pinned_bytes || saved_before.is_none() && within_size {
             return Ok(());
         }
         let mut scan = std::mem::take(&mut *cached);
@@ -350,7 +359,7 @@ impl Open {
         // Only a complete pass can raise the lower bound. A drain that stops at
         // `last` cannot speak for the time stamps of commits that followed it.
         if saved_before.is_some() && last.is_none() {
-            scan.earliest = Some(i64::MAX);
+            scan.earliest = Earliest::Empty;
         }
         while self.delete_oldest_batch(held, keep, last, saved_before, false, &mut scan)?
             && scan.more()

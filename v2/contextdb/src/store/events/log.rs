@@ -12,6 +12,12 @@ use crate::types::event::{Commit, CommitCause, EventId, Principal, PrincipalRef}
 use crate::types::{Result, TxId};
 use redb::ReadableTable as _;
 
+#[derive(Default)]
+pub(crate) struct Owed {
+    pub deliveries: u64,
+    pub bytes: u64,
+}
+
 // Read: the log's oldest event and bill, the walks over it, and a record read in place.
 
 impl View {
@@ -41,17 +47,17 @@ impl View {
 
     /// Counts the deliveries and billed bytes for every route to `sink` from `from` on,
     /// including those of `from`.
-    pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<(u64, u64)> {
+    pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<Owed> {
         let damaged = || self.damaged("inconsistent sink position");
-        let (mut deliveries, mut bytes_owed) = (0u64, 0u64);
+        let mut owed = Owed::default();
         self.events_oldest_first((Included(from), Unbounded), &mut |_, bytes| {
             let count = self.count_routes_to(bytes, sink, None)?;
-            deliveries = deliveries.checked_add(count).ok_or_else(damaged)?;
+            owed.deliveries = owed.deliveries.checked_add(count).ok_or_else(damaged)?;
             let bill = event_bill(bytes).checked_mul(count).ok_or_else(damaged)?;
-            bytes_owed = bytes_owed.checked_add(bill).ok_or_else(damaged)?;
+            owed.bytes = owed.bytes.checked_add(bill).ok_or_else(damaged)?;
             Ok(true)
         })?;
-        Ok((deliveries, bytes_owed))
+        Ok(owed)
     }
 
     /// Reads the stored record `bytes` of a saved event. A record that does not read is damage.

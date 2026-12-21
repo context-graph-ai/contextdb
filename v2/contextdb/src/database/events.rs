@@ -130,13 +130,13 @@ pub(super) fn seek_declared(
         }
         let base = changes.base();
         let next = start_at(base, to)?;
-        let (waiting, waiting_bytes) = base.deliveries_from(sink, next)?;
+        let owed = base.deliveries_from(sink, next)?;
         let mut position = changes
             .staged_position(sink)?
             .unwrap_or(SinkPosition::new(next));
         position.next = next;
-        position.waiting = waiting;
-        position.waiting_bytes = waiting_bytes;
+        position.waiting = owed.deliveries;
+        position.waiting_bytes = owed.bytes;
         position.missed_before = None;
         changes.remove_pending_of(sink)?;
         changes.put_sink_position(sink, &position)

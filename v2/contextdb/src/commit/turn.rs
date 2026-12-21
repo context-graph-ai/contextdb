@@ -559,11 +559,16 @@ impl Open {
         Ok(())
     }
 
+    /// Erasure reads the committed log while holding the writer's turn.
+    pub(crate) fn row_events<T>(&self, run: impl FnOnce(&mut Option<u128>) -> T) -> T {
+        run(&mut locked(&self.retention).row_events)
+    }
+
     /// Stages what the rows imply. A write that declared something stamps the retention
     /// of what it declared, in a catalog of its own. Then the commit takes its number and the
-    /// vector passes run. A `DROP TABLE` erases the table's saved row events. A `PURGE` also
-    /// cuts off older readers, erases the vectors and the saved row events of the keys it took,
-    /// and marks the commit to publish. Returns the vector passes' totals.
+    /// vector passes run. A `DROP TABLE` erases the table's saved row events. A `PURGE` has
+    /// already erased its events as it selected keys. It cuts off older readers, erases the
+    /// vectors and marks the commit to publish. Returns the vector passes' totals.
     fn stage_retention_vectors_and_erasure(
         &self,
         staged: &mut Staged,
@@ -581,8 +586,8 @@ impl Open {
         changes.set_number(staged.number);
         self.passes(changes, catalog, quota, &mut staged.passes)?;
         let vectors = staged.passes.take().expect("the passes just run");
-        for table in changes.dropped_tables() {
-            events::erase_table(changes, table, quota)?;
+        if staged.kind == Staging::Schema {
+            self.row_events(|saved| events::erase_table(changes, saved))?;
         }
         if staged.erasing != Erasure::Purge {
             return Ok(vectors);
@@ -590,7 +595,6 @@ impl Open {
         changes.purging = true;
         self.store.cut_off(None)?;
         vector::erase(changes, catalog, quota)?;
-        events::erase_taken(changes, quota)?;
         changes.mark_publication(true)?;
         Ok(vectors)
     }
@@ -632,6 +636,13 @@ impl Open {
         } else {
             false
         };
+        let mut retention = std::mem::take(&mut *locked(&self.retention));
+        let mut tables = retention.row_events;
+        if routed && let Some(saved) = &mut tables {
+            for table in changes.changed_tables() {
+                *saved |= table.id.event_bit();
+            }
+        }
         if let CommitKind::ScheduleDue { schedule } = kind {
             routed |= events::save_schedule_due(changes, commit, catalog, schedule, quota)?;
         }
@@ -644,7 +655,6 @@ impl Open {
             decl.effect == CatalogEffect::Replaced
                 && matches!(decl.plan, Plan::DeclareNamed(Sink(_), _))
         });
-        let mut retention = std::mem::take(&mut *locked(&self.retention));
         if changes.retention_changed || settings_changed || replaced {
             retention = Retention::default();
         } else {
@@ -652,11 +662,12 @@ impl Open {
                 retention.release(id);
             }
         }
+        retention.row_events = tables;
         if kind == CommitKind::Bookkeeping && !routed {
             return Ok((event, false, retention));
         }
         events::save_summary(changes, commit, &event)?;
-        retention.earliest = retention.earliest.map(|min| min.min(at));
+        retention.include_time(at);
         let keep = retention_size_ceiling(changes, size)?;
         let keys = DELETE_BATCH_KEYS;
         let holds = |name: &str| sink_holds_events(catalog, name, false);

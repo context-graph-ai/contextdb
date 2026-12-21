@@ -331,14 +331,11 @@ pub(super) fn reclaim(
 
 impl ChangeSet {
     /// The tables this change set drops whole.
-    pub(crate) fn dropped_tables(&self) -> Vec<TableId> {
-        self.dropped
-            .iter()
-            .filter_map(|dropped| match dropped {
-                Dropped::Rows(table) => Some(*table),
-                _ => None,
-            })
-            .collect()
+    pub(crate) fn dropped_tables(&self) -> impl Iterator<Item = TableId> + '_ {
+        self.dropped.iter().filter_map(|dropped| match dropped {
+            Dropped::Rows(table) => Some(*table),
+            _ => None,
+        })
     }
 
     /// Stages the removal of one thing whole.
@@ -375,10 +372,9 @@ pub(super) fn write(
             Dropped::Versions(table) => (VERSIONS, table.0),
             Dropped::Vectors(column, pending) => {
                 let unindexed = disk::vector_number_at(VectorNumber::Pending);
-                let left = numbers
-                    .get(unindexed)?
-                    .map_or(0, |n| n.value())
-                    .saturating_sub(pending);
+                let left = disk::number(numbers, unindexed)?
+                    .checked_sub(pending)
+                    .ok_or_else(failure::unsound)?;
                 numbers.insert_discard(unindexed, left)?;
                 numbers.remove(disk::vector_number_at(VectorNumber::Partitions(column)))?;
                 numbers.remove(disk::vector_number_at(VectorNumber::NextPartition(column)))?;

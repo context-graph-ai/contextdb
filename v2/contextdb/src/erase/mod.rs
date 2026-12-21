@@ -10,22 +10,23 @@ use crate::types::{Error, Result, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-type Cached<'a> = (Rules<'a>, Option<Result<Visible<'a>>>, bool);
+type Cached<'a> = (Rules<'a>, Option<Result<Visible<'a>>>);
 
 pub(crate) fn stage(
     open: &Open,
     selections: &[Delete],
     mode: Erasure,
     params: &HashMap<String, Value>,
-    mut staged: Work<'_>,
+    staged: Work<'_>,
     now: i64,
     examined: crate::query::Counted<'_>,
 ) -> Result<u64> {
     let purge = mode == Erasure::Purge;
-    staged.changes.erasing = purge;
-    let first = staged.changes.first().clone();
+    let changes = staged.changes;
+    changes.erasing = purge;
+    let first = changes.first().clone();
     let kept = crate::query::Kept::new(staged.quota.peak_lease("purge expression")?);
-    let passes = RefCell::new(&mut *staged.passes);
+    let passes = RefCell::new(staged.passes);
     let part = |changes: &mut ChangeSet| {
         let passes = &mut passes.borrow_mut();
         open.part(changes, staged.catalog, staged.quota, passes)
@@ -58,20 +59,23 @@ pub(crate) fn stage(
         tables.push(named);
     }
     // A PURGE also reaches the children that follow the erase of a table it reaches.
-    let mut at = 0;
-    while let Some(parent) = tables.get(at).copied() {
-        for (child, ..) in followers(given.catalog, parent).filter(|_| purge) {
-            if !tables.iter().any(|t| t.id == child.id) {
-                tables.push(child);
+    let mut rows = None;
+    if purge {
+        rows = Some(given.quota.peak_lease("removal row")?);
+        let mut at = 0;
+        while let Some(parent) = tables.get(at).copied() {
+            for (child, ..) in followers(given.catalog, parent) {
+                if !tables.iter().any(|t| t.id == child.id) {
+                    tables.push(child);
+                }
             }
+            at += 1;
         }
-        at += 1;
-    }
-    // Admitted once over every table the removal reaches, before anything is selected.
-    if purge && open.triggers.without_code {
-        tables
-            .iter()
-            .try_for_each(|table| open.triggers.admit(given.catalog, &table.name))?;
+        if open.triggers.without_code {
+            tables
+                .iter()
+                .try_for_each(|table| open.triggers.admit(given.catalog, &table.name))?;
+        }
     }
     let mut held = given.quota.lease(0, "removal predicate")?;
     let mut rules = BTreeMap::new();
@@ -80,39 +84,40 @@ pub(crate) fn stage(
         .map(|_| given.quota.lease(0, "visibility"))
         .collect::<Result<Vec<_>>>()?;
     for (table, seeing) in tables.iter().zip(&mut seeing) {
-        let children = given.catalog.children(table);
-        let named = children
-            .flat_map(|t| &t.rules.references)
-            .any(|r| r.parent == table.name);
-        let visible = Some(Visible::new(table, given.catalog, given.reader, seeing));
-        rules.insert(table.id, (Rules::of(table, &given)?, visible, named));
+        let visible = Visible::new(table, given.catalog, given.reader, seeing);
+        rules.insert(table.id, (Rules::of(table, &given)?, Some(visible)));
     }
     let count = std::cell::Cell::new(0);
-    let mut rows = given.quota.peak_lease("removal row")?;
     // The rows a condition selects; under a PURGE each is taken as any key is.
     let mut walk = |table: &Table,
                     filter: Option<&Expr>,
                     params: &HashMap<String, Value>,
                     changes: &mut ChangeSet,
-                    (rules, seen, parent): &mut Cached| {
+                    (rules, seen): &mut Cached| {
         let mut visible = seen.take().unwrap()?;
         let needed = rules.removal_columns();
         let asked = rules.asked(filter, params, &[], &needed, given.reader);
-        let mut named = vec![false; table.meta.columns.len()];
-        followed(given.catalog, table, &mut named)?;
+        let mut named = Vec::new();
+        if purge {
+            named.resize(needed.len(), false);
+            followed(given.catalog, table, &mut named)?;
+        }
+        changes.operation = (!purge).then_some(crate::types::RowOperation::Delete);
         rules.each(&asked, changes, |changes, key, cells| {
-            if purge && changes.row(table.id, &key, &mut rows)?.is_none() {
-                return Ok(());
-            }
-            let mut loading = given.quota.lease(0, "removal row")?;
-            let row = loaded(&first, &named, |at| cells[at].clone(), &mut loading)?;
-            changes.operation = (!purge).then_some(crate::types::RowOperation::Delete);
+            let copy = if let Some(rows) = &mut rows {
+                if changes.row(table.id, &key, rows)?.is_none() {
+                    return Ok(());
+                }
+                let mut loading = given.quota.lease(0, "removal row")?;
+                let row = loaded(&first, &named, |at| cells[at].clone(), &mut loading)?;
+                Some((row, loading))
+            } else {
+                None
+            };
             rules.remove(changes, None, &mut visible, &key, cells)?;
             changes.add_count(table.id, -1)?;
-            match purge {
-                true => drop(take(changes, &given, table, &key, &row, b'N')?),
-                false if *parent => changes.note(b'N', table.id, &key)?,
-                false => {}
+            if let Some((row, _held)) = copy {
+                take(changes, &given, table, &key, &row, b'N')?;
             }
             count.set(count.get() + 1);
             Ok(())
@@ -127,26 +132,21 @@ pub(crate) fn stage(
         if !purge {
             entry.0.changeable(&plan)?;
         }
-        walk(
-            table,
-            selection.where_clause.as_ref(),
-            params,
-            staged.changes,
-            entry,
-        )?;
+        let filter = selection.where_clause.as_ref();
+        walk(table, filter, params, changes, entry)?;
+    }
+    *staged.erasing = mode;
+    if !purge {
+        return Ok(count.get());
     }
     // Rounds until one takes nothing: the live children of each key taken, by an equality walk
     // on the values its reference names, then the keys with no row of each table owed a look.
-    let mut owed: BTreeSet<usize> = (0..selections.len()).filter(|_| purge).collect();
+    let mut owed: BTreeSet<usize> = (0..selections.len()).collect();
     let mut after = vec![b'F'];
     loop {
-        while let Some((id, named, _held)) =
-            staged.changes.next_note(b'F', &mut after, given.quota)?
-        {
-            let at = tables
-                .iter()
-                .position(|t| t.id == id)
-                .expect("follower table");
+        while let Some((id, named, _held)) = changes.next_note(b'F', &mut after, given.quota)? {
+            let position = tables.iter().position(|t| t.id == id);
+            let at = position.expect("follower table");
             // The note's first value is the reference's place, as `follower` made it.
             let values = named.values().expect("follower values");
             let Value::Int64(reference) = values[0] else {
@@ -155,7 +155,7 @@ pub(crate) fn stage(
             let r = &tables[at].rules.references[reference as usize];
             let (filter, bound) = query::equal(tables[at], &r.columns, &values[1..]);
             let entry = rules.get_mut(&id).unwrap();
-            walk(tables[at], Some(&filter), &bound, staged.changes, entry)?;
+            walk(tables[at], Some(&filter), &bound, changes, entry)?;
             owed.insert(at);
         }
         let Some(at) = owed.pop_first() else {
@@ -163,12 +163,13 @@ pub(crate) fn stage(
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());
         let (rules, table) = (&rules[&tables[at].id].0, tables[at]);
-        let taken = rowless(staged.changes, &given, &first, table, rules, filter)?;
+        let taken = rowless(open, changes, &given, &first, table, rules, filter)?;
         count.set(count.get() + taken);
     }
     // A search code holds no value to test, so a reader who sees every row clears, in each
     // table reached, every one whose row is gone.
-    for &table in tables.iter().filter(|t| purge && !t.vectors.is_empty()) {
+    let mut rows = rows.expect("purge");
+    for &table in tables.iter().filter(|t| !t.vectors.is_empty()) {
         let mut seeing = given.quota.lease(0, "visibility")?;
         let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
         let mut limited = vec![false; table.meta.columns.len()];
@@ -176,7 +177,6 @@ pub(crate) fn stage(
         if limited.contains(&true) {
             continue;
         }
-        let changes = &mut staged.changes;
         crate::vector::left_behind(&first, table, &mut |key| match first
             .row(table.id, key, &mut rows)?
         {
@@ -184,7 +184,6 @@ pub(crate) fn stage(
             None => changes.note(b'V', table.id, key),
         })?;
     }
-    *staged.erasing = mode;
     Ok(count.get())
 }
 
@@ -195,6 +194,7 @@ pub(crate) fn stage(
 /// omits a column the condition needs. Selected copies must be writable. Only the columns
 /// that visibility, the condition and the references read are loaded. Returns how many keys it took.
 fn rowless(
+    open: &Open,
     changes: &mut ChangeSet,
     given: &Given,
     first: &View,
@@ -214,12 +214,8 @@ fn rowless(
     // A missing condition column selects a visible saved copy for erasure.
     let mut wanted = condition.clone();
     visible.reads(&mut wanted);
-    let references = table
-        .rules
-        .references
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.follows_parent_purge);
+    let references = table.rules.references.iter().enumerate();
+    let references = references.filter(|(_, r)| r.follows_parent_purge);
     for &at in references.clone().flat_map(|(_, r)| &r.columns) {
         wanted[at] = true;
     }
@@ -273,12 +269,8 @@ fn rowless(
             continue;
         };
         let mut decoded = quota.lease(row.bytes, "purge version")?;
-        let values = loaded(
-            first,
-            &wanted,
-            |at| table.cell(&row, at).into_owned(),
-            &mut decoded,
-        )?;
+        let cell = |at| table.cell(&row, at).into_owned();
+        let values = loaded(first, &wanted, cell, &mut decoded)?;
         if passes(changes, &values, false)? {
             changes.operation = None;
             if take(changes, given, table, key, &values, b'N')? {
@@ -288,18 +280,18 @@ fn rowless(
             changes.part_full(given.part)?;
         }
     }
-    crate::events::erase_gone(
-        changes,
+    let gone = crate::events::erase_gone(
         (given.catalog, table),
         named.as_deref(),
         (&wanted, &condition),
         quota,
-        &mut passes,
-        &mut |changes, key, row| {
+        passes,
+        |changes, key, row| {
             taken += u64::from(take(changes, given, table, key, row, b'V')?);
             changes.part_full(given.part)
         },
     )?;
+    open.row_events(|saved| crate::events::erase_taken(changes, saved, table.id, quota, gone))?;
     Ok(taken)
 }
 
@@ -327,15 +319,12 @@ fn take(
     let whole = Given::admin(given.params, given.catalog, quota, &everyone, given.kept);
     for (child, at, r) in followers(given.catalog, table) {
         let column = |name: &String| Ok(row[table.column(name)?].clone());
-        let values = r
-            .parent_columns
-            .iter()
-            .map(column)
-            .collect::<Result<Vec<_>>>()?;
+        let columns = &r.parent_columns;
+        let values = columns.iter().map(column).collect::<Result<Vec<_>>>()?;
         let named = follower(at, &values)?;
         if values.contains(&Value::Null)
             || changes.noted(b'M', child.id, &named, quota)?
-            || stage::parent(table, &r.parent_columns, &values, &*changes, &whole)?
+            || stage::parent(table, columns, &values, &*changes, &whole)?
         {
             continue;
         }
