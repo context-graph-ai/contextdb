@@ -127,6 +127,7 @@ fn a_creation_cut_anywhere_leaves_no_store_or_the_old_one_whole() {
                 (Ok(db), _, _) => db,
                 (Err(error), _, _) => panic!("{what}: the open was refused: {error:?}"),
             };
+            assert_eq!(db.created().unwrap(), fresh);
             assert!(
                 !support::listing(&folder).contains(&"data.creating".to_owned()),
                 "{what}: the writer's open removed what the cut creation left"
