@@ -155,6 +155,23 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     } = connect(&db, "late");
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(3));
     assert_eq!(row_ids(&late), [1, 2, 3]);
+    // Seeking to the reserved u32::MAX index moves to index 0 of the next commit without
+    // corrupting the sink position record.
+    db.seek_sink(
+        "early",
+        Some(event_id(delivered[0].commit().get(), u32::MAX.into())),
+    )
+    .unwrap();
+    assert_eq!(sink_row(&db, "early")["waiting"], Value::Int64(2));
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    let after_max = early.lock().unwrap();
+    assert!(
+        after_max[5..]
+            .iter()
+            .map(|e| e.event_id)
+            .eq(delivered[1..].iter().copied())
+    );
+    drop(after_max);
     // Refusals name what is wrong: a sink not declared, and a place past the newest event kept.
     let missing = db.seek_sink("nowhere", None);
     assert!(
@@ -898,6 +915,57 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
     assert_eq!(row_ids(&first.events), [1], "the first sink is called once");
     assert_eq!(row_ids(&second.events), [1]);
     drop((first, second));
+    close(db);
+
+    // If flushing a callback answer before a SQL sink fails, the fallback flush at the end of
+    // the pass still has the answer and saves it, so the callback is never called twice.
+    struct FailOnce(std::sync::atomic::AtomicBool);
+    impl contextdb::DatabasePlugin for FailOnce {
+        fn before_commit(
+            &self,
+            _: &contextdb::ChangeSet,
+            _: contextdb::CommitSource,
+        ) -> contextdb::Result<()> {
+            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::PlanError("flush refused".into()));
+            }
+            Ok(())
+        }
+    }
+    let fail = Arc::new(FailOnce(std::sync::atomic::AtomicBool::new(false)));
+    let mut opts = contextdb::DatabaseOpenOptions::default();
+    opts.plugin = Some(fail.clone());
+    let db = open_with(&support::folder("answer-kept-on-flush-failure"), opts).unwrap();
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE EVENT TYPE made WHEN INSERT ON t",
+        "CREATE SINK a TYPE callback",
+        "CREATE FUNCTION noop AS 'SELECT $t.id'",
+        "CREATE SINK b FUNCTION noop",
+        "CREATE ROUTE to_a EVENT made TO a",
+        "CREATE ROUTE to_b EVENT made TO b",
+        "INSERT INTO t VALUES (1)",
+    ]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (seen_cb, fail_cb) = (seen.clone(), fail.clone());
+    let conn = db
+        .connect_sink("a", None, move |ev| {
+            seen_cb.lock().unwrap().push(ev.clone());
+            fail_cb.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    let failed = db.run_maintenance_cycle();
+    assert!(
+        matches!(failed, Err(Error::PlanError(ref msg)) if msg == "flush refused"),
+        "{failed:?}"
+    );
+    assert_eq!(row_ids(&seen), [1]);
+    assert_eq!(sink_row(&db, "a")["waiting"], Value::Int64(0));
+    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(row_ids(&seen), [1], "callback is not called a second time");
+    drop(conn);
     close(db);
 }
 

@@ -69,6 +69,15 @@ impl EventId {
         }
         Self::new(self.commit, self.index + 1)
     }
+
+    /// Moves the reserved end-of-commit index to index 0 of the next commit so a persisted
+    /// sink cursor never stores `u32::MAX`.
+    pub(crate) const fn normalize_cursor(self) -> Self {
+        if self.index == u32::MAX && self.commit.0 < u64::MAX {
+            return Self::new(TxId(self.commit.0 + 1), 0);
+        }
+        self
+    }
 }
 
 /// Printed as `<commit>.<index>`.

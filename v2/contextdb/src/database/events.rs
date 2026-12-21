@@ -52,7 +52,7 @@ fn start_at(view: &View, to: Option<EventId>) -> Result<EventId> {
         });
     }
     match view.newest_saved_event()? {
-        Some(newest) if to <= newest => Ok(to),
+        Some(newest) if to <= newest => Ok(to.normalize_cursor()),
         newest => Err(Error::EventNotSaved {
             requested: to,
             newest,

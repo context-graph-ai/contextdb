@@ -27,13 +27,12 @@ impl PassState {
     /// for a sink whose row did not fit. Once saved, the outcome is counted if it was saved
     /// against its delivery, and the skips are cleared, so nothing is saved twice.
     pub(super) fn flush(&mut self, open: &Open) -> Result<()> {
-        let last = self.last.take();
         let moved = |sink: &&SinkState| sink.skipped || sink.memory_refused;
-        if last.is_none() && !self.sinks.iter().any(|sink| moved(&sink)) {
+        if self.last.is_none() && !self.sinks.iter().any(|sink| moved(&sink)) {
             return Ok(());
         }
         let sinks = &self.sinks;
-        with_outcome_saved(open, &mut self.report, last.as_ref(), |work, _, _| {
+        with_outcome_saved(open, &mut self.report, self.last.as_ref(), |work, _, _| {
             let changes = work.changes;
             for sink in sinks.iter().filter(moved) {
                 if sink.skipped {
@@ -48,6 +47,7 @@ impl PassState {
             }
             Ok(())
         })?;
+        self.last = None;
         for sink in &mut self.sinks {
             (sink.skipped, sink.memory_refused) = (false, false);
         }
