@@ -339,7 +339,6 @@ impl Source for Search<'_> {
                     if doubled.get() {
                         ties.set(None);
                         let_go(&mut best, want, &mut kept)?;
-                        planned.clear();
                         paths.extend(walked.into_iter().filter_map(|decided| decided.path));
                     }
                     break;
@@ -360,11 +359,9 @@ impl Source for Search<'_> {
                 Ok(true)
             })?;
         }
-        // Every row was compared when no partition left is walked through its index: the
-        // direct ones were taken out of `planned` as they were decided or at a doubling.
-        let exact = !walks || planned.iter().all(|planned| planned.route == Route::Exact);
+        // When no index walk held the ties, stream the rows again for the remaining sort keys.
         let tied = matches!(best.get(..want), Some([.., (last, ..), (after, ..)]) if order(last, after).is_eq());
-        if further && tied && exact {
+        if further && ties.get().is_none() && tied {
             asked.walk(path, &mut kept, |key, row, bytes, kept| {
                 kept.shrink(bytes);
                 measured(&row).map_or(Ok(true), |d| answer(&key, &Value::Float64(d), lease))
