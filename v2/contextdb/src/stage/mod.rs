@@ -422,6 +422,9 @@ impl<'a> Rules<'a> {
         let (mut stored, mut updated) = (0, 0_u64);
         let scope = crate::query::scope(table);
         let ctx = query::EvalContext::new(given.params, given.now, given.kept).over(&self.values);
+        // A reader that can see a row without any of its values can see every row in the table.
+        let hides_rows = matches!(conflict, Some(OnConflict::DoNothing(_)))
+            && !visible.sees(changes, |_| None)?;
         for values in &plan.values {
             let most = values.iter().map(|v| most_bytes(v, &scope, &[], &ctx));
             cover.shrink(cover.bytes());
@@ -434,11 +437,12 @@ impl<'a> Rules<'a> {
             let row = row.map(|(at, value)| self.settle(at, value, &mut cover));
             let row: Vec<Value> = row.collect::<Result<_>>()?;
             match &conflict {
-                Some(OnConflict::DoNothing(on))
-                    if self.conflicts(on.as_deref(), &row, changes)? =>
-                {
+                Some(OnConflict::DoNothing(on)) => {
                     visible.may_write(&row, changes)?;
-                    continue;
+                    let visible = hides_rows.then_some(&mut *visible);
+                    if self.conflicts(on.as_deref(), &row, changes, visible)? {
+                        continue;
+                    }
                 }
                 Some(OnConflict::DoUpdate {
                     columns,
@@ -471,29 +475,71 @@ impl<'a> Rules<'a> {
         Ok(stored as u64 + updated)
     }
 
-    /// Looks for conflicting keys before staging any part of the candidate row.
-    fn conflicts(&self, target: Option<&[usize]>, row: &[Value], read: &dyn Read) -> Result<bool> {
+    /// Looks for visible conflicting keys before staging any part of the candidate row.
+    fn conflicts(
+        &self,
+        target: Option<&[usize]>,
+        row: &[Value],
+        read: &dyn Read,
+        mut visible: Option<&mut Visible<'_>>,
+    ) -> Result<bool> {
         let table = self.table;
         let applies = |columns: &[usize]| target.is_none_or(|on| on == columns);
         if !table.key.is_empty() && applies(&table.key) {
             let values = pick(&table.key, row);
             // A key too long to store cannot match a stored key.
-            if crate::store::encoded_len(&values) <= KEY_LIMIT
-                && read.contains(table.id, &Key::from_values(&values, &[])?)?
-            {
-                return Ok(true);
+            if crate::store::encoded_len(&values) <= KEY_LIMIT {
+                let key = Key::from_values(&values, &[])?;
+                let found = match visible.as_deref_mut() {
+                    Some(visible) => self.sees_key(read, &key, visible)?,
+                    None => read.contains(table.id, &key)?,
+                };
+                if found {
+                    return Ok(true);
+                }
             }
         }
         for index in &self.indexes {
             if applies(&index.columns)
                 && index.rule(row)
                 && let Some(entry) = index.entry(row)?
-                && self.taken(read, index, &entry, row, None)?
+                && self.taken_by(read, index, &entry, row, None, visible.as_deref_mut())?
             {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether a stored row at `key` is visible to the reader.
+    fn sees_key(&self, read: &dyn Read, key: &Key, visible: &mut Visible<'_>) -> Result<bool> {
+        let mut cover = self.given.quota.peak_lease("query_decode")?;
+        let Some(row) = read.row(self.table.id, key, &mut cover)? else {
+            return Ok(false);
+        };
+        let kept = std::cell::Cell::new(None);
+        let value = |at| match row.cells.get(at) {
+            Some(Cell::Here(value)) => Some(value),
+            Some(Cell::Beside(beside)) => {
+                kept.set(Some((at, beside)));
+                None
+            }
+            None => self.table.missing.get(at),
+        };
+        let seen = visible.sees(read, value)?;
+        // Only a label can be kept beside the row. Load it if the filter asked for it.
+        let Some((at, beside)) = kept.get() else {
+            return Ok(seen);
+        };
+        let mut loaded = cover.lease();
+        let label = read.load(beside, &mut loaded)?;
+        visible.sees(read, |column| {
+            if column == at {
+                Some(&label)
+            } else {
+                value(column)
+            }
+        })
     }
 
     /// Changes every row that passes `filter`, whose parameters are `params`, by the
@@ -944,34 +990,58 @@ impl<'a> Rules<'a> {
         changes.keep_versions(self.table.id, meta.retain.is_none())
     }
 
-    /// True when a row holds the values `row` has in the index's columns, excluding `own` if given.
+    /// True when a row other than `own` holds the values `row` has in the index's columns.
     ///
     /// An entry that holds a cut value says only that such a row may be there: the rows are
     /// then read through the table source and compared by their values.
-    fn taken<'k>(
+    fn taken(
         &self,
         read: &dyn Read,
         index: &Index,
         entry: &Entry,
         row: &[Value],
-        own: impl Into<Option<&'k Key>>,
+        own: &Key,
     ) -> Result<bool> {
-        let own = own.into();
+        self.taken_by(read, index, entry, row, Some(own), None)
+    }
+
+    fn taken_by(
+        &self,
+        read: &dyn Read,
+        index: &Index,
+        entry: &Entry,
+        row: &[Value],
+        own: Option<&Key>,
+        visible: Option<&mut Visible<'_>>,
+    ) -> Result<bool> {
         let at = Bound::Included(&entry.key);
         let mut others = read
             .index(index.id, at, at, false)?
             .filter(|found| !matches!(found, Ok(found) if Some(&found.1) == own));
+        if entry.cut.is_none() {
+            let Some(visible) = visible else {
+                return Ok(others.next().transpose()?.is_some());
+            };
+            for found in others {
+                if self.sees_key(read, &found?.1, visible)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         if others.next().transpose()?.is_none() {
             return Ok(false);
         }
-        if entry.cut.is_none() {
-            return Ok(true);
-        }
         drop(others);
         let (filter, bound) = equal(self.table, &index.columns, &pick(&index.columns, row));
-        let (needed, reader) = (vec![false; row.len()], Reader::admin());
-        let asked = self.asked(Some(&filter), &bound, &[], &needed, &reader);
         let given = self.given;
+        let admin = Reader::admin();
+        let reader = visible.as_ref().map_or(&admin, |_| given.reader);
+        let needed = vec![false; row.len()];
+        let mut asked = self.asked(Some(&filter), &bound, &[], &needed, reader);
+        if visible.is_some() {
+            asked.examined = None;
+        }
         let found = query::rows_for_write(&asked, None, given.catalog, read, given.quota)?;
         Ok(found.is_some_and(|(rows, _)| rows.iter().any(|(key, _)| Some(key) != own)))
     }

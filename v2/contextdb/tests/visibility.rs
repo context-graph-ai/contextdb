@@ -883,6 +883,74 @@ fn an_update_or_a_delete_changes_no_row_the_handle_may_not_see() {
             2,
             "{gate:?}"
         );
+
+        support::run(
+            &db,
+            &format!(
+                "CREATE TABLE claims (id INTEGER PRIMARY KEY, slug TEXT UNIQUE, label TEXT UNIQUE, {})",
+                gate.column()
+            ),
+        );
+        let insert = "INSERT INTO claims VALUES ($id, $slug, $label, $reach)";
+        for (id, shown) in [(1_i64, true), (2, false)] {
+            let slug = || format!("claim-{id}");
+            let label = || format!("{}{id}", "x".repeat(300));
+            db.execute(
+                insert,
+                &params! { "id" => id, "slug" => slug(), "label" => label(), "reach" => gate.reach(shown) },
+            )
+            .unwrap();
+            for (column, key, slug, label) in [
+                ("id", id, Value::Null, Value::Null),
+                ("slug", 3, Value::Text(slug()), Value::Null),
+                ("label", 3, Value::Null, Value::Text(label())),
+            ] {
+                let params = params! { "id" => key, "slug" => slug, "label" => label, "reach" => gate.reach(true) };
+                for clause in [
+                    String::new(),
+                    format!(" ON CONFLICT ({column}) DO UPDATE SET reach = $reach"),
+                    " ON CONFLICT DO NOTHING".to_owned(),
+                    format!(" ON CONFLICT ({column}) DO NOTHING"),
+                ] {
+                    if shown && !clause.ends_with("DO NOTHING") {
+                        continue;
+                    }
+                    let result = handle.execute(&format!("{insert}{clause}"), &params);
+                    if shown {
+                        let skipped = result.unwrap();
+                        assert_eq!(skipped.rows_affected(), 0, "{gate:?}: {column}{clause}");
+                        assert_eq!(skipped.rows_examined(), 0, "{gate:?}: {column}{clause}");
+                    } else {
+                        assert!(
+                            matches!(&result, Err(Error::UniqueViolation { table, column: found, .. }) if table == "claims" && found == column),
+                            "{gate:?}: {column}{clause}: {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        if matches!(gate, Gate::Context) {
+            // There is room for the row being inserted, but checking the stored text needs more.
+            const MIB: usize = 1 << 20;
+            let label = Value::Text("x".repeat(MIB));
+            db.execute(
+                insert,
+                &params! { "id" => 3_i64, "slug" => Value::Null, "label" => label.clone(), "reach" => gate.reach(true) },
+            )
+            .unwrap();
+            db.set_memory_limit(
+                (support::used(&db) + support::limit_work_bytes() + MIB + MIB / 2) as u64,
+            )
+            .unwrap();
+            let sql = format!("{insert} ON CONFLICT (label) DO NOTHING");
+            let params = params! { "id" => 4_i64, "slug" => Value::Null, "label" => label, "reach" => gate.reach(false) };
+            assert!(matches!(
+                db.execute(&sql, &params),
+                Err(Error::MemoryLimitExceeded { .. })
+            ));
+            refused_with(&handle, &sql, &params, gate.rule(), "claims");
+        }
     }
 }
 
