@@ -807,7 +807,18 @@ fn every_new_store_carries_its_line_synced_before_redbs_magic() {
     let release = env!("CARGO_PKG_VERSION");
     for name in ["new", "export", "empty", "linked"] {
         let folder = around.join(name);
-        support::close(support::open(&folder));
+        // An empty `data` file is made a store where it is, even by an open that may not create.
+        let mut options = DatabaseOpenOptions::default();
+        if name == "empty" {
+            options.create = contextdb::Create::Never;
+        }
+        let db = support::open_with(&folder, options).unwrap();
+        assert_eq!(
+            db.created().unwrap(),
+            matches!(name, "empty" | "linked"),
+            "{name}"
+        );
+        support::close(db);
         let lines = support::format_lines(&folder);
         let said = format!("{name}: line 0 names format 1 and this release; line 1 is unwritten");
         let wanted = [support::format_line(1, release), vec![0; 128]].concat();

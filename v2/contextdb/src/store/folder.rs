@@ -290,7 +290,7 @@ pub enum Create {
     /// Throws the store that is there away and opens a new, empty one in its place. The new
     /// store is made beside the old one and takes its place once its definitions are applied;
     /// an open refused before then leaves the old store whole, and one refused after leaves the
-    /// new, empty store. A missing `data` file returns `StoreMissing`, so this only ever
+    /// new store, holding only those definitions. The old file's contents are never read. A missing `data` file returns `StoreMissing`, so this only ever
     /// replaces a store.
     Fresh,
 }

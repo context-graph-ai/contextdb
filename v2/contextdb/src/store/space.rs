@@ -12,10 +12,11 @@ use super::{Store, Stored, VectorId, failure, locked};
 use crate::system::{self, Folder, Opening};
 use crate::types::Result;
 
-/// The most pages one compaction step reads.
+/// One compaction step's page allowance: each page read and each page written takes one, and
+/// the first block the step moves is moved whatever its size.
 const COMPACTION_PAGES: usize = 256;
 
-/// A compaction step's room: its allowance of pages, counted at 256 bytes each, and 8 bytes for
+/// A compaction step's room: its page allowance, counted at 256 bytes a page, and 8 bytes for
 /// each page address the release before it stages.
 pub(crate) const COMPACTION_ROOM: u64 =
     COMPACTION_PAGES as u64 * 256 + redb::RELEASE_PAGES as u64 * 8;
