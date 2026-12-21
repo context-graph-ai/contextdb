@@ -242,7 +242,7 @@ fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, String> {
         if read.iter().any(|known| known.name == name) {
             return Err(format!(
                 "two definition files are named '{name}': --definition knows a file by its \
-                 name alone, not its folder, so rename one of them"
+                 name alone, not its folder, so rename one of them, or give the file once"
             ));
         }
         let text = std::fs::read_to_string(file);

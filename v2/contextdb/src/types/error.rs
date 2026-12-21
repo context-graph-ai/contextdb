@@ -458,16 +458,16 @@ impl fmt::Display for Error {
                 f,
                 "sink '{sink}' would be owed more than its MAX_WAITING_BYTES after this write, \
                  so the write was refused. Let the sink deliver what it is owed, end a failed \
-                 delivery with ALTER SINK {sink} SKIP EVENT 'commit.index', raise its \
-                 MAX_WAITING_BYTES, or declare it with OVERFLOW_POLICY 'drop-oldest' to drop \
-                 its oldest owed events instead"
+                 delivery with ALTER SINK ... SKIP EVENT 'commit.index', or declare the sink \
+                 again with CREATE OR REPLACE SINK, giving a larger MAX_WAITING_BYTES or \
+                 OVERFLOW_POLICY 'drop-oldest' to drop its oldest owed events instead"
             ),
             Error::SinkDeliveryNotOwed { sink, event_id } => write!(
                 f,
                 "sink '{sink}' owes no matching failed delivery of event {event_id}, so nothing \
                  was skipped. SHOW SINKS gives the sink's oldest failed event as \
-                 blocked_on_event; skip that id, and with ROUTE pass the name of the route \
-                 whose delivery failed, or leave ROUTE out"
+                 blocked_on_event; skip that id. With ROUTE, name the route whose delivery \
+                 failed; without it, every failed delivery of the event is skipped"
             ),
             Error::SinkCascadeDepthExceeded { sink, depth } => write!(
                 f,
@@ -489,8 +489,9 @@ impl fmt::Display for Error {
                 newest: Some(newest),
             } => write!(
                 f,
-                "event {requested} is past the newest event kept, {newest}. Seek to event \
-                 {newest} or earlier, or pass no event id to start at the oldest event kept"
+                "event {requested} is past the newest event kept, {newest}. Seek to an event \
+                 the log still keeps, {newest} or one before it, or pass no event id to start \
+                 at the oldest event kept"
             ),
             Error::EventNotSaved {
                 requested,
@@ -509,10 +510,9 @@ impl fmt::Display for Error {
                 "the engine's own principal, `system`, cannot be given to a handle, reader or sink",
             ),
             Error::EventTooLarge => f.write_str(
-                "an event is too large to save: a text or a list in it, or the number of events \
-                 its transaction saves, is past what a saved event can hold. Shorten the values \
-                 the write saves, declare the long columns NOT IN EVENTS so the event leaves \
-                 them out, or split the write into smaller transactions",
+                "an event cannot be saved: its transaction saves more events than one commit \
+                 can number, or a name, key or list in it is longer than a saved event can \
+                 hold. Split the write into smaller transactions",
             ),
             Error::SinkIsSqlFunction { sink } => {
                 write!(f, "sink '{sink}' runs a SQL function and cannot accept a callback")

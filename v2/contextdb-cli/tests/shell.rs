@@ -2775,7 +2775,7 @@ fn definition_files_run_the_camera_walkthrough_with_no_rust() {
     assert!(
         run.stderr.contains(
             "two definition files are named 'base.sql': --definition knows a file by its name \
-             alone, not its folder, so rename one of them"
+             alone, not its folder, so rename one of them, or give the file once"
         ),
         "{}",
         run.stderr
