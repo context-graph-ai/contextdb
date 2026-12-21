@@ -23,7 +23,7 @@ impl PassReport {
             let Some(runner) = Runner::of(open, &sink.name)? else {
                 continue;
             };
-            if has_ready_delivery((open, &view, &catalog), &runner, &mut sink, tried)? {
+            if has_ready_delivery((&view, &catalog), &runner, &mut sink, tried)? {
                 return Ok(Some(true));
             }
         }
@@ -72,9 +72,9 @@ pub(super) fn owed(open: &Open, held: &mut Lease, deferred: &mut u64) -> Result<
 }
 
 /// What `next_candidate` found at a sink's next owed delivery.
-enum Candidate {
-    /// Its event, ready to hand over.
-    Selected(Selected),
+enum Candidate<T> {
+    /// A delivery ready to run or settle.
+    Selected(T),
     /// A delivery that cannot be made now and stays owed. A callback's memory refusal is recorded.
     Skipped(Option<MemoryRefusal>),
     /// No delivery is left, or a SQL sink reached one it may not skip.
@@ -100,10 +100,25 @@ pub(super) fn select(
 ) -> Result<Option<Selected>> {
     // One view for the whole choice, let go before the writer's turn is taken.
     let (view, catalog) = open.newest()?;
-    let looked = (open, &view, &*catalog);
+    let looked = (&view, &*catalog);
     loop {
         let scanned = state.scan;
-        let candidate = next_candidate(looked, runner, state, &|_| None)?;
+        let candidate = next_candidate(
+            looked,
+            runner,
+            state,
+            &|_| None,
+            &|id, record, event_type, pending, bytes| {
+                prepare_delivery(
+                    (open, &view, &catalog),
+                    runner,
+                    id,
+                    record,
+                    event_type,
+                    (pending, event_bill(bytes)),
+                )
+            },
+        )?;
         if !matches!(candidate, Candidate::End) && state.scan != scanned {
             open.deliveries
                 .with_or_create_sink_counters(&open.quota, &state.name, |counters| {
@@ -134,10 +149,11 @@ pub(super) fn select(
     }
 }
 
-/// Whether the sink has a delivery ready now. For the same runner, a failed call in
-/// `tried` pauses the sink and a memory refusal skips only that delivery. Counts nothing.
+/// Whether the sink has a delivery to run or settle, without opening the event body.
+/// For the same runner, a failed call in `tried` pauses the sink and a memory refusal
+/// skips only that delivery. Counts nothing.
 fn has_ready_delivery(
-    looked: (&Open, &View, &Catalog),
+    looked: (&View, &Catalog),
     runner: &Runner,
     state: &mut SinkState,
     tried: &[Tried],
@@ -152,8 +168,10 @@ fn has_ready_delivery(
             .map(|tried| tried.action)
     };
     loop {
-        match next_candidate(looked, runner, state, &skip)? {
-            Candidate::Selected(_) => return Ok(true),
+        match next_candidate(looked, runner, state, &skip, &|_, _, _, _, _| {
+            Ok(Candidate::Selected(()))
+        })? {
+            Candidate::Selected(()) => return Ok(true),
             Candidate::End => return Ok(false),
             Candidate::Skipped(_) => {}
         }
@@ -165,15 +183,38 @@ fn has_ready_delivery(
 /// it (`Wrap`). The sink's position moves past each delivery looked at. Of an event's routes to
 /// the sink, the first by name is chosen; the others become pending with it and are chosen
 /// next. For the same runner, skip memory refusals and stop at a failed call.
-/// Visibility is checked against the current tables and grants, which may have changed since
-/// the event was saved. Counts nothing.
-fn next_candidate(
-    looked: (&Open, &View, &Catalog),
+/// Hands each eligible delivery to `choose` while its event is lent. Counts nothing.
+fn next_candidate<T>(
+    (view, catalog): (&View, &Catalog),
     runner: &Runner,
     state: &mut SinkState,
     skip: &dyn Fn(PendingId<'_>) -> Option<OnRetry>,
-) -> Result<Candidate> {
-    let (_, view, _) = looked;
+    choose: &impl Fn(
+        PendingId<'_>,
+        EventRecord<'_>,
+        &str,
+        Option<PendingDelivery>,
+        &[u8],
+    ) -> Result<Candidate<T>>,
+) -> Result<Candidate<T>> {
+    let consider = |id: PendingId<'_>, saved: StoredEvent<'_>, pending, bytes: &[u8]| {
+        let StoredEvent::Kept(record) = saved else {
+            return Ok(Candidate::Skipped(None));
+        };
+        let Some(route) = record.routes_to(id.sink).find(|r| r.route == id.route) else {
+            return Ok(Candidate::Skipped(None));
+        };
+        let eligible = match record.row_header() {
+            Some(header) => catalog.by_id(header.table).is_some(),
+            // A tick stays owed until an administrator connects.
+            None => !matches!(runner, Runner::Callback(callback) if !callback.reader.is_admin()),
+        };
+        if eligible {
+            choose(id, record, route.event_type, pending, bytes)
+        } else {
+            Ok(Candidate::Skipped(None))
+        }
+    };
     let sink = state.name.as_str();
     let mut found = None;
     if !state.in_log {
@@ -197,9 +238,8 @@ fn next_candidate(
                     next = Some((id.event, id.route.to_owned()));
                     found = Some(Candidate::Skipped(None));
                     view.with_event(id.event, |bytes| {
-                        let source = (Some(pending), event_bill(bytes));
                         let saved = view.read_event(bytes)?;
-                        found = Some(prepare_delivery(looked, runner, id, saved, source)?);
+                        found = Some(consider(id, saved, Some(pending), bytes)?);
                         Ok(())
                     })?;
                 }
@@ -235,8 +275,7 @@ fn next_candidate(
             return Ok(false);
         }
         state.scan = event.following();
-        // The record is read here, once: its routes are looked at, and a delivery is built
-        // from it while it is lent.
+        // Read the event once and look at its first route to this sink.
         let saved = view.read_event(bytes)?;
         let Some(route) = saved.routes_to(sink).next() else {
             return Ok(true);
@@ -246,10 +285,7 @@ fn next_candidate(
         found = Some(match skip(id) {
             Some(OnRetry::Pause) => Candidate::End,
             Some(OnRetry::Skip) => return Ok(true),
-            None => {
-                let source = (None, event_bill(bytes));
-                prepare_delivery(looked, runner, id, saved, source)?
-            }
+            None => consider(id, saved, None, bytes)?,
         });
         Ok(false)
     })?;
@@ -261,7 +297,7 @@ fn next_candidate(
         state.in_log = false;
         state.wrap = Wrap::UpTo(last, last_route);
         state.from_log = 0;
-        return next_candidate(looked, runner, state, skip);
+        return next_candidate((view, catalog), runner, state, skip, choose);
     };
     if matches!(candidate, Candidate::Selected(_)) {
         // Its other routes, pending once it is marked, are looked at next.
@@ -280,21 +316,10 @@ fn prepare_delivery(
     (open, view, catalog): (&Open, &View, &Catalog),
     runner: &Runner,
     id: PendingId<'_>,
-    saved: StoredEvent<'_>,
+    record: EventRecord<'_>,
+    event_type: &str,
     (pending, bill): (Option<PendingDelivery>, u64),
-) -> Result<Candidate> {
-    let StoredEvent::Kept(record) = saved else {
-        return Ok(Candidate::Skipped(None));
-    };
-    let Some(route) = record.routes_to(id.sink).find(|r| r.route == id.route) else {
-        return Ok(Candidate::Skipped(None));
-    };
-    if record
-        .row_header()
-        .is_some_and(|header| catalog.by_id(header.table).is_none())
-    {
-        return Ok(Candidate::Skipped(None));
-    }
+) -> Result<Candidate<Selected>> {
     let mut held = open.quota.lease(0, "delivery")?;
     let choose = || {
         let saved = record.event_type();
@@ -304,19 +329,14 @@ fn prepare_delivery(
             let reader = &callback.reader;
             if let Some(header) = record.row_header() {
                 kind = sees((view, catalog), reader, header, saved, &mut held)?;
-            } else if !reader.is_admin() {
-                // A tick stays owed until an administrator connects.
-                return Ok(Candidate::Skipped(None));
             }
             if let Some(kind) = kind {
                 let payload = payload((view, catalog), record, kind, &mut held)?;
-                held.grow(
-                    (id.route.len() + route.event_type.len() + size_of::<SinkEvent>()) as u64,
-                )?;
+                held.grow((id.route.len() + event_type.len() + size_of::<SinkEvent>()) as u64)?;
                 event = Some(Box::new(SinkEvent {
                     event_id: id.event,
                     route: id.route.to_owned(),
-                    event_type: route.event_type.to_owned(),
+                    event_type: event_type.to_owned(),
                     payload,
                 }));
             }
