@@ -80,7 +80,9 @@ pub(crate) fn erase_taken(
 }
 
 /// For rows that are gone and keep no version, erases each saved copy that `passes`, and hands
-/// `each` its key and row. Only reads the body for keys the condition can reach.
+/// `each` its key and row. If `reach` lists keys, reads event bodies only for those keys.
+/// If the event left out a column the condition needs, tells `passes` the condition is
+/// undecidable.
 pub(crate) fn erase_gone(
     (catalog, table): (&Catalog, &Table),
     reach: Option<&[Key]>,
