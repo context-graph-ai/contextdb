@@ -10,7 +10,7 @@ use crate::settings::{Declared, Setting};
 /// Under the writer's turn it checks that the delivery is still owed by the same sink and
 /// function, checks its reaction depth, checks that the Rust code the function needs is here,
 /// and binds its values. Only then does it delete old events for room without waiting. It
-/// rechecks the delivery if cleanup changed the commit or the commit number is at its maximum.
+/// rechecks the delivery if cleanup changed the commit.
 /// If the delivery is no longer owed, it selects another from the sink's saved position.
 pub(super) fn run_sql_delivery(
     open: &Open,
@@ -66,9 +66,7 @@ pub(super) fn run_sql_delivery(
     };
     let turn = turn.delete_old_events_without_waiting()?;
     // Deleting events always commits, so an unchanged commit means none were deleted.
-    // At the maximum commit number a change cannot be distinguished this way.
-    if (commit.0 == u64::MAX || open.newest()?.0.commit() != commit)
-        && unavailable(open, runner, &selected, None)?.is_some()
+    if open.newest()?.0.commit() != commit && unavailable(open, runner, &selected, None)?.is_some()
     {
         drop(turn);
         return pass.reselect(open);
