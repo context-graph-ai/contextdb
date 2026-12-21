@@ -1989,10 +1989,7 @@ fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record_bytes() {
     ];
     let plain = bytes.concat();
     assert_eq!(stored(agent, summary), plain);
-    let cause = CommitCause {
-        event_id: EventId::new(TxId(3), 2),
-        depth: 1,
-    };
+    let cause = CommitCause::new(EventId::new(TxId(3), 2), 1);
     let caused = Commit::new(agent.id(), agent.at(), agent.principal(), Some(cause));
     let recorded = stored(caused, summary);
     let cause_bytes = [

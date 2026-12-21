@@ -39,8 +39,7 @@ pub use sql::ast::{EdgeDiscard, EdgePropagation, Propagation, Reference, ScopeLa
 pub use sql::read_session_answers;
 pub use store::{ChangeSet, StorageBackend, WrapStorage};
 pub use system::Clock;
-/// The saved event log's records: what each commit saved, and the change each event carries.
-pub use types::event;
+pub use types::event::{CommitCause, EventId, PrincipalRef};
 pub use types::{
     ColumnDef, ColumnDefault, ColumnType, ConflictPolicy, ContextId, DeclaredEvents, DiskLimit,
     Error, EventTypeDecl, FormatRefusal, History, IndexDecl, IssuedSubject, KeptCounts,

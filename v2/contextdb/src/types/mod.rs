@@ -34,6 +34,41 @@ impl TxId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StoreId(pub(crate) Uuid);
 
+impl StoreId {
+    /// The UUID identifying this store.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl std::str::FromStr for StoreId {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        Uuid::parse_str(text)
+            .map(Self)
+            .map_err(|_| Error::StoreIdInvalid {
+                text: text.to_owned(),
+            })
+    }
+}
+
+impl Serialize for StoreId {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+impl<'de> Deserialize<'de> for StoreId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 impl fmt::Display for StoreId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
@@ -240,12 +275,12 @@ pub(crate) fn json_bytes(text: &[u8]) -> u64 {
 
 mod error;
 pub use error::Error;
-pub mod event;
+pub(crate) mod event;
 mod principal;
 pub use principal::{IssuedSubject, Principal, Subject};
 
 /// Who submitted a commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum CommitSource {
     User,
@@ -1115,7 +1150,7 @@ impl ScopeLabel {
 }
 
 /// The saved change selected for a host callback.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum SinkPayload {
     /// Carried values of a changed row. A visibility change can be delivered as an insert or delete.
@@ -1148,11 +1183,15 @@ pub enum SinkPayload {
 }
 
 /// One committed delivery. A retry repeats the same event ID and route for this sink.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SinkEvent {
     /// The event shared by all its destinations.
     pub event_id: event::EventId,
+    /// The saved commit time in milliseconds since 1970.
+    pub committed_at_ms: i64,
+    /// The saved commit's triggering event, if any.
+    pub cause: Option<event::CommitCause>,
     /// The saved route. Two routes to one sink mean two deliveries.
     pub route: String,
     /// The declared event type that matched when the event was saved.
@@ -1161,7 +1200,7 @@ pub struct SinkEvent {
     pub payload: SinkPayload,
 }
 /// The host's acknowledgement of an external action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SinkError {
     Transient(String),
     /// The delivery may have acted; it is tried again under the same `event_id` and `route`.

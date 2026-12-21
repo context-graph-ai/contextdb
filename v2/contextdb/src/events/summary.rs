@@ -15,6 +15,7 @@ use crate::types::{CommitSource, Result, TxId};
 /// Receivers keep its memory charge until the last copy is dropped. Its private lease keeps
 /// queued bytes charged; instances come from subscriptions.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct CommitEvent {
     pub source: CommitSource,
     pub commit: TxId,
@@ -29,6 +30,21 @@ impl CommitEvent {
     /// The names of the tables the commit changed, in name order.
     pub fn tables_changed(&self) -> &[String] {
         self.tables_changed.as_ref().map_or(&[][..], |t| &*t.0)
+    }
+}
+
+impl serde::Serialize for CommitEvent {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("CommitEvent", 4)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("commit", &self.commit.get().to_string())?;
+        state.serialize_field("row_count", &self.row_count)?;
+        state.serialize_field("tables_changed", self.tables_changed())?;
+        state.end()
     }
 }
 

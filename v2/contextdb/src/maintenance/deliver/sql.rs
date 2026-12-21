@@ -37,12 +37,12 @@ pub(super) fn run_sql_delivery(
         .map_or(Declared::Unlimited, Declared::Value);
     let prepared = match reaction {
         Settle(outcome) => Settle(outcome),
-        Run(cause) if Setting::cascade_limit_exceeded(limit, cause.depth) => {
+        Run(cause) if Setting::cascade_limit_exceeded(limit, cause.depth()) => {
             Settle(DeliveryOutcome::CascadeLimit)
         }
         Run(cause) => {
             open.admit_statement(&function.plan, &reader, None)?;
-            let event = cause.event_id;
+            let event = cause.event_id();
             match bind((&view, &catalog), &function.reads, event, &mut held) {
                 Ok(Some(params)) => Run((cause, params)),
                 Ok(None) => Settle(DeliveryOutcome::Missed),

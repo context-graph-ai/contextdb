@@ -25,11 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use contextdb::event::EventId;
 use contextdb::{
-    Clock, ContextId, Database, DatabaseOpenOptions, Error, Maintenance, Principal, QueryResult,
-    ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions, ScopeLabel,
-    ScopedDatabase, SinkEvent, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
+    Clock, ContextId, Database, DatabaseOpenOptions, Error, EventId, Maintenance, Principal,
+    QueryResult, ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions,
+    ScopeLabel, ScopedDatabase, SinkEvent, StorageBackend, Transaction, Uuid, Value, WrapStorage,
+    params,
 };
 
 include!("camera.rs");

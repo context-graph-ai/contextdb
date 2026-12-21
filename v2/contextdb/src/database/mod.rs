@@ -823,11 +823,16 @@ impl<A> Database<A> {
             match (&plan, alone) {
                 (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
                     query::admin(reader, alone)?;
-                    events::commit_bookkeeping(open, statement, Some(sink), |changes, catalog| {
-                        catalog.require_sink(sink)?;
-                        let now = system::now_millis(&*open.clock);
-                        maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
-                    })?;
+                    events::commit_bookkeeping(
+                        open,
+                        statement,
+                        Some((sink, crate::events::SinkMovement::Skip)),
+                        |changes, catalog| {
+                            catalog.require_sink(sink)?;
+                            let now = system::now_millis(&*open.clock);
+                            maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
+                        },
+                    )?;
                     return Ok(QueryResult::affected(0, 0));
                 }
                 (Plan::RegenerateStoreId, Some(statement)) => {

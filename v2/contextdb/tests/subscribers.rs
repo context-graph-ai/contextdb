@@ -88,6 +88,15 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
                 assert_eq!(event.commit, watermark(&db));
                 assert_eq!(event.tables_changed(), ["notes"]);
                 assert_eq!(event.row_count, 2);
+                assert_eq!(
+                    serde_json::to_value(&event).unwrap(),
+                    serde_json::json!({
+                        "source": "User",
+                        "commit": event.commit.get().to_string(),
+                        "row_count": 2,
+                        "tables_changed": ["notes"],
+                    })
+                );
             }
             assert_eq!(rx.try_recv(), Err(Empty));
         }

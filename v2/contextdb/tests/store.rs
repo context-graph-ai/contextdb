@@ -3,7 +3,7 @@
 
 mod support;
 
-use contextdb::{Database, DatabaseOpenOptions, Error, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, Error, ReadSession, StoreId, Value, params};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use support::{Run, answer, int, printed, rows, run};
@@ -983,6 +983,21 @@ fn store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_dis
     let folder = around.join("source");
     let db = support::open(&folder);
     let original = db.store_id().unwrap();
+    let reader = db.read_session(Default::default()).unwrap();
+    assert_eq!(reader.store_id().unwrap(), original);
+    let hyphenated = original.as_uuid().hyphenated().to_string();
+    assert_eq!(original.to_string(), hyphenated);
+    assert_eq!(hyphenated.parse::<StoreId>().unwrap(), original);
+    let json = serde_json::to_string(&original).unwrap();
+    assert_eq!(json, format!("\"{hyphenated}\""));
+    assert_eq!(serde_json::from_str::<StoreId>(&json).unwrap(), original);
+    assert!(matches!(
+        "not-a-uuid".parse::<StoreId>(),
+        Err(Error::StoreIdInvalid { text }) if text == "not-a-uuid"
+    ));
+    assert!(serde_json::from_str::<StoreId>(r#""not-a-uuid""#).is_err());
+    drop(reader);
+
     db.export_backup(around.join("backup")).unwrap();
     db.export_snapshot(around.join("copy")).unwrap();
     assert_eq!(
@@ -995,8 +1010,15 @@ fn store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_dis
     );
     let db = support::reopen(db, &folder);
     assert_eq!(db.store_id().unwrap(), original);
+    let pinned = support::snapshot_reader(&db);
     run(&db, "REGENERATE STORE_ID");
     let changed = db.store_id().unwrap();
     assert_ne!(changed, original);
-    assert_eq!(support::reopen(db, &folder).store_id().unwrap(), changed);
+    assert_eq!(pinned.store_id().unwrap(), original);
+    drop(pinned);
+    let db = support::reopen(db, &folder);
+    assert_eq!(db.store_id().unwrap(), changed);
+    support::close(db);
+    let reader = ReadSession::open_with_options(&folder, support::reader_options(None)).unwrap();
+    assert_eq!(reader.store_id().unwrap(), changed);
 }

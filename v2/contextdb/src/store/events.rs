@@ -169,8 +169,8 @@ fn put_change<W: io::Write>(
             put(out, &commit.at().to_le_bytes());
             put(out, &[u8::from(commit.cause().is_some())]);
             if let Some(cause) = commit.cause() {
-                put(out, &cause.event_id.to_le_bytes());
-                put(out, &cause.depth.to_le_bytes());
+                put(out, &cause.event_id().to_le_bytes());
+                put(out, &cause.depth().to_le_bytes());
             }
             put_principal(out, commit.principal())?;
             head = position(out);
@@ -981,10 +981,7 @@ fn split_head(mut rest: &[u8]) -> Option<(u8, Head<'_>, &[u8])> {
                 [1] => {
                     let event_id = EventId::from_le_bytes(*take(&mut rest)?);
                     let depth = u32::from_le_bytes(*take(&mut rest)?);
-                    if event_id.index() == u32::MAX || depth == 0 {
-                        return None;
-                    }
-                    Some(CommitCause { event_id, depth })
+                    Some(CommitCause::checked(event_id, depth)?)
                 }
                 _ => return None,
             };

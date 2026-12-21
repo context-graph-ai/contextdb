@@ -31,6 +31,8 @@ pub enum Error {
     SinkCascadeDepthExceeded { sink: String, depth: u32 },
     /// `text` is not an event id, `<commit>.<index>`.
     EventIdInvalid { text: String },
+    /// The supplied text is not a store UUID.
+    StoreIdInvalid { text: String },
     /// The event asked for was removed from the log. `oldest` is where the log begins now.
     HistoryTrimmed {
         requested: crate::types::event::EventId,
@@ -481,6 +483,7 @@ impl fmt::Display for Error {
             Error::EventIdInvalid { text } => {
                 write!(f, "'{text}' is not an event id: an id is <commit>.<index>, such as 41.0")
             }
+            Error::StoreIdInvalid { text } => write!(f, "'{text}' is not a store id: expected a UUID"),
             Error::HistoryTrimmed { requested, oldest } => write!(
                 f,
                 "event {requested} was removed from the log, which now begins at {oldest}. Pass \

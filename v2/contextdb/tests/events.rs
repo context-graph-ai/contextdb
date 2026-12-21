@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use contextdb::{
-    DatabaseOpenOptions, Error, InSave, RowOperation, ScopedDatabase, SinkError, SinkEvent,
-    TriggerContext, Value, params,
+    DatabaseOpenOptions, Error, InSave, IssuedSubject, Principal, RowOperation, ScopedDatabase,
+    SinkError, SinkEvent, Subject, TriggerContext, Value, params,
 };
 use support::*;
 use workev::{open, open_with, reopen};
@@ -1145,7 +1145,37 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
     run(&db, "CREATE SINK outgoing TYPE callback");
     run(&db, "CREATE ROUTE notify EVENT added TO outgoing");
     // A handle that names someone connects as itself, and never as anyone else.
-    let as_a = named(&db, agent("a"));
+    let a = agent("a");
+    let wire = serde_json::json!({
+        "actor": {"Id": {"issuer": "agent", "name": "a"}},
+        "on_behalf_of": null,
+    });
+    assert_eq!(serde_json::to_value(&a).unwrap(), wire);
+    let borrowed: contextdb::PrincipalRef<'_> = a.as_deref();
+    assert_eq!(serde_json::to_value(borrowed).unwrap(), wire);
+    let restored: Principal = serde_json::from_value(wire).unwrap();
+    assert_eq!(restored, a);
+    for invalid in [
+        serde_json::json!({"actor": "System", "on_behalf_of": "Host"}),
+        serde_json::json!({"actor": "Host", "on_behalf_of": "System"}),
+        serde_json::json!({"actor": "System", "on_behalf_of": null}),
+    ] {
+        assert!(serde_json::from_value::<Principal>(invalid).is_err());
+    }
+    assert!(serde_json::from_value::<Subject>(serde_json::json!("System")).is_err());
+    for (issuer, name) in [("", "a"), ("agent", "")] {
+        let id = serde_json::json!({"issuer": issuer, "name": name});
+        assert!(serde_json::from_value::<IssuedSubject>(id.clone()).is_err());
+        let subject = serde_json::json!({"Id": id});
+        assert!(serde_json::from_value::<Subject>(subject.clone()).is_err());
+        assert!(
+            serde_json::from_value::<Principal>(serde_json::json!({
+                "actor": subject, "on_behalf_of": null,
+            }))
+            .is_err()
+        );
+    }
+    let as_a = named(&db, restored.clone());
     let refused = as_a.connect_sink("outgoing", Some(agent("b")), |_| Ok(()));
     assert!(refused.is_err_and(|error| matches!(error, Error::SinkPrincipalMismatch)));
     let _as_itself = as_a
@@ -1153,7 +1183,7 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
         .expect("the handle's own principal");
     // The full handle's sink, connected as agent `a`, is delivered only the row `a` holds a
     // grant for, although the full handle itself sees both.
-    let delivered = connect_as(&db, "outgoing", Some(agent("a"))).events;
+    let delivered = connect_as(&db, "outgoing", Some(restored)).events;
     for n in [1_u128, 2] {
         let id = i64::try_from(n).expect("small");
         let insert = "INSERT INTO notices VALUES ($id, $acl)";
@@ -1178,7 +1208,6 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
 
 #[test]
 fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
-    use contextdb::{Principal, Subject};
     let db = open(&folder("sink-principal-charged"));
     run(&db, "CREATE SINK outgoing TYPE callback");
     let used = || db.memory_used().expect("memory used");

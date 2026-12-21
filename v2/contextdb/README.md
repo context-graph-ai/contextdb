@@ -646,18 +646,28 @@ row unless an event type selecting the change names them with `INCLUDE`, which c
 text or JSON above the inline limit. `NOT IN EVENTS` always leaves the column in the row and
 adds its name to `omitted_columns`. An event type cannot include an excluded column, and primary
 keys and access columns cannot declare `NOT IN EVENTS`. A consumer can use the key to read the
-current values it needs. Rust event readers can use `RowImage::omitted_columns()`.
+current values it needs.
 `INCLUDE` applies to insert, update and delete event types.
 
 A callback sink delivers after commit through the code connected with
 `connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
 returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the connection
 leaves it connected. A sink without connected code keeps its place, and a pass does not read
-what it is owed. Each `SinkEvent` carries its `event_id`, whose `commit()` is the commit that
-saved it. `SinkPayload::Row` carries the table, operation, values by column and
-`omitted_columns`. `SinkPayload::Purge` carries the table and primary key.
+what it is owed. `SHOW EVENTS` is the administrative view of the saved log. `connect_sink`
+delivers events according to the visibility of its handle and principal.
+
+Each `SinkEvent` carries its `event_id`, whose `commit()` is the commit that saved it. The
+event also carries the saved time in `committed_at_ms`, the commit's `cause`, the saved
+`route` and `event_type`, and the `payload` available to the sink. `SinkPayload::Row` carries
+the table, operation, values by column and `omitted_columns`. `SinkPayload::Purge` carries
+the table and primary key.
 `SinkPayload::ScheduleDue` carries the schedule name and goes only to code connected through
 an unnarrowed handle.
+
+For CloudEvents 1.0, use `urn:uuid:<store UUID>` as `source` and the event ID string as `id`.
+Use `event_type` as `type`, convert `committed_at_ms` from milliseconds since the Unix epoch
+to RFC 3339 for `time`, and put the serialized payload in `data`. The saved `route` lets a
+consumer distinguish deliveries of the same event.
 
 A callback sink uses the row visibility rules of its connection. Delivery checks the saved
 access columns before reading the body and rechecks access if another write commits before
@@ -783,8 +793,11 @@ owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero wit
 the deliveries still owed, and the declared `max_waiting_bytes`, `max_attempts` and
 `overflow_policy`. Rust exposes these on `SinkDecl`, with `SinkOverflowPolicy::DropOldest`
 or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitted.
-`missed_deliveries` counts deliveries lost to retention, a sink's byte limit, the cascade
-limit, a skip, the last allowed try or the loss of a row the function needed.
+Rust `SinkMetrics` reports `waiting_bytes`, `missed_deliveries`, `missed_before` and
+`blocked_on_event` with the same meanings. Its in-memory `entries_examined` diagnostic resets
+for the sink after a successful `seek_sink` and on reopen. Failed seeks and `ALTER SINK SKIP EVENT`
+preserve it. `missed_deliveries` counts deliveries lost to retention, a sink's byte limit,
+the cascade limit, a skip, the last allowed try or the loss of a row the function needed.
 `CREATE EVENT TYPE` returns `SchemaInvalid` for the reserved name `commit` and names beginning
 with `setting.`, `schema.`, `row.`, `schedule.` or `access.`.
 <!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
@@ -818,8 +831,9 @@ feeds another sink. A SQL sink delivery at the limit ends with `cascade limit`, 
 its function, and the sink continues with later events. A callback sink's code is still called
 at the limit, and a write it makes there returns `SinkCascadeDepthExceeded`. A limit
 of zero permits no trigger or reaction.
-The engine records the event a reaction answered and its depth in `Commit::cause()` as a
-`contextdb::event::CommitCause`. An open of a store with a trigger whose code
+A `SinkEvent` saved by a reaction carries a `CommitCause`. Its `event_id()` names the event
+the reaction answered, and `depth()` gives the number of reactions from the independent
+write. An independent write has no cause. An open of a store with a trigger whose code
 it was not given is refused with `CallbackMissing`, and so is a `CREATE TRIGGER` whose code was
 not given. Failure kinds are `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed` for a panic,
 or the error the code returned. `InSave` permits SQL only, is neither `Send` nor `Sync`, and
@@ -2001,8 +2015,12 @@ and giving the copy a new store id. `Database::export_backup(dest)` uses the sam
 and preserves the source id for restoration. The store id is generated on the first writing
 open and lives in `data`. It stays the same when a folder is reopened, moved, restored or
 copied by hand. Every handle can read it with `SHOW STORE_ID`, and Rust database handles
-return it as a `StoreId` from `store_id()`. An admin can give a hand-copied folder its own id
-with `REGENERATE STORE_ID`, which runs alone and saves no event.
+return it as a `StoreId` from `store_id()`, including `ReadSession::store_id()` for an
+offline or pinned session. `StoreId::as_uuid()` returns the UUID, and `StoreId` displays and
+parses its hyphenated UUID string. `EventId` displays and parses a decimal commit number
+and index separated by a dot. With serde, both IDs are JSON strings. A subscription's
+`CommitEvent` also serializes its commit number as a decimal string. An admin can give a
+hand-copied folder its own id with `REGENERATE STORE_ID`, which runs alone and saves no event.
 
 Export writes the copy in a hidden folder, `.contextdb-export-<process>-<n>`, in the folder that held
 `dest` when the export began, and moves it to `dest` whole, refusing a `dest` made in the

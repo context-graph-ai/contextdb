@@ -9,7 +9,7 @@ mod notes;
 mod rows;
 mod select;
 mod summary;
-pub(crate) use delivery::{ConnectedSink, Deliveries, Resume, Stop};
+pub(crate) use delivery::{ConnectedSink, Deliveries, Resume, SinkMovement, Stop};
 pub(crate) use denied::AccessDenials;
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
 pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
@@ -20,16 +20,27 @@ pub(crate) use summary::summary;
 
 /// Delivery counters for this open, with what the sink is owed read from the committed store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct SinkMetrics {
     pub delivered: u64,
     /// The deliveries the sink is still owed, one for each saved event and route: its
     /// `waiting`, which `SHOW SINKS` prints too.
     pub queued: u64,
+    /// Bytes retained for waiting deliveries.
+    pub waiting_bytes: u64,
+    /// Deliveries removed before they could be delivered.
+    pub missed_deliveries: u64,
+    /// The boundary before which deliveries were missed.
+    pub missed_before: Option<crate::types::event::EventId>,
+    /// The first failed pending delivery.
+    pub blocked_on_event: Option<crate::types::event::EventId>,
     pub retried: u64,
     pub uncertain: u64,
     pub permanent_failures: u64,
-    /// Matching log entries visited by this sink's scans during this open.
+    /// Matching log entries visited by this sink's scans during the current writer session.
     /// Each scan counts an entry once. Retrying a pending route adds nothing.
+    /// Like [`crate::QueryResult::rows_examined`], this counts work in memory. It resets when
+    /// [`crate::Database::seek_sink`] succeeds and when the store reopens.
     pub entries_examined: u64,
     pub window_refusals: u64,
     pub window_refused: bool,
@@ -45,6 +56,7 @@ pub struct EventTypeStatus {
     pub source: crate::types::EventSource,
 }
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct SinkStatus {
     pub name: String,
     pub sink_type: String,
@@ -52,6 +64,7 @@ pub struct SinkStatus {
     pub metrics: SinkMetrics,
 }
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct RouteStatus {
     pub name: String,
     pub event_type: String,
@@ -71,6 +84,7 @@ pub struct ScheduleStatus {
 pub(crate) use crate::types::StatusMode;
 /// One committed snapshot of declared events, sinks and routes.
 #[derive(Debug, Clone, serde::Serialize)]
+#[non_exhaustive]
 pub struct EventBusStatus {
     /// True when the counts are the running writer's: on a writer handle, or on a session opened
     /// through a writer that is still open. False when they are read from the store, where

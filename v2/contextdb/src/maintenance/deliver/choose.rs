@@ -325,7 +325,7 @@ fn prepare_delivery(
     let choose = || {
         let saved = record.event_type();
         let mut kind = Some(saved);
-        let mut event = None;
+        let mut prepared = None;
         if let Runner::Callback(callback) = runner {
             let reader = &callback.reader;
             if let Some(header) = record.row_header() {
@@ -334,26 +334,39 @@ fn prepare_delivery(
             if let Some(kind) = kind {
                 let payload = payload((view, catalog), record, kind, &mut held)?;
                 held.grow((id.route.len() + event_type.len() + size_of::<SinkEvent>()) as u64)?;
-                event = Some(Box::new(SinkEvent {
-                    event_id: id.event,
-                    route: id.route.to_owned(),
-                    event_type: event_type.to_owned(),
-                    payload,
-                }));
+                prepared = Some(payload);
             }
         }
         // The box moves as a pointer. Charge the names before copying them. Their charge
         // moves with the id when the callback returns.
         let names = (id.sink.len() + id.route.len()) as u64;
         held.grow(names)?;
+        let (event, reaction) = if kind.is_some() {
+            let (committed_at_ms, cause) = commit_header(view, id.event, &mut held)?;
+            let event = prepared.map(|payload| {
+                Box::new(SinkEvent {
+                    event_id: id.event,
+                    committed_at_ms,
+                    cause,
+                    route: id.route.to_owned(),
+                    event_type: event_type.to_owned(),
+                    payload,
+                })
+            });
+            // At the largest representable depth there is no further reaction.
+            let depth = cause.map_or(0, CommitCause::depth);
+            let reaction = match depth.checked_add(1) {
+                Some(depth) => Run(CommitCause::new(id.event, depth)),
+                None => Settle(DeliveryOutcome::CascadeLimit),
+            };
+            (event, reaction)
+        } else {
+            (None, Settle(DeliveryOutcome::Hidden))
+        };
         Ok(Candidate::Selected(Selected {
             event,
             kind,
-            reaction: if kind.is_some() {
-                reaction(view, id.event, &mut held)?
-            } else {
-                Settle(DeliveryOutcome::Hidden)
-            },
+            reaction,
             seen: view.commit(),
             delivery: Delivery {
                 id: id.owned(),
@@ -474,21 +487,20 @@ pub(super) fn sees(
     })
 }
 
-/// The cause of a reaction, from the triggering event's commit summary. At the largest
-/// representable depth there is no further reaction.
-fn reaction(view: &View, event_id: EventId, held: &mut Lease) -> Result<Dispatch<CommitCause>> {
-    let mut depth = None;
+/// The triggering event's time and cause, from its commit summary.
+fn commit_header(
+    view: &View,
+    event_id: EventId,
+    held: &mut Lease,
+) -> Result<(i64, Option<CommitCause>)> {
+    let mut header = None;
     let commit = event_id.commit();
     let below = Some(EventId::new(commit, u32::MAX));
     view.events_newest_first(below, &mut held.split(0), &mut |saved| {
         if saved.id.commit() == commit {
-            depth = Some(saved.commit.cause().map_or(0, |cause| cause.depth));
+            header = Some((saved.commit.at(), saved.commit.cause()));
         }
         Ok(false)
     })?;
-    let depth = depth.ok_or_else(|| view.damaged("a delivery's commit summary is missing"))?;
-    Ok(match depth.checked_add(1) {
-        Some(depth) => Run(CommitCause { event_id, depth }),
-        None => Settle(DeliveryOutcome::CascadeLimit),
-    })
+    header.ok_or_else(|| view.damaged("a delivery's commit summary is missing"))
 }

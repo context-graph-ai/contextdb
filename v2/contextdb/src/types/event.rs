@@ -21,7 +21,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-pub use super::principal::{IssuedSubject, Principal, PrincipalRef, Subject};
+pub use super::principal::{Principal, PrincipalRef, Subject};
 use super::{Error, Kind, TxId, Value};
 
 /// Where an event is in the log: its commit's number and its index inside that commit. Ids
@@ -95,6 +95,19 @@ impl FromStr for EventId {
         parsed.ok_or_else(|| Error::EventIdInvalid {
             text: text.to_owned(),
         })
+    }
+}
+
+impl serde::Serialize for EventId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EventId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -439,11 +452,47 @@ pub(crate) fn take_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 /// The event a commit answered, and how many reactions separate it from an uncaused commit.
-/// The engine sets this when it makes the commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The engine sets this when it makes the commit. Deserializing a cause describes a past
+/// event and cannot assign a cause to a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CommitCause {
-    pub event_id: EventId,
-    pub depth: u32,
+    event_id: EventId,
+    depth: u32,
+}
+
+impl CommitCause {
+    pub(crate) const fn new(event_id: EventId, depth: u32) -> Self {
+        Self { event_id, depth }
+    }
+
+    pub(crate) fn checked(event_id: EventId, depth: u32) -> Option<Self> {
+        (event_id.index() != u32::MAX && depth != 0).then_some(Self::new(event_id, depth))
+    }
+    /// The event answered by the commit.
+    pub const fn event_id(self) -> EventId {
+        self.event_id
+    }
+    /// The number of reactions from an independent commit.
+    pub const fn depth(self) -> u32 {
+        self.depth
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CommitCause {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "CommitCause")]
+        struct Fields {
+            event_id: EventId,
+            depth: u32,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::checked(fields.event_id, fields.depth).ok_or_else(|| {
+            serde::de::Error::custom("a commit cause needs a saved event id and a positive depth")
+        })
+    }
 }
 
 /// The commit layer: what every event of one commit shares.

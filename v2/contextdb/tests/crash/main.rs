@@ -1630,7 +1630,7 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     let (event_id, route) = cut
         .and_then(|cut| cut.split_once(' '))
         .expect("the child named the delivery it was cut in");
-    let cut: (contextdb::event::EventId, String) = (event_id.parse().unwrap(), route.to_owned());
+    let cut: (contextdb::EventId, String) = (event_id.parse().unwrap(), route.to_owned());
     child.kill();
     // A reader opens at once on what the killed writer last saved: the cut call is queued and
     // uncertain.
@@ -1760,7 +1760,7 @@ struct ShownSink {
     /// The deliveries it still waits for.
     waiting: i64,
     /// The event it reads next; `None` when the column is empty.
-    next: Option<contextdb::event::EventId>,
+    next: Option<contextdb::EventId>,
 }
 
 /// What `SHOW SINKS` says of sink `sink`. A next event that is not an event id fails the test.
@@ -1782,7 +1782,7 @@ struct SqlSinks {
     /// `bumps`, `looks`, `misses` and `beats`.
     waiting: [i64; 4],
     /// The event `looks` and `misses` each read next.
-    next: [Option<contextdb::event::EventId>; 2],
+    next: [Option<contextdb::EventId>; 2],
     ticks: i64,
     updates: i64,
 }
@@ -1860,7 +1860,7 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                     0 => events[0],
                     done => {
                         let last = events[done - 1];
-                        contextdb::event::EventId::new(last.commit(), last.index() + 1)
+                        contextdb::EventId::new(last.commit(), last.index() + 1)
                     }
                 };
                 assert_eq!(

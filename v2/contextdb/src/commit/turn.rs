@@ -367,12 +367,12 @@ impl Open {
         if let Some(cause) = cause
             && Setting::cascade_limit_exceeded(
                 self.newest()?.0.setting(CascadeDepthLimit as usize)?,
-                cause.depth,
+                cause.depth(),
             )
         {
             return Err(Error::SinkCascadeDepthExceeded {
                 sink: self.deliveries.active_sink(),
-                depth: cause.depth,
+                depth: cause.depth(),
             });
         }
         Ok(())

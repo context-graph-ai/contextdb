@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use contextdb::event::EventId;
+use contextdb::EventId;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 /// The storage library's bounded freed-page workspace, which every write transaction holds.

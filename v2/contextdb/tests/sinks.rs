@@ -6,9 +6,9 @@ mod support;
 
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 
-use contextdb::event::EventId;
 use contextdb::{
-    Database, Error, RowOperation, SinkConnection, SinkEvent, SinkPayload, Value, params,
+    CommitCause, Database, Error, EventId, ReadSession, RowOperation, SinkConnection, SinkEvent,
+    SinkMetrics, SinkPayload, Value, params,
 };
 use support::*;
 
@@ -23,6 +23,20 @@ fn row_events(db: &Database) -> Vec<Shown> {
 /// The id of the event a `SHOW EVENTS` row lists.
 fn shown_event_id(event: &Shown) -> EventId {
     listed_event_id(&[event["commit"].clone(), event["index"].clone()])
+}
+
+fn assert_reported_metrics(metrics: &SinkMetrics, shown: &Shown) {
+    let id = |event: Option<EventId>| event.map_or(Value::Null, |id| text(&id.to_string()));
+    assert_eq!(
+        metrics.waiting_bytes,
+        u64::try_from(whole(shown, "waiting_bytes")).unwrap()
+    );
+    assert_eq!(
+        metrics.missed_deliveries,
+        u64::try_from(whole(shown, "missed_deliveries")).unwrap()
+    );
+    assert_eq!(id(metrics.missed_before), shown["missed_before"]);
+    assert_eq!(id(metrics.blocked_on_event), shown["blocked_on_event"]);
 }
 
 #[test]
@@ -90,6 +104,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     assert_eq!(unseen["max_attempts"], Value::Null);
     assert_eq!(unseen["overflow_policy"], text("drop-oldest"));
     assert_eq!(unseen["missed_deliveries"], Value::Int64(0));
+    assert_reported_metrics(&db.sink_metrics("early").unwrap(), &unseen);
     let early = connect(&db, "early").events;
     let report = db.run_maintenance_cycle().unwrap();
     assert_eq!((report.delivered, report.deferred), (Some(3), Some(3)));
@@ -106,6 +121,9 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         (&Value::Int64(0), &Value::Bool(true))
     );
     assert_eq!(done["waiting_bytes"], Value::Int64(0));
+    let scanned = db.sink_metrics("early").unwrap();
+    assert_reported_metrics(&scanned, &done);
+    assert!(scanned.entries_examined > 0);
     assert_eq!(waits["waiting_bytes"], unseen["waiting_bytes"]);
     assert!(matches!(done["last_delivered_at"], Value::Timestamp(_)));
     let Value::Text(next) = &done["next_event"] else {
@@ -119,6 +137,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     // Sent back to its second event, the early sink is handed rows 2 and 3 again, by the same
     // ids; the late one is not moved.
     db.seek_sink("early", Some(delivered[1])).unwrap();
+    assert_eq!(db.sink_metrics("early").unwrap().entries_examined, 0);
     assert_eq!(sink_row(&db, "early")["waiting"], Value::Int64(2));
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
     let again = early.lock().unwrap();
@@ -144,6 +163,8 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     );
     let newest = saved_range(&db).newest;
     let past = event_id(newest.commit().get() + 1, 0);
+    let scanned = db.sink_metrics("early").unwrap().entries_examined;
+    assert!(scanned > 0);
     match db.seek_sink("early", Some(past)) {
         Err(Error::EventNotSaved {
             requested,
@@ -153,6 +174,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         }
         other => panic!("a seek past the newest event is EventNotSaved: {other:?}"),
     }
+    assert_eq!(db.sink_metrics("early").unwrap().entries_examined, scanned);
     // At the disk limit, the store deletes its oldest events to make room. SHOW SINKS reports
     // `missed_before` for the sink with no code connected that was still owed some of them, and
     // a seek before the oldest event left is refused with HistoryTrimmed.
@@ -184,10 +206,26 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     let lost = sink_row(&db, "late");
     assert!(matches!(&lost["missed_before"], Value::Text(_)), "{lost:?}");
     assert!(whole(&lost, "missed_deliveries") > 0, "{lost:?}");
+    assert_reported_metrics(&db.sink_metrics("late").unwrap(), &lost);
     // From the oldest event kept, the early sink is handed what is left, and its loss is cleared.
     db.seek_sink("early", None).unwrap();
-    assert_eq!(sink_row(&db, "early")["missed_before"], Value::Null);
+    let cleared = sink_row(&db, "early");
+    assert_eq!(cleared["missed_before"], Value::Null);
+    assert_reported_metrics(&db.sink_metrics("early").unwrap(), &cleared);
     db.verify().expect("sound");
+    close(db);
+    let offline = ReadSession::open_with_options(&path, reader_options(None)).unwrap();
+    let report = offline.event_bus_status().unwrap();
+    assert!(!report.live);
+    for row in shown(&offline, "SHOW SINKS") {
+        let sink = report
+            .sinks
+            .iter()
+            .find(|sink| text(&sink.name) == row["name"])
+            .unwrap();
+        assert_reported_metrics(&sink.metrics, &row);
+        assert_eq!(sink.metrics.entries_examined, 0);
+    }
 }
 
 #[test]
@@ -343,6 +381,12 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let failed = shown_event_id(&row_events(&db)[1]);
     assert_eq!(shown["blocked_on_event"], text(&failed.to_string()));
     assert_eq!(shown["last_failure"], text("function failed"));
+    assert_reported_metrics(&db.sink_metrics("runner").unwrap(), &shown);
+    let offline = ReadSession::open_with_options(&folder, reader_options(None)).unwrap();
+    let report = offline.event_bus_status().unwrap();
+    assert!(!report.live);
+    assert_reported_metrics(&report.sinks[0].metrics, &shown);
+    drop((report, offline));
     // A refused delivery is tried again in a later cycle, in order, until the function takes it.
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
@@ -366,9 +410,13 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(shown["blocked_on_event"], Value::Null);
     assert_eq!(shown["missed_deliveries"], Value::Int64(0));
     assert_eq!(shown["last_failure"], text("function failed"));
+    let metrics = db.sink_metrics("runner").unwrap();
+    assert_reported_metrics(&metrics, &shown);
+    assert!(metrics.entries_examined > 0);
     // A delivery saved with its effects is never run again.
     close(db);
     let db = open(&folder);
+    assert_eq!(db.sink_metrics("runner").unwrap().entries_examined, 0);
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
     let label = "x".repeat(2 << 10);
@@ -411,7 +459,10 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
         Error::SinkDeliveryNotOwed { .. }
     ));
     let commits = listed(&db, "commit");
+    let scanned = db.sink_metrics("out").unwrap().entries_examined;
+    assert!(scanned > 0);
     run(&db, &format!("{skip} ROUTE to_out"));
+    assert_eq!(db.sink_metrics("out").unwrap().entries_examined, scanned);
     assert_eq!(listed(&db, "commit"), commits);
     assert!(matches!(
         refusal(&db, &skip),
@@ -476,9 +527,12 @@ fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
 
 #[test]
 fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
     for (name, full) in [("callback-depth", false), ("callback-depth-full", true)] {
         let folder = folder(name);
-        let db = open(&folder);
+        let now = Arc::new(AtomicU64::new(1000));
+        let db = open_with(&folder, clock_options(Arc::new(Millis(now.clone())))).unwrap();
         declare_out(&db);
         run(&db, "CREATE ROUTE to_out EVENT made TO out");
         run(&db, "SET CASCADE_DEPTH_LIMIT 1");
@@ -486,14 +540,46 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
             run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
             fill_to_limit(&db, &folder);
         }
+        let parent = Mutex::new(None);
         let checked = Arc::new(Mutex::new(false));
         let checked_in_callback = checked.clone();
         let writer = db.clone();
+        let callback_clock = now.clone();
         let _code = db
             .connect_sink("out", None, move |event| {
-                if int(&writer, "SELECT COUNT(*) FROM t") == 1 {
+                let json = serde_json::to_value(event).unwrap();
+                assert_eq!(json["event_id"], event.event_id.to_string());
+                assert_eq!(json["committed_at_ms"], event.committed_at_ms);
+                assert_eq!(json["route"], "to_out");
+                assert_eq!(json["event_type"], "made");
+                let id = int(&writer, "SELECT COUNT(*) FROM t");
+                let payload = serde_json::json!({"Row": {
+                    "table": "t",
+                    "operation": "INSERT",
+                    "values": {"id": {"Int64": id}},
+                    "omitted_columns": [],
+                }});
+                assert_eq!(json["payload"], payload);
+                assert_eq!(serde_json::to_value(&event.payload).unwrap(), payload);
+                if id == 1 {
+                    assert_eq!(event.committed_at_ms, 1234);
+                    assert!(event.cause.is_none());
+                    assert_eq!(json["cause"], serde_json::Value::Null);
+                    *parent.lock().unwrap() = Some(event.event_id);
+                    callback_clock.store(3456, SeqCst);
                     run(&writer, "INSERT INTO t VALUES (2)");
+                    callback_clock.store(4567, SeqCst);
                 } else {
+                    assert_eq!(event.committed_at_ms, 3456);
+                    let cause = event.cause.unwrap();
+                    assert_eq!(cause.event_id(), parent.lock().unwrap().unwrap());
+                    assert_eq!(cause.depth(), 1);
+                    assert_eq!(json["cause"], serde_json::json!({
+                        "event_id": cause.event_id().to_string(), "depth": 1,
+                    }));
+                    let restored: CommitCause = serde_json::from_value(json["cause"].clone()).unwrap();
+                    assert_eq!(restored.event_id(), cause.event_id());
+                    assert_eq!(restored.depth(), cause.depth());
                     let saved = saved_events(&writer);
                     assert!(saved.contains(&event.event_id));
                     let sql = "INSERT INTO t VALUES (3)";
@@ -535,7 +621,9 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
                 Ok(())
             })
             .unwrap();
+        now.store(1234, SeqCst);
         run(&db, "INSERT INTO t VALUES (1)");
+        now.store(2345, SeqCst);
         let report = db.run_maintenance_cycle().unwrap();
         assert!(*checked.lock().unwrap(), "{report:?}");
         if !full {
@@ -557,6 +645,10 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
 /// ready until other code is connected.
 #[test]
 fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
+    assert_eq!(
+        serde_json::to_value(contextdb::SinkError::OutcomeUncertain("retry".into())).unwrap(),
+        serde_json::json!({"OutcomeUncertain": "retry"})
+    );
     let folder = folder("sibling-order");
     let db = open(&folder);
     db.run_all(&[

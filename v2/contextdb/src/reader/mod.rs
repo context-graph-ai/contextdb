@@ -358,6 +358,13 @@ impl ReadSession {
     pub fn store_format(&self) -> Result<crate::StoreFormat> {
         self.store.format()
     }
+    /// The store id at this session's current view, including a pinned view.
+    pub fn store_id(&self) -> Result<crate::StoreId> {
+        self.newest()?
+            .newest(&*self.store, &self.quota)?
+            .0
+            .store_id()
+    }
     /// Whether a writer currently holds this store, independent of reader admission.
     pub fn writer_running(&self) -> Result<bool> {
         self.store.writer_running()

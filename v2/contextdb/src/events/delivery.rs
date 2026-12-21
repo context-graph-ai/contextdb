@@ -22,6 +22,11 @@ mod tests;
 
 type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
 
+pub(crate) enum SinkMovement {
+    Seek,
+    Skip,
+}
+
 /// A sink's code, the reader it connected with, and the generation of its connection.
 pub(crate) struct ConnectedSink {
     pub(crate) code: Box<Handler>,
@@ -222,9 +227,12 @@ impl Deliveries {
 
     /// A seek moved the sink: the next pass scans it from its new position, and every pass
     /// running sees the sinks moved. A sink with no counters has no scan to reset.
-    pub(crate) fn sink_moved(&self, sink: &str) {
+    pub(crate) fn sink_moved(&self, sink: &str, movement: SinkMovement) {
         if let Some(counters) = locked(&self.counters).get_mut(sink) {
             counters.scan = None;
+            if matches!(movement, SinkMovement::Seek) {
+                counters.metrics.entries_examined = 0;
+            }
         }
         self.forget_stop(sink);
     }
@@ -326,8 +334,15 @@ impl Deliveries {
         }
         let position = view.sink_position(sink, key)?;
         metrics.queued = position.map_or(0, |position| position.waiting);
+        metrics.waiting_bytes = position.map_or(0, |position| position.waiting_bytes);
+        metrics.missed_deliveries = position.map_or(0, |position| position.missed_deliveries);
+        metrics.missed_before = position.and_then(|position| position.missed_before);
+        metrics.blocked_on_event = None;
         let mut uncertain = 0;
-        view.pending_deliveries(sink, None, &mut |_, delivery| {
+        view.pending_deliveries(sink, None, &mut |id, delivery| {
+            if delivery.failed() && metrics.blocked_on_event.is_none() {
+                metrics.blocked_on_event = Some(id.event);
+            }
             uncertain += u64::from(delivery.state != PendingState::Idle);
             Ok(true)
         })?;

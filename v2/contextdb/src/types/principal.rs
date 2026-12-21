@@ -22,7 +22,8 @@ const AGENT: &str = "agent";
 const HUMAN: &str = "human";
 
 /// Who acts, and whom they act for when they act for someone else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "Subject<S>: serde::Deserialize<'de>"))]
 pub struct Principal<S = String> {
     actor: Subject<S>,
     on_behalf_of: Option<Subject<S>>,
@@ -174,7 +175,8 @@ impl<S: AsRef<str>> fmt::Display for Principal<S> {
 /// One actor that can be named: the host process that opened the store, the engine itself, or
 /// a name an issuer gave out, such as `agent:planner`, `human:alice`, `iroh:<node id>` or
 /// `oidc/okta:<subject id>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "IssuedSubject<S>: serde::Deserialize<'de>"))]
 pub enum Subject<S = String> {
     /// The host process that opened the store, acting through a handle that names no one.
     Host,
@@ -184,6 +186,7 @@ pub enum Subject<S = String> {
     /// principal naming it cannot be kept as an owned [`Principal`], the only kind a handle,
     /// reader or sink is given, so no host writes as the engine.
     #[non_exhaustive]
+    #[serde(skip_deserializing)]
     System,
     /// A name an issuer gave out, made by [`Subject::id`], [`Subject::agent`] or
     /// [`Subject::human`].
@@ -191,7 +194,7 @@ pub enum Subject<S = String> {
 }
 
 /// A subject named by an issuer: the issuer, and the name it gave out. Neither is empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct IssuedSubject<S = String> {
     issuer: S,
     name: S,
@@ -340,4 +343,18 @@ impl fmt::Display for Escaped<'_> {
 fn escaped_len(text: &str) -> usize {
     let escaped = text.chars().filter(|c| escape(*c).is_some()).count();
     text.len() + 2 * escaped
+}
+
+impl<'de> serde::Deserialize<'de> for IssuedSubject {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Fields {
+            issuer: String,
+            name: String,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Self::named(fields.issuer, fields.name).map_err(serde::de::Error::custom)
+    }
 }

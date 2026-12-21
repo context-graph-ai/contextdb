@@ -9,8 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use contextdb::event::EventId;
-use contextdb::{Error, ReadLimits, ReadSession, Value, params};
+use contextdb::{Error, EventId, ReadLimits, ReadSession, Value, params};
 use support::{Run, Shown};
 
 /// Every event a statement's condition, with `params` bound, keeps, newest first.
@@ -24,6 +23,27 @@ fn events(on: &impl Run, filter: &str, params: &HashMap<String, Value>) -> Vec<S
 
 #[test]
 fn without_limit_the_newest_hundred_and_limit_one_stops_before_an_older_failing_condition() {
+    let printed = "9007199254740993.17";
+    let id = printed.parse::<EventId>().unwrap();
+    assert_eq!((id.commit().get(), id.index()), ((1_u64 << 53) + 1, 17));
+    assert_eq!(id.to_string(), printed);
+    let json = serde_json::to_string(&id).unwrap();
+    assert_eq!(json, format!("\"{printed}\""));
+    assert_eq!(serde_json::from_str::<EventId>(&json).unwrap(), id);
+    for invalid in ["", "1", "1.-1", "1.4294967296", "18446744073709551616.0"] {
+        assert!(
+            matches!(invalid.parse::<EventId>(), Err(Error::EventIdInvalid { text }) if text == invalid)
+        );
+        let json = serde_json::to_string(invalid).unwrap();
+        assert!(serde_json::from_str::<EventId>(&json).is_err());
+    }
+    assert!(serde_json::from_str::<EventId>("9007199254740993.17").is_err());
+    for invalid in [
+        serde_json::json!({"event_id": printed, "depth": 0}),
+        serde_json::json!({"event_id": format!("1.{}", u32::MAX), "depth": 1}),
+    ] {
+        assert!(serde_json::from_value::<contextdb::CommitCause>(invalid).is_err());
+    }
     let db = support::open(&support::folder("show-events-limits"));
     support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
     for id in 1..=120 {

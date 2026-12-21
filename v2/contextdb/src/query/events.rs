@@ -314,8 +314,10 @@ fn head_row(saved: &Saved<'_>, lease: &mut Lease) -> Result<Vec<Value>> {
         Value::Text(record.event_type().as_str().to_owned()),
         text(subject.map(str::to_owned)),
         Value::Text(principal.printed()),
-        cause.map_or(Value::Null, |cause| Value::Text(cause.event_id.to_string())),
-        Value::Int64(cause.map_or(0, |cause| i64::from(cause.depth))),
+        cause.map_or(Value::Null, |cause| {
+            Value::Text(cause.event_id().to_string())
+        }),
+        Value::Int64(cause.map_or(0, |cause| i64::from(cause.depth()))),
         Value::Null,
     ])
 }

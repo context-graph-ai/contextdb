@@ -5,8 +5,7 @@
 //! can once that reader closes.
 mod support;
 
-use contextdb::event::EventId;
-use contextdb::{Database, Error, params};
+use contextdb::{Database, Error, EventId, params};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -473,7 +472,7 @@ mod at_the_cap {
     /// transaction whose own events its commit keeps: some 190 records, more than a batch of 64
     /// (RETIRE_BATCH_KEYS), past the cap. Its disk limit is `limit`; answers where each of its
     /// events sits.
-    fn backlog(name: &str, limit: DiskLimit) -> (PathBuf, Vec<contextdb::event::EventId>) {
+    fn backlog(name: &str, limit: DiskLimit) -> (PathBuf, Vec<contextdb::EventId>) {
         let (folder, db) = begun(name);
         db.set_disk_limit(limit).unwrap();
         exceed_cap(&db);

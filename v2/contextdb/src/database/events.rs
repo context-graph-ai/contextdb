@@ -3,7 +3,7 @@
 
 use super::{Database, lock_delivery_outside_sink};
 use crate::commit::CommitKind::Bookkeeping;
-use crate::events::Deliveries;
+use crate::events::{Deliveries, SinkMovement};
 use crate::memory::Owned;
 use crate::schema::Named;
 use crate::store::{ChangeSet, SinkPosition, View};
@@ -121,26 +121,31 @@ pub(super) fn seek_declared(
     asked: Option<&Weak<Owned<Named>>>,
     to: Option<EventId>,
 ) -> Result<()> {
-    commit_bookkeeping(open, "seek_sink", Some(sink), |changes, catalog| {
-        let current = catalog.sink(sink).map(|(entry, _)| Arc::as_ptr(entry));
-        if current.is_none() || asked.map(Weak::as_ptr) != current {
-            return Err(Error::SinkNotDeclared {
-                sink_name: sink.into(),
-            });
-        }
-        let base = changes.base();
-        let next = start_at(base, to)?;
-        let owed = base.deliveries_from(sink, next)?;
-        let mut position = changes
-            .staged_position(sink)?
-            .unwrap_or(SinkPosition::new(next));
-        position.next = next;
-        position.waiting = owed.deliveries;
-        position.waiting_bytes = owed.bytes;
-        position.missed_before = None;
-        changes.remove_pending_of(sink)?;
-        changes.put_sink_position(sink, &position)
-    })
+    commit_bookkeeping(
+        open,
+        "seek_sink",
+        Some((sink, SinkMovement::Seek)),
+        |changes, catalog| {
+            let current = catalog.sink(sink).map(|(entry, _)| Arc::as_ptr(entry));
+            if current.is_none() || asked.map(Weak::as_ptr) != current {
+                return Err(Error::SinkNotDeclared {
+                    sink_name: sink.into(),
+                });
+            }
+            let base = changes.base();
+            let next = start_at(base, to)?;
+            let owed = base.deliveries_from(sink, next)?;
+            let mut position = changes
+                .staged_position(sink)?
+                .unwrap_or(SinkPosition::new(next));
+            position.next = next;
+            position.waiting = owed.deliveries;
+            position.waiting_bytes = owed.bytes;
+            position.missed_before = None;
+            changes.remove_pending_of(sink)?;
+            changes.put_sink_position(sink, &position)
+        },
+    )
 }
 
 /// Stages administrative bookkeeping with `stage` and commits it, while delivery and the
@@ -149,7 +154,7 @@ pub(super) fn seek_declared(
 pub(super) fn commit_bookkeeping(
     open: &super::Open,
     statement: &str,
-    moved: Option<&str>,
+    moved: Option<(&str, SinkMovement)>,
     stage: impl FnOnce(&mut ChangeSet, &crate::schema::Catalog) -> Result<()>,
 ) -> Result<()> {
     let _pass = lock_delivery_outside_sink(open, statement)?;
@@ -158,8 +163,8 @@ pub(super) fn commit_bookkeeping(
     let result = stage(work.changes, work.catalog);
     let (staged, ()) = staged.finish_staging(result).map_err(|r| r.into_error())?;
     staged.commit(Bookkeeping)?;
-    if let Some(sink) = moved {
-        open.deliveries.sink_moved(sink);
+    if let Some((sink, movement)) = moved {
+        open.deliveries.sink_moved(sink, movement);
         open.signal.wake();
     }
     Ok(())
