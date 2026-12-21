@@ -104,7 +104,8 @@ pub(super) fn select<'a>(
 ///
 /// A form whose source is not built in this version is refused here by its name, before any
 /// table is looked up; then every name is bound against the scope of what FROM names, so no
-/// refusal depends on the rows. `filter_lease` accounts for the reader's filter of the table.
+/// refusal depends on the rows. `filter_lease` accounts for the reader's filter of the table
+/// or the output column definitions of a graph query.
 pub(super) fn one<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,

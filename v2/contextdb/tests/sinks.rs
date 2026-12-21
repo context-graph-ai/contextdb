@@ -511,6 +511,17 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
                     run(&tx, sql);
                     check_refusal(tx.commit().unwrap_err());
                     assert_eq!(saved_events(&writer), saved, "the transaction deleted nothing");
+                    if full {
+                        // A duplicate insert on another thread still makes room.
+                        let refused = std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| refusal(&writer, "INSERT INTO t VALUES (1)"))
+                                .join()
+                                .unwrap()
+                        });
+                        assert!(matches!(refused, Error::UniqueViolation { .. }), "{refused:?}");
+                        assert!(!still_saved(&writer, saved[0]), "the ordinary write made room");
+                    }
                     *checked_in_callback.lock().unwrap() = true;
                 }
                 Ok(())
