@@ -477,6 +477,8 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
             "CREATE TABLE results (id UUID PRIMARY KEY, score REAL, label TEXT, task_id UUID, j JSON, v VECTOR(2))",
             "CREATE INDEX results_by_task ON results (task_id)",
             "CREATE TABLE categories (id UUID PRIMARY KEY, score REAL)",
+            "CREATE TABLE movies (id UUID PRIMARY KEY, score REAL)",
+            "CREATE TABLE ies (id UUID PRIMARY KEY, score REAL)",
         ],
     );
     let policy = |join: &str, formula: &str| {
@@ -485,42 +487,33 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
         )
     };
     let by_key = policy("results ON id", "coalesce({score}, 1.0)");
-    let by_task = policy("results ON task_id", "coalesce({score}, 1.0)");
     let by_category = policy("categories ON id", "coalesce({score}, 1.0)");
 
     // Joined by the joined table's key: the anchor's column named for the joined table, in the
     // singular or as it is; then the anchor's column of the same name. Joined by another
     // column: the anchor's column of the same name. The column found is the one the policy
     // reads, so it is the one that may not be dropped; the column beside it may.
-    let found = [
-        (
-            "singular",
-            format!("id UUID PRIMARY KEY, result_id UUID, other UUID, {by_key}"),
-            "result_id",
-        ),
-        (
-            "categorized",
-            format!("id UUID PRIMARY KEY, category_id UUID, other UUID, {by_category}"),
-            "category_id",
-        ),
-        (
-            "whole",
-            format!("id UUID PRIMARY KEY, results_id UUID, other UUID, {by_key}"),
-            "results_id",
-        ),
-        (
-            "named",
-            format!("id UUID PRIMARY KEY, task_id UUID, other UUID, {by_task}"),
-            "task_id",
-        ),
-    ];
-    for (table, columns, joined) in &found {
-        let (name, meta) =
-            Database::declared_table(&format!("CREATE TABLE {table} ({columns})")).unwrap();
-        assert_eq!(name, *table);
+    for (table, join, anchor) in [
+        ("singular", "results ON id", "result_id"),
+        ("categorized", "categories ON id", "category_id"),
+        ("screenings", "movies ON id", "movie_id"),
+        ("short_name", "ies ON id", "ie_id"),
+        ("whole", "results ON id", "results_id"),
+        ("named", "results ON task_id", "task_id"),
+    ] {
+        let other = match anchor {
+            "category_id" => "categorie_id",
+            "ie_id" => "y_id",
+            _ => "other",
+        };
+        let rank = policy(join, "coalesce({score}, 1.0)");
+        let columns = format!("id UUID PRIMARY KEY, {anchor} UUID, {other} UUID, {rank}");
+        let create = format!("CREATE TABLE {table} ({columns})");
+        let (name, meta) = Database::declared_table(&create).unwrap();
+        assert_eq!(name, table);
         assert_eq!(meta.vectors.len(), 1);
-        support::run(&db, &format!("CREATE TABLE {table} ({columns})"));
-        match support::refusal(&db, &format!("ALTER TABLE {table} DROP COLUMN {joined}")) {
+        support::run(&db, &create);
+        match support::refusal(&db, &format!("ALTER TABLE {table} DROP COLUMN {anchor}")) {
             Error::DropBlockedByRankPolicy {
                 table: of,
                 column,
@@ -528,15 +521,13 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
             } => {
                 // The policy is named by its sort key and the vector column that declares it,
                 // so the user can find where it goes away: with that column or table.
-                let declared = format!("by_score on {table}.embedding");
-                assert_eq!(
-                    (of.as_str(), column.as_str(), policy.as_str()),
-                    (*table, *joined, declared.as_str())
-                );
+                assert_eq!(of, table);
+                assert_eq!(column, anchor);
+                assert_eq!(policy, format!("by_score on {table}.embedding"));
             }
-            other => panic!("dropping {table}.{joined} was refused as {other:?}"),
+            other => panic!("dropping {table}.{anchor} was refused as {other:?}"),
         }
-        support::run(&db, &format!("ALTER TABLE {table} DROP COLUMN other"));
+        support::run(&db, &format!("ALTER TABLE {table} DROP COLUMN {other}"));
     }
 
     // An `id` on both sides of the join is ambiguous in a formula, in a pair of tables whose
@@ -557,6 +548,7 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
     let refused = [
         // Two columns the first rule finds.
         format!("id UUID PRIMARY KEY, result_id UUID, results_id UUID, {by_key}"),
+        format!("id UUID PRIMARY KEY, category_id UUID, categories_id UUID, {by_category}"),
     ];
     let formulas = [
         // A table, and a column, that are not there; a column no index leads with.

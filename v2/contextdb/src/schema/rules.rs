@@ -402,9 +402,10 @@ pub(super) fn counts(
 }
 
 /// Checks the RANK_POLICY of the VECTOR column `vector` and gives the column of the table that
-/// finds the joined row: when the join is by the joined table's key, the one column named for
-/// that table (`result_id` or `results_id` for `results`); else the column of the join column's
-/// name; else the table's own key.
+/// finds the joined row. For a join on the other table's key, look for `table_id` and a
+/// singular form. Prefer changing a final `ies` to `y` when there is a stem and that column
+/// exists. Otherwise drop a final `s`, if present. If both names match different columns, the
+/// join is ambiguous. With no match, use the join column's name, then the table's own key.
 fn rank_policy(
     table: &str,
     vector: &str,
@@ -440,12 +441,14 @@ fn rank_policy(
         )));
     }
     let own = &meta.columns;
-    let singular_id = match joined.strip_suffix("ies") {
-        Some(stem) if !stem.is_empty() => format!("{stem}y_id"),
-        _ => format!("{}_id", joined.strip_suffix('s').unwrap_or(joined)),
-    };
-    let names = [singular_id, format!("{joined}_id")];
     let has = |name: &String| own.iter().any(|column| column.name == *name);
+    let singular_id = joined
+        .strip_suffix("ies")
+        .filter(|stem| !stem.is_empty())
+        .map(|stem| format!("{stem}y_id"))
+        .filter(has)
+        .unwrap_or_else(|| format!("{}_id", joined.strip_suffix('s').unwrap_or(joined)));
+    let names = [singular_id, format!("{joined}_id")];
     let column_is_key = column.is_none_or(|column| column.primary_key);
     let mut found: Vec<_> = names
         .into_iter()
