@@ -1144,8 +1144,9 @@ fn met(folder: &Path, sound: Sound) -> Vec<(&'static str, Result<()>)> {
 }
 
 /// A saved event wider than the memory left, an erased-event count past its largest value, a
-/// stored setting out of its range, a pending vector count past its largest and a commit number at
-/// its largest are each refused or told as damage by every path that meets them.
+/// stored setting out of its range, a start ratio not above the stop ratio, a pending vector count
+/// past its largest and a commit number at its largest are each refused or told as damage by
+/// every path that meets them.
 #[test]
 fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     let events = fresh_folder("event-boundaries");
@@ -1167,8 +1168,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
         db.execute(sql, &Default::default()).unwrap();
     }
     db.close().unwrap();
-    let vectors = redb::TableDefinition::new("vectors");
-    let (id, row) = records(&events, vectors)
+    let (id, row) = records(&events, redb::TableDefinition::new("vectors"))
         .into_iter()
         .filter_map(|(key, row)| super::events::event_id(&key).map(|id| (id, row)))
         .find(|(_, row)| kept_event(row).row_header().is_some())
@@ -1193,10 +1193,14 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     assert!(matches!(erased, Err(Error::StoreCorrupted { reason, .. })
         if reason == "erased event bytes overflow"));
 
-    use crate::settings::Setting::{CompactionStart, MaintenancePollInterval};
+    // A start ratio equal to or below the stop ratio is damage, and so is a stop ratio at or
+    // above the default start ratio, the pair a reset of the start ratio could once save.
+    use crate::settings::Setting::{CompactionStart, CompactionStop, MaintenancePollInterval};
     for (setting, bad) in [
         (CompactionStart, f64::NAN.to_bits()),
-        (CompactionStart, crate::settings::CompactionStop.default()),
+        (CompactionStart, CompactionStop.default()),
+        (CompactionStart, 0.01f64.to_bits()),
+        (CompactionStop, 0.1f64.to_bits()),
         (MaintenancePollInterval, 0),
     ] {
         let slot = super::disk::setting_key(setting as usize);

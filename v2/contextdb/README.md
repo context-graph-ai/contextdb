@@ -2075,7 +2075,7 @@ refuses to open a store with equal or reversed ratios (`StoreCorrupted`). If an 
 version saved such a pair after a reset, use that version to reset both ratios before
 upgrading with `SET STORAGE_COMPACTION START_RATIO DEFAULT` and
 `SET STORAGE_COMPACTION STOP_RATIO DEFAULT`.
-<!-- enforced by: every_damaged_record_is_told_as_damage_by_each_path_that_meets_it -->
+<!-- enforced by: numbers_and_events_past_their_bounds_are_refused_or_damage -->
 
 After a kill, if the newest saved commit is damaged on disk, the store opens on the commit
 before it and says so: `Database::opened_past_damage()` returns that commit's number for the
