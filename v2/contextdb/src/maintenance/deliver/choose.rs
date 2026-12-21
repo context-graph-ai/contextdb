@@ -2,12 +2,13 @@
 use super::*;
 
 impl PassReport {
-    /// Whether another pass would find a delivery to make now, ticks just routed included: the
-    /// selection a pass makes, changing nothing. A delivery this pass tried and left owed pauses
-    /// its sink or is skipped. A new runner or a seek makes that decision stale. The sorted
-    /// list lets each delivery look up only its own entries. `None` while another pass,
-    /// a PURGE or a seek delivers; `false` from inside a sink's callback, whose pass checks again
-    /// after it returns.
+    /// Whether a connected callback or SQL sink is owed a delivery eligible by its header,
+    /// including a newly routed tick. An untried delivery still counts as owed. The actual
+    /// delivery checks whether its payload fits, what the runner may see, and the reaction depth.
+    /// A delivery this pass tried and left owed is skipped or pauses its sink for the same
+    /// runner until a seek or another pass. Returns `None` while another pass, a PURGE or a seek
+    /// holds the delivery lock, and `Some(false)` inside a sink's callback, whose pass checks
+    /// again after it returns.
     pub(crate) fn has_more_deliveries(&self, open: &Open) -> Result<Option<bool>> {
         if open.deliveries.in_sink_call() {
             return Ok(Some(false));

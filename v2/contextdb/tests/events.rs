@@ -740,15 +740,12 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     let path = folder("unloadable-head");
     let db = queue_sizes_on(open(&path), [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
     let seen = connect(&db, "outgoing").events;
-    run(
-        &db,
-        "CREATE TABLE points(id INTEGER PRIMARY KEY,v VECTOR(2))",
-    );
+    run(&db, "CREATE TABLE points(id INT PRIMARY KEY,v VECTOR(2))");
     run(&db, "INSERT INTO points VALUES(1,[1,0])");
     // Read before the limit is lowered: listing an event reads its 2 MiB body.
     let saved = insert_events(&db);
-    db.set_memory_limit((support::opening::open_floor() + (1 << 20)) as u64)
-        .unwrap();
+    let limit = (support::opening::open_floor() + (1 << 20)) as u64;
+    db.set_memory_limit(limit).unwrap();
     let first = db.run_maintenance_cycle().unwrap();
     assert_eq!((first.delivered, first.deferred), (Some(1), Some(4)));
     assert_eq!(first.vector.maintenance_vectors_done, Some(1));
@@ -774,6 +771,19 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     }
     assert_eq!((m().window_refusals, m().window_refused), (8, false));
     assert_eq!(m().queued, 0);
+
+    // Keep compaction from starting between the two passes.
+    let options = clock_options(Arc::new(At(Default::default())));
+    let tail = open_with(&path.join("unloadable-tail"), options).unwrap();
+    let tail = queue_sizes_on(tail, [8; 256].into_iter().chain([2 << 20]));
+    connect(&tail, "outgoing");
+    tail.set_memory_limit(limit).unwrap();
+    let first = tail.run_maintenance_cycle().unwrap();
+    assert_eq!(first.delivered, Some(256));
+    assert_eq!(first.work_remaining, Some(true));
+    let second = tail.run_maintenance_cycle().unwrap();
+    assert_eq!(second.deferred, Some(1));
+    assert_eq!(second.work_remaining, Some(false));
 }
 #[test]
 fn retry_keeps_body_and_slice_cleanup_is_atomic() {
