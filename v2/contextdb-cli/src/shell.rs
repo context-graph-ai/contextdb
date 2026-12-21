@@ -327,8 +327,8 @@ impl<'a> Shell<'a> {
                 let why = "a cursor reads committed data only; COMMIT or ROLLBACK first";
                 return self.refuse("cursor_transaction_active", why);
             }
-            // A finished cursor has given its last row and holds nothing, so a new one
-            // takes its place as if it had been closed.
+            // A finished cursor, past its last row or ended by a timeout or failure, holds
+            // nothing, so a new one takes its place as if it had been closed.
             State::Cursor { name, cursor } if cursor.has_more() => {
                 let why = format!("cursor \"{name}\" already exists; CLOSE it first");
                 return self.refuse("cursor_already_open", &why);

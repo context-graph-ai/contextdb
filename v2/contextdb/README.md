@@ -1220,8 +1220,8 @@ FROM notes ORDER BY distance LIMIT 10;
   rows at the same distance in primary-key order.
 - `<=>` is an ordinary SQL expression: in `WHERE` it filters rows as the table is scanned, while
   `ORDER BY column <=> vector LIMIT k` is the nearest-row search, the one form the column's
-  vector index can answer. On a table that declares `EXCLUDE VECTOR` states, `<=>` is accepted
-  only as `ORDER BY column <=> vector LIMIT k`.
+  vector index can answer. On a table that declares `EXCLUDE VECTOR` states, a statement that
+  uses `<=>` is accepted only when it is that search.
 - A search returns the columns the statement wrote and no other. To get a row's distance, write
   the expression in the select list, alone or inside another expression, and name it as you
   like: `1 - (embedding <=> $q) AS similarity` is a similarity. `ORDER BY` takes the expression
