@@ -476,32 +476,61 @@ fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
 
 #[test]
 fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
-    let db = open(&folder("callback-depth"));
-    declare_out(&db);
-    run(&db, "CREATE ROUTE to_out EVENT made TO out");
-    run(&db, "SET CASCADE_DEPTH_LIMIT 1");
-    let writer = db.clone();
-    let _code = db
-        .connect_sink("out", None, move |_| {
-            if int(&writer, "SELECT COUNT(*) FROM t") == 1 {
-                run(&writer, "INSERT INTO t VALUES (2)");
-            } else {
-                assert!(matches!(refusal(&writer, "INSERT INTO t VALUES (3)"),
-                Error::SinkCascadeDepthExceeded { sink, depth: 2 } if sink == "out"));
-            }
-            Ok(())
-        })
-        .unwrap();
-    run(&db, "INSERT INTO t VALUES (1)");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    run(&db, "INSERT INTO t VALUES (3)");
-    assert_eq!(
-        row_events(&db)
-            .iter()
-            .map(|r| whole(r, "cascade_depth"))
-            .collect::<Vec<_>>(),
-        [0, 1, 0]
-    );
+    for (name, full) in [("callback-depth", false), ("callback-depth-full", true)] {
+        let folder = folder(name);
+        let db = open(&folder);
+        declare_out(&db);
+        run(&db, "CREATE ROUTE to_out EVENT made TO out");
+        run(&db, "SET CASCADE_DEPTH_LIMIT 1");
+        if full {
+            run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
+            fill_to_limit(&db, &folder);
+        }
+        let checked = Arc::new(Mutex::new(false));
+        let checked_in_callback = checked.clone();
+        let writer = db.clone();
+        let _code = db
+            .connect_sink("out", None, move |event| {
+                if int(&writer, "SELECT COUNT(*) FROM t") == 1 {
+                    run(&writer, "INSERT INTO t VALUES (2)");
+                } else {
+                    let saved = saved_events(&writer);
+                    assert!(saved.contains(&event.event_id));
+                    let sql = "INSERT INTO t VALUES (3)";
+                    let check_refusal = |refused| {
+                        assert!(
+                            matches!(&refused, Error::SinkCascadeDepthExceeded { sink, depth: 2 } if sink == "out"),
+                            "{refused:?}"
+                        );
+                    };
+
+                    check_refusal(refusal(&writer, sql));
+                    assert_eq!(saved_events(&writer), saved, "the statement deleted nothing");
+
+                    let tx = writer.transaction().unwrap();
+                    run(&tx, sql);
+                    check_refusal(tx.commit().unwrap_err());
+                    assert_eq!(saved_events(&writer), saved, "the transaction deleted nothing");
+                    *checked_in_callback.lock().unwrap() = true;
+                }
+                Ok(())
+            })
+            .unwrap();
+        run(&db, "INSERT INTO t VALUES (1)");
+        let report = db.run_maintenance_cycle().unwrap();
+        assert!(*checked.lock().unwrap(), "{report:?}");
+        if !full {
+            assert_eq!(report.delivered, Some(2));
+            run(&db, "INSERT INTO t VALUES (3)");
+            assert_eq!(
+                row_events(&db)
+                    .iter()
+                    .map(|r| whole(r, "cascade_depth"))
+                    .collect::<Vec<_>>(),
+                [0, 1, 0]
+            );
+        }
+    }
 }
 
 /// The routes of one event reach a sink in route-name order, whatever the order of their event

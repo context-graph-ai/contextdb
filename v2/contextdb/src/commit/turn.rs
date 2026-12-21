@@ -102,14 +102,16 @@ impl Draft {
             .upgrade()
             .expect("a transaction's handle holds its store");
         // An empty transaction still checks its row guards under the turn, without deleting old
-        // events as a writing turn would. A writing turn first judges the transaction's
-        // declarations against the newest ones, so one its commit would refuse deletes nothing.
+        // events as a writing turn would. A writing turn checks declarations and the cascade
+        // depth against the newest commit before deleting old events.
         let held = if staged.changes.is_empty() && staged.erasing != Erasure::Purge {
             open.turn()?
         } else {
-            open.writing_turn_after_deleting_old_events(&|| match staged.declared.is_empty() {
-                true => Ok(()),
-                false => open.declarations_still_valid(&staged),
+            open.writing_turn_after_deleting_old_events(&|| {
+                if !staged.declared.is_empty() {
+                    open.declarations_still_valid(&staged)?;
+                }
+                open.check_sink_cascade_depth(open.deliveries.cause_here())
             })?
         };
         Stage(held, staged).commit(CommitKind::User)
@@ -360,6 +362,22 @@ impl Turn {
 }
 
 impl Open {
+    /// Checks a callback write against the newest cascade depth limit.
+    pub(crate) fn check_sink_cascade_depth(&self, cause: Option<CommitCause>) -> Result<()> {
+        if let Some(cause) = cause
+            && Setting::cascade_limit_exceeded(
+                self.newest()?.0.setting(CascadeDepthLimit as usize)?,
+                cause.depth,
+            )
+        {
+            return Err(Error::SinkCascadeDepthExceeded {
+                sink: self.deliveries.active_sink(),
+                depth: cause.depth,
+            });
+        }
+        Ok(())
+    }
+
     /// Makes a commit the newest. A commit with a catalog of its own also drops the totals of
     /// the columns it dropped.
     pub(crate) fn adopt(&self, commit: TxId, catalog: Arc<Catalog>, totals: vector::Totals) {
@@ -427,19 +445,13 @@ impl Open {
             CommitKind::User => self.deliveries.cause_here(),
             _ => None,
         };
-        if let Some(cause) = cause
-            && kind == CommitKind::User
-            && !staged.changes.is_empty()
-            && Setting::cascade_limit_exceeded(
-                self.newest()?.0.setting(CascadeDepthLimit as usize)?,
-                cause.depth,
-            )
-        {
-            let error = Error::SinkCascadeDepthExceeded {
-                sink: self.deliveries.active_sink(),
-                depth: cause.depth,
-            };
-            return Err(self.refuse_write_and_delete_old_events(held, staged, error));
+        if kind == CommitKind::User && !staged.changes.is_empty() {
+            match self.check_sink_cascade_depth(cause) {
+                Err(error @ Error::SinkCascadeDepthExceeded { .. }) => {
+                    return Err(self.refuse_write_and_delete_old_events(held, staged, error));
+                }
+                checked => checked?,
+            }
         }
         let (mut staged, overtaken) = self.settle_rows(held, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind, cause);

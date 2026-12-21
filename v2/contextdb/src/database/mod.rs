@@ -851,7 +851,10 @@ impl<A> Database<A> {
                 let _delivery = alone
                     .map(|statement| lock_delivery_outside_sink(open, statement))
                     .transpose()?;
-                let held = open.writing_turn_after_deleting_old_events(&admit)?;
+                let held = open.writing_turn_after_deleting_old_events(&|| {
+                    admit()?;
+                    open.check_sink_cascade_depth(open.deliveries.cause_here())
+                })?;
                 let through = !matches!(plan, Plan::Insert(_));
                 let mut staged = held.stage(through, reader)?;
                 staged.alone(alone.is_some());
