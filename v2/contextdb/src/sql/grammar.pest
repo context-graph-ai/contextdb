@@ -308,8 +308,16 @@ insert_stmt = {
 // INSERT ... SELECT, which no version has: its first word is read so that it is refused by name.
 insert_select = { subquery ~ ANY* }
 on_conflict = {
-    ^"ON" ~ ^"CONFLICT" ~ columns ~ ^"DO" ~ ^"UPDATE" ~ ^"SET" ~ assignment ~ ("," ~ assignment)*
+    on_word ~ conflict_word ~ (columns ~ (do_update | do_nothing) | do_nothing)
 }
+on_word = @{ ^"ON" ~ !ident_char }
+conflict_word = @{ ^"CONFLICT" ~ !ident_char }
+do_word = @{ ^"DO" ~ !ident_char }
+do_nothing = { do_word ~ nothing_word }
+nothing_word = @{ ^"NOTHING" ~ !ident_char }
+do_update = _{ do_word ~ update_word ~ set_word ~ assignment ~ ("," ~ assignment)* }
+update_word = @{ ^"UPDATE" ~ !ident_char }
+set_word = @{ ^"SET" ~ !ident_char }
 values_row = { "(" ~ expr ~ ("," ~ expr)* ~ ")" }
 assignment = { identifier ~ "=" ~ expr }
 

@@ -33,6 +33,7 @@ use std::ops::Bound;
 use crate::memory::{Lease, Quota};
 use crate::query::{self, Reader, Visible, equal, most_bytes};
 use crate::schema::{Catalog, Quantization, Table};
+use crate::sql::ast::OnConflict;
 use crate::sql::plan::InsertPlan;
 use crate::sql::{Expr, Plan};
 pub(crate) use crate::store::split_cells as split;
@@ -418,7 +419,8 @@ impl<'a> Rules<'a> {
             }
         }
 
-        let (mut stored, scope) = (0, crate::query::scope(table));
+        let (mut stored, mut updated) = (0, 0_u64);
+        let scope = crate::query::scope(table);
         let ctx = query::EvalContext::new(given.params, given.now, given.kept).over(&self.values);
         for values in &plan.values {
             let most = values.iter().map(|v| most_bytes(v, &scope, &[], &ctx));
@@ -431,16 +433,32 @@ impl<'a> Rules<'a> {
             let row = row.into_iter().enumerate();
             let row = row.map(|(at, value)| self.settle(at, value, &mut cover));
             let row: Vec<Value> = row.collect::<Result<_>>()?;
-            // A row that meets one already there in the named columns changes that row and is
-            // not stored. A NULL meets nothing.
-            if let Some((on, set)) = &conflict
-                && !on.iter().any(|&at| row[at] == Value::Null)
-            {
-                let (filter, bound) = equal(table, on, &pick(on, &row));
-                let filter = Some(&filter);
-                if self.change(set, filter, &bound, changes, partitions, visible)? > 0 {
+            match &conflict {
+                Some(OnConflict::DoNothing(on))
+                    if self.conflicts(on.as_deref(), &row, changes)? =>
+                {
+                    visible.may_write(&row, changes)?;
                     continue;
                 }
+                Some(OnConflict::DoUpdate {
+                    columns,
+                    assignments,
+                }) if columns.iter().all(|&at| row[at] != Value::Null) => {
+                    let (filter, bound) = equal(table, columns, &pick(columns, &row));
+                    if self.change(
+                        assignments,
+                        Some(&filter),
+                        &bound,
+                        changes,
+                        partitions,
+                        visible,
+                    )? > 0
+                    {
+                        updated += 1;
+                        continue;
+                    }
+                }
+                _ => {}
             }
             changes.operation = Some(types::RowOperation::Insert);
             self.put(changes, partitions, visible, (None, None), row, Vec::new())?;
@@ -450,7 +468,32 @@ impl<'a> Rules<'a> {
         if stored > 0 {
             changes.add_count(table.id, stored)?;
         }
-        Ok(plan.values.len() as u64)
+        Ok(stored as u64 + updated)
+    }
+
+    /// Looks for conflicting keys before staging any part of the candidate row.
+    fn conflicts(&self, target: Option<&[usize]>, row: &[Value], read: &dyn Read) -> Result<bool> {
+        let table = self.table;
+        let applies = |columns: &[usize]| target.is_none_or(|on| on == columns);
+        if !table.key.is_empty() && applies(&table.key) {
+            let values = pick(&table.key, row);
+            // A key too long to store cannot match a stored key.
+            if crate::store::encoded_len(&values) <= KEY_LIMIT
+                && read.contains(table.id, &Key::from_values(&values, &[])?)?
+            {
+                return Ok(true);
+            }
+        }
+        for index in &self.indexes {
+            if applies(&index.columns)
+                && index.rule(row)
+                && let Some(entry) = index.entry(row)?
+                && self.taken(read, index, &entry, row, None)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Changes every row that passes `filter`, whose parameters are `params`, by the
@@ -901,22 +944,23 @@ impl<'a> Rules<'a> {
         changes.keep_versions(self.table.id, meta.retain.is_none())
     }
 
-    /// True when a row other than `own` holds the values `row` has in the index's columns.
+    /// True when a row holds the values `row` has in the index's columns, excluding `own` if given.
     ///
     /// An entry that holds a cut value says only that such a row may be there: the rows are
     /// then read through the table source and compared by their values.
-    fn taken(
+    fn taken<'k>(
         &self,
         read: &dyn Read,
         index: &Index,
         entry: &Entry,
         row: &[Value],
-        own: &Key,
+        own: impl Into<Option<&'k Key>>,
     ) -> Result<bool> {
+        let own = own.into();
         let at = Bound::Included(&entry.key);
         let mut others = read
             .index(index.id, at, at, false)?
-            .filter(|found| !matches!(found, Ok(found) if found.1 == *own));
+            .filter(|found| !matches!(found, Ok(found) if Some(&found.1) == own));
         if others.next().transpose()?.is_none() {
             return Ok(false);
         }
@@ -929,7 +973,7 @@ impl<'a> Rules<'a> {
         let asked = self.asked(Some(&filter), &bound, &[], &needed, &reader);
         let given = self.given;
         let found = query::rows_for_write(&asked, None, given.catalog, read, given.quota)?;
-        Ok(found.is_some_and(|(rows, _)| rows.iter().any(|(key, _)| key != own)))
+        Ok(found.is_some_and(|(rows, _)| rows.iter().any(|(key, _)| Some(key) != own)))
     }
 
     /// The refusal of a row whose values in `columns`, its key or a unique rule's, another row

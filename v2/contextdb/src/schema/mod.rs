@@ -36,7 +36,7 @@ pub(crate) use self::dependencies::{
 };
 pub(crate) use self::rules::{Reference, Rules};
 use crate::memory::{self, Lease, Owned, Quota};
-use crate::sql::ast::{IfDeclared, NamedDeclaration};
+use crate::sql::ast::{IfDeclared, NamedDeclaration, OnConflict};
 use crate::sql::plan::{CreateTablePlan, InsertPlan};
 use crate::sql::{self, Expr, Plan};
 use crate::store::{
@@ -68,7 +68,7 @@ const _: () = assert!(
 const RESERVED_PREFIXES: [&str; 5] = ["__pk_", "__unique_", "__fk_", "__graph_", "__retain_"];
 
 /// What [`Table::insert`] gives.
-pub(crate) type Inserted<'p> = (Vec<usize>, Option<(Vec<usize>, Vec<(usize, &'p Expr)>)>);
+pub(crate) type Inserted<'p> = (Vec<usize>, Option<OnConflict<usize, &'p Expr>>);
 
 type IndexShape = (EntryShape, Vec<(usize, SortDirection)>);
 
@@ -224,25 +224,19 @@ impl Table {
             false => self.targets(plan.columns.iter())?,
         };
         let conflict = match &plan.on_conflict {
-            Some(conflict) => {
-                let on = conflict.columns.iter().map(|name| self.column(name));
-                let mut on: Vec<usize> = on.collect::<Result<_>>()?;
-                on.sort_unstable();
-                let is_on = |index: &IndexDecl| {
-                    let at = index.columns.iter().map(|(name, _)| self.column(name).ok());
-                    let mut at: Vec<_> = at.collect::<Option<_>>().unwrap_or_default();
-                    at.sort_unstable();
-                    rules::is_rule(index) && at == on
-                };
-                if !self.meta.indexes.iter().any(is_on) {
-                    return Err(Error::PlanError(format!(
-                        "ON CONFLICT ({}) names neither the primary key nor a UNIQUE rule of {}",
-                        conflict.columns.join(", "),
-                        self.name
-                    )));
-                }
-                Some((on, self.set(&conflict.assignments)?))
-            }
+            Some(OnConflict::DoNothing(columns)) => Some(OnConflict::DoNothing(
+                columns
+                    .as_deref()
+                    .map(|on| self.conflict_target(on))
+                    .transpose()?,
+            )),
+            Some(OnConflict::DoUpdate {
+                columns,
+                assignments,
+            }) => Some(OnConflict::DoUpdate {
+                columns: self.conflict_target(columns)?,
+                assignments: self.set(assignments)?,
+            }),
             None => None,
         };
         let (table, columns) = (&self.name, named.len());
@@ -251,6 +245,34 @@ impl Table {
             return Err(Error::PlanError(refusal));
         }
         Ok((named, conflict))
+    }
+
+    /// Resolves the whole primary key or UNIQUE rule, returning its columns in declared order.
+    fn conflict_target(&self, columns: &[String]) -> Result<Vec<usize>> {
+        let mut on: Vec<_> = columns
+            .iter()
+            .map(|name| self.column(name))
+            .collect::<Result<_>>()?;
+        on.sort_unstable();
+        for index in self
+            .meta
+            .indexes
+            .iter()
+            .filter(|index| rules::is_rule(index))
+        {
+            let at = index.columns.iter().map(|(name, _)| self.column(name));
+            let declared = at.collect::<Result<Vec<_>>>()?;
+            let mut sorted = declared.clone();
+            sorted.sort_unstable();
+            if sorted == on {
+                return Ok(declared);
+            }
+        }
+        Err(Error::PlanError(format!(
+            "ON CONFLICT ({}) names neither the primary key nor a UNIQUE rule of {}",
+            columns.join(", "),
+            self.name
+        )))
     }
 
     /// The cell a stored row holds for a column. A row written before the column was added has

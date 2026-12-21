@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use super::Rules;
 use crate::query::{self, Reader, equal};
+use crate::sql::ast::OnConflict;
 use crate::sql::{Expr, Plan};
 use crate::store::{Cell, Key, Read};
 use crate::types::{Error, Result, Uuid, Value};
@@ -24,10 +25,10 @@ impl Rules<'_> {
         let table = self.table;
         let assignments: &[(String, Expr)] = match plan {
             Plan::Update(plan) => &plan.assignments,
-            Plan::Insert(plan) => match &plan.on_conflict {
-                Some(conflict) => &conflict.assignments,
-                None => return Ok(()),
-            },
+            Plan::Insert(plan) if matches!(plan.on_conflict, Some(OnConflict::DoUpdate { .. })) => {
+                plan.conflict_assignments()
+            }
+            Plan::Insert(_) => return Ok(()),
             _ => &[],
         };
         if table.meta.immutable

@@ -209,7 +209,7 @@ impl Statement {
         let table = self.written_table()?;
         let expressions = match self {
             Statement::Insert(insert) => {
-                let conflict = insert.on_conflict.iter().flat_map(|on| &on.assignments);
+                let conflict = insert.conflict_assignments().iter();
                 let values = insert.values.iter().flatten();
                 values.chain(conflict.map(|(_, value)| value)).collect()
             }

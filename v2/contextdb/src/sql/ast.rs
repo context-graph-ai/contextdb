@@ -324,11 +324,23 @@ pub struct Insert {
     pub on_conflict: Option<OnConflict>,
 }
 
-/// `ON CONFLICT (columns) DO UPDATE SET column = value, ...`.
+/// What to do when an INSERT meets a primary key or UNIQUE rule already held.
 #[derive(Debug, Clone)]
-pub struct OnConflict {
-    pub columns: Vec<String>,
-    pub assignments: Vec<(String, Expr)>,
+pub enum OnConflict<C = String, E = Expr> {
+    DoNothing(Option<Vec<C>>),
+    DoUpdate {
+        columns: Vec<C>,
+        assignments: Vec<(C, E)>,
+    },
+}
+
+impl Insert {
+    pub(crate) fn conflict_assignments(&self) -> &[(String, Expr)] {
+        match &self.on_conflict {
+            Some(OnConflict::DoUpdate { assignments, .. }) => assignments,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

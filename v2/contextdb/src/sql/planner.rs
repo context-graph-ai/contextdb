@@ -19,9 +19,10 @@ pub(super) fn stands(statement: &Statement) -> Result<()> {
     match statement {
         Statement::Insert(insert) => {
             insert.values.iter().flatten().try_for_each(forms_stand)?;
-            let conflict = insert.on_conflict.iter();
-            let mut set = conflict.flat_map(|conflict| conflict.assignments.iter());
-            set.try_for_each(|(_, value)| in_a_write(value))
+            insert
+                .conflict_assignments()
+                .iter()
+                .try_for_each(|(_, value)| in_a_write(value))
         }
         Statement::Delete(_) | Statement::Update(_) => {
             let (_, written) = statement.written().expect("an UPDATE or DELETE");

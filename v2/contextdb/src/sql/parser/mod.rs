@@ -534,10 +534,15 @@ fn insert(pair: Pair<'_>) -> Result<Insert> {
     }
     let on_conflict = child(pair.clone(), Rule::on_conflict)
         .map(|conflict| {
-            Ok(OnConflict {
-                columns: idents(child(conflict.clone(), Rule::columns).expect("a list")),
-                assignments: assignments(conflict)?,
-            })
+            let columns = child(conflict.clone(), Rule::columns).map(idents);
+            if has(&conflict, Rule::do_nothing) {
+                Ok(OnConflict::DoNothing(columns))
+            } else {
+                Ok(OnConflict::DoUpdate {
+                    columns: columns.expect("DO UPDATE names columns"),
+                    assignments: assignments(conflict)?,
+                })
+            }
         })
         .transpose()?;
     let mut names = idents(pair);

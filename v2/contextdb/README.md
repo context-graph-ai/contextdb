@@ -14,7 +14,7 @@ This is the first version of contextdb 2. What it has:
   may move through, edges that may not close a cycle, rows that follow a change of another row;
 - who may see and write a row: Contexts, scope labels and principals;
 - `ALTER TABLE`, `DROP TABLE` and `DROP INDEX`;
-- `INSERT` (also `ON CONFLICT ... DO UPDATE`), `UPDATE`, `DELETE` and `SELECT`, which joins
+- `INSERT` (also `ON CONFLICT ... DO UPDATE` or `DO NOTHING`), `UPDATE`, `DELETE` and `SELECT`, which joins
   tables, groups, takes `WITH`, `UNION`, subqueries, `ROW_NUMBER()` and a pattern over a table
   of edges (`GRAPH_TABLE`);
 - vector search: the rows nearest a vector by cosine distance, each with its distance, over
@@ -182,7 +182,8 @@ ALTER TABLE table ALTER COLUMN column SET MAX_PARTITIONS m | SET SEARCH_MODE mod
 DROP TABLE [IF EXISTS] table;
 DROP INDEX [IF EXISTS] name ON table;
 INSERT INTO table (column, ...) VALUES (value, ...), (value, ...)
-  [ON CONFLICT (column, ...) DO UPDATE SET column = value, ...];
+  [ON CONFLICT (column, ...) DO UPDATE SET column = value, ...
+   | ON CONFLICT [(column, ...)] DO NOTHING];
 UPDATE table SET column = value, ... [WHERE condition];
 DELETE FROM table [WHERE condition];
 PURGE FROM table [WHERE condition], ...;
@@ -463,10 +464,13 @@ contextdb> INSERT INTO people (id, name, name) VALUES (5, 'c', 'd');
 Error: plan error: name is named twice as a column people is written in
 ```
 
-`INSERT ... ON CONFLICT (columns) DO UPDATE SET ...` takes the columns of the key or of a
-`UNIQUE` rule, and updates the row that is in the way; it is subject to every rule an `UPDATE` is
-(`IMMUTABLE` and a state machine included). `DO NOTHING`, `EXCLUDED` and `RETURNING` are not
-there.
+`INSERT ... ON CONFLICT (columns) DO UPDATE SET ...` requires the columns of the primary key
+or a `UNIQUE` rule. It updates the conflicting row under the usual `UPDATE` rules, including
+`IMMUTABLE` and any state machine. `ON CONFLICT (columns) DO NOTHING` skips a proposed row if
+it conflicts on the named key or rule. If that key is free, the usual insert rules apply.
+`ON CONFLICT DO NOTHING` skips a row on any primary-key or `UNIQUE` conflict. Skipped rows leave
+existing rows untouched, contribute zero to the affected row count, fire no insert or update
+triggers, and save no row events. `EXCLUDED` and `RETURNING` are unsupported.
 
 A refusal that depends only on the declaration (the table is not there, the table is
 `IMMUTABLE`) comes before one that depends on the rows. Each refusal is its own kind of
