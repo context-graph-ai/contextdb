@@ -448,7 +448,8 @@ impl Database {
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
         let (open, limit) = (self.opened()?, Declared::from(limit.into()));
-        open.set(MemoryLimit, limit, false).map(drop)
+        open.set_and_delete_old_events(MemoryLimit, limit, false)
+            .map(drop)
     }
 
     /// Changes the store's disk limit, the most its files may hold together: `data` and the
@@ -471,7 +472,8 @@ impl Database {
     /// was.
     pub fn set_disk_limit(&self, limit: impl Into<crate::types::DiskLimit>) -> Result<()> {
         let (open, limit) = (self.opened()?, Declared::from(limit.into()));
-        open.set(DiskLimit, limit, false).map(drop)
+        open.set_and_delete_old_events(DiskLimit, limit, false)
+            .map(drop)
     }
 
     /// Checks one committed store without changing it, returning content bytes by table.
@@ -821,7 +823,7 @@ impl<A> Database<A> {
             match (&plan, alone) {
                 (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
                     query::admin(reader, alone)?;
-                    events::bookkeep(open, statement, Some(sink), |changes, catalog| {
+                    events::commit_bookkeeping(open, statement, Some(sink), |changes, catalog| {
                         catalog.require_sink(sink)?;
                         let now = system::now_millis(&*open.clock);
                         maintenance::skip_event(changes, sink, *event, route.as_deref(), now)
@@ -830,7 +832,7 @@ impl<A> Database<A> {
                 }
                 (Plan::RegenerateStoreId, Some(statement)) => {
                     query::admin(reader, alone)?;
-                    events::bookkeep(open, statement, None, |changes, _| {
+                    events::commit_bookkeeping(open, statement, None, |changes, _| {
                         changes.put_store_id(system::new_store_id())
                     })?;
                     return Ok(QueryResult::affected(0, 0));
@@ -849,7 +851,7 @@ impl<A> Database<A> {
                 let _delivery = alone
                     .map(|statement| lock_delivery_outside_sink(open, statement))
                     .transpose()?;
-                let held = open.writing_turn_with_room(&admit)?;
+                let held = open.writing_turn_after_deleting_old_events(&admit)?;
                 let through = !matches!(plan, Plan::Insert(_));
                 let mut staged = held.stage(through, reader)?;
                 staged.alone(alone.is_some());

@@ -9,10 +9,10 @@
 //! 1. Settle the rows. If another commit got in first, the write is laid over the newest
 //!    moment and its declarations run again. Then its triggers fire.
 //! 2. Check the rows against the table rules and the plug-in.
-//! 3. Stage what the rows imply: retention stamps, vector bookkeeping, deliveries, and, for a
-//!    `PURGE`, the erasure.
-//! 4. Stage the commit's summary and events, deleting
-//!    the oldest saved events first when the disk limit needs room.
+//! 3. Stage what the rows imply: retention stamps, vector bookkeeping, and the erasure of a
+//!    `PURGE` or a `DROP TABLE`.
+//! 4. Stage the commit's summary and events, then the deletion of one batch of the oldest saved
+//!    events past the log's retention limits.
 //! 5. Write it all to `data` in one storage commit and publish the new moment. Then let go of
 //!    the turn, and only after that tell the plug-in and subscribers.
 //!
@@ -24,7 +24,8 @@
 //! ends with the pieces a commit uses: ending a part of a long write, the derived passes, and a
 //! disk limit raised for the commit that saves it.
 
-use super::disk_control::{retention_size_ceiling, sink_holds_events};
+use super::disk_control::retention_size_ceiling;
+use super::observers::Sent;
 use super::*;
 use crate::events;
 use crate::settings::{
@@ -107,7 +108,7 @@ impl Draft {
         let held = if staged.changes.is_empty() && staged.erasing != Erasure::Purge {
             open.turn()?
         } else {
-            open.writing_turn_with_room(&|| match staged.declared.is_empty() {
+            open.writing_turn_after_deleting_old_events(&|| match staged.declared.is_empty() {
                 true => Ok(()),
                 false => open.declarations_still_valid(&staged),
             })?
@@ -439,14 +440,14 @@ impl Open {
                 sink: self.deliveries.active_sink(),
                 depth: cause.depth,
             };
-            return Err(self.refuse_write(held, staged, error));
+            return Err(self.refuse_write_and_delete_old_events(held, staged, error));
         }
         let (mut staged, overtaken) = self.settle_rows(held, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind, cause);
         locked(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
             Ok(written) => Ok((staged, written)),
-            Err(error) => Err(self.refuse_write(held, staged, error)),
+            Err(error) => Err(self.refuse_write_and_delete_old_events(held, staged, error)),
         }
     }
 
@@ -473,12 +474,12 @@ impl Open {
         let rebased = self.rebase(&mut staged);
         let overtaken = match rebased.and_then(|overtaken| part(&mut staged).map(|()| overtaken)) {
             Ok(overtaken) => overtaken,
-            Err(error) => return Err(self.refuse_write(held, staged, error)),
+            Err(error) => return Err(self.refuse_write_and_delete_old_events(held, staged, error)),
         };
         let mut fired = fire(self, staged);
         match fired.result.and_then(|()| part(&mut fired.write)) {
             Ok(()) => Ok((fired.write, overtaken)),
-            Err(error) => Err(self.refuse_write(held, fired.write, error)),
+            Err(error) => Err(self.refuse_write_and_delete_old_events(held, fired.write, error)),
         }
     }
 
@@ -500,13 +501,19 @@ impl Open {
         }
         self.check(staged, overtaken.as_ref())?;
         drop(overtaken);
-        let vectors = self.stage_retention_vectors_and_erasure(staged)?;
-        let (mut event, routed, retention) = self.stage_events(staged, kind, cause)?;
+        self.stamp_declared_retention(staged)?;
+        let vectors = self.run_vector_passes(staged)?;
+        self.stage_erasure(staged)?;
+        let mut saved = self.stage_events(staged, kind, cause)?;
+        if saved.summary_saved {
+            self.stage_old_events_deletion(staged, &mut saved.retention)?;
+        }
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
-        *locked(&self.retention) = retention;
+        *locked(&self.retention) = saved.retention;
         self.adopt(commit, staged.catalog.clone(), vectors.totals);
+        let mut event = saved.event;
         event.commit = commit;
-        let wake = vectors.wake || routed;
+        let wake = vectors.wake || saved.wakes_delivery;
         Ok(Some(Written { event, wake, disk }))
     }
 
@@ -565,53 +572,59 @@ impl Open {
         run(&mut locked(&self.retention).row_events)
     }
 
-    /// Stages what the rows imply. A write that declared something stamps the retention
-    /// of what it declared, in a catalog of its own. Then the commit takes its number and the
-    /// vector passes run. A `DROP TABLE` erases the table's saved row events. A `PURGE` has
-    /// already erased its events as it selected keys. It cuts off older readers, erases the
-    /// vectors and marks the commit to publish. Returns the vector passes' totals.
-    fn stage_retention_vectors_and_erasure(
-        &self,
-        staged: &mut Staged,
-    ) -> Result<vector::Committed> {
+    /// Stamps the retention of what a declaring write declared, in a catalog of its own.
+    fn stamp_declared_retention(&self, staged: &mut Staged) -> Result<()> {
+        if staged.kind != Staging::Schema {
+            return Ok(());
+        }
         let (changes, quota) = (&mut staged.changes, &staged.quota);
         let catalog = &mut staged.catalog;
-        if staged.kind == Staging::Schema {
-            if Arc::get_mut(catalog).is_none() {
-                *catalog = Arc::new(catalog.next(quota)?);
-            }
-            let own = Arc::get_mut(catalog).expect("the transaction's own catalog");
-            let plans = staged.declared.iter().map(|declaration| &declaration.plan);
-            own.stamp_retention(plans, changes, self.now_seconds(), quota)?;
+        if Arc::get_mut(catalog).is_none() {
+            *catalog = Arc::new(catalog.next(quota)?);
         }
+        let own = Arc::get_mut(catalog).expect("the transaction's own catalog");
+        let plans = staged.declared.iter().map(|declaration| &declaration.plan);
+        own.stamp_retention(plans, changes, self.now_seconds(), quota)
+    }
+
+    /// Gives the commit its number and runs the vector passes over its rows. Returns the
+    /// passes' totals.
+    fn run_vector_passes(&self, staged: &mut Staged) -> Result<vector::Committed> {
+        let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
         changes.set_number(staged.number);
         self.passes(changes, catalog, quota, &mut staged.passes)?;
-        let vectors = staged.passes.take().expect("the passes just run");
+        Ok(staged.passes.take().expect("the passes just run"))
+    }
+
+    /// Stages what the commit erases. A `DROP TABLE` erases the table's saved row events. A
+    /// `PURGE`, which already erased its events as it selected keys, cuts off older readers,
+    /// erases the vectors of its rows and marks the commit to publish.
+    fn stage_erasure(&self, staged: &mut Staged) -> Result<()> {
+        let changes = &mut staged.changes;
         if staged.kind == Staging::Schema {
             self.row_events(|saved| events::erase_table(changes, saved))?;
         }
         if staged.erasing != Erasure::Purge {
-            return Ok(vectors);
+            return Ok(());
         }
         changes.purging = true;
         self.store.cut_off(None)?;
-        vector::erase(changes, catalog, quota)?;
-        changes.mark_publication(true)?;
-        Ok(vectors)
+        vector::erase(changes, &staged.catalog, &staged.quota)?;
+        changes.mark_publication(true)
     }
 
     /// Stages the commit's statements, selected row or purge events, schedule tick and summary.
     /// The summary is the subscriber notice, and selected routes wake delivery. Bookkeeping
-    /// saves a summary only when a route selects its rows. Every commit deletes at most
-    /// one batch of old events. Any further batches wait until it releases its memory.
+    /// saves a summary only when a route selects its rows, and names the tables it changed only
+    /// when a subscriber that receives those names is listening.
     fn stage_events(
         &self,
         staged: &mut Staged,
         kind: CommitKind<'_>,
         cause: Option<CommitCause>,
-    ) -> Result<(CommitEvent, bool, Retention)> {
+    ) -> Result<StagedEvents> {
         let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
-        let event = events::summary(changes, catalog, staged.source)?;
+        let mut event = events::summary(changes, staged.source);
         let at = system::now_millis(&*self.clock);
         let principal = kind.principal(&staged.reader);
         let commit = Commit::new(changes.commit_number(), at, principal, cause);
@@ -664,18 +677,53 @@ impl Open {
             }
         }
         retention.row_events = tables;
-        if kind == CommitKind::Bookkeeping && !routed {
-            return Ok((event, false, retention));
+        let summary_saved = kind != CommitKind::Bookkeeping || routed;
+        if summary_saved || self.subscribed_to_table_names() {
+            event.name_tables(changes, catalog)?;
         }
-        events::save_summary(changes, commit, &event)?;
-        retention.include_time(at);
+        if summary_saved {
+            events::save_summary(changes, commit, &event)?;
+            retention.include_time(at);
+        }
+        Ok(StagedEvents {
+            event,
+            wakes_delivery: routed,
+            retention,
+            summary_saved,
+        })
+    }
+
+    /// Whether a subscription that receives each commit's table names is open. One opened after
+    /// this is asked may receive the notice of a bookkeeping commit no route selected without
+    /// those names, as subscriptions are best-effort wake-ups.
+    fn subscribed_to_table_names(&self) -> bool {
+        let (subscribers, ..) = &*locked(&self.subscribers);
+        subscribers
+            .iter()
+            .any(|(sent, _)| matches!(sent, Sent::Full(_)))
+    }
+
+    /// Stages the deletion of at most one batch of the oldest saved events past the log's
+    /// retention limits, honoring the events each sink with a backlog limit is still owed. Any
+    /// further batches wait until the commit releases its memory, and are deleted after it.
+    fn stage_old_events_deletion(
+        &self,
+        staged: &mut Staged,
+        retention: &mut Retention,
+    ) -> Result<()> {
+        let (changes, catalog) = (&mut staged.changes, &staged.catalog);
+        let size = changes.changed_setting(EventRetentionSize as usize);
+        let age = changes.changed_setting(EventRetentionAge as usize);
         let keep = retention_size_ceiling(changes, size)?;
+        let holds = |name: &str| {
+            let sink = catalog.sink(name);
+            sink.is_some_and(|(_, sink)| sink.holds_events_past_retention())
+        };
         let keys = DELETE_BATCH_KEYS;
-        let holds = |name: &str| sink_holds_events(catalog, name, false);
         retention.cache(&self.quota);
-        changes.stage_old_events_deletion(keep, keys, &mut retention, None, None, &holds)?;
-        changes.more_retention |= settings_changed || staged.raise.is_some();
-        Ok((event, routed, retention))
+        changes.stage_old_events_deletion(keep, keys, retention, None, None, &holds)?;
+        changes.more_retention |= size.is_some() || age.is_some() || staged.raise.is_some();
+        Ok(())
     }
 
     /// Writes the commit to `data` with `to_store`, with the limits it changes in force around
@@ -784,8 +832,14 @@ impl Open {
         published.map(|()| disk)
     }
 
-    /// Tells the plug-in of a refused write, then releases its transaction before freeing pages.
-    fn refuse_write(&self, held: &Held<'_>, staged: Staged, error: Error) -> Refusal {
+    /// Tells the plug-in of a refused write, then releases its transaction and deletes the
+    /// oldest saved events when that makes the room the write missed.
+    fn refuse_write_and_delete_old_events(
+        &self,
+        held: &Held<'_>,
+        staged: Staged,
+        error: Error,
+    ) -> Refusal {
         self.failed(&staged.changes, staged.source, &error);
         self.delete_old_events_after_refusal(held, staged.release(), error)
     }
@@ -863,6 +917,19 @@ struct Written {
     event: CommitEvent,
     wake: bool,
     disk: Option<DiskMeasurement>,
+}
+
+/// What staging a commit's events hands on to the rest of the commit.
+struct StagedEvents {
+    /// The commit's summary, for the plug-in and subscribers.
+    event: CommitEvent,
+    /// Whether a route selected an event the commit saved, so delivery has work to wake for.
+    wakes_delivery: bool,
+    /// The cache of what the saved log holds, as the commit leaves it.
+    retention: Retention,
+    /// Whether the commit saved its summary, as every commit but an unrouted bookkeeping one
+    /// does. Only such a commit deletes a batch of old events past retention.
+    summary_saved: bool,
 }
 
 /// Refuses `declared`, a write's declarations, when `catalog`, the catalog they make together,

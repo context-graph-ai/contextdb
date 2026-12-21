@@ -233,7 +233,7 @@ pub(super) fn stage_outcome(
         if record.is_some() {
             changes.remove_pending(id)?;
         }
-        if sink.is_some_and(|sink| sink.holds_events(false)) {
+        if sink.is_some_and(|sink| sink.holds_events_past_retention()) {
             changes.released.record(id.event)?;
         }
         false

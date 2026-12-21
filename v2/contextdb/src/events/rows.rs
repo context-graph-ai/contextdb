@@ -32,10 +32,16 @@ pub(crate) fn save_rows(
             table.ops.may_include(op) && row_routes(catalog, table.id, Some(op)).next().is_some()
         })
     };
-    let mut routed = Vec::new();
+    let (mut routed, mut access_kept) = (Vec::new(), Vec::new());
     for table in changes.changed_tables().filter(listens) {
         held.room(&mut routed, usize::MAX)?;
         routed.push(table.id);
+        // When no INSERT wrote the table, each of its updated rows is the row its key held.
+        let fixed = catalog.by_id(table.id).is_some_and(access_fixed);
+        if fixed && !table.written_by.may_include(Insert) {
+            held.room(&mut access_kept, usize::MAX)?;
+            access_kept.push(table.id);
+        }
     }
     if routed.is_empty() {
         return Ok(false);
@@ -105,9 +111,11 @@ pub(crate) fn save_rows(
             })
         })?;
         row.access = access(&values);
-        // Compare with the first view even if the transaction updated this key several times.
+        // Compare with the first view even if the transaction updated this key several times,
+        // unless the row's table keeps every row's access as it was in this write.
         let (old, before);
-        if op == Update && values.iter().any(Option::is_some) {
+        let kept = access_kept.binary_search(&id).is_ok();
+        if op == Update && values.iter().any(Option::is_some) && !kept {
             old = first
                 .row(id, &key, &mut read)?
                 .ok_or_else(|| first.damaged("an updated row was not present"))?;
@@ -202,6 +210,19 @@ fn access_values<T>(
         label.map(&mut read).transpose()?,
         grant.map(read).transpose()?,
     ])
+}
+
+/// Whether no statement can change the access columns of a row of `table` or move a row to
+/// another key: the table is IMMUTABLE, or it declares IMMUTABLE every access column and every
+/// column of its key. In a write no INSERT took part in, each updated row of such a table is the
+/// row its key held when the write began, with the access it had then.
+fn access_fixed(table: &Table) -> bool {
+    let rules = &table.rules;
+    let fixed = |at: &usize| rules.immutable_columns.contains(at);
+    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
+    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
+    let access = [rules.context_column, label, grant];
+    table.meta.immutable || (access.iter().flatten().all(fixed) && table.key.iter().all(fixed))
 }
 
 /// Builds the event header from the row's context, scope label and grant, borrowing the label.

@@ -46,6 +46,7 @@
 use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
+use crate::types::SinkDecl;
 use std::num::NonZeroU64;
 
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
@@ -62,12 +63,6 @@ pub(super) fn retention_size_ceiling(read: &impl Read, size: Option<Declared>) -
     Ok(size.map_or(Ceiling::Unlimited, Ceiling::Bytes))
 }
 
-pub(super) fn sink_holds_events(catalog: &Catalog, name: &str, for_room: bool) -> bool {
-    catalog
-        .sink(name)
-        .is_some_and(|(_, sink)| sink.holds_events(for_room))
-}
-
 /// What deleting old events for a write's room found: the disk usage when the write must wait
 /// for room, and whether any event was deleted.
 struct DeletedForRoom {
@@ -82,16 +77,16 @@ enum RoomStep {
 }
 
 impl Open {
-    /// Takes the writer's turn for a host write. Each time it gets the turn it runs `check`, and
-    /// then, before handing the turn over, deletes the oldest saved events, in commits of their
-    /// own, while the disk is short of room or events are past retention. If `check`
-    /// fails, its error is returned and nothing is deleted. If there is still no room and the
-    /// engine runs maintenance, the writer gives up the turn, wakes maintenance and waits for it
-    /// to finish a cycle, then takes the turn and looks again; the declarations can change in
-    /// between, which is why `check` runs again. A write inside a sink callback or under
-    /// caller-run maintenance is refused immediately when room is still short. A waiting writer
-    /// is refused after a cycle that freed nothing.
-    pub(crate) fn writing_turn_with_room(
+    /// Takes the writer's turn for a host write, after deleting old events. Each time it gets the
+    /// turn it runs `check`, and then, before handing the turn over, deletes the oldest saved
+    /// events, in commits of their own, while the disk is short of room or events are past
+    /// retention. If `check` fails, its error is returned and nothing is deleted. If there is
+    /// still no room and the engine runs maintenance, the writer gives up the turn, wakes
+    /// maintenance and waits for it to finish a cycle, then takes the turn and looks again; the
+    /// declarations can change in between, which is why `check` runs again. A write inside a
+    /// sink callback or under caller-run maintenance is refused immediately when room is still
+    /// short. A waiting writer is refused after a cycle that freed nothing.
+    pub(crate) fn writing_turn_after_deleting_old_events(
         &self,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<turn::Held<'_>> {
@@ -263,36 +258,70 @@ impl Open {
     ) -> Result<u64> {
         let retained = self.newest()?.0.saved_event_bytes()?;
         let keep = Ceiling::Bytes(retained.saturating_sub(bytes));
-        if !self.delete_oldest_batch(held, keep, None, None, true, scan)? {
+        if !self.delete_oldest_batch_for_room(held, keep, scan)? {
             return Ok(0);
         }
         Ok(retained - self.newest()?.0.saved_event_bytes()?)
     }
 
-    /// Deletes the oldest saved events until the events kept take `keep` bytes and are
-    /// within the age limit, or a batch fills. The deletion is a commit of its own, synced
-    /// so that the next write can reuse the pages it freed. When `last` is given, no event
-    /// of a later commit is deleted. Answers false when there was nothing to delete.
-    ///
-    /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
-    /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
-    /// memory restarts from the oldest mark with half as many keys, down to one.
-    fn delete_oldest_batch(
+    /// Deletes one batch of the oldest saved events to make room for a write at the disk limit,
+    /// as `commit_oldest_events_batch` does, reading at most `DELETE_ROOM_KEYS` events. Only a
+    /// sink that refuses writes past its backlog limit keeps the events it is owed. Answers
+    /// false when there was nothing to delete.
+    fn delete_oldest_batch_for_room(
+        &self,
+        _held: &turn::Held<'_>,
+        keep: Ceiling,
+        scan: &mut Retention,
+    ) -> Result<bool> {
+        let holds = SinkDecl::holds_events_for_room;
+        let deleted =
+            self.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)?;
+        if deleted {
+            // Deleting for room can remove events that ordinary retention keeps for a sink, so
+            // what the retention cache knows of them no longer holds.
+            *locked(&self.retention) = Retention::default();
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes one batch of the oldest saved events past the log's retention limits, as
+    /// `commit_oldest_events_batch` does, reading at most `DELETE_BATCH_KEYS` events. Every sink
+    /// with a backlog limit keeps the events it is owed. Answers false when there was nothing to
+    /// delete.
+    fn delete_oldest_retention_batch(
         &self,
         _held: &turn::Held<'_>,
         keep: Ceiling,
         last: Option<TxId>,
         saved_before: Option<i64>,
-        for_room: bool,
+        scan: &mut Retention,
+    ) -> Result<bool> {
+        let holds = SinkDecl::holds_events_past_retention;
+        self.commit_oldest_events_batch(keep, last, saved_before, DELETE_BATCH_KEYS, holds, scan)
+    }
+
+    /// Deletes the oldest saved events until the events kept take `keep` bytes and are
+    /// within the age limit, or a batch of `keys` fills. A sink whose declaration `holds` says
+    /// so keeps the events it is still owed. The deletion is a commit of its own, synced so that
+    /// the next write can reuse the pages it freed. When `last` is given, no event of a later
+    /// commit is deleted. Answers false when there was nothing to delete. Only the two callers
+    /// above call it, each under the writer's turn.
+    ///
+    /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
+    /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
+    /// memory restarts from the oldest mark with half as many keys, down to one.
+    fn commit_oldest_events_batch(
+        &self,
+        keep: Ceiling,
+        last: Option<TxId>,
+        saved_before: Option<i64>,
+        mut keys: u64,
+        sink_holds: fn(&SinkDecl) -> bool,
         scan: &mut Retention,
     ) -> Result<bool> {
         let (view, catalog) = self.newest()?;
-        let mut keys = if for_room {
-            DELETE_ROOM_KEYS
-        } else {
-            DELETE_BATCH_KEYS
-        };
-        let holds = |name: &str| sink_holds_events(&catalog, name, for_room);
+        let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
         loop {
             let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
             scan.cache(&self.quota);
@@ -313,10 +342,6 @@ impl Open {
                 }
                 done => {
                     self.adopt(done?, catalog, Default::default());
-                    if for_room {
-                        // Disk cleanup can remove events pinned under ordinary retention.
-                        *locked(&self.retention) = Retention::default();
-                    }
                     return Ok(true);
                 }
             }
@@ -361,7 +386,7 @@ impl Open {
         if saved_before.is_some() && last.is_none() {
             scan.earliest = Earliest::Empty;
         }
-        while self.delete_oldest_batch(held, keep, last, saved_before, false, &mut scan)?
+        while self.delete_oldest_retention_batch(held, keep, last, saved_before, &mut scan)?
             && scan.more()
         {}
         *locked(&self.retention) = scan;

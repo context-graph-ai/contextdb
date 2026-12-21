@@ -293,7 +293,7 @@ impl Open {
                 } else {
                     staged.quota.lease(0, "query")?
                 };
-                let result = match self.set(at, n, true)? {
+                let result = match self.set_and_delete_old_events(at, n, true)? {
                     // The row of the limit committed, from the folder as it committed.
                     Some(measured) => {
                         let fields = query::MEMORY_FIELDS.map(str::to_owned).to_vec();
@@ -473,9 +473,10 @@ impl Open {
     }
 
     /// Every setter validates, stages and commits its row; a value takes effect once committed.
-    /// A disk limit that `answers` gives the bytes of the folder and free on its disk as the
-    /// commit left them.
-    pub(crate) fn set(
+    /// The saved events past the log's limits are deleted too: before the commit, or for a
+    /// raised disk limit, which may be what gives a full store room, after it. A disk limit that
+    /// `answers` gives the bytes of the folder and free on its disk as the commit left them.
+    pub(crate) fn set_and_delete_old_events(
         &self,
         at: Setting,
         n: Declared,

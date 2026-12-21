@@ -827,10 +827,19 @@ pub struct SinkDecl {
 }
 
 impl SinkDecl {
+    /// Whether the sink keeps the events it is still owed once the log is past its retention
+    /// limits: any sink that declares a backlog limit does.
     #[must_use]
-    pub(crate) fn holds_events(&self, for_room: bool) -> bool {
+    pub(crate) fn holds_events_past_retention(&self) -> bool {
         self.max_waiting_bytes.is_some()
-            && (!for_room || self.overflow_policy == SinkOverflowPolicy::RefuseWrites)
+    }
+
+    /// Whether the sink keeps the events it is still owed when a write at the disk limit needs
+    /// room: only a sink with a backlog limit that refuses writes past it does.
+    #[must_use]
+    pub(crate) fn holds_events_for_room(&self) -> bool {
+        self.holds_events_past_retention()
+            && self.overflow_policy == SinkOverflowPolicy::RefuseWrites
     }
 }
 

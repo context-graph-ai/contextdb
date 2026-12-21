@@ -121,7 +121,7 @@ pub(super) fn seek_declared(
     asked: Option<&Weak<Owned<Named>>>,
     to: Option<EventId>,
 ) -> Result<()> {
-    bookkeep(open, "seek_sink", Some(sink), |changes, catalog| {
+    commit_bookkeeping(open, "seek_sink", Some(sink), |changes, catalog| {
         let current = catalog.sink(sink).map(|(entry, _)| Arc::as_ptr(entry));
         if current.is_none() || asked.map(Weak::as_ptr) != current {
             return Err(Error::SinkNotDeclared {
@@ -143,8 +143,10 @@ pub(super) fn seek_declared(
     })
 }
 
-/// Stages administrative bookkeeping while delivery and the writing turn are held.
-pub(super) fn bookkeep(
+/// Stages administrative bookkeeping with `stage` and commits it, while delivery and the
+/// writer's turn are held. A statement refused for room as it stages a part deletes the oldest
+/// saved events that make the room it missed, as any refused write does.
+pub(super) fn commit_bookkeeping(
     open: &super::Open,
     statement: &str,
     moved: Option<&str>,
