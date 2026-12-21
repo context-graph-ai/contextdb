@@ -13,7 +13,7 @@ use super::{Open, Staged};
 use crate::events::triggers_on;
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
-use crate::schema::{Catalog, Table};
+use crate::schema::{Catalog, Function, Table};
 use crate::settings::{CascadeDepthLimit, Setting};
 use crate::sql::ast::NamedDeclaration;
 use crate::sql::{Effect, Plan};
@@ -83,7 +83,7 @@ impl Triggers {
     pub(crate) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
         match declared {
             NamedDeclaration::Trigger(trigger) if trigger.trigger_type == TriggerType::Callback => {
-                self.trigger_callback(&trigger.name).map(drop)
+                self.trigger_callback(&trigger.name).map(|_| ())
             }
             NamedDeclaration::Schedule(ScheduleDecl {
                 name,
@@ -116,11 +116,11 @@ impl Triggers {
         on.filter(|on| on.0 != here).map(|on| (on.1, on.2))
     }
 
-    pub(crate) fn trigger_callback(&self, name: &str) -> Result<Arc<TriggerCode>> {
+    fn trigger_callback(&self, name: &str) -> Result<&TriggerCode> {
         self.code
             .triggers
             .get(name)
-            .cloned()
+            .map(Arc::as_ref)
             .ok_or_else(|| Error::CallbackMissing {
                 declaration: name.into(),
                 code: name.into(),
@@ -232,14 +232,14 @@ impl Drop for Firing<'_> {
 }
 
 /// One trigger firing queued for one row.
-struct Fired {
+struct Fired<'c> {
     trigger_name: String,
     parent_depth: u32,
-    run: FiredRun,
+    run: FiredRun<'c>,
 }
 
 /// What one trigger runs for one row.
-enum FiredRun {
+enum FiredRun<'c> {
     /// The program's code, handed the row.
     Code {
         table: String,
@@ -248,16 +248,19 @@ enum FiredRun {
     },
     /// A function, with the values of the row it reads, each under `table.column`.
     Function {
-        function: String,
+        function: &'c Function,
+        name: &'c str,
         params: HashMap<String, Value>,
     },
 }
 
-struct Dispatch {
+struct Dispatch<'c> {
+    catalog: &'c Catalog,
+    table: Option<&'c Table>,
     /// The initial rows' firings, fired before any a callback's writes give (`pending`).
-    initial: VecDeque<(Fired, Lease)>,
-    pending: VecDeque<(Fired, Lease)>,
-    seen: BTreeSet<(String, TableId, Key)>,
+    initial: VecDeque<(Fired<'c>, Lease)>,
+    pending: VecDeque<(Fired<'c>, Lease)>,
+    seen: BTreeSet<(&'c str, TableId, Key)>,
     held: Lease,
     /// The row operation the rows of a set written through fire, each read from its note.
     through: Option<RowOperation>,
@@ -309,8 +312,12 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
     let through = changes
         .operation
         .filter(|&op| changes.streaming() && fires(op));
+    // Row writes cannot change declarations, so dispatch borrows one fixed catalog.
+    let catalog = Arc::clone(&staged.catalog);
     with_bound(open, staged, |save| {
         let mut dispatch = Dispatch {
+            catalog: &catalog,
+            table: None,
             initial: VecDeque::new(),
             pending: VecDeque::new(),
             seen: BTreeSet::new(),
@@ -360,9 +367,13 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                         values,
                     },
                 )?,
-                FiredRun::Function { function, params } => {
+                FiredRun::Function {
+                    function,
+                    name,
+                    params,
+                } => {
                     set_firing(open, Some(trigger_name.clone()), false);
-                    run_function(save, trigger_name, function, &params)?;
+                    run_function(save, trigger_name, function, name, &params)?;
                 }
             }
             (open.cancels(0) == begun)
@@ -396,20 +407,19 @@ fn run_code(open: &Open, save: &InSave<'_>, context: TriggerContext) -> Result<(
 fn run_function(
     save: &InSave<'_>,
     trigger_name: String,
-    function: String,
+    function: &Function,
+    name: &str,
     params: &HashMap<String, Value>,
 ) -> Result<()> {
-    let catalog = Arc::clone(&save.staged.borrow().catalog);
-    let found = catalog.function_entry(&function, &save.staged.borrow().changes)?;
-    let text = &found.declared.text;
+    let text = &function.declared.text;
     let parsing = crate::sql::charge(text, &save.staged.borrow().quota)?;
-    let ran = save.run_planned(&found.plan, (text, parsing, None), params);
+    let ran = save.run_planned(&function.plan, (text, parsing, None), params);
     ran.map(drop)
         .map_err(|error| match error.is_engine_error() {
             true => error,
             false => Error::TriggerFunctionFailed {
                 trigger_name,
-                function_name: function,
+                function_name: name.to_owned(),
                 error: Box::new(error),
             },
         })
@@ -418,13 +428,14 @@ fn run_function(
 /// What one trigger runs for a row of `table`. The memory for the trigger's names and the row's
 /// values is charged first, and only then are they copied; the lease is returned with them. A
 /// function gets only the columns it reads.
-fn fired(
-    trigger: &crate::types::TriggerDecl,
+fn fired<'c>(
+    catalog: &'c Catalog,
+    trigger: &'c crate::types::TriggerDecl,
     table: &Table,
     row: (StagedValues<'_>, &dyn Read),
     staged: &Staged,
     parent_depth: u32,
-) -> Result<(Fired, Lease)> {
+) -> Result<(Fired<'c>, Lease)> {
     let mut held = staged.quota.lease(
         (trigger.name.len() + trigger.table.len()) as u64,
         "trigger row context",
@@ -436,14 +447,16 @@ fn fired(
         }
         if let Some(value) = values.get(at) {
             held.grow(heap_bytes(value))?;
+            return Ok(Some(value.clone()));
         }
-        Ok(values.get(at).cloned())
+        Ok(None)
     };
     let run = match &trigger.trigger_type {
         TriggerType::Function { name } => {
-            let function = staged.catalog.function_entry(name, &staged.changes)?;
+            let function = catalog.function_entry(name, &staged.changes)?;
             FiredRun::Function {
-                function: name.clone(),
+                function,
+                name,
                 params: function.reads.bind(table, &mut held, read)?,
             }
         }
@@ -510,7 +523,7 @@ pub(crate) fn with_bound(
     }
 }
 
-impl Dispatch {
+impl<'c> Dispatch<'c> {
     /// Queues the triggers `rows` fire; a row read from its note fires once and is not remembered.
     /// A DELETE may remove a row that this transaction never changed in memory. In that case,
     /// we read the row's last committed values from storage so its triggers get the removed row.
@@ -529,13 +542,18 @@ impl Dispatch {
                 }
                 TriggerRow::DeletedFromBase => RowOperation::Delete,
             };
-            let Some(table) = staged.catalog.by_id(table_id) else {
-                continue;
-            };
-            let mut triggers = triggers_on(&staged.catalog, table_id, operation).peekable();
+            let mut triggers = triggers_on(self.catalog, table_id, operation).peekable();
             if triggers.peek().is_none() {
                 continue;
             }
+            let Some(table) = self
+                .table
+                .filter(|table| table.id == table_id)
+                .or_else(|| self.catalog.by_id(table_id))
+            else {
+                continue;
+            };
+            self.table = Some(table);
             // This key's triggers already ran when the statement wrote it straight to storage.
             // Skip it so they don't run twice. For a delete, that means the row existed before
             // the statement and is gone now.
@@ -567,13 +585,13 @@ impl Dispatch {
                     self.held.grow(bytes)?;
                     if !self
                         .seen
-                        .insert((trigger.name.clone(), table_id, key.clone()))
+                        .insert((trigger.name.as_str(), table_id, key.clone()))
                     {
                         self.held.shrink(bytes);
                         continue;
                     }
                 }
-                let fired = fired(trigger, table, row, staged, parent_depth)?;
+                let fired = fired(self.catalog, trigger, table, row, staged, parent_depth)?;
                 let queue = match parent_depth {
                     0 => &mut self.initial,
                     _ => &mut self.pending,
@@ -591,7 +609,8 @@ impl Dispatch {
             return Ok(());
         };
         let (changes, quota) = (&staged.changes, &staged.quota);
-        let fires = |id| triggers_on(&staged.catalog, id, operation).next().is_some();
+        let catalog = self.catalog;
+        let fires = |id| triggers_on(catalog, id, operation).next().is_some();
         let mut cover = quota.peak_lease("trigger row")?;
         while self.initial.is_empty() && !after.is_empty() {
             let view = changes.committed();

@@ -9,9 +9,9 @@ use crate::settings::{Declared, Setting};
 ///
 /// Under the writer's turn it checks that the delivery is still owed by the same sink and
 /// function, checks its reaction depth, checks that the Rust code the function needs is here,
-/// and binds its values. Only then are old events deleted for room, without waiting, and the
-/// check of the delivery is made again, since that can delete the event. A delivery no longer
-/// owed is chosen afresh from the sink's saved position.
+/// and binds its values. Only then does it delete old events for room without waiting. It
+/// rechecks the delivery if cleanup changed the commit or the commit number is at its maximum.
+/// If the delivery is no longer owed, it selects another from the sink's saved position.
 pub(super) fn run_sql_delivery(
     open: &Open,
     (runner, function): (&Runner, &Function),
@@ -29,6 +29,8 @@ pub(super) fn run_sql_delivery(
         return pass.reselect(open);
     }
     let (view, catalog) = open.newest()?;
+    let commit = view.commit();
+    let reader = Reader::admin();
     let delivery = selected.details();
     let limit = view
         .effective(Setting::CascadeDepthLimit)?
@@ -39,7 +41,7 @@ pub(super) fn run_sql_delivery(
             Settle(DeliveryOutcome::CascadeLimit)
         }
         Run(cause) => {
-            open.admit_statement(&function.plan, &Reader::admin(), None)?;
+            open.admit_statement(&function.plan, &reader, None)?;
             let event = cause.event_id;
             match bind((&view, &catalog), &function.reads, event, &mut held) {
                 Ok(Some(params)) => Run((cause, params)),
@@ -63,11 +65,15 @@ pub(super) fn run_sql_delivery(
         }
     };
     let turn = turn.delete_old_events_without_waiting()?;
-    if unavailable(open, runner, &selected, None)?.is_some() {
+    // Deleting events always commits, so an unchanged commit means none were deleted.
+    // At the maximum commit number a change cannot be distinguished this way.
+    if (commit.0 == u64::MAX || open.newest()?.0.commit() != commit)
+        && unavailable(open, runner, &selected, None)?.is_some()
+    {
         drop(turn);
         return pass.reselect(open);
     }
-    let mut stage = turn.stage(true, &Reader::admin())?;
+    let mut stage = turn.stage(true, &reader)?;
     let text = function.declared.text.as_str();
     let ran = crate::sql::charge(text, &stage.quota).and_then(|parsing| {
         open.observed(text, || {
@@ -170,7 +176,10 @@ fn bind(
             })?;
         let wanted = |name: &str| columns.iter().any(|column| column == name);
         let (mut values, mut omitted_columns) = record.row_values(view, held, wanted)?;
-        omitted_columns.sort_unstable();
+        let complete = values.len() == columns.len();
+        if !complete {
+            omitted_columns.sort_unstable();
+        }
         let needs_live_value = |at: usize, name: &str| {
             omitted_columns
                 .binary_search_by(|column| column.as_str().cmp(name))
@@ -183,14 +192,16 @@ fn bind(
         };
         let kind = record.event_type();
         let mut need_row = false;
-        for name in columns.iter().filter(|name| !values.contains_key(*name)) {
-            let live = needs_live_value(table.column(name)?, name);
-            if kind == EventType::RowPurge && !live {
-                return Err(Error::PlanError(format!(
-                    "saved event does not supply column '{source}.{name}'"
-                )));
+        if !complete {
+            for name in columns.iter().filter(|name| !values.contains_key(*name)) {
+                let live = needs_live_value(table.column(name)?, name);
+                if kind == EventType::RowPurge && !live {
+                    return Err(Error::PlanError(format!(
+                        "saved event does not supply column '{source}.{name}'"
+                    )));
+                }
+                need_row |= live;
             }
-            need_row |= live;
         }
         let mut cover = held.peak_lease();
         let mut row = None;
