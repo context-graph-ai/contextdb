@@ -190,14 +190,14 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
         kept
     };
     let place = size_of::<crate::query::Subquery>() as u64;
-    let value = kept(3) - kept(2);
+    // Each integer subquery reserves four value slots and has no heap payload.
+    let value = 4 * size_of::<Value>() as u64;
+    assert_eq!(kept(2), kept(1) + value);
     assert_eq!(
         kept(400),
         400 * value + 512 * place,
         "each value and its place once"
     );
-    // A direct statement gives back its binding's memory before its subqueries run, so `LIMIT 1`
-    // needs only what `LIMIT 0` needs plus the 400 subquery values themselves.
     // The rows a reader of `limit` bytes answers, `None` when it is refused for memory; any
     // other error fails the test.
     let answers = |sql: &str, limit: u64| {
@@ -210,7 +210,10 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
             Err(other) => panic!("{sql} under {limit} bytes: {other:?}"),
         }
     };
-    let none = format!("{} LIMIT 0", condition(400));
+    // The empty subqueries make binding and evaluation both peak when the list grows from 512
+    // to 1024 places. Only evaluation holds the 400 integer results at that point.
+    let direct = condition(400) + &" AND (SELECT 1 LIMIT 0) IS NULL".repeat(513 - 400);
+    let none = format!("{direct} LIMIT 0");
     let (mut refused, mut enough) = (0, 64 << 20);
     assert_eq!(answers(&none, enough), Some(0), "a roomy reader answers");
     while enough - refused > 1 {
@@ -221,10 +224,11 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
             &mut refused
         } = mid;
     }
-    let one = format!("{} LIMIT 1", condition(400));
+    let one = format!("{direct} LIMIT 1");
     assert_eq!(
         answers(&one, enough + 400 * value),
         Some(1),
         "one row in the room of the values"
     );
+    assert_eq!(answers(&one, enough + 400 * value - 1), None);
 }
