@@ -496,6 +496,7 @@ impl Open {
                 false => None,
             }
         };
+        self.check_sink_cascade_depth(self.deliveries.cause_here())?;
         // A raise, which may be what gives a full store room, drains a backlog once saved; any
         // other setting, a lower disk limit too, drains it before it commits.
         let raise = (at == DiskLimit)

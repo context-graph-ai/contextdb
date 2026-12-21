@@ -511,6 +511,14 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
                     run(&tx, sql);
                     check_refusal(tx.commit().unwrap_err());
                     assert_eq!(saved_events(&writer), saved, "the transaction deleted nothing");
+
+                    check_refusal(refusal(&writer, "SET CASCADE_DEPTH_LIMIT 4"));
+                    assert_eq!(saved_events(&writer), saved, "SET deleted nothing");
+                    check_refusal(writer.set_memory_limit(64 * 1024 * 1024u64).unwrap_err());
+                    assert_eq!(saved_events(&writer), saved, "set_memory_limit deleted nothing");
+                    let limit = writer.disk_limit().unwrap();
+                    check_refusal(writer.set_disk_limit(limit).unwrap_err());
+                    assert_eq!(saved_events(&writer), saved, "set_disk_limit deleted nothing");
                     if full {
                         // A duplicate insert on another thread still makes room.
                         let refused = std::thread::scope(|scope| {
