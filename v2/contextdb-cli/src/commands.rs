@@ -80,13 +80,13 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
             );
             return Ok(false);
         }
-        Command::Diagnose { path } => {
+        Command::Doctor { path } => {
             let read = reader(path)?;
             let answer = output.result(&read.execute("SHOW CONTENT_SIZE", &HashMap::new())?);
             let (path, format) = (path.display(), read.store_format()?);
             output.notice(
-                "diagnose",
-                &format!("{path} reads cleanly ({format}); nothing to correct"),
+                "doctor",
+                &format!("doctor: {path} reads cleanly ({format}); nothing to correct"),
             );
             answer
         }

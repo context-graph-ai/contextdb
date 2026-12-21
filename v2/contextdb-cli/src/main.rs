@@ -103,7 +103,7 @@ enum Command {
         command: Inspect,
     },
     /// Check every stored record without changing data.
-    Diagnose { path: PathBuf },
+    Doctor { path: PathBuf },
     /// Recreate an existing store, destroying its data.
     Reset {
         path: PathBuf,

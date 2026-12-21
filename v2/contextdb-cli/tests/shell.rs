@@ -272,7 +272,7 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
     assert_eq!(listing(&dir), ["broken"], "a refused read creates nothing");
     let key = r#"inspect key store --table notes --key-json {"column":"id","value":{"Int64":1}}"#;
     for (args, code) in [
-        ("diagnose store", 1),
+        ("doctor store", 1),
         ("snapshot export store copy", 1),
         (key, 1),
         ("purge store --table notes --force", 1),
@@ -485,7 +485,7 @@ fn write_creates_a_missing_store() {
     let shown = "SHOW READ_CACHE_SHARE;";
     let [share0, share50] = [0, 50].map(|n| format!("store --json --read-cache-share {n}"));
     for (args, input, fragment, code) in [
-        ("diagnose store", "", "notes", 0),
+        ("doctor store", "", "notes", 0),
         (inspect, "", "\"body\":\"first\"", 0),
         ("snapshot export store copy", "", "snapshot", 0),
         ("copy --json", SELECT_NOTES, "\"body\":\"second\"", 0),
@@ -1860,8 +1860,14 @@ INSERT INTO notes (id, tag) VALUES (1, 'a'), (2, 'b');
     let count = counted.last().expect("the count is printed");
     assert_eq!(count.last().unwrap(), &["2"], "{}", asked.stdout);
 
-    // The command is listed in the help.
     let help = run_read(&dir, &store, ".help\n");
+    let trigger_syntax = "CREATE TRIGGER <name> AFTER INSERT|UPDATE|DELETE [OR ...] \
+                          ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();";
+    assert!(
+        help.stdout.lines().any(|line| line == trigger_syntax),
+        "{}",
+        help.stdout
+    );
     assert!(
         help.stdout.lines().any(|line| line.starts_with(".explain")),
         "{}",
@@ -1923,13 +1929,13 @@ fn files(store: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 #[test]
-fn diagnose_changes_nothing_and_a_reset_is_advised_only_for_a_damaged_store() {
-    let dir = folder("diagnose-and-damage");
+fn doctor_changes_nothing_and_a_reset_is_advised_only_for_a_damaged_store() {
+    let dir = folder("doctor-and-damage");
     let store = notes_store(&dir, "store", 300);
     let kept = files(&store);
     let key = r#"{"column":"id","value":{"Int64":1}}"#;
     let healthy = [
-        vec!["diagnose", "store"],
+        vec!["doctor", "store"],
         vec![
             "inspect",
             "key",
@@ -1949,15 +1955,18 @@ fn diagnose_changes_nothing_and_a_reset_is_advised_only_for_a_damaged_store() {
             "{args:?} told a healthy store to reset: {said}"
         );
     }
-    assert!(files(&store) == kept, "diagnose and reads change no byte");
+    assert!(
+        files(&store) == kept,
+        "doctor and reads leave the store unchanged"
+    );
 
-    // One byte of one stored row is damaged: the problem is named, with the way on.
+    // Damage one stored row and check the recovery instructions.
     let mut data = std::fs::read(store.join("data")).unwrap();
     let row = data.windows(7).position(|w| w == b"row 150").unwrap();
     data[row] ^= 0xFF;
     std::fs::write(store.join("data"), &data).unwrap();
     let kept = files(&store);
-    for args in [vec!["diagnose", arg(&store)], vec![arg(&store)]] {
+    for args in [vec!["doctor", arg(&store)], vec![arg(&store)]] {
         let run = shell(&dir, &args, SELECT_NOTES);
         let said = run.stderr;
         assert_eq!(run.code, Some(1), "{args:?}: {said}");
@@ -1965,10 +1974,10 @@ fn diagnose_changes_nothing_and_a_reset_is_advised_only_for_a_damaged_store() {
             said.contains("corrupt") && !said.contains("reads cleanly"),
             "{said}"
         );
-        let diagnose = said.find("contextdb diagnose");
+        let doctor = said.find("contextdb doctor");
         assert!(
-            diagnose.is_some() && diagnose < said.find("contextdb reset"),
-            "damage names diagnose, then reset: {said}"
+            doctor.is_some() && doctor < said.find("contextdb reset"),
+            "expected doctor before reset in the recovery instructions: {said}"
         );
     }
     assert!(
@@ -1977,11 +1986,10 @@ fn diagnose_changes_nothing_and_a_reset_is_advised_only_for_a_damaged_store() {
     );
 }
 
-/// Damaged vector data is reported as damaged by diagnose, which changes no byte; a memory
-/// refusal is told as neither clean nor corrupt.
+/// Doctor reports damaged vector data without changing the store and reports a memory refusal separately.
 #[test]
-fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
-    let (dir, store) = folder_with_store("diagnose-vectors");
+fn doctor_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
+    let (dir, store) = folder_with_store("doctor-vectors");
     let rows: Vec<String> = (0..40)
         .map(|n| {
             let v: Vec<String> = (0..8).map(|i| format!("{}.5", 1000 + n * 8 + i)).collect();
@@ -1995,7 +2003,7 @@ fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
         format!("{make}INSERT INTO t (id, v) VALUES {};\n", rows.join(", ")),
     )
     .ok();
-    let clean = shell(&dir, &["diagnose", arg(&store)], "");
+    let clean = shell(&dir, &["doctor", arg(&store)], "");
     assert_eq!(
         clean.code,
         Some(0),
@@ -2004,11 +2012,7 @@ fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
     );
     // A memory refusal is neither clean nor corrupt.
     let ready = opening::reader_ready_limit(&store, 0).to_string();
-    let tight = shell(
-        &dir,
-        &["diagnose", arg(&store), "--read-memory", &ready],
-        "",
-    );
+    let tight = shell(&dir, &["doctor", arg(&store), "--read-memory", &ready], "");
     let said = tight.stderr;
     assert_ne!(tight.code, Some(0), "{said}");
     assert!(
@@ -2030,7 +2034,7 @@ fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
     data[at] ^= 0xFF;
     std::fs::write(store.join("data"), &data).unwrap();
     let kept = files(&store);
-    let run = shell(&dir, &["diagnose", arg(&store)], "");
+    let run = shell(&dir, &["doctor", arg(&store)], "");
     let said = run.stderr;
     assert_ne!(
         run.code,
@@ -2043,15 +2047,14 @@ fn diagnose_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
     );
     assert!(
         files(&store) == kept,
-        "diagnose of damaged vector data changes no byte"
+        "doctor leaves damaged vector data unchanged"
     );
 }
 
-/// Diagnose of a sound store says it reads cleanly and names the store's format: the number
-/// and the release that marked it, as a reader of the store is told them.
+/// Doctor reports a clean read and identifies the store format and the release that wrote it.
 #[test]
-fn diagnose_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
-    let dir = folder("diagnose-format");
+fn doctor_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
+    let dir = folder("doctor-format");
     let store = notes_store(&dir, "store", 3);
     let read = contextdb::ReadSession::open(&store, Default::default()).unwrap();
     let format = read.store_format().unwrap();
@@ -2061,12 +2064,19 @@ fn diagnose_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
         format.number == 1 && !format.release.is_empty(),
         "{made}: {format:?}"
     );
-    let run = shell(&dir, &["diagnose", arg(&store)], "");
+    let run = shell(&dir, &["doctor", arg(&store)], "").ok();
     let said = run.stderr;
+    assert!(
+        said.contains("doctor:"),
+        "expected the doctor label: {said}"
+    );
+    let json = shell(&dir, &["doctor", arg(&store), "--json"], "").ok();
+    let notices = documents(&json.stderr);
     assert_eq!(
-        run.code,
-        Some(0),
-        "a sound store is diagnosed clean: {said}"
+        notices[0]["notice"]["detail"]["kind"].as_str(),
+        Some("doctor"),
+        "{}",
+        json.stderr
     );
     let named = [
         arg(&store),
@@ -2075,7 +2085,7 @@ fn diagnose_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
         &format!("contextdb {}", format.release),
     ];
     for part in named {
-        assert!(said.contains(part), "diagnose names {part:?}: {said}");
+        assert!(said.contains(part), "doctor names {part:?}: {said}");
     }
 }
 
@@ -2086,7 +2096,7 @@ fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_pri
     for (command, listed) in [
         (vec!["purge"], vec![path, "--table", force]),
         (vec!["reset"], vec![path, force]),
-        (vec!["diagnose"], vec![path]),
+        (vec!["doctor"], vec![path]),
         (vec!["snapshot", "export"], vec![path, "<ARTIFACT>"]),
         (
             vec!["inspect", "key"],
@@ -2116,7 +2126,7 @@ fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_pri
         "purge",
         "snapshot",
         "inspect",
-        "diagnose",
+        "doctor",
         "reset",
         "--write",
         "--read-work",

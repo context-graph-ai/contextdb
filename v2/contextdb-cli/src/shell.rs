@@ -29,7 +29,7 @@ const HELP: &[&str] = &[
     "SHOW EVENTS [WHERE ...] [LIMIT n [OFFSET m]]; Inspect saved commit events (newest first).",
     "SHOW SINKS; SHOW SCHEDULES; SHOW STORE_ID; Inspect sinks, schedules, and the store ID.",
     "CREATE [OR REPLACE] FUNCTION <name> AS '<statement>'; DROP FUNCTION [IF EXISTS] <name>;",
-    "CREATE TRIGGER <name> AFTER INSERT|UPDATE ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();",
+    "CREATE TRIGGER <name> AFTER INSERT|UPDATE|DELETE [OR ...] ON <table> FOR EACH ROW EXECUTE FUNCTION <f>();",
     "SHOW FUNCTIONS; List functions. --definition <file> applies declarations at open.",
     ".verify   .trace on | off   .help [vector | propagate] \\?   .quit \\q",
 ];

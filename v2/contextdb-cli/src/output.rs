@@ -213,7 +213,7 @@ impl Output {
             }
             Error::StoreCorrupted { path, .. } => {
                 let p = path.display();
-                format!("{error} (contextdb diagnose {p}, then contextdb reset {p} --force)")
+                format!("{error} (contextdb doctor {p}, then contextdb reset {p} --force)")
             }
             Error::ReadLimitExceeded { field, limit } => format!(
                 "read limit {field} exceeded ({limit}); raise it with --read-{}",
