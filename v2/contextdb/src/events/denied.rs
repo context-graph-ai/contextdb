@@ -179,9 +179,6 @@ impl AccessDenials {
             copy.grow(bytes as u64)?;
             let principal = caller.principal.clone();
             let saved: Vec<_> = counts.cloned().collect();
-            for (_, count) in &mut caller.counts.entries {
-                count.count = 0;
-            }
             caller.saving = true;
             drop(pending);
             let result = catch_unwind(AssertUnwindSafe(|| save(principal.as_deref(), &saved)));
@@ -201,19 +198,14 @@ impl AccessDenials {
                 return finish_without_caller(pending, result);
             };
             caller.saving = false;
-            let mut restore = || {
-                for ((_, count), old) in caller.counts.entries.iter_mut().zip(&saved) {
-                    count.count = count.count.saturating_add(old.count);
-                }
-            };
             match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    restore();
-                    return Err(error);
+                Ok(Ok(())) => {
+                    for ((_, count), old) in caller.counts.entries.iter_mut().zip(&saved) {
+                        count.count = count.count.saturating_sub(old.count);
+                    }
                 }
+                Ok(Err(error)) => return Err(error),
                 Err(panic) => {
-                    restore();
                     drop(pending);
                     resume_unwind(panic);
                 }

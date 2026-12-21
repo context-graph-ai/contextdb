@@ -790,8 +790,8 @@ owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero wit
 `last_failure` (`transient`, `uncertain`, `permanent`, `out of memory`, `function failed` or
 `cascade limit`), and `missed_before`, where a recorded backlog gap ends. It also prints
 `blocked_on_event`, the oldest failed event still owed or NULL, `waiting_bytes`, the size of
-the deliveries still owed, and the declared `max_waiting_bytes`, `max_attempts` and
-`overflow_policy`. Rust exposes these on `SinkDecl`, with `SinkOverflowPolicy::DropOldest`
+the deliveries still owed, the declared `max_waiting_bytes`, `max_attempts` and
+`overflow_policy`, and `missed_deliveries`. Rust exposes these on `SinkDecl`, with `SinkOverflowPolicy::DropOldest`
 or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitted.
 Rust `SinkMetrics` reports `waiting_bytes`, `missed_deliveries`, `missed_before` and
 `blocked_on_event` with the same meanings. Its in-memory `entries_examined` diagnostic resets
@@ -800,7 +800,7 @@ preserve it. `missed_deliveries` counts deliveries lost to retention, a sink's b
 the cascade limit, a skip, the last allowed try or the loss of a row the function needed.
 `CREATE EVENT TYPE` returns `SchemaInvalid` for the reserved name `commit` and names beginning
 with `setting.`, `schema.`, `row.`, `schedule.` or `access.`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all -->
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all, skip_and_attempt_limits_settle_failed_deliveries -->
 
 
 `DROP TRIGGER`, `DROP ROUTE`, `DROP SINK`, `DROP EVENT TYPE` and `DROP SCHEDULE` accept
@@ -939,7 +939,7 @@ subscriptions carrying `CommitEvent`. `event_bus_status()` also reports
 Each event type's status names its `source` (a row change, a purge or a schedule),
 and each schedule's `state` is `running`,
 `waiting_for_code` or `unknown`, as `SHOW SCHEDULES` prints it.
-<!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see -->
+<!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see, scoped_commit_wakeups_coalesce_and_report_only_commit_numbers -->
 
 ## Who may see and write a row
 
@@ -965,6 +965,7 @@ per principal, target and rule, with `{"rule":"...", "count":n}` and no row valu
 is the table, or the statement when admin access was required. The rules are `context`,
 `scope label`, `grant`, `principal` and `admin`. A refused read produces no event, and counts
 that were still in memory when the process stopped are lost.
+<!-- enforced by: refused_scoped_write_is_recorded_without_row_contents, each_commit_names_its_principal_and_unchanged_declarations_save_no_schema_event -->
 
 `scoped_with_constraints(None, None, None)` sees every row and administers nothing. On this page every `ScopedDatabase`, that
 one included, is a narrowed handle; the full handle, and a `ReadSession` opened by path that
@@ -2021,6 +2022,7 @@ parses its hyphenated UUID string. `EventId` displays and parses a decimal commi
 and index separated by a dot. With serde, both IDs are JSON strings. A subscription's
 `CommitEvent` also serializes its commit number as a decimal string. An admin can give a
 hand-copied folder its own id with `REGENERATE STORE_ID`, which runs alone and saves no event.
+<!-- enforced by: store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_distinct, an_exported_snapshot_opens_and_answers_as_its_source_did -->
 
 Export writes the copy in a hidden folder, `.contextdb-export-<process>-<n>`, in the folder that held
 `dest` when the export began, and moves it to `dest` whole, refusing a `dest` made in the

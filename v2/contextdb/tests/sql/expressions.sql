@@ -83,7 +83,7 @@ SELECT UPPER(region) FROM sales WHERE id > 100;
 ----
 error: PlanError
 
-# row_id is an ordinary column name (CDB-228).
+# row_id is an ordinary column name: an unknown one is refused, and a declared one keeps its value.
 SELECT row_id FROM sales;
 ----
 error: ColumnNotFound
