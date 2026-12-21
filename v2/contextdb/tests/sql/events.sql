@@ -93,13 +93,30 @@ ALTER TABLE notes DROP COLUMN body CASCADE;
 ----
 error: SchemaInvalid
 
+# Renaming a column read by a function sink's INSERT route or by a SQL trigger is refused.
+ALTER TABLE notes RENAME COLUMN body TO content;
+----
+error: SchemaInvalid
+
+DROP ROUTE added_to_hook;
+CREATE TRIGGER tag_on_insert AFTER INSERT ON notes FOR EACH ROW EXECUTE FUNCTION tag_note();
+ALTER TABLE notes DROP COLUMN body CASCADE;
+----
+error: SchemaInvalid
+
+ALTER TABLE notes RENAME COLUMN body TO content;
+----
+error: SchemaInvalid
+
+DROP TRIGGER tag_on_insert ON notes;
+CREATE ROUTE filtered_audit EVENT note_added TO audit WHERE body IN ('urgent', 'late');
 ALTER TABLE notes RENAME COLUMN body TO content;
 ALTER TABLE notes DROP COLUMN content;
 ----
 error: SchemaInvalid
 
 ALTER TABLE notes RENAME COLUMN content TO body;
-DROP ROUTE added_to_hook;
+DROP ROUTE filtered_audit;
 DROP TRIGGER on_note;
 DROP SCHEDULE hourly;
 CREATE TRIGGER on_note ON tags WHEN INSERT;
@@ -258,7 +275,7 @@ commit | index | at | type | subject | principal | caused_by | cascade_depth | b
 
 SHOW EVENTS WHERE type = 'row.insert';
 ----
-commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 113, compared 0)
+commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 121, compared 0)
 * | 0 | * | row.insert | notes | host | NULL | 0 | {"omitted_columns":["token","embedding"],"row":{"body":"ok","id":3}}
 
 SHOW STORE_ID;

@@ -260,6 +260,9 @@ pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
                         return Err(purge_event_exclusion(&table.name, name));
                     }
                 }
+                for (trigger, _) in catalog.on(table.id, Kind::Trigger) {
+                    check_pairing(trigger, catalog, None)?;
+                }
                 for (route, _) in catalog.on(table.id, Kind::Route) {
                     check_pairing(route, catalog, None)?;
                 }
@@ -321,7 +324,7 @@ fn check_pairing(
         if matches!(decl, Function(f) if function != Some(&f.name)) {
             continue;
         }
-        let Some((f, table, _)) = reads(catalog, planned, function) else {
+        let Some((f, table, columns)) = reads(catalog, planned, function) else {
             continue;
         };
         if *table != trigger.table {
@@ -330,6 +333,18 @@ fn check_pairing(
                 "trigger '{name}' on table '{on}' runs function '{f}', which reads a row of table \
                  '{table}'"
             )));
+        }
+        let found = catalog
+            .table(&trigger.table)
+            .ok_or_else(|| Error::TableNotFound(trigger.table.clone()))?;
+        for column in columns {
+            if found.column(column).is_err() {
+                let (name, on) = (&trigger.name, &trigger.table);
+                return Err(check::invalid(format!(
+                    "trigger '{name}' on table '{on}' cannot run function '{f}': column \
+                     '{on}.{column}' does not exist"
+                )));
+            }
         }
     }
     // A trigger touches no route.
@@ -399,15 +414,22 @@ fn check_pairing(
                          row of table '{reads_table}'"
                     )));
                 }
-                let operation = match source {
+                let (operation, purge, delete) = match source {
+                    EventSource::Row {
+                        operation: RowOperation::Insert,
+                        ..
+                    } => ("INSERT", false, false),
+                    EventSource::Row {
+                        operation: RowOperation::Update,
+                        ..
+                    } => ("UPDATE", false, false),
                     EventSource::Row {
                         operation: RowOperation::Delete,
                         ..
-                    } => "DELETE",
-                    EventSource::Purge { .. } => "PURGE",
-                    _ => continue,
+                    } => ("DELETE", false, true),
+                    EventSource::Purge { .. } => ("PURGE", true, false),
+                    EventSource::Schedule { .. } => continue,
                 };
-                let purge = matches!(source, EventSource::Purge { .. });
                 for column in columns {
                     let omitted = |at: usize| {
                         crate::store::event_omits_column(
@@ -419,7 +441,7 @@ fn check_pairing(
                     let reason = match found.column(column) {
                         Err(_) => "does not exist",
                         Ok(at) if purge && !found.key.contains(&at) => "is outside the primary key",
-                        Ok(at) if !purge && omitted(at) => "is omitted and the row will be gone",
+                        Ok(at) if delete && omitted(at) => "is omitted and the row will be gone",
                         Ok(_) => continue,
                     };
                     return Err(check::invalid(format!(
