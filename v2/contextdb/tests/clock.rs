@@ -267,9 +267,17 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
     }
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
 
-    for (protected, releases_first) in [(8, false), (9, false), (8, true)] {
-        let folder = support::folder(&format!("expiry-protected-{protected}-{releases_first}"));
+    for (case, protected, first_removed, first_deferred, total_removed) in [
+        ("last table", 8, 0, 8, 1),
+        ("clock tick", 9, 0, 8, 0),
+        ("retained child", 8, 0, 8, 2),
+        ("deleted child", 9, 0, 8, 1),
+        ("dropped child table", 0, 348, 1, 351),
+        ("newly due row", 0, 8, 0, 9),
+    ] {
+        let folder = support::folder(&format!("expiry-{}", case.replace(' ', "-")));
         let (db, second) = open_ticking(&folder, 100);
+        let releases_first = case == "retained child";
         for id in 0..9 {
             let table = format!("retained_{id}");
             let reference = if releases_first && id == 8 {
@@ -283,7 +291,9 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
                     "CREATE TABLE {table} (id INTEGER PRIMARY KEY{reference}) RETAIN 1 SECONDS"
                 ),
             );
-            support::run(&db, &format!("INSERT INTO {table} VALUES (1)"));
+            if id > 0 || case != "newly due row" {
+                support::run(&db, &format!("INSERT INTO {table} VALUES (1)"));
+            }
             if id < protected && !(releases_first && id == 0) {
                 let child = format!("child_{id}");
                 support::run(
@@ -295,25 +305,77 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
                 support::run(&db, &format!("INSERT INTO {child} VALUES (1)"));
             }
         }
+        if case == "dropped child table" {
+            // The first batch defers row 1 and stops before row 343.
+            let tx = db.transaction().unwrap();
+            for id in 2..=343_i64 {
+                tx.execute(
+                    "INSERT INTO retained_0 VALUES ($id)",
+                    &params! { "id" => id },
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            support::run(
+                &db,
+                "CREATE TABLE retained_z (id INTEGER PRIMARY KEY REFERENCES retained_0(id)) RETAIN 1 DAYS",
+            );
+            support::run(&db, "INSERT INTO retained_z VALUES (1)");
+        }
         second.store(101, Ordering::SeqCst);
+        if case == "newly due row" {
+            support::run(&db, "INSERT INTO retained_0 VALUES (1)");
+        }
         let first = db.run_maintenance_cycle().unwrap();
-        assert_eq!(first.expired_rows, Some(0));
-        assert_eq!(first.deferred, Some(8));
-        assert_eq!(first.work_remaining, Some(true));
+        assert_eq!(first.expired_rows, Some(first_removed), "{case}");
+        assert_eq!(first.deferred, Some(first_deferred), "{case}");
+        assert_eq!(first.work_remaining, Some(true), "{case}");
 
-        let second = db.run_maintenance_cycle().unwrap();
-        assert_eq!(second.expired_rows, Some(u64::from(protected == 8)));
-        if protected == 9 {
-            assert_eq!(second.work_remaining, Some(false));
+        match case {
+            "deleted child" => {
+                support::run(&db, "DELETE FROM child_0 WHERE id = 1");
+            }
+            "dropped child table" => {
+                support::run(&db, "DROP TABLE retained_z");
+            }
+            "clock tick" | "newly due row" => second.store(102, Ordering::SeqCst),
+            _ => {}
         }
-        if releases_first {
-            assert_eq!(second.work_remaining, Some(true));
-            assert_eq!(expired(&db), 1);
-        }
+        let mut removed = first_removed;
+        let idle = (2..=17).any(|cycle| {
+            let report = db.run_maintenance_cycle().unwrap();
+            match (case, cycle) {
+                ("last table" | "retained child", 2) | ("retained child" | "newly due row", 3) => {
+                    assert_eq!(report.expired_rows, Some(1), "{case}, cycle {cycle}");
+                }
+                ("clock tick", 2) => {
+                    assert_eq!(report.expired_rows, Some(0), "{case}");
+                    assert_eq!(report.work_remaining, Some(false), "{case}");
+                }
+                ("newly due row", 2) => assert_eq!(report.expired_rows, Some(0), "{case}"),
+                _ => {}
+            }
+            if cycle == 2 && matches!(case, "retained child" | "newly due row") {
+                assert_eq!(report.work_remaining, Some(true), "{case}");
+            }
+            removed += support::count(report.expired_rows);
+            let idle = report.work_remaining == Some(false);
+            assert!(
+                !idle || removed == total_removed,
+                "{case}: idle after {removed} of {total_removed} rows expired"
+            );
+            idle
+        });
+        assert!(idle, "{case}: did not reach idle");
         for id in 0..9 {
             let count = format!("SELECT COUNT(*) FROM retained_{id}");
-            let kept = id < protected && !(releases_first && id == 0);
-            assert_eq!(support::int(&db, &count), i64::from(kept));
+            let freed_first = releases_first || case == "deleted child";
+            let kept = id < protected && !(freed_first && id == 0);
+            assert_eq!(
+                support::int(&db, &count),
+                i64::from(kept),
+                "{case}: {count}"
+            );
         }
     }
 }

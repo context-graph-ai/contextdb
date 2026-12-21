@@ -2,15 +2,15 @@
 //! them, and the records owed ranges hold, a batch of at most [`BATCH`] records at a time. A
 //! cycle runs at most eight batches, taking the sources in turn, and looks for a cancel between
 //! them.
-use std::ops::Bound::{Included, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Mutex;
 
 use super::{MaintenanceReport, State};
 use crate::commit::Open;
-use crate::schema::Table;
-use crate::store::{BATCH, IndexId, Key, Read, Reclaim};
+use crate::schema::{Catalog, Table};
+use crate::store::{BATCH, ChangeSet, IndexId, Key, Keys, Read, Reclaim};
 use crate::system::locked;
-use crate::types::{Error, Result, RetainUnit, Value};
+use crate::types::{Error, Result, RetainUnit, TxId, Value};
 use crate::{query, stage, system};
 
 /// The rotation is absent while a cycle holds it.
@@ -30,6 +30,18 @@ struct Rotation {
     owed_tried: bool,
     expired: bool,
     deferred: bool,
+    commit: Option<TxId>,
+    started_now: Option<i64>,
+}
+
+impl Rotation {
+    fn restart(&mut self) {
+        self.sources.iter_mut().for_each(|(_, busy)| *busy = true);
+        self.owed_tried = false;
+        self.expired = false;
+        self.deferred = false;
+        self.started_now = None;
+    }
 }
 
 struct Held<'a>(&'a Mutex<Sweep>, Rotation);
@@ -67,6 +79,32 @@ fn bound(table: &Table, id: IndexId, now: i64) -> Result<Option<Key>> {
     value.map(|v| Key::from_values(&[v], &[])).transpose()
 }
 
+fn newly_due(
+    read: &impl Read,
+    catalog: &Catalog,
+    units: &[(IndexId, String)],
+    started_now: i64,
+    now: i64,
+) -> Result<bool> {
+    for (id, name) in units {
+        let id = *id;
+        let table = catalog.table(name).unwrap();
+        let Some(to) = bound(table, id, now)? else {
+            continue;
+        };
+        let from = bound(table, id, started_now)?;
+        if from.as_ref().is_some_and(|from| from >= &to) {
+            continue;
+        }
+        let from = from.as_ref().map_or(Unbounded, Excluded);
+        let mut entries = read.counted(Keys::Index(id), from, Included(&to))?;
+        if entries.next().transpose()?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn add(field: &mut Option<u64>, n: u64) {
     *field = Some(field.unwrap_or(0) + n);
 }
@@ -84,9 +122,10 @@ pub(super) fn run(
     let mut held = Held(&state.removal, rotation);
     let sweep = &mut held.1;
     let now = system::now_millis(&*open.clock);
-    let (_, catalog) = open.newest()?;
+    let (view, catalog) = open.newest()?;
+    let mut expected = Some(view.commit());
+    drop(view);
     let tables = catalog.tables();
-    locked(&state.expiry).retain(|id, _| tables.iter().any(|t| t.index_ids.contains(id)));
     let mut units = Vec::new();
     for table in tables.into_iter().filter(|t| t.meta.retain.is_some()) {
         let ids = table.index_ids.iter().enumerate().filter(|(at, _)| {
@@ -94,14 +133,18 @@ pub(super) fn run(
         });
         units.extend(ids.map(|(_, id)| (*id, table.name.clone())));
     }
-    drop(catalog);
     let ids = units.iter().map(|&(id, _)| id);
-    if sweep.sources.iter().map(|&(id, _)| id).ne(ids.clone()) {
-        *sweep = Rotation {
-            sources: ids.map(|id| (id, true)).collect(),
-            ..Rotation::default()
-        };
+    let changed = sweep.sources.iter().map(|&(id, _)| id).ne(ids.clone());
+    if changed || sweep.commit != expected {
+        locked(&state.expiry).clear();
+        sweep.restart();
     }
+    if changed {
+        sweep.sources = ids.map(|id| (id, true)).collect();
+        sweep.at = 0;
+    }
+    drop(catalog);
+    let started_now = *sweep.started_now.get_or_insert(now);
 
     for field in [&mut report.expired_rows, &mut report.versions_removed] {
         add(field, 0);
@@ -113,8 +156,10 @@ pub(super) fn run(
         let at = sweep.at;
         let next = (at + 1) % (units.len() + 1);
         let batch = match units.get(at) {
-            Some((id, name)) if sweep.sources[at].1 => expire(open, state, name, *id, now, report),
-            None if owing => owed(open, report),
+            Some((id, name)) if sweep.sources[at].1 => {
+                expire(open, state, name, *id, now, report, &mut expected)
+            }
+            None if owing => owed(open, report, &mut expected),
             _ => {
                 sweep.at = next;
                 continue;
@@ -145,22 +190,41 @@ pub(super) fn run(
             check()?;
         }
     }
-    if pending > 0 || !sweep.owed_tried {
-        return Ok(Remaining::Ready);
-    }
-    // A deletion may free a deferred row, even when they were seen in different cycles.
-    let remaining = if sweep.expired && sweep.deferred {
+    let (view, catalog) = open.newest()?;
+    let commit = Some(view.commit());
+    let remaining = if expected != commit {
+        // A write between batches can change rows we already passed.
+        locked(&state.expiry).clear();
+        sweep.restart();
         Remaining::Ready
-    } else if owing {
-        Remaining::Owed
+    } else if pending > 0 || !sweep.owed_tried {
+        Remaining::Ready
     } else {
-        Remaining::Done
+        // A deletion may free a deferred row, even when they were seen in different cycles.
+        let ready = sweep.expired && sweep.deferred
+            || (now > started_now && newly_due(&view, &catalog, &units, started_now, now)?);
+        sweep.restart();
+        if ready {
+            Remaining::Ready
+        } else if owing {
+            Remaining::Owed
+        } else {
+            Remaining::Done
+        }
     };
-    sweep.sources.iter_mut().for_each(|(_, busy)| *busy = true);
-    sweep.owed_tried = false;
-    sweep.expired = false;
-    sweep.deferred = false;
+    sweep.commit = commit;
     Ok(remaining)
+}
+
+/// The commit this batch will leave if no other write has come in.
+fn after_batch(expected: Option<TxId>, changes: &ChangeSet) -> Option<TxId> {
+    let base = changes.base().commit();
+    let after = if changes.is_empty() {
+        base
+    } else {
+        changes.commit_number()
+    };
+    (expected == Some(base)).then_some(after)
 }
 
 /// One batch of rows past `id`'s bound, from where the last batch of the walk stopped: rows until
@@ -173,6 +237,7 @@ fn expire(
     id: IndexId,
     now: i64,
     report: &mut MaintenanceReport,
+    expected: &mut Option<TxId>,
 ) -> Result<(bool, bool)> {
     let mut staged = open.turn()?.begin()?;
     let catalog = staged.catalog.clone();
@@ -206,7 +271,9 @@ fn expire(
     let s = staged.work();
     let (done, deferred) =
         stage::expire_keys(name, &keys, s.catalog, s.quota, s.changes, s.partitions)?;
+    let after = after_batch(*expected, s.changes);
     staged.commit(crate::commit::CommitKind::Bookkeeping)?;
+    *expected = after;
     // The walk goes on from a batch only once it has committed; a failed one is walked again.
     match place.filter(|_| more) {
         Some(place) => locked(&state.expiry).insert(id, place),
@@ -219,15 +286,22 @@ fn expire(
 }
 
 /// One batch of the records owed ranges hold, from the first mark.
-fn owed(open: &Open, report: &mut MaintenanceReport) -> Result<(bool, bool)> {
+fn owed(
+    open: &Open,
+    report: &mut MaintenanceReport,
+    expected: &mut Option<TxId>,
+) -> Result<(bool, bool)> {
     let mut staged = open.turn()?.begin()?;
     if !open.newest()?.0.any_owed()? {
         report.owed = Some(false);
         return Ok((false, false));
     }
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Reclaim::default()));
-    staged.work().changes.reclaim = Some(asked.clone());
+    let changes = staged.work().changes;
+    changes.reclaim = Some(asked.clone());
+    let after = after_batch(*expected, changes);
     staged.commit(crate::commit::CommitKind::Bookkeeping)?;
+    *expected = after;
     let asked = std::mem::take(&mut *locked(&asked));
     add(&mut report.removed_records, asked.removed);
     add(&mut report.versions_removed, asked.versions);
