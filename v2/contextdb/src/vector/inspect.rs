@@ -77,22 +77,23 @@ pub(crate) fn partitions(
     most: Option<u64>,
     held: &mut Held,
 ) -> Result<Vec<Inspected>> {
-    let full = read.committed().space().full;
-    let full: Vec<_> = full.into_iter().filter(|f| f.0 == column.id).collect();
+    let mut full = read.committed().space().full;
+    full.retain(|f| f.0 == column.id);
+    full.sort_by_key(|f| (f.1, f.2));
+    // Whether an IVF is due depends on the rows with a vector in the whole column.
+    let mut vectors = Some(0_u64);
     let mut entries = Vec::new();
     build::entries(read, column, None, &mut |tuple, partition| {
         held.room(&mut entries, usize::MAX)?;
         held.grow(tuple.as_bytes().len() as u64)?;
+        vectors = vectors.and_then(|sum| sum.checked_add(partition.live));
         entries.push((tuple.clone(), partition));
         Ok(true)
     })?;
     if entries.is_empty() && column.partition_key.is_empty() {
         entries.push((Key::from_values(&[], &[])?, Partition::default()));
     }
-    // Whether an IVF is due depends on the rows with a vector in the whole column.
-    let vectors = entries
-        .iter()
-        .try_fold(0, |sum, (_, p)| super::unindexed::plus(read, sum, p.live))?;
+    let vectors = vectors.ok_or_else(|| read.damaged("a count of the vector part is too large"))?;
     let count = |number: u64| usize::try_from(number).unwrap_or(usize::MAX);
     let asked = entries.into_iter().skip(count(skip));
     let asked = asked.take(most.map_or(usize::MAX, count));
@@ -143,8 +144,13 @@ fn inspected(
         }
     }
     let build = Build::read(read, column.id, p.number, n as usize, held)?;
-    let stamp = stamped(p, build.as_ref());
-    let refused = full.iter().find(|f| f.1 == p.number && f.2 == stamp);
+    let refused = if full.is_empty() {
+        None
+    } else {
+        let key = (p.number, stamped(p, build.as_ref()));
+        let at = full.partition_point(|f| (f.1, f.2) < key);
+        full.get(at).filter(|f| (f.1, f.2) == key)
+    };
     let (state, total, done, needing) = match build {
         _ if refused.is_some() => (State::Full(refused.is_some_and(|f| f.3)), slots, 0, 0),
         Some(build) => {
