@@ -476,6 +476,7 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
         [
             "CREATE TABLE results (id UUID PRIMARY KEY, score REAL, label TEXT, task_id UUID, j JSON, v VECTOR(2))",
             "CREATE INDEX results_by_task ON results (task_id)",
+            "CREATE TABLE categories (id UUID PRIMARY KEY, score REAL)",
         ],
     );
     let policy = |join: &str, formula: &str| {
@@ -485,6 +486,7 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
     };
     let by_key = policy("results ON id", "coalesce({score}, 1.0)");
     let by_task = policy("results ON task_id", "coalesce({score}, 1.0)");
+    let by_category = policy("categories ON id", "coalesce({score}, 1.0)");
 
     // Joined by the joined table's key: the anchor's column named for the joined table, in the
     // singular or as it is; then the anchor's column of the same name. Joined by another
@@ -495,6 +497,11 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
             "singular",
             format!("id UUID PRIMARY KEY, result_id UUID, other UUID, {by_key}"),
             "result_id",
+        ),
+        (
+            "categorized",
+            format!("id UUID PRIMARY KEY, category_id UUID, other UUID, {by_category}"),
+            "category_id",
         ),
         (
             "whole",

@@ -440,8 +440,11 @@ fn rank_policy(
         )));
     }
     let own = &meta.columns;
-    let singular = joined.strip_suffix('s').unwrap_or(joined);
-    let names = [format!("{singular}_id"), format!("{joined}_id")];
+    let singular_id = match joined.strip_suffix("ies") {
+        Some(stem) if !stem.is_empty() => format!("{stem}y_id"),
+        _ => format!("{}_id", joined.strip_suffix('s').unwrap_or(joined)),
+    };
+    let names = [singular_id, format!("{joined}_id")];
     let has = |name: &String| own.iter().any(|column| column.name == *name);
     let column_is_key = column.is_none_or(|column| column.primary_key);
     let mut found: Vec<_> = names
