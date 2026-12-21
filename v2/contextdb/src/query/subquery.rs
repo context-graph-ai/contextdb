@@ -220,7 +220,8 @@ fn frame<R>(
         ctx: given.ctx.over(&values),
         ..*given
     };
-    let mut seeing = (Vec::new(), given.quota.lease(0, "query")?);
+    let mut filter_lease = given.quota.lease(0, "query")?;
+    let mut graph_columns = Vec::new();
     let mut firsts = match bound {
         Some(bound) => join::firsts(select, bound, &given)?,
         None => None,
@@ -238,7 +239,15 @@ fn frame<R>(
         (None, Some(held)) => Some(join::from(select, &given, held, depth)?),
         (None, None) => None,
     };
-    let (columns, source) = plan::one(select, &given, &mut seeing, from, pass.run, keys)?;
+    let (columns, source) = plan::one(
+        select,
+        &given,
+        &mut graph_columns,
+        &mut filter_lease,
+        from,
+        pass.run,
+        keys,
+    )?;
     let framed = then(&columns, &*source, pass);
     drop(source);
     drop(values);
@@ -324,10 +333,10 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
     // A reader the written table refuses is refused before any SELECT of the statement.
     let table = given.catalog.table(name);
     let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
-    let mut seeing = given
+    let mut filter_lease = given
         .quota
         .lease(table.heap + 32 * table.meta.columns.len() as u64, "query")?;
-    Visible::new(table, given.catalog, given.reader, &mut seeing)?;
+    Visible::new(table, given.catalog, given.reader, &mut filter_lease)?;
     let mut found = Vec::new();
     exprs.iter().for_each(|expr| gather(expr, &mut found));
     let mut pass = Pass {

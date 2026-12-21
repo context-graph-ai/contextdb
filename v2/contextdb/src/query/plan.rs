@@ -79,20 +79,18 @@ pub(super) struct Given<'a> {
     pub(super) bound: Option<&'a Expr>,
 }
 
-/// The graph output and reader filter memory a plan borrows.
-pub(super) type Seeing = (Vec<ColumnDef>, Lease);
-
 /// One SELECT ready to give its rows: what its columns are called, and the source of them.
 /// A statement that reads more than one table of its own is bound here and put together
 /// when its rows are asked for.
 pub(super) fn select<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
-    seeing: &'a mut Seeing,
+    graph_columns: &'a mut Vec<ColumnDef>,
+    filter_lease: &'a mut Lease,
 ) -> Result<(Vec<String>, Box<dyn Source + 'a>)> {
     let (columns, source) = match subquery::Whole::of(select, given) {
         Some(whole) => (whole.bound(None)?, Box::new(whole) as Box<dyn Source + 'a>),
-        None => one(select, given, seeing, None, true, None)?,
+        None => one(select, given, graph_columns, filter_lease, None, true, None)?,
     };
     Ok((
         columns.into_iter().map(|column| column.name).collect(),
@@ -106,22 +104,22 @@ pub(super) fn select<'a>(
 ///
 /// A form whose source is not built in this version is refused here by its name, before any
 /// table is looked up; then every name is bound against the scope of what FROM names, so no
-/// refusal depends on the rows. `seeing` is what the reader's filter of the table holds.
+/// refusal depends on the rows. `filter_lease` accounts for the reader's filter of the table.
 pub(super) fn one<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
-    seeing: &'a mut Seeing,
+    graph_columns: &'a mut Vec<ColumnDef>,
+    filter_lease: &'a mut Lease,
     from: Option<join::From<'a>>,
     run: bool,
     keys: Option<&mut union::Agreement>,
 ) -> Result<(Vec<ColumnDef>, Box<dyn Source + 'a>)> {
-    let (graph_columns, seeing) = seeing;
     let table = match (select.from.as_slice(), &from) {
         ([], _) | (_, Some(_)) => None,
         ([FromItem::Table { name, alias }], None) => {
             let table = given.catalog.table(name);
             let table = table.ok_or_else(|| Error::TableNotFound(name.clone()))?;
-            seeing.grow(table.heap + 32 * table.meta.columns.len() as u64)?;
+            filter_lease.grow(table.heap + 32 * table.meta.columns.len() as u64)?;
             Some((table, alias.as_ref().unwrap_or(name).as_str()))
         }
         ([FromItem::Graph(_)], None) => None,
@@ -131,7 +129,7 @@ pub(super) fn one<'a>(
     let (graph, mut scope) = match (select.from.as_slice(), &from, table) {
         (_, Some(from), _) => (None, from.scope.clone()),
         ([FromItem::Graph(pattern)], None, _) => {
-            let (graph, scope) = Graph::new(pattern, given, seeing, graph_columns)?;
+            let (graph, scope) = Graph::new(pattern, given, filter_lease, graph_columns)?;
             (Some(graph), scope)
         }
         (_, None, Some((table, qualifier))) => (None, Scope::of(qualifier, &table.meta.columns)),
@@ -379,7 +377,7 @@ pub(super) fn one<'a>(
             (Box::new(search), select.order_by.len() == 1)
         }
         (Some((table, qualifier)), None, ..) => {
-            let visible = Visible::new(table, given.catalog, given.reader, seeing)?;
+            let visible = Visible::new(table, given.catalog, given.reader, filter_lease)?;
             let rows = table::Source::new(table, filter, ctx, given.read, visible)
                 .counted(given.examined)
                 .named(qualifier)

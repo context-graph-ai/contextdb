@@ -158,11 +158,14 @@ impl CursorRows {
             named: None,
             bound: None,
         };
-        let mut seeing = (Vec::new(), self.quota.lease(0, "query")?);
+        let mut filter_lease = self.quota.lease(0, "query")?;
+        let mut graph_columns = Vec::new();
         // Every other statement a cursor takes was answered whole above.
         let (columns, source) = match &self.plan {
-            Plan::Select(select) => plan::select(select, &given, &mut seeing)
-                .map(|(columns, source)| (columns, Some(source)))?,
+            Plan::Select(select) => {
+                plan::select(select, &given, &mut graph_columns, &mut filter_lease)
+                    .map(|(columns, source)| (columns, Some(source)))?
+            }
             Plan::ShowReport(_) if self.events.is_some() => (
                 crate::sql::plan::EVENT_FIELDS.map(str::to_owned).into(),
                 None,

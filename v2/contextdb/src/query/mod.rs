@@ -534,8 +534,9 @@ pub(crate) fn run(
         bound: None,
     };
     // What the reader's filter holds is given back with the statement.
-    let mut seeing = (Vec::new(), quota.lease(0, "query")?);
-    let (columns, source) = plan::select(select, &given, &mut seeing)?;
+    let mut filter_lease = quota.lease(0, "query")?;
+    let mut graph_columns = Vec::new();
+    let (columns, source) = plan::select(select, &given, &mut graph_columns, &mut filter_lease)?;
     let mut result = collect(columns, &*source, quota, work)?;
     result.rows_examined = examined.get();
     result.cache = work.map_or((0, 0), Work::cached);

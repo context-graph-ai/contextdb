@@ -772,10 +772,16 @@ fn check_and_explain(
         named: None,
         bound: None,
     };
-    let mut seeing = (Vec::new(), quota.lease(0, "query")?);
+    let mut filter_lease = quota.lease(0, "query")?;
+    let mut graph_columns = Vec::new();
     match plan {
         Plan::Select(select) => {
-            drop(plan::select(select, &given, &mut seeing)?);
+            drop(plan::select(
+                select,
+                &given,
+                &mut graph_columns,
+                &mut filter_lease,
+            )?);
         }
         Plan::Insert(insert) => {
             let table = catalog.table(&insert.table);
@@ -791,7 +797,7 @@ fn check_and_explain(
         }
         _ => {}
     }
-    subquery::written(plan, &given, &mut seeing.1)?;
+    subquery::written(plan, &given, &mut filter_lease)?;
     Ok((said.take(), held.into_inner()))
 }
 
@@ -801,8 +807,8 @@ fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]
     let table = given.catalog.table(name);
     let table = table.ok_or_else(|| Error::TableNotFound(name.to_owned()))?;
     let set = table.targets(set.iter().map(|(name, _)| name))?;
-    let mut seeing = given.quota.lease(0, "query")?;
-    let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
+    let mut filter_lease = given.quota.lease(0, "query")?;
+    let visible = Visible::new(table, given.catalog, given.reader, &mut filter_lease)?;
     let source = table::Source::new(table, filter, &given.ctx, given.read, visible);
     source.say(&[], &[], &set)
 }
@@ -879,8 +885,8 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             Some(name) => format!("partitions: every partition (${name} is not bound)"),
         });
     }
-    let mut seeing = given.quota.lease(0, "query")?;
-    let visible = Visible::new(table, given.catalog, reader, &mut seeing)?;
+    let mut filter_lease = given.quota.lease(0, "query")?;
+    let visible = Visible::new(table, given.catalog, reader, &mut filter_lease)?;
     let source = table::Source::new(table, filter.as_ref(), &given.ctx, given.read, visible);
     let rest = filter.as_ref().filter(|_| on_rows);
     let how = (mode, k, search.rank.is_some());
