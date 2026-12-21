@@ -64,8 +64,9 @@ fn depth_of(expr: &Expr) -> usize {
         expr,
         Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) | Expr::Subquery(_)
     );
-    let below = crate::sql::inside(expr).map(depth_of);
-    below.max().unwrap_or(0) + usize::from(!leaf)
+    let mut below = 0;
+    crate::sql::inside(expr, |child| below = below.max(depth_of(child)));
+    below + usize::from(!leaf)
 }
 
 /// Joins the operands of a run of ANDs or ORs into a tree as shallow as it can be, keeping

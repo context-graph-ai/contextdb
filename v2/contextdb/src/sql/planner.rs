@@ -4,6 +4,8 @@
 //! chooses no index, no join order and no search: a SELECT's plan says what was written, and
 //! `query` decides how to answer it.
 
+use std::convert::Infallible;
+
 use super::ast::{BinOp, Expr, OrderByItem, Select, SortDirection::Asc, Statement};
 use super::{not_carried, not_supported};
 use crate::types::{Error, Result, Value};
@@ -113,48 +115,78 @@ fn calls_stand(expr: &Expr, grouped: bool) -> Result<()> {
             "{name} stands only in a select list, in ORDER BY or, for an aggregate, in HAVING"
         )));
     }
-    let mut inner = inside(expr);
-    inner.try_for_each(|inner| calls_stand(inner, grouped))
+    try_inside(expr, |inner| calls_stand(inner, grouped))
 }
 
-/// Writes `$name`, which gives the expressions directly inside an expression, as `&` or, with
-/// `mut`, as `&mut` references. A SELECT inside an expression is a statement of its own.
-macro_rules! inside {
-    ($name:ident, $iter:ident $(, $mut:tt)?) => {
+// Visits the immediate children in order. A SELECT inside an expression is a statement of its own.
+macro_rules! visitors {
+    ($try_visit:ident, $visit:ident $(, $mut:tt)?) => {
         #[inline]
-        pub(crate) fn $name(expr: &$($mut)? Expr) -> impl Iterator<Item = &$($mut)? Expr> {
-            let (one, many, order) = match expr {
+        pub(crate) fn $try_visit<'a, E>(
+            expr: &'a $($mut)? Expr,
+            mut visit: impl FnMut(&'a $($mut)? Expr) -> std::result::Result<(), E>,
+        ) -> std::result::Result<(), E> {
+            match expr {
                 Expr::BinaryOp { left, right, .. } | Expr::Distance { left, right }
                 | Expr::Like { expr: left, pattern: right, .. }
-                | Expr::Field { json: left, key: right, .. } =>
-                    ([Some(& $($mut)? **left), Some(& $($mut)? **right), None], & $($mut)? [][..], & $($mut)? [][..]),
+                | Expr::Field { json: left, key: right, .. } => {
+                    visit(left)?;
+                    visit(right)?;
+                }
                 Expr::UnaryOp { operand, .. } | Expr::IsNull { expr: operand, .. }
-                | Expr::InSubquery { expr: operand, .. } =>
-                    ([Some(& $($mut)? **operand), None, None], & $($mut)? [][..], & $($mut)? [][..]),
-                Expr::FunctionCall { args, .. } | Expr::Row(args) =>
-                    ([None, None, None], & $($mut)? args[..], & $($mut)? [][..]),
-                Expr::InList { expr, list, .. } =>
-                    ([Some(& $($mut)? **expr), None, None], & $($mut)? list[..], & $($mut)? [][..]),
-                Expr::Between { expr, low, high, .. } =>
-                    ([Some(& $($mut)? **expr), Some(& $($mut)? **low), Some(& $($mut)? **high)], & $($mut)? [][..], & $($mut)? [][..]),
-                Expr::RowNumber { partition_by, order_by } =>
-                    ([None, None, None], & $($mut)? partition_by[..], & $($mut)? order_by[..]),
+                | Expr::InSubquery { expr: operand, .. } => visit(operand)?,
+                Expr::FunctionCall { args, .. } | Expr::Row(args) => {
+                    for arg in args {
+                        visit(arg)?;
+                    }
+                }
+                Expr::InList { expr, list, .. } => {
+                    visit(expr)?;
+                    for item in list {
+                        visit(item)?;
+                    }
+                }
+                Expr::Between { expr, low, high, .. } => {
+                    visit(expr)?;
+                    visit(low)?;
+                    visit(high)?;
+                }
+                Expr::RowNumber { partition_by, order_by } => {
+                    for part in partition_by {
+                        visit(part)?;
+                    }
+                    for key in order_by {
+                        visit(& $($mut)? key.expr)?;
+                    }
+                }
                 Expr::Column(_) | Expr::Literal(_) | Expr::Parameter(_) | Expr::Subquery(_)
-                | Expr::Raise { .. } =>
-                    ([None, None, None], & $($mut)? [][..], & $($mut)? [][..]),
-            };
-            one.into_iter().flatten().chain(many.$iter()).chain(order.$iter().map(|key| & $($mut)? key.expr))
+                | Expr::Raise { .. } => {}
+            }
+            Ok(())
+        }
+
+        #[inline]
+        pub(crate) fn $visit<'a>(expr: &'a $($mut)? Expr, mut visit: impl FnMut(&'a $($mut)? Expr)) {
+            let _ = $try_visit(expr, |child| {
+                visit(child);
+                Ok::<(), Infallible>(())
+            });
         }
     };
 }
-inside!(inside, iter);
-inside!(inside_mut, iter_mut, mut);
+visitors!(try_inside, inside);
+visitors!(try_inside_mut, inside_mut, mut);
+
+#[inline]
+pub(crate) fn any_inside<'a>(expr: &'a Expr, mut is: impl FnMut(&'a Expr) -> bool) -> bool {
+    try_inside(expr, |child| if is(child) { Err(()) } else { Ok(()) }).is_err()
+}
 
 /// What an expression of an UPDATE or DELETE must pass: [`forms_stand`], and no distance, which
 /// a write does not carry. Refused here, the statement is refused whatever its table holds.
 fn in_a_write(expr: &Expr) -> Result<()> {
     fn distance(expr: &Expr) -> bool {
-        matches!(expr, Expr::Distance { .. }) || inside(expr).any(distance)
+        matches!(expr, Expr::Distance { .. }) || any_inside(expr, distance)
     }
     forms_stand(expr)?;
     match distance(expr) {
@@ -190,7 +222,7 @@ fn forms_stand(expr: &Expr) -> Result<()> {
             let instead = "a scalar subquery supplies another row's vector";
             return Err(not_carried(&format!("{name}(...) beside <=>"), instead));
         }
-        _ => return inside(expr).try_for_each(forms_stand),
+        _ => return try_inside(expr, forms_stand),
     };
     // A quoted text that is no JSON, compared with a JSON field.
     let word = |one: &Expr, other: &Expr| match (one, other) {

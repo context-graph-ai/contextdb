@@ -20,7 +20,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{AGGREGATES, Expr, inside_mut, not_supported};
+use crate::sql::{AGGREGATES, Expr, inside_mut, not_supported, try_inside_mut};
 use crate::store::{self, CountId, Read};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Error, Result, SortDirection, Value};
@@ -270,13 +270,13 @@ pub(super) fn spelled(expr: &Expr, scope: &Scope) -> String {
 /// what is written over the groups binds as any expression does.
 pub(super) fn typed(expr: &mut Expr) {
     let Some(function) = Function::of(expr) else {
-        return inside_mut(expr).for_each(typed);
+        return inside_mut(expr, typed);
     };
     *expr = match (function.result_type(), &mut *expr) {
         (Some(ColumnType::Integer), _) => Expr::Literal(Value::Int64(0)),
         (Some(ColumnType::Real), _) => Expr::Literal(Value::Float64(0.0)),
         (_, Expr::FunctionCall { args, .. }) if args.len() == 1 => args.remove(0),
-        (_, other) => return inside_mut(other).for_each(typed),
+        (_, other) => return inside_mut(other, typed),
     };
 }
 
@@ -315,7 +315,7 @@ fn over_group(
             return Ok(());
         }
         (_, other) => {
-            return inside_mut(other).try_for_each(|inner| {
+            return try_inside_mut(other, |inner| {
                 over_group(inner, keys, (calls, columns), given, wanted, outside)
             });
         }

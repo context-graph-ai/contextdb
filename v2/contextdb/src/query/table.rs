@@ -222,8 +222,8 @@ fn fixed<'c>(given: &'c [(usize, Fact)], case: &'c Case, column: usize) -> Optio
 
 /// True when `expr` reads the column called `column`.
 fn reads(expr: &Expr, column: &str) -> bool {
-    let mut inner = crate::sql::inside(expr);
-    matches!(expr, Expr::Column(c) if c.column == column) || inner.any(|e| reads(e, column))
+    matches!(expr, Expr::Column(c) if c.column == column)
+        || crate::sql::any_inside(expr, |child| reads(child, column))
 }
 
 /// The bound that ends a walk after the last key that begins with this one.
@@ -451,9 +451,13 @@ impl<'a> Source<'a> {
             return "OR arms reach the table by different paths";
         }
         let (parts, name) = (&reading.parts, self.column_name(at));
-        let parts = parts.iter().filter(|part| !part.columns.contains(&at));
-        let mut read = parts.filter(|part| reads(part.expr, name));
-        read.find_map(|part| part.kept).unwrap_or(UNREAD)
+        parts
+            .iter()
+            .find_map(|part| {
+                part.kept
+                    .filter(|_| !part.columns.contains(&at) && reads(part.expr, name))
+            })
+            .unwrap_or(UNREAD)
     }
 
     /// The column at `at`; one only an index over a JSON path has is named by the column it reads.

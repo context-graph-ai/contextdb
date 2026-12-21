@@ -533,7 +533,7 @@ pub(super) fn gather<'s>(expr: &'s Expr, found: &mut Vec<(&'s Select, Purpose)>)
         Expr::InSubquery { query, .. } => found.push((query, Purpose::Membership)),
         _ => {}
     }
-    inside(expr).for_each(|inner| gather(inner, found));
+    inside(expr, |inner| gather(inner, found));
 }
 
 /// How many FROM items and joins name `name` in the WITH SELECTs of `select` from `from` on, in

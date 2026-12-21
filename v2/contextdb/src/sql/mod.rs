@@ -16,7 +16,7 @@ pub(crate) use ast::{Expr, Statement, Statement as Plan};
 pub use parser::read_session_answers;
 pub(crate) use parser::{MAX_EXPR_NESTING, depth_error};
 pub(crate) use plan::Effect;
-pub(crate) use planner::{AGGREGATES, inside, inside_mut};
+pub(crate) use planner::{AGGREGATES, any_inside, inside, inside_mut, try_inside_mut};
 
 use crate::memory::{Lease, Quota};
 use crate::types::{Definition, Error, Result};

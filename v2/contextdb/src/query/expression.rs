@@ -603,8 +603,7 @@ fn like(text: &str, pattern: &str) -> bool {
 
 /// Whether `expr`, or an expression inside it, is one `is` answers true for.
 pub(super) fn holds(expr: &Expr, is: fn(&Expr) -> bool) -> bool {
-    let inner = crate::sql::inside(expr);
-    is(expr) || inner.into_iter().any(|inner| holds(inner, is))
+    is(expr) || crate::sql::any_inside(expr, |inner| holds(inner, is))
 }
 
 const NONFINITE_VECTOR: &str = "<=> needs finite vector components";
@@ -729,8 +728,7 @@ pub(super) fn mark(expr: &Expr, scope: &Scope, read: &mut [bool]) {
     {
         read[at] = true;
     }
-    let inner = crate::sql::inside(expr);
-    inner.for_each(|inner| mark(inner, scope, read));
+    crate::sql::inside(expr, |inner| mark(inner, scope, read));
 }
 
 /// Where a column sits in a row of its table.

@@ -640,7 +640,9 @@ fn copied(expr: &Expr) -> u64 {
         Expr::Column(c) => (c.column.len() + c.table.as_ref().map_or(0, String::len)) as u64,
         _ => 0,
     };
-    text + size_of::<Expr>() as u64 + crate::sql::inside(expr).map(copied).sum::<u64>()
+    let mut children = 0;
+    crate::sql::inside(expr, |child| children += copied(child));
+    text + size_of::<Expr>() as u64 + children
 }
 
 /// The rows `firsts` asks for: of each partition, the first rows in the window's order, read

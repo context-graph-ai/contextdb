@@ -9,7 +9,7 @@ use super::plan::{Each, Source, listed};
 use super::sort::Sort;
 use crate::memory::Lease;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{Expr, inside_mut};
+use crate::sql::{Expr, try_inside_mut};
 use crate::types::{ColumnDef, Error, Result, SortDirection, Value};
 
 /// What the column of a row's number is called and qualified with: no table has this name.
@@ -72,8 +72,7 @@ fn numbered(expr: &mut Expr, found: &mut Option<Expr>) -> Result<()> {
         order_by,
     } = expr
     else {
-        let mut inner = inside_mut(expr);
-        return inner.try_for_each(|inner| numbered(inner, found));
+        return try_inside_mut(expr, |inner| numbered(inner, found));
     };
     let refused = |form: &str| {
         let form = form.to_owned();
