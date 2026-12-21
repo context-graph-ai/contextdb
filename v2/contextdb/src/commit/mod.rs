@@ -115,9 +115,10 @@ pub struct DatabaseOpenOptions {
     pub disk_limit: Option<crate::types::DiskLimit>,
     /// Whether the open may make a store, or must replace one. The default,
     /// [`Create::IfMissing`], opens the store that is there or makes a new one;
-    /// [`Create::Never`] only opens a store that is there, or makes one in an empty `data`
-    /// file; [`Create::Fresh`] replaces the store that is there with a new, empty one. Either of
-    /// the last two returns [`crate::Error::StoreMissing`] when the folder holds no `data` file.
+    /// [`Create::Never`] only opens the `data` file that is there, making a store in it when it
+    /// is empty; [`Create::Fresh`] replaces the `data` file that is there with a new, empty
+    /// store. Either of the last two returns [`crate::Error::StoreMissing`] when the folder holds
+    /// no `data` file.
     pub create: Create,
     /// Host hooks; None uses CorePlugin. The same plug-in serves every scoped handle.
     pub plugin: Option<Arc<dyn DatabasePlugin>>,

@@ -275,23 +275,23 @@ pub(crate) fn channel_directory(folder: &Path) -> PathBuf {
     fs::read_link(folder.join(CHANNEL)).unwrap_or_else(|_| folder.into())
 }
 
-/// How a writable open treats its data file. Only the default, `IfMissing`, may make a store
-/// where there is none: the other two return [`crate::Error::StoreMissing`] when the folder
-/// holds no `data` file. [`crate::Database::created`] says whether the open made a new store.
+/// How a writable open treats the folder's `data` file. Only the default, `IfMissing`, goes
+/// on when there is no `data` file: the other two return [`crate::Error::StoreMissing`].
+/// [`crate::Database::created`] says whether the open made a new store.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Create {
-    /// Opens the store that is there, or makes a new, empty one when the folder or its `data`
-    /// file is missing. The folder is made too.
+    /// Opens the `data` file that is there, or makes a new, empty store when the folder or its
+    /// `data` file is missing. The folder is made too.
     #[default]
     IfMissing,
-    /// Opens the store that is there and never makes one: a missing `data` file returns
-    /// `StoreMissing`. A `data` file that is empty is made a store where it is.
+    /// Opens the `data` file that is there and makes no `data` file: a missing one returns
+    /// `StoreMissing`. A `data` file that is there but empty is made a new store in place.
     Never,
-    /// Throws the store that is there away and opens a new, empty one in its place. The new
-    /// store is made beside the old one and takes its place once its definitions are applied;
-    /// an open refused before then leaves the old store whole, and one refused after leaves the
-    /// new store, holding only those definitions. The old file's contents are never read. A missing `data` file returns `StoreMissing`, so this only ever
-    /// replaces a store.
+    /// Needs a `data` file to be there, whatever it holds, and replaces it with a new, empty
+    /// store; its old contents are never read. The new store is made beside the old file and
+    /// takes its place once its definitions are applied: an open refused before then leaves
+    /// the old file whole, and one refused after leaves the new store, holding only those
+    /// definitions. A missing `data` file returns `StoreMissing`.
     Fresh,
 }
 
