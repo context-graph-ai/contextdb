@@ -465,9 +465,11 @@ impl fmt::Display for Error {
             Error::SinkDeliveryNotOwed { sink, event_id } => write!(
                 f,
                 "sink '{sink}' owes no matching failed delivery of event {event_id}, so nothing \
-                 was skipped. SHOW SINKS gives the sink's oldest failed event as \
-                 blocked_on_event; skip that id. With ROUTE, name the route whose delivery \
-                 failed; without it, every failed delivery of the event is skipped"
+                 was skipped. Only a delivery that failed and is still owed can be skipped. \
+                 Check SHOW SINKS: blocked_on_event is the sink's oldest failed event still \
+                 owed, or NULL when it has none. Make sure the event id and the route are the \
+                 ones you meant before skipping again; with ROUTE only that route's failed \
+                 delivery is skipped, without it every failed delivery of the event is"
             ),
             Error::SinkCascadeDepthExceeded { sink, depth } => write!(
                 f,
@@ -511,8 +513,9 @@ impl fmt::Display for Error {
             ),
             Error::EventTooLarge => f.write_str(
                 "an event cannot be saved: its transaction saves more events than one commit \
-                 can number, or a name, key or list in it is longer than a saved event can \
-                 hold. Split the write into smaller transactions",
+                 can number, a name, key or list in it is longer than a saved event can hold, \
+                 or a sink would be owed more bytes than can be counted. Split the write into \
+                 smaller transactions, or shorten the name, key or list that is too long",
             ),
             Error::SinkIsSqlFunction { sink } => {
                 write!(f, "sink '{sink}' runs a SQL function and cannot accept a callback")
