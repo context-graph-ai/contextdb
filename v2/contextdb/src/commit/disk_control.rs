@@ -40,11 +40,12 @@
 //! # Event retention
 //!
 //! The log's declared size and age limits are applied before each write. A sink is owed an
-//! event until the event has been delivered to it. Retention never deletes an event owed to a
-//! sink that declares a backlog limit. Deleting events to free disk room keeps an owed event
-//! only for a sink whose backlog limit is set to refuse writes; events owed to any other sink
-//! can be deleted, and that sink records that it missed them. A raised disk limit is saved
-//! before the deletion so that the deletion can use the new space.
+//! event while its scan of the log has not yet passed the event, or while a delivery of the
+//! event to it is still pending. Retention never deletes an event owed to a sink that declares
+//! a backlog limit. Deleting events to free disk room keeps an owed event only for a sink whose
+//! backlog limit is set to refuse writes; events owed to any other sink can be deleted, and
+//! that sink records that it missed them. A raised disk limit is saved before the deletion so
+//! that the deletion can use the new space.
 
 use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};

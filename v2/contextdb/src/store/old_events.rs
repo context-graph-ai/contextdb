@@ -8,8 +8,8 @@
 //! deleted, while it is owed to a sink whose declaration keeps its owed events (any sink with a
 //! backlog limit, against the retention limits; only one that refuses writes past that limit,
 //! when a write needs disk room). The summary that records when the event's commit happened
-//! and who made it is protected with it. The code calls a protected
-//! event pinned, and a stretch of protected events within one commit a pinned run.
+//! and who made it is protected with it. The code calls a protected event pinned, and a
+//! stretch of protected events within one commit a pinned run.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
@@ -658,9 +658,10 @@ impl SinkChanges {
     }
 
     /// Settles every owed delivery of a deleted or erased event. When `overflow` names a sink
-    /// and its backlog byte limit, settles only that sink's deliveries, oldest first, until its
-    /// waiting bytes are within the limit. That sink's other deliveries of the same event, left
-    /// once the limit is met, become pending, so only the settled ones are dropped.
+    /// and its backlog byte limit, settles only that sink's deliveries of this event, while its
+    /// waiting bytes are over the limit; the caller hands it the sink's events oldest first.
+    /// That sink's other deliveries of the same event, left once the limit is met, become
+    /// pending, so only the settled ones are dropped.
     fn drop_deliveries(
         &mut self,
         changes: &ChangeSet,

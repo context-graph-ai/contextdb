@@ -69,9 +69,10 @@ pub(crate) struct Deliveries {
 }
 
 /// The thread that is running a sink callback, or dropping a sink's code. Only a running
-/// callback has a cause. The sink's name is moved here from the delivery's own string rather
-/// than copied, so no new memory is allocated for it, and it is moved back to the delivery when
-/// the call ends, even when the call panics.
+/// callback has a cause, and only a running callback has a sink's name. The caller's string
+/// holding that name is moved here rather than copied, so no new memory is allocated for it,
+/// and it is moved back to the caller when the call ends, even when the call panics. Dropping
+/// a sink's code passes an empty string.
 #[derive(Default)]
 struct ActiveCall {
     thread: Option<std::thread::ThreadId>,

@@ -29,10 +29,10 @@ const INDEX_BYTES: u64 = node::<(u64, usize)>();
 /// A first-in, first-out queue that can also find an entry by its hash.
 ///
 /// Every entry gets a number when it joins the queue, one more than the entry before it, and
-/// that number never changes while the entry waits. `index` maps each entry's hash to its
-/// number. `front` is the number of the entry now at the front of the queue, so an entry's
-/// place in `entries` is its number minus `front`. Taking the front entry off only adds one to
-/// `front`; no other entry's number has to change.
+/// that number never changes while the entry waits. `index` holds each entry's hash with its
+/// number; several entries can share a hash. `front` is the number of the entry now at the
+/// front of the queue, so an entry's place in `entries` is its number minus `front`. Taking the
+/// front entry off only adds one to `front`; no other entry's number has to change.
 struct Fifo<T> {
     entries: VecDeque<(u64, T)>,
     /// Each entry's hash and its number, so the entries with one hash are found together.
