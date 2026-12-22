@@ -23,7 +23,6 @@ case "$1" in
 esac
 box=$1 example=$2
 shift 2
-cd "$(dirname "$0")"
 program=$(cargo build --quiet --release --locked -p contextdb \
   --example "$example" --message-format=json | grep -o "\"executable\":\"[^\"]*/$example\"" \
   | tail -n 1 | cut -d '"' -f 4)

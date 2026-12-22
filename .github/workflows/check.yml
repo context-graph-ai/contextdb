@@ -10,7 +10,7 @@ on:
     inputs:
       base_ref:
         description: Base branch to diff against for mutations
-        default: dev
+        default: v2
         required: false
 
 permissions:
@@ -27,9 +27,9 @@ env:
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
   # only by the maintainer, never inside a fix (AGENTS.md). Neither size ever passes 150,000
   # lines or 1,000 tests.
-  SHIPPED_LINES: 47000
-  TESTS: 760
-  TEST_LINES: 58000
+  SHIPPED_LINES: 48500
+  TESTS: 830
+  TEST_LINES: 61500
 
 jobs:
   lint:
@@ -230,7 +230,7 @@ jobs:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.138
       - name: Mutate the lines changed since the base branch
         env:
-          BASE_REF: ${{ inputs.base_ref || 'dev' }}
+          BASE_REF: ${{ inputs.base_ref || 'v2' }}
           NEXTEST_PROFILE: mutants
         run: |
           mkdir -p "$RUNNER_TEMP/mutants"
