@@ -248,6 +248,68 @@ fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
     }
 }
 
+#[test]
+fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct CommitBudget(Mutex<Option<u32>>);
+
+    impl contextdb::DatabasePlugin for CommitBudget {
+        fn before_commit(
+            &self,
+            _: &contextdb::ChangeSet,
+            _: contextdb::CommitSource,
+        ) -> contextdb::Result<()> {
+            let mut budget = self.0.lock().unwrap();
+            if let Some(left) = budget.as_mut() {
+                *left = left.checked_sub(1).ok_or(Error::DiskLimitExceeded {
+                    operation: "plug-in",
+                    current_bytes: 1,
+                    limit_bytes: 1,
+                    hint: "test commit budget exhausted",
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    let now = Arc::new(AtomicU64::new(100));
+    let budget = Arc::new(CommitBudget::default());
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
+    options.plugin = Some(budget.clone());
+    options.schedule("fail", |_| Err(Error::PlanError("schedule refused".into())));
+    let db = support::workev::open_with(&support::folder("schedule-progress-on-failure"), options)
+        .unwrap();
+    db.run_all(&[
+        "CREATE SCHEDULE a_tick EVERY 10 SECONDS",
+        "CREATE SCHEDULE z_failure EVERY 10 SECONDS TX (fail) MISSED_TICK_POLICY 'fail-loud'",
+    ]);
+    support::declare_docs(&db, 2, "INDEXING_THRESHOLD 100000");
+    support::insert_doc(&db, 1, "a", Some(vec![1.0, 0.0])).unwrap();
+
+    // Admit the event tick and failed schedule settlement. Leave vector sealing for later.
+    *budget.0.lock().unwrap() = Some(2);
+    now.store(135, SeqCst);
+    let error = db.run_maintenance_cycle().unwrap_err();
+    assert!(matches!(error, Error::MissedTicksExceeded { ticks: 3, .. }));
+    let report = db.last_maintenance_cycle().unwrap().unwrap();
+    assert_eq!(report.failure, Some(error.to_string()));
+    assert_eq!(report.vector.maintenance_vectors_done, Some(0));
+    assert_eq!(report.vector.maintenance_vectors_remaining, Some(1));
+    assert_eq!(report.work_remaining, Some(true));
+    assert_eq!(
+        rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len(),
+        1
+    );
+
+    *budget.0.lock().unwrap() = None;
+    let next = db.run_maintenance_cycle().unwrap();
+    assert_eq!(next.vector.maintenance_vectors_done, Some(1));
+    assert_eq!(next.work_remaining, Some(false));
+    verify_and_close(db);
+}
+
 /// A closed store whose seven user commits saved nine events, and where each sits, oldest
 /// first: a CREATE TABLE's two, five inserts' one each, and a CREATE INDEX's two.
 fn store_with_events(name: &str) -> (PathBuf, Vec<EventId>) {

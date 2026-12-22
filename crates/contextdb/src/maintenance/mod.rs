@@ -120,8 +120,8 @@ fn stages(
         }),
     };
     let delivery = deliver(open, report)?;
-    let schedules = run_schedules(open);
-    let mut changed = schedules.as_ref().is_ok_and(|&ran| ran) || delivery.progressed;
+    let mut changed = delivery.progressed;
+    let schedules = run_schedules(open, &mut changed);
     // Rows removed in this cycle are gone before its vector steps, which build for what stays.
     let more_removal = remove::run(open, state, report, &check)?;
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
@@ -531,17 +531,16 @@ pub(crate) fn export(
     })
 }
 
-/// Runs due schedules against one clock sample. Reports committed progress.
+/// Runs due schedules against one clock sample. Keeps committed progress even on failure.
 /// TX schedules pause on an open without code. An event schedule saves its
 /// tick and next due time together even when no route matches.
-fn run_schedules(open: &Arc<Open>) -> Result<bool> {
+fn run_schedules(open: &Arc<Open>, changed: &mut bool) -> Result<()> {
     use crate::types::MissedTickPolicy::*;
     let Some(_running) = crate::system::try_locked(&open.triggers.running) else {
-        return Ok(false);
+        return Ok(());
     };
     let now = crate::system::now_millis(&*open.clock).max(0) as u64;
     let (_, catalog) = open.newest()?;
-    let mut changed = false;
     let mut failure = None;
     for name in catalog.schedules.keys() {
         loop {
@@ -598,7 +597,7 @@ fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                     staged.commit(ScheduleDue { schedule: name })
                 });
                 match saved {
-                    Ok(()) => changed = true,
+                    Ok(()) => *changed = true,
                     Err(Error::SinkBacklogFull { .. }) => break,
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -655,12 +654,13 @@ fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                 if same && settlement.catalog.schedules.get(name) == Some(&due) {
                     move_due(settlement.work(), next)?;
                     settlement.commit(Bookkeeping)?;
+                    *changed = true;
                 }
                 failure.get_or_insert(error);
                 break;
             }
-            changed = true;
+            *changed = true;
         }
     }
-    failure.map_or(Ok(changed), Err)
+    failure.map_or(Ok(()), Err)
 }
