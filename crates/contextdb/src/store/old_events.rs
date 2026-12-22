@@ -20,7 +20,7 @@ use super::events::{
 };
 use super::sinks::{OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id};
 use super::{ChangeSet, Read as _, STAGED_BYTES};
-use crate::memory::{Lease, Quota};
+use crate::memory::{Grows, Lease, Quota};
 use crate::types::event::EventId;
 use crate::types::{Ceiling, Error, Result, TxId};
 
@@ -145,6 +145,7 @@ impl Retention {
         summary: bool,
         keep_event: bool,
         pinned: Option<u64>,
+        staging_room: u64,
     ) {
         let from = cursor.from;
         cursor.from = id.following();
@@ -171,6 +172,8 @@ impl Retention {
             run.bytes += bytes;
         } else if pinned.is_some()
             && let Some(held) = &mut self.held
+            && growth_peak(&self.pinned, self.pinned.len() + 1)
+                <= held.free().saturating_sub(staging_room)
             && held.room(&mut self.pinned, usize::MAX).is_ok()
         {
             let after = *cursor;
@@ -253,7 +256,9 @@ impl DeletingOldEvents {
     ) -> Result<bool> {
         if self.count == 0 {
             self.first = id;
-        } else if sinks.staging_bytes(record) + delete_bill(self.count + 1) + changes.drain_due()
+        } else if sinks.staging_bytes(changes, record)
+            + delete_bill(self.count + 1)
+            + changes.drain_due()
             > changes.reserved.free()
         {
             return Ok(false);
@@ -266,7 +271,12 @@ impl DeletingOldEvents {
     }
 
     /// A retained key needs space only once the deletion range has begun.
-    fn keep(&mut self, id: EventId) -> Result<bool> {
+    fn keep(&mut self, id: EventId, staging_room: u64) -> Result<bool> {
+        if growth_peak(&self.kept, self.kept.len() + 1)
+            > self.kept_lease.free().saturating_sub(staging_room)
+        {
+            return Ok(false);
+        }
         match self.kept_lease.room(&mut self.kept, usize::MAX) {
             Err(Error::MemoryLimitExceeded { .. }) => return Ok(false),
             room => room?,
@@ -392,6 +402,7 @@ impl ChangeSet {
             kept_lease: self.reserved.split(0),
         };
         let mut age = None;
+        let mut staging_room = 0;
         // End the deletion range before the next recorded stretch of protected events, so its
         // keys need not be listed as kept.
         let next = next.filter(|run| run.first.commit() <= through);
@@ -426,7 +437,7 @@ impl ChangeSet {
                 }
             }
             if keep_event {
-                if deleting.count > 0 && !deleting.keep(id)? {
+                if deleting.count > 0 && !deleting.keep(id, staging_room)? {
                     scan.resume = Some(cursor);
                     return Ok(false);
                 }
@@ -437,6 +448,9 @@ impl ChangeSet {
                     scan.resume = Some(cursor);
                     return Ok(false);
                 }
+                staging_room = sinks.collected_staging_bytes(self)
+                    + delete_bill(deleting.count)
+                    + self.drain_due();
                 retained = remaining;
             }
             scan.advance(
@@ -445,6 +459,7 @@ impl ChangeSet {
                 summary.is_some(),
                 keep_event,
                 pinned.then(|| event_bill(value)),
+                staging_room,
             );
             keys -= 1;
             if within_size(retained) && saved_before.is_none() {
@@ -570,16 +585,15 @@ impl ChangeSet {
         else {
             return Ok(());
         };
-        let erased = self
-            .erased_event_bytes
-            .checked_add(bill - (EVENT_KEY_BYTES + 1))
-            .ok_or_else(|| self.damaged("erased event bytes overflow"))?;
         self.retention_changed = true;
         sinks.stage(self)?;
         let charge = self.counted(&at, 1)?;
-        self.stage_record(at, Some(vec![ERASED]), charge)?;
-        self.erased_event_bytes = erased;
-        Ok(())
+        // The tombstone and its byte deduction must leave in the same write-through part.
+        self.erased_event_bytes = self
+            .erased_event_bytes
+            .checked_add(bill - (EVENT_KEY_BYTES + 1))
+            .ok_or_else(|| self.damaged("erased event bytes overflow"))?;
+        self.stage_record(at, Some(vec![ERASED]), charge)
     }
 }
 
@@ -588,18 +602,40 @@ impl ChangeSet {
 struct SinkChanges {
     positions: BTreeMap<String, SinkPosition>,
     pending: Vec<(OwnedPendingId, Option<PendingDelivery>)>,
+    staged_bytes: u64,
     released: Released,
     held: Lease,
 }
 
+/// The peak additional charge from repeated `Lease::room` calls, including the old
+/// allocation still held when the replacement is charged.
+fn growth_peak<T>(list: &impl Grows<T>, needed: usize) -> u64 {
+    let initial = list.capacity();
+    let mut capacity = initial;
+    let mut peak = 0;
+    while capacity < needed {
+        let new_capacity = capacity + capacity.max(4);
+        peak = new_capacity + (capacity - initial);
+        capacity = new_capacity;
+    }
+    peak as u64 * size_of::<T>() as u64
+}
+
 impl SinkChanges {
-    /// The memory one staged sink record needs, with its two entries in the undo list.
-    const STAGED: u64 = STAGED_BYTES + 2 * 64 + 2 * size_of::<(super::Undo, u64)>() as u64;
+    // The staging charge counts both copies of each serialized key and the value (see sinks.rs).
+    fn position_bytes(sink: &str) -> u64 {
+        STAGED_BYTES + 2 * (2 + sink.len() as u64) + 58
+    }
+
+    fn pending_bytes(names: u64, present: bool) -> u64 {
+        STAGED_BYTES + 2 * (18 + names) + 9 * u64::from(present)
+    }
 
     fn new(mut held: Lease) -> Self {
         Self {
             positions: BTreeMap::new(),
             pending: Vec::new(),
+            staged_bytes: 0,
             released: Released::new(held.split(0)),
             held,
         }
@@ -607,11 +643,38 @@ impl SinkChanges {
 
     /// The positions and pending removals collected so far, plus the most the next
     /// event can add. Existing leases are already deducted from the free memory.
-    fn staging_bytes(&self, record: StoredEvent<'_>) -> u64 {
-        let staged = (self.positions.len() + self.pending.len()) as u64 * Self::STAGED;
-        record.routes().fold(staged, |bytes, route| {
-            bytes + 2 * Self::STAGED + 2 * route.sink.len() as u64 + route.route.len() as u64 + 192
-        })
+    fn staging_bytes(&self, changes: &ChangeSet, record: StoredEvent<'_>) -> u64 {
+        let mut staged = self.staged_bytes;
+        let mut collected = 0;
+        let mut routes = 0;
+        let mut positions = self.positions.len();
+        for route in record.routes() {
+            routes += 1;
+            let names = (route.sink.len() + route.route.len()) as u64;
+            collected += names;
+            staged += Self::pending_bytes(names, false);
+            if !self.positions.contains_key(route.sink) {
+                collected += route.sink.len() as u64 + 112;
+                staged += Self::position_bytes(route.sink);
+                positions += 1;
+            }
+        }
+        let pending = self.pending.len() + routes;
+        collected
+            + growth_peak(&self.pending, pending)
+            + staged
+            + Self::undo_room(changes, positions + pending)
+    }
+
+    fn collected_staging_bytes(&self, changes: &ChangeSet) -> u64 {
+        self.staged_bytes + Self::undo_room(changes, self.positions.len() + self.pending.len())
+    }
+
+    fn undo_room(changes: &ChangeSet, entries: usize) -> u64 {
+        // A streaming change set discards these undo entries immediately. The final
+        // write_room call still asks for one spare slot even though it appends no entry.
+        let entries = if changes.data.is_none() { entries } else { 0 };
+        growth_peak(&changes.calls, changes.calls.len() + entries + 1)
     }
 
     /// A sink is owed an event until its scan passes it, or longer while a delivery of it is
@@ -699,16 +762,18 @@ impl SinkChanges {
                     None => {
                         self.held.grow(route.sink.len() as u64 + 112)?;
                         self.positions.insert(route.sink.to_owned(), position);
+                        self.staged_bytes += Self::position_bytes(route.sink);
                     }
                 }
                 advanced |= unread;
             }
             if dropping != unread {
-                self.held
-                    .grow((route.sink.len() + route.route.len()) as u64)?;
+                let names = (route.sink.len() + route.route.len()) as u64;
+                self.held.grow(names)?;
                 self.held.room(&mut self.pending, usize::MAX)?;
                 let delivery = (!dropping).then_some(PendingDelivery::FRESH);
                 self.pending.push((pending_id.owned(), delivery));
+                self.staged_bytes += Self::pending_bytes(names, delivery.is_some());
             }
         }
         if let Some((sink, _)) = overflow

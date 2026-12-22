@@ -430,6 +430,7 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
                 key,
                 value.as_mut(),
                 write,
+                &mut changes.unwritten,
             )?;
             changes.reserved.shrink(given);
             if changes.data.is_some() {

@@ -646,6 +646,60 @@ fn a_sink_is_delivered_to_once_for_each_event() {
     }
 }
 
+#[test]
+fn purge_and_drop_keep_event_byte_counts_across_write_through_parts() {
+    for (row_count, erase) in [
+        (400, "PURGE FROM notes WHERE id > 0"),
+        (2048, "DROP TABLE notes"),
+    ] {
+        let folder = folder(&format!("erase-routed-events-{row_count}"));
+        let db = open(&folder);
+        db.run_all(&[
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+            "CREATE EVENT TYPE added WHEN INSERT ON notes INCLUDE (body)",
+            "SET EVENT_RETENTION_SIZE UNLIMITED",
+        ]);
+        // Staging eight sink positions per row fills a write-through part during erasure.
+        let sinks: Vec<_> = (0..8).map(|n| format!("audit_{n}")).collect();
+        for sink in &sinks {
+            run(&db, &format!("CREATE SINK {sink} TYPE callback"));
+            run(
+                &db,
+                &format!("CREATE ROUTE route_{sink} EVENT added TO {sink}"),
+            );
+        }
+        for first in (1..=row_count).step_by(128) {
+            let last = (first + 127).min(row_count);
+            let values: Vec<_> = (first..=last)
+                .map(|id| format!("({id}, 'saved body {id}')"))
+                .collect();
+            run(
+                &db,
+                &format!("INSERT INTO notes VALUES {}", values.join(",")),
+            );
+        }
+        let saved = insert_events(&db);
+        assert_eq!(saved.len(), row_count as usize);
+        for sink in &sinks {
+            assert_eq!(db.sink_metrics(sink).unwrap().queued, row_count as u64);
+        }
+        db.verify().expect("the routed log before erasure");
+
+        run(&db, erase);
+
+        assert!(insert_events(&db).is_empty());
+        for sink in &sinks {
+            assert_eq!(db.sink_metrics(sink).unwrap().queued, 0);
+        }
+        db.verify().expect("the event count after erasure");
+        close(db);
+        let records = raw::saved_event_records(&folder);
+        for id in saved {
+            assert_eq!(records[&id], [0], "event {id}");
+        }
+    }
+}
+
 // The connection row: a disconnected sink's actions wait for the next code, a connection a later
 // one replaced disconnects nothing, and a dropped connection leaves its code connected.
 fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
@@ -1094,6 +1148,33 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
         );
         assert_eq!(metrics.delivered as i64, rows, "{outcome}: delivered once");
     }
+}
+
+#[test]
+fn sliced_event_that_cannot_fit_preserves_the_saved_log() {
+    let path = folder("sliced-event-disk-limit");
+    let db = delivery_queue(&path, 0, 0);
+    run(&db, "INSERT INTO queued VALUES (1, 'saved')");
+    db.set_disk_limit(4 << 20).unwrap();
+    let saved = saved_events(&db);
+    // There is room to begin writing the event's slices, but saving the whole body
+    // would need far more room than retiring the saved events could make.
+    let body = large_text(Kind::Scattered, 2, 8 << 20);
+    let error = db
+        .execute(
+            "INSERT INTO queued VALUES (2, $body)",
+            &params! { "body" => body },
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, Error::DiskLimitExceeded { operation: "commit", hint, .. }
+            if *hint == "the write needs more room than deleting every saved event makes; raise the disk limit"),
+        "{error:?}"
+    );
+    assert_eq!(saved_events(&db), saved);
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM queued WHERE id = 2"), 0);
+    db.verify().unwrap();
 }
 
 #[test]

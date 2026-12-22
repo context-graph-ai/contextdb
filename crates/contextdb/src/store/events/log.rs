@@ -30,9 +30,11 @@ impl View {
     /// when none is kept, the place just past the last one deleted.
     pub(crate) fn oldest_event_mark(&self) -> Result<EventId> {
         let commit = TxId(self.number(OLDEST_EVENT_COMMIT)?);
-        let index = u32::try_from(self.number(OLDEST_EVENT_INDEX)?);
-        let index = index.map_err(|_| self.damaged("an invalid oldest-event mark"))?;
-        Ok(EventId::new(commit, index))
+        let index = self.number(OLDEST_EVENT_INDEX)?;
+        if index >= u64::from(u32::MAX) {
+            return Err(self.damaged("an invalid oldest-event mark"));
+        }
+        Ok(EventId::new(commit, index as u32))
     }
 
     /// The newest saved event, `None` when none is kept.

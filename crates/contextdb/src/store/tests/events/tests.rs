@@ -743,6 +743,88 @@ pub(super) fn a_packed_events_compressor_room_counts_towards_a_part_while_it_is_
 
 // ---- saved events: which are kept, the bytes they take, and which are deleted first ----
 
+#[test]
+fn oldest_event_mark_rejects_reserved_and_out_of_range_indexes() {
+    use super::super::disk::{OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX};
+
+    let folder = fresh_folder("oldest-event-mark-index-boundary");
+    drop(opened(&folder));
+    let reserved = u64::from(u32::MAX);
+    for index in [reserved - 1, reserved, reserved + 1] {
+        tamper(&folder, NUMBERS, |table| {
+            table.insert(OLDEST_EVENT_COMMIT, 1).unwrap();
+            table.insert(OLDEST_EVENT_INDEX, index).unwrap();
+        });
+        let (store, _) = opened(&folder);
+        let view = store.view().expect("a view");
+        let result = view.oldest_event_mark();
+        if index < reserved {
+            assert_eq!(result.unwrap(), EventId::new(TxId(1), u32::MAX - 1));
+        } else {
+            assert!(matches!(result, Err(Error::StoreCorrupted { reason, .. })
+                if reason == "an invalid oldest-event mark"));
+        }
+    }
+}
+
+#[test]
+fn event_id_following_crosses_reserved_indexes_and_saturates_at_the_end() {
+    let reserved = u32::MAX;
+    let final_commit = TxId(u64::MAX);
+    let preceding_commit = TxId(u64::MAX - 1);
+    for (id, next) in [
+        (
+            EventId::new(preceding_commit, reserved - 2),
+            EventId::new(preceding_commit, reserved - 1),
+        ),
+        (
+            EventId::new(preceding_commit, reserved - 1),
+            EventId::new(final_commit, 0),
+        ),
+        (
+            EventId::new(preceding_commit, reserved),
+            EventId::new(final_commit, 0),
+        ),
+        (
+            EventId::new(final_commit, reserved - 1),
+            EventId::new(final_commit, reserved),
+        ),
+        (
+            EventId::new(final_commit, reserved),
+            EventId::new(final_commit, reserved),
+        ),
+    ] {
+        assert_eq!(id.following(), next, "after {id}");
+    }
+}
+
+#[test]
+fn changes_read_staged_settings_including_default_before_the_base() {
+    use crate::settings::{Declared, Setting};
+
+    let (store, quota) = opened(&fresh_folder("staged-setting-overlay"));
+    let setting = Setting::StatementStatisticsLimit as usize;
+    let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    changes.put_setting(setting, Declared::Value(17)).unwrap();
+    store.commit(changes).unwrap();
+
+    for through in [false, true] {
+        let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+        if through {
+            store.through(&mut changes);
+        }
+        assert_eq!(changes.setting(setting).unwrap(), Declared::Value(17));
+        changes.put_setting(setting, Declared::Value(22)).unwrap();
+        assert_eq!(changes.setting(setting).unwrap(), Declared::Value(22));
+        changes.put_setting(setting, Declared::Default).unwrap();
+        assert_eq!(changes.setting(setting).unwrap(), Declared::Default);
+        assert_eq!(
+            changes.committed().setting(setting).unwrap(),
+            Declared::Value(17)
+        );
+    }
+}
+
 const ALL_EVENTS: u64 = u64::MAX;
 
 /// Commits `count` saved events of `len` scattered letters each, and with them deletes the
@@ -787,6 +869,117 @@ fn kept_events(store: &Store) -> (Vec<EventId>, u64) {
     view.events_oldest_first((Bound::Unbounded, Bound::Unbounded), &mut each)
         .expect("the saved events");
     (ids, bytes)
+}
+
+#[test]
+fn retention_fits_long_pending_keys_into_a_busy_write() {
+    let journal_limited = retain_with_long_pending_keys("retention-undo-growth", 18 * 1024);
+    let key_limited = retain_with_long_pending_keys("retention-long-pending-keys", 11 * 1024);
+    assert!(
+        key_limited < journal_limited,
+        "the long keys must limit progress before the undo journal fills"
+    );
+}
+
+fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
+    use super::super::old_events::delete_bill;
+    use super::super::{PendingDelivery, PendingId};
+
+    let (store, quota) = opened(&fresh_folder(folder));
+    let sink = "s".repeat(63);
+    let route = "r".repeat(63);
+    let event_route = EventRoute {
+        sink: &sink,
+        event_type: "due",
+        route: &route,
+    };
+    let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    let commit = Commit::new(changes.commit_number(), 0, Principal::HOST, None);
+    let mut ticks = Vec::new();
+    for _ in 0..64 {
+        let (event, bill) = changes
+            .put_schedule_due(commit, "nightly", &[event_route])
+            .unwrap();
+        let id = PendingId {
+            sink: &sink,
+            event,
+            route: &route,
+        };
+        changes.put_pending(id, PendingDelivery::FRESH).unwrap();
+        ticks.push((event, bill));
+    }
+    let next = ticks.last().unwrap().0.following();
+    changes
+        .add_waiting(
+            &sink,
+            next,
+            ticks.len() as u64,
+            ticks.iter().map(|t| t.1).sum(),
+        )
+        .unwrap();
+    store.commit(changes).unwrap();
+
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
+    let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    let commit = Commit::new(changes.commit_number(), 0, Principal::HOST, None);
+    let own = changes
+        .put_event(commit, declared(SchemaOp::Create, "CREATE TABLE orders ()"))
+        .unwrap();
+    for due in 0..111 {
+        changes.put_schedule("another-schedule", Some(due)).unwrap();
+    }
+    // The larger allowance lets pending removals approach the undo journal's next
+    // allocation. The smaller allowance runs out of room for the keys first.
+    let room = delete_bill(16) + staging_room;
+    quota
+        .set_ceiling(Ceiling::Bytes(quota.used() + room))
+        .unwrap();
+    assert!(
+        changes
+            .stage_old_events_deletion(
+                Ceiling::Bytes(0),
+                ALL_EVENTS,
+                &mut Retention::default(),
+                None,
+                None,
+                &|_| false,
+            )
+            .unwrap_or_else(|err| panic!("retention fits in {folder}: {err:?}"))
+    );
+    store
+        .commit(changes)
+        .expect("commit the write and retention");
+
+    let (kept, bytes) = kept_events(&store);
+    let deleted = ticks.len() + 1 - kept.len();
+    assert!(deleted > 0 && deleted < ticks.len());
+    let (kept_own, kept_ticks) = kept.split_last().unwrap();
+    assert_eq!(*kept_own, own);
+    let view = store.view().unwrap();
+    assert_eq!(view.saved_event_bytes().unwrap(), bytes);
+    assert_eq!(view.oldest_event_mark().unwrap(), kept_ticks[0]);
+    let mut lease = quota.lease(0, "read the sink position").unwrap();
+    let position = view.sink_position(&sink, &mut lease).unwrap().unwrap();
+    assert_eq!(position.next, next);
+    assert_eq!(position.waiting, kept_ticks.len() as u64);
+    assert_eq!(
+        position.waiting_bytes,
+        ticks[deleted..].iter().map(|t| t.1).sum::<u64>()
+    );
+    assert_eq!(position.missed_deliveries, deleted as u64);
+    assert_eq!(
+        position.missed_before,
+        Some(ticks[deleted - 1].0.following())
+    );
+    let mut pending = Vec::new();
+    view.pending_deliveries(&sink, None, &mut |id, _| {
+        assert_eq!(id.route, route);
+        pending.push(id.event);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(pending, kept_ticks);
+    deleted
 }
 
 pub(super) fn a_count_of_saved_event_bytes_below_the_events_is_damage_when_they_are_deleted() {

@@ -41,7 +41,7 @@ use std::ops::Range;
 
 use redb::ReadableTable as _;
 
-use super::disk::{EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, number};
+use super::disk::{EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, SLICE, number};
 use super::failure::Stored;
 use super::old_events::DeletingOldEvents;
 use super::write::{remove_slices, save_slices};
@@ -387,6 +387,7 @@ pub(super) fn write_or_remove_body_slices(
     key: &Key,
     value: Option<&mut Vec<u8>>,
     write: &redb::WriteTransaction,
+    unwritten: &mut u64,
 ) -> Stored<u64> {
     let Some(value) = value.filter(|v| v.first() != Some(&ERASED)) else {
         let old = vectors
@@ -402,8 +403,11 @@ pub(super) fn write_or_remove_body_slices(
         return Ok(0);
     }
     let at = value.len() - section.len();
-    let place = save_slices(beside, free, section, write)?;
     let bytes = section.len() as u64;
+    let first = *free;
+    let place = save_slices(beside, free, section, write).inspect_err(|_| {
+        *unwritten = bytes.saturating_sub((*free - first) * SLICE as u64);
+    })?;
     value.truncate(at);
     value.extend(bytes.to_le_bytes());
     value.extend(place.to_le_bytes());

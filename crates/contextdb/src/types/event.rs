@@ -62,12 +62,12 @@ impl EventId {
         Self::new(commit, index)
     }
 
-    /// A persisted sink cursor cannot use the reserved index at the end of a commit.
+    /// Advances past the reserved index, saturating at the greatest representable id.
     pub(crate) const fn following(self) -> Self {
-        if self.index == u32::MAX - 1 && self.commit.0 < u64::MAX {
+        if self.index >= u32::MAX - 1 && self.commit.0 < u64::MAX {
             return Self::new(TxId(self.commit.0 + 1), 0);
         }
-        Self::new(self.commit, self.index + 1)
+        Self::new(self.commit, self.index.saturating_add(1))
     }
 
     /// Moves the reserved end-of-commit index to index 0 of the next commit so a persisted

@@ -313,7 +313,10 @@ impl Read for ChangeSet {
         &self.base
     }
     fn setting(&self, at: usize) -> Result<crate::settings::Declared> {
-        self.base.setting(at)
+        match self.changed_setting(at) {
+            Some(value) => Ok(value),
+            None => self.base.setting(at),
+        }
     }
     fn valid(&self) -> Result<()> {
         self.base.valid()
