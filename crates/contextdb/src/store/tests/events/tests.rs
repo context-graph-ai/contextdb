@@ -184,10 +184,12 @@ pub(super) fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record
     position[41] = 6; // cascade limit
     position[42..50].copy_from_slice(&123_u64.to_le_bytes());
     position[50..58].copy_from_slice(&4_u64.to_le_bytes());
+    assert!(rejected(b"\x0ePs", &position), "bytes without deliveries");
+    position[12..20].copy_from_slice(&1_u64.to_le_bytes());
     assert!(matches!(
         super::super::read_record(b"\x0ePs", &position),
         Some(super::super::SinkRecord::Position("s", decoded))
-            if decoded.waiting_bytes == 123 && decoded.missed_deliveries == 4
+            if decoded.waiting == 1 && decoded.waiting_bytes == 123 && decoded.missed_deliveries == 4
                 && decoded.last_failure == Some(super::super::DeliveryFailure::CascadeLimit)
     ));
     for (field, at) in [("next", 8), ("missed_before", 37)] {
