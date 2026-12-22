@@ -171,6 +171,31 @@ fn a_principal_reads_the_rows_it_holds_a_grant_for_and_no_others() {
 }
 
 #[test]
+fn a_grant_matches_both_the_issuer_and_subject_of_a_service_principal() {
+    let db = notes("visibility-service-grants");
+    let by_key = "SELECT payload FROM notes WHERE id = 5";
+    let billing = Principal::of(contextdb::Subject::id("service", "billing").unwrap());
+    let reader = named(&db, billing);
+
+    grant(&db, 3, "service", "shipping", acl(3));
+    grant(&db, 4, "agent", "billing", acl(3));
+    refused(&reader, by_key, Rule::Grant, "notes");
+
+    grant(&db, 5, "service", "billing", acl(3));
+    assert_eq!(texts(&reader, by_key), ["note-5"]);
+
+    for handle in [
+        named(&db, Principal::HOST),
+        in_contexts(&db, &[1]),
+        with_labels(&db, &["public"]),
+    ] {
+        refused(&handle, by_key, Rule::NoPrincipal, "notes");
+    }
+    let unnarrowed = db.scoped_with_constraints(None, None, None);
+    assert_eq!(texts(&unnarrowed, by_key), ["note-5"]);
+}
+
+#[test]
 fn a_handle_with_a_context_and_a_principal_sees_only_granted_rows_of_its_context() {
     let db = notes("visibility-context-and-principal");
     let both = |numbers: &[u128], principal: Principal| {

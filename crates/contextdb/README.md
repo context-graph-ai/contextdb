@@ -983,15 +983,20 @@ A table opts in by declaring a column:
   and a label the handle holds; it hides no row. `SCOPE_LABEL_READ ('a') WRITE ('a', 'b')` hides
   rows as well: a handle that holds labels reads the rows whose label is on the read list and
   one it holds, and a row with no label is hidden from it; it writes under the write list.
-- `ACL REFERENCES grants(acl_id)` on a `UUID` column: a row is shown to an agent or a person that
-  holds a grant for its `acl_id`. A grant is a row of the table `grants` whose `acl_id`, `issuer`
-  (`agent` or `human`, TEXT) and `subject` (the name, TEXT) equal the row's access ID and the
-  handle's principal exactly; the grant row has to be visible to the handle too. A grant table
-  that is missing or lacks one of those three columns, or has one of the wrong type, refuses a
-  handle that needs grants with `SchemaInvalid` naming the first flaw, for reads and writes alike. Omitting the principal (`None`) with no Contexts or labels skips grants;
-  passing `Some(Principal::HOST)` explicitly declares the host (which holds no grants) and is
-  refused (`PrincipalRequired`), as is a handle that declares Contexts or labels with no
-  principal, or acts as any issuer other than `agent` and `human`.
+- `ACL REFERENCES grants(acl_id)` on a `UUID` column: a row is shown to a principal that holds a
+  grant for its `acl_id`. A grant is a row of the table `grants` whose `acl_id` equals the row's
+  access ID and whose `issuer` and `subject` (both TEXT) equal the issuer and name of the
+  handle's principal exactly; the grant row has to be visible to the handle too. Any issuer
+  works the same way: `Principal::agent("ann")` matches `('agent', 'ann')`,
+  `Principal::human("bob")` matches `('human', 'bob')`, and
+  `Principal::of(Subject::id("service", "billing")?)` matches `('service', 'billing')`. A
+  principal made with `Principal::delegated` is matched by its actor, not by whom it acts for.
+  A grant table that is missing or lacks one of those three columns, or has one of the wrong
+  type, refuses a handle that needs grants with `SchemaInvalid` naming the first flaw, for reads
+  and writes alike. A handle that declares no principal (`None`), no Contexts and no labels skips
+  grants. A handle that declares Contexts or labels needs a principal with an issuer and a name:
+  with `None` it is refused with `PrincipalRequired`. `Some(Principal::HOST)` has neither, so it
+  is refused the same way, with or without Contexts or labels.
 
 What a narrowed handle gets:
 
