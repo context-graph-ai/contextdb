@@ -133,3 +133,36 @@ SELECT x FROM (SELECT x FROM (SELECT 1 AS x) d1) d2;
 ----
 x  (read 0, compared 0)
 1
+
+# A scalar refusal has no result type, even when another scalar SELECT passes it on.
+SELECT 1 WHERE TRUE OR (SELECT RAISE('x')) = 1;
+----
+?column?  (read 0, compared 0)
+1
+
+SELECT 1 WHERE (SELECT RAISE('x')) = 1;
+----
+error: Raised | x
+
+SELECT TRUE AS kept WHERE TRUE OR FALSE = (SELECT (SELECT RAISE('nested')));
+----
+kept  (read 0, compared 0)
+true
+
+SELECT 1 WHERE FALSE = (SELECT (SELECT RAISE('nested')));
+----
+error: Raised | nested
+
+SELECT 1 WHERE (SELECT RAISE('empty') WHERE FALSE) IS NULL;
+----
+?column?  (read 0, compared 0)
+1
+
+# A refusal elsewhere in the query cannot erase the type of a projected value.
+SELECT 1 WHERE TRUE OR (SELECT 'text' WHERE RAISE('unused')) = 1;
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+SELECT 1 WHERE TRUE OR (SELECT COALESCE('text', RAISE('unused'))) = 1;
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER

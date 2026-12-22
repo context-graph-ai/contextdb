@@ -255,6 +255,20 @@ fn frame<R>(
     framed
 }
 
+/// Only the projection determines the type. A refusal in a WHERE or in an
+/// argument to a typed expression leaves the projected type intact.
+fn raises_instead(query: &Select) -> bool {
+    let [column] = query.columns.as_slice() else {
+        return false;
+    };
+    query.union.is_empty()
+        && match &column.expr {
+            Expr::Raise { .. } => true,
+            Expr::Subquery(inner) => raises_instead(inner),
+            _ => false,
+        }
+}
+
 /// Works out each SELECT of `found`, written inside a statement whose relations FROM names
 /// `outer`, `depth` statements deep: its values, under the place its text begins.
 pub(super) fn values(
@@ -275,7 +289,9 @@ pub(super) fn values(
                     "a SELECT inside an expression gives one column".to_owned(),
                 ));
             };
-            column_type = Some(column.column_type);
+            // A scalar RAISE never returns a value. Do not adopt the TEXT default
+            // required by a relation's ColumnDef, even through another scalar SELECT.
+            column_type = (!raises_instead(query)).then_some(column.column_type);
             let mut found = List::Memory(Vec::new());
             let mut disk = (
                 given.ctx.disk.filter(|_| purpose == Purpose::Membership),
