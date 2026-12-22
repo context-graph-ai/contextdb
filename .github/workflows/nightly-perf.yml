@@ -1,6 +1,10 @@
 name: Nightly Perf
 
 on:
+  push:
+    branches: [v2]
+  pull_request:
+    branches: [v2]
   schedule:
     - cron: '30 3 * * *'
   workflow_dispatch:
@@ -28,7 +32,7 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-nextest@0.9.138
-      - run: cargo nextest run --manifest-path v2/Cargo.toml --workspace --locked --cargo-profile release --profile nightly
+      - run: cargo nextest run --workspace --locked --cargo-profile release --profile nightly
 
   scale:
     runs-on: ubuntu-latest
@@ -38,4 +42,4 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-nextest@0.9.138
-      - run: cargo nextest run --manifest-path v2/Cargo.toml --locked --cargo-profile release --profile release --test find_at_scale -E 'test(=a_million_sightings_are_found_with_the_recorded_work_recall_and_length)'
+      - run: cargo nextest run --locked --cargo-profile release --profile release --test find_at_scale -E 'test(=a_million_sightings_are_found_with_the_recorded_work_recall_and_length)'

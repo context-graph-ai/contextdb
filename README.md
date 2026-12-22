@@ -1,353 +1,112 @@
-<p align="center">
-  <img src="assets/banner.svg" alt="contextdb" width="800">
-</p>
+# contextdb 2
 
-[![CI](https://github.com/context-graph-ai/contextdb/actions/workflows/ci.yml/badge.svg)](https://github.com/context-graph-ai/contextdb/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/contextdb-engine)](https://crates.io/crates/contextdb-engine)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![docs.rs](https://docs.rs/contextdb-engine/badge.svg)](https://docs.rs/contextdb-engine)
+This workspace contains the contextdb library (`crates/contextdb/`) and SQL shell
+(`crates/contextdb-cli/`). Both use `contextdb-redb`, a storage library based on redb 5.0.0.
+The fork is tested in [its own repository](https://github.com/context-graph-ai/redb)
+and pinned by commit in `crates/contextdb/Cargo.toml`. The [library guide](crates/contextdb/README.md)
+covers SQL, the Rust API, and the shell.
 
-# contextdb
+Every command below is run from the repository root. Pull requests go to the `dev` branch, where
+`.github/workflows/check.yml` owns the complete hosted check. The commands below are
+the local core; hosted jobs also check that every public item the storage library adds has a
+caller in the store module, rustdoc, code/test counts and instruction cost. Tests run on Linux x86-64, Linux ARM64 and macOS;
+format, lint and the oldest-Rust check run on Linux.
 
-An embedded database for agentic memory systems. Relational storage, graph traversal, and vector similarity search under unified MVCC transactions — in a single file, in a single process. Every agent, device, or service runs its own contextdb, and each one works standalone. Instances sync bidirectionally with per-table conflict resolution, so knowledge learned by one becomes available to all: machines on one LAN sync over [iroh](https://www.iroh.com/) with no server setup, and how you wire production (including an optional SyncServer) is your choice. No port forwarding, no VPN — a node behind NAT dials outbound.
+## The whole check
 
-If you're building agent memory today, you're probably stitching together SQLite for state, a vector database for embeddings, and application code for graph traversal. contextdb replaces all three — and adds **enforceable policy constraints** (state machines, DAG enforcement, cascading propagation) that the database guarantees, not application code.
+Tests run under [cargo-nextest](https://nexte.st), which stops a test that hangs and names it;
+install it once with `cargo install cargo-nextest --version 0.9.138 --locked`.
 
-contextdb ships no built-in schema. You define your own tables and attach policy to them. The `decisions` table below — and the agentic-memory tables (`observations`, `intentions`, `digests`) used as running examples throughout these docs — is one example schema, not something contextdb requires:
-
-```
-contextdb> UPDATE decisions SET status = 'draft' WHERE id = '550e8400...';
-Error: invalid state transition: active -> draft
-```
-
-No PostgreSQL-style validation triggers. No duplicated application-side
-constraint checks. The database enforces policy invariants, while host
-callbacks are reserved for explicit observation/cascade workflows.
-
-SQL, `<=>`, and `GRAPH_TABLE ... MATCH` follow existing conventions — the comparison with SQLite, the hybrid query, and the design envelope are in [Why contextdb?](docs/why-contextdb.md).
-
-**Language support:** contextdb is a Rust library and CLI today. Python and TypeScript bindings are on the roadmap — contributions welcome.
-
-**Website:** [contextdb.tech](https://contextdb.tech) · **Docs:** [contextdb.tech/docs](https://contextdb.tech/docs/) · **How it works:** [contextdb.tech/how-it-works](https://contextdb.tech/how-it-works)
-
-The website's `/docs/` opens the development documentation, `/docs/dev/` selects development explicitly, and `/docs/releases/<version>/` selects a release.
-
-See [Why contextdb?](docs/why-contextdb.md) for the full problem statement, or jump to [Getting Started](docs/getting-started.md) to try it in 2 minutes.
-
-## Try it
-
-With Rust and Cargo installed:
-
-```bash
-cargo install contextdb-cli
-db="$(mktemp -d)/demo.db"
-printf "SELECT 1;\n" | contextdb "$db" --write --json
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
+cargo +1.90 check --workspace --locked
 ```
 
-Then try the [state-machine example](#or-explore-with-the-cli) or embed the library below.
+The last line checks the oldest Rust the packages declare (`rustup toolchain install 1.90`
+first). The workflow also states three sizes: the library and the program in lines rounded up to 500
+(`SHIPPED_LINES`), the tests in number rounded up to 10 (`TESTS`) and the lines of tests rounded
+up to 500 (`TEST_LINES`). It fails when one is passed or is no longer within that distance, and
+`AGENTS.md` says when a number may be moved. It also refuses a shipped file longer
+than 1,500 lines, a test-only name in shipped code, an ignored test and an `allow` attribute
+beyond the nine `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
 
-## Use It As a Library
+## Hosted checks
 
-contextdb is an embedded database. The primary interface is the Rust API:
+The lint job also runs:
 
-```rust
-use contextdb_core::Value;
-use contextdb_engine::Database;
-use std::collections::HashMap;
-
-let db = Database::open(std::path::Path::new("./my.db"))?;
-
-let params = HashMap::new();
-
-db.execute(
-    "CREATE TABLE observations (
-       id UUID PRIMARY KEY,
-       data JSON,
-       embedding VECTOR(384)
-     ) IMMUTABLE",
-    &params,
-)?;
-
-// Insert with parameters
-let mut params = HashMap::new();
-params.insert("id".into(), Value::Uuid(uuid::Uuid::new_v4()));
-params.insert("data".into(), Value::Json(serde_json::json!({"type": "sensor"})));
-params.insert("embedding".into(), Value::Vector(vec![0.1; 384]));
-
-db.execute(
-    "INSERT INTO observations (id, data, embedding) VALUES ($id, $data, $embedding)",
-    &params,
-)?;
-
-// Vector similarity search
-let mut query_params = HashMap::new();
-query_params.insert("query".into(), Value::Vector(vec![0.1; 384]));
-
-let result = db.execute(
-    "SELECT id, data FROM observations ORDER BY embedding <=> $query LIMIT 10",
-    &query_params,
-)?;
-
-// Graph traversal
-let mut graph_params = HashMap::new();
-graph_params.insert("start".into(), Value::Uuid(uuid::Uuid::new_v4()));
-
-let result = db.execute(
-    "SELECT target_id FROM GRAPH_TABLE(
-       edges MATCH (a)-[:DEPENDS_ON]->{1,3}(b)
-       WHERE a.id = $start
-       COLUMNS (b.id AS target_id)
-     )",
-    &graph_params,
-)?;
-
-// Subscribe to commits
-let rx = db.subscribe();
-// rx is a std::sync::mpsc::Receiver<CommitEvent>
+```sh
+./fork-entry-points.sh
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
 ```
 
-**Ownership:** a database file has exactly one writer at a time; reading is a
-separate door that does not take the write lock. See
-[Store Ownership & Concurrency](docs/architecture.md#store-ownership--concurrency)
-and the CLI contract in [`docs/cli.md`](docs/cli.md#cli-client-contextdb).
+The workflow checks shipped lines, test cases, test lines, file lengths, test-only names,
+ignored tests, allow attributes and named documentation guards. Exact ceilings are its
+`SHIPPED_LINES`, `TESTS` and `TEST_LINES` environment entries. Shipped lines and the
+1,500-line file limit cover the two workspace members' source trees, excluding `tests.rs`;
+examples are excluded. The test-case count adds all nextest cases (including
+those outside the default filter) and one per SQL script, excluding doc tests.
+Test lines count the `.rs` and `.sql` files under `crates/*/tests` and every `tests.rs`, skipping
+blank lines and lines that begin with `//` or `--`.
 
-### Triggers
+The default nextest filter in `.config/nextest.toml` leaves out 17 terms: the million-row
+load and the million-row append, the 100,000- and million-sighting scale tests, the whole
+`performance_bars` binary, every `streaming::` and every `at_the_cap::` test, the two damage
+tables of `store::tests` and `schema::tests`, the standalone `DELETE` membership comparison, the
+test that verifies `PURGE` leaves no copy in either commit slot, the same-rows size test, the
+vector-build kill test, the event-route kill test, the two bound tests of `bound_find.rs` and
+the auto-over-ten-thousand test of `vectors_index.rs`. On each pull request the `release` job
+runs all of them in release mode except the million-row append and the million-sighting test,
+which no hosted job runs; run those with `--cargo-profile release --profile release`. A
+manually dispatched run adds 16 mutation shards. The default command alone does not exercise
+these jobs. Read `.config/nextest.toml` and the `release` job for their exact filters.
 
-contextdb rejects PG-style validation triggers as an invariant mechanism:
-constraints such as `STATE MACHINE`, `IMMUTABLE`, `DAG`, and `PROPAGATE` are
-engine-enforced. It supports two handler kinds: transactional trigger handlers
-prepare related records inside the firing transaction, and sink handlers deliver
-external actions after a durable commit. A trigger may complete a dependency
-such as a referenced parent. The engine validates the complete write set,
-including callback-created records, and commits all records and pending sink
-deliveries together or none of them.
+The pull-request release job also compares instructions per consumer statement between
+the merge base and head, using each revision's own `measure` example. Removing a workload
+fails. A rise above 2% fails unless a commit subject or body contains a line beginning
+`cost: <workload> +<change>% <reason>`, where `<change>` is the measured percentage to
+one decimal place and the space after `%` is required. Use the measured workload name
+and explain the cause; the line records an accepted cost, not a fabricated allowance.
+The complete base/head measurement procedure is the `release` job in
+[the workflow](.github/workflows/check.yml); run it when changing statement cost.
+Each job has its own timeout; the workflow does not promise a total duration.
 
-```rust
-use contextdb_core::Value;
-use contextdb_engine::Database;
-use std::collections::HashMap;
+## One test
 
-let db = Database::open(std::path::Path::new("./my.db"))?;
-db.execute("CREATE TABLE observation (id UUID PRIMARY KEY)", &HashMap::new())?;
-db.execute(
-    "CREATE TABLE derived (id UUID PRIMARY KEY, observation_id UUID)",
-    &HashMap::new(),
-)?;
-db.execute(
-    "CREATE TRIGGER observation_seen ON observation WHEN INSERT",
-    &HashMap::new(),
-)?;
-
-db.register_transactional_trigger_callback("observation_seen", |db, ctx| {
-    db.execute_in_tx(
-        ctx.tx,
-        "INSERT INTO derived (id, observation_id) VALUES ($id, $observation)",
-        &HashMap::from([
-            ("id".to_string(), Value::Uuid(uuid::Uuid::new_v4())),
-            (
-                "observation".to_string(),
-                ctx.row_values.get("id").cloned().unwrap_or(Value::Null),
-            ),
-        ]),
-    )?;
-    Ok(())
-})?;
-db.complete_initialization()?;
+```sh
+cargo nextest run -p contextdb a_fresh_store_is_one_folder_and_works_with_no_configuration
 ```
 
-The trigger handler runs synchronously inside the firing transaction's commit
-window. It must only prepare database work; a later constraint check, plugin,
-or durable write can still reject the transaction. Do not send notifications,
-publish user-facing events, or perform irreversible work from this handler.
-Declare an event type, sink and route for a notification record, insert that
-record in the same transaction, and register the sink with `register_sink`.
-The existing durable queue invokes the sink only after commit, preserves pending
-work across restart, and retries with the same `SinkEvent::action_id`. Receivers
-that support deduplication should key on that identity. A sink that loses an
-acknowledgement can return `SinkError::OutcomeUncertain`; `sink_metrics().uncertain`
-exposes that uncertainty while delivery remains pending. An endpoint without
-deduplication cannot be promised exactly-once effects.
-Scheduled transaction callbacks use the same commit boundary for their rows
-and routed pending actions. A sink panic after delivery begins is also treated
-as an uncertain outcome and retried with the same action identity.
-<!-- enforced by: tests/integration/transactional_callback_delivery.rs::callback_created_dependency_commits_with_observation_and_pending_delivery, tests/integration/transactional_callback_delivery.rs::final_commit_validation_failure_discards_callback_records_delivery_and_event, tests/integration/transactional_callback_delivery.rs::restart_after_commit_recovers_pending_action_and_delivers_committed_records, tests/integration/transactional_callback_delivery.rs::lost_acknowledgement_retries_same_identity_and_deduplicates_visible_event, tests/integration/transactional_callback_delivery.rs::scheduled_action_identity_survives_drained_queue_and_restart, tests/integration/transactional_callback_delivery.rs::delivery_panic_retains_uncertain_action_for_restart_and_deduplicated_retry -->
+The Rust tests of the library are in `crates/contextdb/tests/`, the ones that kill a process in
+`crates/contextdb/tests/crash/`, and the program's in `crates/contextdb-cli/tests/`. A test uses only what a
+user of the library or the program has.
 
-`DatabasePlugin::post_query(Success)` for a statement staged in a private
-transaction means that statement succeeded, not that the transaction committed.
-Use post-commit sink delivery for a durable external signal.
+## One SQL script
 
-Same-DB cross-thread writers wait-and-proceed inside the engine, unrelated
-databases proceed independently, same-thread callback reentry receives
-`CallbackReentry`, callback tx-bound handles stay isolated to the runner
-thread, cron same-DB contention remains immediate, and an unhealthy wait trips
-the bounded deadlock guard with a structured `tracing::warn!`.
+A script in `crates/contextdb/tests/sql/` is statements with the output expected of each; the format is
+described at the top of `crates/contextdb/tests/sql.rs`. One test runs them all. To run one file:
 
-The hybrid `GRAPH_TABLE` + `<=>` query is in [Why contextdb?](docs/why-contextdb.md#one-query-three-subsystems).
-
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-contextdb-engine = "1.0.0"
-contextdb-core = "1.0.0"
-uuid = { version = "1", features = ["v4"] }
-serde_json = "1"
+```sh
+SQL_SCRIPT=keys.sql cargo test -p contextdb --test sql
 ```
 
-## Install
+To rewrite the expected output of the scripts from what the engine now answers, then read the
+diff before committing it:
 
-For packaged binaries and the current development-download status, see
-[Downloads](docs/download.md). The permanent
-[latest development download](https://github.com/context-graph-ai/contextdb/releases/tag/dev-latest)
-uses stable filenames; availability and required verification are in that guide.
-
-```bash
-# Install the CLI
-cargo install contextdb-cli
-
-# Or run the sync server
-cargo install contextdb-server
-
-# Or via Docker (no clone needed)
-curl -O https://raw.githubusercontent.com/context-graph-ai/contextdb/main/docker-compose.yml
-docker compose up
+```sh
+UPDATE_EXPECTED=1 cargo test -p contextdb --test sql
 ```
 
-On startup the server prints its enrollment ticket to stdout — its
-cryptographic identity plus reachable addresses — as `enrollment ticket: <...>`.
-Copy that ticket and pass it to an edge with `--sync-endpoint` to connect (see
-[CLI Reference](docs/cli.md)). For scripting, `--show-ticket` prints the bare
-ticket and exits, and `--ticket-file <path>` writes it to a file. With Docker,
-the ticket appears in `docker compose logs`.
+## Measurements
 
-The server keeps its identity in `<db-path>.fabric-identity.key` — a secret you
-should back up and never commit to git (losing it changes the node's identity
-and invalidates its tickets). See the [CLI Reference](docs/cli.md) for the full
-list of files it writes.
+`./numbers.sh` prints the numbers in the library's README for the commit it is run at. It only
+measures: it never passes or fails, and the check does not run it.
 
-## Or Explore With the CLI
-
-If a store was written by an earlier build, it is not read. Move it aside and
-create the store again.
-
-```bash
-cargo build --release -p contextdb-cli
-./target/release/contextdb ./my.db --write
-```
-
-```
-contextdb> CREATE TABLE decisions (id UUID PRIMARY KEY, status TEXT NOT NULL)
-           STATE MACHINE (status: draft -> [active, rejected], active -> [superseded]);
-ok (rows_affected=0)
-
-contextdb> INSERT INTO decisions VALUES ('550e8400-e29b-41d4-a716-446655440000', 'draft');
-ok (rows_affected=1)
-
-contextdb> UPDATE decisions SET status = 'active' WHERE id = '550e8400-e29b-41d4-a716-446655440000';
-ok (rows_affected=1)
-
-contextdb> UPDATE decisions SET status = 'draft' WHERE id = '550e8400-e29b-41d4-a716-446655440000';
-Error: invalid state transition: active -> draft
-
-contextdb> .schema decisions
-CREATE TABLE decisions (
-  id UUID PRIMARY KEY,
-  status TEXT NOT NULL
-) STATE MACHINE (status: active -> [superseded], draft -> [active, rejected]);
-```
-
-### Two-Vector Walkthrough
-
-```sql
-CREATE TABLE evidence (id UUID PRIMARY KEY, vector_text VECTOR(4), vector_vision VECTOR(8));
-INSERT INTO evidence (id, vector_text, vector_vision) VALUES
-  ('11111111-1111-1111-1111-111111111111', [1,0,0,0], [0,1,0,0,0,0,0,0]);
-SHOW VECTOR_INDEXES;
-SELECT id FROM evidence ORDER BY vector_text <=> '[1,0,0,0]' LIMIT 1;
-SELECT id
-FROM evidence
-ORDER BY vector_text <=> ROW_VECTOR('evidence', 'vector_text', '11111111-1111-1111-1111-111111111111')
-LIMIT 1;
-```
-
-This release ships exact vector search only. `AUTO` and `EXACT` compare allowed stored vectors within the active budgets; `INDEXED` returns `VectorIndexedRouteUnavailable`. The clustered index is switched off: commits and maintenance do not build or write it, and queries and inspection do not read it. Index policy declarations are retained but do not enable an index.
-<!-- enforced by: a_search_is_exact_with_no_index_built::an_auto_find_answers_exactly_after_commit_with_no_maintenance, a_search_is_exact_with_no_index_built::indexed_is_refused_at_every_door, a_search_is_exact_with_no_index_built::no_cycle_or_commit_builds_or_writes_an_index, a_search_is_exact_with_no_index_built::declared_index_policy_is_recorded_and_has_no_effect -->
-
-Every `VECTOR(N)` column can be queried with `<=>`; see [the vector reference](docs/query-language.md#vector-similarity-search).
-<!-- enforced by: a_search_is_exact_with_no_index_built::an_auto_find_answers_exactly_after_commit_with_no_maintenance, a_search_is_exact_with_no_index_built::indexed_is_refused_at_every_door, a_search_is_exact_with_no_index_built::no_cycle_or_commit_builds_or_writes_an_index, a_search_is_exact_with_no_index_built::declared_index_policy_is_recorded_and_has_no_effect -->
-
-## What It Does
-
-**Relational (PostgreSQL-compatible SQL)** — SELECT, INSERT, UPDATE, DELETE, JOINs (INNER/LEFT), CTEs, upsert (`ON CONFLICT DO UPDATE`), DISTINCT, LIMIT, IN with subqueries, LIKE, BETWEEN, parameter binding (`$name`).
-
-**Graph (SQL/PGQ-style)** — `GRAPH_TABLE(... MATCH ...)` following SQL/PGQ conventions for bounded BFS, typed edges, variable-length paths (`{1,3}`), and direction control. DAG constraint enforcement prevents cycles. State propagation cascades changes along graph edges.
-
-**Vector (pgvector conventions)** — Cosine similarity via `<=>`, with a bound vector, literal, or persisted `ROW_VECTOR`.
-
-This release ships exact vector search only. `AUTO` and `EXACT` compare allowed stored vectors within the active budgets; `INDEXED` returns `VectorIndexedRouteUnavailable`. The clustered index is switched off: commits and maintenance do not build or write it, and queries and inspection do not read it. Index policy declarations are retained but do not enable an index.
-<!-- enforced by: a_search_is_exact_with_no_index_built::an_auto_find_answers_exactly_after_commit_with_no_maintenance, a_search_is_exact_with_no_index_built::indexed_is_refused_at_every_door, a_search_is_exact_with_no_index_built::no_cycle_or_commit_builds_or_writes_an_index, a_search_is_exact_with_no_index_built::declared_index_policy_is_recorded_and_has_no_effect -->
-
-
-**Unified transactions** — One transaction atomically updates relational rows, graph adjacency structures, and vector indexes. One read snapshot sees consistent state across all three. MVCC with consistent snapshots — readers never block writers.
-
-**Enforceable policy constraints** — `IMMUTABLE` tables, `STATE MACHINE` column transitions, `DAG` cycle prevention, single-column and composite foreign keys, `RETAIN` with TTL expiry, `PROPAGATE` for cascading state changes along edges and foreign keys. Enforced by the database — no application code can bypass them.
-
-**Collaborative sync** — Every contextdb instance is a full read-write database. Each works standalone, and instances sync bidirectionally by dial-by-key: a peer is reached through its own cryptographic identity (its enrollment ticket), not a broker address — nothing to install or expose. Machines on one LAN sync over iroh with no server setup, no external infrastructure and no internet, over direct connections; the default configuration contacts no third-party service. Crossing networks, the operator either self-hosts a small stateless relay or opts into the free public relays — connectivity is never a paid feature. Offline-first: each database works independently, syncing changesets when connected. Conflict policy and travel direction are declared on the table; see [`docs/query-language.md`](docs/query-language.md#table-options) and the recipe in [`skills/sync`](skills/sync/SKILL.md#7-a-delete-that-stays-deleted--across-sync-and-restart). For production, topology is your choice: an optional SyncServer (the same contextdb engine) can act as a central hub — self-host it, or point your databases at a hosted server — but it is never a prerequisite.
-
-**Persistence** — Single-file storage via redb. Crash-safe. Compute/storage separated via the `WriteSetApplicator` trait (local redb for open source, object store for enterprise).
-
-**Plugin system** — `DatabasePlugin` trait with lifecycle hooks (`pre_commit`, `post_commit`, `on_open`, `on_close`, `on_ddl`, `on_query`, `post_query`, `health`, `describe`, `on_sync_push`, `on_sync_pull`). Applications inject plugins via `Database::open_with_plugin()`.
-
-**Subscriptions** — `db.subscribe()` returns a `std::sync::mpsc::Receiver<CommitEvent>`, one per subscriber, and every commit is fanned out to all of them. `db.subscribe_with_capacity(n)` sets the per-subscriber queue depth.
-
-The 10K-1M / depth-10 design envelope is in [Why contextdb?](docs/why-contextdb.md#design-envelope).
-
-## Documentation
-
-Full documentation is available at [contextdb.tech/docs](https://contextdb.tech/docs/), or browse the source files:
-
-| Doc | What it covers |
-|-----|---------------|
-| **[Capability Index](docs/capability-index.md)** | One page: what contextdb is, what it is not, and the numbers it stops at |
-| **[Getting Started](docs/getting-started.md)** | Build, first REPL session, library embedding — 2 minutes |
-| **[Why contextdb?](docs/why-contextdb.md)** | Problem statement, design philosophy, comparison with alternatives |
-| **[Usage Scenarios](docs/usage-scenarios.md)** | Walkthroughs: constraints, graph queries, vector search, sync, propagation |
-| **[Query Language](docs/query-language.md)** | SQL, graph MATCH, vector search, constraints, built-in functions |
-| **[Sync Across Two Machines](docs/sync-two-machines.md)** | Stand up a hub, enroll two edges, converge in both directions |
-| **[CLI Reference](docs/cli.md)** | REPL commands, sync commands, non-interactive scripting |
-| **[Architecture](docs/architecture.md)** | Crate map, storage engine, MVCC, sync protocol, work ledger and blob plane, store format and recovery, plugin system |
-| **[Benchmarking](docs/benchmarking.md)** | How the benchmarks are built and run |
-| **[Agent Readiness](docs/agent-readiness.md)** | How this repo measures whether AI assistants can use and contribute to it |
-
-## Architecture
-
-10-crate Rust workspace:
-
-| Crate | Role |
-|-------|------|
-| `contextdb-core` | Types, executor traits, errors, table metadata |
-| `contextdb-tx` | MVCC transaction manager with deferred-apply write sets |
-| `contextdb-relational` | Relational executor (scan, insert, upsert, delete) |
-| `contextdb-graph` | Graph executor (bounded BFS, adjacency index, DAG enforcement) |
-| `contextdb-vector` | Vector executor (cosine similarity, exact search, pre-filtered search) |
-| `contextdb-parser` | SQL parser (pest grammar with GRAPH_TABLE + vector extensions) |
-| `contextdb-planner` | Rule-based query planner |
-| `contextdb-engine` | Database engine — wires all subsystems, plugin API, subscriptions |
-| `contextdb-server` | Sync server and client (dial-by-key transport, conflict resolution) |
-| `contextdb-cli` | Interactive CLI REPL |
-
-A hub can declare which tables an enrolled edge may push. Every delivered unit
-reports accepted or refused. Authoritative erasure is all-or-nothing across the
-fleet. See [the custody SQL and API guide](docs/query-language.md#tenant-policy-and-event-custody).
-<!-- enforced by: crates/contextdb-engine/tests/custody/tenant_table_policy_contract.rs::a_matching_expectation_binds_a_differing_clause_and_an_undeclared_table_are_typed_refusals_and_none_writes_on_either_side, crates/contextdb-engine/tests/custody/delivery_outcome_contract.rs::a_refused_unit_is_terminal_the_resend_obligation_ends_status_is_clean_and_the_rows_stay_locatable, crates/contextdb-engine/tests/custody/custody_purge_and_discard_contract.rs::a_multi_table_purge_is_one_erasure_boundary_with_per_table_results_and_is_refused_before_selection_when_illegal -->
-
-## Building
-
-```bash
-cargo build --workspace
-cargo test --workspace
-```
-
-## License
-
-Apache-2.0 — see [LICENSE](LICENSE).
+The lines about vector search are taken by the programs in `crates/contextdb/examples/`, the generated
+vectors always and the groups of lines about real search passages only on data given in the
+environment variables named at the head of the script (without them each of those lines prints
+`unavailable`). Every time of a search is taken by one thread, in a read session under the memory
+limit that a line of the output states; `NUMBERS_LARGE=1` adds five million generated vectors and
+takes the better part of an hour. Run it on a machine that is doing nothing else.

@@ -1,90 +1,20 @@
+# The library and the program of contextdb 2. See README.md for workspace commands.
 [workspace]
-resolver = "2"
-exclude = ["crates/contextdb-redb"]
-members = [
-    "crates/contextdb-core",
-    "crates/contextdb-tx",
-    "crates/contextdb-relational",
-    "crates/contextdb-graph",
-    "crates/contextdb-vector",
-    "crates/contextdb-parser",
-    "crates/contextdb-planner",
-    "crates/contextdb-engine",
-    "crates/contextdb-server",
-    "crates/contextdb-cli",
-]
-default-members = ["crates/contextdb-engine", "crates/contextdb-cli", "crates/contextdb-server"]
+resolver = "3"
+members = ["crates/contextdb", "crates/contextdb-cli"]
 
-[workspace.package]
-authors = ["John Cyriac <lucidprogrammer@hotmail.com>"]
-license = "Apache-2.0"
-repository = "https://github.com/context-graph-ai/contextdb"
-homepage = "https://contextdb.tech"
-documentation = "https://contextdb.tech/docs/"
-description = "Embedded database for agentic memory — relational, graph, and vector under unified MVCC transactions"
-keywords = ["database", "embedded", "graph", "vector", "agentic"]
-categories = ["database-implementations", "data-structures"]
+[workspace.lints.rust]
+unnameable_types = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
 
-[workspace.dependencies]
-uuid = { version = "1.22.0", features = ["v4", "serde"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-thiserror = "2.0.18"
-roaring = "0.11.3"
-parking_lot = { version = "0.12.5", features = ["arc_lock", "send_guard"] }
-tracing = "0.1.44"
-pest = "2.8.6"
-pest_derive = "2.8.6"
-rustyline = { version = "17.0.2", features = ["buffer-redux"] }
-tokio = { version = "1", features = ["full"] }
-futures-util = "0.3"
-rmp-serde = "1"
-clap = { version = "4", features = ["derive", "env"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-bincode = { version = "=2.0.1", features = ["serde"] }
-tempfile = "3"
-time = { version = "0.3", features = ["formatting", "parsing"] }
+# A hash map is walked in a different order in every process, so nothing is built by walking one.
+[workspace.lints.clippy]
+iter_over_hash_type = "deny"
+rc_mutex = "deny"
+mutex_atomic = "deny"
+await_holding_lock = "deny"
 
-[workspace.metadata.release]
-shared-version = true
-tag-name = "v{{version}}"
-tag-message = "v{{version}}"
-pre-release-commit-message = "release: v{{version}}"
-pre-release-replacements = [
-  { file = "../../README.md", search = 'contextdb-engine = "[^"]+"', replace = 'contextdb-engine = "{{version}}"', min = 0 },
-  { file = "../../README.md", search = 'contextdb-core = "[^"]+"', replace = 'contextdb-core = "{{version}}"', min = 0 },
-  { file = "../../docs/getting-started.md", search = 'contextdb-engine = "[^"]+"', replace = 'contextdb-engine = "{{version}}"', min = 0 },
-  { file = "../../docs/getting-started.md", search = 'contextdb-core = "[^"]+"', replace = 'contextdb-core = "{{version}}"', min = 0 },
-]
-publish = false
-push = true
-
+# Keeps redb B-tree work fast in debug tests; contextdb itself stays unoptimized, release is untouched.
 [profile.dev.package.contextdb-redb]
 opt-level = 3
-
-# Signature verification in unoptimized builds costs tens of milliseconds a row.
-[profile.dev.package.curve25519-dalek]
-opt-level = 3
-
-[profile.dev.package.ed25519-dalek]
-opt-level = 3
-
-# Exercise the engine and its storage dependencies with assertions enabled.
-[profile.test]
-debug-assertions = true
-overflow-checks = true
-
-[profile.test.package.contextdb-engine]
-opt-level = 1
-
-[profile.test.package.contextdb-redb]
-opt-level = 3
-
-[profile.test.package.curve25519-dalek]
-opt-level = 3
-
-[profile.test.package.ed25519-dalek]
-opt-level = 3
-
-[profile.test.package.contextdb-core]
-opt-level = 1

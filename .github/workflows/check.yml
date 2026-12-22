@@ -1,12 +1,11 @@
 name: Check
 
-# The check of the packages under v2/. Every step is one cargo command that runs as written from
-# the repository root.
+# Checks for the library and SQL shell. Run local commands from the repository root.
 on:
   push:
-    branches: [dev, main]
+    branches: [dev, main, v2]
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, v2]
   workflow_dispatch:
     inputs:
       base_ref:
@@ -26,11 +25,11 @@ env:
   # The shipped code, rounded up to 500 lines; the tests, rounded up to 10; the lines of tests,
   # rounded up to 500. Each holds from both sides, at most the number and within one rounding of
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
-  # only by the maintainer, never inside a fix (v2/AGENTS.md). Neither size ever passes 150,000
+  # only by the maintainer, never inside a fix (AGENTS.md). Neither size ever passes 150,000
   # lines or 1,000 tests.
-  SHIPPED_LINES: 46000
+  SHIPPED_LINES: 47000
   TESTS: 760
-  TEST_LINES: 57000
+  TEST_LINES: 58000
 
 jobs:
   lint:
@@ -38,41 +37,41 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: cargo fmt --manifest-path v2/Cargo.toml --all --check
-      - run: cargo clippy --manifest-path v2/Cargo.toml --workspace --all-targets --locked -- -D warnings
-      - run: cargo clippy --manifest-path v2/Cargo.toml --workspace --locked --release -- -D warnings -D clippy::panic
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path v2/Cargo.toml --workspace --locked --no-deps
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --locked --release -- -D warnings -D clippy::panic
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
       # The checker is built fresh from the tip of its main branch on every run, so the log names
       # the exact commit that judged the module order.
       - name: Every module uses only the modules beneath it
         run: |
           cargo install --git https://github.com/context-graph-ai/cargo-strata --branch main --locked --root "$RUNNER_TEMP/strata" cargo-strata
           grep -oE 'cargo-strata [^ ]+ \(git\+[^)]+\)' "$RUNNER_TEMP/strata/.crates2.json"
-          PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --manifest-path v2/Cargo.toml --config v2/strata.toml
+          PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --config strata.toml
       - name: Shipped lines are at most the stated number and within 500 of it
         run: |
-          lines=$(find v2/contextdb/src v2/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)')
+          lines=$(find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)')
           echo "$lines shipped lines; the stated number is $SHIPPED_LINES"
           test "$SHIPPED_LINES" -le 150000
           test "$lines" -le "$SHIPPED_LINES"
           test "$lines" -gt "$((SHIPPED_LINES - 500))"
       - name: Every public item the storage library adds has a caller in the store module
-        run: v2/fork-entry-points.sh
+        run: ./fork-entry-points.sh
       - name: No shipped file is longer than 1,500 lines
-        run: test -z "$(find v2/contextdb/src v2/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
+        run: test -z "$(find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
       - name: No test-only name in shipped code
-        run: test -z "$(grep -rnE --include='*.rs' --exclude=tests.rs '_for_test|test[-_]seam|feature *= *"test' v2/contextdb/src v2/contextdb-cli/src)"
+        run: test -z "$(grep -rnE --include='*.rs' --exclude=tests.rs '_for_test|test[-_]seam|feature *= *"test' crates/contextdb/src crates/contextdb-cli/src)"
       - name: No ignored test
-        run: test -z "$(grep -rn --include='*.rs' '#\[ignore' v2/contextdb v2/contextdb-cli)"
-      - name: Only the nine allow attributes that v2/AGENTS.md names, and no expect attribute
-        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' v2/contextdb v2/contextdb-cli | wc -l)" -eq 9 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' v2/contextdb v2/contextdb-cli)"
+        run: test -z "$(grep -rn --include='*.rs' '#\[ignore' crates/contextdb crates/contextdb-cli)"
+      - name: Only the nine allow attributes that AGENTS.md names, and no expect attribute
+        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' crates/contextdb crates/contextdb-cli | wc -l)" -eq 9 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' crates/contextdb crates/contextdb-cli)"
       - name: No old name for the IVF index, its maintenance or its unindexed list
         run: |
-          old=$(grep -rnIwiE --exclude-dir=target --exclude=aggregate.rs --exclude=group_by.sql --exclude=query-language.md 'upkeep|sketch|groupings?' v2 docs | grep -vE 'joins, grouping|unions, grouping|a sort or a grouping' || true)
-          old+=$(grep -rnE --include='*.rs' '(vector|unindexed)::(stage|waiting)\b' v2/contextdb/src || true)
-          old+=$(grep -rnE --include='*.rs' 'super::(stage|waiting)\b' v2/contextdb/src/vector || true)
-          old+=$(grep -rnE 'fn (stage|waiting)\(' v2/contextdb/src/vector || true)
-          old+=$(grep -nE '^\| `waiting`' v2/AGENTS.md || true)
+          old=$(grep -rnIwiE --exclude-dir=target --exclude=aggregate.rs --exclude=group_by.sql --exclude=query-language.md 'upkeep|sketch|groupings?' docs crates | grep -vE 'joins, grouping|unions, grouping|a sort or a grouping' || true)
+          old+=$(grep -rnE --include='*.rs' '(vector|unindexed)::(stage|waiting)\b' crates/contextdb/src || true)
+          old+=$(grep -rnE --include='*.rs' 'super::(stage|waiting)\b' crates/contextdb/src/vector || true)
+          old+=$(grep -rnE 'fn (stage|waiting)\(' crates/contextdb/src/vector || true)
+          old+=$(grep -nE "^\| \`waiting\`" AGENTS.md || true)
           echo "$old"
           test -z "$old"
 
@@ -88,18 +87,18 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-nextest@0.9.138
-      - run: cargo nextest run --manifest-path v2/Cargo.toml --workspace --locked --no-tests=pass
-      - run: cargo test --manifest-path v2/Cargo.toml --workspace --locked --doc
+      - run: cargo nextest run --workspace --locked --no-tests=pass
+      - run: cargo test --workspace --locked --doc
       # A host that turns on serde_json's preserve_order turns it on for the engine too, and JSON
       # objects become IndexMaps: the engine's own tests hold under that map as well.
       - name: The engine's unit tests with serde_json's preserve_order
         if: matrix.os == 'ubuntu-latest'
-        run: cargo test --manifest-path v2/Cargo.toml --locked -p contextdb --lib --features serde_json/preserve_order
+        run: cargo test --locked -p contextdb --lib --features serde_json/preserve_order
       # A test is one the runner lists, or one script file. Counted on Linux, where every test runs.
       - name: Tests are at most the stated number and within 10 of it
         if: matrix.os == 'ubuntu-latest'
         run: |
-          tests=$(( $(cargo nextest list --manifest-path v2/Cargo.toml --workspace --locked --ignore-default-filter -T oneline | wc -l) + $(find v2/contextdb/tests/sql -name '*.sql' | wc -l) ))
+          tests=$(( $(cargo nextest list --workspace --locked --ignore-default-filter -T oneline | wc -l) + $(find crates/contextdb/tests/sql -name '*.sql' | wc -l) ))
           echo "$tests tests; the stated number is $TESTS"
           test "$TESTS" -le 1000
           test "$tests" -le "$TESTS"
@@ -108,25 +107,25 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           export LC_ALL=C
-          fork=$(cargo metadata --format-version 1 --locked --manifest-path v2/Cargo.toml | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path | rtrimstr("/Cargo.toml")')
-          { cargo nextest list --color never --manifest-path v2/Cargo.toml --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; find "$fork/src" "$fork/tests" -name '*.rs' -exec awk '/#\[test\]/ {t=1; next} t && /fn [a-z]/ {sub(/.*fn /, ""); sub(/[(<].*/, ""); print; t=0}' {} +; find v2/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
-          tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" v2/AGENTS.md v2/docs/performance/README.md | tr -d '\140' > "$RUNNER_TEMP/named-guards"
+          fork=$(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.name == "contextdb-redb") | .manifest_path | rtrimstr("/Cargo.toml")')
+          { cargo nextest list --color never --workspace --locked --ignore-default-filter -T oneline | sed 's/.*[: ]//'; find "$fork/src" "$fork/tests" -name '*.rs' -exec awk '/#\[test\]/ {t=1; next} t && /fn [a-z]/ {sub(/.*fn /, ""); sub(/[(<].*/, ""); print; t=0}' {} +; find crates/contextdb/tests/sql -name '*.sql' -exec basename {} .sql \;; } | sort -u > "$RUNNER_TEMP/listed-guards"
+          tick=$(printf '\140'); grep -hoE "${tick}[a-z][a-z0-9]*(_[a-z0-9]+){3,}${tick}" AGENTS.md docs/performance/README.md | tr -d '\140' > "$RUNNER_TEMP/named-guards"
           # Each page's anchor names the tests or SQL scripts that hold the sentence above it; an
           # anchor is one line, so a malformed one fails here rather than being read as none.
-          test -z "$(grep -rnE --include='*.md' '<!--[^>]*enforced' v2 | grep -vE ':[0-9]+: *<!-- enforced by: [a-z0-9_.]+(, [a-z0-9_.]+)* -->$')"
-          grep -rhoE --include='*.md' '<!-- enforced by: [^>]*-->' v2 | sed -E 's/^<!-- enforced by: //; s/ -->$//' | tr ',' '\n' | sed -E 's/^ +//; s/\.sql$//' >> "$RUNNER_TEMP/named-guards"
+          test -z "$(grep -rnE --include='*.md' '<!--[^>]*enforced' README.md AGENTS.md docs crates | grep -vE ':[0-9]+: *<!-- enforced by: [a-z0-9_.]+(, [a-z0-9_.]+)* -->$')"
+          grep -rhoE --include='*.md' '<!-- enforced by: [^>]*-->' README.md AGENTS.md docs crates | sed -E 's/^<!-- enforced by: //; s/ -->$//' | tr ',' '\n' | sed -E 's/^ +//; s/\.sql$//' >> "$RUNNER_TEMP/named-guards"
           sort -u -o "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/named-guards"
           comm -23 "$RUNNER_TEMP/named-guards" "$RUNNER_TEMP/listed-guards" > "$RUNNER_TEMP/missing-guards"
           cat "$RUNNER_TEMP/missing-guards"
           test ! -s "$RUNNER_TEMP/missing-guards"
-          grep -hoE "${tick}[^${tick}]+\.sql${tick}" v2/AGENTS.md v2/docs/performance/README.md | tr -d '\140' | sort -u | while IFS= read -r path; do test -f "$path" || test -f "v2/$path" || test -f "v2/contextdb/tests/sql/$path"; done
-          awk -F'|' '/^\| \*\*/ {print $3}' v2/docs/performance/README.md | grep -vi 'none yet' | grep -vE "${tick}([a-z][a-z0-9]*(_[a-z0-9]+){3,}|[^${tick}]+\.sql)${tick}" > "$RUNNER_TEMP/missing-bars" || true
+          grep -hoE "${tick}[^${tick}]+\.sql${tick}" AGENTS.md docs/performance/README.md | tr -d '\140' | sort -u | while IFS= read -r path; do test -f "$path" || test -f "crates/contextdb/tests/sql/$path"; done
+          awk -F'|' '/^\| \*\*/ {print $3}' docs/performance/README.md | grep -vi 'none yet' | grep -vE "${tick}([a-z][a-z0-9]*(_[a-z0-9]+){3,}|[^${tick}]+\.sql)${tick}" > "$RUNNER_TEMP/missing-bars" || true
           cat "$RUNNER_TEMP/missing-bars"
           test ! -s "$RUNNER_TEMP/missing-bars"
       - name: Test lines are at most the stated number and within 500 of it
         if: matrix.os == 'ubuntu-latest'
         run: |
-          lines=$(find v2/*/tests v2/*/src -type f \( -name '*.rs' -o -name '*.sql' \) \( -path '*/tests/*' -o -name tests.rs \) -exec cat {} + | grep -cvE '^[[:space:]]*(//|--|$)')
+          lines=$(find crates/*/tests crates/*/src -type f \( -name '*.rs' -o -name '*.sql' \) \( -path '*/tests/*' -o -name tests.rs \) -exec cat {} + | grep -cvE '^[[:space:]]*(//|--|$)')
           echo "$lines test lines; the stated number is $TEST_LINES"
           test "$lines" -le "$TEST_LINES"
           test "$lines" -gt "$((TEST_LINES - 500))"
@@ -137,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install 1.90 --profile minimal
-      - run: cargo +1.90 check --manifest-path v2/Cargo.toml --workspace --locked
+      - run: cargo +1.90 check --workspace --locked
 
   release:
     if: github.event_name == 'pull_request'
@@ -162,9 +161,17 @@ jobs:
             tree_root="$PWD"
             if test "$tree" = base; then tree_root="$RUNNER_TEMP/base"; fi
             echo "$tree uses its own measurement program at $(git -C "$tree_root" rev-parse HEAD)"
-            awk -F'"' '/^fn statements\(/ {inside=1} inside && /^[[:space:]]*"/ && /[[:space:]]=>[[:space:]]/ {sub(/=>.*/, ""); for (i=2; i<=NF; i+=2) print $i} inside && /^}/ {exit}' "$tree_root/v2/contextdb/examples/measure.rs" | sort -u > "$RUNNER_TEMP/$tree-workloads"
+            # Find the crate in each revision's layout, including bases from before promotion.
+            measure=$(git -C "$tree_root" ls-files '*/contextdb/examples/measure.rs')
+            if test "$tree" = base && test -z "$measure"; then
+              : > "$RUNNER_TEMP/$tree-workloads"
+              echo "$tree has no measurement program"
+              continue
+            fi
+            test -f "$tree_root/$measure"
+            awk -F'"' '/^fn statements\(/ {inside=1} inside && /^[[:space:]]*"/ && /[[:space:]]=>[[:space:]]/ {sub(/=>.*/, ""); for (i=2; i<=NF; i+=2) print $i} inside && /^}/ {exit}' "$tree_root/$measure" | sort -u > "$RUNNER_TEMP/$tree-workloads"
             if ! test -s "$RUNNER_TEMP/$tree-workloads"; then echo "$tree has no statement workloads"; continue; fi
-            RUSTFLAGS="--remap-path-prefix=$tree_root=/contextdb" cargo build --manifest-path "$tree_root/v2/Cargo.toml" --release --locked -p contextdb --example measure
+            RUSTFLAGS="--remap-path-prefix=$tree_root=/contextdb" cargo build --manifest-path "$tree_root/${measure%/examples/measure.rs}/Cargo.toml" --release --locked -p contextdb --example measure
             cp "$CARGO_TARGET_DIR/release/examples/measure" "$RUNNER_TEMP/measure-$tree"
             "$RUNNER_TEMP/measure-$tree" statements build "$RUNNER_TEMP/store-$tree"
             while IFS= read -r which; do
@@ -204,7 +211,7 @@ jobs:
 
       - name: Recorded scale work, the million-row memory ceiling and consumer performance bars in release
         run: |
-          CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target" RUSTFLAGS="--remap-path-prefix=$PWD=/contextdb" cargo nextest run --manifest-path v2/Cargo.toml --locked --cargo-profile release --profile release --lib --test find_at_scale --test memory_ceiling --test performance_bars --test crash --test counted_work --test vectors_maintenance --test bound_find --test vectors_index --test event_retention -E 'test(=a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_length) | test(=a_million_rows_load_and_scan_under_64_mib) | binary(=performance_bars) | test(=a_killed_open_reads_the_log_and_last_commit_pages) | test(streaming::) | test(=removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind) | test(=purge::a_purge_leaves_no_copy_in_either_commit_slot) | test(=a_kill_in_any_step_of_a_build_leaves_every_vector_found) | test(=a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together) | test(=the_same_rows_in_more_commits_end_at_the_same_size) | test(=store::tests::every_damaged_record_is_told_as_damage_by_each_path_that_meets_it) | test(=schema::tests::every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print) | test(=a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored) | test(=a_bound_over_sightings_answers_rows_inside_it_however_asked_or_written) | test(=auto_over_ten_thousand_vectors_in_one_partition_does_fewer_evaluations_than_exact) | test(at_the_cap::)'
+          CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target" RUSTFLAGS="--remap-path-prefix=$PWD=/contextdb" cargo nextest run --locked --cargo-profile release --profile release --lib --test find_at_scale --test memory_ceiling --test performance_bars --test crash --test counted_work --test vectors_maintenance --test bound_find --test vectors_index --test event_retention -E 'test(=a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_length) | test(=a_million_rows_load_and_scan_under_64_mib) | binary(=performance_bars) | test(=a_killed_open_reads_the_log_and_last_commit_pages) | test(streaming::) | test(=removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind) | test(=purge::a_purge_leaves_no_copy_in_either_commit_slot) | test(=a_kill_in_any_step_of_a_build_leaves_every_vector_found) | test(=a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together) | test(=the_same_rows_in_more_commits_end_at_the_same_size) | test(=store::tests::every_damaged_record_is_told_as_damage_by_each_path_that_meets_it) | test(=schema::tests::every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print) | test(=a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored) | test(=a_bound_over_sightings_answers_rows_inside_it_however_asked_or_written) | test(=auto_over_ten_thousand_vectors_in_one_partition_does_fewer_evaluations_than_exact) | test(at_the_cap::)'
 
   mutations:
     if: github.event_name == 'workflow_dispatch'
@@ -227,9 +234,9 @@ jobs:
           NEXTEST_PROFILE: mutants
         run: |
           mkdir -p "$RUNNER_TEMP/mutants"
-          git diff --relative=v2 "origin/$BASE_REF...HEAD" -- v2/contextdb/src v2/contextdb-cli/src > "$RUNNER_TEMP/pr.diff"
+          git diff "origin/$BASE_REF...HEAD" -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/pr.diff"
           if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then echo "No source lines changed; nothing to mutate."; exit 0; fi
-          cargo mutants -d v2 --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pr.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || test $? -eq 2 -o $? -eq 3
+          cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pr.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || test $? -eq 2 -o $? -eq 3
           cat "$RUNNER_TEMP/mutants/mutants.out/missed.txt" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Keep caught, missed and timed-out outcomes separately
         if: always()
