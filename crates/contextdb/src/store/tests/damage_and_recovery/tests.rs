@@ -1,9 +1,10 @@
 use super::*;
 
 use super::super::disk::{
-    OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, SCHEMA_COMMIT, STORE_ID_HIGH, STORE_ID_LOW, VERSIONS,
-    entry_of, setting_key,
+    OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, SCHEMA_COMMIT, SINK_POS, STORE_ID_HIGH, STORE_ID_LOW,
+    VECTORS, VERSIONS, entry_of, setting_key,
 };
+use super::super::{PendingDelivery, PendingId, SinkRecord, read_record};
 use crate::{Database, Maintenance, ReadSession, params};
 
 fn manual_writer(folder: &Path) -> Database {
@@ -26,6 +27,138 @@ fn verify_view(folder: &Path) -> Result<()> {
         let catalog = crate::schema::Catalog::load(view, quota).unwrap();
         crate::maintenance::verify(view, &catalog, quota).map(drop)
     })
+}
+
+#[test]
+fn sink_records_refuse_invalid_counts_and_keys() {
+    let place_key = [SINK_POS, b'P', b's'];
+    let place = [0; 58];
+    assert!(matches!(
+        read_record(&place_key, &place),
+        Some(SinkRecord::Position("s", _))
+    ));
+    assert!(read_record(&[SINK_POS + 1, b'P', b's'], &place).is_none());
+    assert!(read_record(&place_key[..2], &place).is_none());
+    let mut waiting = place;
+    waiting[12] = 1;
+    waiting[42] = 1;
+    assert!(read_record(&place_key, &waiting).is_some());
+
+    let mut pending = vec![SINK_POS, b'Q', 0, 0, 0, 1, b's'];
+    pending.extend([0; 12]);
+    pending.push(b'r');
+    let delivery = [0; 9];
+    assert!(matches!(
+        read_record(&pending, &delivery),
+        Some(SinkRecord::Pending(
+            PendingId {
+                sink: "s",
+                route: "r",
+                ..
+            },
+            _
+        ))
+    ));
+    assert!(read_record(&pending[..pending.len() - 1], &delivery).is_none());
+    pending[5] = 0;
+    pending.remove(6);
+    assert!(read_record(&pending, &delivery).is_none());
+
+    let folder = fresh_folder("sink-counts-damage");
+    manual_writer(&folder).close().unwrap();
+    for offset in [12, 42] {
+        let mut damaged = place;
+        damaged[offset] = 1;
+        assert!(read_record(&place_key, &damaged).is_none());
+        write_record(&folder, VECTORS, &place_key, &damaged);
+        on_read_only_view(&folder, |view, quota| {
+            let mut held = quota.lease(7, "sink position").unwrap();
+            assert_damage(&folder, view.sink_position("s", &mut held), offset);
+            assert_eq!(held.bytes(), 7);
+        });
+    }
+}
+
+#[test]
+fn sink_lookups_charge_exact_temporary_keys_and_release_them() {
+    let folder = fresh_folder("sink-lookup-quota");
+    let (store, quota) = opened(&folder);
+    let view = store.view().unwrap();
+    let sink = "s".repeat(63);
+    let mut held = quota.lease(100, "sink position").unwrap();
+    let used = quota.used();
+    let position_bytes = (2 + sink.len()) as u64;
+    quota
+        .set_ceiling(Ceiling::Bytes(used + position_bytes - 1))
+        .unwrap();
+    assert!(matches!(
+        view.sink_position(&sink, &mut held),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+    quota
+        .set_ceiling(Ceiling::Bytes(used + position_bytes))
+        .unwrap();
+    assert_eq!(view.sink_position(&sink, &mut held).unwrap(), None);
+    assert_eq!(quota.used(), used);
+
+    let route = "r".repeat(63);
+    let id = PendingId {
+        sink: &sink,
+        event: EventId::new(TxId(1), 0),
+        route: &route,
+    };
+    let pending_bytes = (18 + sink.len() + route.len()) as u64;
+    let changes = ChangeSet::new(view, &quota).unwrap();
+    quota
+        .set_ceiling(Ceiling::Bytes(used + pending_bytes - 1))
+        .unwrap();
+    assert!(matches!(
+        changes.staged_pending(id),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+    quota
+        .set_ceiling(Ceiling::Bytes(used + pending_bytes))
+        .unwrap();
+    assert_eq!(changes.staged_pending(id).unwrap(), None);
+    assert_eq!(quota.used(), used);
+}
+
+#[test]
+fn removing_pending_keys_fits_staging_plus_the_batch_slots() {
+    let (store, quota) = opened(&fresh_folder("sink-removal-quota"));
+    let sink = "s".repeat(63);
+    let route = "r".repeat(63);
+    let ids: Vec<_> = (0..257)
+        .map(|index| PendingId {
+            sink: &sink,
+            event: EventId::new(TxId(1), index),
+            route: &route,
+        })
+        .collect();
+    let mut setup = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    for &id in &ids {
+        setup.put_pending(id, PendingDelivery::FRESH).unwrap();
+    }
+    store.commit(setup).unwrap();
+
+    let quota = quota.for_statement();
+    let mut individual = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    for &id in &ids {
+        individual.remove_pending(id).unwrap();
+    }
+    let staging_peak = quota.peak_bytes();
+    let staged_bytes = quota.used();
+    drop(individual);
+    let slots = (256 * size_of::<Key>()) as u64;
+    quota
+        .set_ceiling(Ceiling::Bytes(staging_peak + slots))
+        .unwrap();
+    let mut batch = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    batch.remove_pending_of(&sink).unwrap();
+    assert_eq!(quota.used(), staged_bytes);
+    for id in ids {
+        assert_eq!(batch.staged_pending(id).unwrap(), None);
+    }
 }
 
 #[test]
