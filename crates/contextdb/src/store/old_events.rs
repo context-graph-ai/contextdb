@@ -585,14 +585,15 @@ impl ChangeSet {
         else {
             return Ok(());
         };
+        let deduction = bill - (EVENT_KEY_BYTES + 1);
+        if self.erased_event_bytes > u64::MAX - deduction {
+            return Err(self.damaged("erased event bytes overflow"));
+        }
         self.retention_changed = true;
         sinks.stage(self)?;
         let charge = self.counted(&at, 1)?;
-        // The tombstone and its byte deduction must leave in the same write-through part.
-        self.erased_event_bytes = self
-            .erased_event_bytes
-            .checked_add(bill - (EVENT_KEY_BYTES + 1))
-            .ok_or_else(|| self.damaged("erased event bytes overflow"))?;
+        // Sink staging can reset the count by flushing. Charge the part that takes the tombstone.
+        self.erased_event_bytes += deduction;
         self.stage_record(at, Some(vec![ERASED]), charge)
     }
 }
