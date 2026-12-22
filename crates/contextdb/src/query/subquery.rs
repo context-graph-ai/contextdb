@@ -324,7 +324,21 @@ pub(super) fn values(
         let mut given = Given { ..*given };
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
-        let found = match frame(query, 0, depth, &given, pass, None, single) {
+        let result = {
+            // Keep earlier charges in view of the early spill threshold. On failure,
+            // return just those charges and drop the rest with the partial list.
+            let before = pass.lease.bytes();
+            let mut held = pass.lease.split(before);
+            let mut inner = Pass {
+                lease: &mut held,
+                run: pass.run,
+            };
+            let result = frame(query, 0, depth, &given, &mut inner, None, single);
+            let kept = if result.is_ok() { held.bytes() } else { before };
+            held.give(pass.lease, kept);
+            result
+        };
+        let found = match result {
             Ok(found) => SubqueryResult::Values(found),
             Err(Error::Raised { message }) => SubqueryResult::Raised { message },
             Err(refused) => return Err(around(outer, query, refused)),

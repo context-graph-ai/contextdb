@@ -143,6 +143,42 @@ fn a_reader_has_its_own_limit() {
 }
 
 #[test]
+fn a_deferred_subquery_refusal_releases_its_partial_values() {
+    let folder = support::folder("subquery-refusal-releases-values");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE documents (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    let body = "x".repeat(64 << 10);
+    for id in 1..=16_i64 {
+        db.execute(
+            "INSERT INTO documents VALUES ($id, $body)",
+            &params! { "id" => id, "body" => body.as_str() },
+        )
+        .unwrap();
+    }
+    let reader = support::open_reader(&folder, Some(64 * MIB));
+    let deferred = "TRUE OR '' IN (SELECT body FROM documents UNION ALL SELECT RAISE('late'))";
+    let membership = "'' IN (SELECT body FROM documents)";
+    let deferred_only = support::run(&reader, &format!("SELECT {deferred}"));
+    let successful = support::run(&reader, &format!("SELECT {membership}"));
+    let both = support::run(&reader, &format!("SELECT {deferred}, {membership}"));
+    assert_eq!(both.rows(), [[Value::Bool(true), Value::Bool(false)]]);
+    assert_eq!(deferred_only.rows_examined(), 16);
+    let individual = deferred_only
+        .peak_bytes()
+        .unwrap()
+        .max(successful.peak_bytes().unwrap());
+    let combined = both.peak_bytes().unwrap();
+    // The first list collects 1 MiB before RAISE. The second can reuse that room.
+    assert!(
+        combined <= individual + (MIB / 4) as u64,
+        "combined peak {combined} exceeded individual peak {individual} by more than 256 KiB"
+    );
+}
+
+#[test]
 fn a_value_too_large_for_the_limit_is_refused_while_its_row_is_still_counted() {
     let folder = support::folder("value-over-limit");
     let limit = 16 * MIB;
