@@ -460,6 +460,12 @@ impl Open {
             for index in made {
                 stage::fill_index(table, index, &catalog, changes, quota)?;
             }
+            if let Plan::AlterTable(alter) = plan
+                && let AlterAction::AddColumn(added) = &alter.action
+                && let Some(column) = table.vector(&added.name)
+            {
+                vector::fill_default(changes, &catalog, table, column, quota)?;
+            }
         }
         Ok(DeclarationResult {
             catalog,

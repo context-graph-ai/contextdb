@@ -640,7 +640,12 @@ impl Open {
         let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
         changes.set_number(staged.number);
         self.passes(changes, catalog, quota, &mut staged.passes)?;
-        Ok(staged.passes.take().expect("the passes just run"))
+        let mut vectors = staged.passes.take().expect("the passes just run");
+        if staged.kind == Staging::Schema {
+            let stored = Arc::clone(&locked(&self.newest).catalog);
+            vectors.include_new_columns(changes, &stored, catalog)?;
+        }
+        Ok(vectors)
     }
 
     /// Stages what the commit erases. A `DROP TABLE` erases the table's saved row events. A

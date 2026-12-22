@@ -84,6 +84,78 @@ fn names_row_vector_beside_a_distance(sentence: &str) -> bool {
 }
 
 #[test]
+fn added_vector_defaults_are_searchable_and_counted_through_row_changes() {
+    let query = [1.0, 2.0];
+    let replacement = [2.0, -1.0];
+    for (declaration, default) in [
+        ("DEFAULT '[1.0, 2.0]'", Some(query)),
+        ("DEFAULT NULL", None),
+        ("NOT NULL DEFAULT '[1.0, 2.0]'", Some(query)),
+    ] {
+        let db = support::open(&support::folder("added-vector-default"));
+        support::run(&db, "CREATE TABLE jobs (id INTEGER PRIMARY KEY)");
+        support::run(&db, "INSERT INTO jobs VALUES (1), (2), (3)");
+        support::run(
+            &db,
+            &format!("ALTER TABLE jobs ADD COLUMN v VECTOR(2) {declaration}"),
+        );
+        let nearest = |id, vector: [f32; 2]| Near {
+            key: Value::Int64(id),
+            distance: support::distance(&vector, &query),
+        };
+        let check = |ids: &[i64], updated: bool| {
+            let wanted: Vec<_> = ids
+                .iter()
+                .filter_map(|&id| {
+                    let vector = if updated && id == 2 {
+                        Some(replacement)
+                    } else {
+                        default
+                    };
+                    vector.map(|vector| nearest(id, vector))
+                })
+                .collect();
+            support::assert_nearest(
+                &db,
+                "SELECT id, v <=> $q AS distance FROM jobs ORDER BY v <=> $q, id LIMIT 10",
+                &query,
+                &wanted,
+                declaration,
+            );
+            let partition = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR jobs.v");
+            assert_eq!(partition.len(), 1, "{declaration}");
+            assert_eq!(
+                support::whole(&partition[0], "live_rows"),
+                wanted.len() as i64
+            );
+            db.verify()
+                .expect("verify the store after a row or column change");
+        };
+        check(&[1, 2, 3], false);
+        assert_eq!(
+            support::run(&db, "DELETE FROM jobs WHERE id = 1").rows_affected(),
+            1
+        );
+        check(&[2, 3], false);
+        assert_eq!(
+            support::seal_all(&db),
+            if default.is_some() { 2 } else { 0 }
+        );
+        check(&[2, 3], false);
+        assert_eq!(
+            support::run(&db, "UPDATE jobs SET v = [2.0, -1.0] WHERE id = 2").rows_affected(),
+            1
+        );
+        check(&[3, 2], true);
+        assert_eq!(
+            support::run(&db, "PURGE FROM jobs WHERE id = 3").rows_affected(),
+            1
+        );
+        check(&[2], true);
+    }
+}
+
+#[test]
 fn vector_search_mode_routes_each_request() {
     let folder = support::folder("search-mode-routes");
     let db = support::open(&folder);

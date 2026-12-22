@@ -11,7 +11,7 @@ use super::slot::{slot_len, write_slot};
 use super::tally::{position, tuples};
 use super::{pack, seal};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, VectorColumn};
+use crate::schema::{Catalog, Table, VectorColumn};
 use crate::sql::not_supported;
 use crate::store::{Cell, ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Error, Result, Value};
@@ -40,14 +40,19 @@ impl Totals {
     pub(crate) fn load(read: &dyn Read, catalog: &Catalog) -> Result<Self> {
         let mut totals = Self::default();
         for column in catalog.tables().iter().flat_map(|table| &table.vectors) {
-            let mut live = 0_u64;
-            build::entries(read, column, None, &mut |_, p| {
-                live = plus(read, live, p.live)?;
-                Ok(true)
-            })?;
-            totals.values.insert(column.id, live);
+            totals.load_column(read, column)?;
         }
         Ok(totals)
+    }
+
+    fn load_column(&mut self, read: &dyn Read, column: &VectorColumn) -> Result<u64> {
+        let mut live = 0;
+        build::entries(read, column, None, &mut |_, p| {
+            live = plus(read, live, p.live)?;
+            Ok(true)
+        })?;
+        self.values.insert(column.id, live);
+        Ok(live)
     }
 }
 
@@ -62,6 +67,23 @@ pub(super) fn plus(read: &dyn Read, count: u64, more: u64) -> Result<u64> {
 pub(crate) struct Committed {
     pub totals: Totals,
     pub wake: bool,
+}
+
+impl Committed {
+    /// A declaration can stage a new column's vectors before any commit passes run.
+    pub(crate) fn include_new_columns(
+        &mut self,
+        read: &dyn Read,
+        before: &Catalog,
+        after: &Catalog,
+    ) -> Result<()> {
+        for column in after.tables().iter().flat_map(|table| &table.vectors) {
+            if before.vector(column.id).is_none() {
+                self.wake |= self.totals.load_column(read, column)? >= column.index_at();
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One staged row whose vector leaves a key tuple, arrives under one, or both.
@@ -113,12 +135,61 @@ pub(crate) fn track_unindexed(
     quota: &Quota,
     before: &Totals,
 ) -> Result<Committed> {
+    let mut held = quota.lease(0, "transaction")?;
+    let moves = moves(changes, catalog, &mut held)?;
+    apply_moves(changes, catalog, quota, before, moves, held)
+}
+
+/// Stages the new column's default vectors for the rows its declaration inherited.
+pub(crate) fn fill_default(
+    changes: &mut ChangeSet,
+    catalog: &Catalog,
+    table: &Table,
+    column: &VectorColumn,
+    quota: &Quota,
+) -> Result<()> {
+    use std::ops::Bound::Unbounded;
+    let at = position(table, &column.column, changes)?;
+    let Value::Vector(default) = &table.missing[at] else {
+        return Ok(());
+    };
+    let mut held = quota.lease(slot_len(default.len()) as u64, "transaction")?;
+    let mut slot = vec![0; slot_len(default.len())];
+    write_slot(default, &mut slot);
+    let mut cover = quota.peak_lease("vector default row")?;
+    let mut moves = Vec::new();
+    for old in changes.rows(table.id, Unbounded, Unbounded, false, &mut cover)? {
+        let (key, row) = old?;
+        let (enters, _) = tuples(table, column, Some(&row), None, changes, &mut held)?;
+        if let Some(tuple) = &enters {
+            held.grow((key.as_bytes().len() + tuple.as_bytes().len() + slot.len()) as u64)?;
+            held.room(&mut moves, usize::MAX)?;
+            moves.push(Move {
+                vector: column.id,
+                row: key,
+                leaves: None,
+                enters,
+                slot: slot.clone(),
+            });
+        }
+    }
+    drop(slot);
+    drop(cover);
+    apply_moves(changes, catalog, quota, &Totals::default(), moves, held).map(drop)
+}
+
+fn apply_moves(
+    changes: &mut ChangeSet,
+    catalog: &Catalog,
+    quota: &Quota,
+    before: &Totals,
+    moves: Vec<Move>,
+    mut held: Lease,
+) -> Result<Committed> {
     let mut result = Committed {
         totals: Totals::default(),
         wake: false,
     };
-    let mut held = quota.lease(0, "transaction")?;
-    let moves = moves(changes, catalog, &mut held)?;
     let move_bytes = held.bytes();
     if moves.is_empty() {
         return Ok(result);

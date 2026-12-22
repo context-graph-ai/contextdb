@@ -46,4 +46,4 @@ pub(crate) use seal::{seal, sealing};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use slot::{Reduced, distance};
 pub(crate) use tally::Tally;
-pub(crate) use unindexed::{Committed, Totals, erase, left_behind, track_unindexed};
+pub(crate) use unindexed::{Committed, Totals, erase, fill_default, left_behind, track_unindexed};

@@ -234,7 +234,12 @@ pub(super) fn tuples(
     };
     let mut was = None;
     if let Some(row) = before
-        && !matches!(*table.cell(row, vector), Cell::Here(Value::Null))
+        && row
+            .cells
+            .get(vector)
+            .map_or(table.missing[vector] != Value::Null, |cell| {
+                !matches!(cell, Cell::Here(Value::Null))
+            })
     {
         was = tuple(&|at, held| match &*table.cell(row, at) {
             Cell::Here(value) => Ok(value.clone()),
