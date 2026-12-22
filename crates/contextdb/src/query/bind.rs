@@ -1,11 +1,33 @@
 //! Binding: every name of an expression resolved and every type known before a row is read, so
 //! that whether a statement is refused never depends on the rows.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+
 use super::expression::{Bindings, Scalar, Scope, refused, scalar, unbound};
 use crate::sql::ast::{BinOp, UnaryOp};
 use crate::sql::{Expr, not_supported};
 use crate::types::ColumnType::{Integer, Json, Real, Timestamp, Uuid, Vector};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
+
+// An unknown TEXT parameter has no spelling that could be parsed as every type.
+// Recognize the declaration's map by identity only while binding its plan. Ordinary
+// parameters, including NULL values supplied by a firing row, are unaffected.
+type Parameters = HashMap<String, Value>;
+thread_local! {
+    static DECLARING: Cell<*const Parameters> = const { Cell::new(std::ptr::null()) };
+}
+
+pub(super) fn declaring<T>(params: &Parameters, check: impl FnOnce() -> T) -> T {
+    struct Restore(*const Parameters);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECLARING.set(self.0);
+        }
+    }
+    let _restore = Restore(DECLARING.replace(params));
+    check()
+}
 
 #[derive(PartialEq)]
 enum Inferred {
@@ -43,18 +65,29 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
     let gives = |query| bindings.prepared(query).map(|entry| entry.column_type);
     // The types of one side of IN: those of a row value, or the one type of anything else.
     let side = |expr: &Expr| expr.sides().iter().map(kind).collect::<Result<Vec<_>>>();
-    let constant = |expr: &Expr| match expr {
-        Expr::Literal(value) => Some(value.clone()),
-        Expr::Parameter(name) => params.get(name).cloned(),
-        _ => None,
+    let unknown_text = |name: &str| {
+        matches!(params.get(name), Some(Value::Null)) && std::ptr::eq(DECLARING.get(), params)
     };
+    fn constant<'a>(expr: &'a Expr, params: &'a Parameters) -> Option<&'a Value> {
+        match expr {
+            Expr::Literal(value) => Some(value),
+            Expr::Parameter(name) => params.get(name),
+            _ => None,
+        }
+    }
     // Quoted or bound text is read as the UUID, TIMESTAMP, VECTOR or JSON value it is compared
     // with, the column `name` if it is one; JSON, and a VECTOR of no known length, with a row.
     let read = |text: &Expr, with: Option<ColumnType>, name: &Expr| {
+        if let Expr::Parameter(name) = text
+            && unknown_text(name)
+            && matches!(with, Some(Uuid | Timestamp | Vector(_) | Json))
+        {
+            return Ok(None);
+        }
         let (
             Some(value @ Value::Text(_)),
             Some(column_type @ (Uuid | Timestamp | Vector(_) | Json)),
-        ) = (constant(text), with)
+        ) = (constant(text, params), with)
         else {
             return kind(text);
         };
@@ -72,7 +105,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
                 unique,
                 default,
             };
-            crate::types::typed(table.unwrap_or_default(), &column, value)?;
+            crate::types::typed(table.unwrap_or_default(), &column, value.clone())?;
         }
         Ok(None)
     };
@@ -93,18 +126,21 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
         Expr::Raise { .. } => None,
         Expr::Parameter(name) if scope.open.contains(name) => None,
         Expr::Parameter(name) if !params.contains_key(name) => return Err(unbound(name)),
-        Expr::Literal(_) | Expr::Parameter(_) => match constant(expr).unwrap_or(Value::Null) {
-            Value::Null => None,
-            Value::Bool(_) => Some(ColumnType::Boolean),
-            Value::Int64(_) => Some(Integer),
-            Value::Float64(_) => Some(Real),
-            Value::Text(_) => Some(ColumnType::Text),
-            Value::Uuid(_) => Some(ColumnType::Uuid),
-            Value::Timestamp(_) => Some(ColumnType::Timestamp),
-            Value::Json(_) => Some(ColumnType::Json),
-            Value::Vector(vector) => Some(ColumnType::Vector(vector.len())),
-            Value::TxId(_) => Some(ColumnType::TxId),
-        },
+        Expr::Parameter(name) if unknown_text(name) => Some(ColumnType::Text),
+        Expr::Literal(_) | Expr::Parameter(_) => {
+            match constant(expr, params).unwrap_or(&Value::Null) {
+                Value::Null => None,
+                Value::Bool(_) => Some(ColumnType::Boolean),
+                Value::Int64(_) => Some(Integer),
+                Value::Float64(_) => Some(Real),
+                Value::Text(_) => Some(ColumnType::Text),
+                Value::Uuid(_) => Some(ColumnType::Uuid),
+                Value::Timestamp(_) => Some(ColumnType::Timestamp),
+                Value::Json(_) => Some(ColumnType::Json),
+                Value::Vector(vector) => Some(ColumnType::Vector(vector.len())),
+                Value::TxId(_) => Some(ColumnType::TxId),
+            }
+        }
         Expr::BinaryOp { left, op, right } => {
             let (width, equality) = (side(left)?.len(), matches!(op, BinOp::Eq | BinOp::Neq));
             if width != side(right)?.len() {

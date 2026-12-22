@@ -17,7 +17,8 @@ use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
 use crate::store::{Key, Read, VectorNumber};
 use crate::types::{
-    Error, Maintenance, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
+    ColumnType, Error, Maintenance, Result, SinkOverflowPolicy, Value, VectorIndexRef,
+    VectorSearchMode,
 };
 use crate::vector::{self, Inspected, Nearest, Route, State};
 
@@ -710,8 +711,8 @@ pub(crate) fn explain(
 
 /// Checks a function's plan without running it. Refuses built-in names and
 /// resolves statement references. RAISE is checked without raising its message.
-/// Bind unknown row values as NULL, or zero for LIMIT and OFFSET. Check
-/// actual values when the trigger or sink runs the plan.
+/// Bind each reference with its declared type. Actual values are checked
+/// when the trigger or sink runs the plan.
 pub(crate) fn check_function(
     function: &Function,
     catalog: &Catalog,
@@ -728,18 +729,41 @@ pub(crate) fn check_function(
             reason: format!("'{name}' is a function built into the engine"),
         });
     }
-    // The firing row's values are not known yet: NULL stands for each, and 0 for a count.
+    let mut held = quota.lease(0, "query")?;
     let mut params = HashMap::new();
     if let RowRead::Columns { table, columns } = &function.reads {
+        let firing = catalog
+            .table(table)
+            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        let entry = crate::memory::node::<(String, Value)>() + table.len() as u64 + 1;
+        held.grow(columns.iter().map(|c| entry + c.len() as u64).sum())?;
+        params.reserve(columns.len());
         for column in columns {
-            params.insert(crate::schema::param_name(table, column), Value::Null);
+            let at = firing.column(column)?;
+            // A vector search checks dimension, and LIMIT and OFFSET require a
+            // nonnegative integer. No spelling of TEXT represents every possible
+            // conversion, so leave the value absent until the row is available.
+            let value = match firing.meta.columns[at].column_type {
+                ColumnType::Integer => Value::Int64(0),
+                ColumnType::Real => Value::Float64(0.0),
+                ColumnType::Boolean => Value::Bool(false),
+                ColumnType::Text => Value::Null,
+                ColumnType::Json => Value::Json(serde_json::Value::Null),
+                ColumnType::Timestamp => Value::Timestamp(0),
+                ColumnType::TxId => Value::TxId(Default::default()),
+                ColumnType::Uuid => Value::Uuid(Default::default()),
+                ColumnType::Vector(n) => {
+                    held.grow((n * size_of::<f32>()) as u64)?;
+                    Value::Vector(vec![0.0; n])
+                }
+            };
+            params.insert(crate::schema::param_name(table, column), value);
         }
     }
-    for name in subquery::count_names(&function.plan) {
-        params.insert(name.clone(), Value::Int64(0));
-    }
     let given = (catalog, read, &Reader::admin(), quota);
-    check_and_explain(&function.plan, &params, given, (0, None, 0)).map(drop)
+    super::bind::declaring(&params, || {
+        check_and_explain(&function.plan, &params, given, (0, None, 0)).map(drop)
+    })
 }
 
 /// Runs the checks EXPLAIN runs on `plan`, with `params` bound and no row read, and returns the

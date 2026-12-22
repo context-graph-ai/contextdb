@@ -256,3 +256,28 @@ error: SchemaInvalid | schema invalid: 'row_number' is a function built into the
 CREATE FUNCTION RoW_NuMbEr AS 'SELECT 1';
 ----
 error: SchemaInvalid | schema invalid: 'row_number' is a function built into the engine
+
+# The firing row's declared column types are available through nested SELECTs too.
+CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, b BOOLEAN, u UUID, v VECTOR(2));
+CREATE FUNCTION f AS 'SELECT 1 WHERE (SELECT $t.id) = 7';
+CREATE FUNCTION nested_id AS 'SELECT 1 WHERE (SELECT (SELECT $t.id)) = 7';
+CREATE FUNCTION wrong_text AS 'SELECT 1 WHERE $t.s = 7';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+CREATE FUNCTION wrong_bool AS 'SELECT 1 WHERE (SELECT $t.b) = 7';
+----
+error: PlanError | plan error: cannot compare BOOLEAN with INTEGER
+
+CREATE FUNCTION wrong_limit AS 'SELECT 1 LIMIT $t.s';
+----
+error: PlanError | plan error: LIMIT $t.s needs a whole number that is not negative
+
+# The vector's length is known, while text to be read as a UUID is checked on firing.
+CREATE FUNCTION nearest AS 'SELECT id FROM t ORDER BY v <=> $t.v LIMIT 1';
+CREATE FUNCTION check_uuid AS 'SELECT 1 WHERE $t.u = $t.s';
+CREATE TRIGGER check_uuid_on_insert AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION check_uuid();
+INSERT INTO t (id, u, s) VALUES (7, '00000000-0000-0000-0000-000000000007', '00000000-0000-0000-0000-000000000007');
+INSERT INTO t (id, u, s) VALUES (8, '00000000-0000-0000-0000-000000000008', 'bad');
+----
+error: TriggerFunctionFailed
