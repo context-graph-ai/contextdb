@@ -240,8 +240,14 @@ seen  (read 1, compared 0)
 true
 
 DROP TABLE lookup_values;
+----
+error: SchemaInvalid
+
+DROP TRIGGER mark_on_insert ON sites;
+DROP TABLE lookup_values;
 CREATE TABLE lookup_values (id UUID PRIMARY KEY, value TEXT, seen BOOLEAN);
 INSERT INTO lookup_values VALUES ('00000000-0000-0000-0000-000000000002', 'ready', FALSE);
+CREATE TRIGGER mark_on_insert AFTER INSERT ON sites FOR EACH ROW EXECUTE FUNCTION mark_lookup();
 INSERT INTO sites VALUES (2, 'second');
 SELECT seen FROM lookup_values;
 ----

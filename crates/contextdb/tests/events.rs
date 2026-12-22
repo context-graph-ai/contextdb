@@ -400,8 +400,8 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
         let db = reopen(db);
         assert_eq!(int(&db, "SELECT COUNT(*) FROM chain"), expected);
         if extra == 0 {
-            // Opened without code, a table whose only trigger has no code refuses writes on
-            // both routes, at the statement.
+            // Opened without code, a table whose only trigger has no code refuses ordinary
+            // writes at the statement, both inside and outside a transaction.
             run(&db, "CREATE TRIGGER lone ON chain WHEN INSERT");
             run(&db, "CREATE TABLE plain (id INTEGER PRIMARY KEY)");
             run(&db, "CREATE TABLE parent (id INTEGER PRIMARY KEY)");
@@ -419,7 +419,9 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             let db = open_with(&folder, bare).unwrap();
             let delete = "DELETE FROM chain WHERE id = 1";
             let unready = |e: Error| matches!(e, Error::CallbackMissing { .. });
-            assert!(unready(refusal(&db, delete)) && unready(refusal(&db, "PURGE FROM chain")));
+            assert!(unready(refusal(&db, delete)));
+            run(&db, "PURGE FROM chain WHERE id = 3");
+            assert_eq!(int(&db, "SELECT COUNT(*) FROM chain WHERE id = 3"), 0);
             assert!(
                 unready(refusal(&db.transaction().unwrap(), delete)),
                 "at the statement"
@@ -432,15 +434,11 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
             );
             let none = refusal(&db, "UPDATE kid SET pid = 1 WHERE false");
             assert!(unready(none), "a write of no row");
-            // A purge whose followers reach a triggered child names the child's trigger, and
-            // removes nothing from either table.
-            let reached = refusal(&db, "PURGE FROM parent");
-            assert!(
-                matches!(&reached, Error::CallbackMissing { declaration, .. } if declaration == "kin"),
-                "{reached:?}"
-            );
+            // A purge can reach a triggered child without its callback.
+            run(&db, "PURGE FROM parent");
             let counts = ["parent", "kid"].map(|t| int(&db, &format!("SELECT COUNT(*) FROM {t}")));
-            assert_eq!(counts, [1, 1], "the parent and the child rows stay");
+            assert_eq!(counts, [0, 0], "the parent and child rows are erased");
+            run(&db, "INSERT INTO parent VALUES (1)");
             // A drop and a row write never share a transaction; a rolled-back drop keeps the
             // refusal, and a committed one ends it.
             let write = "INSERT INTO kid VALUES (2, 1)";

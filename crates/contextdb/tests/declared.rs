@@ -115,6 +115,15 @@ fn declared_events_and_a_create_tables_table_are_read_from_the_store() {
         "the declarations are schema records kept by the store"
     );
 
+    assert!(matches!(
+        support::refusal(&db, "DROP TABLE notes"),
+        contextdb::Error::SchemaInvalid { .. }
+    ));
+    support::run(
+        &db,
+        "CREATE OR REPLACE FUNCTION note_hook AS 'SELECT $notes.id'",
+    );
+
     // DROP TABLE takes the table's triggers and event types, and the routes from those event
     // types, out of the store, so a reopen brings none of them back; the sinks and the event
     // type on a schedule stay.
