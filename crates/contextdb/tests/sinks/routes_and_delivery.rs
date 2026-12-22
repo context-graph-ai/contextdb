@@ -426,8 +426,10 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
     let label = "x".repeat(2 << 10);
+    let omit_label =
+        "CREATE OR REPLACE FUNCTION record_run AS 'INSERT INTO runs VALUES ($jobs.id, ''old'')'";
     db.run_all(&[
-        "CREATE OR REPLACE FUNCTION record_run AS 'INSERT INTO runs VALUES ($jobs.id, ''old'')'",
+        omit_label,
         &format!("INSERT INTO jobs (id, label) VALUES (4, '{label}')"),
     ]);
     let body = json(&row_events(&db)[0], "body");
@@ -441,7 +443,9 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     // The first attempt finds the omitted label in the live row, then fails on the duplicate id.
     db.run_all(&[
         "INSERT INTO runs VALUES (5, 'existing')",
+        omit_label,
         &format!("INSERT INTO jobs (id, label) VALUES (5, '{label}')"),
+        use_fallback,
     ]);
     let events = row_events(&db);
     assert_eq!(json(&events[0], "body")["omitted_columns"][0], "label");
