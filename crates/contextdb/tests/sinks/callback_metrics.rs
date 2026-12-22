@@ -215,3 +215,41 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
     let metrics = db.sink_metrics("outgoing").unwrap();
     assert_eq!((metrics.queued, metrics.uncertain), (0, 3));
 }
+
+#[test]
+fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertain() {
+    let path = folder("uncertain-callback-grant-revoked");
+    let db = store_with_grants(&path, Default::default(), &[], &[(1, 1)]);
+    let connection = db
+        .connect_sink("out", Some(agent("a")), |_| {
+            Err(contextdb::SinkError::OutcomeUncertain("unknown".into()))
+        })
+        .unwrap();
+    let first = db.run_maintenance_cycle().unwrap();
+    assert_eq!((first.delivered, first.deferred), (Some(0), Some(1)));
+    run(&db, "DELETE FROM grants WHERE id = 1");
+    connection.disconnect();
+
+    let db = reopen(db, &path);
+    let before = db.sink_metrics("out").unwrap();
+    assert_eq!((before.queued, before.uncertain), (1, 1));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = seen.clone();
+    let connection = db
+        .connect_sink("out", Some(agent("a")), move |event| {
+            calls.lock().unwrap().push(event.event_id);
+            Ok(())
+        })
+        .unwrap();
+    let settled = db.run_maintenance_cycle().unwrap();
+    assert_eq!((settled.delivered, settled.deferred), (Some(0), Some(0)));
+    let after = db.sink_metrics("out").unwrap();
+    assert_eq!((after.queued, after.uncertain), (0, 1));
+    assert_eq!(
+        (after.delivered, after.retried, after.missed_deliveries),
+        (0, 0, 0)
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    connection.disconnect();
+    close(db);
+}

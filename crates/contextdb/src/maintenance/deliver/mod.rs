@@ -118,10 +118,15 @@ impl PassReport {
                 metrics.uncertain += u64::from(uncertain);
                 metrics.permanent_failures += u64::from(outcome == DeliveryOutcome::Permanent);
                 if let Some(at) = settled_uncertain {
-                    let count = counters.settled_uncertain.map_or(0, |(_, count)| count);
-                    counters.settled_uncertain = Some((at, count + 1));
+                    Self::count_settled_uncertain(&mut counters.settled_uncertain, at);
                 }
             });
+    }
+
+    /// After commit, keep counting a delivery whose uncertain pending record was removed.
+    fn count_settled_uncertain(settled: &mut Option<(TxId, u64)>, at: TxId) {
+        let count = settled.map_or(0, |(_, count)| count);
+        *settled = Some((at, count + 1));
     }
 
     /// Notes that `id` was tried by `runner` and is left owed.

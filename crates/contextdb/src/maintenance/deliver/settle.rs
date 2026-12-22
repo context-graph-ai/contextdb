@@ -87,6 +87,7 @@ pub(super) fn admit_delivery(
 ) -> Result<Saved<Admission>> {
     let state = &mut pass.sinks[pass.at];
     let last = pass.last.as_ref();
+    let mut settled_uncertain = false;
     let saved = with_outcome_saved(open, &mut pass.report, last, |work, held, now| {
         let changes = work.changes;
         // Refusals seen since the previous callback follow its saved outcome and precede
@@ -120,9 +121,19 @@ pub(super) fn admit_delivery(
             }
         };
         let details = delivery.details();
-        stage_outcome(changes, details, outcome, now, Some(work.catalog))?;
+        let remains_owed = stage_outcome(changes, details, outcome, now, Some(work.catalog))?;
+        settled_uncertain = !remains_owed
+            && delivery
+                .pending
+                .is_some_and(|record| record.state != PendingState::Idle);
         Ok(Admission::Settled)
     })?;
+    if settled_uncertain {
+        let at = locked(&open.newest).commit;
+        open.deliveries.update_counters(&state.name, |counters| {
+            PassReport::count_settled_uncertain(&mut counters.settled_uncertain, at);
+        });
+    }
     state.memory_refused = false;
     Ok(saved)
 }
