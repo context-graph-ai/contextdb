@@ -752,7 +752,8 @@ impl<A> Database<A> {
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         let (open, reader) = (self.opened()?, &self.inner.reader);
         let (view, catalog) = open.newest()?;
-        row_versions(&view, &catalog, reader, &open.quota, (table, key, n))
+        let versions = row_versions(&view, &catalog, reader, &open.quota, (table, key, n));
+        query::handed(versions, Some(&view))
     }
 
     /// Lists committed triggers, event types, sinks and routes in name order

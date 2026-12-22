@@ -116,24 +116,42 @@ pub(crate) fn row_versions(
     let mut held = quota.lease(0, "versions")?;
     let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = query::Visible::new(table, catalog, reader, &mut seeing)?;
+    let width = table.meta.columns.len();
+    let _mask = quota.lease(width as u64, "visibility columns")?;
+    let mut needed = vec![false; width];
+    visible.reads(&mut needed);
     let (mut cover, mut rows, mut more) = (quota.peak_lease("versions")?, Vec::new(), false);
     for row in view.versions(table.id, &key, &mut cover)? {
-        let ((commit, row), width) = (row?, table.meta.columns.len());
-        held.grow(row.bytes + ((width + 1) * size_of::<Value>()) as u64)?;
-        let values = (0..width).map(|at| match table.cell(&row, at).into_owned() {
-            Cell::Here(value) => Ok(value),
-            Cell::Beside(beside) => view.load(&beside, &mut held),
-        });
-        let mut values = values.collect::<Result<Vec<_>>>()?;
-        if let Some(refusal) = visible.hidden(&values, view)? {
+        let (commit, row) = row?;
+        let mut decoded = held.split(0);
+        decoded.grow(((width + 1) * size_of::<Value>()) as u64)?;
+        let mut values = vec![Value::Null; width + 1];
+        values[0] = Value::TxId(commit);
+        let mut load = |at| {
+            let value = match row.cells.get(at) {
+                Some(Cell::Here(value)) => value,
+                Some(Cell::Beside(beside)) => return view.load(beside, &mut decoded),
+                None => &table.missing[at],
+            };
+            decoded.grow(crate::types::heap_bytes(value))?;
+            Ok(value.clone())
+        };
+        for (at, _) in needed.iter().enumerate().filter(|(_, used)| **used) {
+            values[at + 1] = load(at)?;
+        }
+        if let Some(refusal) = visible.hidden(&values[1..], view)? {
             return Err(refusal);
         }
         if rows.len() == limit {
             more = true;
             break;
         }
-        values.insert(0, Value::TxId(commit));
+        for (at, _) in needed.iter().enumerate().filter(|(_, used)| !**used) {
+            values[at + 1] = load(at)?;
+        }
         held.room(&mut rows, usize::MAX)?;
+        let bytes = decoded.bytes();
+        decoded.give(&mut held, bytes);
         rows.push(values);
     }
     let names = table.meta.columns.iter().map(|column| column.name.clone());
@@ -384,13 +402,18 @@ impl ReadSession {
     /// Stored event declarations and queue counts; the owner's live counters when it is running.
     pub fn event_bus_status(&self) -> Result<crate::Owned<crate::events::EventBusStatus>> {
         admin(&self.reader, Some("event_bus_status"))?;
+        self.check_store_wide()?;
         let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
         let live = WriterSinks::new(self.live.as_ref()).0;
         let (deliveries, mode) = live.unwrap_or_else(|| (Default::default(), StatusMode::Offline));
-        let all = deliveries.status(&view, &catalog, &self.quota, mode)?;
-        self.fits(all.text_bytes())?;
-        Ok(all)
+        let result = deliveries
+            .status(&view, &catalog, &self.quota, mode)
+            .and_then(|all| {
+                self.fits(all.text_bytes())?;
+                Ok(all)
+            });
+        handoff((&self.store, self.writer.as_ref()), Some(&view), result)
     }
     /// Opens a cursor at one commit; its first fetch returns the first page.
     pub fn open_cursor(&self, sql: &str, params: &HashMap<String, Value>) -> Result<Cursor> {
@@ -495,12 +518,16 @@ impl ReadSession {
         admin(&self.reader, plan.admin_only())?;
         let tables = query::tables_read(plan, catalog, self.limits.tables.as_ref())?;
         self.check_tables(tables.iter().map(String::as_str))?;
-        // Unlike `SHOW VECTOR_*`, `SHOW EVENTS` and `SHOW FUNCTIONS` are store-wide and do not
-        // filter by `tables`.
-        use crate::sql::ast::Report::{Events, Functions};
-        if let Some(allowed) = &self.limits.tables
-            && matches!(plan, Plan::ShowReport(show) if matches!(show.report, Events | Functions))
+        use crate::sql::ast::Report::{Events, Functions, Schedules, Sinks};
+        if matches!(plan, Plan::ShowReport(show) if matches!(show.report, Events | Functions | Schedules | Sinks))
         {
+            self.check_store_wide()?;
+        }
+        Ok(())
+    }
+    /// Reports that include declarations or events from across the store require access to it all.
+    fn check_store_wide(&self) -> Result<()> {
+        if let Some(allowed) = &self.limits.tables {
             return Err(Error::ReadLimitExceeded {
                 field: "tables",
                 limit: allowed.len() as u64,
