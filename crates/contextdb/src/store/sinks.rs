@@ -19,6 +19,7 @@ use crate::types::event::EventId;
 use crate::types::{Error, Result, TxId};
 
 const POSITION: u8 = b'P';
+const POSITION_PREFIX: [u8; 2] = [SINK_POS, POSITION];
 const PENDING: u8 = b'Q';
 const PENDING_HEADER: usize = 2 + size_of::<u32>();
 const EVENT_KEY_BYTES: usize = size_of::<u64>() + size_of::<u32>();
@@ -191,7 +192,7 @@ pub(crate) enum PendingState {
 }
 
 fn position_key(sink: &str) -> Key {
-    Key([&[SINK_POS, POSITION][..], sink.as_bytes()].concat())
+    Key([POSITION_PREFIX.as_slice(), sink.as_bytes()].concat())
 }
 
 /// What every pending record of `sink` begins with.
@@ -311,16 +312,28 @@ pub(crate) enum SinkRecord<'k> {
 }
 
 impl View {
-    /// `None` for a sink no event was saved for. The lookup key is charged only during the read.
+    /// `None` for a sink no event was saved for. SQL names fit in a stack key.
     pub(crate) fn sink_position(
         &self,
         sink: &str,
         lease: &mut Lease,
     ) -> Result<Option<SinkPosition>> {
+        // SQL identifiers take at most 63 bytes. Longer internal names use the same key format.
+        let mut stack_key = [0; POSITION_PREFIX.len() + 63];
+        let key_bytes = POSITION_PREFIX.len() + sink.len();
         let mut key_held = lease.split(0);
-        key_held.grow(2 + sink.len() as u64)?;
-        let key = position_key(sink);
-        let found = self.told(self.tables.vectors.get(key.0.as_slice()))?;
+        let heap_key;
+        let key = if let Some(key) = stack_key.get_mut(..key_bytes) {
+            let (prefix, name) = key.split_at_mut(POSITION_PREFIX.len());
+            prefix.copy_from_slice(&POSITION_PREFIX);
+            name.copy_from_slice(sink.as_bytes());
+            &*key
+        } else {
+            key_held.grow(key_bytes as u64)?;
+            heap_key = position_key(sink);
+            heap_key.as_bytes()
+        };
+        let found = self.told(self.tables.vectors.get(key))?;
         found
             .map(|record| {
                 decode_position(record.value())

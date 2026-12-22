@@ -83,22 +83,49 @@ fn sink_records_refuse_invalid_counts_and_keys() {
 fn sink_lookups_charge_exact_temporary_keys_and_release_them() {
     let folder = fresh_folder("sink-lookup-quota");
     let (store, quota) = opened(&folder);
-    let view = store.view().unwrap();
     let sink = "s".repeat(63);
+    let long_sink = format!("{sink}s");
+    let position = SinkPosition::new(EventId::new(TxId(1), 0));
+    let long_position = SinkPosition::new(EventId::new(TxId(1), 1));
+    let mut setup = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    setup.put_sink_position(&sink, &position).unwrap();
+    setup.put_sink_position(&long_sink, &long_position).unwrap();
+    store.commit(setup).unwrap();
+
+    let view = store.view().unwrap();
     let mut held = quota.lease(100, "sink position").unwrap();
+    let mut empty = quota.lease(0, "sink position").unwrap();
     let used = quota.used();
-    let position_bytes = (2 + sink.len()) as u64;
+    quota.set_ceiling(Ceiling::Bytes(used)).unwrap();
+    assert_eq!(
+        view.sink_position(&sink, &mut held).unwrap(),
+        Some(position)
+    );
+    assert_eq!(
+        view.sink_position(&sink, &mut empty).unwrap(),
+        Some(position)
+    );
+    assert_eq!(held.bytes(), 100);
+    assert_eq!(empty.bytes(), 0);
+    assert_eq!(quota.used(), used);
+
+    let position_bytes = (2 + long_sink.len()) as u64;
     quota
         .set_ceiling(Ceiling::Bytes(used + position_bytes - 1))
         .unwrap();
     assert!(matches!(
-        view.sink_position(&sink, &mut held),
+        view.sink_position(&long_sink, &mut held),
         Err(Error::MemoryLimitExceeded { .. })
     ));
+    assert_eq!(quota.used(), used);
     quota
         .set_ceiling(Ceiling::Bytes(used + position_bytes))
         .unwrap();
-    assert_eq!(view.sink_position(&sink, &mut held).unwrap(), None);
+    assert_eq!(
+        view.sink_position(&long_sink, &mut held).unwrap(),
+        Some(long_position)
+    );
+    assert_eq!(held.bytes(), 100);
     assert_eq!(quota.used(), used);
 
     let route = "r".repeat(63);
