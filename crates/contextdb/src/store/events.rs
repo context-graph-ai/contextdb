@@ -1132,31 +1132,33 @@ impl<'a> EventRecord<'a> {
         buffer: &'s mut Vec<u8>,
         lease: &mut Lease,
     ) -> Result<Option<&'s [u8]>> {
+        let mut held = lease.split(0);
         let unpack = |block: &[u8], len, lease: &mut Lease| {
             record::unsqueeze(block, len, |len| lease.grow(len))
         };
         let plain = match self.body {
             Body::Plain(body) => return Ok(Some(body)),
-            Body::Packed { len, block } => unpack(block, u64::from(len), lease)?,
+            Body::Packed { len, block } => unpack(block, u64::from(len), &mut held)?,
             Body::Sliced {
                 bytes,
                 place,
                 packed,
             } => {
-                let gathered = view.gather(&Beside { bytes, place }, lease)?;
-                if !packed {
-                    *buffer = gathered;
-                    return Ok(Some(buffer));
+                let mut slices = held.split(0);
+                let gathered = view.gather(&Beside { bytes, place }, &mut slices)?;
+                if packed {
+                    let Some((len, block)) = gathered.split_first_chunk::<4>() else {
+                        return Ok(None);
+                    };
+                    unpack(block, u64::from(u32::from_le_bytes(*len)), &mut held)?
+                } else {
+                    slices.give(&mut held, bytes);
+                    Some(gathered)
                 }
-                let Some((len, block)) = gathered.split_first_chunk::<4>() else {
-                    return Ok(None);
-                };
-                let plain = unpack(block, u64::from(u32::from_le_bytes(*len)), lease)?;
-                lease.shrink(gathered.len() as u64);
-                plain
             }
         };
         Ok(plain.map(|plain| {
+            held.give(lease, plain.len() as u64);
             *buffer = plain;
             buffer.as_slice()
         }))
@@ -1175,26 +1177,33 @@ impl<'a> EventRecord<'a> {
         let damaged = || view.damaged("an invalid row event");
         // A separate lease covers the temporary body buffer, so its charge ends here. The
         // caller's lease still covers the returned map.
-        let (mut buffer, mut body_lease) = (Vec::new(), lease.split(0));
+        let mut body_lease = lease.split(0);
+        let mut buffer = Vec::new();
         let mut body = self
             .plain_body(view, &mut buffer, &mut body_lease)?
             .ok_or_else(damaged)?;
         let names = take_names(&mut body).ok_or_else(damaged)?;
         let kept = names.iter().filter(|name| wanted(name));
         let entry = crate::memory::node::<(String, Value)>();
-        lease.grow(kept.map(|name| entry + name.len() as u64).sum())?;
+        let mut values = lease.split(0);
+        values.grow(kept.map(|name| entry + name.len() as u64).sum())?;
         let mut row = BTreeMap::new();
         let kind = self.event_type();
-        let omitted = read_row_values((names, body), lease, kind, &wanted, |name, value| {
+        let omitted = read_row_values((names, body), &mut values, kind, &wanted, |name, value| {
             row.insert(name.to_owned(), value);
         })?
         .ok_or_else(damaged)?;
-        let bytes = omitted
+        let omitted_bytes = omitted
             .iter()
-            .map(|name| (size_of::<String>() + name.len()) as u64);
-        lease.grow(bytes.sum())?;
+            .map(|name| (size_of::<String>() + name.len()) as u64)
+            .sum();
+        values.grow(omitted_bytes)?;
         let mut names = Vec::with_capacity(omitted.len());
         names.extend(omitted.iter().map(str::to_owned));
+        let retained = row
+            .iter()
+            .map(|(name, value)| entry + name.len() as u64 + crate::types::heap_bytes(value));
+        values.give(lease, omitted_bytes + retained.sum::<u64>());
         Ok((row, names))
     }
 

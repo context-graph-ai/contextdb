@@ -440,17 +440,58 @@ pub(super) fn bytes_no_event_was_saved_as_are_none_and_unpacking_past_memory_is_
     let tight = Quota::new(Ceiling::Bytes(1 << 20)).expect("a quota");
     let EmptyView { _store, view } = empty_view("unpacking-past-memory");
     let record = kept_event(&packed);
-    let mut scratch = scratch(&tight);
+    let mut limited = scratch(&tight);
     let used = tight.used();
     let refused = record
-        .change(&view, &mut scratch)
+        .change(&view, &mut limited)
         .map(|change| change.is_some());
     assert!(
         matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
         "{refused:?}"
     );
     assert_eq!(tight.used(), used, "nothing was unpacked");
-    assert!(body_is_damaged(&packed[..packed.len() - 1]));
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let used = quota.used();
+    let mut scratch = scratch(&quota);
+    let cut = kept_event(&packed[..packed.len() - 1]);
+    assert!(cut.change(&view, &mut scratch).unwrap().is_none());
+    assert_eq!(
+        quota.used(),
+        used,
+        "the failed unpack keeps no scratch charge"
+    );
+
+    // A packed row whose values read before the decoder discovers an invalid tail.
+    let value = text(&statement);
+    let mut body = [1_u32.to_le_bytes(), 1_u32.to_le_bytes()].concat();
+    body.push(b'v');
+    record::put_value(&mut body, &value);
+    body.extend(0_u32.to_le_bytes());
+    let packed_row = |body: &[u8]| {
+        // Packed row.insert, table 1 named t, empty key, no access attributes or routes.
+        let mut row = vec![
+            2, 10, 1, 0, 0, 0, 1, 0, 0, 0, b't', 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        row.extend((body.len() as u32).to_le_bytes());
+        let mut block = vec![0; get_maximum_output_size(body.len())];
+        let len = compress_into(body, &mut block).unwrap();
+        row.extend(&block[..len]);
+        row
+    };
+    let mut lease = quota.lease(17, "row values").unwrap();
+    let bad_row = packed_row(&[&body[..], &[0]].concat());
+    let read = kept_event(&bad_row).row_values(&view, &mut lease, |_| true);
+    assert!(matches!(read, Err(Error::StoreCorrupted { .. })));
+    assert_eq!((lease.bytes(), quota.used()), (17, used + 17));
+    let row = packed_row(&body);
+    let read = kept_event(&row)
+        .row_values(&view, &mut lease, |_| true)
+        .unwrap();
+    assert_eq!(read.0.get("v"), Some(&value));
+    assert!(read.1.is_empty());
+    let retained =
+        17 + crate::memory::node::<(String, Value)>() + 1 + crate::types::heap_bytes(&value);
+    assert_eq!((lease.bytes(), quota.used()), (retained, used + retained));
 }
 
 // ---- how events and records are stored packed, and what packing is charged ----
@@ -1197,7 +1238,8 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
     // Each event of the commit, newest first, as its index and its commit layer.
     let layers = |below| {
         let (view, mut seen) = (store.view().expect("a view"), Vec::new());
-        let mut lease = quota.lease(0, "walk").expect("a lease");
+        let mut lease = quota.lease(17, "walk").expect("a lease");
+        let used = quota.used();
         let mut each = |saved: Saved<'_>| {
             let layer = (saved.commit.at(), saved.commit.principal().into_owned());
             if saved.id.commit() == commit.id() {
@@ -1207,6 +1249,16 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
         };
         view.events_newest_first(below, &mut lease, &mut each)
             .expect("the walk");
+        assert_eq!((lease.bytes(), quota.used()), (17, used));
+        if !seen.is_empty() {
+            let canceled = view.events_newest_first(below, &mut lease, &mut |_| {
+                Err(Error::QueryCanceled {
+                    statement_timeout: false,
+                })
+            });
+            assert!(matches!(canceled, Err(Error::QueryCanceled { .. })));
+            assert_eq!((lease.bytes(), quota.used()), (17, used));
+        }
         seen
     };
     let ann = (42, Principal::human("ann").expect("named"));
