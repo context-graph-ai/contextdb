@@ -1230,7 +1230,7 @@ fn writing_in(
         },
     };
     let failed = |e| failure::failed(folder, "open", e).past_damage(store.past_damage(), folder);
-    disk::prepare(&store.data).map_err(failed)?;
+    super::write::prepare(&store.data).map_err(failed)?;
     // The folder is counted under the readers gate held alone. Everything that can fail is done
     // with `room` unmarked, so a failure or a kill leaves readers counting `data` itself; a page
     // that was not marked waits for `data` on disk.

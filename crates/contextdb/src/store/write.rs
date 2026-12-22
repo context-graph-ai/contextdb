@@ -1,0 +1,465 @@
+//! Creates the storage tables and writes change sets as storage transactions.
+
+use std::io;
+
+use redb::{ReadableDatabase, ReadableTable};
+
+use super::disk::{
+    BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PUBLICATION_OWED, ROWS,
+    SCHEMA, SCHEMA_COMMIT, SLICE, STORE_ID_HIGH, STORE_ID_LOW, VECTORS, VERSIONS, count_of, number,
+    places,
+};
+use super::export::Walked::*;
+use super::failure::{Stored, unsound};
+use super::keys::{self, stored};
+use super::{Beside, ChangeSet, NOTE, Row, TableId, counts, drop, locked, record};
+use crate::memory::PeakLease;
+use crate::types::{Error, Result};
+
+const NEXT_TABLE: u64 = 6 << 32;
+
+/// Reserves slice places by advancing `free`. A failed insertion moves it back to that slice.
+pub(super) fn save_slices(
+    beside: &mut redb::Table<'_, u64, &'static [u8]>,
+    free: &mut u64,
+    bytes: &[u8],
+    write: &redb::WriteTransaction,
+) -> Stored<u64> {
+    let first = *free;
+    *free = first
+        .checked_add(bytes.len().div_ceil(SLICE) as u64)
+        .ok_or_else(unsound)?;
+    for (place, slice) in (first..*free).zip(bytes.chunks(SLICE)) {
+        beside.insert_discard(place, slice).inspect_err(|_| {
+            *free = place;
+        })?;
+        checkpoint(write)?;
+    }
+    Ok(first)
+}
+
+/// Writes pending freed-page lists without committing; the fork owns the threshold.
+pub(super) fn checkpoint(write: &redb::WriteTransaction) -> Stored<()> {
+    Ok(write.flush_freed_pages()?)
+}
+
+/// Removes the slices of a large value.
+pub(super) fn remove_slices(
+    beside: &mut redb::Table<'_, u64, &'static [u8]>,
+    kept: &Beside,
+    write: &redb::WriteTransaction,
+) -> Stored<()> {
+    for place in places(kept)? {
+        beside.remove(place)?;
+        checkpoint(write)?;
+    }
+    Ok(())
+}
+
+/// Frees the large values `before` held that `after` and the newest version of its stored
+/// `key` do not, and owes the key's versions as of `commit`: from it they are gone to every
+/// reader, and the removal loop frees what they hold. When `erasing`, the key's versions and
+/// every value they hold go in this commit instead, so an erase leaves no copy to give back later.
+fn release(
+    (versions, beside, marks): (
+        &mut ByteTable<'_>,
+        &mut redb::Table<'_, u64, &'static [u8]>,
+        &mut ByteTable<'_>,
+    ),
+    key: &[u8],
+    (before, after): (Row, &[Beside]),
+    (commit, erasing): (u64, bool),
+    cover: &mut PeakLease,
+    write: &redb::WriteTransaction,
+) -> Stored<()> {
+    use redb::ReadableTableMetadata as _;
+    let (mut held, mut gone) = (after.to_vec(), before.besides().collect::<Vec<_>>());
+    if !versions.is_empty()? {
+        let (from, to) = ([key, &[0; 8]].concat(), [key, &[0xFF; 8]].concat());
+        let range = from.as_slice()..=to.as_slice();
+        if erasing {
+            let first = |versions: &ByteTable<'_>| -> Stored<_> {
+                let first = versions.range(range.clone())?.next().transpose()?;
+                Ok(first.map(|(at, record)| (at.value().to_vec(), record.value().to_vec())))
+            };
+            while let Some((at, record)) = first(versions)? {
+                gone.extend(record::decode_record(&record, cover)?.besides());
+                versions.remove(at.as_slice())?;
+            }
+        } else if let Some((_, newest)) = versions.range(range)?.next_back().transpose()? {
+            held.extend(record::decode_record(newest.value(), cover)?.besides());
+            let mark = drop::mark(drop::VERSIONS, key);
+            marks.insert_discard(mark.as_slice(), &commit.to_le_bytes()[..])?;
+        }
+    }
+    for kept in unheld(&gone, &held) {
+        remove_slices(beside, kept, write)?;
+    }
+    Ok(())
+}
+
+/// The large values `held` holds that `next`, its next holder, does not: they go with it.
+pub(super) fn unheld<'a>(
+    held: &'a [Beside],
+    next: &'a [Beside],
+) -> impl Iterator<Item = &'a Beside> {
+    held.iter().filter(|kept| !next.contains(kept))
+}
+
+pub(super) type ByteTable<'a> = redb::Table<'a, &'static [u8], &'static [u8]>;
+
+/// Creates the tables and assigns a store id on the first writable open without one.
+pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
+    match data.begin_read()?.open_table(NUMBERS) {
+        Ok(n) if number(&n, STORE_ID_HIGH)? != 0 || number(&n, STORE_ID_LOW)? != 0 => return Ok(()),
+        Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(other) => return Err(other.into()),
+    }
+    let write = data.begin_write()?;
+    write.open_table(ROWS)?;
+    write.open_table(INDEX)?;
+    write.open_table(BESIDE)?;
+    write.open_table(COUNTS)?;
+    write.open_table(SCHEMA)?;
+    write.open_table(BLOCKS)?;
+    write.open_table(VECTORS)?;
+    write.open_table(VERSIONS)?;
+    let (high, low) = crate::system::new_store_id().0.as_u64_pair();
+    let mut numbers = write.open_table(NUMBERS)?;
+    numbers.insert_discard(STORE_ID_HIGH, high)?;
+    numbers.insert_discard(STORE_ID_LOW, low)?;
+    drop(numbers);
+    checkpoint(&write)?;
+    write.commit()?;
+    Ok(())
+}
+
+impl ChangeSet {
+    pub(crate) fn mark_publication(&mut self, owed: bool) -> Result<()> {
+        self.put_number(PUBLICATION_OWED, u64::from(owed))
+    }
+
+    /// Takes a table identity, advancing its durable counter in the declaration's commit.
+    pub(crate) fn take_table_number(&mut self) -> Result<TableId> {
+        let next = match self.numbers.get(&NEXT_TABLE) {
+            Some(next) => *next,
+            None => self.base.number(NEXT_TABLE)?,
+        };
+        let id = u32::try_from(next).map_err(|_| Error::SchemaInvalid {
+            reason: "the store has exhausted its table numbers".into(),
+        })?;
+        self.put_number(NEXT_TABLE, next + 1)?;
+        Ok(TableId(id))
+    }
+}
+
+/// Writes a change set as one transaction of the storage library and waits for the disk.
+/// Returns the number of the commit it made.
+pub(super) fn write(
+    data: &redb::Database,
+    changes: &mut ChangeSet,
+    surplus: &std::sync::Mutex<Option<u64>>,
+) -> Stored<u64> {
+    // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
+    // kill skip its repair. It is not used: with it every commit rewrites the library's whole
+    // free-page table, about 133 KB for each GiB of file. So an open after a kill reads every
+    // page in use, while an open after a clean close reads almost nothing.
+    let mut write = match changes.data {
+        Some(_) => changes.writing()?,
+        None => begin(data, changes)?,
+    };
+    // The fewest free pages a commit since the window began left itself; none when one grew.
+    let low = write.last_commit_low_mark()?.unwrap_or(0);
+    let mut fewest = locked(surplus);
+    *fewest = Some(fewest.map_or(low, |fewest| fewest.min(low)));
+    drop(fewest);
+    put(&write, changes)?;
+    // A key whose last write removed its row from a table that keeps no removed row's
+    // versions takes its versions with it, as it would have in one part.
+    if changes.data.is_some() && changes.keeps.values().any(|removed| !removed) {
+        let mut cover = changes.reserved.peak_lease();
+        let (mut versions, mut beside) = (write.open_table(VERSIONS)?, write.open_table(BESIDE)?);
+        let mut marks = write.open_table(VECTORS)?;
+        let notes = write.open_table(super::through::NOTES)?;
+        let erasing = (changes.commit_number().0, changes.erasing);
+        for note in notes.range(&[NOTE, b'N'][..]..&[NOTE, b'O'][..])? {
+            let (key, flag) = note?;
+            if flag.value() == [super::through::ERASED] {
+                let tables = (&mut versions, &mut beside, &mut marks);
+                let gone = (Row::default(), &[][..]);
+                release(tables, &key.value()[2..], gone, erasing, &mut cover, &write)?;
+            }
+        }
+    }
+    write.delete_table(super::through::NOTES)?;
+    if number(&write.open_table(NUMBERS)?, PUBLICATION_OWED)? != 0 {
+        write.reserve(128)?;
+    }
+    write.commit()?;
+    Ok(changes.commit_number().0)
+}
+
+pub(super) fn begin(data: &redb::Database, changes: &ChangeSet) -> Stored<redb::WriteTransaction> {
+    let mut write = data.begin_write()?;
+    // Under a disk limit a write that fits in the pages earlier commits freed takes them.
+    write.release_freed()?;
+    {
+        let mut numbers = write.open_table(NUMBERS)?;
+        let newest = number(&numbers, COMMIT)?;
+        let base = changes.base.tables.commit.0;
+        if base != newest {
+            return Err(io::Error::other("staged on an older commit; nothing was written").into());
+        }
+        let commit = changes.commit_number().0;
+        if commit == u64::MAX {
+            return Err(unsound());
+        }
+        numbers.insert_discard(COMMIT, commit)?;
+    }
+    Ok(write)
+}
+
+/// A commit that rewrites the commit number with its own value: the storage library takes the
+/// pages the last commit freed, and the number a user sees stays.
+pub(super) fn release_freed(data: &redb::Database) -> Stored<()> {
+    let mut write = data.begin_write()?;
+    write.release_freed()?;
+    let mut numbers = write.open_table(NUMBERS)?;
+    numbers.insert_discard(COMMIT, number(&numbers, COMMIT)?)?;
+    drop(numbers);
+    Ok(write.commit()?)
+}
+
+pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> Stored<()> {
+    put_derived(write, changes)?;
+    let mut cover = changes.reserved.peak_lease();
+    {
+        let mut numbers = write.open_table(NUMBERS)?;
+        let mut rows = write.open_table(ROWS)?;
+        let mut beside = write.open_table(BESIDE)?;
+        let mut index = write.open_table(INDEX)?;
+        let mut versions = write.open_table(VERSIONS)?;
+        let notes = changes.data.as_ref();
+        let mut notes = notes
+            .map(|_| write.open_table(super::through::NOTES))
+            .transpose()?;
+        let mut counts = write.open_table(COUNTS)?;
+        let (mut blocks, mut vectors) = (write.open_table(BLOCKS)?, write.open_table(VECTORS)?);
+        let first_free = number(&numbers, NEXT_PLACE)?;
+        let mut free = first_free;
+        let commit = changes.commit_number().0;
+        for (table, staged) in &changes.rows {
+            let keeps = changes.keeps.get(table).filter(|_| !changes.erasing);
+            for (key, row) in staged {
+                let key = stored(*table, &key.0);
+                // Written through, each row leaves its key's note written (see `WRITTEN`); a
+                // key taken but not yet written is written for the first time here.
+                let again = match &mut notes {
+                    Some(notes) => {
+                        use super::through::{ERASED, WRITTEN};
+                        let note = [&[NOTE, b'N'][..], &key].concat();
+                        let erased = keeps == Some(&false) && row.values.is_none();
+                        let state = [if erased { ERASED } else { WRITTEN }];
+                        let was = notes.insert(note.as_slice(), &state[..])?;
+                        was.is_some_and(|was| !was.value().is_empty())
+                    }
+                    None => false,
+                };
+                if notes.is_some() && !again {
+                    changes.tally.entry(TableId(*table)).or_default().0 += 1;
+                }
+                let at = [key.as_slice(), &commit.to_be_bytes()].concat();
+                match rows.get(key.as_slice())? {
+                    // The transaction's own earlier write: the first decided the version, so
+                    // only the slices neither it nor the new row holds are given back.
+                    Some(old) if again && keeps.is_some() => {
+                        let old = record::decode_record(old.value(), &mut cover)?;
+                        let version = versions.get(at.as_slice())?;
+                        let version = version.map(|v| record::decode_record(v.value(), &mut cover));
+                        let kept = version.transpose()?.into_iter().flat_map(Row::besides);
+                        let kept: Vec<_> =
+                            kept.chain(row.left.iter().map(|l| l.1.clone())).collect();
+                        for gone in old.besides().filter(|slice| !kept.contains(slice)) {
+                            remove_slices(&mut beside, &gone, write)?;
+                        }
+                    }
+                    Some(old)
+                        if keeps.is_some_and(|removed| {
+                            *removed || row.values.is_some() || notes.is_some()
+                        }) =>
+                    {
+                        versions.insert_discard(at.as_slice(), old.value())?;
+                    }
+                    // An erased key whose row was deleted earlier still has versions to release.
+                    old if old.is_some() || changes.erasing => {
+                        let (before, after) = match old {
+                            Some(old) => (
+                                record::decode_record(old.value(), &mut cover)?,
+                                row.left
+                                    .iter()
+                                    .map(|left| left.1.clone())
+                                    .collect::<Vec<_>>(),
+                            ),
+                            None => (Row::default(), Vec::new()),
+                        };
+                        let tables = (&mut versions, &mut beside, &mut vectors);
+                        let erasing = (commit, changes.erasing);
+                        release(tables, &key, (before, &after), erasing, &mut cover, write)?;
+                    }
+                    _ => {}
+                }
+                match &row.values {
+                    Some(values) => {
+                        let mut bytes = record::encode_row(
+                            values,
+                            &row.compact,
+                            (row.written, &row.left),
+                            &mut cover,
+                            |large| -> Stored<u64> {
+                                // The compressor's buffer is counted until the value is written.
+                                let room = record::compress(large, &mut changes.reserved);
+                                let first = free;
+                                let saved = save_slices(&mut beside, &mut free, large, write);
+                                if saved.is_err() {
+                                    changes.unwritten = (large.len() as u64)
+                                        .saturating_sub((free - first) * SLICE as u64);
+                                }
+                                changes.reserved.shrink(room);
+                                saved
+                            },
+                        )?;
+                        let room = record::pack(&mut bytes, &mut changes.reserved);
+                        rows.insert_discard(key.as_slice(), bytes.as_slice())?;
+                        changes.reserved.shrink(room);
+                    }
+                    None => drop(rows.remove(key.as_slice())?),
+                }
+                checkpoint(write)?;
+            }
+        }
+        for (id, staged) in &changes.index {
+            for (joined, entry) in staged {
+                let key = stored(*id, &joined.0);
+                match entry {
+                    Some((length, cut)) => {
+                        let number = |number: usize| {
+                            let number = u32::try_from(number).expect("an index entry is short");
+                            number.to_le_bytes()
+                        };
+                        let record = [number(*length), number(cut.unwrap_or(0))];
+                        let record = &record.as_flattened()[..if cut.is_some() { 8 } else { 4 }];
+                        index.insert_discard(key.as_slice(), record)?;
+                    }
+                    None => drop(index.remove(key.as_slice())?),
+                }
+                checkpoint(write)?;
+            }
+        }
+
+        for (table, change) in &changes.counts {
+            let count = number(&numbers, count_of(*table))?.saturating_add_signed(*change);
+            numbers.insert_discard(count_of(*table), count)?;
+            checkpoint(write)?;
+        }
+
+        counts::write(&changes.kept, &mut counts, write)?;
+
+        // Last, so that a drop takes with it what the transaction staged under its number.
+        let mut tables = [
+            &mut rows,
+            &mut index,
+            &mut counts,
+            &mut blocks,
+            &mut vectors,
+            &mut versions,
+        ];
+        drop::write(changes, &mut tables, &mut beside, &mut numbers, write)?;
+
+        let mut schema = write.open_table(SCHEMA)?;
+        for (name, record) in &changes.schema {
+            match record {
+                Some(record) => schema.insert_discard(name.as_str(), record.as_slice())?,
+                None => drop(schema.remove(name.as_str())?),
+            }
+            checkpoint(write)?;
+        }
+        if !changes.schema.is_empty() {
+            numbers.insert_discard(SCHEMA_COMMIT, commit)?;
+        }
+
+        if free != first_free {
+            numbers.insert_discard(NEXT_PLACE, free)?;
+        }
+        for (kind, key, value) in &changes.copied {
+            match kind {
+                Rows => rows.insert_discard(key.as_slice(), value.as_slice())?,
+                Counts => counts.insert_discard(key.as_slice(), value.as_slice())?,
+                Events | Owed => vectors.insert_discard(key.as_slice(), value.as_slice())?,
+                Versions => versions.insert_discard(key.as_slice(), value.as_slice())?,
+                Slices => drop(beside.insert(
+                    u64::from_le_bytes(key.as_slice().try_into().expect("a slice place")),
+                    value.as_slice(),
+                )?),
+                _ => unreachable!("only rows, counts, versions and slices need raw staging"),
+            }
+            checkpoint(write)?;
+        }
+    }
+    checkpoint(write)?;
+    Ok(())
+}
+
+pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> Stored<()> {
+    use super::through::NOTES;
+    let mut blocks = write.open_table(BLOCKS)?;
+    let mut vectors = write.open_table(VECTORS)?;
+    let mut beside = write.open_table(BESIDE)?;
+    let mut numbers = write.open_table(NUMBERS)?;
+    let first_free = number(&numbers, NEXT_PLACE)?;
+    let mut free = first_free;
+    let mut temp = match changes.data {
+        Some(_) => vec![write.open_table(NOTES)?],
+        None => Vec::new(),
+    };
+    for (key, value) in changes.vectors.iter_mut() {
+        if key.0[0] == EVENT {
+            let slices = (&mut beside, &mut free);
+            let given = super::events::write_or_remove_body_slices(
+                &mut vectors,
+                slices,
+                key,
+                value.as_mut(),
+                write,
+            )?;
+            changes.reserved.shrink(given);
+            if changes.data.is_some() {
+                changes.derived -= given;
+            }
+        }
+        let table = match key.0[0] {
+            NOTE => &mut temp[0],
+            kind if keys::with_blocks(kind) => &mut blocks,
+            _ => &mut vectors,
+        };
+        match value {
+            Some(value) => table.insert_discard(key.0.as_slice(), value.as_slice())?,
+            None => drop(table.remove(key.0.as_slice())?),
+        }
+        checkpoint(write)?;
+    }
+    super::events::delete_old_events_and_update_log_metadata(
+        (&mut vectors, &mut beside),
+        &mut numbers,
+        changes,
+        write,
+    )?;
+    checkpoint(write)?;
+    for (at, number) in &changes.numbers {
+        numbers.insert_discard(*at, *number)?;
+        checkpoint(write)?;
+    }
+    if free != first_free {
+        numbers.insert_discard(NEXT_PLACE, free)?;
+    }
+    Ok(())
+}

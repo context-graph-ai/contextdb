@@ -1,0 +1,821 @@
+#[test]
+fn a_cell_70000_characters_wide_is_printed_without_a_panic() {
+    let (dir, store) = folder_with_store("a-cell-70000-characters-wide");
+
+    // This test is the writer, and holds the store until the end; the shell reads beside it.
+    let writer = Database::open(&store).unwrap();
+    run_sql(
+        &writer,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    writer
+        .execute(
+            "INSERT INTO notes (id, body) VALUES ($id, $body)",
+            &params! { "id" => 4_242_421_i64, "body" => "x".repeat(70_000) },
+        )
+        .unwrap();
+
+    // `shell` itself fails the test on a panic; a panic also ends the program with 101.
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert_eq!(run.errors(), Vec::<&str>::new());
+    // The row is printed: its other cell is there, however the wide one is shown.
+    assert!(
+        run.stdout.contains("4242421"),
+        "the row's id is not in the {} bytes printed",
+        run.stdout.len()
+    );
+    assert!(
+        run.stdout.contains("(1 row)"),
+        "no count of rows is printed"
+    );
+}
+
+/// A closed store of `rows` notes at `dir/name`.
+fn notes_store(dir: &Path, name: &str, rows: u32) -> PathBuf {
+    let store = dir.join(name);
+    let mut sql = format!("{CREATE_NOTES}BEGIN;\n");
+    for id in 1..=rows {
+        sql += &format!("INSERT INTO notes (id, body) VALUES ({id}, 'row {id}');\n");
+    }
+    run_write(dir, &store, sql + "COMMIT;\n").ok();
+    store
+}
+
+/// Every file of a store folder with its bytes.
+fn files(store: &Path) -> Vec<(String, Vec<u8>)> {
+    let read = |name: String| (std::fs::read(store.join(&name)).unwrap_or_default(), name);
+    listing(store)
+        .into_iter()
+        .map(read)
+        .map(|(b, n)| (n, b))
+        .collect()
+}
+
+#[test]
+fn doctor_changes_nothing_and_a_reset_is_advised_only_for_a_damaged_store() {
+    let dir = folder("doctor-and-damage");
+    let store = notes_store(&dir, "store", 300);
+    let kept = files(&store);
+    let key = r#"{"column":"id","value":{"Int64":1}}"#;
+    let healthy = [
+        vec!["doctor", "store"],
+        vec![
+            "inspect",
+            "key",
+            "store",
+            "--table",
+            "nope",
+            "--key-json",
+            key,
+        ],
+        vec!["store"],
+    ];
+    for args in healthy {
+        let run = shell(&dir, &args, "SELECT * FROM nope;\n");
+        let said = run.stdout + &run.stderr;
+        assert!(
+            !said.contains("reset"),
+            "{args:?} told a healthy store to reset: {said}"
+        );
+    }
+    assert!(
+        files(&store) == kept,
+        "doctor and reads leave the store unchanged"
+    );
+
+    // Damage one stored row and check the recovery instructions.
+    let mut data = std::fs::read(store.join("data")).unwrap();
+    let row = data.windows(7).position(|w| w == b"row 150").unwrap();
+    data[row] ^= 0xFF;
+    std::fs::write(store.join("data"), &data).unwrap();
+    let kept = files(&store);
+    for args in [vec!["doctor", arg(&store)], vec![arg(&store)]] {
+        let run = shell(&dir, &args, SELECT_NOTES);
+        let said = run.stderr;
+        assert_eq!(run.code, Some(1), "{args:?}: {said}");
+        assert!(
+            said.contains("corrupt") && !said.contains("reads cleanly"),
+            "{said}"
+        );
+        let doctor = said.find("contextdb doctor");
+        assert!(
+            doctor.is_some() && doctor < said.find("contextdb reset"),
+            "expected doctor before reset in the recovery instructions: {said}"
+        );
+    }
+    assert!(
+        files(&store) == kept,
+        "a read of a damaged store changes no byte"
+    );
+}
+
+/// Doctor reports damaged vector data without changing the store and reports a memory refusal separately.
+#[test]
+fn doctor_reports_damaged_vector_data_and_a_memory_refusal_as_neither() {
+    let (dir, store) = folder_with_store("doctor-vectors");
+    let rows: Vec<String> = (0..40)
+        .map(|n| {
+            let v: Vec<String> = (0..8).map(|i| format!("{}.5", 1000 + n * 8 + i)).collect();
+            format!("({n}, [{}])", v.join(", "))
+        })
+        .collect();
+    let make = "CREATE TABLE t (id INTEGER PRIMARY KEY, v VECTOR(8));\n";
+    run_write(
+        &dir,
+        &store,
+        format!("{make}INSERT INTO t (id, v) VALUES {};\n", rows.join(", ")),
+    )
+    .ok();
+    let clean = shell(&dir, &["doctor", arg(&store)], "");
+    assert_eq!(
+        clean.code,
+        Some(0),
+        "a store with vectors reads clean: {}",
+        clean.stderr
+    );
+    // A memory refusal is neither clean nor corrupt.
+    let ready = opening::reader_ready_limit(&store, 0).to_string();
+    let tight = shell(&dir, &["doctor", arg(&store), "--read-memory", &ready], "");
+    let said = tight.stderr;
+    assert_ne!(tight.code, Some(0), "{said}");
+    assert!(
+        said.contains("memory_limit") || said.contains("memory"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("corrupt") && !said.contains("reads cleanly"),
+        "{said}"
+    );
+
+    // One byte of one stored vector is damaged.
+    let mut data = std::fs::read(store.join("data")).unwrap();
+    let at: Vec<u8> = 1123.5_f32.to_le_bytes().to_vec();
+    let at = data
+        .windows(4)
+        .position(|w| w == at)
+        .expect("a vector is stored as its floats");
+    data[at] ^= 0xFF;
+    std::fs::write(store.join("data"), &data).unwrap();
+    let kept = files(&store);
+    let run = shell(&dir, &["doctor", arg(&store)], "");
+    let said = run.stderr;
+    assert_ne!(
+        run.code,
+        Some(0),
+        "damaged vector data is not clean: {said}"
+    );
+    assert!(
+        said.contains("corrupt") && !said.contains("reads cleanly"),
+        "{said}"
+    );
+    assert!(
+        files(&store) == kept,
+        "doctor leaves damaged vector data unchanged"
+    );
+}
+
+/// Doctor reports a clean read and identifies the store format and the release that wrote it.
+#[test]
+fn doctor_of_a_sound_store_says_it_reads_cleanly_and_names_its_format() {
+    let dir = folder("doctor-format");
+    let store = notes_store(&dir, "store", 3);
+    let read = contextdb::ReadSession::open(&store, Default::default()).unwrap();
+    let format = read.store_format().unwrap();
+    drop(read);
+    let made = "a store this build makes carries format 1 and the release that made it";
+    assert!(
+        format.number == 1 && !format.release.is_empty(),
+        "{made}: {format:?}"
+    );
+    let run = shell(&dir, &["doctor", arg(&store)], "").ok();
+    let said = run.stderr;
+    assert!(
+        said.contains("doctor:"),
+        "expected the doctor label: {said}"
+    );
+    let json = shell(&dir, &["doctor", arg(&store), "--json"], "").ok();
+    let notices = documents(&json.stderr);
+    assert_eq!(
+        notices[0]["notice"]["detail"]["kind"].as_str(),
+        Some("doctor"),
+        "{}",
+        json.stderr
+    );
+    let named = [
+        arg(&store),
+        "reads cleanly",
+        &format!("format {}", format.number),
+        &format!("contextdb {}", format.release),
+    ];
+    for part in named {
+        assert!(said.contains(part), "doctor names {part:?}: {said}");
+    }
+}
+
+#[test]
+fn every_command_help_lists_its_arguments_and_matches_the_usage_a_wrong_call_prints() {
+    let dir = folder("help-matches-usage");
+    let (path, force) = ("<PATH>", "--force");
+    for (command, listed) in [
+        (vec!["purge"], vec![path, "--table", force]),
+        (vec!["reset"], vec![path, force]),
+        (vec!["doctor"], vec![path]),
+        (vec!["snapshot", "export"], vec![path, "<ARTIFACT>"]),
+        (
+            vec!["inspect", "key"],
+            vec![path, "--table", "--key-json", "--column"],
+        ),
+        (vec!["inspect", "blob"], vec![path, "--hash"]),
+        (vec!["inspect", "sync-apply-state"], vec![path]),
+    ] {
+        let help = shell(&dir, &[&command[..], &["--help"]].concat(), "").stdout;
+        assert!(
+            listed
+                .iter()
+                .all(|w| help.lines().any(|l| l.trim().starts_with(w))),
+            "{command:?} describes {listed:?} (a usage line is not that):\n{help}"
+        );
+        let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap();
+        let usage = usage.replace(" [OPTIONS]", "");
+        let wrong = shell(&dir, &command, "");
+        assert!(
+            wrong.code == Some(2) && wrong.stderr.contains(&usage),
+            "{usage}:\n{}",
+            wrong.stderr
+        );
+    }
+    let top = shell(&dir, &["--help"], "").stdout;
+    for word in [
+        "purge",
+        "snapshot",
+        "inspect",
+        "doctor",
+        "reset",
+        "--write",
+        "--read-work",
+    ] {
+        assert!(
+            top.contains(word),
+            "the program's --help lists {word}:\n{top}"
+        );
+    }
+    assert!(
+        !top.contains("repair"),
+        "repair is gone from the command tree:\n{top}"
+    );
+}
+
+#[test]
+fn compact_runs_to_the_end_and_stops_for_a_reader() {
+    let (dir, store) = folder_with_store("compact-to-the-end");
+    let row = |i| format!("INSERT INTO notes VALUES ({i}, '{}');\n", "x".repeat(6000));
+    // Half of 2,000 large rows deleted from the low end: once leaves a delete empties join, the
+    // pass still has pages to move past its first step, where the next compact meets the reader.
+    let sql = (1..=2000).map(row).collect::<String>();
+    let free = format!("{CREATE_NOTES}BEGIN;\n{sql}COMMIT;\nDELETE FROM notes WHERE id < 1001;\n");
+    run_write(&dir, &store, free);
+    let cycle = |input: &str| {
+        let run = shell(&dir, &[arg(&store), "--write", "--json"], input);
+        documents(&run.stdout).pop().unwrap()["maintenance_cycle"].clone()
+    };
+    let one = cycle(".maintenance compact 1\n");
+    let stepped = one["compacted_pages"].as_u64() <= Some(256) && one["work_remaining"] == true;
+    assert!(stepped, "compact report {one}");
+    let held = cycle("DECLARE c CURSOR FOR SELECT id FROM notes;\n.maintenance compact\n");
+    assert_eq!(
+        held["compaction_waiting_on"], "Readers",
+        "an open cursor keeps its view: stop"
+    );
+    assert_eq!(
+        held["work_remaining"], true,
+        "a stop for a reader leaves work owed"
+    );
+    // With the reader gone the next compact moves the pages that were left and reaches the end;
+    // how many depends on where pages were placed. No disk limit is set, so nothing was refused.
+    let rest = cycle(".maintenance compact\n");
+    assert!(
+        rest["compacted_pages"].as_u64() >= Some(1) && rest["work_remaining"] == false,
+        "the pages left move, then the pass ends: {rest}"
+    );
+    assert_ne!(
+        rest["compaction_disk_refused"], true,
+        "no room was refused: {rest}"
+    );
+    // A later compact has nothing left, and a session that moves nothing, or does nothing,
+    // leaves the file as it was.
+    let length = || std::fs::metadata(store.join("data")).unwrap().len();
+    let ended = length();
+    let all = cycle(".maintenance compact\n");
+    assert!(
+        all["compacted_pages"].as_u64() == Some(0) && all["work_remaining"] == false,
+        "compact report {all}"
+    );
+    assert_eq!(
+        length(),
+        ended,
+        "a compact that moved nothing grew the file"
+    );
+    run_write(&dir, &store, "");
+    assert_eq!(length(), ended, "an empty writing session changed the file");
+}
+
+#[test]
+fn inspect_key_values_may_come_in_any_order_and_the_versions_say_if_more_exist() {
+    let (dir, store) = folder_with_store("inspect-key-order");
+    let make = "CREATE TABLE p (a INT, b INT, body TEXT, PRIMARY KEY (a, b));\n";
+    run_write(
+        &dir,
+        &store,
+        format!(
+            "{make}INSERT INTO p VALUES (1, 2, 'first');\nUPDATE p SET body = 'second' WHERE a = 1;\n"
+        ),
+    );
+    let key = |(c, v): (&str, i32), (r, w): (&str, i32)| {
+        let json = format!(
+            r#"{{"column":"{c}","value":{{"Int64":{v}}},"rest":[["{r}",{{"Int64":{w}}}]]}}"#
+        );
+        shell(
+            &dir,
+            &[
+                "inspect",
+                "key",
+                arg(&store),
+                "--table",
+                "p",
+                "--key-json",
+                &json,
+            ],
+            "",
+        )
+        .stdout
+    };
+    let (in_order, swapped) = (key(("a", 1), ("b", 2)), key(("b", 2), ("a", 1)));
+    assert_eq!(
+        in_order, swapped,
+        "values named out of key order read the same row"
+    );
+    let upper = key(("A", 1), ("B", 2));
+    assert_eq!(
+        in_order, upper,
+        "a key named in upper case reads the row and its versions"
+    );
+    for want in ["replaced_by_commit", "first", "second", "has_more: false"] {
+        assert!(
+            in_order.contains(want),
+            "the row and its versions are printed with {want}: {in_order}"
+        );
+    }
+
+    // --column is repeatable and --json prints both columns; a key that is not
+    // {column, value, rest} (a bare uuid, an {"id": ...} map, a pair list) is refused.
+    let inspect = |extra: &[&str], json: &str| {
+        let mut args = vec![
+            "inspect",
+            "key",
+            arg(&store),
+            "--table",
+            "p",
+            "--key-json",
+            json,
+        ];
+        args.extend_from_slice(extra);
+        shell(&dir, &args, "")
+    };
+    let first = r#"{"column":"a","value":{"Int64":1},"rest":[["b",{"Int64":2}]]}"#;
+    let run = inspect(&["--column", "a", "--column", "body", "--json"], first).ok();
+    let printed = documents(&run.stdout);
+    let columns = &printed[0]["result"]["columns"];
+    assert_eq!(
+        columns,
+        &json!(["a", "body"]),
+        "both --column flags select: {}",
+        run.stdout
+    );
+    for wrong in [
+        r#""550e8400-e29b-41d4-a716-446655440000""#,
+        r#"{"id":{"Int64":1}}"#,
+        r#"[["a",{"Int64":1}],["b",{"Int64":2}]]"#,
+    ] {
+        let run = inspect(&[], wrong);
+        assert_ne!(
+            run.code,
+            Some(0),
+            "{wrong} is not a key and is refused: {}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.is_empty(),
+            "a refused key prints no row: {}",
+            run.stdout
+        );
+        assert!(!run.stderr.is_empty(), "the refusal is said: {wrong}");
+    }
+}
+
+#[test]
+fn inspect_key_reads_one_row_whatever_the_stores_size() {
+    let dir = folder("inspect-reads-one-row");
+    let key = r#"{"column":"id","value":{"Int64":5}}"#;
+    for rows in [10, 2000] {
+        let store = notes_store(&dir, &format!("rows-{rows}"), rows);
+        // One row read is all the work the session may do; reading the table would exceed it.
+        let read = ["--read-work", "1", "inspect", "key", arg(&store)];
+        let inspect = &[&read[..], &["--table", "notes", "--key-json", key]].concat();
+        let mode = |m| std::fs::set_permissions(store.join("readers"), Mode::from_mode(m)).unwrap();
+        mode(0o555);
+        let run = shell(&dir, inspect, "");
+        assert!(
+            run.code == Some(0) && run.stdout.contains("row 5"),
+            "a store folder that cannot be written is read: {rows}: {}",
+            run.stderr
+        );
+        mode(0o755);
+        let _writer = Database::open(&store).unwrap();
+        mode(0o555);
+        let held = format!("a writer holds the store at {}", store.display());
+        let refused = shell(&dir, inspect, "").stderr;
+        assert!(refused.contains(&held), "{refused}");
+        mode(0o755);
+        let scan = shell(
+            &dir,
+            &["--read-work", "1", arg(&store)],
+            "SELECT * FROM notes;\n",
+        );
+        assert_eq!(
+            scan.code,
+            Some(1),
+            "reading the table exceeds the limit: {}",
+            scan.stderr
+        );
+    }
+}
+
+#[test]
+fn a_cursor_session_prints_and_refuses_by_its_documented_contract() {
+    let dir = folder("a-cursor-session");
+    let store = notes_store(&dir, "store", 2);
+    let declare = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\n";
+    let after = "FETCH c;\nFETCH 5 IN c;\nFETCH NEXT FROM c;\nDECLARE d CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH d;\nCLOSE d;\nFETCH c;\nDECLARE w CURSOR FOR INSERT INTO notes VALUES (3, 'x');\nDECLARE e CURSOR FOR EXPLAIN SELECT 1;\n";
+    let run = shell(
+        &dir,
+        &[arg(&store), "--json"],
+        format!("{declare}{declare}{after}"),
+    );
+    // FETCH with no count gives one row; a finished cursor keeps its name and gives empty
+    // pages until CLOSE or until the next DECLARE takes its place, which then reads from the
+    // start and leaves no cursor named c.
+    let pages: Json = documents(&run.stdout)
+        .iter()
+        .filter_map(|document| Some(document.get("cursor")?["rows"].clone()))
+        .collect();
+    assert_eq!(
+        pages,
+        json!([[{"id": 1}], [{"id": 2}], [], [{"id": 1}]]),
+        "a DECLARE beside a cursor with rows left is refused, so it keeps its place: {}",
+        run.stdout
+    );
+    let kinds = "cursor_already_open cursor_not_found write_requires_flag cursor_invalid_statement";
+    for kind in kinds.split_whitespace() {
+        let said = run.stderr.contains(&format!("\"kind\":\"{kind}\""));
+        assert!(said, "{kind} is the kind of a refusal: {}", run.stderr);
+    }
+    let usage = "\"class\":\"usage\",\"detail\":{\"kind\":\"cursor_invalid_statement\"";
+    assert!(
+        run.stderr.contains(usage),
+        "a statement no cursor reads is misuse: {}",
+        run.stderr
+    );
+    // Cursor statements are read as PostgreSQL reads them: comments, nested ones too, are
+    // skipped, a bare name is folded to lower case and a quoted one is kept exactly.
+    let read = "/* application */ DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\n\
+                FETCH /* next */ FROM c;\nCLOSE -- done\n/* a /* nested */ comment */ c;\n\
+                DECLARE \"my cursor\" CURSOR FOR SELECT id FROM notes ORDER BY id;\n\
+                FETCH 2 FROM \"my cursor\";\nCLOSE \"my cursor\";\n\
+                DECLARE Big CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH \"big\";\n";
+    let run = shell(&dir, &[arg(&store), "--json"], read);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let pages: Vec<Json> = documents(&run.stdout)
+        .iter()
+        .filter_map(|document| Some(document.get("cursor")?["rows"].clone()))
+        .collect();
+    let (one, two) = (json!([{"id": 1}]), json!([{"id": 1}, {"id": 2}]));
+    assert_eq!(pages, [one.clone(), two, one.clone()], "{}", run.stdout);
+    // Block comments nest when statements are split too: one page and nothing else.
+    let nested = "FETCH /* outer /* inner */ ; SELECT id FROM notes; */ FROM c;\n";
+    let run = shell(&dir, &[arg(&store), "--json"], format!("{declare}{nested}"));
+    let printed = documents(&run.stdout);
+    assert_eq!(printed.len(), 2, "{}{}", run.stdout, run.stderr);
+    assert_eq!(printed[1]["cursor"]["rows"], one, "{}", run.stdout);
+    let write = [arg(&store), "--write"];
+    let missing = r#"cursor "nope" does not exist"#;
+    for (args, input, said) in [
+        (
+            &write[..],
+            format!("BEGIN;\n{declare}"),
+            &["a cursor reads committed data only; COMMIT or ROLLBACK first"][..],
+        ),
+        (
+            &write,
+            format!("{declare}BEGIN;\n"),
+            &["a cursor is open and reads committed data only; CLOSE it first"],
+        ),
+        (
+            &write[..1],
+            "DECLARE s SCROLL CURSOR FOR SELECT id FROM notes;\n".into(),
+            &["SCROLL cursors are not supported"],
+        ),
+        (
+            &write[..1],
+            "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM notes;\n".into(),
+            &["WITH HOLD is not supported: a cursor cannot be open while a transaction is"],
+        ),
+        (&write[..1], "FETCH nope;\n".into(), &[missing]),
+        (
+            &write[..1],
+            "DECLARE \"Big\" CURSOR FOR SELECT id FROM notes;\nFETCH big;\n".into(),
+            &[r#"cursor "big" does not exist"#],
+        ),
+        (
+            &write[..1],
+            "DECLARE \"a\"\"b\" CURSOR FOR SELECT id FROM notes;\nCLOSE \"a\"\"b\";\nFETCH \"a\"\"b\";\n"
+                .into(),
+            &["CLOSE CURSOR", r#"cursor "a"b" does not exist"#],
+        ),
+        // A malformed word refuses the whole statement before it changes anything.
+        (
+            &write[..1],
+            format!("{declare}CLOSE ALL \"\" trailing;\nFETCH c;\n"),
+            &["zero-length delimited identifier", "has_more: true"],
+        ),
+        // The input's unended last statement is read too.
+        (
+            &write[..1],
+            format!("{declare}FETCH \"c"),
+            &["unterminated quoted identifier"],
+        ),
+        (
+            &write[..1],
+            format!("{declare}FETCH c /* open"),
+            &["unterminated /* comment"],
+        ),
+        // CLOSE ALL leaves a transaction as it was, and CLOSE of an unknown name changes nothing.
+        (
+            &write,
+            "BEGIN;\nINSERT INTO notes (id, body) VALUES (3, 'kept');\nCLOSE ALL;\nCLOSE nope;\nCOMMIT;\nSELECT body FROM notes WHERE id = 3;\n".into(),
+            &["CLOSE CURSOR", missing, "kept"],
+        ),
+        (
+            &write[..1],
+            "CLOSE ALL;\nCLOSE nope;\nSELECT body FROM notes WHERE id = 1;\n".into(),
+            &["CLOSE CURSOR", missing, "row 1"],
+        ),
+    ] {
+        let run = shell(&dir, args, input);
+        assert_eq!(run.code, Some(1), "one statement is refused: {}", run.stderr);
+        assert_eq!(run.errors().len(), 1, "{}", run.stderr);
+        let printed = format!("{}{}", run.stdout, run.stderr);
+        for said in said {
+            assert!(printed.contains(said), "{said}: {printed}");
+        }
+        assert!(!printed.contains("warning:"), "{printed}");
+    }
+}
+
+/// A piped writing shell idle on its input closes the store on Ctrl-C and exits 130 (section 7).
+/// What tells a closed store from one left open: the next run's first write lands at once, where
+/// after an exit with the store open it is refused while free space is being found.
+#[test]
+fn an_interrupt_while_a_piped_writing_shell_waits_closes_the_store() {
+    let (dir, store) = folder_with_store("interrupt-idle-writer");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    let mut writer = piped(&dir, &[arg(&store), "--write", "--json"]);
+    let (mut input, mut line) = (writer.stdin.take().unwrap(), String::new());
+    let mut output = BufReader::new(writer.stdout.take().unwrap());
+    input
+        .write_all(b"INSERT INTO notes (id, body) VALUES (1, 'a');\n")
+        .unwrap();
+    let answered = output.read_line(&mut line).unwrap() > 0;
+    let exit = (answered, interrupt(&writer), writer.wait().unwrap().code());
+    let said = "the shell answered, waited on its input, and exits 130 on the interrupt";
+    assert_eq!(exit, (true, true, Some(130)), "{said}");
+    let args = [arg(&store), "--write", "--disk-limit", "32M"];
+    let next = shell(
+        &dir,
+        &args,
+        "INSERT INTO notes (id, body) VALUES (2, 'b');\n",
+    );
+    let said = "the store was closed: the next run's first write lands at once";
+    assert_eq!(next.code, Some(0), "{said}: {}", next.stderr);
+}
+
+/// M6: with no transaction open a writing shell sends SELECT, WITH and a SHOW that is not a
+/// setting to its read session and everything else to the writer, before either charges it.
+/// Its reads have no row ceiling.
+#[test]
+fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
+    let (dir, store) = folder_with_store("which-session");
+    let rows: Vec<String> = (1000..=1500).map(|n| format!("({n}, 'n')")).collect();
+    let input = format!(
+        "{CREATE_NOTES}SET MEMORY_LIMIT 64M;\nSHOW MEMORY_LIMIT;\n\
+         WITH n AS (SELECT id FROM notes) SELECT id FROM n;\nSHOW MEMORY_LIMIT;\n\
+         INSERT INTO notes (id, body) VALUES (1, '{}');\n\
+         INSERT INTO notes (id, body) VALUES {};\n\
+         SELECT id FROM notes WHERE id >= 1000;\n",
+        "x".repeat(6 << 20),
+        rows.join(", ")
+    );
+    let run = shell(&dir, &[arg(&store), "--write", "--json"], input);
+    assert!(run.code == Some(0), "6 MiB is the writer's: {}", run.stderr);
+    let results: Vec<Json> = documents(&run.stdout)
+        .iter()
+        .filter_map(|document| Some(document.get("result")?["rows"].clone()))
+        .collect();
+    assert_eq!(
+        results[0][0]["limit"],
+        json!(64 << 20),
+        "SHOW reads what SET set"
+    );
+    // The read session shares the writer's statement record, whose lines the writer pays for.
+    let line = 144 + "WITH n AS (SELECT id FROM notes) SELECT id FROM n".len() as u64;
+    let used = |at: usize| {
+        results[at][0]["used"]
+            .as_u64()
+            .expect("SHOW gives used bytes")
+    };
+    assert_eq!(
+        used(2),
+        used(0) + line,
+        "a WITH leaves only its statement line charged to the writer"
+    );
+    // The WITH is the read session's: under a one-row read limit its two rows are refused,
+    // where the writer would give both.
+    let (dir, store) = folder_with_store("which-session-rows");
+    let input = format!(
+        "{CREATE_NOTES}INSERT INTO notes (id, body) VALUES (1, 'a'), (2, 'b');\n\
+         WITH n AS (SELECT id FROM notes) SELECT id FROM n;\n"
+    );
+    let args = [arg(&store), "--write", "--json", "--read-result-rows", "1"];
+    let run = shell(&dir, &args, input);
+    let refusal = documents(&run.stderr)
+        .into_iter()
+        .find_map(|document| document.get("error").cloned())
+        .unwrap_or_else(|| panic!("the WITH was not refused: {}", run.stdout));
+    let with = "WITH n AS (SELECT id FROM notes) SELECT id FROM n";
+    assert_eq!(
+        (&refusal["detail"]["kind"], &refusal["detail"]["statement"]),
+        (&json!("read_limit_exceeded"), &json!(with)),
+        "the WITH ran on the read session: {}",
+        run.stderr
+    );
+    assert_eq!(
+        results[3].as_array().map(Vec::len),
+        Some(501),
+        "all 501 rows print"
+    );
+}
+
+/// Ctrl-C in an open transaction exits 130 after the rollback: the row was never committed.
+#[test]
+fn an_interrupt_inside_a_transaction_exits_130_and_the_row_is_not_kept() {
+    let (dir, store) = folder_with_store("interrupt-open-transaction");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    let mut writer = piped(&dir, &[arg(&store), "--write", "--json"]);
+    let (mut input, mut line) = (writer.stdin.take().unwrap(), String::new());
+    let mut output = BufReader::new(writer.stdout.take().unwrap());
+    let both = b"BEGIN;\nINSERT INTO notes (id, body) VALUES (1, 'a');\n";
+    input.write_all(both).unwrap();
+    // The answers are read, so the insert has run before the signal is sent.
+    let mut answered = 0;
+    while answered < 2 && output.read_line(&mut line).unwrap() > 0 {
+        answered += 1;
+    }
+    let exit = (answered, interrupt(&writer), writer.wait().unwrap().code());
+    assert_eq!(exit, (2, true, Some(130)), "{line}");
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert!(
+        tables(&run.stdout).iter().all(|t| t.len() <= 1),
+        "an interrupted transaction was rolled back: {}",
+        run.stdout
+    );
+}
+
+/// --maintenance-poll-ms takes milliseconds, is kept with the store, and omitting it keeps it.
+#[test]
+fn the_maintenance_poll_interval_is_set_in_milliseconds_and_kept_when_omitted() {
+    let (dir, store) = folder_with_store("maintenance-poll-persists");
+    let args = [arg(&store), "--write", "--maintenance-poll-ms", "2500"];
+    shell(&dir, &args, CREATE_NOTES).ok();
+    let show = "SHOW MAINTENANCE_POLL_INTERVAL;\n";
+    for args in [
+        vec![arg(&store), "--json"],
+        vec![arg(&store), "--write", "--json"],
+    ] {
+        let run = shell(&dir, &args, show).ok();
+        let rows = &documents(&run.stdout)[0]["result"]["rows"];
+        assert_eq!(
+            rows[0]["milliseconds"],
+            json!(2500),
+            "{args:?}: {}",
+            run.stdout
+        );
+    }
+}
+
+/// The shell binds no parameters: a statement naming one is refused, and values are literals.
+#[test]
+fn a_statement_with_a_parameter_is_refused_and_a_literal_is_required() {
+    let (dir, store) = folder_with_store("no-parameter-binding");
+    let input =
+        format!("{CREATE_NOTES}INSERT INTO notes (id, body) VALUES ($id, 'x');\n{SELECT_NOTES}");
+    let run = run_write(&dir, &store, input);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.errors().len(), 1, "{}", run.stderr);
+    assert!(
+        !run.stdout.contains("| 1"),
+        "no row was written: {}",
+        run.stdout
+    );
+}
+
+/// Limits: SET is a write and SHOW a read; a disk limit given at open is the store's and is
+/// remembered, and a limit below the file's size is told as one the file is over; SET
+/// MEMORY_LIMIT recovers a session after a memory refusal without erasing the earlier error.
+#[test]
+fn the_limits_are_set_by_a_writer_shown_by_a_reader_and_recover_a_refused_session() {
+    let (dir, store) = folder_with_store("limit-statements");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    let run = run_read(
+        &dir,
+        &store,
+        "SET DISK_LIMIT '1G';\nSET MEMORY_LIMIT '512M';\nSHOW DISK_LIMIT;\n",
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let errors = run.errors();
+    assert!(
+        errors.len() == 2 && errors.iter().all(|e| e.contains("--write")),
+        "both SETs need --write: {}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains("limit"),
+        "SHOW DISK_LIMIT reads: {}",
+        run.stdout
+    );
+    let shown = |flags: &[&str]| {
+        let args = [&[arg(&store), "--write", "--json"], flags].concat();
+        let run = shell(&dir, &args, "SHOW DISK_LIMIT;\n").ok();
+        documents(&run.stdout)[0]["result"]["rows"][0]["limit"].clone()
+    };
+    for (flag, limit) in [
+        ("1G", json!(1_073_741_824_u64)),
+        ("unlimited", json!("unlimited")),
+    ] {
+        assert_eq!(
+            shown(&["--disk-limit", flag]),
+            limit,
+            "--disk-limit sets the store's"
+        );
+        assert_eq!(shown(&[]), limit, "the store remembers --disk-limit {flag}");
+    }
+    for set in [
+        "SET DISK_LIMIT '1K';\n",
+        "SHOW /* the limit */ DISK_LIMIT;\n",
+    ] {
+        let run = run_write(&dir, &store, set).ok();
+        assert!(
+            run.stderr.contains("the file is already over this limit"),
+            "{set}: {}",
+            run.stderr
+        );
+    }
+    // A SELECT whose columns are named as a limit's row is no limit: nothing is noted after it.
+    let run = run_read(
+        &dir,
+        &store,
+        "SELECT 1 AS limit, 2 AS used, 0 AS available;\n",
+    )
+    .ok();
+    assert!(!run.stderr.contains("limit"), "{}", run.stderr);
+}
+
+/// A last statement without `;` still runs; an unclosed `/*` fails loudly rather than being dropped.
+#[test]
+fn input_ending_without_a_semicolon_runs_and_an_unclosed_comment_fails_loudly() {
+    let (dir, store) = folder_with_store("input-end");
+    let seed = "INSERT INTO notes (id, body) VALUES (1, 'first'), (2, 'second');\n";
+    run_write(&dir, &store, format!("{CREATE_NOTES}{seed}")).ok();
+    let run = run_read(&dir, &store, "SELECT id, body FROM notes ORDER BY id");
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        run.stdout, TWO_NOTES,
+        "the open statement runs at end of input"
+    );
+    let run = run_read(&dir, &store, "SELECT id FROM notes /* never closed");
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.errors().len(), 1, "one error says it: {}", run.stderr);
+    assert!(
+        run.stdout.is_empty(),
+        "nothing is silently run: {}",
+        run.stdout
+    );
+}

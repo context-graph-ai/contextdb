@@ -10,10 +10,11 @@ use std::ops::Range;
 
 use redb::{ReadableTable, Table};
 
-use super::disk::{self, ByteTable, OWED};
+use super::disk::{self, OWED};
 use super::failure::{self, Stored};
 use super::keys::{self, stored};
 use super::record;
+use super::write::{self, ByteTable};
 use super::{Beside, PeakLease};
 use super::{ChangeSet, CountId, IndexId, STAGED_BYTES, TableId, Undo, VectorId, VectorNumber};
 use crate::memory::Lease;
@@ -133,7 +134,7 @@ impl Batch<'_> {
         }
         for place in all.start..end {
             slices.remove(place)?.ok_or_else(failure::unsound)?;
-            disk::checkpoint(write)?;
+            write::checkpoint(write)?;
         }
         self.left -= count;
         self.done.removed += count;
@@ -167,7 +168,7 @@ impl Batch<'_> {
     fn delete(&mut self, table: &mut ByteTable, found: Vec<Vec<u8>>, write: &Write) -> Stored<()> {
         for key in found {
             drop(table.remove(key.as_slice())?);
-            disk::checkpoint(write)?;
+            write::checkpoint(write)?;
             self.held.shrink(64 + key.len() as u64);
             self.done.removed += 1;
         }
@@ -258,7 +259,7 @@ fn take(
                         }
                     }
                 };
-                gone.extend(disk::unheld(held, &next).cloned());
+                gone.extend(write::unheld(held, &next).cloned());
             }
             b.done.versions += taken.len() as u64;
             b.delete(t[5], taken.into_iter().map(|(key, _)| key).collect(), write)?;
@@ -402,7 +403,7 @@ pub(super) fn write(
                             cell(&of)?
                         };
                         if next.as_ref() != Some(&held) {
-                            disk::remove_slices(slices, &held, write)?;
+                            write::remove_slices(slices, &held, write)?;
                         }
                     }
                     last = key.map(|key| (key.to_vec(), kept));
@@ -415,7 +416,7 @@ pub(super) fn write(
                 held(None, None)?;
                 let reserved = (&mut changes.reserved, &mut cover);
                 rewrite(rows, table, slot, reserved, write, |_, kept| {
-                    kept.map_or(Ok(()), |kept| disk::remove_slices(slices, &kept, write))
+                    kept.map_or(Ok(()), |kept| write::remove_slices(slices, &kept, write))
                 })?;
                 continue;
             }
@@ -424,7 +425,7 @@ pub(super) fn write(
         t[4].insert_discard(key.as_slice(), &commit[..])?;
         // The versions a table no longer keeps are the loop's; a drop's batch is its own.
         marks.extend((source != VERSIONS).then(|| (key, commit.to_vec())));
-        disk::checkpoint(write)?;
+        write::checkpoint(write)?;
     }
     let asked = changes.reclaim.clone();
     if !marks.is_empty() || asked.is_some() {
@@ -475,7 +476,7 @@ fn rewrite(
             held = cell;
         }
         kept(&key, held)?;
-        disk::checkpoint(write)?;
+        write::checkpoint(write)?;
         from = key;
         from.push(0);
     }

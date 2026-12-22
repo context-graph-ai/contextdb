@@ -41,11 +41,10 @@ use std::ops::Range;
 
 use redb::ReadableTable as _;
 
-use super::disk::{
-    EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, number, remove_slices, save_slices,
-};
+use super::disk::{EVENT, EVENT_BYTES, OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, number};
 use super::failure::Stored;
 use super::old_events::DeletingOldEvents;
+use super::write::{remove_slices, save_slices};
 use super::{Beside, Cell, ChangeSet, Key, Read, TableId, View, record};
 use crate::memory::Lease;
 use crate::types::event::{

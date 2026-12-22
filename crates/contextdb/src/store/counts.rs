@@ -57,7 +57,7 @@ pub(super) fn write(
                 0 => drop(counts.remove(key.as_slice())?),
                 count => counts.insert_discard(key.as_slice(), count.to_le_bytes().as_slice())?,
             }
-            super::disk::checkpoint(write)?;
+            super::write::checkpoint(write)?;
         }
     }
     Ok(())

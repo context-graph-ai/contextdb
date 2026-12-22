@@ -1,0 +1,1255 @@
+#[test]
+fn reading_a_missing_store_is_refused_and_creates_nothing() {
+    let (dir, store) = folder_with_store("reading-a-missing-store");
+
+    let run = run_read(&dir, &store, SELECT_NOTES);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr.contains("there is no store at this path")
+            && run.stderr.contains("--write creates it"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        listing(&dir),
+        Vec::<String>::new(),
+        "a refused read creates nothing"
+    );
+
+    // The same refusal for a program that reads it: one document on the error stream, class io.
+    // A path whose `data` is a folder cannot be read as a store either: kind store_io.
+    let broken = dir.join("broken");
+    std::fs::create_dir_all(broken.join("data")).unwrap();
+    for (path, kind) in [(&store, "store_not_found"), (&broken, "store_io")] {
+        let run = run_json(&dir, path, SELECT_NOTES);
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(run.stdout, "");
+        let refusals = documents(&run.stderr);
+        assert_eq!(refusals.len(), 1, "{}", run.stderr);
+        assert_eq!(
+            refusals[0]["error"]["detail"]["kind"], kind,
+            "{}",
+            run.stderr
+        );
+        assert_eq!(
+            refusals[0]["error"]["class"], "io",
+            "a store that cannot be read is a failure of the storage, not of the statement: {}",
+            run.stderr
+        );
+    }
+    assert_eq!(listing(&dir), ["broken"], "a refused read creates nothing");
+    let key = r#"inspect key store --table notes --key-json {"column":"id","value":{"Int64":1}}"#;
+    for (args, code) in [
+        ("doctor store", 1),
+        ("snapshot export store copy", 1),
+        (key, 1),
+        ("purge store --table notes --force", 1),
+        ("reset store --force", 1),
+        ("purge store --table notes", 2),
+        ("reset store", 2),
+        ("store --write --read-result-rows 0", 2),
+        ("store --write --read-result-bytes 0", 2),
+        ("store --write --read-work 0", 2),
+        ("store --write --read-active-ms 0", 2),
+        ("store --write --read-memory 0", 2),
+        ("store --write --read-cursor-page-rows 0", 2),
+        (
+            "store --write --read-result-rows 150 --read-cursor-page-rows 200",
+            2,
+        ),
+        ("store --write --read-cursor-page-bytes 0", 2),
+        ("store --write --read-cursor-idle-ms 0", 2),
+        ("store --write --read-cursor-lifetime-ms 0", 2),
+        ("store --disk-limit 1G", 2),
+        ("store --maintenance caller", 2),
+        ("store --maintenance-poll-ms 1", 2),
+    ] {
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert_eq!(shell(&dir, &args, "").code, Some(code));
+        assert_eq!(listing(&dir), ["broken"]);
+    }
+}
+
+/// A store whose newest saved commit is damaged on disk, as a kill leaves it: its folder, the
+/// store's path, the commit it opens on and the notice the shell prints for it. Row 1 is in the
+/// commit before, row 2 only in the dropped one.
+fn damaged_store(test: &str) -> (PathBuf, PathBuf, u64, String) {
+    let (dir, store) = folder_with_store(test);
+    let live = dir.join("live");
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.maintenance = contextdb::Maintenance::Caller;
+    let db = Database::open_with_options(&live, options).unwrap();
+    run_sql(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    run_sql(&db, "INSERT INTO notes (id, body) VALUES (1, 'first')");
+    let before = db.committed_watermark().unwrap().get();
+    run_sql(&db, "INSERT INTO notes (id, body) VALUES (2, 'second')");
+    damage::left_damaged(&live, &store);
+    db.close().unwrap();
+    let said = format!(
+        "the newest saved commit was damaged on disk and dropped; the store opened on commit {before}"
+    );
+    (dir, store, before, said)
+}
+
+/// A store whose newest saved commit is damaged on disk opens on the commit before it: the shell
+/// says so once on its error stream when it opens, `.maintenance status` carries the commit it
+/// stands on, and the rows before the dropped commit are there.
+#[test]
+fn a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status() {
+    let (dir, store, before, said) = damaged_store("opened-past-a-damaged-commit");
+
+    let input = format!(".maintenance status\n{SELECT_NOTES}");
+    let run = shell(&dir, &[arg(&store), "--write", "--json"], input).ok();
+    assert_eq!(
+        run.stderr.matches(&said).count(),
+        1,
+        "the notice is printed once, at open: {}",
+        run.stderr
+    );
+    let status = documents(&run.stdout)
+        .into_iter()
+        .find_map(|document| document.get("maintenance").cloned())
+        .expect("the status document");
+    assert_eq!(
+        status["opened_past_damage"],
+        json!(before),
+        "the status names the commit the store opened on: {status}"
+    );
+    assert!(
+        run.stdout.contains("first") && !run.stdout.contains("second"),
+        "the dropped commit's row is gone and the earlier one is there: {}",
+        run.stdout
+    );
+}
+
+/// Every place the shell opens a store tells the user when it opened past a damaged commit, once
+/// per open: a `purge` does, and writes the step back so no later open repeats it; a read-only
+/// `inspect` on an ordinary folder does not ask (it fails nothing), and on a folder marked
+/// read-only, where it holds the store's shared lock alone, it does.
+#[test]
+fn every_open_of_the_shell_says_so_once_when_it_opened_past_a_damaged_commit() {
+    let (dir, store, _, said) = damaged_store("every-open-says-so");
+    let notices = |run: &Run| run.stderr.matches(&said).count();
+    let inspect = [
+        "inspect",
+        "key",
+        arg(&store),
+        "--table",
+        "notes",
+        "--key-json",
+        r#"{"column":"id","value":{"Int64":1}}"#,
+    ];
+    // The copy of a live store's data file has no readers folder or lock: a killed store does.
+    std::fs::create_dir(store.join("readers")).unwrap();
+    std::fs::write(store.join("lock"), "").unwrap();
+    let run = shell(&dir, &inspect, "").ok();
+    assert_eq!(
+        notices(&run),
+        0,
+        "a read session on an ordinary folder: {}",
+        run.stderr
+    );
+    let readers = store.join("readers");
+    let mark = |mode| std::fs::set_permissions(&readers, Mode::from_mode(mode)).unwrap();
+    mark(0o555);
+    let run = shell(&dir, &inspect, "").ok();
+    mark(0o755);
+    assert_eq!(
+        notices(&run),
+        1,
+        "a read session alone on a read-only folder: {}",
+        run.stderr
+    );
+
+    let purge = ["purge", arg(&store), "--table", "notes", "--force"];
+    let run = shell(&dir, &purge, "").ok();
+    assert_eq!(notices(&run), 1, "the purge's open says so: {}", run.stderr);
+    assert!(run.stdout.contains("rows_affected=1"), "{}", run.stdout);
+    let run = shell(&dir, &purge, "").ok();
+    assert_eq!(
+        notices(&run),
+        0,
+        "the step back was written: {}",
+        run.stderr
+    );
+    let run = shell(
+        &dir,
+        &[arg(&store), "--write", "--json"],
+        ".maintenance status\n",
+    )
+    .ok();
+    assert_eq!(notices(&run), 0, "a later --write open: {}", run.stderr);
+    let status = documents(&run.stdout)
+        .into_iter()
+        .find_map(|document| document.get("maintenance").cloned())
+        .expect("the status document");
+    assert_eq!(status["opened_past_damage"], Json::Null, "{status}");
+}
+
+#[test]
+fn write_creates_a_missing_store() {
+    let (dir, store) = folder_with_store("write-creates-a-missing-store");
+
+    let insert = "INSERT INTO notes (id, body) VALUES (1, 'first');\n";
+    let run = run_write(&dir, &store, format!("{CREATE_NOTES}{insert}"));
+    assert_eq!(run.stderr.matches("created a new store at").count(), 1);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.errors(), Vec::<&str>::new());
+    assert!(
+        store.is_dir(),
+        "the store is one folder at the path that was given"
+    );
+    assert_eq!(
+        listing(&dir),
+        ["store"],
+        "nothing is written beside the store's folder"
+    );
+
+    // It was a whole read-write session: the next shell reads what it wrote.
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert_eq!(run.stdout, ONE_NOTE);
+
+    // On a store that is there, --write opens it and keeps what it holds.
+    let insert = "INSERT INTO notes (id, body) VALUES (2, 'second');\n";
+    let run = run_write(&dir, &store, format!("{insert}{SELECT_NOTES}"));
+    assert!(!run.stderr.contains("created a new store at"));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains(TWO_NOTES), "{}", run.stdout);
+    let events = "CREATE EVENT TYPE changed WHEN UPDATE ON notes;\nCREATE SINK audit TYPE callback;\nCREATE ROUTE r EVENT changed TO audit;\nUPDATE notes SET body = 'changed' WHERE id = 2;\nUPDATE notes SET body = 'second' WHERE id = 2;\n";
+    run_write(&dir, &store, events).ok();
+    let mut writer = Some(Database::open(&store).unwrap());
+    let inspect = r#"inspect key store --table notes --key-json {"column":"id","value":{"Int64":1}} --column body --json"#;
+    let read = "store --json";
+    let write = "store --write --json --maintenance caller";
+    let engine = "store --write --json --maintenance engine";
+    let fetch = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH 2 FROM c;\nCLOSE c extra;\nFETCH IN c;\nCLOSE c;\n";
+    let close = "DECLARE c CURSOR FOR SELECT id FROM notes;\nCLOSE c;\n";
+    let text = "store";
+    let open = "DECLARE c CURSOR FOR SELECT id, body FROM notes ORDER BY id;\n";
+    let pages = format!("{open}FETCH c;\nFETCH c;\nFETCH c;\n");
+    let trace = ".trace on\nSELECT 1;\n.trace off\n";
+    let cycle = ".maintenance run\n.maintenance status\n";
+    let callback = "\"callback_registered\":null";
+    let count = "SELECT COUNT(*) AS n FROM notes;\n";
+    let row_limit = "store --json --read-result-rows 1";
+    let statement = "\"statement\":\"SELECT id, body FROM notes ORDER BY id\"";
+    let remedy =
+        "\"remedy_command\":\"DECLARE c CURSOR FOR SELECT id, body FROM notes ORDER BY id\"";
+    let limited = "store --json --read-result-rows 2";
+    let on = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH c;\nFETCH 3 FROM c;\nFETCH 2 FROM c;\n";
+    let memory = "store --json --memory-limit 64M --read-memory 16M";
+    let alter = |c: &str| format!("ALTER TABLE d ALTER COLUMN v SET {c};\n");
+    let make = format!(
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, v VECTOR(2));\n{}",
+        alter("IVF (LISTS = 1)")
+    );
+    let probed =
+        alter("PROBES 2") + "EXPLAIN SELECT id FROM d ORDER BY v <=> [1.0, 0.0] LIMIT 1;\n";
+    let purged = "rows_affected=2";
+    let bytes = "store --json --read-result-bytes 1 --read-cursor-page-bytes 1";
+    let shown = "SHOW READ_CACHE_SHARE;";
+    let [share0, share50] = [0, 50].map(|n| format!("store --json --read-cache-share {n}"));
+    for (args, input, fragment, code) in [
+        ("doctor store", "", "notes", 0),
+        (inspect, "", "\"body\":\"first\"", 0),
+        ("snapshot export store copy", "", "snapshot", 0),
+        ("copy --json", SELECT_NOTES, "\"body\":\"second\"", 0),
+        (read, ".events status\n", callback, 0),
+        (read, ".events status\n", "\"queued\":2", 0),
+        (read, ".verify\n", "notes", 0),
+        (read, ".help vector\n.help propagate\n", "VECTOR(<n>)", 0),
+        (read, "SELECT 1\n.tables\n;\n", "error", 1),
+        (read, "\\trace on\n\\sync status\n", "error", 1),
+        (read, "\\? \n\\dt\n\\d notes\n\\q\n", "notes", 0),
+        (write, "\\? \n\\dt\n\\d notes\n\\q\n", "notes", 0),
+        (read, "SELEC 1;\n", "error", 1),
+        (read, ".nope\n.tables;\n", "error", 1),
+        (
+            read,
+            ".nope\n",
+            "\"class\":\"usage\",\"detail\":{\"kind\":\"unknown_command\"",
+            1,
+        ),
+        (read, "INSERT INTO notes (id) VALUES (9);\n", "error", 1),
+        ("missing --json", "", "error", 1),
+        ("store --nope", "", "--nope", 2),
+        (read, trace, "rows_examined", 0),
+        ("store", trace, "Trace is on.", 0),
+        ("store", trace, "Trace is off.", 0),
+        (read, fetch, "\"id\":2", 1),
+        (read, close, "\"command\":\"CLOSE CURSOR\"", 0),
+        (text, pages.as_str(), "has_more: true", 0),
+        (text, pages.as_str(), "has_more: false", 0),
+        (text, open, "DECLARE CURSOR", 0),
+        (row_limit, SELECT_NOTES, "--read-result-rows", 1),
+        (row_limit, SELECT_NOTES, "\"class\":\"io\"", 1),
+        (row_limit, SELECT_NOTES, "\"line\":1", 1),
+        (
+            row_limit,
+            "FETCH c;\n",
+            "\"class\":\"io\",\"detail\":{\"kind\":\"cursor_not_found\"",
+            1,
+        ),
+        (
+            row_limit,
+            SELECT_NOTES,
+            "\"kind\":\"read_limit_exceeded\"",
+            1,
+        ),
+        (row_limit, SELECT_NOTES, statement, 1),
+        (row_limit, SELECT_NOTES, remedy, 1),
+        (limited, on, "\"remedy_command\":\"FETCH 2 FROM c\"", 1),
+        (limited, on, "\"has_more\":false", 1),
+        ("store --json --read-work 1", SELECT_NOTES, "--read-work", 1),
+        (bytes, ".tables\n", "\"required_bytes\":", 1),
+        (bytes, ".events status\n", "\"required_bytes\":", 1),
+        (memory, "SHOW MEMORY_LIMIT;\n", "16777216", 0),
+        (&share0, shown, "\"effective_bytes\":0", 0),
+        (&share50, shown, "\"effective_percent\":50", 0),
+        ("store --read-cache-share 101", "", "100", 2),
+        ("store", "SET READ_CACHE_SHARE 10;", "READ_CACHE_SHARE", 1),
+        (write, ".maintenance status\n", "caller", 0),
+        (write, cycle, "work_remaining", 0),
+        (write, cycle, "versions_removed", 0),
+        (write, make.as_str(), "write PROBES n", 1),
+        (
+            write,
+            alter("SEARCH (TARGET_ACCURACY = 95)").as_str(),
+            "write PROBES n",
+            1,
+        ),
+        (
+            write,
+            alter("PROBES 0").as_str(),
+            "PROBES takes a whole number of 1 or more, or DEFAULT",
+            1,
+        ),
+        (write, probed.as_str(), "(declared)", 0),
+        (write, ".maintenance compact\n", "compaction_free_ratio", 0),
+        (
+            write,
+            ".maintenance compact 1\n",
+            "compaction_free_ratio",
+            0,
+        ),
+        (write, ".maintenance run\n", "\"page_slack_ratio\":null", 0),
+        (write, ".maintenance run\n", "versions_removed", 0),
+        (
+            "store --write --maintenance caller",
+            ".maintenance run\n",
+            "unknown",
+            0,
+        ),
+        (
+            write,
+            "SET STORAGE_COMPACTION MAX_SWEEPS 1;\n",
+            "MAX_SWEEPS",
+            1,
+        ),
+        (engine, ".maintenance status\n", "engine", 0),
+        ("purge store --table notes --force", "", purged, 0),
+        (read, count, "\"n\":0", 0),
+        ("reset store --force", "", "reset", 0),
+        ("store", ".tables\n", "", 0),
+    ] {
+        if args == write
+            && let Some(writer) = writer.take()
+        {
+            writer.close().unwrap();
+        }
+        let args: Vec<_> = args.split_whitespace().collect();
+        let run = shell(&dir, &args, input);
+        assert_eq!(run.code, Some(code), "{}", run.stderr);
+        // A refusal is a sentence for a person, never a debug dump.
+        for dump in [
+            "Some(",
+            "ParseError",
+            "ReadOnlySession",
+            "StoreMissing",
+            "::",
+        ] {
+            assert!(!run.stderr.contains(dump), "{dump}: {}", run.stderr);
+        }
+        let printed = format!("{}{}", run.stdout, run.stderr);
+        assert!(printed.contains(fragment), "{printed}");
+        assert!(!fragment.is_empty() || run.stdout.is_empty());
+    }
+    let named = Command::new(env!("CARGO_BIN_EXE_contextdb"))
+        .env("CONTEXTDB_DB_PATH", "store")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(named.status.code(), Some(0), "the variable names the store");
+}
+
+#[test]
+fn purge_table_names_one_table_and_nothing_else() {
+    let (dir, store) = folder_with_store("purge-table-names-one-table");
+    let setup = "CREATE TABLE other (id INTEGER PRIMARY KEY);\nINSERT INTO other (id) VALUES (1);\nINSERT INTO notes (id, body) VALUES (1, 'a'), (2, 'b');\n";
+    run_write(&dir, &store, format!("{CREATE_NOTES}{setup}"));
+    // --table is one table's name: a list or a WHERE is refused and purges nothing.
+    for table in ["notes, other", "notes WHERE id = 1"] {
+        let run = shell(
+            &dir,
+            &["purge", arg(&store), "--table", table, "--force"],
+            "",
+        );
+        assert_ne!(
+            run.code,
+            Some(0),
+            "--table {table:?} is not one table name: {}",
+            run.stdout
+        );
+        let count =
+            "SELECT (SELECT COUNT(*) FROM notes) AS n, (SELECT COUNT(*) FROM other) AS o;\n";
+        let run = run_read(&dir, &store, count);
+        assert!(
+            run.stdout.contains('2') && run.stdout.contains('1'),
+            "a refused purge removes no row: {}",
+            run.stdout
+        );
+    }
+    // The CLI is a caller of PURGE: the statement erases the selected rows and says how many.
+    let run = run_write(
+        &dir,
+        &store,
+        "PURGE FROM notes WHERE id = 1;\nSELECT id FROM notes;\n",
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("rows_affected=1"),
+        "one row purged: {}",
+        run.stdout
+    );
+    let after = tables(&run.stdout);
+    assert_eq!(after.len(), 1, "{}", run.stdout);
+    assert_eq!(after[0][1..], [["2"]], "only row 2 is left: {}", run.stdout);
+}
+
+#[test]
+fn a_removed_option_is_refused_by_name_with_exit_2_before_the_store_opens() {
+    let (dir, store) = folder_with_store("a-removed-option-is-refused");
+    let removed = [
+        ["--read-owner-connect-ms", "1000"],
+        ["--read-owner-routing-retry-ms", "1000"],
+        ["--read-owner-response-ms", "11000"],
+        ["--owner-read-concurrency", "4"],
+        ["--owner-read-request-ms", "10000"],
+        ["--owner-read-result-rows", "500"],
+    ];
+    for [option, value] in removed {
+        // With --write a store would be created here if the program got as far as opening one.
+        for extra in [&[][..], &["--json"][..]] {
+            let mut args = vec![arg(&store), "--write", option, value];
+            args.extend_from_slice(extra);
+            let run = shell(&dir, &args, CREATE_NOTES);
+            assert_eq!(run.code, Some(2), "{option}: {}", run.stderr);
+            assert!(
+                run.stderr.contains(option),
+                "{option} is not named in: {}",
+                run.stderr
+            );
+            assert_eq!(run.stdout, "", "{option}");
+            // The command line is refused in the argument parser's own words, with or
+            // without --json.
+            assert!(
+                !run.stderr.trim_start().starts_with('{'),
+                "{option}: {}",
+                run.stderr
+            );
+            assert_eq!(
+                listing(&dir),
+                Vec::<String>::new(),
+                "{option}: the store was opened"
+            );
+        }
+    }
+
+    // An option the program never had, and a command line with no store on it, are refused the
+    // same way: exit 2 in the argument parser's words, with nothing opened or created.
+    let unknown = shell(
+        &dir,
+        &[arg(&store), "--write", "--frobnicate"],
+        CREATE_NOTES,
+    );
+    assert_eq!(unknown.code, Some(2), "{}", unknown.stderr);
+    assert!(
+        unknown.stderr.contains("--frobnicate"),
+        "{}",
+        unknown.stderr
+    );
+    assert_eq!(unknown.stdout, "");
+    for no_path in [&[][..], &["--write"][..], &["--write", "--json"][..]] {
+        let run = shell(&dir, no_path, CREATE_NOTES);
+        assert_eq!(run.code, Some(2), "{no_path:?}: {}", run.stderr);
+        assert_eq!(run.stdout, "", "{no_path:?}");
+        assert!(
+            !run.stderr.trim_start().starts_with('{'),
+            "{no_path:?}: {}",
+            run.stderr
+        );
+    }
+    assert_eq!(
+        listing(&dir),
+        Vec::<String>::new(),
+        "a refused command line created something"
+    );
+}
+
+#[test]
+fn a_folder_named_like_a_command_opens_when_written_as_a_path() {
+    let dir = folder("a-folder-named-like-a-command");
+    shell(
+        &dir,
+        &["./server", "--write"],
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY);\nINSERT INTO notes (id) VALUES (7);\n",
+    )
+    .ok();
+    assert!(dir.join("server").is_dir());
+
+    // Written as a path, the folder is the store.
+    let as_path = shell(&dir, &["./server"], "SELECT id FROM notes;\n").ok();
+    assert_eq!(
+        as_path.stdout,
+        "+----+\n| id |\n+----+\n| 7  |\n+----+\n(1 row)\n"
+    );
+
+    // Written bare, the word is the command, which this version refuses by name; the store
+    // beside it is not opened as a shell.
+    let as_command = shell(&dir, &["server"], "SELECT id FROM notes;\n");
+    assert_ne!(as_command.code, Some(0));
+    assert!(
+        as_command.stderr.contains("server"),
+        "{}",
+        as_command.stderr
+    );
+    assert!(!as_command.stdout.contains("| 7"), "{}", as_command.stdout);
+}
+
+#[test]
+fn piped_statements_all_run_and_a_refused_one_fails_the_run() {
+    let (dir, store) = folder_with_store("piped-statements-all-run");
+    let input = "\
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+.tables
+INSERT INTO notes (id, body) VALUES (1, 'first');
+INSERT INTO notes (id, body) VALUES (1, 'again');
+SELECT id,
+       body
+  FROM notes
+ ORDER BY id;
+SELECT nope FROM notes;
+INSERT INTO notes (id, body) VALUES (2, 'second');
+SELECT COUNT(*) AS n FROM notes;
+";
+    let run = run_write(&dir, &store, input);
+
+    // A statement may span lines, a command is one line, and every result is on the output.
+    let first = run
+        .stdout
+        .find(ONE_NOTE)
+        .expect("the statement written over four lines ran");
+    assert!(
+        run.stdout.lines().any(|line| line == "notes"),
+        "{}",
+        run.stdout
+    );
+
+    // Each refused statement is reported on the error stream, never as a result and never as
+    // a success: three statements changed something and three say so.
+    assert_eq!(run.errors().len(), 2, "{}", run.stderr);
+    assert!(!run.stdout.contains("Error"), "{}", run.stdout);
+    let ok: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("ok ("))
+        .collect();
+    assert_eq!(
+        ok,
+        [
+            "ok (rows_affected=0)",
+            "ok (rows_affected=1)",
+            "ok (rows_affected=1)"
+        ]
+    );
+
+    // The statements after a refused one still ran.
+    let count = "+---+\n| n |\n+---+\n| 2 |\n+---+\n(1 row)\n";
+    let last = run
+        .stdout
+        .find(count)
+        .expect("the statements after a refused one ran");
+    assert!(first < last);
+
+    // No prompt and no banner on either stream, and the run failed because a statement did.
+    for stream in [&run.stdout, &run.stderr] {
+        assert!(
+            !stream.contains("contextdb>") && !stream.contains("contextdb(ro)>"),
+            "{stream}"
+        );
+        assert!(!stream.contains("session"), "{stream}");
+    }
+    assert_eq!(run.code, Some(1));
+    let args = [arg(&store), "--write", "--stop-at-first-refusal"];
+    let stopped = shell(&dir, &args, input);
+    assert_eq!(stopped.code, Some(1));
+    assert!(stopped.stdout.is_empty());
+    assert!(stopped.stderr.contains("line 1"));
+
+    // A run in which every statement succeeded exits 0 and prints its results and nothing else.
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert_eq!(run.stdout, TWO_NOTES);
+    // At the end of piped input a last statement with no `;` is run, as psql runs it.
+    let run = run_read(&dir, &store, SELECT_NOTES.trim_end().trim_end_matches(';'));
+    assert_eq!(run.stdout, TWO_NOTES);
+
+    // Output that nobody reads any more ends the session quietly: no crash report, and the
+    // exit status 0, as no statement was refused.
+    let run = shell_to(
+        &dir,
+        &[arg(&store)],
+        "SELECT id FROM notes ORDER BY id;\nSELECT id FROM notes ORDER BY id;\n",
+        true,
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a closed output must end the run quietly with status 0: {}",
+        run.stderr
+    );
+
+    // A line that is not valid text ENDS the run there: the refusal names the line, the status
+    // is 1, and no statement after it runs, inside a transaction or not; one left open by the
+    // end is not committed.
+    for (script, line, kept) in [
+        (
+            "INSERT INTO notes (id, body) VALUES (10, 'before');\n",
+            2,
+            3,
+        ),
+        (
+            "BEGIN;\nINSERT INTO notes (id, body) VALUES (12, 'inside');\n",
+            3,
+            3,
+        ),
+    ] {
+        let mut input = script.as_bytes().to_vec();
+        input.extend_from_slice(b"\xff\xfe\n");
+        input.extend_from_slice(b"INSERT INTO notes (id, body) VALUES (11, 'after');\nCOMMIT;\n");
+        let run = run_write(&dir, &store, input);
+        assert_eq!(
+            run.code,
+            Some(1),
+            "an undecodable line must fail the run: {}",
+            run.stderr
+        );
+        assert!(
+            run.errors()
+                .iter()
+                .any(|error| error.contains(&format!("line {line} of the input is not text"))),
+            "the refusal must name the line that cannot be decoded, line {line}: {}",
+            run.stderr
+        );
+        let run = run_read(&dir, &store, "SELECT COUNT(*) AS n FROM notes;\n");
+        assert!(
+            run.stdout.contains(&format!("| {kept} |")),
+            "only the statements before the undecodable line stand ({kept} notes): {}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn json_prints_one_document_per_statement_with_columns_in_declared_order() {
+    let (dir, store) = folder_with_store("json-prints-one-document-per-statement");
+    let input = "\
+CREATE TABLE notes (id INTEGER PRIMARY KEY, zeta TEXT, alpha TEXT);
+INSERT INTO notes (id, zeta, alpha) VALUES (1, 'z1', 'a1'), (2, 'z2', NULL);
+SELECT zeta, id, alpha FROM notes ORDER BY id;
+SELECT * FROM notes WHERE id = 404;
+SELECT nope FROM notes;
+.tables
+CREATE TABLE jobs (id INTEGER PRIMARY KEY, st TEXT NOT NULL) STATE MACHINE (st: active -> [done]);
+INSERT INTO jobs (id, st) VALUES (1, 'active');
+UPDATE jobs SET st = 'draft' WHERE id = 1;
+";
+    let run = shell(&dir, &[arg(&store), "--write", "--json"], input);
+
+    // One document per statement that gave a result, in the order they were given. `columns`
+    // is the order the statement or the table declared, which the keys of a row cannot carry.
+    let results = documents(&run.stdout);
+    assert_eq!(results.len(), 7, "{}", run.stdout);
+    assert_eq!(results[0], json!({"rows_affected": 0}));
+    assert_eq!(results[1], json!({"rows_affected": 2}));
+    assert_eq!(
+        results[2],
+        json!({"result": {
+            "columns": ["zeta", "id", "alpha"],
+            "rows": [
+                {"zeta": "z1", "id": 1, "alpha": "a1"},
+                {"zeta": "z2", "id": 2, "alpha": null},
+            ],
+        }})
+    );
+    assert_eq!(
+        results[3],
+        json!({"result": {"columns": ["id", "zeta", "alpha"], "rows": []}})
+    );
+    assert_eq!(results[4]["tables"]["items"], json!(["notes"]));
+
+    // The keys of a row come in the order of `columns` too, so a consumer that reads the row
+    // as written sees zeta, id, alpha and not the alphabet.
+    let line = run.stdout.lines().nth(2).unwrap();
+    let rows = &line[line.find("\"rows\"").expect("the document has rows")..];
+    let at = |key: &str| {
+        rows.find(&format!("\"{key}\""))
+            .expect("the row has the key")
+    };
+    assert!(at("zeta") < at("id") && at("id") < at("alpha"), "{rows}");
+
+    // The refused statement is a document too, on the error stream.
+    let refusals = run.refusals();
+    assert_eq!(refusals.len(), 2, "{}", run.stderr);
+    assert_eq!(refusals[0]["error"]["class"], "sql");
+    assert_eq!(refusals[1]["error"]["class"], "sql");
+    let said = refusals[1]["error"]["message"].as_str().unwrap();
+    assert!(said.ends_with(": active -> draft"), "{said}");
+    assert!(refusals[0]["error"]["message"].is_string());
+    assert_eq!(run.code, Some(1));
+}
+
+#[test]
+fn a_read_shell_refuses_a_write_by_name() {
+    let (dir, store) = folder_with_store("a-read-shell-refuses-a-write");
+    let insert = "INSERT INTO notes (id, body) VALUES (1, 'first');\n";
+    run_write(&dir, &store, format!("{CREATE_NOTES}{insert}")).ok();
+
+    let writes = "\
+INSERT INTO notes (id, body) VALUES (2, 'second');
+UPDATE notes SET body = 'changed';
+DELETE FROM notes;
+CREATE TABLE other (id INTEGER PRIMARY KEY);
+BEGIN;
+";
+    // Each of the five is refused, telling the person what to add, and the read after them
+    // answers with the row as it was.
+    let run = run_read(&dir, &store, format!("{writes}{SELECT_NOTES}"));
+    assert_eq!(run.code, Some(1));
+    assert_eq!(run.errors().len(), 5, "{}", run.stderr);
+    assert!(
+        run.errors().iter().all(|line| line.contains("--write")),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stdout.contains(ONE_NOTE), "{}", run.stdout);
+    assert!(!run.stdout.contains("ok ("), "{}", run.stdout);
+
+    // A program reads the refusal's kind.
+    let run = run_json(&dir, &store, writes);
+    assert_eq!(run.code, Some(1));
+    let refusals = run.refusals();
+    assert_eq!(refusals.len(), 5, "{}", run.stderr);
+    for refusal in &refusals {
+        assert_eq!(
+            refusal["error"]["detail"]["kind"], "write_requires_flag",
+            "{refusal}"
+        );
+    }
+
+    // Nothing was written: one row, one table.
+    let run = run_json(&dir, &store, format!("{SELECT_NOTES}.tables\n")).ok();
+    let results = documents(&run.stdout);
+    assert_eq!(
+        results[0]["result"]["rows"],
+        json!([{"id": 1, "body": "first"}])
+    );
+    assert_eq!(results[1]["tables"]["items"], json!(["notes"]));
+
+    // A writing shell has no trigger code: a write to a table with a trigger is refused by the
+    // trigger's name, and another table's write lands.
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.trigger("audit", |_, _| Ok(()));
+    let db = Database::open_with_options(&store, options).unwrap();
+    run_sql(&db, "CREATE TRIGGER audit ON notes WHEN INSERT");
+    db.close().unwrap();
+    let writes = "INSERT INTO notes (id, body) VALUES (2, 'second');\n\
+                  CREATE TABLE other (id INTEGER PRIMARY KEY);\nINSERT INTO other (id) VALUES (1);\n";
+    let run = run_write(&dir, &store, writes);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.errors().len(), 1, "{}", run.stderr);
+    assert!(
+        run.errors()[0].contains("`audit` has no code"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_read_shell_answers_while_a_writer_holds_the_store() {
+    let (dir, store) = folder_with_store("a-read-shell-answers-while-a-writer-holds");
+
+    // This test is the writer, and holds the store until the end.
+    let writer = Database::open(&store).unwrap();
+    run_sql(
+        &writer,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    run_sql(&writer, "INSERT INTO notes (id, body) VALUES (1, 'first')");
+
+    // The same for a similarity search: from [1, 0, 0] row 1 is at distance 1 and row 2 at 2.
+    for sql in [
+        "CREATE TABLE passages (id INTEGER PRIMARY KEY, embedding VECTOR(3))",
+        "INSERT INTO passages (id, embedding) VALUES (1, [0.0, 1.0, 0.0]), (2, [-1.0, 0.0, 0.0])",
+    ] {
+        run_sql(&writer, sql);
+    }
+    let search = "SELECT id, embedding <=> [1.0, 0.0, 0.0] AS distance FROM passages \
+                  ORDER BY distance LIMIT 2;\n";
+
+    // A read shell needs nothing from the writer and answers.
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert_eq!(run.stdout, ONE_NOTE);
+    let run = run_read(&dir, &store, search).ok();
+    assert_eq!(nearest(&tables(&run.stdout)[0]), [(1, 1.0), (2, 2.0)]);
+
+    // The writer was not held up by it, and the next read shell reads its next commit, in which
+    // row 3 is the nearest.
+    run_sql(
+        &writer,
+        "INSERT INTO passages (id, embedding) VALUES (3, [1.0, 0.0, 0.0])",
+    );
+    run_sql(&writer, "INSERT INTO notes (id, body) VALUES (2, 'second')");
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert_eq!(run.stdout, TWO_NOTES);
+    let run = run_read(&dir, &store, search);
+    assert_eq!(
+        nearest(&tables(&run.stdout)[0]),
+        [(3, 0.0), (1, 1.0)],
+        "{}",
+        run.stdout
+    );
+
+    // A write shell started beside this writer says what it waits for, then waits: when this
+    // writer lets go, its write goes in and it exits cleanly.
+    let mut waiting = piped(&dir, &[arg(&store), "--write", "--json"]);
+    let insert = b"INSERT INTO notes (id, body) VALUES (3, 'third');\n";
+    waiting.stdin.take().unwrap().write_all(insert).unwrap();
+    let mut stderr = BufReader::new(waiting.stderr.take().unwrap());
+    let mut said = String::new();
+    stderr.read_line(&mut said).unwrap();
+    let notice: Json = serde_json::from_str(&said).unwrap_or_default();
+    let waits = format!("waiting for the writer that holds {}", store.display());
+    assert_eq!(notice["notice"]["class"], "io", "a notice has a class");
+    assert_eq!(
+        notice["notice"]["message"], waits,
+        "under --json the waiting line is a notice document"
+    );
+    writer.close().unwrap();
+    let output = waiting.wait_with_output().unwrap();
+    stderr.read_to_string(&mut said).unwrap();
+    assert!(output.status.success(), "{said}");
+    let run = run_json(&dir, &store, "SELECT id FROM notes ORDER BY id;\n");
+    assert_eq!(
+        documents(&run.stdout)[0]["result"]["rows"],
+        json!([{"id": 1}, {"id": 2}, {"id": 3}]),
+        "the waiting shell's write went in once the writer let go"
+    );
+    let mut reader = piped(&dir, &[arg(&store), "--json"]);
+    let mut input = reader.stdin.take().unwrap();
+    let mut output = BufReader::new(reader.stdout.take().unwrap());
+    let mut owner = Some(Database::open(&store).unwrap());
+    for online in [true, false, true] {
+        if !online {
+            owner.take().unwrap().close().unwrap();
+        }
+        if online && owner.is_none() {
+            owner = Some(Database::open(&store).unwrap());
+        }
+        input
+            .write_all(b"SELECT COUNT(*) AS n FROM notes;\n")
+            .unwrap();
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        assert_eq!(documents(&line)[0]["result"]["rows"], json!([{"n":3}]));
+    }
+    assert!(interrupt(&reader), "the signal is sent");
+    let done = reader.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(130));
+    let notices = String::from_utf8(done.stderr).unwrap();
+    assert_eq!(
+        notices
+            .lines()
+            .filter(|line| line.contains("writer"))
+            .count(),
+        2
+    );
+    assert!(notices.contains("commit"));
+    let run = run_json(&dir, &store, "SELECT COUNT(*) AS n FROM notes;\n");
+    let results = documents(&run.stdout);
+    assert_eq!(results[0]["result"]["rows"], json!([{"n":3}]));
+}
+
+#[test]
+fn begin_commit_and_rollback_run_a_transaction() {
+    let (dir, store) = folder_with_store("begin-commit-and-rollback");
+    let input = "\
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
+BEGIN;
+INSERT INTO notes (id, body) VALUES (1, 'first');
+INSERT INTO notes (id, body) VALUES (2, 'second');
+COMMIT;
+BEGIN;
+INSERT INTO notes (id, body) VALUES (3, 'third');
+DELETE FROM notes WHERE id = 1;
+SELECT id FROM notes ORDER BY id;
+WITH n AS (SELECT id FROM notes) SELECT id FROM n ORDER BY id;
+ROLLBACK;
+SELECT id, body FROM notes ORDER BY id;
+";
+    let run = run_write(&dir, &store, input).ok();
+    assert_eq!(run.errors(), Vec::<&str>::new());
+
+    // Inside the second transaction its own changes are read, by a WITH as by a SELECT (M6);
+    // after ROLLBACK they are gone and what the first one committed is there.
+    let inside = "+----+\n| id |\n+----+\n| 2  |\n| 3  |\n+----+\n(2 rows)\n";
+    assert_eq!(run.stdout.matches(inside).count(), 2, "{}", run.stdout);
+    let seen_inside = run
+        .stdout
+        .rfind(inside)
+        .expect("a transaction reads its own changes");
+    let seen_after = run
+        .stdout
+        .find(TWO_NOTES)
+        .expect("ROLLBACK left what COMMIT stored");
+    assert!(seen_inside < seen_after);
+
+    // The committed transaction reached the store, and the rolled-back one never did.
+    let run = run_read(&dir, &store, SELECT_NOTES).ok();
+    assert_eq!(run.stdout, TWO_NOTES);
+
+    // As in Postgres, BEGIN inside a transaction and COMMIT or ROLLBACK outside one each warn on
+    // the error stream and the run still ends well, so a script that lost its BEGIN is told.
+    let run = run_write(
+        &dir,
+        &store,
+        "BEGIN;\nBEGIN;\nCOMMIT;\nCOMMIT;\nROLLBACK;\n",
+    )
+    .ok();
+    let warnings: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            "warning: there is already a transaction in progress",
+            "warning: there is no transaction in progress",
+            "warning: there is no transaction in progress",
+        ],
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn tables_and_schema_print_what_was_declared() {
+    let (dir, store) = folder_with_store("tables-and-schema");
+    // What `.schema notes` prints: the declaration as SQL. A column with no rule prints its name
+    // and type alone, and nothing the author did not write is printed: no index behind the key
+    // or the unique rules, no table option.
+    let notes = "\
+CREATE TABLE notes (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  body TEXT,
+  stars INTEGER DEFAULT 3,
+  slug TEXT UNIQUE,
+  UNIQUE (title, stars)
+);
+";
+    let authors = "CREATE TABLE authors (id UUID PRIMARY KEY, name TEXT);\n";
+    run_write(&dir, &store, format!("{notes}{authors}")).ok();
+
+    // `.tables` lists the names in order, one a line.
+    let tables = run_read(&dir, &store, ".tables\n").ok();
+    let names: Vec<&str> = tables
+        .stdout
+        .lines()
+        .filter(|line| ["authors", "notes"].contains(line))
+        .collect();
+    assert_eq!(names, ["authors", "notes"], "{}", tables.stdout);
+
+    let schema = run_read(&dir, &store, ".schema notes\n").ok();
+    assert_eq!(schema.stdout, notes);
+
+    // Each command has a short spelling that prints the same.
+    assert_eq!(run_read(&dir, &store, "\\dt\n").stdout, tables.stdout);
+    assert_eq!(run_read(&dir, &store, "\\d notes\n").stdout, schema.stdout);
+
+    // What `.schema` printed declares the same table again in another store.
+    let copy = dir.join("copy");
+    run_write(&dir, &copy, &schema.stdout).ok();
+    assert_eq!(run_read(&dir, &copy, ".schema notes\n").stdout, notes);
+
+    // A command used wrongly prints how it is used, never that it is unknown.
+    for (input, command) in [(".schema\n", ".schema"), (".tables extra\n", ".tables")] {
+        let run = run_read(&dir, &store, input);
+        let usage = run.stderr.lines().find(|line| line.starts_with("Usage:"));
+        assert!(
+            usage.is_some_and(|line| line.contains(command)),
+            "{command} used wrongly must print a Usage: line that names it:\n{}",
+            run.stderr
+        );
+        assert!(
+            !run.stderr.contains("Unknown command"),
+            "{command} is a command; its wrong use was called unknown:\n{}",
+            run.stderr
+        );
+    }
+    // A program reads the declared contract as fields, beside the ddl.
+    let json = documents(&run_json(&dir, &store, ".schema notes\n").stdout);
+    let (schema, columns) = (&json[0]["schema"], &json[0]["schema"]["columns"]);
+    let all = "table columns primary_key indexes immutable dag_edge_types propagate ddl";
+    let no = "state_machine retain history sync_direction conflict_policy";
+    let cols = "name type nullable primary_key unique default immutable expires";
+    let has = |v: &Json, ks: &str| ks.split(' ').filter(|k| v.get(k).is_some()).count();
+    let seen = (has(schema, all), has(schema, no), has(&columns[0], cols));
+    assert_eq!(seen, (8, 0, 8), "{schema}");
+    assert_eq!(columns[0]["primary_key"], true, "{schema}");
+    assert_eq!(columns[1]["nullable"], false, "{schema}");
+    assert_eq!(columns[4]["unique"], true, "{schema}");
+    // A table that follows its parent's PURGE prints it back.
+    let ddl = "CREATE TABLE kids (id INTEGER PRIMARY KEY, n INTEGER REFERENCES notes(id) FOLLOWS PARENT PURGE);\n";
+    run_write(&dir, &store, ddl);
+    let kids = run_read(&dir, &store, ".schema kids\n").stdout;
+    assert!(kids.contains("FOLLOWS PARENT PURGE"), "{kids}");
+    let s = arg(&store);
+    let at = |n: u64, flags: &str, input: &str| {
+        let args = format!("{s} --read-result-bytes {n} --read-cursor-page-bytes 1 {flags}");
+        shell(&dir, &args.split_whitespace().collect::<Vec<_>>(), input)
+    };
+    for (flags, input) in [
+        ("", ".schema notes\n"),
+        ("--json", ".schema notes\n"),
+        ("--json --write", ".maintenance status\n"),
+        ("", ".tables\n"),
+    ] {
+        let whole = at(u64::MAX, flags, input).stdout;
+        let n = whole.len() as u64;
+        assert_eq!(at(n, flags, input).stdout, whole, "{input}: whole");
+        let short = at(n - 1, flags, input);
+        let io = flags.is_empty() || short.stderr.contains("\"class\":\"io\"");
+        let named = short.stderr.contains(&format!("result_bytes >= {n}"));
+        assert!(io && named && short.stdout.is_empty(), "{}", short.stderr);
+        if flags == "--json" {
+            let setting = format!("effective result_bytes >= {n}");
+            let detail = json!({"kind": "read_limit_exceeded", "limit": "result_bytes",
+                "value": n - 1, "required_bytes": n, "required_setting": setting});
+            let error = documents(&short.stderr).remove(0);
+            assert_eq!(error["error"]["detail"], detail, "cli.md:281-284");
+        }
+    }
+    let tail = "SELEC 1;\n.tables\nINSERT INTO notes (id, title) VALUES (9, 'x');\n";
+    let run = at(1, "--write", tail);
+    let error = run_write(&dir, &store, "SELEC 1;\n").stderr;
+    let ack = run.stdout == "ok (rows_affected=1)\n";
+    assert!(ack && run.stderr.starts_with(&error), "{}", run.stderr);
+}
+
+#[test]
+fn the_memory_limit_option_is_the_sessions_ceiling() {
+    let (dir, store) = folder_with_store("the-memory-limit-option");
+
+    // The option is the ceiling the session reports, in bytes, with K, M and G as powers of
+    // 1024; without it a writer is under the default, a quarter of the machine's memory.
+    let limit = |args: &[&str]| {
+        let run = shell(&dir, args, "SHOW MEMORY_LIMIT;\n").ok();
+        documents(&run.stdout)[0]["result"]["rows"][0]["limit"].clone()
+    };
+    let default = limit(&[arg(&store), "--write", "--json"]);
+    assert!(
+        default.is_u64(),
+        "a writer with no limit declared shows the default, not {default}"
+    );
+    // M4: a writer with no limit keeps the 8 MiB cache of an open without one, so it can take
+    // any limit at once; a read shell with no limit counts the reader's charge (M1).
+    for (args, writer) in [
+        (&[arg(&store), "--write", "--json"][..], true),
+        (&[arg(&store), "--json"], false),
+    ] {
+        let run = shell(&dir, args, "SHOW MEMORY_LIMIT;\n").ok();
+        let expected = if writer {
+            opening::opening_charge(&store, None)
+        } else {
+            opening::reader_charge(&store, None)
+        };
+        assert_eq!(
+            documents(&run.stdout)[0]["result"]["rows"][0]["used"],
+            json!(expected),
+            "used with no limit"
+        );
+    }
+    for (size, bytes) in [
+        ("65536K", 67_108_864_u64),
+        ("64M", 67_108_864),
+        ("1G", 1_073_741_824),
+        ("2G", 2_147_483_648),
+    ] {
+        let args = [arg(&store), "--write", "--json", "--memory-limit", size];
+        assert_eq!(limit(&args), json!(bytes), "--memory-limit {size}");
+    }
+    // The flags take what SET MEMORY_LIMIT takes: a size, unlimited or default, in any case.
+    shell(&dir, &[arg(&store), "--write"], "SET MEMORY_LIMIT 1G;\n").ok();
+    let none = limit(&[arg(&store), "--write", "--json"]);
+    for (flags, shown) in [
+        (
+            &["--write", "--memory-limit", "UNLIMITED"][..],
+            json!("unlimited"),
+        ),
+        (&["--write", "--memory-limit", "default"], none),
+        (
+            &["--read-memory", "default", "--memory-limit", "64M"],
+            json!(67_108_864_u64),
+        ),
+    ] {
+        let args = [&[arg(&store), "--json"][..], flags].concat();
+        assert_eq!(limit(&args), shown, "{flags:?} over a remembered 1G");
+    }
+    let max = u64::MAX.to_string();
+    let max = [arg(&store), "--write", "--memory-limit", &max];
+    assert_eq!(shell(&dir, &max, "").code, Some(2), "u64::MAX is no size");
+    shell(
+        &dir,
+        &[arg(&store), "--write"],
+        "SET MEMORY_LIMIT DEFAULT;\n",
+    )
+    .ok();
+
+    // A read shell answers the same statement without --write, with all three columns and with
+    // the limit of its own session.
+    let columns = ["limit", "used", "available"];
+    let run = run_json(&dir, &store, "SHOW MEMORY_LIMIT;\n").ok();
+    assert_eq!(
+        documents(&run.stdout)[0]["result"]["columns"],
+        json!(columns)
+    );
+    let args = [arg(&store), "--json", "--memory-limit", "64M"];
+    assert_eq!(
+        limit(&args),
+        json!(67_108_864_u64),
+        "a read shell's --memory-limit"
+    );
+
+    // A size that cannot be read is a mistake in the command line: exit 2, nothing opened.
+    let unread = dir.join("unread");
+    let run = shell(
+        &dir,
+        &[arg(&unread), "--write", "--memory-limit", "12Q"],
+        CREATE_NOTES,
+    );
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(!unread.exists());
+
+    // 64 rows of one mebibyte each, written with no ceiling.
+    let big = dir.join("big");
+    let writer = Database::open(&big).unwrap();
+    run_sql(
+        &writer,
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    for id in 1..=64_i64 {
+        let body = format!("{id:08}").repeat(131_072);
+        writer
+            .execute(
+                "INSERT INTO blobs (id, body) VALUES ($id, $body)",
+                &params! { "id" => id, "body" => body },
+            )
+            .unwrap();
+    }
+    writer.close().unwrap();
+
+    // Under a 16 MiB ceiling, reading or writing, the statement that would bring all 64 MiB
+    // into memory is refused by name with the numbers of the refusal, and gives no result; the
+    // session goes on, and a statement that fits is answered.
+    let statements = "SELECT id, body FROM blobs ORDER BY id;\nSELECT COUNT(*) AS n FROM blobs;\n";
+    for mode in [&[][..], &["--write"][..]] {
+        let mut args = vec![arg(&big), "--json", "--memory-limit", "16M"];
+        args.extend(["--read-result-bytes", "1073741824"]);
+        args.extend_from_slice(mode);
+        let run = shell(&dir, &args, statements);
+        assert_eq!(run.code, Some(1), "{mode:?}: {}", run.stderr);
+        let refusals = run.refusals();
+        assert_eq!(refusals.len(), 1, "{mode:?}: {}", run.stderr);
+        let error = &refusals[0]["error"];
+        assert_eq!(error["class"], "io", "{mode:?}: {error}");
+        assert_eq!(
+            error["detail"]["kind"], "memory_limit_exceeded",
+            "{mode:?}: {error}"
+        );
+        let said = error["message"].as_str().unwrap();
+        assert!(
+            said.ends_with("; raise it with --memory-limit"),
+            "{mode:?}: {said}"
+        );
+        for number in ["requested_bytes", "available_bytes", "limit_bytes"] {
+            assert!(
+                error["detail"][number].is_u64(),
+                "{mode:?}: no {number} in {error}"
+            );
+        }
+        assert_eq!(
+            documents(&run.stdout),
+            [json!({"result": {"columns": ["n"], "rows": [{"n": 64}]}})],
+            "{mode:?}"
+        );
+    }
+    // A limit lowered below the session's ceiling is raised again by SET MEMORY_LIMIT in the
+    // same script: the retried statement is answered, and the earlier refusal still fails the run.
+    let refused = "SELECT id, body FROM blobs WHERE id <= 20 ORDER BY id;\n";
+    let script = format!("SET MEMORY_LIMIT '16M';\n{refused}SET MEMORY_LIMIT '1G';\n{refused}");
+    let args = [arg(&big), "--json", "--write", "--memory-limit", "1G"];
+    let args = [&args[..], &["--read-result-bytes", "1073741824"]].concat();
+    let run = shell(&dir, &args, script);
+    assert_eq!(
+        run.code,
+        Some(1),
+        "a recovered run keeps the earlier error: {}",
+        run.stderr
+    );
+    assert_eq!(
+        run.refusals().len(),
+        1,
+        "only the first read is refused: {}",
+        run.stderr
+    );
+    let answers = documents(&run.stdout);
+    assert_eq!(answers.len(), 3, "both SETs and the retried read answer");
+    assert_eq!(
+        answers[2]["result"]["rows"].as_array().map(Vec::len),
+        Some(20)
+    );
+    let args = [
+        arg(&big),
+        "--json",
+        "--read-memory",
+        "16M",
+        "--read-result-bytes",
+        "1073741824",
+    ];
+    let said = shell(&dir, &args, statements).stderr;
+    assert!(said.contains("; raise it with --read-memory"), "{said}");
+    let run = shell(&dir, &[arg(&big), "--json", "--write"], statements);
+    assert!(
+        run.code == Some(1)
+            && run.stderr.contains("memory_limit_exceeded")
+            && run.stderr.contains("16777216"),
+        "a write shell has the default limits: stdout {} stderr {}",
+        run.stdout,
+        run.stderr
+    );
+}

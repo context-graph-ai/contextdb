@@ -16,11 +16,13 @@ mod changes;
 mod counts;
 mod disk;
 mod events;
+mod export;
 mod layers;
 mod old_events;
 mod perishable;
 mod sinks;
 mod through;
+mod write;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
 /// against flush frequency.
 pub(crate) const PART_BYTES: u64 = crate::types::MIB;
@@ -914,7 +916,7 @@ impl Store {
         }
         self.fit();
         let unfinished = Unfinished(&self.held.maps.2.broken);
-        let written = disk::write(&self.data, changes.borrow_mut(), &self.surplus);
+        let written = write::write(&self.data, changes.borrow_mut(), &self.surplus);
         std::mem::forget(unfinished);
         match written {
             Ok(commit) => Ok(TxId(commit)),

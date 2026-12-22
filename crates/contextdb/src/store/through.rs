@@ -66,7 +66,7 @@ impl ChangeSet {
         match undo {
             Undo::Vector(..) | Undo::Number(..) => self.derived += bytes,
             undo => {
-                // Its rows are counted as they leave their notes (`disk::put`).
+                // Its rows are counted as they leave their notes (`write::put`).
                 if let Undo::Row(id, ..) = undo {
                     self.tallied(TableId(id))?;
                 }
@@ -83,7 +83,7 @@ impl ChangeSet {
         self.base = self.first().clone();
         match self.write.take() {
             Some(write) => Ok(write),
-            None => disk::begin(
+            None => write::begin(
                 self.data.as_ref().expect("a write-through change set"),
                 self,
             ),
@@ -93,8 +93,8 @@ impl ChangeSet {
         let put = (|| -> Stored<WriteTransaction> {
             let write = self.writing()?;
             match rows {
-                true => disk::put(&write, self)?,
-                false => disk::put_derived(&write, self)?,
+                true => write::put(&write, self)?,
+                false => write::put_derived(&write, self)?,
             }
             Ok(write)
         })();

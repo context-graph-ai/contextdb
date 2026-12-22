@@ -73,7 +73,7 @@ pub struct ChangeSet {
     /// events can help; `None` when it cannot.
     pub(crate) missing_pages: Option<std::num::NonZeroU64>,
     /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
-    pub(super) copied: Vec<(disk::Walked, Vec<u8>, Vec<u8>)>,
+    pub(super) copied: Vec<(super::export::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
     pub(super) made: u64,
     /// The statement operation for a trigger. None marks internal work such as
