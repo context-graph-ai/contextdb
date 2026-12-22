@@ -5,8 +5,8 @@ use crate::query::{self, Visible};
 use crate::schema::{Catalog, Reference, Table};
 use crate::sql::{Expr, Plan, ast::Delete};
 use crate::stage::{self, Given, Rules};
-use crate::store::{Cell, ChangeSet, Key, Read, View};
-use crate::types::{Error, Result, Value};
+use crate::store::{Cell, ChangeSet, Key, Read, Row, View};
+use crate::types::{Error, Result, TxId, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -71,11 +71,6 @@ pub(crate) fn stage(
             }
             at += 1;
         }
-        if open.triggers.without_code {
-            tables
-                .iter()
-                .try_for_each(|table| open.triggers.admit(given.catalog, &table.name))?;
-        }
     }
     let mut held = given.quota.lease(0, "removal predicate")?;
     let mut rules = BTreeMap::new();
@@ -98,10 +93,12 @@ pub(crate) fn stage(
         let needed = rules.removal_columns();
         let asked = rules.asked(filter, params, &[], &needed, given.reader);
         let mut named = Vec::new();
-        if purge {
+        let history = if purge {
             named.resize(needed.len(), false);
-            followed(given.catalog, table, &mut named)?;
-        }
+            followed(given.catalog, table, &mut named)?
+        } else {
+            false
+        };
         changes.operation = (!purge).then_some(crate::types::RowOperation::Delete);
         rules.each(&asked, changes, |changes, key, cells| {
             let copy = if let Some(rows) = &mut rows {
@@ -118,6 +115,11 @@ pub(crate) fn stage(
             changes.add_count(table.id, -1)?;
             if let Some((row, _held)) = copy {
                 take(changes, &given, table, &key, &row, b'N')?;
+                if history {
+                    let mut cover = given.quota.peak_lease("purge version")?;
+                    let versions = first.versions(table.id, &key, &mut cover)?;
+                    follow_versions(changes, &given, table, &named, versions)?;
+                }
             }
             count.set(count.get() + 1);
             Ok(())
@@ -170,8 +172,12 @@ pub(crate) fn stage(
     // table reached, every one whose row is gone.
     let mut rows = rows.expect("purge");
     for &table in tables.iter().filter(|t| !t.vectors.is_empty()) {
-        let mut seeing = given.quota.lease(0, "visibility")?;
-        let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
+        // Every named or reached table has already passed this check in walk. A follower
+        // never reached may require a principal, so this reader cannot clear all its codes.
+        let visible = match rules.remove(&table.id).unwrap().1.unwrap() {
+            Err(Error::PrincipalRequired { .. }) => continue,
+            visible => visible?,
+        };
         let mut limited = vec![false; table.meta.columns.len()];
         visible.reads(&mut limited);
         if limited.contains(&true) {
@@ -206,20 +212,24 @@ fn rowless(
     let asked = rules.asked(filter.flatten(), given.params, &[], &[], given.reader);
     let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
-    let _masks = quota.lease(2 * width as u64, "purge columns")?;
+    let _masks = quota.lease(3 * width as u64, "purge columns")?;
     let mut condition = vec![false; width];
     if let Some(f) = filter.flatten() {
         query::reads(f, &query::scope(table), given.params, &mut condition)?;
     }
     // A missing condition column selects a visible saved copy for erasure.
+    let mut parents = vec![false; width];
+    let history = followed(given.catalog, table, &mut parents)?.then_some(parents.as_slice());
     let mut wanted = condition.clone();
+    for (used, &parent) in wanted.iter_mut().zip(&parents) {
+        *used |= parent;
+    }
     visible.reads(&mut wanted);
     let references = table.rules.references.iter().enumerate();
     let references = references.filter(|(_, r)| r.follows_parent_purge);
     for &at in references.clone().flat_map(|(_, r)| &r.columns) {
         wanted[at] = true;
     }
-    followed(given.catalog, table, &mut wanted)?;
     let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
     let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable| {
         if visible.hidden(row, first)?.is_some() {
@@ -260,10 +270,8 @@ fn rowless(
         if last.as_ref() == Some(&key) || first.contains(table.id, &key)? {
             continue;
         }
-        let newest = first
-            .versions(table.id, &key, &mut cover)?
-            .next()
-            .transpose()?;
+        let mut versions = first.versions(table.id, &key, &mut cover)?;
+        let newest = versions.next().transpose()?;
         last = Some(key);
         let (Some((_, row)), Some(key)) = (newest, &last) else {
             continue;
@@ -275,6 +283,9 @@ fn rowless(
             changes.operation = None;
             if take(changes, given, table, key, &values, b'N')? {
                 changes.delete_row(table.id, key)?;
+                if let Some(wanted) = history {
+                    follow_versions(changes, given, table, wanted, versions)?;
+                }
                 taken += 1;
             }
             changes.part_full(given.part)?;
@@ -291,7 +302,16 @@ fn rowless(
             changes.part_full(given.part)
         },
     )?;
-    open.row_events(|saved| crate::events::erase_taken(changes, saved, table.id, quota, gone))?;
+    open.row_events(|saved| {
+        crate::events::erase_taken(
+            changes,
+            saved,
+            (table, history),
+            quota,
+            gone,
+            |changes, row| follow(changes, given, table, row),
+        )
+    })?;
     Ok(taken)
 }
 
@@ -315,6 +335,31 @@ fn take(
     if first {
         changes.note(kind, table.id, key)?;
     }
+    follow(changes, given, table, row)?;
+    Ok(first)
+}
+
+/// The current row or newest version selected the key. Older versions contribute only
+/// the tuples by which children followed it, never another selection or affected row.
+fn follow_versions(
+    changes: &mut ChangeSet,
+    given: &Given,
+    table: &Table,
+    wanted: &[bool],
+    versions: impl Iterator<Item = Result<(TxId, Row)>>,
+) -> Result<()> {
+    for version in versions {
+        let (_, row) = version?;
+        let mut held = given.quota.lease(row.bytes, "purge version")?;
+        let cell = |at| table.cell(&row, at).into_owned();
+        let values = loaded(changes.first(), wanted, cell, &mut held)?;
+        follow(changes, given, table, &values)?;
+    }
+    Ok(())
+}
+
+fn follow(changes: &mut ChangeSet, given: &Given, table: &Table, row: &[Value]) -> Result<()> {
+    let quota = given.quota;
     let everyone = query::Reader::admin();
     let whole = Given::admin(given.params, given.catalog, quota, &everyone, given.kept);
     for (child, at, r) in followers(given.catalog, table) {
@@ -331,7 +376,7 @@ fn take(
         changes.queue(b'F', child.id, &named)?;
         changes.note(b'M', child.id, &named)?;
     }
-    Ok(first)
+    Ok(())
 }
 
 /// Each reference by which a child of `parent` follows its erase: the child, the reference's
@@ -348,14 +393,16 @@ fn followers<'c>(
     })
 }
 
-/// Marks the columns of `table` that the references following its erase name.
-fn followed(catalog: &Catalog, table: &Table, wanted: &mut [bool]) -> Result<()> {
-    for (.., r) in followers(catalog, table) {
-        for name in &r.parent_columns {
-            wanted[table.column(name)?] = true;
-        }
+/// Marks the columns by which children follow this table. Only tuples with a column
+/// outside the primary key can differ among the copies of a selected key.
+fn followed(catalog: &Catalog, table: &Table, wanted: &mut [bool]) -> Result<bool> {
+    let mut history = false;
+    for name in catalog.purge_parent_columns(table) {
+        let at = table.column(name)?;
+        wanted[at] = true;
+        history |= !table.key.contains(&at);
     }
-    Ok(())
+    Ok(history)
 }
 
 /// The values a reference at `at` among a child's references names, as one key.

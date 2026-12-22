@@ -4,9 +4,9 @@
 use std::ops::Bound::Unbounded;
 
 use super::select::row_routes;
-use crate::memory::Quota;
+use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
-use crate::store::{ChangeSet, EventRecord, Key, Read as _, RowHeader, StoredEvent, TableId};
+use crate::store::{ChangeSet, EventRecord, Key, Read as _, RowHeader, StoredEvent, View};
 use crate::types::event::{EventId, EventType};
 use crate::types::{Result, Value};
 
@@ -54,23 +54,40 @@ pub(crate) fn erase_table(changes: &mut ChangeSet, saved: &mut Option<u128>) -> 
 
 type SavedRow<'a> = (EventId, EventRecord<'a>, RowHeader<'a>, &'a Key);
 
-/// A key taken by row or version loses every event, even an earlier purge notice. For
-/// the remaining keys, let `gone` choose the individual copies.
+/// A key taken by row or version loses every event, even an earlier purge notice. Its
+/// older events can name other values for children to follow. For the remaining keys,
+/// let `gone` choose the individual copies.
 pub(crate) fn erase_taken(
     changes: &mut ChangeSet,
     saved: &mut Option<u128>,
-    table: TableId,
+    (table, history): (&Table, Option<&[bool]>),
     quota: &Quota,
     mut gone: impl FnMut(&mut ChangeSet, SavedRow<'_>) -> Result<()>,
+    mut follow: impl FnMut(&mut ChangeSet, &[Value]) -> Result<()>,
 ) -> Result<()> {
-    let wanted = table.event_bit();
+    let wanted = table.id.event_bit();
     walk(changes, saved, wanted, |changes, id, record, header| {
-        if header.table != table {
+        if header.table != table.id {
             return Ok(());
         }
         let _held = quota.lease(header.key.len() as u64, "purge event")?;
         let key = Key::from_bytes(header.key);
-        if changes.noted(b'N', table, &key, quota)? {
+        if changes.noted(b'N', table.id, &key, quota)? {
+            if let Some(columns) = history
+                && record.event_type() != EventType::RowPurge
+            {
+                let mut decoded = quota.lease(0, "purge event")?;
+                let (row, _) = saved_values(
+                    changes.first(),
+                    table,
+                    record,
+                    header,
+                    columns,
+                    &[],
+                    &mut decoded,
+                )?;
+                follow(changes, &row)?;
+            }
             changes.erase_event(id)?;
         } else if record.event_type() != EventType::RowPurge {
             gone(changes, (id, record, header, &key))?;
@@ -107,41 +124,78 @@ pub(crate) fn erase_gone(
             return Ok(());
         }
         let mut decoded = quota.lease(0, "purge event")?;
-        let columns = &table.meta.columns;
-        let needs = |read: &[bool], name: &str| {
-            columns
-                .iter()
-                .zip(read)
-                .any(|(col, &used)| used && col.name == name)
-        };
-        let (mut values, omitted) =
-            record.row_values(first, &mut decoded, |name| needs(wanted, name))?;
-        let undecidable = omitted.iter().any(|name| needs(condition, name));
-        decoded.grow((columns.len() * size_of::<Value>()) as u64)?;
-        let mut row = vec![Value::Null; columns.len()];
-        for (at, column) in columns.iter().enumerate().filter(|(at, _)| wanted[*at]) {
-            if let Some(value) = values.remove(&column.name) {
-                row[at] = value;
-            } else if !omitted.contains(&column.name) {
-                row[at] = table.default_value(at, &mut decoded)?;
-            } else if let Some((label, _)) = &table.rules.scope_labels
-                && *label == at
-                && let Some(text) = header.access.label
-            {
-                // Of the access fields only a text label can exceed the inline limit.
-                decoded.grow(text.len() as u64)?;
-                row[at] = Value::Text(text.to_owned());
-            }
-        }
+        let (row, undecidable) = saved_values(
+            first,
+            table,
+            record,
+            header,
+            wanted,
+            condition,
+            &mut decoded,
+        )?;
         if !passes(changes, &row, undecidable)? {
             return Ok(());
         }
-        if routed && !changes.noted(b'V', table.id, key, quota)? {
-            // The first view keeps the access header of the matching event until the notice is saved.
-            let _held = quota.lease(12, "purged event id")?;
-            changes.queue(b'P', table.id, &Key::from_bytes(&id.to_le_bytes()))?;
+        if routed {
+            super::rows::note_purge(changes, header, id, quota)?;
         }
         changes.erase_event(id)?;
         each(changes, key, &row)
     })
+}
+
+/// Read only the columns this copy needs. ADD COLUMN appends, so defaults are safe for a
+/// missing suffix. An old name outside the current declaration can instead be a rename.
+fn saved_values(
+    first: &View,
+    table: &Table,
+    record: EventRecord<'_>,
+    header: RowHeader<'_>,
+    wanted: &[bool],
+    condition: &[bool],
+    decoded: &mut Lease,
+) -> Result<(Vec<Value>, bool)> {
+    let columns = &table.meta.columns;
+    let width = std::cell::Cell::new(0);
+    let position = |name: &str| {
+        let at = columns.iter().position(|col| col.name == name);
+        width.set(width.get().max(at.map_or(columns.len(), |i| i + 1)));
+        at
+    };
+    let (mut values, omitted) = record.row_values(first, decoded, |name| {
+        position(name).is_some_and(|at| wanted[at])
+    })?;
+    for name in &omitted {
+        let _ = position(name);
+    }
+    decoded.grow((columns.len() * size_of::<Value>()) as u64)?;
+    let mut row = vec![Value::Null; columns.len()];
+    let mut undecidable = false;
+    let rules = &table.rules;
+    for (at, column) in columns.iter().enumerate().filter(|(at, _)| wanted[*at]) {
+        if let Some(value) = values.remove(&column.name) {
+            row[at] = value;
+        } else if rules
+            .scope_labels
+            .as_ref()
+            .is_some_and(|(label, _)| *label == at)
+            && let Some(text) = header.access.label
+        {
+            decoded.grow(text.len() as u64)?;
+            row[at] = Value::Text(text.to_owned());
+        } else if rules.context_column == Some(at)
+            && let Some(context) = header.access.context
+        {
+            row[at] = Value::Uuid(context.0);
+        } else if rules.acl.as_ref().is_some_and(|(grant, ..)| *grant == at)
+            && let Some(grant) = header.access.grant
+        {
+            row[at] = Value::Uuid(grant);
+        } else if at >= width.get() {
+            row[at] = table.default_value(at, decoded)?;
+        } else if condition.get(at) == Some(&true) {
+            undecidable = true;
+        }
+    }
+    Ok((row, undecidable))
 }

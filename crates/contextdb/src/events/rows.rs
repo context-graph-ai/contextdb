@@ -10,8 +10,8 @@ use super::select::{ListeningRoute, row_routes, schedule_routes};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, RowRead, Table};
 use crate::store::{
-    Access, Cell, ChangeSet, ChangedRow, ChangedTable, EventRoute, Key, PurgedRow, Read as _, Row,
-    StoredEvent, TableId, View,
+    Access, Cell, ChangeSet, ChangedRow, ChangedTable, EventRoute, Key, NOTE, PurgedRow, Read as _,
+    Row, RowHeader, StoredEvent, TableId, View,
 };
 use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
@@ -259,8 +259,25 @@ fn stored_access<'a>(
     })
 }
 
+/// The log is walked oldest first. Replace the notice for this table and key at each
+/// match, keeping the table and event id in the framing that next_note reads.
+pub(super) fn note_purge(
+    changes: &mut ChangeSet,
+    header: RowHeader<'_>,
+    id: EventId,
+    quota: &Quota,
+) -> Result<()> {
+    let table = header.table.0.to_be_bytes();
+    let event = id.to_le_bytes();
+    let bytes = 1 + 2 * table.len() + header.key.len() + event.len();
+    let _held = quota.lease(bytes as u64, "purged event id")?;
+    let note = [&b"P"[..], &table, header.key].concat();
+    let value = [&table[..], &event].concat();
+    changes.put_temp(NOTE, &note, &value)
+}
+
 /// Saves key-only purge events for erased rows and versions, then for keys found only in
-/// saved events. Their notes identify the matching copy in the purge's first view.
+/// saved events. Their notes identify the newest matching copy in the purge's first view.
 /// Returns whether to wake delivery.
 pub(crate) fn save_purges(
     changes: &mut ChangeSet,
