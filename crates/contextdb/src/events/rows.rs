@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Bound::Included;
 
 use super::select::{ListeningRoute, row_routes, schedule_routes};
 use crate::memory::{Lease, Quota};
@@ -259,8 +260,8 @@ fn stored_access<'a>(
     })
 }
 
-/// The log is walked oldest first. Replace the notice for this table and key at each
-/// match, keeping the table and event id in the framing that next_note reads.
+/// A later round through the followers can select a newer copy. Keep the newest
+/// matching event across all rounds, in the framing that next_note reads.
 pub(super) fn note_purge(
     changes: &mut ChangeSet,
     header: RowHeader<'_>,
@@ -272,6 +273,16 @@ pub(super) fn note_purge(
     let bytes = 1 + 2 * table.len() + header.key.len() + event.len();
     let _held = quota.lease(bytes as u64, "purged event id")?;
     let note = [&b"P"[..], &table, header.key].concat();
+    if let Some(((_, previous), _held)) =
+        changes.next_temp(NOTE, (Included(&note), Included(&note)), quota)?
+    {
+        let bytes = previous[table.len()..]
+            .try_into()
+            .map_err(|_| changes.damaged("an invalid purged event id"))?;
+        if EventId::from_le_bytes(bytes) >= id {
+            return Ok(());
+        }
+    }
     let value = [&table[..], &event].concat();
     changes.put_temp(NOTE, &note, &value)
 }

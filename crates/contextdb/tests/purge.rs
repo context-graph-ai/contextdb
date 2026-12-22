@@ -258,6 +258,17 @@ fn a_schema_transaction_refuses_to_remove_a_column_its_new_function_reads() {
             matches!(&error, Error::ColumnNotFound { table, column } if table == "t" && column == "x"),
             "{alter}: {error:?}"
         );
+
+        let tx = db.transaction().unwrap();
+        run(&tx, "CREATE FUNCTION f AS 'SELECT x FROM t'");
+        run(&tx, alter);
+        let error = refusal(&tx, "CREATE SINK stale FUNCTION f");
+        assert!(
+            matches!(error, Error::SchemaInvalid { .. }),
+            "{alter}: {error:?}"
+        );
+        tx.rollback();
+
         assert_eq!(*db.declaration("t").unwrap(), *declaration);
         assert_eq!(ids(&db, "SELECT x FROM t"), [42]);
         assert!(rows(&db, "SHOW FUNCTIONS").is_empty());
@@ -309,9 +320,8 @@ fn a_purge_follows_historical_unique_values_that_no_other_parent_holds() {
         ("versions", "live"),
         ("versions", "deleted"),
     ] {
-        let db = open(&folder(&format!(
-            "purge-historical-reference-{history}-{parent}"
-        )));
+        let path = folder(&format!("purge-historical-reference-{history}-{parent}"));
+        let db = open(&path);
         let clause = if history == "events" {
             "HISTORY CURRENT ONLY SYNC OFF"
         } else {
@@ -323,12 +333,14 @@ fn a_purge_follows_historical_unique_values_that_no_other_parent_holds() {
                 "CREATE TABLE parents (id INTEGER PRIMARY KEY, slug TEXT UNIQUE, ctx UUID CONTEXT_ID) {clause}"
             ),
         );
-        run(
-            &db,
+        db.run_all(&[
             "CREATE TABLE children (id INTEGER PRIMARY KEY, slug TEXT REFERENCES parents(slug) FOLLOWS PARENT PURGE)",
-        );
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, slug TEXT REFERENCES parents(slug) \
+             FOLLOWS PARENT PURGE) HISTORY CURRENT ONLY SYNC OFF",
+            "CREATE SINK pending TYPE callback",
+        ]);
+        route_to_pending(&db, "sent", "INSERT ON messages");
         if history == "events" {
-            run(&db, "CREATE SINK pending TYPE callback");
             route_to_pending(&db, "made", "INSERT ON parents");
             route_to_pending(&db, "changed", "UPDATE ON parents");
         }
@@ -341,10 +353,14 @@ fn a_purge_follows_historical_unique_values_that_no_other_parent_holds() {
         db.run_all(&[
             "INSERT INTO children VALUES (10, 'former')",
             "DELETE FROM children WHERE id = 10",
-            "UPDATE parents SET slug = 'reused' WHERE id = 1",
+            "INSERT INTO messages VALUES (30, 'former')",
+            "DELETE FROM messages WHERE id = 30",
+            "ALTER TABLE parents RENAME COLUMN slug TO handle",
+            "ALTER TABLE messages RENAME COLUMN slug TO parent_handle",
+            "UPDATE parents SET handle = 'reused' WHERE id = 1",
             "INSERT INTO children VALUES (11, 'reused')",
             "DELETE FROM children WHERE id = 11",
-            "UPDATE parents SET slug = 'current' WHERE id = 1",
+            "UPDATE parents SET handle = 'current' WHERE id = 1",
             "INSERT INTO children VALUES (12, 'current')",
         ]);
         db.execute(
@@ -360,6 +376,9 @@ fn a_purge_follows_historical_unique_values_that_no_other_parent_holds() {
             ]);
         }
 
+        let db = support::reopen(db, &path);
+        let messages = "SHOW EVENTS WHERE type = 'row.insert' AND subject = 'messages'";
+        assert_eq!(rows(&db, messages).len(), 1);
         let versions = |id| {
             db.row_versions("children", &[Value::Int64(id)], 10)
                 .unwrap()
@@ -372,9 +391,10 @@ fn a_purge_follows_historical_unique_values_that_no_other_parent_holds() {
         let scoped = in_contexts(&db, &[1]);
         assert_eq!(
             run(&scoped, "PURGE FROM parents WHERE id = 1").rows_affected(),
-            3,
-            "{history}/{parent}: parent 1 and children 10 and 12"
+            4,
+            "{history}/{parent}: parent 1, children 10 and 12 and message 30"
         );
+        assert!(rows(&db, messages).is_empty());
         assert!(
             versions(10).is_empty() && versions(12).is_empty(),
             "{history}/{parent}"
@@ -391,11 +411,11 @@ fn a_purge_follows_historical_unique_values_that_no_other_parent_holds() {
 
 #[test]
 fn a_saved_only_purge_erases_a_visible_copy_whose_filter_column_was_renamed() {
-    let db = open(&folder("purge-saved-renamed-column"));
+    let (db, now) = retention_store("purge-saved-renamed-column");
     db.run_all(&[
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, old_tag TEXT, ctx UUID CONTEXT_ID) \
          HISTORY CURRENT ONLY SYNC OFF",
-        "CREATE SINK pending TYPE callback",
+        "CREATE SINK pending MAX_WAITING_BYTES 1M",
     ]);
     route_to_pending(&db, "made", "INSERT ON notes");
     db.execute(
@@ -403,27 +423,48 @@ fn a_saved_only_purge_erases_a_visible_copy_whose_filter_column_was_renamed() {
         &params! {"own" => context(1), "hidden" => context(2)},
     )
     .unwrap();
-    run(&db, "ALTER TABLE notes RENAME COLUMN old_tag TO tag");
+    db.run_all(&[
+        "ALTER TABLE notes RENAME COLUMN old_tag TO \"First tag\"",
+        "ALTER TABLE notes ADD COLUMN old_tag TEXT DEFAULT 'new'",
+        "ALTER TABLE notes RENAME COLUMN \"First tag\" TO tag",
+    ]);
     db.execute(
-        "INSERT INTO notes VALUES (2, 'keep', $ctx)",
+        "INSERT INTO notes VALUES (2, 'keep', $ctx, 'new')",
         &params! {"ctx" => context(1)},
     )
     .unwrap();
     run(&db, "DELETE FROM notes");
 
-    // Both older visible copies lack the current filter column name.
     let scoped = in_contexts(&db, &[1]);
+    // The unrelated column added under the old name reads its own default.
+    assert_eq!(
+        run(&scoped, "PURGE FROM notes WHERE old_tag = 'erase'").rows_affected(),
+        0
+    );
     assert_eq!(
         run(&scoped, "PURGE FROM notes WHERE tag = 'erase'").rows_affected(),
-        2
+        1
     );
-    let kept = support::shown(
-        &db,
-        "SHOW EVENTS WHERE type = 'row.insert' AND subject = 'notes'",
-    );
-    let kept_ids: Vec<_> = kept
+    let kept_ids = || {
+        support::shown(
+            &db,
+            "SHOW EVENTS WHERE type = 'row.insert' AND subject = 'notes'",
+        )
         .iter()
         .map(|event| support::json(event, "body")["row"]["id"].as_i64().unwrap())
-        .collect();
-    assert_eq!(kept_ids, [2, 3]);
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(kept_ids(), [2, 4, 3]);
+
+    // Retention can remove the ALTERs while a sink keeps the older copies. A
+    // missing filter name is then undecidable, but visibility still applies.
+    now.fetch_add(2 * 24 * 60 * 60, SeqCst);
+    db.run_maintenance_cycle().unwrap();
+    assert!(rows(&db, "SHOW EVENTS WHERE type = 'schema.alter'").is_empty());
+    assert_eq!(kept_ids(), [2, 4, 3]);
+    assert_eq!(
+        run(&scoped, "PURGE FROM notes WHERE tag = 'erase'").rows_affected(),
+        1
+    );
+    assert_eq!(kept_ids(), [2, 3]);
 }
