@@ -7,8 +7,10 @@ use super::super::disk::{
 use crate::{Database, Maintenance, ReadSession, params};
 
 fn manual_writer(folder: &Path) -> Database {
-    let mut options = DatabaseOpenOptions::default();
-    options.maintenance = Maintenance::Caller;
+    let options = DatabaseOpenOptions {
+        maintenance: Maintenance::Caller,
+        ..DatabaseOpenOptions::default()
+    };
     Database::open_with_options(folder, options).unwrap()
 }
 
