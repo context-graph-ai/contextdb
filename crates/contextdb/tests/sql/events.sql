@@ -266,7 +266,7 @@ ALTER SINK hook SKIP EVENT '1.0' ROUTE added_to_audit;
 error: SinkDeliveryNotOwed
 
 # PURGE still commits, the purge event carries the key alone, and the purged row's insert
-# event is gone while another row's stays.
+# event is gone while another row's stays. Crossing the erased event still counts as a read.
 PURGE FROM notes WHERE id = 1;
 SHOW EVENTS WHERE type = 'row.purge' LIMIT 1;
 ----
@@ -275,7 +275,7 @@ commit | index | at | type | subject | principal | caused_by | cascade_depth | b
 
 SHOW EVENTS WHERE type = 'row.insert';
 ----
-commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 121, compared 0)
+commit | index | at | type | subject | principal | caused_by | cascade_depth | body  (read 122, compared 0)
 * | 0 | * | row.insert | notes | host | NULL | 0 | {"omitted_columns":["token","embedding"],"row":{"body":"ok","id":3}}
 
 SHOW STORE_ID;
