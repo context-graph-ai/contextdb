@@ -7,7 +7,7 @@ use redb::{ReadableDatabase, ReadableTable};
 use super::disk::{
     BESIDE, BLOCKS, COMMIT, COUNTS, EVENT, INDEX, NEXT_PLACE, NUMBERS, PUBLICATION_OWED, ROWS,
     SCHEMA, SCHEMA_COMMIT, SLICE, STORE_ID_HIGH, STORE_ID_LOW, VECTORS, VERSIONS, count_of, number,
-    places,
+    places, store_id,
 };
 use super::export::Walked::*;
 use super::failure::{Stored, unsound};
@@ -108,11 +108,11 @@ pub(super) fn unheld<'a>(
 
 pub(super) type ByteTable<'a> = redb::Table<'a, &'static [u8], &'static [u8]>;
 
-/// Creates the tables and assigns a store id on the first writable open without one.
+/// Creates the tables and assigns a store id on the first writable open.
 pub(super) fn prepare(data: &redb::Database) -> Stored<()> {
     match data.begin_read()?.open_table(NUMBERS) {
-        Ok(n) if number(&n, STORE_ID_HIGH)? != 0 || number(&n, STORE_ID_LOW)? != 0 => return Ok(()),
-        Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Ok(numbers) => return store_id(&numbers).map(|_| ()),
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
         Err(other) => return Err(other.into()),
     }
     let write = data.begin_write()?;
@@ -383,7 +383,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             }
             checkpoint(write)?;
         }
-        if !changes.schema.is_empty() {
+        if !changes.schema.is_empty() && !changes.numbers.contains_key(&SCHEMA_COMMIT) {
             numbers.insert_discard(SCHEMA_COMMIT, commit)?;
         }
 

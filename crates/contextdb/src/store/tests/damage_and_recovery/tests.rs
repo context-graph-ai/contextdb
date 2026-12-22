@@ -1,5 +1,258 @@
 use super::*;
 
+use super::super::disk::{
+    OLDEST_EVENT_COMMIT, OLDEST_EVENT_INDEX, SCHEMA_COMMIT, STORE_ID_HIGH, STORE_ID_LOW, VERSIONS,
+    entry_of, setting_key,
+};
+use crate::{Database, Maintenance, ReadSession, params};
+
+fn manual_writer(folder: &Path) -> Database {
+    let mut options = DatabaseOpenOptions::default();
+    options.maintenance = Maintenance::Caller;
+    Database::open_with_options(folder, options).unwrap()
+}
+
+fn on_read_only_view<T>(folder: &Path, check: impl FnOnce(&super::super::View, &Quota) -> T) -> T {
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
+    let store = super::super::ReadStore::open(folder, &quota, None, None).unwrap();
+    let view = store.view().unwrap();
+    check(&view, &quota)
+}
+
+fn verify_view(folder: &Path) -> Result<()> {
+    on_read_only_view(folder, |view, quota| {
+        let catalog = crate::schema::Catalog::load(view, quota).unwrap();
+        crate::maintenance::verify(view, &catalog, quota).map(drop)
+    })
+}
+
+#[test]
+fn exports_keep_the_schema_commit_and_new_ddl_refreshes_cached_readers() {
+    let source = fresh_folder("export-schema-commit");
+    let db = manual_writer(&source);
+    db.execute(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        &params! {},
+    )
+    .unwrap();
+    let schema_commit = db.committed_watermark().unwrap();
+    let tx = db.transaction().unwrap();
+    // Two MiB of plain slices plus their staging overhead fill four 1 MiB export batches,
+    // all from one row commit.
+    let body = scattered(64 << 10);
+    for id in 1..=32_i64 {
+        tx.execute(
+            "INSERT INTO notes VALUES ($id, $body)",
+            &params! { "id" => id, "body" => body.clone() },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let commit = db.committed_watermark().unwrap();
+    assert_eq!(commit.get(), schema_commit.get() + 1);
+    assert!(db.verify().unwrap().tables[0].large_values >= 32 * 64 * 1024);
+    for backup in [false, true] {
+        let dest = fresh_folder(if backup {
+            "backup-schema-commit"
+        } else {
+            "snapshot-schema-commit"
+        });
+        let report = if backup {
+            db.export_backup(&dest)
+        } else {
+            db.export_snapshot(&dest)
+        }
+        .unwrap();
+        assert_eq!(report.snapshot_tx, commit);
+        on_read_only_view(&dest, |view, _| {
+            assert_eq!(view.commit(), commit);
+            assert_eq!(view.schema_commit().unwrap(), schema_commit);
+        });
+        let copy = manual_writer(&dest);
+        let session = ReadSession::open(&dest, Default::default()).unwrap();
+        let count = session
+            .execute("SELECT COUNT(*) FROM notes", &params! {})
+            .unwrap();
+        assert_eq!(count.rows(), [[Value::Int64(32)]]);
+        let stale = copy.transaction().unwrap();
+        stale
+            .execute("INSERT INTO notes VALUES (33, 'stale')", &params! {})
+            .unwrap();
+        copy.execute("CREATE TABLE labels (id INTEGER PRIMARY KEY)", &params! {})
+            .unwrap();
+        assert_eq!(copy.committed_watermark().unwrap().get(), commit.get() + 2);
+        let labels = session
+            .execute("SELECT COUNT(*) FROM labels", &params! {})
+            .unwrap();
+        assert_eq!(labels.rows(), [[Value::Int64(0)]]);
+        assert!(matches!(
+            stale.commit(),
+            Err(Error::SchemaInvalid { reason }) if reason.contains("while this transaction was open")
+        ));
+        let count = session
+            .execute("SELECT COUNT(*) FROM notes", &params! {})
+            .unwrap();
+        assert_eq!(count.rows(), [[Value::Int64(32)]]);
+    }
+}
+
+#[test]
+fn verify_rejects_damaged_settings_id_and_schema_commit() {
+    let cases = [
+        (
+            "setting",
+            vec![(
+                setting_key(crate::settings::CompactionStart as usize),
+                2.0_f64.to_bits(),
+            )],
+        ),
+        ("identity", vec![(STORE_ID_HIGH, 0), (STORE_ID_LOW, 0)]),
+        ("schema-commit", vec![(SCHEMA_COMMIT, 2)]),
+    ];
+    for (case, numbers) in cases {
+        let folder = fresh_folder(&format!("verify-{case}"));
+        let db = manual_writer(&folder);
+        assert_eq!(db.committed_watermark().unwrap().get(), 0);
+        db.verify().unwrap();
+        db.close().unwrap();
+        tamper(&folder, NUMBERS, |table| {
+            for (key, value) in numbers {
+                table.insert(key, value).unwrap();
+            }
+        });
+        assert_damage(&folder, verify_view(&folder), case);
+        match case {
+            "identity" => {
+                assert_damage(&folder, Database::open(&folder).map(drop), "writer open");
+                assert_damage(
+                    &folder,
+                    ReadSession::open(&folder, Default::default())
+                        .and_then(|reader| reader.store_id()),
+                    "reader identity",
+                );
+                on_read_only_view(&folder, |view, _| {
+                    assert_eq!(view.number(STORE_ID_HIGH).unwrap(), 0);
+                    assert_eq!(view.number(STORE_ID_LOW).unwrap(), 0);
+                });
+            }
+            "setting" => assert_damage(&folder, Database::open(&folder).map(drop), "writer open"),
+            _ => assert_damage(&folder, manual_writer(&folder).verify(), case),
+        }
+    }
+}
+
+#[test]
+fn verify_rejects_an_invalid_oldest_mark_even_when_the_log_is_empty() {
+    for (case, commit, index) in [("index", 1, u64::from(u32::MAX)), ("commit", 2, 0)] {
+        let folder = fresh_folder(&format!("verify-oldest-event-{case}"));
+        let db = manual_writer(&folder);
+        assert_eq!(db.committed_watermark().unwrap().get(), 0);
+        db.verify().unwrap();
+        db.close().unwrap();
+        on_read_only_view(&folder, |view, _| {
+            assert_eq!(view.newest_saved_event().unwrap(), None);
+            assert_eq!(view.saved_event_bytes().unwrap(), 0);
+        });
+        tamper(&folder, NUMBERS, |table| {
+            table.insert(OLDEST_EVENT_COMMIT, commit).unwrap();
+            table.insert(OLDEST_EVENT_INDEX, index).unwrap();
+        });
+        let db = manual_writer(&folder);
+        assert_damage(&folder, db.verify(), case);
+    }
+}
+
+#[test]
+fn verify_loads_the_slices_belonging_only_to_a_historical_row() {
+    let folder = fresh_folder("verify-historical-slice");
+    let db = manual_writer(&folder);
+    db.execute(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+        &params! {},
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO notes VALUES (1, $body)",
+        &params! { "body" => scattered(2000) },
+    )
+    .unwrap();
+    db.execute("UPDATE notes SET body = 'current'", &params! {})
+        .unwrap();
+    let checked = db.verify().unwrap();
+    assert!(checked.tables[0].versions > 0);
+    assert_eq!(checked.tables[0].large_values, 0);
+    db.close().unwrap();
+    damage(&folder, Sound::Plain, Fault::LastSlice);
+    let db = manual_writer(&folder);
+    let current = db.execute("SELECT body FROM notes", &params! {}).unwrap();
+    assert_eq!(current.rows(), [[text("current")]]);
+    assert_damage(&folder, db.verify(), "a missing slice of a historical row");
+}
+
+#[test]
+fn the_physical_walk_rejects_short_version_keys_and_oversized_key_components() {
+    for (case, table) in [
+        ("short-version", VERSIONS),
+        ("row", ROWS),
+        ("version", VERSIONS),
+        ("index-key", INDEX),
+        ("index-row", INDEX),
+    ] {
+        let folder = fresh_folder(&format!("verify-key-{case}"));
+        let db = manual_writer(&folder);
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+            "CREATE INDEX t_v ON t (v)",
+            "INSERT INTO t VALUES (1, 1)",
+            "UPDATE t SET v = 2",
+        ] {
+            db.execute(sql, &params! {}).unwrap();
+        }
+        db.verify().unwrap();
+        db.close().unwrap();
+        let (key, value) = records(&folder, table).pop().unwrap();
+        let mut wrong = key.clone();
+        let mut bytes = value.clone();
+        match case {
+            "short-version" => wrong.truncate(11),
+            "row" => wrong.resize(4 + KEY_LIMIT + 1, 0),
+            "version" => {
+                let commit = wrong.split_off(wrong.len() - 8);
+                wrong.resize(4 + KEY_LIMIT + 1, 0);
+                wrong.extend(commit);
+            }
+            _ => {
+                let (length, cut) = entry_of(&key[4..], &value).unwrap();
+                let row = wrong.split_off(4 + length);
+                if case == "index-key" {
+                    wrong.resize(4 + KEY_LIMIT + 1, 0);
+                    bytes[..4].copy_from_slice(&((KEY_LIMIT + 1) as u32).to_le_bytes());
+                }
+                wrong.extend(row);
+                if case == "index-row" {
+                    wrong.resize(4 + length + KEY_LIMIT + 1, 0);
+                }
+                let (entry, row) = if case == "index-key" {
+                    (KEY_LIMIT + 1, key.len() - 4 - length)
+                } else {
+                    (length, KEY_LIMIT + 1)
+                };
+                assert_eq!(entry_of(&wrong[4..], &bytes), Some((entry, cut)));
+                assert_eq!(wrong.len(), 4 + entry + row);
+            }
+        }
+        tamper(&folder, table, |records| {
+            records.remove(key.as_slice()).unwrap();
+            records.insert(wrong.as_slice(), bytes.as_slice()).unwrap();
+        });
+        on_read_only_view(&folder, |view, quota| {
+            assert_damage(&folder, view.records(quota, |_, _| Ok(())), case);
+        });
+        let db = manual_writer(&folder);
+        assert_damage(&folder, db.verify(), case);
+    }
+}
+
 // ---- damaged records ----
 
 /// A record the store writes sound. The large value of the one row: a text or JSON of letters

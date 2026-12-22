@@ -4,7 +4,7 @@ use redb::ReadableTable;
 
 use super::disk::{
     COMMIT, EVENT, NEXT_PLACE, OWED, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
-    STORE_ID_LOW, entry_of,
+    STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
 use super::failure::unsound;
 use super::{
@@ -68,10 +68,20 @@ impl View {
                 Blocks | Vectors => drop::VECTOR,
                 _ => drop::ROWS,
             };
-            let (row, commit) = key.split_at(key.len().saturating_sub(8));
-            let commit = commit.try_into().map_or(0, u64::from_be_bytes);
-            if self.owed(source, id)?.is_some()
-                || kind == Versions && self.retired(id, row)?.is_some_and(|gone| commit <= gone)
+            let (stored, replaced) = if kind == Versions {
+                let (row, commit) = key
+                    .split_last_chunk::<8>()
+                    .filter(|(row, _)| row.len() >= 4)
+                    .ok_or_else(|| m.damaged("an invalid version key"))?;
+                (row, Some(u64::from_be_bytes(*commit)))
+            } else {
+                (key, None)
+            };
+            if self.owed(source, id)?.is_some() {
+                return Ok(());
+            }
+            if let Some(commit) = replaced
+                && self.retired(id, stored)?.is_some_and(|gone| commit <= gone)
             {
                 return Ok(());
             }
@@ -86,7 +96,10 @@ impl View {
                 return Ok(());
             }
             let id = u32::from_be_bytes(*id);
-            let key = Key(key[4..].to_vec());
+            let key = &stored[4..];
+            if matches!(kind, Rows | Versions) {
+                self.told(check_key(key))?;
+            }
             let record = match kind {
                 Rows => {
                     let row = self.told(record::decode_record(value, &mut cover))?;
@@ -103,8 +116,8 @@ impl View {
                     Record::Row(TableId(id), row, large)
                 }
                 Index => {
-                    let joined = self.told(entry_of(&key.0, value).ok_or_else(unsound))?;
-                    Record::Index(IndexId(id), key, joined)
+                    let joined = self.told(checked_entry(key, value))?;
+                    Record::Index(IndexId(id), Key::from_bytes(key), joined)
                 }
                 Versions => Record::Version(
                     TableId(id),

@@ -132,6 +132,15 @@ pub(super) fn number(numbers: &impl ReadableTable<u64, u64>, key: u64) -> Stored
     Ok(numbers.get(key)?.map_or(0, |number| number.value()))
 }
 
+pub(super) fn store_id(numbers: &impl ReadableTable<u64, u64>) -> Stored<StoreId> {
+    let high = number(numbers, STORE_ID_HIGH)?;
+    let low = number(numbers, STORE_ID_LOW)?;
+    if high == 0 && low == 0 {
+        return Err(redb::Error::Corrupted("the store identity is nil".to_owned()).into());
+    }
+    Ok(StoreId(crate::Uuid::from_u64_pair(high, low)))
+}
+
 /// The number a declared setting is stored as.
 pub(super) fn stored_setting(declared: Declared) -> u64 {
     match declared {
@@ -327,9 +336,7 @@ impl CommittedTables {
         cover: &'a mut PeakLease,
     ) -> Result<impl Iterator<Item = Result<(Key, Row)>> + use<'a>> {
         self.scan(&self.rows, table, span, back, move |key, row| {
-            if key.len() > super::KEY_LIMIT {
-                return Err(unsound());
-            }
+            check_key(key)?;
             let row = record::decode_record(row, cover)?;
             Ok((Key(key.to_vec()), row))
         })
@@ -341,9 +348,7 @@ impl CommittedTables {
         span: &Span,
     ) -> Result<impl Iterator<Item = Result<(Key, ())>> + use<>> {
         self.scan(&self.rows, table, span, false, |key, _| {
-            if key.len() > super::KEY_LIMIT {
-                return Err(unsound());
-            }
+            check_key(key)?;
             Ok((Key(key.to_vec()), ()))
         })
     }
@@ -359,9 +364,7 @@ impl CommittedTables {
         back: bool,
     ) -> Result<impl Iterator<Item = Result<(Key, Joined)>> + use<>> {
         self.scan(&self.index, index, span, back, move |joined, record| {
-            let entry = entry_of(joined, record)
-                .filter(|(n, _)| *n <= super::KEY_LIMIT && joined.len() - n <= super::KEY_LIMIT)
-                .ok_or_else(unsound)?;
+            let entry = checked_entry(joined, record)?;
             Ok((Key(joined.to_vec()), entry))
         })
     }
@@ -392,6 +395,12 @@ impl CommittedTables {
     }
 }
 
+pub(super) fn check_key(key: &[u8]) -> Stored<()> {
+    (key.len() <= super::KEY_LIMIT)
+        .then_some(())
+        .ok_or_else(unsound)
+}
+
 /// What an index record holds beside its entry: see [`CommittedTables::joined`].
 pub(super) fn entry_of(joined: &[u8], record: &[u8]) -> Option<Joined> {
     let number = |at: usize| Some(u32::from_le_bytes(*record.get(at..)?.first_chunk()?) as usize);
@@ -402,6 +411,14 @@ pub(super) fn entry_of(joined: &[u8], record: &[u8]) -> Option<Joined> {
         _ => return None,
     };
     (length <= joined.len() && cut.is_none_or(|cut| cut <= length)).then_some((length, cut))
+}
+
+pub(super) fn checked_entry(joined: &[u8], record: &[u8]) -> Stored<Joined> {
+    let entry = entry_of(joined, record).ok_or_else(unsound)?;
+    let (key, row) = joined.split_at(entry.0);
+    check_key(key)?;
+    check_key(row)?;
+    Ok(entry)
 }
 
 impl Read for View {
@@ -455,14 +472,11 @@ impl Read for View {
             Keys::Index(index) => (&moment.index, index.0, true),
         };
         let sound = move |k: &[u8], r: &[u8]| {
-            (if index {
-                entry_of(k, r)
-                    .is_some_and(|(n, _)| n <= super::KEY_LIMIT && k.len() - n <= super::KEY_LIMIT)
+            if index {
+                checked_entry(k, r).map(|_| ())
             } else {
-                k.len() <= super::KEY_LIMIT
-            })
-            .then_some(())
-            .ok_or_else(unsound)
+                check_key(k)
+            }
         };
         let found = moment.scan(records, id, &span, false, sound)?;
         Ok(Box::new(found.map(|found| found.map(drop))))
@@ -608,9 +622,7 @@ impl View {
 
     #[must_use = "the store identity or its read failure must be handled"]
     pub(crate) fn store_id(&self) -> Result<StoreId> {
-        let high = self.number(STORE_ID_HIGH)?;
-        let low = self.number(STORE_ID_LOW)?;
-        Ok(StoreId(crate::Uuid::from_u64_pair(high, low)))
+        self.told(store_id(&self.tables.numbers))
     }
 
     /// `Hold::stamp` on a cursor's own reader file.

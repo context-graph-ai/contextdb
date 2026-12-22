@@ -42,6 +42,11 @@ pub(crate) fn verify(
     catalog: &Catalog,
     quota: &Quota,
 ) -> Result<crate::Owned<VerifyReport>> {
+    view.settings()?;
+    view.store_id()?;
+    if view.schema_commit()? > view.commit() {
+        return Err(view.damaged("the schema commit is newer than the store commit"));
+    }
     let mut walk = Walk::start(view, catalog, quota)?;
     view.records(quota, |record, bytes| walk.meet(record, bytes))?;
     walk.finish()
@@ -165,7 +170,7 @@ impl<'a> Walk<'a> {
         let mut loaded = self.quota.lease(0, "verify record")?;
         match record {
             Record::Row(id, row, large) => self.row(id, &row, (bytes, large), &mut loaded),
-            Record::Version(id, row) => self.version(id, &row, bytes),
+            Record::Version(id, row) => self.version(id, &row, bytes, &mut loaded),
             Record::Index(id, joined, at) => self.index(id, &joined, at, bytes, &mut loaded),
             Record::Count(id) => {
                 self.counts
@@ -211,12 +216,7 @@ impl<'a> Walk<'a> {
         if row.cells.len() > table.meta.columns.len() {
             return Err(view.damaged("a row has undeclared cells"));
         }
-        for cell in &row.cells {
-            if let Cell::Beside(beside) = cell {
-                view.load(beside, loaded)?;
-                loaded.shrink(loaded.bytes());
-            }
-        }
+        load_beside(view, row, loaded)?;
         for (index, id) in table.index_ids.iter().enumerate() {
             if index_name(table, index).starts_with("__pk_") {
                 continue;
@@ -232,12 +232,14 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// An older version of a row: its table is declared and it has no undeclared cells.
-    fn version(&mut self, id: TableId, row: &Row, bytes: u64) -> Result<()> {
+    /// An older version of a row: its table is declared, it has no undeclared cells, and its
+    /// large values kept beside it load.
+    fn version(&mut self, id: TableId, row: &Row, bytes: u64, loaded: &mut Lease) -> Result<()> {
         let at = self.table_at(id)?;
         if row.cells.len() > self.tables[at].meta.columns.len() {
             return Err(self.view.damaged("a version has undeclared cells"));
         }
+        load_beside(self.view, row, loaded)?;
         self.report.tables[at].versions += bytes;
         Ok(())
     }
@@ -436,6 +438,17 @@ fn undeclared(view: &View) -> crate::types::Error {
     view.damaged("a record has no declared owner")
 }
 
+fn load_beside(view: &View, row: &Row, loaded: &mut Lease) -> Result<()> {
+    let before = loaded.bytes();
+    for cell in &row.cells {
+        if let Cell::Beside(beside) = cell {
+            view.load(beside, loaded)?;
+            loaded.shrink(loaded.bytes() - before);
+        }
+    }
+    Ok(())
+}
+
 /// The saved events the walk has met, in key order: the first, the last and whether it was its
 /// commit's summary, and the bytes of all of them as `EVENT_BYTES` counts them.
 #[derive(Default)]
@@ -480,17 +493,16 @@ impl EventsMet {
     /// kept, the last ends its commit, and their bytes are the bill. With none kept, the bill
     /// is zero.
     fn finish(&self, view: &View) -> Result<()> {
+        let oldest = view.oldest_event_mark()?;
+        if oldest.index() == u32::MAX
+            || oldest.commit().get() > view.commit().get().saturating_add(1)
+        {
+            return Err(view.damaged("an invalid oldest-event mark"));
+        }
         let bytes = view.saved_event_bytes()?;
         let sound = match (self.first, self.last) {
-            (Some(first), Some((_, ended))) => {
-                ended && first == view.oldest_event_mark()? && self.bytes == bytes
-            }
-            // With every event deleted, the oldest-event mark points past the last one
-            // deleted, so validate the mark is well-formed and the byte bill is zero.
-            _ => {
-                view.oldest_event_mark()?;
-                bytes == 0
-            }
+            (Some(first), Some((_, ended))) => ended && first == oldest && self.bytes == bytes,
+            _ => bytes == 0,
         };
         if !sound {
             return Err(view.damaged("the saved events disagree with their counts"));
