@@ -247,3 +247,12 @@ SELECT seen FROM lookup_values;
 ----
 seen  (read 1, compared 0)
 true
+
+# Window names are built in regardless of case.
+CREATE FUNCTION row_number AS 'SELECT 1';
+----
+error: SchemaInvalid | schema invalid: 'row_number' is a function built into the engine
+
+CREATE FUNCTION RoW_NuMbEr AS 'SELECT 1';
+----
+error: SchemaInvalid | schema invalid: 'row_number' is a function built into the engine

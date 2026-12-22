@@ -719,8 +719,10 @@ pub(crate) fn check_function(
     quota: &Quota,
 ) -> Result<()> {
     let name = &function.declared.name;
-    let built_in =
-        (crate::sql::AGGREGATES.iter().chain(&["raise"])).any(|a| a.eq_ignore_ascii_case(name));
+    let built_in = crate::sql::AGGREGATES
+        .iter()
+        .chain(&["raise", "row_number"])
+        .any(|a| a.eq_ignore_ascii_case(name));
     if built_in || super::expression::scalar(name).is_some() {
         return Err(Error::SchemaInvalid {
             reason: format!("'{name}' is a function built into the engine"),
