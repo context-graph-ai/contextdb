@@ -625,7 +625,6 @@ impl<'a> Rules<'a> {
             self.transition(state, &old, &row)?;
             left.retain(|(at, _)| !assigned.contains(at));
             self.moved(&old, &row, &left, changes)?;
-            let moved_key = !table.key.is_empty() && table.key.iter().any(|&at| row[at] != old[at]);
             let (was, mark) = (Some((&key, &*old)), changes.mark());
             match self.put(changes, partitions, visible, (was, None), row, left) {
                 // Read from the moment the set began at, a moved row is never met again.
@@ -640,12 +639,8 @@ impl<'a> Rules<'a> {
                     let row = (!streaming).then(|| assign(&old, &mut cover));
                     let cells = old.into_iter().map(Cell::Here).collect();
                     let inserted = changes.inserted(table.id, &key);
-                    let operation = moved_key.then(|| changes.operation.take()).flatten();
-                    let removed = self.remove(changes, Some(partitions), visible, &key, cells);
-                    if operation.is_some() {
-                        changes.operation = operation;
-                    }
-                    removed?;
+                    self.remove_entries(changes, Some(partitions), visible, &key, cells)?;
+                    changes.lift_row(table.id, &key)?;
                     // Written through, only the key is queued and the row worked out after.
                     let Some(row) = row.transpose()? else {
                         return changes.queue(b'L', table.id, &key);
@@ -660,10 +655,15 @@ impl<'a> Rules<'a> {
         })?;
         // Put back, a row is refused only by a row the statement leaves.
         // A row put back keeps its key: one under a hidden key is no new row.
-        for (key, row, inserted) in lifted {
-            reserved.shrink(bytes(&row) + key.as_bytes().len() as u64);
-            let at = (None, Some((&key, inserted)));
+        for (key, row, inserted) in &mut lifted {
+            let row = std::mem::take(row);
+            reserved.shrink(bytes(&row));
+            let at = (None, Some((&*key, *inserted)));
             self.put(changes, partitions, visible, at, row, Vec::new())?;
+        }
+        for (key, ..) in lifted {
+            changes.finish_lift(table.id, &key);
+            reserved.shrink(key.as_bytes().len() as u64);
         }
         // Only the statement's own lifted keys: a callback's UPDATE finds none after its start.
         let first = changes.first().clone();
@@ -783,6 +783,18 @@ impl<'a> Rules<'a> {
         key: &Key,
         cells: Vec<Cell>,
     ) -> Result<()> {
+        self.remove_entries(changes, partitions, visible, key, cells)?;
+        changes.delete_row(self.table.id, key)
+    }
+
+    fn remove_entries(
+        &self,
+        changes: &mut ChangeSet,
+        partitions: Option<&mut Tally>,
+        visible: &mut Visible,
+        key: &Key,
+        cells: Vec<Cell>,
+    ) -> Result<()> {
         let before = Row {
             bytes: 0,
             cells,
@@ -810,8 +822,7 @@ impl<'a> Rules<'a> {
                 changes.delete_index(index.id, &entry.key, key)?;
             }
         }
-        self.keep(changes)?;
-        changes.delete_row(self.table.id, key)
+        self.keep(changes)
     }
 
     /// The key of values that name a row or a group. It is kept whole, so one longer than

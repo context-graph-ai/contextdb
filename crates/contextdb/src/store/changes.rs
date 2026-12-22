@@ -193,6 +193,12 @@ pub(super) struct StagedRow {
     live_from: usize,
 }
 
+enum RowEdit {
+    Put(Vec<Cell>),
+    Delete,
+    Lift,
+}
+
 /// What one staging call put aside: the record it changed and what was staged there before,
 /// `None` when nothing was.
 pub(super) enum Undo {
@@ -365,25 +371,56 @@ impl ChangeSet {
         new_key: bool,
         inserted: bool,
     ) -> Result<()> {
-        self.stage_row(table, key, Some(cells), compact, new_key, inserted)
+        self.stage_row(table, key, RowEdit::Put(cells), compact, new_key, inserted)
     }
 
     /// Stages the removal of a row and of the values kept beside it. A key first staged here
     /// is one a row was at.
     pub(crate) fn delete_row(&mut self, table: TableId, key: &Key) -> Result<()> {
-        self.stage_row(table, key.clone(), None, Vec::new(), false, false)
+        self.stage_row(
+            table,
+            key.clone(),
+            RowEdit::Delete,
+            Vec::new(),
+            false,
+            false,
+        )
+    }
+
+    /// Frees a key during a UNIQUE check without recording another trigger input.
+    pub(crate) fn lift_row(&mut self, table: TableId, key: &Key) -> Result<()> {
+        self.stage_row(table, key.clone(), RowEdit::Lift, Vec::new(), false, false)
+    }
+
+    /// If the statement left this lifted key empty, later statements start a new lifetime there.
+    pub(crate) fn finish_lift(&mut self, table: TableId, key: &Key) {
+        let call = self.mark();
+        if let Some(row) = self
+            .rows
+            .get_mut(&table.0)
+            .and_then(|rows| rows.get_mut(key))
+            && row.values.is_none()
+        {
+            row.live_from = call;
+        }
     }
 
     fn stage_row(
         &mut self,
         table: TableId,
         key: Key,
-        cells: Option<Vec<Cell>>,
+        edit: RowEdit,
         compact: Vec<Compact>,
         new_key: bool,
         inserted: bool,
     ) -> Result<()> {
-        let (values, left) = cells.map(record::split_cells).unzip();
+        let lift = matches!(edit, RowEdit::Lift);
+        let operation = if lift { None } else { self.operation };
+        let cells = match edit {
+            RowEdit::Put(cells) => Some(record::split_cells(cells)),
+            RowEdit::Delete | RowEdit::Lift => None,
+        };
+        let (values, left) = cells.unzip();
         let held: u64 = values.iter().flatten().map(held).sum();
         let codes: usize = compact.iter().map(|cell| cell.codes.len()).sum();
         let bytes = self.counted(&key, held + codes as u64)?;
@@ -395,9 +432,9 @@ impl ChangeSet {
         let before = rows.get(&key);
         let new_key = before.map_or(new_key, |row| row.new_key);
         let call = self.calls.len();
-        let live_from = match self.operation {
-            None | Some(RowOperation::Delete) => call,
-            Some(_) => before.map_or(call, |row| row.live_from.min(call)),
+        let live_from = match operation {
+            None | Some(RowOperation::Delete) if !lift => call,
+            _ => before.map_or(call, |row| row.live_from.min(call)),
         };
         let op = match (&values, new_key) {
             (None, _) => RowOperation::Delete,
@@ -414,11 +451,11 @@ impl ChangeSet {
             live_from,
         };
         let before = rows.insert(key.clone(), row);
-        self.remember((Undo::Row(table.0, key, before, self.operation), bytes))?;
+        self.remember((Undo::Row(table.0, key, before, operation), bytes))?;
         // Held with the table's summary charged above, or by `tallied` for a write in parts.
         let kinds = &mut self.tally.entry(table).or_default().1;
         kinds.ops.0 |= RowOps::bit(op);
-        kinds.written_by.0 |= self.operation.map_or(0, RowOps::bit);
+        kinds.written_by.0 |= operation.map_or(0, RowOps::bit);
         Ok(())
     }
 

@@ -18,9 +18,10 @@ const RECORDS: [&str; 3] = ["entities", "incidents", "notifications"];
 fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
     for event in [RowOperation::Insert, RowOperation::Update] {
         let updating = event == RowOperation::Update;
-        let outcomes = "commit rollback refused narrowed reentry panic control rewind self streaming overtaken swap reuse";
+        let outcomes = "commit rollback refused narrowed reentry panic control rewind self streaming overtaken swap key_swap reuse";
         for outcome in outcomes.split_whitespace() {
-            let probe = matches!(outcome, "swap" | "reuse");
+            let swap = matches!(outcome, "swap" | "key_swap");
+            let probe = swap || outcome == "reuse";
             if (matches!(outcome, "overtaken" | "streaming") && !updating) || (probe && updating) {
                 continue;
             }
@@ -164,26 +165,62 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             assert!(seen.lock().unwrap().is_empty());
             if probe {
                 run(&db, "ALTER TABLE notes ADD COLUMN slug TEXT UNIQUE");
-                let sql = if outcome == "swap" {
-                    "INSERT INTO notes (id, slug) VALUES (2, 'beta');INSERT INTO notes (id, slug) VALUES (1, 'alpha');UPDATE notes SET slug = $s ->> id"
+                let (first, second, last) = if swap {
+                    let update = if outcome == "key_swap" {
+                        "UPDATE notes SET id = 3 - id"
+                    } else {
+                        "UPDATE notes SET slug = $s ->> id"
+                    };
+                    (
+                        "INSERT INTO notes (id, slug) VALUES (2, 'beta')",
+                        "INSERT INTO notes (id, slug) VALUES (1, 'alpha')",
+                        update,
+                    )
                 } else {
-                    "INSERT INTO notes (id) VALUES (1);UPDATE notes SET id = 2 WHERE id = 1;INSERT INTO notes (id) VALUES (1)"
+                    (
+                        "INSERT INTO notes (id) VALUES (1)",
+                        "UPDATE notes SET id = 2 WHERE id = 1",
+                        "INSERT INTO notes (id) VALUES (1)",
+                    )
                 };
-                let mut sql = sql.split(';');
-                run(&db, sql.next().unwrap());
+                run(&db, first);
                 seen.lock().unwrap().clear();
                 let tx = db.transaction().unwrap();
-                run(&tx, sql.next().unwrap());
-                let p = params! { "s" => serde_json::json!([null, "beta", "alpha"]) };
-                tx.execute(sql.next().unwrap(), &p).unwrap();
+                run(&tx, second);
+                if outcome == "swap" {
+                    let p = params! { "s" => serde_json::json!([null, "beta", "alpha"]) };
+                    tx.execute(last, &p).unwrap();
+                } else {
+                    run(&tx, last);
+                }
                 tx.commit().unwrap();
+                if swap {
+                    assert_eq!(
+                        rows(&db, "SELECT id, slug FROM notes ORDER BY id"),
+                        vec![
+                            vec![Value::Int64(1), text("beta")],
+                            vec![Value::Int64(2), text("alpha")]
+                        ]
+                    );
+                }
                 let calls = seen.lock().unwrap();
                 let counts = |id, op| calls.iter().filter(|c| c.1 == id && c.2 == op).count();
                 let counts = [Value::Int64(1), Value::Int64(2)]
                     .map(|id| [counts(id.clone(), event), counts(id, RowOperation::Update)]);
-                let swap = usize::from(outcome == "swap");
+                let swap = usize::from(swap);
                 assert_eq!(counts, [[1, swap], [0, 1]]);
                 assert_eq!(calls.len(), 2 + swap);
+                if outcome == "swap" {
+                    let order: Vec<_> = calls.iter().map(|(_, id, op)| (id, *op)).collect();
+                    assert_eq!(
+                        order,
+                        [
+                            (&Value::Int64(1), RowOperation::Insert),
+                            (&Value::Int64(2), RowOperation::Update),
+                            (&Value::Int64(1), RowOperation::Update),
+                        ]
+                    );
+                }
                 continue;
             }
             let before = rows(&db, "SELECT * FROM notes ORDER BY id");
