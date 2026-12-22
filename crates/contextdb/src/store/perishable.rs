@@ -20,6 +20,7 @@ mod tests;
 
 use super::failure::Failed;
 use super::folder::{DataFile, Plain, Room};
+use super::record::spill_row as row;
 use super::*;
 use crate::system::{self, Opening};
 use redb::ReadableTable as _;
@@ -451,24 +452,6 @@ impl Perishable {
         let write = &store.store.as_ref().expect("open until dropped").0;
         (|| work(&mut write.open_table(table)?))().map_err(failed)
     }
-}
-
-/// A row of `width` values as it was put and its bytes, charged to `lease`; `None` when the
-/// bytes are no row.
-fn row(value: &[u8], width: usize, lease: &mut Lease) -> Result<Option<(Vec<Value>, u64)>> {
-    let Some((bytes, mut cells)) = value.split_first_chunk() else {
-        return Ok(None);
-    };
-    let bytes = u64::from_be_bytes(*bytes);
-    lease.grow(bytes)?;
-    let (mut row, mut values) = (Vec::with_capacity(width), lease.split(0));
-    while !cells.is_empty() {
-        let Some(value) = read_value(&mut cells, &mut values)? else {
-            return Ok(None);
-        };
-        row.push(value);
-    }
-    Ok((row.len() == width).then_some((row, bytes)))
 }
 
 /// The form a value's bytes are written in: its type, whole and real numbers one form, and 0

@@ -1,5 +1,107 @@
 use super::*;
 
+#[test]
+fn reading_a_standalone_value_keeps_only_its_heap() {
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
+    let mut held = quota.lease(17, "read value").unwrap();
+    let before = quota.used();
+    let value = Value::Json(serde_json::json!([1, {"name": "two"}]));
+    let mut encoded = Vec::new();
+    record::put_value(&mut encoded, &value);
+
+    let mut rest = encoded.as_slice();
+    let found = record::read_value(&mut rest, &mut held).unwrap().unwrap();
+    let heap = crate::types::heap_bytes(&found);
+    assert_eq!(found, value);
+    assert!(rest.is_empty());
+    assert_eq!(held.bytes(), 17 + heap);
+    assert_eq!(quota.used(), before + heap);
+    drop(found);
+    held.shrink(heap);
+
+    let mut broken = encoded.clone();
+    *broken.last_mut().unwrap() = b'!';
+    assert_eq!(
+        record::read_value(&mut broken.as_slice(), &mut held).unwrap(),
+        None
+    );
+    assert_eq!(held.bytes(), 17);
+    assert_eq!(quota.used(), before);
+
+    quota.set_ceiling(Ceiling::Bytes(before)).unwrap();
+    assert!(matches!(
+        record::read_value(&mut encoded.as_slice(), &mut held),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(held.bytes(), 17);
+    assert_eq!(quota.used(), before);
+}
+
+#[test]
+fn reading_a_spilled_row_keeps_only_its_stored_charge() {
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
+    let mut lease = quota.lease(17, "query").unwrap();
+    let before = quota.used();
+    let values = [Value::Text("one".into()), Value::Text("two".into())];
+    let decoded = (size_of_val(&values) + 6) as u64;
+    let bytes = decoded + 64;
+    let mut good = bytes.to_be_bytes().to_vec();
+    let first = good.len() + record::value_len(&values[0]);
+    values
+        .iter()
+        .for_each(|value| record::put_value(&mut good, value));
+    quota.set_ceiling(Ceiling::Bytes(before + bytes)).unwrap();
+    assert_eq!(
+        record::spill_row(&good, 2, &mut lease).unwrap(),
+        Some((values.to_vec(), bytes))
+    );
+    assert_eq!(lease.bytes(), 17 + bytes);
+    assert_eq!(quota.used(), before + bytes);
+    lease.shrink(bytes);
+
+    for limit in [before + decoded - 1, before + bytes - 1] {
+        quota.set_ceiling(Ceiling::Bytes(limit)).unwrap();
+        assert!(matches!(
+            record::spill_row(&good, 2, &mut lease),
+            Err(Error::MemoryLimitExceeded { .. })
+        ));
+        assert_eq!(lease.bytes(), 17);
+        assert_eq!(quota.used(), before);
+    }
+
+    for end in [5, first, good.len() - 1] {
+        assert_eq!(
+            record::spill_row(&good[..end], 2, &mut lease).unwrap(),
+            None
+        );
+        assert_eq!(lease.bytes(), 17);
+        assert_eq!(quota.used(), before);
+    }
+    quota.set_ceiling(Ceiling::Bytes(before + bytes)).unwrap();
+    assert_eq!(
+        record::spill_row(&good, usize::MAX, &mut lease).unwrap(),
+        None
+    );
+    assert_eq!(record::spill_row(&good, 1, &mut lease).unwrap(), None);
+    good.push(0xFF);
+    assert_eq!(record::spill_row(&good, 2, &mut lease).unwrap(), None);
+    assert_eq!(lease.bytes(), 17);
+    assert_eq!(quota.used(), before);
+
+    // Some graph entries use their slots only while the stored representation is decoded.
+    let values = [Value::Int64(1), Value::Int64(2)];
+    let mut good = 0_u64.to_be_bytes().to_vec();
+    for value in &values {
+        record::put_value(&mut good, value);
+    }
+    assert_eq!(
+        record::spill_row(&good, 2, &mut lease).unwrap(),
+        Some((values.to_vec(), 0))
+    );
+    assert_eq!(lease.bytes(), 17);
+    assert_eq!(quota.used(), before);
+}
+
 pub(super) fn key(values: &[Value]) -> Key {
     Key::from_values(values, &[]).expect("these values can be part of a key")
 }

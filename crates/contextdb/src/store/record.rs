@@ -507,19 +507,61 @@ pub(crate) fn read_value(bytes: &mut &[u8], held: &mut Lease) -> types::Result<O
     if bytes.first() == Some(&REDUCED) {
         return Ok(None);
     }
-    let before = held.bytes();
-    let value = read_cell(bytes, |cell, _| {
+    let mut decoded = held.split(0);
+    let Some(value) = read_cell(bytes, |cell, _| {
         // The encoded buffer and Value slot are already held by this caller.
-        held.grow(match cell[0] {
+        decoded.grow(match cell[0] {
             JSON => types::json_bytes(&cell[FRONT..]),
             TEXT | VECTOR => (cell.len() - FRONT) as u64,
             _ => 0,
         })
-    })?;
-    if let Some(value) = &value {
-        held.shrink(held.bytes() - before - types::heap_bytes(value));
+    })?
+    else {
+        return Ok(None);
+    };
+    let heap = types::heap_bytes(&value);
+    if heap > decoded.bytes() {
+        decoded.grow(heap - decoded.bytes())?;
     }
-    Ok(value)
+    decoded.give(held, heap);
+    Ok(Some(value))
+}
+
+/// A row of `width` values as it was put and its bytes, charged to `lease`; `None` when the
+/// bytes are no row.
+pub(super) fn spill_row(
+    value: &[u8],
+    width: usize,
+    lease: &mut Lease,
+) -> types::Result<Option<(Vec<Value>, u64)>> {
+    let Some((bytes, mut cells)) = value.split_first_chunk() else {
+        return Ok(None);
+    };
+    let bytes = u64::from_be_bytes(*bytes);
+    let Some(slots) = width
+        .checked_mul(size_of::<Value>())
+        .filter(|&slots| slots <= isize::MAX as usize && width <= cells.len())
+    else {
+        return Ok(None);
+    };
+    let mut decoded = lease.split(0);
+    decoded.grow(slots as u64)?;
+    let mut row = Vec::with_capacity(width);
+    for _ in 0..width {
+        let Some(value) = read_value(&mut cells, &mut decoded)? else {
+            return Ok(None);
+        };
+        row.push(value);
+    }
+    if !cells.is_empty() {
+        return Ok(None);
+    }
+    // The caller counts the entry in its own form, which may include a key or use no Vec.
+    if bytes > decoded.bytes() {
+        decoded.grow(bytes - decoded.bytes())?;
+    }
+    decoded.give(lease, bytes);
+    Ok(Some((row, bytes)))
 }
 
 /// The shared value codec used by rows and stored declarations.
