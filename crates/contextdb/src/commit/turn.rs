@@ -32,8 +32,8 @@ use crate::settings::{
 };
 use crate::sql::ast::NamedDeclaration::Sink;
 use crate::store::{DELETE_BATCH_KEYS, DiskMeasurement, Retention};
-use crate::types::Principal;
 use crate::types::event::{Commit, CommitCause, PrincipalRef};
+use crate::types::{Principal, SinkDecl};
 
 /// The writer's turn of one store: whether a write holds it, and the signal a waiting write
 /// wakes on.
@@ -104,7 +104,11 @@ impl Draft {
         // An empty transaction still checks its row guards under the turn, without deleting old
         // events as a writing turn would. A writing turn checks declarations and the cascade
         // depth against the newest commit before deleting old events.
-        let held = if staged.changes.is_empty() && staged.erasing != Erasure::Purge {
+        // A declaration that staged nothing can change the catalog when run again.
+        let held = if staged.changes.is_empty()
+            && staged.declared.is_empty()
+            && staged.erasing != Erasure::Purge
+        {
             open.turn()?
         } else {
             open.writing_turn_after_deleting_old_events(&|| {
@@ -378,19 +382,25 @@ impl Open {
         Ok(())
     }
 
-    /// Makes a commit the newest. A commit with a catalog of its own also drops the totals of
-    /// the columns it dropped.
-    pub(crate) fn adopt(&self, commit: TxId, catalog: Arc<Catalog>, totals: vector::Totals) {
+    /// Makes a commit the newest, returning the previous catalog. A commit with a catalog of
+    /// its own also drops the totals of the columns it dropped.
+    pub(crate) fn adopt(
+        &self,
+        commit: TxId,
+        catalog: Arc<Catalog>,
+        totals: vector::Totals,
+    ) -> Arc<Catalog> {
         let mut last = locked(&self.numbered);
         *last = (*last).max(commit.0);
         drop(last);
         let declared = !Arc::ptr_eq(&locked(&self.newest).catalog, &catalog);
         locked(&self.live).merge(totals, declared.then_some(&*catalog));
-        *locked(&self.newest) = Core {
+        let next = Core {
             commit,
             catalog,
             view: None,
         };
+        std::mem::replace(&mut *locked(&self.newest), next).catalog
     }
 
     /// Finishes a `PURGE` that is not finished yet. A `PURGE` commit leaves a mark that readers
@@ -445,7 +455,7 @@ impl Open {
             CommitKind::User => self.deliveries.cause_here(),
             _ => None,
         };
-        if kind == CommitKind::User && !staged.changes.is_empty() {
+        if kind == CommitKind::User && (!staged.changes.is_empty() || !staged.declared.is_empty()) {
             match self.check_sink_cascade_depth(cause) {
                 Err(error @ Error::SinkCascadeDepthExceeded { .. }) => {
                     return Err(self.refuse_write_and_delete_old_events(held, staged, error));
@@ -521,7 +531,16 @@ impl Open {
         }
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
         *locked(&self.retention) = saved.retention;
-        self.adopt(commit, staged.catalog.clone(), vectors.totals);
+        let stored = self.adopt(commit, staged.catalog.clone(), vectors.totals);
+        // Registration checks the published catalog while holding the callback lock. Any
+        // callback registered against the old one is now ours to release after the turn.
+        for declaration in &mut staged.declared {
+            if let Some(sink) = changed_sink(&stored, &declaration.plan, Some(&staged.catalog))
+                && sink.sink_type.function().is_some()
+            {
+                declaration.detached = self.deliveries.forget(&sink.name);
+            }
+        }
         let mut event = saved.event;
         event.commit = commit;
         let wake = vectors.wake || saved.wakes_delivery;
@@ -532,12 +551,9 @@ impl Open {
     /// the write was rebased, its original snapshot is used to detect concurrent changes.
     fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog, quota) = (&staged.changes, &staged.catalog, &staged.quota);
-        check_declarations(&staged.declared, catalog)?;
         if !staged.declared.is_empty() {
             let stored = Arc::clone(&locked(&self.newest).catalog);
-            for declaration in &staged.declared {
-                Self::check_sink_kind(&stored, staged, &declaration.plan)?;
-            }
+            self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
         self.host(|plugin| plugin.before_commit(changes, staged.source))?;
         stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
@@ -549,22 +565,36 @@ impl Open {
         })
     }
 
+    /// Judge a write's declarations together against the catalog they make, but check what
+    /// each sink is owed against the latest committed view, even if the schema didn't change.
+    pub(super) fn check_declarations(
+        &self,
+        declared: &[Declaration],
+        catalog: &Catalog,
+        view: &View,
+        stored: &Catalog,
+    ) -> Result<()> {
+        for declaration in declared {
+            schema::check_declared(&declaration.plan, catalog)?;
+        }
+        for declaration in declared {
+            self.check_sink_kind(view, stored, &declaration.plan, Some(catalog))?;
+        }
+        Ok(())
+    }
+
     /// Refuses a sink switched between a callback and a SQL function while deliveries wait for
     /// it: waiting work keeps the kind it was routed to.
-    pub(super) fn check_sink_kind(stored: &Catalog, staged: &Staged, plan: &Plan) -> Result<()> {
-        let Plan::DeclareNamed(Sink(sink), _) = plan else {
-            return Ok(());
-        };
-        let kind = |catalog: &Catalog| {
-            catalog
-                .sink(&sink.name)
-                .map(|(_, declared)| declared.sink_type.function().is_some())
-        };
-        if let (Some(before), Some(after)) = (kind(stored), kind(&staged.catalog))
-            && before != after
-            && staged
-                .changes
-                .staged_position(&sink.name)?
+    pub(super) fn check_sink_kind(
+        &self,
+        view: &View,
+        stored: &Catalog,
+        plan: &Plan,
+        catalog: Option<&Catalog>,
+    ) -> Result<()> {
+        if let Some(sink) = changed_sink(stored, plan, catalog)
+            && view
+                .sink_position(&sink.name, &mut self.quota.lease(0, "sink position")?)?
                 .is_some_and(|position| position.waiting > 0)
         {
             return Err(Error::SchemaInvalid {
@@ -934,14 +964,24 @@ struct StagedEvents {
     summary_saved: bool,
 }
 
-/// Refuses `declared`, a write's declarations, when `catalog`, the catalog they make together,
-/// refuses one: a write that replaced two things that depend on each other is judged as a
-/// whole.
-pub(super) fn check_declarations(declared: &[Declaration], catalog: &Catalog) -> Result<()> {
-    for declaration in declared {
-        schema::check_declared(&declaration.plan, catalog)?;
-    }
-    Ok(())
+/// The new sink when this write changes its delivery kind. Use the final declaration of
+/// the whole write, or the replacement itself when admitting a single statement.
+fn changed_sink<'a>(
+    stored: &Catalog,
+    plan: &'a Plan,
+    catalog: Option<&'a Catalog>,
+) -> Option<&'a SinkDecl> {
+    let Plan::DeclareNamed(Sink(sink), action) = plan else {
+        return None;
+    };
+    let (_, before) = stored.sink(&sink.name)?;
+    let after = match catalog {
+        Some(catalog) => catalog.sink(&sink.name)?.1,
+        None if *action == sql::ast::IfDeclared::Replace => sink,
+        None => return None,
+    };
+    let function = |sink: &SinkDecl| sink.sink_type.function().is_some();
+    (function(before) != function(after)).then_some(after)
 }
 
 /// How a commit's changes go to the store: `Open::commit_to_store`, or

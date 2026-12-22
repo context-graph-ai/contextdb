@@ -15,8 +15,8 @@ use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
 use crate::schema::{Catalog, Function, Table};
 use crate::settings::{CascadeDepthLimit, Setting};
+use crate::sql::Plan;
 use crate::sql::ast::NamedDeclaration;
-use crate::sql::{Effect, Plan};
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
 use crate::system::locked;
 use crate::types::{
@@ -204,11 +204,6 @@ impl InSave<'_> {
     ) -> Result<QueryResult> {
         let open = self.open;
         open.observed(sql, || {
-            if matches!(plan.effect(), Effect::Declares) {
-                // A declaration the trigger's reader may not run never reaches the plug-in.
-                crate::query::admin(self.reader, plan.admin_only())?;
-                open.host(|plugin| plugin.on_ddl(sql))?;
-            }
             let staged = &mut *self.staged.borrow_mut();
             let mark = staged.changes.mark();
             let generation = open.cancelled.load(Relaxed);
@@ -508,6 +503,8 @@ pub(crate) fn with_bound(
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
     }
+    // A callback's statements are nested even if the firing statement ran alone.
+    staged.alone = false;
     let reader = staged.reader.clone();
     let staged = RefCell::new(staged);
     let _firing = Firing(open);

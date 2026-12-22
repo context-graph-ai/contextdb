@@ -1118,11 +1118,6 @@ impl Transaction<'_> {
         let result = open.observed(sql, || {
             let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
             effect = Some(plan.effect());
-            if effect == Some(Effect::Declares) {
-                // A declaration the handle may not run never reaches the plug-in.
-                query::admin(&self.staged.borrow().reader, plan.admin_only())?;
-                open.host(|plugin| plugin.on_ddl(sql))?;
-            }
             let draft = &mut *self.staged.borrow_mut();
             let mark = draft.changes.mark();
             let generation = open.cancelled.load(Relaxed);

@@ -1139,3 +1139,137 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
     );
     close(Arc::into_inner(db).expect("the only handle"));
 }
+
+/// A change of delivery kind is refused before making room, even when the event only
+/// arrived after a transaction staged the change and the schema has stayed the same.
+#[test]
+fn a_change_of_sink_kind_never_deletes_the_events_that_refuse_it() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let callback = "CREATE OR REPLACE SINK out TYPE callback";
+    let function = "CREATE OR REPLACE SINK out FUNCTION noop";
+    for (kind, change) in [("callback", function), ("function", callback)] {
+        for transaction in [false, true] {
+            let folder = folder(&format!("sink-change-{kind}-{transaction}"));
+            let now = Arc::new(AtomicU64::new(1_000_000));
+            let db = open_with(&folder, clock_options(Arc::new(At(now.clone())))).unwrap();
+            declare_out(&db);
+            db.run_all(&[
+                "CREATE FUNCTION noop AS 'SELECT $t.id'",
+                "CREATE ROUTE a EVENT made TO out",
+            ]);
+            if kind == "function" {
+                run(&db, function);
+            }
+            let pending = if transaction {
+                run(&db, "SET EVENT_RETENTION_AGE '1 day'");
+                let tx = db.transaction().unwrap();
+                run(&tx, change);
+                Some(tx)
+            } else {
+                run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
+                fill_to_limit(&db, &folder);
+                None
+            };
+            run(&db, "INSERT INTO t VALUES (1)");
+            let saved = saved_events(&db);
+            assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(1));
+            let refused = match pending {
+                Some(tx) => {
+                    // Retention can retire the event even with the transaction's snapshot open.
+                    now.fetch_add(2 * 24 * 60 * 60, SeqCst);
+                    tx.commit().unwrap_err()
+                }
+                None => {
+                    let tx = db.transaction().unwrap();
+                    run(&tx, change);
+                    let refused = tx.commit().unwrap_err();
+                    assert!(matches!(&refused, Error::SchemaInvalid { reason }
+                        if reason.contains("waiting deliveries")), "{refused:?}");
+                    assert_eq!(saved_events(&db), saved);
+                    refusal(&db, change)
+                }
+            };
+            assert!(
+                matches!(&refused, Error::SchemaInvalid { reason } if reason.contains("waiting deliveries")),
+                "{refused:?}"
+            );
+            assert_eq!(saved_events(&db), saved);
+            assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(1));
+        }
+    }
+}
+
+/// The final declaration decides which code to release. The old callbacks can run a
+/// standalone statement in their destructors, which takes both delivery and the turn.
+#[test]
+fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
+    let function = "CREATE OR REPLACE SINK out FUNCTION noop";
+    let callback = "CREATE OR REPLACE SINK out TYPE callback";
+    for transaction in [false, true] {
+        let (paused, options) = paused_commit();
+        let path = folder(&format!("sink-change-release-{transaction}"));
+        let db = Arc::new(open_with(&path, options).unwrap());
+        declare_out(&db);
+        db.run_all(&[
+            "CREATE FUNCTION noop AS 'SELECT $t.id'",
+            "CREATE SINK second",
+            "CREATE SINK spare",
+            "CREATE SINK extra",
+        ]);
+        let attach = |sink, sql| {
+            let returned = Arc::new(Mutex::new(None));
+            let guard = RunsWhenLetGo {
+                db: Arc::downgrade(&db),
+                sql,
+                returned: returned.clone(),
+            };
+            let code = db.connect_sink(sink, None, move |_| {
+                let _guard = &guard;
+                Ok(())
+            }).unwrap();
+            (code, returned)
+        };
+        let (out, first) = attach("out", "DROP SINK spare");
+        let (_second, second) = attach("second", "DROP SINK extra");
+        let invalid = db.transaction().unwrap();
+        run(&invalid, function);
+        run(&*db, "DROP FUNCTION noop");
+        assert!(matches!(invalid.commit(), Err(Error::SchemaInvalid { .. })));
+        run(&*db, "CREATE FUNCTION noop AS 'SELECT $t.id'");
+        let keep = db.transaction().unwrap();
+        keep.run_all(&[function, callback]);
+        keep.commit().unwrap();
+        assert!(first.lock().unwrap().is_none());
+        assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(true));
+        // While the replacement is notifying its host, switch back and reconnect. The old
+        // callback must already be detached, and its later release must spare the new code.
+        paused.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (connected, _new) = std::thread::scope(|scope| {
+            let replacing = scope.spawn(|| {
+                if transaction {
+                    let tx = db.transaction().unwrap();
+                    tx.run_all(&[function, "CREATE OR REPLACE SINK second FUNCTION noop"]);
+                    tx.commit().unwrap();
+                } else {
+                    run(&*db, function);
+                }
+            });
+            paused.meet.wait();
+            run(&*db, callback);
+            let connected = sink_row(&db, "out")["connected"].clone();
+            let new = db.connect_sink("out", None, |_| Ok(())).unwrap();
+            paused.meet.wait();
+            replacing.join().unwrap();
+            (connected, new)
+        });
+        assert_eq!(connected, Value::Bool(false));
+        assert!(matches!(*first.lock().unwrap(), Some((Ok(()), _))));
+        if transaction {
+            assert!(matches!(*second.lock().unwrap(), Some((Ok(()), _))));
+        } else {
+            assert!(second.lock().unwrap().is_none());
+        }
+        out.disconnect();
+        assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(true));
+    }
+}

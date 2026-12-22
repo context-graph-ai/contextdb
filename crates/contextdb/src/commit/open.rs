@@ -156,11 +156,11 @@ impl Open {
             self.triggers.require_callback(decl)?;
         }
         let newest;
-        let catalog = match staged {
-            Some(stage) => &stage.catalog,
+        let (catalog, view) = match staged {
+            Some(stage) => (&stage.catalog, None),
             None => {
-                newest = self.newest()?.1;
-                &newest
+                newest = self.newest()?;
+                (&newest.1, Some(&newest.0))
             }
         };
         query::check_write_grant_table(plan, catalog, reader)?;
@@ -171,8 +171,9 @@ impl Open {
             ) {
                 return Err(Error::MixedSchemaAndRowWrite);
             }
-        } else {
+        } else if let Some(view) = view {
             schema::check_statement_dependencies(plan, catalog, &self.quota)?;
+            self.check_sink_kind(view, catalog, plan, None)?;
         }
         if self.triggers.without_code
             && let Some(name) = plan.written_table()
@@ -209,6 +210,11 @@ impl Open {
         }
         let result = match plan.effect() {
             Effect::Declares => {
+                // Standalone statements and definitions notified the host before taking the
+                // turn. A transaction or callback first has to admit this statement above.
+                if staged.source == CommitSource::User || self.triggers.firing_here() {
+                    self.host(|plugin| plugin.on_ddl(text))?;
+                }
                 let mut plan = plan.clone();
                 schema::named(&mut plan, &staged.catalog)?;
                 let declared = Self::declare(
@@ -224,6 +230,7 @@ impl Open {
                     _parsing: parsing,
                     now,
                     effect: declared.effect,
+                    detached: None,
                 };
                 match staged.keep_declaration(declared.catalog, declared.dropped, kept)? {
                     None => Ok(QueryResult::affected(0, 0).measured(&staged.quota, reader)),
@@ -351,12 +358,12 @@ impl Open {
         let catalog = match view.schema_commit()? == staged.changes.base().schema_commit()? {
             true => staged.catalog.clone(),
             false => {
-                let mut changes = ChangeSet::new(view, &staged.quota)?;
+                let mut changes = ChangeSet::new(view.clone(), &staged.quota)?;
                 let again = staged.declared.iter().map(|d| (&d.plan, d.now, None));
-                Self::declare_again(again, newest, &mut changes, &staged.quota)?
+                Self::declare_again(again, newest.clone(), &mut changes, &staged.quota)?
             }
         };
-        turn::check_declarations(&staged.declared, &catalog)
+        self.check_declarations(&staged.declared, &catalog, &view, &newest)
     }
 
     /// Runs declarations again, in order, over `catalog`, staging what they stage in `changes`,

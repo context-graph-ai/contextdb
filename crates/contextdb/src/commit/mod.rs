@@ -372,9 +372,8 @@ pub(crate) struct Staged {
     pub(crate) alone: bool,
 }
 
-/// The code a DROP SINK took away from its sink, handed back to the statement that ran the drop
-/// so that it lets the code go once it holds no lock: what the code holds may run a statement
-/// that needs one.
+/// Code disconnected by a drop or a change of sink kind. Release it outside the locks,
+/// since a destructor of something it holds may run another statement.
 pub(crate) type Detached = Option<Arc<crate::events::ConnectedSink>>;
 
 /// One declaration a transaction ran. It is kept so that a commit another commit overtook can
@@ -390,6 +389,8 @@ pub(crate) struct Declaration {
     /// What its last run did to the catalog. One that changed nothing, such as `CREATE TABLE
     /// IF NOT EXISTS` on a table that exists, saves no event.
     pub(crate) effect: CatalogEffect,
+    /// A replaced callback, kept here until the writer's turn has been released.
+    pub(crate) detached: Detached,
 }
 
 /// What one run of a declaration did to the catalog.

@@ -539,6 +539,9 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
         declare_out(&db);
         run(&db, "CREATE ROUTE to_out EVENT made TO out");
         run(&db, "SET CASCADE_DEPTH_LIMIT 1");
+        if !full {
+            run(&db, "CREATE TABLE spare (id INT PRIMARY KEY)");
+        }
         if full {
             run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
             fill_to_limit(&db, &folder);
@@ -608,6 +611,20 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
                     let limit = writer.disk_limit().unwrap();
                     check_refusal(writer.set_disk_limit(limit).unwrap_err());
                     assert_eq!(saved_events(&writer), saved, "set_disk_limit deleted nothing");
+                    // A no-op declaration takes the same checks. Another writer can turn
+                    // it into a real declaration before commit by dropping its table.
+                    let tx = writer.transaction().unwrap();
+                    if full {
+                        run(&tx, "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)");
+                    } else {
+                        run(&tx, "CREATE TABLE IF NOT EXISTS spare (id INT PRIMARY KEY)");
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| run(&writer, "DROP TABLE spare")).join().unwrap();
+                        });
+                    }
+                    let before = saved_events(&writer);
+                    check_refusal(tx.commit().unwrap_err());
+                    assert_eq!(saved_events(&writer), before);
                     if full {
                         // A duplicate insert on another thread still makes room.
                         let refused = std::thread::scope(|scope| {

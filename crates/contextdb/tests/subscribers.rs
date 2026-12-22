@@ -282,3 +282,65 @@ fn scoped_commit_wakeups_coalesce_and_report_only_commit_numbers() {
     assert_eq!(wakeups.try_recv().unwrap(), watermark(&db));
     assert_eq!(wakeups.try_recv(), Err(Empty));
 }
+
+#[test]
+fn a_ddl_veto_only_hears_declarations_the_transaction_can_run() {
+    struct Veto(Mutex<Vec<String>>);
+    impl DatabasePlugin for Veto {
+        fn on_ddl(&self, sql: &str) -> Result<()> {
+            if sql.starts_with("DROP") || sql.contains("blocked") {
+                self.0.lock().unwrap().push(sql.into());
+                return Err(Error::PlanError("veto".into()));
+            }
+            Ok(())
+        }
+    }
+    fn refused_in_write(on: &impl Run) {
+        assert!(matches!(
+            refusal(on, "DROP SINK spare"),
+            Error::RequiresStandaloneExecution {
+                statement: "DROP SINK"
+            }
+        ));
+        assert!(matches!(
+            refusal(on, "CREATE TABLE blocked (id INT PRIMARY KEY)"),
+            Error::MixedSchemaAndRowWrite
+        ));
+    }
+    let veto = Arc::new(Veto(Mutex::default()));
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = clock_options(Arc::new(At(now.clone())));
+    options.plugin = Some(veto.clone());
+    let calls = Arc::new(AtomicU64::new(0));
+    let triggered = calls.clone();
+    options.trigger("check_write", move |save, _| {
+        refused_in_write(save);
+        triggered.fetch_add(1, SeqCst);
+        Ok(())
+    });
+    let scheduled = calls.clone();
+    options.schedule("tick", move |save| {
+        refused_in_write(save);
+        scheduled.fetch_add(1, SeqCst);
+        Ok(())
+    });
+    let db = open_with(&folder("ddl-admission"), options).unwrap();
+    db.run_all(&[
+        "CREATE SINK spare",
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "CREATE TRIGGER check_write ON t WHEN INSERT",
+        "CREATE SCHEDULE timer EVERY '10 seconds' TX (tick)",
+    ]);
+    let tx = db.transaction().unwrap();
+    let allowed = "CREATE TABLE blocked (id INT PRIMARY KEY)";
+    assert!(matches!(refusal(&tx, allowed), Error::PlanError(s) if s == "veto"));
+    run(&tx, "INSERT INTO t VALUES (1)");
+    refused_in_write(&tx);
+    tx.commit().unwrap();
+    run(&db, "INSERT INTO t VALUES (2)");
+    assert_eq!(calls.load(SeqCst), 2);
+    now.store(110, SeqCst);
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(calls.load(SeqCst), 3);
+    assert_eq!(*veto.0.lock().unwrap(), [allowed]);
+}

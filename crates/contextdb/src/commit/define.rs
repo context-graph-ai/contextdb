@@ -161,8 +161,13 @@ impl Open {
         for stmt in ran.iter().rev() {
             let catalog = &staged.catalog;
             schema::check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
-            Self::check_sink_kind(&stored, staged, &stmt.statement.plan)
-                .map_err(|e| stmt.refused(e))?;
+            self.check_sink_kind(
+                staged.changes.base(),
+                &stored,
+                &stmt.statement.plan,
+                Some(catalog),
+            )
+            .map_err(|e| stmt.refused(e))?;
         }
         Ok(ran)
     }
