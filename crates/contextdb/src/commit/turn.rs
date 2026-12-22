@@ -102,7 +102,7 @@ impl Draft {
             .upgrade()
             .expect("a transaction's handle holds its store");
         // An empty transaction still checks its row guards under the turn, without deleting old
-        // events as a writing turn would. A writing turn checks declarations and the cascade
+        // events as a writing turn would. A writing turn checks the schema and the cascade
         // depth against the newest commit before deleting old events.
         // A declaration that staged nothing can change the catalog when run again.
         let held = if staged.changes.is_empty()
@@ -112,9 +112,7 @@ impl Draft {
             open.turn()?
         } else {
             open.writing_turn_after_deleting_old_events(&|| {
-                if !staged.declared.is_empty() {
-                    open.declarations_still_valid(&staged)?;
-                }
+                open.schema_still_valid(&staged)?;
                 open.check_sink_cascade_depth(open.deliveries.cause_here())
             })?
         };

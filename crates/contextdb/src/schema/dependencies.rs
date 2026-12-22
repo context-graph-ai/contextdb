@@ -8,7 +8,7 @@ use crate::sql::Plan;
 use crate::sql::ast::{AlterAction, NamedDeclaration, Reference};
 use crate::sql::plan::CreateTablePlan;
 use crate::types::{
-    Error, EventSource, Kind, Result, RowOperation, ScheduleKind, SinkOverflowPolicy,
+    ColumnType, Error, EventSource, Kind, Result, RowOperation, ScheduleKind, SinkOverflowPolicy,
 };
 
 impl Catalog {
@@ -242,7 +242,15 @@ pub(crate) fn check_declared(declared: &Plan, catalog: &Catalog) -> Result<()> {
         Plan::DeclareNamed(decl, _) => {
             let (kind, name) = decl.identity();
             match catalog.named_entry(&(kind, name.to_owned())) {
-                Some((current, _)) => check_pairing(current, catalog, None),
+                Some((current, _)) => {
+                    if matches!(current, NamedDeclaration::Function(_)) {
+                        catalog
+                            .function(name)
+                            .expect("a named function has a plan")
+                            .check_reads(catalog)?;
+                    }
+                    check_pairing(current, catalog, None)
+                }
                 None => Ok(()),
             }
         }
@@ -403,7 +411,18 @@ fn check_pairing(
                             "route '{name}' cannot filter a purge event with WHERE"
                         )));
                     }
-                    found.column(&where_in.column)?;
+                    let column = &where_in.column;
+                    let at = found.column(column)?;
+                    if found.rules.event_excluded_columns.contains(&at) {
+                        return Err(check::invalid(format!(
+                            "route '{name}' cannot filter on column '{table}.{column}', which declares NOT IN EVENTS"
+                        )));
+                    }
+                    if found.meta.columns[at].column_type != ColumnType::Text {
+                        return Err(check::invalid(format!(
+                            "route '{name}' requires a TEXT filter column, but '{table}.{column}' is not TEXT"
+                        )));
+                    }
                 }
                 let Some((function, reads_table, columns)) = read else {
                     continue;

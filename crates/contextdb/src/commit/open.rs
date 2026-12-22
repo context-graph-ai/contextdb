@@ -2,9 +2,27 @@
 
 use super::*;
 use crate::settings::{Declared, MemoryLimit, Setting};
+use crate::sql::ast::{AlterAction, NamedDeclaration};
 use crate::store::DiskMeasurement;
 
 impl Staged {
+    /// Rows use the index entries of the tables as they were declared when staged, and a
+    /// guard holds the cells as they lay then. A later declaration could invalidate either.
+    fn check_row_schema(&self, newest: &View) -> Result<()> {
+        let rows = self.kind != Staging::Schema && !self.changes.is_empty();
+        if (rows || !self.changes.guards().is_empty())
+            && self.changes.commit() != newest.commit()
+            && self.changes.base().schema_commit()? != newest.schema_commit()?
+        {
+            return Err(Error::SchemaInvalid {
+                reason: "a table or an index was declared while this transaction was \
+                         open, so nothing of it was committed; run it again"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Keeps a declaration, with `catalog` the tables after it, once its answer, the indexes it
     /// `dropped`, is made: a refusal of the answer leaves the kind, the tables and the
     /// declarations to run again as they were.
@@ -175,6 +193,9 @@ impl Open {
         } else if let Some(view) = view {
             schema::check_statement_dependencies(plan, catalog, &self.quota)?;
             self.check_sink_kind(view, catalog, plan, None)?;
+            if plan.effect() == Effect::Declares {
+                self.rehearse_declaration(plan, catalog, view)?;
+            }
         }
         if self.triggers.without_code
             && let Some(name) = plan.written_table()
@@ -182,6 +203,36 @@ impl Open {
             self.triggers.admit(catalog, name)?;
         }
         Ok(())
+    }
+
+    /// Rehearse the catalog change before the writing turn deletes old events.
+    /// Only execution fills indexes and kept counts from the existing rows.
+    fn rehearse_declaration(&self, plan: &Plan, catalog: &Catalog, view: &View) -> Result<()> {
+        // An existing sink with no dependencies left can be dropped. Staging its removal
+        // here would hold the whole backlog in memory instead of streaming it under the turn.
+        if let Plan::DropNamed {
+            kind: crate::types::Kind::Sink,
+            name,
+            ..
+        } = plan
+            && catalog.sink(name).is_some()
+        {
+            return Ok(());
+        }
+        let mut resolved = std::borrow::Cow::Borrowed(plan);
+        if matches!(plan, Plan::DropIndex(_)) {
+            schema::named(resolved.to_mut(), catalog)?;
+        }
+        // Only a schedule can be refused by the time it reads (its first due time).
+        let now = match plan {
+            Plan::DeclareNamed(NamedDeclaration::Schedule(_), _) => {
+                system::now_millis(&*self.clock)
+            }
+            _ => 0,
+        };
+        let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
+        let declared = Self::declare_schema(&resolved, catalog, &mut changes, &self.quota, now)?;
+        schema::check_declared(&resolved, &declared.catalog)
     }
 
     fn statement(
@@ -298,6 +349,82 @@ impl Open {
         })
     }
 
+    /// Stages the schema records and binds SQL against the resulting catalog, without
+    /// building indexes or counts. Admission and execution use the same checks.
+    fn declare_schema(
+        plan: &Plan,
+        catalog: &Catalog,
+        changes: &mut ChangeSet,
+        quota: &Quota,
+        now: i64,
+    ) -> Result<schema::Declared> {
+        let mut declared = schema::declare(plan, catalog, changes, now, quota)?;
+        let next = &mut declared.catalog;
+        next.fit()?;
+        if let Plan::DeclareNamed(NamedDeclaration::Function(function), _) = plan {
+            let function = next.function(&function.name).expect("declared above");
+            query::check_function(function, next, changes, quota)?;
+        }
+        Self::check_function_targets(plan, catalog, next, changes, quota)?;
+        Ok(declared)
+    }
+
+    /// A firing row is supplied by a trigger or route. The tables in the SQL itself are
+    /// separate dependencies, even for a sink with no route. Rebind only statements that
+    /// use the changed table, leaving other functions and added columns alone.
+    fn check_function_targets(
+        plan: &Plan,
+        catalog: &Catalog,
+        next: &Catalog,
+        changes: &ChangeSet,
+        quota: &Quota,
+    ) -> Result<()> {
+        let table = match plan {
+            Plan::DropTable(drop) if catalog.table(&drop.name).is_some() => &drop.name,
+            Plan::AlterTable(alter)
+                if matches!(
+                    alter.action,
+                    AlterAction::DropColumn { .. } | AlterAction::RenameColumn { .. }
+                ) =>
+            {
+                &alter.table
+            }
+            _ => return Ok(()),
+        };
+        for (decl, _) in catalog.named_values() {
+            let function = match decl {
+                NamedDeclaration::Trigger(d) => d.trigger_type.function(),
+                NamedDeclaration::Sink(d) => d.sink_type.function(),
+                _ => None,
+            };
+            let Some(name) = function else { continue };
+            let function = catalog.function_entry(name, changes)?;
+            let _held = quota.lease(function.bytes(), "binding a function")?;
+            let targets = match query::tables_read(&function.plan, Some(catalog), None) {
+                // A table may already have been dropped while the function was unattached.
+                // Its absence must not prevent a change to an unrelated table.
+                Err(Error::TableNotFound(_)) => query::tables_read(&function.plan, None, None)?,
+                other => other?,
+            };
+            if !targets.contains(table) {
+                continue;
+            }
+            if let Err(error) = query::check_function(function, next, changes, quota) {
+                if error.is_engine_error() {
+                    return Err(error);
+                }
+                let (kind, user) = decl.identity();
+                let noun = kind.words().0;
+                return Err(Error::SchemaInvalid {
+                    reason: format!(
+                        "{noun} '{user}' runs function '{name}', which needs table '{table}': {error}"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Stages one declaration, with the entries of each index and the records of each kept
     /// count it makes for the rows already there. Returns the tables as they will be, the names
     /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and what it did to the catalog.
@@ -309,7 +436,7 @@ impl Open {
         now: i64,
     ) -> Result<DeclarationResult> {
         let mark = changes.mark();
-        let declared = schema::declare(plan, catalog, changes, now, quota)?;
+        let declared = Self::declare_schema(plan, catalog, changes, quota, now)?;
         // A declaration that changes the catalog stages its schema record; a no-op stages none.
         let effect = match (changes.mark() > mark, declared.replaced) {
             (false, _) => CatalogEffect::Unchanged,
@@ -320,17 +447,11 @@ impl Open {
             let pending = vector::pending_count(changes, vector)?;
             changes.stage_drop(crate::store::Dropped::Vectors(vector.id, pending))?;
         }
-        let mut catalog = declared.catalog;
-        catalog.fit()?;
+        let catalog = declared.catalog;
         // A statement of SQL is judged on its own; the declarations of a write that replaces
         // (`OR REPLACE`, a definition) are judged together when the write commits.
         if let Plan::DeclareNamed(_, sql::ast::IfDeclared::Refuse) = plan {
             schema::check_declared(plan, &catalog)?;
-        }
-        // A mistake in a function's statement refuses its declaration, not a later write.
-        if let Plan::DeclareNamed(sql::ast::NamedDeclaration::Function(function), _) = plan {
-            let function = catalog.function(&function.name).expect("declared above");
-            query::check_function(function, &catalog, changes, quota)?;
         }
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::subject(plan).and_then(|name| catalog.table(name)) {
@@ -350,12 +471,16 @@ impl Open {
         })
     }
 
-    /// Refuses a transaction's declarations that its commit would refuse, judged against the
+    /// Checks the schema the rows used and the transaction's own declarations against the
     /// newest declarations with the transaction's own run again over them in order, so a
     /// refusal comes before any old event is deleted for room. When no declaration has been
     /// committed since the transaction began, its own catalog is that catalog already.
-    pub(crate) fn declarations_still_valid(&self, staged: &Staged) -> Result<()> {
+    pub(super) fn schema_still_valid(&self, staged: &Staged) -> Result<()> {
         let (view, newest) = self.newest()?;
+        staged.check_row_schema(&view)?;
+        if staged.declared.is_empty() {
+            return Ok(());
+        }
         let catalog = match view.schema_commit()? == staged.changes.base().schema_commit()? {
             true => staged.catalog.clone(),
             false => {
@@ -398,13 +523,14 @@ impl Open {
     /// - Every row it changed or guarded must be as it was when the transaction began. If a
     ///   commit since changed one, the commit is refused as a conflict.
     pub(crate) fn rebase(&self, staged: &mut Staged) -> Result<Option<View>> {
+        let (view, tables) = self.newest()?;
+        staged.check_row_schema(&view)?;
         let (changes, catalog, declared, quota) = (
             &mut staged.changes,
             &mut staged.catalog,
             &mut staged.declared,
             &staged.quota,
         );
-        let (view, tables) = self.newest()?;
         let mut overtaken = None;
         if changes.commit() != view.commit() {
             // What the declarations staged is taken back, to be staged again below. A rewind
@@ -413,18 +539,6 @@ impl Open {
                 changes.rewind(0);
             }
             let before = changes.rebase(view);
-            // The rows were staged with the index entries of the tables as they were declared
-            // then, and a guard holds the cells of its row as they lay then; an index or a
-            // column declared since would leave either wrong.
-            if !(changes.is_empty() && changes.guards().is_empty())
-                && before.schema_commit()? != changes.base().schema_commit()?
-            {
-                return Err(Error::SchemaInvalid {
-                    reason: "a table or an index was declared while this transaction was \
-                             open, so nothing of it was committed; run it again"
-                        .to_owned(),
-                });
-            }
             let again = declared
                 .iter_mut()
                 .map(|d| (&d.plan, d.now, Some(&mut d.effect)));

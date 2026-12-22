@@ -301,3 +301,85 @@ error: SchemaInvalid | schema invalid: route 'read_key' cannot run function 'not
 CREATE OR REPLACE SINK read_note FUNCTION note_body;
 ----
 error: SchemaInvalid | schema invalid: route 'read_key' cannot run function 'note_body' on PURGE: column 'notes.body' is outside the primary key
+
+# Route filters need a TEXT column whose value may be used in events.
+CREATE TABLE route_filters (id INTEGER PRIMARY KEY, flag BOOLEAN, public_label TEXT, secret_label TEXT NOT IN EVENTS);
+CREATE EVENT TYPE route_filter_insert WHEN INSERT ON route_filters;
+CREATE ROUTE filter_integer EVENT route_filter_insert TO audit WHERE id IN ('1');
+----
+error: SchemaInvalid
+
+CREATE ROUTE filter_boolean EVENT route_filter_insert TO audit WHERE flag IN ('true');
+----
+error: SchemaInvalid
+
+CREATE ROUTE filter_secret EVENT route_filter_insert TO audit WHERE secret_label IN ('private');
+----
+error: SchemaInvalid
+
+CREATE ROUTE filter_public EVENT route_filter_insert TO audit WHERE public_label IN ('public');
+ALTER TABLE route_filters ADD COLUMN added_secret TEXT NOT IN EVENTS;
+CREATE ROUTE filter_added_secret EVENT route_filter_insert TO audit WHERE added_secret IN ('private');
+----
+error: SchemaInvalid
+
+ALTER TABLE route_filters RENAME COLUMN secret_label TO renamed_secret;
+CREATE ROUTE filter_renamed_secret EVENT route_filter_insert TO audit WHERE renamed_secret IN ('private');
+----
+error: SchemaInvalid
+
+ALTER TABLE route_filters RENAME COLUMN public_label TO renamed_public;
+ALTER TABLE route_filters DROP COLUMN renamed_public;
+----
+error: SchemaInvalid
+
+DROP ROUTE filter_public;
+ALTER TABLE route_filters DROP COLUMN renamed_public;
+
+# An attached trigger protects the tables and columns in its SQL statement.
+CREATE TABLE dependency_source (id INTEGER PRIMARY KEY);
+CREATE TABLE trigger_target (id INTEGER PRIMARY KEY, used TEXT, spare TEXT);
+CREATE FUNCTION write_target AS 'UPDATE trigger_target SET used = ''written'' WHERE id = $dependency_source.id';
+CREATE TRIGGER write_on_insert AFTER INSERT ON dependency_source FOR EACH ROW EXECUTE FUNCTION write_target();
+DROP TABLE trigger_target;
+----
+error: SchemaInvalid
+
+ALTER TABLE trigger_target DROP COLUMN used;
+----
+error: SchemaInvalid
+
+ALTER TABLE trigger_target RENAME COLUMN used TO moved;
+----
+error: SchemaInvalid
+
+ALTER TABLE trigger_target ADD COLUMN added TEXT;
+ALTER TABLE trigger_target RENAME COLUMN spare TO spare_renamed;
+ALTER TABLE trigger_target DROP COLUMN spare_renamed;
+DROP TRIGGER write_on_insert;
+ALTER TABLE trigger_target RENAME COLUMN used TO moved;
+ALTER TABLE trigger_target DROP COLUMN moved;
+DROP TABLE trigger_target;
+
+# A SQL sink protects its function body even before a route feeds it, including nested SELECTs.
+CREATE TABLE sink_target (id INTEGER PRIMARY KEY, used TEXT, spare TEXT);
+CREATE FUNCTION read_target AS 'SELECT (SELECT used FROM sink_target WHERE id = 1)';
+CREATE SINK dependency_sink FUNCTION read_target;
+DROP TABLE sink_target;
+----
+error: SchemaInvalid
+
+ALTER TABLE sink_target DROP COLUMN used;
+----
+error: SchemaInvalid
+
+ALTER TABLE sink_target RENAME COLUMN used TO moved;
+----
+error: SchemaInvalid
+
+ALTER TABLE sink_target ADD COLUMN added TEXT;
+ALTER TABLE sink_target DROP COLUMN spare;
+DROP SINK dependency_sink;
+ALTER TABLE sink_target RENAME COLUMN used TO moved;
+ALTER TABLE sink_target DROP COLUMN moved;
+DROP TABLE sink_target;
