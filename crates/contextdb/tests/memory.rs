@@ -12,6 +12,27 @@ use support::Run;
 const MIB: usize = 1 << 20;
 
 #[test]
+fn a_standalone_sql_memory_limit_counts_only_the_memory_its_setter_needs() {
+    let db = support::open(&support::folder("sql-set-limit-room"));
+    let needed = |error| match error {
+        Error::MemoryLimitExceeded {
+            operation: "set_limit",
+            requested_bytes,
+            ..
+        } => requested_bytes,
+        other => panic!("expected the minimum writable limit: {other:?}"),
+    };
+    let minimum = needed(db.set_memory_limit(1024).unwrap_err());
+    assert_eq!(
+        needed(db.execute("SET MEMORY_LIMIT 1K", &params! {}).unwrap_err()),
+        minimum
+    );
+    let kib = minimum.div_ceil(1024);
+    support::run(&db, &format!("SET MEMORY_LIMIT {kib}K"));
+    assert_eq!(db.memory_limit().unwrap(), MemoryLimit::Bytes(kib * 1024));
+}
+
+#[test]
 fn a_statement_that_would_cross_the_limit_is_refused_by_name_and_committed_rows_stay() {
     let folder = support::folder("memory-limit-refuses");
     let limit = 16 * MIB;

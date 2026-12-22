@@ -844,6 +844,19 @@ impl<A> Database<A> {
                 }
                 _ => {}
             }
+            if let Effect::Sets(at, n) = effect {
+                let quota = open.quota.for_statement();
+                return open.recorded(form.as_deref(), generation, |_| {
+                    let result = (|| {
+                        parse.grow(sql::planning(sql))?;
+                        open.admit_statement(&plan, reader, None)?;
+                        quota.reset_peak(open.quota.used());
+                        drop(parse);
+                        open.set_sql(at, n, &quota, reader)
+                    })();
+                    (result, 0)
+                });
+            }
             if matches!(effect, Effect::Declares | Effect::WritesRows) {
                 // Checked before the writing turn and before `on_ddl`, so an unauthorized
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
@@ -905,8 +918,7 @@ impl<A> Database<A> {
                 committed?;
                 Ok(result.measured(&quota, reader))
             } else {
-                // A statement that stages nothing has nothing to commit. A read is checked
-                // against the view it read; a setting has committed its own change by then.
+                // Check the answer against the view the statement read.
                 let mut staged = open.begin()?;
                 seen = (!writes).then(|| staged.changes.base().clone());
                 let text = (sql, parse, form);

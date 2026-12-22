@@ -108,6 +108,13 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
                 operation: "write", current_bytes, limit_bytes, hint,
             } if current_bytes == bytes && limit_bytes == bytes
                 && hint.contains("free space is being found") && hint.contains("run maintenance")));
+            let refused = recovered
+                .execute("SET EVENT_INLINE_LIMIT 4K", &params! {})
+                .unwrap_err();
+            assert!(
+                matches!(refused, Error::DiskLimitExceeded { operation: "write", hint, .. }
+                if hint.contains("run maintenance"))
+            );
             // The rebuild's own step says it advanced even when the count still to class does
             // not move, which is what a waiting writer reads.
             while {
@@ -121,6 +128,9 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
                 recovered.run_maintenance_cycle().unwrap();
                 support::run(&recovered, sql);
             }
+        } else {
+            // The setting must wake the worker and let recovery finish before it commits.
+            support::run(&recovered, "SET EVENT_INLINE_LIMIT 4K");
         }
         support::run(&recovered, sql);
         assert_eq!(

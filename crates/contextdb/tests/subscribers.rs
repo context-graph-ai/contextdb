@@ -129,6 +129,25 @@ fn a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirm
         );
     }
 }
+#[test]
+fn statistics_limits_take_effect_in_commit_order_when_the_first_hook_finishes_last() {
+    let (paused, options) = paused_commit();
+    let db = open_with(&folder("statistics-commit-order"), options).unwrap();
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    paused.armed.store(true, SeqCst);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(&db, "SET STATEMENT_STATISTICS_LIMIT 1"));
+        paused.meet.wait();
+        let second = db.execute("SET STATEMENT_STATISTICS_LIMIT 2", &Default::default());
+        paused.meet.wait();
+        first.join().unwrap();
+        second.unwrap();
+    });
+    run(&db, "SELECT id FROM t");
+    run(&db, "SELECT COUNT(*) FROM t");
+    assert_eq!(run(&db, "SHOW STATEMENT_STATISTICS").rows().len(), 2);
+}
+
 struct Heard(Mutex<Vec<String>>);
 impl DatabasePlugin for Heard {
     fn after_commit(&self, _: &ChangeSet, source: CommitSource) {

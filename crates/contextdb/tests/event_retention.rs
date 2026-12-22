@@ -329,6 +329,12 @@ fn a_refused_writes_owed_room_is_spent_once_made_and_later_writes_give_way_as_an
 
 #[test]
 fn a_disk_limit_raise_retires_no_saved_event_and_a_lowering_at_a_full_limit_gives_way() {
+    for sql_setting in [false, true] {
+        setting_at_spent_limit(sql_setting);
+    }
+}
+
+fn setting_at_spent_limit(sql_setting: bool) {
     // A raise never retires saved events to make its own room: its commit runs under the higher
     // limit, and one that does not fit even so is refused with the events kept. Raises
     // of a byte at a full limit each save events into the pages left, until one finds none; SQL
@@ -360,15 +366,19 @@ fn a_disk_limit_raise_retires_no_saved_event_and_a_lowering_at_a_full_limit_give
     assert_eq!(db.disk_limit().unwrap(), contextdb::DiskLimit::Bytes(limit));
     // A lowering is no raise: refused for room, it deletes the oldest saved events, as any other
     // write does.
-    db.set_disk_limit(limit - 1).unwrap();
-    assert_eq!(
-        db.disk_limit().unwrap(),
-        contextdb::DiskLimit::Bytes(limit - 1)
-    );
+    if sql_setting {
+        support::run(&db, "SET EVENT_INLINE_LIMIT 8K");
+    } else {
+        db.set_disk_limit(limit - 1).unwrap();
+        assert_eq!(
+            db.disk_limit().unwrap(),
+            contextdb::DiskLimit::Bytes(limit - 1)
+        );
+    }
     let oldest = support::saved_range(&db).oldest;
     assert!(
         oldest > first,
-        "the lowering deleted the oldest: {first:?} {oldest:?}"
+        "the setting deleted the oldest: {first:?} {oldest:?}"
     );
     verify_and_close(db);
 }

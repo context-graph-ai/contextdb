@@ -1,7 +1,7 @@
 //! What an open store does for its handles.
 
 use super::*;
-use crate::settings::{Declared, MemoryLimit, Setting, StatementStatisticsLimit};
+use crate::settings::{Declared, MemoryLimit, Setting};
 use crate::store::DiskMeasurement;
 
 impl Staged {
@@ -281,36 +281,7 @@ impl Open {
             // succeeded, and a rollback does not undo it. A disk limit answers with its row.
             Effect::Sets(at, n) => {
                 drop(parsing);
-                let mut held = if at == DiskLimit {
-                    // Reserve the returned row's maximum possible size before committing.
-                    let worst = query::row_overhead(query::MEMORY_FIELDS.len())
-                        + (query::MEMORY_FIELDS.len() as u64) * MAX_U64_DECIMAL_DIGITS
-                        + query::MEMORY_FIELDS
-                            .iter()
-                            .map(|f| (size_of::<String>() + f.len()) as u64)
-                            .sum::<u64>();
-                    staged.quota.lease(worst, "materialize_answer")?
-                } else {
-                    staged.quota.lease(0, "query")?
-                };
-                let result = match self.set_and_delete_old_events(at, n, true)? {
-                    // The row of the limit committed, from the folder as it committed.
-                    Some(measured) => {
-                        let fields = query::MEMORY_FIELDS.map(str::to_owned).to_vec();
-                        let row =
-                            query::disk_row(crate::settings::disk_ceiling(n).bytes(), measured);
-                        let actual = query::row_overhead(row.len())
-                            + row.iter().map(crate::types::heap_bytes).sum::<u64>()
-                            + fields
-                                .iter()
-                                .map(|f| (size_of::<String>() + f.len()) as u64)
-                                .sum::<u64>();
-                        held.shrink(held.bytes().saturating_sub(actual));
-                        QueryResult::answer(fields, vec![row], held)
-                    }
-                    None => QueryResult::affected(0, 0),
-                };
-                return Ok(result.measured(&staged.quota, reader));
+                return self.set_sql(at, n, &staged.quota, reader);
             }
         };
         result.map(|result| match plan.effect() {
@@ -467,6 +438,44 @@ impl Open {
         }
     }
 
+    pub(crate) fn set_sql(
+        &self,
+        at: Setting,
+        n: Declared,
+        quota: &Quota,
+        reader: &query::Reader,
+    ) -> Result<QueryResult> {
+        let mut held = if at == DiskLimit {
+            // Reserve the returned row's maximum possible size before committing.
+            let worst = query::row_overhead(query::MEMORY_FIELDS.len())
+                + (query::MEMORY_FIELDS.len() as u64) * MAX_U64_DECIMAL_DIGITS
+                + query::MEMORY_FIELDS
+                    .iter()
+                    .map(|f| (size_of::<String>() + f.len()) as u64)
+                    .sum::<u64>();
+            quota.lease(worst, "materialize_answer")?
+        } else {
+            quota.lease(0, "query")?
+        };
+        let result = match self.set_and_delete_old_events(at, n, true)? {
+            // The row of the limit committed, from the folder as it committed.
+            Some(measured) => {
+                let fields = query::MEMORY_FIELDS.map(str::to_owned).to_vec();
+                let row = query::disk_row(crate::settings::disk_ceiling(n).bytes(), measured);
+                let actual = query::row_overhead(row.len())
+                    + row.iter().map(crate::types::heap_bytes).sum::<u64>()
+                    + fields
+                        .iter()
+                        .map(|f| (size_of::<String>() + f.len()) as u64)
+                        .sum::<u64>();
+                held.shrink(held.bytes().saturating_sub(actual));
+                QueryResult::answer(fields, vec![row], held)
+            }
+            None => QueryResult::affected(0, 0),
+        };
+        Ok(result.measured(quota, reader))
+    }
+
     pub(crate) fn settings(&self) -> Result<(View, Ceiling)> {
         let view = self.newest()?.0;
         Ok((view, *locked(&self.disk)))
@@ -482,29 +491,22 @@ impl Open {
         n: Declared,
         answers: bool,
     ) -> Result<Option<DiskMeasurement>> {
-        let held = self.turn()?;
-        // The value is refused before anything commits: the drain below may delete saved events.
-        let memory_limit = {
+        let (held, (memory_limit, raise)) = self.checked_writing_turn(&|| {
             let current = self.newest()?.0;
             crate::settings::check(at, n, &current.settings()?)?;
-            match at == MemoryLimit {
-                true => {
-                    let next = memory_ceiling(n, || current.file_bytes())?;
-                    self.memory_limit_before_commit(next)?;
-                    Some(next)
-                }
-                false => None,
-            }
-        };
-        self.check_sink_cascade_depth(self.deliveries.cause_here())?;
-        // A raise, which may be what gives a full store room, drains a backlog once saved; any
-        // other setting, a lower disk limit too, drains it before it commits.
-        let raise = (at == DiskLimit)
-            .then(|| crate::settings::disk_ceiling(n))
-            .filter(|next| *next > *locked(&self.disk));
-        if raise.is_none() {
-            self.delete_old_events_before_write(&held)?;
-        }
+            let memory_limit = if at == MemoryLimit {
+                let next = memory_ceiling(n, || current.file_bytes())?;
+                self.memory_limit_before_commit(next)?;
+                Some(next)
+            } else {
+                None
+            };
+            self.check_sink_cascade_depth(self.deliveries.cause_here())?;
+            let raise = (at == DiskLimit)
+                .then(|| crate::settings::disk_ceiling(n))
+                .filter(|next| *next > *locked(&self.disk));
+            Ok((raise.is_some(), (memory_limit, raise)))
+        })?;
         let mut staged = held.begin()?;
         staged.1.memory_limit = memory_limit;
         staged.1.changes.put_setting(at as usize, n)?;
@@ -515,13 +517,6 @@ impl Open {
             staged.commit(CommitKind::User)?;
             None
         };
-        if at == StatementStatisticsLimit {
-            self.statements.set_limit(match n {
-                Declared::Value(kept) => kept,
-                Declared::Default => StatementStatisticsLimit.default(),
-                Declared::Unlimited => 0,
-            });
-        }
         self.signal.wake();
         Ok(reply)
     }

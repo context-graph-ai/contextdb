@@ -736,6 +736,7 @@ impl Open {
         let disk_limit = changes
             .changed_setting(DiskLimit as usize)
             .map(crate::settings::disk_ceiling);
+        let statistics_limit = changes.changed_setting(StatementStatisticsLimit as usize);
         let raised = staged.raise.map(|next| Raised::new(&self.store, next));
         let _lowering = staged
             .memory_limit
@@ -753,6 +754,10 @@ impl Open {
         }
         if let Some(next) = disk_limit {
             self.disk_limit_after_commit(next);
+        }
+        if let Some(limit) = statistics_limit {
+            self.statements
+                .set_limit(StatementStatisticsLimit.effective(limit).unwrap_or(0));
         }
         Ok(written)
     }

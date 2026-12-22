@@ -95,12 +95,25 @@ impl Open {
         &self,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<turn::Held<'_>> {
+        self.checked_writing_turn(&|| Ok((false, check()?)))
+            .map(|(held, ())| held)
+    }
+
+    /// Checks the write under each newly acquired turn. A disk-limit raise proceeds
+    /// immediately so its commit can use the additional room.
+    pub(super) fn checked_writing_turn<T>(
+        &self,
+        check: &dyn Fn() -> Result<(bool, T)>,
+    ) -> Result<(turn::Held<'_>, T)> {
         let mut waited = false;
         loop {
             let held = self.turn()?;
-            check()?;
+            let (immediate, checked) = check()?;
+            if immediate {
+                return Ok((held, checked));
+            }
             let Some(usage) = self.delete_old_events_before_write(&held)? else {
-                return Ok(held);
+                return Ok((held, checked));
             };
             if self.maintenance != Maintenance::Engine || self.deliveries.in_sink_call() {
                 return Err(self.no_room_now(usage)?);
