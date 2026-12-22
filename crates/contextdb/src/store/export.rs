@@ -158,7 +158,8 @@ impl View {
         Ok(())
     }
 
-    /// Preserves physical framing while using the existing staging methods and writer.
+    /// Preserves physical framing through the ordinary writer. An export batch is always
+    /// discarded as a whole, so each copied entry needs just one key and no undo record.
     pub(super) fn copy_to(
         &self,
         dest: &super::Store,
@@ -168,45 +169,49 @@ impl View {
         let m = &*self.tables;
         let mut changes = ChangeSet::new(dest.view()?, quota)?;
         let mut records = 0;
-        let mut key = Key(Vec::new());
         let mut stage = |kind, k: &[u8], v: &[u8]| -> Result<()> {
             if changes.reserved.bytes() >= super::PART_BYTES {
                 let batch = std::mem::replace(&mut changes, ChangeSet::new(dest.view()?, quota)?);
                 dest.commit(batch)?;
                 changes.rebase(dest.view()?);
             }
-            let held = quota.lease((128 + 2 * k.len() + v.len()) as u64, "export")?;
+            let bytes = (k.len() + v.len()) as u64;
             match kind {
                 Index => {
-                    let id = IndexId(u32::from_be_bytes(
+                    let id = u32::from_be_bytes(
                         *k.first_chunk()
                             .ok_or_else(|| m.damaged("an invalid index key"))?,
-                    ));
+                    );
                     let joined = &k[4..];
-                    let (length, cut) = self.told(entry_of(joined, v).ok_or_else(unsound))?;
-                    changes.put_index(
-                        id,
-                        super::Entry {
-                            key: Key(joined[..length].to_vec()),
-                            cut,
-                        },
-                        Key(joined[length..].to_vec()),
-                    )?;
+                    let entry = self.told(entry_of(joined, v).ok_or_else(unsound))?;
+                    changes.write_room(super::STAGED_BYTES + joined.len() as u64)?;
+                    changes
+                        .index
+                        .entry(id)
+                        .or_default()
+                        .insert(Key::from_bytes(joined), Some(entry));
                 }
                 Blocks | Vectors => {
+                    let _scratch = quota.lease(k.len() as u64, "export")?;
+                    let mut key = Key(Vec::with_capacity(k.len()));
                     let record = self.told(keys::vector_of(k, &mut key).ok_or_else(unsound))?;
-                    changes.put_vector(record, v.to_vec())?;
+                    changes.write_room(super::STAGED_BYTES + bytes)?;
+                    changes
+                        .vectors
+                        .insert(Key(keys::vector(record)), Some(v.to_vec()));
                 }
-                Schema => changes.put_schema(
-                    self.told(std::str::from_utf8(k).map_err(|_| unsound()))?,
-                    v.to_vec(),
-                )?,
+                Schema => {
+                    let name = self.told(std::str::from_utf8(k).map_err(|_| unsound()))?;
+                    changes.write_room(super::STAGED_BYTES + bytes)?;
+                    changes.schema.insert(name.to_owned(), Some(v.to_vec()));
+                }
                 Numbers => changes.put_number(
                     u64::from_le_bytes(k.try_into().expect("a number key")),
                     u64::from_le_bytes(v.try_into().expect("a number value")),
                 )?,
                 _ => {
-                    changes.reserved.grow(held.bytes())?;
+                    changes.write_room(bytes)?;
+                    changes.reserved.room(&mut changes.copied, usize::MAX)?;
                     changes.copied.push((kind, k.to_vec(), v.to_vec()));
                 }
             }

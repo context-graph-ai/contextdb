@@ -657,3 +657,6 @@ impl super::super::StorageBackend for Unclosable {
         Err(std::io::Error::other("the disk is full"))
     }
 }
+
+#[path = "exports/tests.rs"]
+mod exports;

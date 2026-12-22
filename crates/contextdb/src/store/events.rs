@@ -378,44 +378,44 @@ fn sliced(value: &[u8]) -> Option<Beside> {
 /// The table of the slices of large values and large event bodies.
 type Slices<'t> = redb::Table<'t, u64, &'static [u8]>;
 
-/// Stores a row event body larger than 1 KiB in slices and replaces the body in the record with
-/// the place of those slices. Returns the bytes freed by shrinking the record's buffer. When the
-/// event is removed or erased, removes the old body's slices instead.
+/// Stores a row event body larger than 1 KiB in slices and returns the header and place to
+/// write in the log. The staged record stays whole until the write succeeds. When the event
+/// is removed or erased, removes the old body's slices instead.
 pub(super) fn write_or_remove_body_slices(
     vectors: &mut redb::Table<&[u8], &[u8]>,
     (beside, free): (&mut Slices<'_>, &mut u64),
     key: &Key,
-    value: Option<&mut Vec<u8>>,
+    value: Option<&[u8]>,
     write: &redb::WriteTransaction,
     unwritten: &mut u64,
-) -> Stored<u64> {
+    reserved: &mut Lease,
+) -> Stored<Option<crate::memory::Owned<Vec<u8>>>> {
     let Some(value) = value.filter(|v| v.first() != Some(&ERASED)) else {
         let old = vectors
             .get(key.0.as_slice())?
             .and_then(|old| sliced(old.value()));
-        return old.map_or(Ok(0), |old| remove_slices(beside, &old, write).map(|()| 0));
+        if let Some(old) = old {
+            remove_slices(beside, &old, write)?;
+        }
+        return Ok(None);
     };
-    // Only a row body past BESIDE_FROM goes to slices. Keep the header in place.
     let Some((form @ (PLAIN | PACKED), Head::Row(..), section)) = split_head(value) else {
-        return Ok(0);
+        return Ok(None);
     };
     if section.len() <= record::BESIDE_FROM {
-        return Ok(0);
+        return Ok(None);
     }
     let at = value.len() - section.len();
+    let mut held = reserved.split(0);
+    held.grow(at as u64 + SLICED_BODY)?;
     let bytes = section.len() as u64;
     let first = *free;
     let place = save_slices(beside, free, section, write).inspect_err(|_| {
         *unwritten = bytes.saturating_sub((*free - first) * SLICE as u64);
     })?;
-    value.truncate(at);
-    value.extend(bytes.to_le_bytes());
-    value.extend(place.to_le_bytes());
-    value[0] = if form == PLAIN { SLICED } else { SLICED_PACKED };
-    // The body is given back before the row encoder needs its buffer.
-    let held = value.capacity();
-    value.shrink_to_fit();
-    Ok((held - value.capacity()) as u64)
+    let mut header = [&value[..at], &bytes.to_le_bytes(), &place.to_le_bytes()].concat();
+    header[0] = if form == PLAIN { SLICED } else { SLICED_PACKED };
+    Ok(Some(crate::memory::Owned::charged(header, held)))
 }
 
 // A routed row: the routes that selected it and how its values are read for its event.

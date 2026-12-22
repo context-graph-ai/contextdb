@@ -421,28 +421,27 @@ pub(super) fn put_derived(write: &redb::WriteTransaction, changes: &mut ChangeSe
         Some(_) => vec![write.open_table(NOTES)?],
         None => Vec::new(),
     };
-    for (key, value) in changes.vectors.iter_mut() {
-        if key.0[0] == EVENT {
+    for (key, value) in &changes.vectors {
+        let header = if key.0[0] == EVENT {
             let slices = (&mut beside, &mut free);
-            let given = super::events::write_or_remove_body_slices(
+            super::events::write_or_remove_body_slices(
                 &mut vectors,
                 slices,
                 key,
-                value.as_mut(),
+                value.as_deref(),
                 write,
                 &mut changes.unwritten,
-            )?;
-            changes.reserved.shrink(given);
-            if changes.data.is_some() {
-                changes.derived -= given;
-            }
-        }
+                &mut changes.reserved,
+            )?
+        } else {
+            None
+        };
         let table = match key.0[0] {
             NOTE => &mut temp[0],
             kind if keys::with_blocks(kind) => &mut blocks,
             _ => &mut vectors,
         };
-        match value {
+        match header.as_deref().or(value.as_ref()) {
             Some(value) => table.insert_discard(key.0.as_slice(), value.as_slice())?,
             None => drop(table.remove(key.0.as_slice())?),
         }
