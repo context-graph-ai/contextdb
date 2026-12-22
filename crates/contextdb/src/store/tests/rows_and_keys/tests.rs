@@ -1,6 +1,102 @@
 use super::*;
 
 #[test]
+fn streamed_row_values_keep_their_bytes_and_first_place_with_one_page_of_scratch() {
+    let page = 16 * SLICE as usize;
+    let aligned = ((1_usize << 20) + 10).next_multiple_of(page);
+    let values = [
+        Value::Text("a".repeat(aligned - 9)),
+        Value::Json(serde_json::json!("x\n".repeat(350_000))),
+        Value::Vector(vec![0.25; (1 << 18) + 1]),
+        Value::Vector(vec![-0.5; 1 << 20]),
+    ];
+    let compact = [Compact {
+        at: 3,
+        scale: 0.5,
+        codes: vec![-1; 1 << 20],
+    }];
+    let mut records = Vec::new();
+    for value in &values[..3] {
+        let mut bytes = Vec::new();
+        record::put_value(&mut bytes, value);
+        records.push(bytes);
+    }
+    let mut reduced = vec![0x88];
+    reduced.extend((1_u64 << 20).to_le_bytes());
+    reduced.extend(0.5_f32.to_le_bytes());
+    reduced.resize(13 + (1 << 20), 255);
+    records.push(reduced);
+
+    // Give compression room of its own so a mistaken attempt to pack a part would succeed.
+    let mut compressor = Quota::new(Ceiling::Unlimited)
+        .unwrap()
+        .lease(0, "compress")
+        .unwrap();
+    let quota = Quota::new(Ceiling::Unlimited).unwrap();
+    let mut cover = quota.peak_lease("encode").unwrap();
+    let room = quota.used() + (17 * values.len() + page) as u64;
+    quota.set_ceiling(Ceiling::Bytes(room - 1)).unwrap();
+    let refused: Result<_> = record::encode_row(&values, &compact, (None, &[]), &mut cover, |_| {
+        panic!("the buffer must fit before the first write")
+    });
+    assert!(matches!(refused, Err(Error::MemoryLimitExceeded { .. })));
+    quota.set_ceiling(Ceiling::Bytes(room)).unwrap();
+    let mut expected = Vec::new();
+    let (mut column, mut offset, mut free) = (0, 0, 23);
+    let row = record::encode_row(&values, &compact, (None, &[]), &mut cover, |mut part| {
+        let record = &records[column];
+        if offset == 0 {
+            expected.push(Cell::Beside(crate::store::Beside {
+                bytes: record.len() as u64,
+                place: free,
+            }));
+        }
+        assert_eq!(part.compress(&mut compressor), 0);
+        assert_eq!(part.remaining(), (record.len() - offset) as u64);
+        let end = (offset + page).min(record.len());
+        assert_eq!(&*part, &record[offset..end]);
+        offset = end;
+        if offset == record.len() {
+            offset = 0;
+            column += 1;
+        }
+        let place = free;
+        free += (part.len() as u64).div_ceil(SLICE);
+        Ok::<_, Error>(place)
+    })
+    .unwrap();
+    assert_eq!(column, values.len());
+    assert_eq!(record::decode_row(&row, values.len()).unwrap(), expected);
+}
+
+#[test]
+fn a_streamed_row_refusal_counts_the_tail_after_the_failed_chunk() {
+    use crate::store::{disk::NEXT_PLACE, failure::Failed, write};
+    let (store, quota) = opened(&fresh_folder("streamed-row-shortfall"));
+    let mut changes = ChangeSet::new(store.view().unwrap(), &quota).unwrap();
+    store.through(&mut changes);
+    let (table, key) = the_row();
+    let value = Value::Json(serde_json::json!("x\n".repeat(350_000)));
+    let bytes = record::value_len(&value) as u64;
+    let cells = vec![Cell::Here(Value::Int64(1)), Cell::Here(value)];
+    changes
+        .put_row(table, key, cells, vec![], true, true)
+        .unwrap();
+    let txn = changes.writing().unwrap();
+    // The first page of slices fits. The second runs out of place numbers.
+    txn.open_table(NUMBERS)
+        .unwrap()
+        .insert_discard(NEXT_PLACE, u64::MAX - 16)
+        .unwrap();
+    assert!(matches!(
+        write::put(&txn, &mut changes),
+        Err(Failed::Storage(redb::Error::Corrupted(_)))
+    ));
+    assert_eq!(changes.unwritten, bytes - 16 * SLICE);
+    txn.abort().unwrap();
+}
+
+#[test]
 fn reading_a_standalone_value_keeps_only_its_heap() {
     let quota = Quota::new(Ceiling::Unlimited).unwrap();
     let mut held = quota.lease(17, "read value").unwrap();

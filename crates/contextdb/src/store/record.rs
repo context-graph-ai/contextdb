@@ -22,6 +22,7 @@ use std::io::Write;
 
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 
+use super::disk::SLICE;
 use super::failure::{Stored, unsound};
 use super::{Beside, Cell, Compact, Row};
 use crate::memory::{Lease, PeakLease};
@@ -63,38 +64,128 @@ const PACKED: u8 = 0xFF;
 /// The tag, the count and the scale in front of the codes of such a vector.
 const REDUCED_FRONT: u64 = 13;
 
-/// Writes a row. The record of each large value is handed to `beside`, which may put the
-/// record's other form in its place, keeps it, and answers with its place. The row's cell
-/// holds the length of what was kept. A cell that `compact` names is written as its scale and
-/// codes.
+/// A record too long to compress goes out a page of slices at a time. Only its last
+/// slice may be short, just as if the entire record had been handed to the store.
+const CHUNK: usize = 16 * SLICE;
+
+/// A whole record, or a part of a plain record and how many bytes remain from its start.
+pub(super) enum Large<'a> {
+    Whole(&'a mut Vec<u8>),
+    Part(&'a [u8], usize),
+}
+
+impl std::ops::Deref for Large<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Whole(bytes) => bytes,
+            Self::Part(bytes, _) => bytes,
+        }
+    }
+}
+
+impl Large<'_> {
+    /// Bytes yet to write, including this part.
+    pub(super) fn remaining(&self) -> u64 {
+        match self {
+            Self::Whole(record) => record.len() as u64,
+            Self::Part(_, remaining) => *remaining as u64,
+        }
+    }
+
+    /// Puts the compressed form of a whole text or JSON record in its place when that
+    /// saves an eighth of its bytes. A part, even the last, is always written plain.
+    pub(super) fn compress(&mut self, lease: &mut Lease) -> u64 {
+        let Self::Whole(record) = self else {
+            return 0;
+        };
+        if matches!(record[0], VECTOR | REDUCED) {
+            return 0;
+        }
+        let mut front = *record
+            .first_chunk::<FRONT>()
+            .expect("a large value has a front");
+        front[0] |= COMPRESSED;
+        squeeze(record, FRONT, &front, lease)
+    }
+}
+
+/// The value codec writes to an infallible buffer. Keep the first failure and discard
+/// later bytes so the codec can finish without another call into the store.
+struct Chunks<'a, F, E> {
+    buffer: &'a mut Vec<u8>,
+    beside: &'a mut F,
+    remaining: usize,
+    first: Result<Option<u64>, E>,
+}
+
+impl<F: FnMut(Large<'_>) -> Result<u64, E>, E> Write for Chunks<'_, F, E> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Ok(first) = self.first else {
+            return Ok(bytes.len());
+        };
+        let count = bytes.len().min(CHUNK - self.buffer.len());
+        self.buffer.extend_from_slice(&bytes[..count]);
+        if count > 0 && self.buffer.len() == self.remaining.min(CHUNK) {
+            self.first = (self.beside)(Large::Part(self.buffer, self.remaining))
+                .map(|place| first.or(Some(place)));
+            self.remaining = self.remaining.saturating_sub(self.buffer.len());
+            self.buffer.clear();
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn put_cell(out: &mut impl Write, value: &Value, compact: Option<&Compact>) {
+    match compact {
+        Some(cell) => {
+            put(out, REDUCED, &(cell.codes.len() as u64).to_le_bytes());
+            out.write_all(&cell.scale.to_le_bytes()).unwrap();
+            for code in &cell.codes {
+                out.write_all(&[code.cast_unsigned()]).unwrap();
+            }
+        }
+        None => put_value(out, value),
+    }
+}
+
+/// Writes a row. Each large value is handed to `beside` in one or more pieces. The row's
+/// cell holds the length of what was kept and its first place. A cell that `compact` names
+/// is written as its scale and codes.
 pub(super) fn encode_row<E: From<types::Error>>(
     values: &[Value],
     compact: &[Compact],
     (written, left): (Option<u32>, &[(usize, Beside)]),
     cover: &mut PeakLease,
-    mut beside: impl FnMut(&mut Vec<u8>) -> Result<u64, E>,
+    mut beside: impl FnMut(Large<'_>) -> Result<u64, E>,
 ) -> Result<Vec<u8>, E> {
-    let width = |at, value: &Value| {
-        compact.iter().find(|c| c.at == at).map_or_else(
-            || {
-                let mut n = Length(0);
-                put_value(&mut n, value);
-                n.0
-            },
-            |c| REDUCED_FRONT as usize + c.codes.len(),
-        )
+    let width = |cell: Option<&Compact>, value: &Value| match (cell, value) {
+        (Some(c), _) => REDUCED_FRONT as usize + c.codes.len(),
+        (None, Value::Json(json)) => FRONT + json_len(json),
+        (None, _) => value_len(value),
     };
-    let (size, largest) = values.iter().enumerate().fold(
-        (5 * usize::from(written.is_some()), 0),
-        |(size, largest), (at, value)| {
-            let len = width(at, value);
-            let kept = left.iter().any(|(slot, _)| *slot == at);
-            (
-                size + if kept || len > BESIDE_FROM { 17 } else { len },
-                largest.max(if kept { 0 } else { len }),
-            )
-        },
-    );
+    let mut size = 5 * usize::from(written.is_some());
+    let mut largest = 0;
+    let mut streaming = false;
+    for (at, value) in values.iter().enumerate() {
+        if left.iter().any(|(slot, _)| *slot == at) {
+            size += 17;
+            continue;
+        }
+        let len = width(compact.iter().find(|c| c.at == at), value);
+        size += if len > BESIDE_FROM { 17 } else { len };
+        if len > COMPRESS_TO + FRONT {
+            streaming = true;
+            largest = largest.max(CHUNK);
+        } else {
+            largest = largest.max(len);
+        }
+    }
     cover.cover((size + largest) as u64)?;
     let mut row = Vec::with_capacity(size);
     if let Some(written) = written {
@@ -112,35 +203,29 @@ pub(super) fn encode_row<E: From<types::Error>>(
             continue;
         }
         record.clear();
-        match compact.iter().find(|cell| cell.at == at) {
-            Some(cell) => {
-                let count = cell.codes.len() as u64;
-                put(&mut record, REDUCED, &count.to_le_bytes());
-                record.extend(cell.scale.to_le_bytes());
-                record.extend(cell.codes.iter().map(|code| code.cast_unsigned()));
-            }
-            None => put_value(&mut record, value),
-        }
-        if record.len() > BESIDE_FROM {
-            let place = beside(&mut record)?;
-            row.push(BESIDE);
-            row.extend((record.len() as u64).to_le_bytes());
-            row.extend(place.to_le_bytes());
+        let cell = compact.iter().find(|cell| cell.at == at);
+        let len = if streaming { width(cell, value) } else { 0 };
+        let (place, bytes) = if len > COMPRESS_TO + FRONT {
+            let mut chunks = Chunks {
+                buffer: &mut record,
+                beside: &mut beside,
+                remaining: len,
+                first: Ok(None),
+            };
+            put_cell(&mut chunks, value, cell);
+            (chunks.first?.expect("a large value has a first slice"), len)
         } else {
-            row.extend(&record);
-        }
+            put_cell(&mut record, value, cell);
+            if record.len() <= BESIDE_FROM {
+                row.extend(&record);
+                continue;
+            }
+            (beside(Large::Whole(&mut record))?, record.len())
+        };
+        put(&mut row, BESIDE, &(bytes as u64).to_le_bytes());
+        row.extend(place.to_le_bytes());
     }
     Ok(row)
-}
-
-/// Puts the compressed form of a large value's plain record in its place, when the value is
-/// one that is compressed and that saves an eighth of its bytes.
-pub(super) fn compress(record: &mut Vec<u8>, lease: &mut Lease) -> u64 {
-    if matches!(record[0], VECTOR | REDUCED) {
-        return 0;
-    }
-    let front = [&[record[0] | COMPRESSED][..], &record[1..FRONT]].concat();
-    squeeze(record, FRONT, &front, lease)
 }
 
 /// Puts a row's record of 256 bytes or more in its stored form, when that saves an eighth.
@@ -215,6 +300,12 @@ impl Write for Length {
     }
 }
 
+fn json_len(json: &serde_json::Value) -> usize {
+    let mut len = Length(0);
+    serde_json::to_writer(&mut len, json).expect("a JSON value writes as text");
+    len.0
+}
+
 pub(crate) fn put_value(out: &mut impl Write, value: &Value) {
     match value {
         Value::Null => out.write_all(&[NULL]).unwrap(),
@@ -225,9 +316,7 @@ pub(crate) fn put_value(out: &mut impl Write, value: &Value) {
         Value::Uuid(id) => put(out, UUID, id.as_bytes()),
         Value::Timestamp(millis) => put(out, TIMESTAMP, &millis.to_le_bytes()),
         Value::Json(json) => {
-            let mut len = Length(0);
-            serde_json::to_writer(&mut len, json).expect("a JSON value writes as text");
-            put(out, JSON, &(len.0 as u64).to_le_bytes());
+            put(out, JSON, &(json_len(json) as u64).to_le_bytes());
             serde_json::to_writer(out, json).expect("a JSON value writes as text");
         }
         Value::Vector(numbers) => {

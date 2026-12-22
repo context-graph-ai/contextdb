@@ -18,7 +18,8 @@ use crate::types::{Error, Result};
 
 const NEXT_TABLE: u64 = 6 << 32;
 
-/// Reserves slice places by advancing `free`. A failed insertion moves it back to that slice.
+/// Check the whole range first. On either an insertion or checkpoint failure, `free`
+/// still points at the first slice not written.
 pub(super) fn save_slices(
     beside: &mut redb::Table<'_, u64, &'static [u8]>,
     free: &mut u64,
@@ -26,13 +27,12 @@ pub(super) fn save_slices(
     write: &redb::WriteTransaction,
 ) -> Stored<u64> {
     let first = *free;
-    *free = first
+    let end = first
         .checked_add(bytes.len().div_ceil(SLICE) as u64)
         .ok_or_else(unsound)?;
-    for (place, slice) in (first..*free).zip(bytes.chunks(SLICE)) {
-        beside.insert_discard(place, slice).inspect_err(|_| {
-            *free = place;
-        })?;
+    for (place, slice) in (first..end).zip(bytes.chunks(SLICE)) {
+        beside.insert_discard(place, slice)?;
+        *free = place + 1;
         checkpoint(write)?;
     }
     Ok(first)
@@ -315,13 +315,14 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                             &row.compact,
                             (row.written, &row.left),
                             &mut cover,
-                            |large| -> Stored<u64> {
+                            |mut large| -> Stored<u64> {
                                 // The compressor's buffer is counted until the value is written.
-                                let room = record::compress(large, &mut changes.reserved);
+                                let room = large.compress(&mut changes.reserved);
                                 let first = free;
-                                let saved = save_slices(&mut beside, &mut free, large, write);
+                                let saved = save_slices(&mut beside, &mut free, &large, write);
                                 if saved.is_err() {
-                                    changes.unwritten = (large.len() as u64)
+                                    changes.unwritten = large
+                                        .remaining()
                                         .saturating_sub((free - first) * SLICE as u64);
                                 }
                                 changes.reserved.shrink(room);
