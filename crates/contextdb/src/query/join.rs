@@ -6,10 +6,12 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 
-use super::expression::{EvalContext, Scope, compare, eval, holds, mark, reads};
+use super::SubqueryResult;
+use super::expression::{EvalContext, Scope, compare, contains_raise, eval, holds, mark, reads};
 use super::held::Keyed as Kept;
 use super::plan::{self, Cut, Each, Given, Rows, Source};
 use super::row_overhead;
+use super::sets::List;
 use super::sort::{Key, infallible_predicate, meet_on_disk};
 use super::subquery::Named;
 use super::table::{self, as_key};
@@ -118,12 +120,24 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
     let mut filters: Vec<Option<Expr>> = relations.iter().map(|_| None).collect();
     let (mut parts, mut rest) = (Vec::new(), false);
     let mut filtered = vec![false; scope.columns().count()];
+    let wanted = wanted(select, &scope);
     if let Some(filter) = &select.filter {
+        super::bind::bind(filter, &scope, (&given.ctx).into())?;
         joined(filter, BinOp::And, &mut parts);
+        let stored = relations.iter().all(|r| matches!(r.of, Of::Table(_)));
+        let safe = |part: &&Expr| {
+            infallible_predicate(part, &scope, &given.ctx)
+                || stored && infallible_membership(part, &scope, &given.ctx)
+        };
+        if contains_raise(filter) || !parts.iter().all(safe) {
+            // A fallible WHERE runs in its written order and only on joined rows.
+            parts.clear();
+            rest = true;
+        }
     }
     for part in parts {
         let mut read = vec![false; scope.columns().count()];
-        reads(part, &scope, &given.ctx, &mut read)?;
+        mark(part, &scope, &mut read);
         // The relation that holds every column the part reads, or the first that can take a part
         // that reads none. Its table source applies the part unless it is the right side of a
         // LEFT JOIN, whose unmatched rows WHERE sees as NULL.
@@ -156,11 +170,32 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
     }
     Ok(Some(Held {
         seeing,
-        read: (filtered, wanted(select, &scope)),
+        read: (filtered, wanted),
         relations,
         filters,
         rest,
     }))
+}
+
+/// A stored column compared with prepared in-memory values needs no evaluation or I/O
+/// beyond reading the column. The comparison can fail only for a JSON and TEXT pair.
+fn infallible_membership(part: &Expr, scope: &Scope, ctx: &EvalContext) -> bool {
+    let Expr::InSubquery { expr, query, .. } = part else {
+        return false;
+    };
+    let Expr::Column(column) = &**expr else {
+        return false;
+    };
+    let (Ok((_, kind)), Some(SubqueryResult::Values(List::Memory(values)))) =
+        (scope.one(column), ctx.peek_subquery(query))
+    else {
+        return false;
+    };
+    match kind {
+        ColumnType::Json => values.iter().all(|value| !matches!(value, Value::Text(_))),
+        ColumnType::Text => values.iter().all(|value| !matches!(value, Value::Json(_))),
+        _ => true,
+    }
 }
 
 /// The columns of `scope` a SELECT reads of its rows above their sources: every one for `*`,
@@ -517,6 +552,10 @@ pub(super) fn firsts<'c>(
     bound: &Expr,
     given: &Given<'c>,
 ) -> Result<Option<Firsts<'c>>> {
+    let inner = select.filter.as_ref();
+    if contains_raise(bound) || inner.is_some_and(contains_raise) {
+        return Ok(None);
+    }
     let [FromItem::Table { name, alias }] = select.from.as_slice() else {
         return Ok(None);
     };
@@ -597,7 +636,6 @@ pub(super) fn firsts<'c>(
         }
     }
     // Use the general window path beyond 64 copies or for a filter with a SELECT.
-    let inner = select.filter.as_ref();
     let selects = |e: &Expr| matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. });
     if asked.len() > 64 || inner.is_some_and(|inner| holds(inner, selects)) {
         return Ok(None);

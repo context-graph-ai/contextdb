@@ -45,6 +45,8 @@ pub(super) struct Path {
     /// True when the statement names one row whole, by its key or by every column of a UNIQUE
     /// rule: a row hidden from the reader that the whole filter passes is refused by its rule.
     pub(super) one: bool,
+    /// The named row when `reach` must still visit every visible row.
+    hidden: Option<Reach>,
     /// True when the rows arrive in the order asked for, so that they need no sort.
     pub(super) in_order: bool,
     /// True when the walk starts from the far end of its reach.
@@ -62,6 +64,12 @@ pub(super) struct Path {
     pub(super) checks: Option<Vec<usize>>,
     /// The whole order asked, columns the filter fixes included, when the path gives it.
     pub(super) asked: Vec<(usize, SortDirection)>,
+}
+
+enum Check {
+    Visible,
+    Named,
+    Hidden,
 }
 
 impl Path {
@@ -415,12 +423,24 @@ impl<'a> Source<'a> {
         order: &[SortKey],
         assigned: &[usize],
     ) -> Result<Path> {
-        let (path, tried, ..) = self.scored(self.facts()?, None, given, order, assigned)?;
+        let reading = self.facts()?;
+        let (mut path, tried, ..) = self.scored(reading, None, given, order, assigned)?;
+        // Score only the shared equalities for the hidden-row check. The visible
+        // walk keeps its own reach, order and checks.
+        if self.visible.is_some()
+            && let Some(named) = &reading.named
+        {
+            let (named, ..) = self.scored(named, None, &[], &[], assigned)?;
+            if named.one {
+                path.one = true;
+                path.hidden = Some(named.reach);
+            }
+        }
         // The statement's record names an index EXPLAIN lists as considered whose first column a
         // kept part reads, with that part's reason, else one that gives the order not given.
         if let Some((_, Some(work))) = self.examined {
             let used = tried.first().is_some_and(walked);
-            let (reading, other) = (self.facts()?, tried.iter().skip(usize::from(used)));
+            let other = tried.iter().skip(usize::from(used));
             let mut lost = other.clone().filter(|other| other.1 == 0);
             let lost = lost.find_map(|other| {
                 let why = self.lost(reading, other.0.columns[0].0);
@@ -608,6 +628,7 @@ impl<'a> Source<'a> {
             Path {
                 reach: Reach::Rows(vec![(Bound::Unbounded, Bound::Unbounded)]),
                 one: false,
+                hidden: None,
                 in_order: asked.as_ref().is_some_and(Vec::is_empty),
                 back: false,
                 tied: 0,
@@ -745,6 +766,7 @@ impl<'a> Source<'a> {
             let path = Path {
                 reach,
                 one,
+                hidden: None,
                 in_order,
                 back,
                 tied,
@@ -905,6 +927,41 @@ impl<'a> Source<'a> {
         self.cells(path, (None, &|| 0), lease, &mut each).map(drop)
     }
 
+    /// A vector search checks its named row separately. Do not evaluate the predicate
+    /// on a visible row ahead of the search.
+    pub(super) fn check_hidden(&self, lease: &mut Lease) -> Result<()> {
+        let path = self.choose(&[], &[])?;
+        if path.one {
+            let reach = path.hidden.as_ref().unwrap_or(&path.reach);
+            self.named_rows(reach, |key| {
+                let mut cover = self.cover.borrow_mut();
+                if let Some(row) = self.read.row(self.table.id, key, &mut cover)? {
+                    self.pass(row, Check::Hidden, None, lease).map(drop)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The key named by a primary or UNIQUE equality. Cut entries may name more
+    /// than one candidate, each of which still needs the original predicate.
+    fn named_rows(&self, reach: &Reach, mut each: impl FnMut(&Key) -> Result<()>) -> Result<()> {
+        match reach {
+            Reach::Keys(keys) => keys.iter().try_for_each(each),
+            Reach::Index(at, ranges) => {
+                let index = self.table.index_ids[*at];
+                for (from, to) in ranges {
+                    for entry in self.read.index(index, from.as_ref(), to.as_ref(), false)? {
+                        each(&entry?.1)?;
+                    }
+                }
+                Ok(())
+            }
+            Reach::Rows(_) => Ok(()),
+        }
+    }
+
     /// A full walk, or a walk resumed through `place`: a charged row key or joined index pair.
     /// A stop replaces that place; exhaustion clears it. Each row includes its untaken cells in
     /// column order. Answers, when a stop with a place falls inside a run of an index, the rows
@@ -922,6 +979,23 @@ impl<'a> Source<'a> {
         let previous = place.as_deref_mut().and_then(Option::take);
         let after = previous.as_ref().map(|(key, _)| key);
         let table = self.table.id;
+        let mut keys = Vec::new();
+        let mut held = lease.split(0);
+        if let Some(reach) = path.hidden.as_ref().filter(|_| path.one) {
+            self.named_rows(reach, |key| {
+                held.room(&mut keys, usize::MAX)?;
+                held.grow(key.as_bytes().len() as u64)?;
+                keys.push(key.clone());
+                Ok(())
+            })?;
+        }
+        let check = |key: &Key| {
+            if path.one && (path.hidden.is_none() || keys.contains(key)) {
+                Check::Named
+            } else {
+                Check::Visible
+            }
+        };
         let mut cover = self.cover.borrow_mut();
         match &path.reach {
             Reach::Keys(keys) => {
@@ -933,7 +1007,7 @@ impl<'a> Source<'a> {
                         continue;
                     };
                     if let Some((values, cells, bytes)) =
-                        self.pass(row, path.one, path.checks.as_deref(), lease)?
+                        self.pass(row, check(key), path.checks.as_deref(), lease)?
                         && !each((key.clone(), values, cells, bytes), lease)?
                     {
                         if let Some(place) = place {
@@ -954,7 +1028,7 @@ impl<'a> Source<'a> {
                         let (key, row) = item?;
                         after = Some(key.clone());
                         if let Some((values, cells, bytes)) =
-                            self.pass(row, path.one, path.checks.as_deref(), lease)?
+                            self.pass(row, check(&key), path.checks.as_deref(), lease)?
                             && !each((key, values, cells, bytes), lease)?
                         {
                             if let Some(place) = place {
@@ -1017,7 +1091,7 @@ impl<'a> Source<'a> {
                                 return Err(self.read.damaged("an index entry names no row"));
                             };
                             let Some((values, cells, bytes)) =
-                                self.pass(row, path.one, path.checks.as_deref(), lease)?
+                                self.pass(row, check(&key), path.checks.as_deref(), lease)?
                             else {
                                 continue;
                             };
@@ -1063,7 +1137,7 @@ impl<'a> Source<'a> {
         let Some(row) = self.read.row(self.table.id, key, &mut cover)? else {
             return Ok(None);
         };
-        let passed = self.pass(row, false, None, lease)?;
+        let passed = self.pass(row, Check::Visible, None, lease)?;
         Ok(passed.map(|(values, _, bytes)| (values, bytes)))
     }
 
@@ -1072,13 +1146,13 @@ impl<'a> Source<'a> {
     /// that does not pass holds none. A column the statement does not read is left as NULL.
     ///
     /// The reader's filter is asked first, and nothing else of a row it hides is looked at but
-    /// with `refuse`: the statement's filter is asked of it too, and a hidden row that passes is
+    /// for a named row: the statement's filter is asked of it too, and a hidden row that passes is
     /// the refusal of the rule that hid it. The statement's filter is asked part by part, those
     /// of `checks` or else every one, as AND asks them: the first FALSE ends it.
     fn pass(
         &self,
         row: Row,
-        refuse: bool,
+        check: Check,
         checks: Option<&[usize]>,
         lease: &mut Lease,
     ) -> Result<Option<Passed>> {
@@ -1094,7 +1168,11 @@ impl<'a> Source<'a> {
             self.take(&mut cells, &mut values, &self.seen, lease)?;
             hidden = visible.borrow_mut().hidden(&values, self.read)?;
         }
-        let mut passes = hidden.is_none() || refuse;
+        let mut passes = match check {
+            Check::Visible => hidden.is_none(),
+            Check::Named => true,
+            Check::Hidden => hidden.is_some(),
+        };
         if passes {
             if let (None, Some((examined, work))) = (&hidden, self.examined) {
                 super::admit(examined, 1, work)?;
@@ -1105,7 +1183,9 @@ impl<'a> Source<'a> {
             {
                 // A hidden row whose conditions cannot be worked out is not selected.
                 let value = eval(part.expr, &self.scope, &values, self.ctx);
-                if hidden.is_some() && matches!(value, Err(Error::PlanError(_))) {
+                if hidden.is_some()
+                    && matches!(value, Err(Error::PlanError(_) | Error::Raised { .. }))
+                {
                     passes = false;
                     break;
                 }

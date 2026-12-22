@@ -127,6 +127,12 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         "SELECT payload FROM ledger WHERE (a, b) = (1, 2)",
         "SELECT payload FROM ledger WHERE id = 2 OR id = 2",
         "SELECT payload FROM ledger WHERE id = 2 AND (payload = 'a' OR slug = 'shut-two')",
+        // RAISE keeps the filter whole for evaluation, including when it names a hidden row.
+        "SELECT payload FROM ledger WHERE id = 2 AND COALESCE(TRUE, RAISE('unused'))",
+        "SELECT payload FROM ledger WHERE COALESCE(TRUE, RAISE('unused')) AND slug = 'shut-two'",
+        "SELECT payload FROM ledger WHERE (a, b) = (1, 2) AND COALESCE(TRUE, RAISE('unused'))",
+        "SELECT payload FROM ledger WHERE (id = 2 AND payload = 'a' OR id = 2 AND slug = 'shut-two') AND COALESCE(TRUE, RAISE('unused'))",
+        "SELECT payload FROM ledger WHERE id = 2 AND (payload = 'secret-two' OR RAISE('unused'))",
         // Named beside a list of keys, or by a UNIQUE rule an index of more columns also
         // serves, the rest of the filter true for it.
         "SELECT payload FROM ledger WHERE slug = 'shut-two' AND id IN (2, 3)",
@@ -154,6 +160,8 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
     ];
     for (sql, values) in &bound {
         refused_with(&handle, sql, values, rule, "ledger");
+        let guarded = format!("{sql} AND COALESCE(TRUE, RAISE('unused'))");
+        refused_with(&handle, &guarded, values, rule, "ledger");
     }
 
     // The same shapes over a row within reach answer with it, and over no row with nothing.
@@ -178,6 +186,12 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
         // there; a row in reach keeps the error.
         "SELECT payload FROM ledger WHERE id = 2 AND (payload = 'a' OR slug = 'b')",
         "SELECT payload FROM ledger WHERE id = 2 AND 1 / (b - 2) = 0",
+        "SELECT payload FROM ledger WHERE id = 2 AND RAISE('hidden')",
+        "SELECT payload FROM ledger WHERE id = 2 AND (payload = 'a' OR RAISE('hidden'))",
+        "SELECT payload FROM ledger WHERE id = 2 AND COALESCE(FALSE, RAISE('unused'))",
+        "SELECT payload FROM ledger WHERE id IN (2) AND COALESCE(TRUE, RAISE('unused'))",
+        "SELECT payload FROM ledger WHERE (id = 2 OR id = 4) AND COALESCE(TRUE, RAISE('unused'))",
+        "SELECT payload FROM ledger WHERE a = 1 AND b IN (2) AND COALESCE(TRUE, RAISE('unused'))",
         "SELECT payload FROM ledger WHERE slug = 'shut-two' AND payload = 'seen-one'",
         "SELECT payload FROM ledger WHERE id = 2 AND slug = 'open-one'",
         "SELECT payload FROM ledger WHERE id = 1 AND slug = 'shut-two'",
@@ -191,6 +205,18 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
     let found = handle.execute(sql, &params! {});
     let by_zero = matches!(&found, Err(Error::PlanError(said)) if said == "division by zero");
     assert!(by_zero, "{gate:?}: {sql}: {found:?}");
+    // The visible row at id 1 must still reach RAISE before the later key can exclude it.
+    for sql in [
+        "SELECT payload FROM ledger WHERE RAISE('first') AND id = 2",
+        "SELECT payload FROM ledger WHERE (id = 2 OR RAISE('first')) AND id = 2",
+        "SELECT payload FROM ledger WHERE RAISE('first') AND slug = 'open-three'",
+    ] {
+        let found = handle.execute(sql, &params! {});
+        assert!(
+            matches!(&found, Err(Error::Raised { message }) if message.as_ref() == "first"),
+            "{gate:?}: {sql}: {found:?}"
+        );
+    }
 
     // Every other shape is a list, a key in a list and a key in a range among them.
     let lists: [(&str, &[i64]); 13] = [
@@ -243,6 +269,8 @@ fn a_hidden_row_named_whole_is_refused_and_a_list_read_leaves_it_out(gate: Gate)
     let by = |n| format!("SELECT payload FROM ledger WHERE slug = '{}'", long(n));
     assert_eq!(texts(&handle, &by(1)), ["seen-one"], "{gate:?}");
     refused(&handle, &by(2), rule, "ledger");
+    let guarded = format!("{} AND COALESCE(TRUE, RAISE('unused'))", by(2));
+    refused(&handle, &guarded, rule, "ledger");
     assert!(texts(&handle, &by(3)).is_empty(), "{gate:?}");
 }
 
@@ -275,6 +303,7 @@ fn an_update_or_a_delete_changes_no_row_the_handle_may_not_see() {
         // is changed, and the statement is not refused.
         for sql in [
             "UPDATE ledger SET payload = 'changed' WHERE id = 2",
+            "UPDATE ledger SET payload = 'changed' WHERE id = 2 AND COALESCE(TRUE, RAISE('unused'))",
             "UPDATE ledger SET payload = 'changed' WHERE slug = 'shut-four'",
             "UPDATE ledger SET payload = 'changed' WHERE a = 1 AND b = 2",
             "UPDATE ledger SET payload = 'changed' WHERE b = 2",

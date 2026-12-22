@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::aggregate::made;
-use super::expression::{EvalContext, Scope as Names, eval, holds, sort_order};
+use super::expression::{EvalContext, Scope as Names, contains_raise, eval, holds, sort_order};
 use super::filter::{self, Columns, Fact, MOST_CASES};
 use super::plan::{self, Each, Given, Source};
 use super::rank::Rank;
@@ -55,6 +55,9 @@ pub(super) fn asked(select: &SelectPlan) -> Option<(&String, &ColumnRef, &Expr)>
 /// without those parts. A value not worked out to a finite number before any row leaves its part
 /// a row condition.
 pub(super) fn bound(select: &SelectPlan, ctx: &EvalContext) -> (Option<(f64, bool)>, Option<Expr>) {
+    if select.filter.as_ref().is_some_and(contains_raise) {
+        return (None, select.filter.clone());
+    }
     let searched = asked(select).filter(|_| select.order_by.len() == 1);
     let distance = |side: &Expr| match (side, searched) {
         (Expr::Distance { left, right }, Some((_, column, near))) => {
@@ -243,10 +246,7 @@ impl Source for Search<'_> {
             let whole = table::Source::new(table, select.filter.as_ref(), ctx, given.read, visible);
             let whole = whole.named(self.qualifier);
             let whole = whole.reading(self.filtered.clone(), &self.filtered);
-            whole.walk(&whole.choose(&[], &[])?, &mut kept, |_, _, bytes, kept| {
-                kept.shrink(bytes);
-                Ok(false)
-            })?;
+            whole.check_hidden(&mut kept)?;
         }
         // Rows tied at the LIMIT's cutoff are held only while a partition is walked through its
         // index: a walk of every row reads them again, streamed, when the lookahead pair ties.

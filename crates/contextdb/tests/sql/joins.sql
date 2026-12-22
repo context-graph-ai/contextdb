@@ -122,3 +122,32 @@ SELECT COUNT(*) FROM ca JOIN cb ON ca.id = cb.id ORDER BY count;
 ----
 count  (read 2, compared 0)
 1
+
+# WHERE runs only on joined rows, with AND tested in the order written.
+SELECT i.id FROM items i INNER JOIN tags t ON FALSE WHERE RAISE('empty join');
+----
+*
+
+SELECT i.id FROM items i INNER JOIN tags t ON FALSE
+WHERE i.id IN (SELECT item_id FROM tags WHERE item_id IN (SELECT RAISE('nested')));
+----
+*
+
+SELECT i.id FROM items i INNER JOIN tags t ON FALSE WHERE i.id / 0 = 1;
+----
+*
+
+SELECT i.id FROM items i JOIN tags t ON i.id = t.item_id
+WHERE t.id = 99 AND RAISE('guarded');
+----
+id  (read 6, compared 0)
+
+SELECT i.id FROM items i JOIN tags t ON i.id = t.item_id
+WHERE RAISE('first') AND t.id = 99;
+----
+error: Raised | first
+
+SELECT i.id FROM items i INNER JOIN tags t ON FALSE
+WHERE RAISE('empty join') AND t.missing = 99;
+----
+error: ColumnNotFound

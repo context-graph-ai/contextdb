@@ -406,3 +406,21 @@ SELECT id FROM points ORDER BY v <=> (SELECT v FROM points WHERE id = 99) LIMIT 
 SELECT id FROM points ORDER BY v <=> (SELECT '[1, 0]') LIMIT 3;
 ----
 error: VectorIndexDimensionMismatch | vector index dimension mismatch on points.v: expected 4, got 2
+
+# The distance comparison guards the raise when it is the first conjunct.
+CREATE TABLE distance_guard (id INTEGER PRIMARY KEY, v VECTOR(2));
+INSERT INTO distance_guard VALUES (1, [0.0, 1.0]);
+SELECT id FROM distance_guard WHERE v <=> [1.0, 0.0] < 0.1 AND RAISE('guarded')
+ORDER BY v <=> [1.0, 0.0] LIMIT 2;
+----
+*
+
+SELECT id FROM distance_guard WHERE v <=> [0.0, 1.0] < 0.1 AND RAISE('near')
+ORDER BY v <=> [0.0, 1.0] LIMIT 2;
+----
+error: Raised | near
+
+SELECT id FROM distance_guard WHERE RAISE('first') AND v <=> [1.0, 0.0] < 0.1
+ORDER BY v <=> [1.0, 0.0] LIMIT 2;
+----
+error: Raised | first

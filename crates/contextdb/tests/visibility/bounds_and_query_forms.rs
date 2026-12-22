@@ -396,3 +396,17 @@ fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it(
         "the reader's own row still serves"
     );
 }
+
+#[test]
+fn a_vector_search_with_a_guarded_raise_preserves_key_visibility() {
+    let db = hidden_far_node();
+    let one = in_contexts(&db, &[1]);
+    let nearest = |id: i64| {
+        format!(
+            "SELECT id FROM vecs WHERE id = {id} AND COALESCE(TRUE, RAISE('unused')) \
+             ORDER BY v <=> [1.0, 1.0] LIMIT 5"
+        )
+    };
+    refused(&one, &nearest(2), Rule::Context, "vecs");
+    assert_eq!(ids(&one, &nearest(1)), [1]);
+}

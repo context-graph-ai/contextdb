@@ -158,3 +158,39 @@ SELECT id FROM sessions WHERE ctx = 'a' AND at > 0 ORDER BY at ASC, id DESC;
 4
 3
 2
+
+# An empty requested partition cannot bypass the first conjunct of a trigger's WHERE.
+CREATE TABLE window_sources (id INTEGER PRIMARY KEY);
+INSERT INTO window_sources VALUES (1);
+CREATE TABLE window_writes (id INTEGER PRIMARY KEY);
+CREATE FUNCTION guard_window AS 'WITH ranked AS (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn FROM window_sources
+)
+SELECT id FROM ranked WHERE RAISE(''window guard'') AND id = 2 AND rn <= 1';
+CREATE TRIGGER window_before_commit AFTER INSERT ON window_writes FOR EACH ROW EXECUTE FUNCTION guard_window();
+
+INSERT INTO window_writes VALUES (1);
+----
+error: TriggerFunctionFailed | trigger window_before_commit ran function guard_window, whose statement was refused, so the write was refused: window guard
+
+CREATE OR REPLACE FUNCTION guard_window AS 'WITH ranked AS (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn FROM window_sources
+)
+SELECT id FROM ranked WHERE RAISE(''window guard'') AND id = 2 AND rn < 2';
+
+INSERT INTO window_writes VALUES (2);
+----
+error: TriggerFunctionFailed | trigger window_before_commit ran function guard_window, whose statement was refused, so the write was refused: window guard
+
+SELECT id FROM window_writes;
+----
+id  (read 0, compared 0)
+
+# The inner filter runs before the outer query chooses a partition too.
+WITH ranked AS (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn
+  FROM window_sources WHERE RAISE('inner guard')
+)
+SELECT id FROM ranked WHERE id = 2 AND rn <= 1;
+----
+error: Raised | inner guard

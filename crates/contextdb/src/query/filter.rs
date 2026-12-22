@@ -5,7 +5,7 @@ use std::cmp::Ordering::{self, Greater, Less};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
 use super::SubqueryResult;
-use super::expression::{EvalContext, Scope, eval, holds, sort_order};
+use super::expression::{EvalContext, Scope, contains_raise, eval, holds, sort_order};
 use super::sets::List;
 use super::table::as_key;
 use crate::schema::{Table, field_key};
@@ -26,6 +26,9 @@ pub(super) struct Reading<'f> {
     pub(super) cases: Vec<Case>,
     /// Each `$name` with no value that an `=` or `IN` compares a column with, and the column.
     pub(super) unbound: Vec<(usize, String)>,
+    /// Equalities shared by every alternative, for a hidden-row check only. They must
+    /// never narrow a walk that needs to evaluate the whole predicate in order.
+    pub(super) named: Option<Box<Reading<'f>>>,
 }
 
 pub(super) struct Part<'f> {
@@ -64,7 +67,7 @@ pub(super) fn read<'f>(
 ) -> Result<Reading<'f>> {
     // A filter that can reach RAISE is worked out whole, in written order, for every row: no
     // part of it may be read early or skipped by an index.
-    if let Some(expr) = filter.filter(|expr| super::expression::contains_raise(expr)) {
+    if let Some(expr) = filter.filter(|expr| contains_raise(expr)) {
         ctx.kept.keep(24)?;
         let kept = Some("function call in predicate");
         let parts = vec![Part {
@@ -72,11 +75,30 @@ pub(super) fn read<'f>(
             columns: Vec::new(),
             kept,
         }];
-        let (cases, unbound) = (vec![Vec::new()], Vec::new());
+        let mut named = None;
+        if columns.table.is_some() {
+            let mut cases = said(expr, columns, ctx, &mut Vec::new(), &mut None)?.into_iter();
+            let mut shared = cases.next().unwrap_or_default();
+            shared.retain(|(_, fact)| matches!(fact, Fact::Among { one: true, .. }));
+            for case in cases {
+                shared.retain(|fact| case.contains(fact));
+            }
+            if !shared.is_empty() {
+                let cases = vec![shared];
+                charge(&cases, ctx)?;
+                named = Some(Box::new(Reading {
+                    parts: Vec::new(),
+                    cases,
+                    unbound: Vec::new(),
+                    named: None,
+                }));
+            }
+        }
         return Ok(Reading {
             parts,
-            cases,
-            unbound,
+            cases: vec![Vec::new()],
+            unbound: Vec::new(),
+            named,
         });
     }
     let (mut top, mut parts) = (Vec::from_iter(filter), Vec::new());
@@ -108,16 +130,21 @@ pub(super) fn read<'f>(
             kept,
         });
     }
-    let held = cases.iter().flatten().map(|(_, fact)| match fact {
-        Fact::Among { values, .. } => values.iter().map(|value| 32 + heap_bytes(value)).sum(),
-        Fact::Within(..) => 80,
-    });
-    ctx.kept.keep(held.sum::<u64>() + 24 * cases.len() as u64)?;
+    charge(&cases, ctx)?;
     Ok(Reading {
         parts: read,
         cases,
         unbound,
+        named: None,
     })
+}
+
+fn charge(cases: &[Case], ctx: &EvalContext) -> Result<()> {
+    let held = cases.iter().flatten().map(|(_, fact)| match fact {
+        Fact::Among { values, .. } => values.iter().map(|value| 32 + heap_bytes(value)).sum(),
+        Fact::Within(..) => 80,
+    });
+    ctx.kept.keep(held.sum::<u64>() + 24 * cases.len() as u64)
 }
 
 /// The cases one expression passes a row in: one empty case, and why in `kept`, when unread.
@@ -390,6 +417,7 @@ fn typed(of: &Expr, columns: &Columns) -> Option<(usize, ColumnType)> {
 fn is_value(expr: &Expr, ctx: &EvalContext) -> bool {
     let selects = |expr: &Expr| matches!(expr, Expr::Subquery(_) | Expr::InSubquery { .. });
     !holds(expr, |expr| matches!(expr, Expr::Column(_)))
+        && !contains_raise(expr)
         && (ctx.said.is_none() || !holds(expr, selects))
 }
 
