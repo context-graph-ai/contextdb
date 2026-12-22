@@ -122,19 +122,32 @@ impl View {
 
     /// Hands `each` the saved events older than `below`, newest first, until `each` answers
     /// false. Each comes with its commit layer, read from its commit's summary. The bytes are
-    /// lent from the page cache; the principal's name is copied once for each commit, charged
-    /// to `lease`.
+    /// lent from the page cache; the principal's name is copied once for each commit.
     pub(crate) fn events_newest_first(
         &self,
         below: Option<EventId>,
         lease: &mut Lease,
         each: &mut dyn FnMut(Saved<'_>) -> Result<bool>,
     ) -> Result<()> {
+        self.walk_events_newest_first(below, lease, || Ok(()), each)
+    }
+
+    /// Walks the saved events newest first, calling `admit` for every traversed record,
+    /// including erased records. The principal's name is held for the duration of the walk.
+    pub(crate) fn walk_events_newest_first(
+        &self,
+        below: Option<EventId>,
+        lease: &mut Lease,
+        mut admit: impl FnMut() -> Result<()>,
+        each: &mut dyn FnMut(Saved<'_>) -> Result<bool>,
+    ) -> Result<()> {
         let bounds = KeyBounds::new(Unbounded, below.map_or(Unbounded, Excluded));
         let range = bounds.range();
+        let mut held = lease.split(0);
         let mut layer = CommitLayer::default();
         for stored in self.told(self.tables.vectors.range(range))?.rev() {
             let (key, value) = self.told(stored)?;
+            admit()?;
             let id = event_id(key.value()).ok_or_else(|| self.damaged("an invalid event key"))?;
             // An erased event is passed over: it keeps its id and nothing to show.
             let record = match self.read_event(value.value())? {
@@ -144,9 +157,9 @@ impl View {
             if layer.id != Some(id.commit()) {
                 match record.commit_layer() {
                     Some((at, principal, cause)) => {
-                        layer.keep(id.commit(), at, principal, cause, lease)?
+                        layer.keep(id.commit(), at, principal, cause, &mut held)?
                     }
-                    None => self.load_commit_layer(id.commit(), &mut layer, lease)?,
+                    None => self.load_commit_layer(id.commit(), &mut layer, &mut held)?,
                 }
             }
             let commit = layer.commit(id.commit());

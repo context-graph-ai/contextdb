@@ -126,11 +126,14 @@ impl Scan {
         let reads_body = prepared.reads_body;
         let mut stopped = false;
         let mut walk = given.quota.lease(0, "SHOW EVENTS")?;
-        view.events_newest_first(*below, &mut walk, &mut |saved| {
-            *below = Some(saved.id);
+        let admit = || {
             if let Some((counter, work)) = given.examined {
                 super::admit(counter, 1, work)?;
             }
+            Ok(())
+        };
+        view.walk_events_newest_first(*below, &mut walk, admit, &mut |saved| {
+            *below = Some(saved.id);
             let mut lease = given.quota.lease(0, "event")?;
             let mut row = head_row(&saved, &mut lease)?;
             let load_body = |row: &mut Vec<Value>, lease: &mut Lease| -> Result<()> {
