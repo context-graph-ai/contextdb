@@ -29,7 +29,7 @@ use crate::schema::{self, Catalog};
 use crate::sql::plan::KeptPlans;
 use crate::sql::{self, Effect, Plan};
 use crate::stage;
-use crate::store::{ChangeSet, Create, Read, Store, View, WrapStorage};
+use crate::store::{ChangeSet, Create, Read, Store, Unnamed, View, WrapStorage};
 use crate::system::{self, Clock, locked};
 pub use crate::types::CommitSource;
 use crate::types::{
@@ -361,6 +361,8 @@ pub(crate) struct Staged {
     /// The transaction's number; zero for one that runs no statement of a host.
     pub(crate) number: TxId,
     pub(crate) source: CommitSource,
+    /// The plug-in already approved these definitions before any saved event was deleted.
+    definitions_approved: bool,
     /// How much of `changes.rows_read` the handle's total work already has.
     pub(crate) counted: u64,
     /// The memory limit a `SET MEMORY_LIMIT` resolved and checked, put in force once committed.
@@ -507,7 +509,7 @@ impl Open {
         path: &Path,
         options: DatabaseOpenOptions,
         verify: query::Verify,
-    ) -> Result<Arc<Open>> {
+    ) -> Result<(Arc<Open>, Unnamed)> {
         // The opening option is the session's ceiling, and the only one. A disk limit given is
         // refused, as `SET DISK_LIMIT` refuses it, before a file is touched or replaced.
         crate::settings::sized(options.memory_limit)?;
@@ -551,13 +553,13 @@ impl Open {
 
     /// The rest of [`Open::start`], on the store it opened.
     fn start_on(
-        (store, unnamed): (Store, crate::store::Unnamed),
+        (store, unnamed): (Store, Unnamed),
         quota: Quota,
         ceiling: Option<u64>,
         path: &Path,
         mut options: DatabaseOpenOptions,
         verify: query::Verify,
-    ) -> Result<Arc<Open>> {
+    ) -> Result<(Arc<Open>, Unnamed)> {
         let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
         let settings = view.settings()?;
@@ -572,7 +574,10 @@ impl Open {
         let definitions = std::mem::take(&mut options.definitions);
         let listed = Self::read_definitions(&definitions, &quota)?;
         let catalog = Arc::new(Catalog::load(&view, &quota)?);
-        let triggers = Triggers::new(&quota, std::mem::take(&mut options.code), &catalog)?;
+        let triggers = Triggers::new(&quota, std::mem::take(&mut options.code))?;
+        if definitions.is_empty() {
+            triggers.check_callbacks(&catalog)?;
+        }
         let live = vector::Totals::load(&view, &catalog)?;
         let past_damage = store.past_damage().then_some(view.commit());
         let newest = Core {
@@ -623,16 +628,23 @@ impl Open {
             newest: Mutex::new(newest),
             store,
         });
+        // On failure, discard the temporary files before giving up writer ownership.
+        let pending = unnamed;
         drop(open.turn()?);
-        if open.rehearse(&listed)? {
+        if !definitions.is_empty() && open.rehearse(&listed)? {
+            // Only a raise can help these definitions fit. It takes the turn immediately.
+            if let Some(limit) = options.disk_limit.map(Declared::from)
+                && crate::settings::disk_ceiling(limit) > disk_started_under
+            {
+                open.set_and_delete_old_events(DiskLimit, limit, false)?;
+            }
             // The maintenance worker is not started yet, so the turn waits for no cycle.
             let turn = open.turn()?.delete_old_events_without_waiting()?;
             open.define(turn, listed)?;
         }
-        unnamed.publish_new_file(&open.store)?;
         if open.store.recovery_state()?.finding.is_some() {
             open.signal.wake();
         }
-        Ok(open)
+        Ok((open, pending))
     }
 }

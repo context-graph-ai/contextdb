@@ -298,7 +298,7 @@ impl Database {
         mut options: DatabaseOpenOptions,
     ) -> Result<Database> {
         let (channel_dir, given) = (options.channel_dir.take(), options.disk_limit);
-        let open = Open::start(path.as_ref(), options, maintenance::verify)?;
+        let (open, pending) = Open::start(path.as_ref(), options, maintenance::verify)?;
         let failed = |e: Error| e.past_damage(open.store.past_damage(), path.as_ref());
         let folder = crate::store::canonical(path.as_ref()).map_err(failed)?;
         let state = Arc::new(maintenance::State::default());
@@ -341,11 +341,10 @@ impl Database {
             None
         };
         let channel_dir = channel_dir.unwrap_or_else(|| folder.clone());
-        open.store.admitted();
         let db = Database::of(Handle {
             writer: Arc::new(Writer {
                 state,
-                open,
+                open: open.clone(),
                 worker,
                 folder,
                 channel_dir,
@@ -357,13 +356,15 @@ impl Database {
             }),
             reader: query::Reader::admin(),
         });
-        // A limit given is saved as `SET` saves it, once the worker is there to answer a commit
-        // that waits for room; one the store already remembers writes nothing.
+        // A raise needed for definitions is already saved. A lower limit can wait for
+        // maintenance now that the worker is running.
         if let Some(limit) = given
             && limit != db.disk_limit()?
         {
             db.set_disk_limit(limit)?;
         }
+        pending.publish_new_file(&open.store).map_err(failed)?;
+        open.store.admitted();
         Ok(db)
     }
 

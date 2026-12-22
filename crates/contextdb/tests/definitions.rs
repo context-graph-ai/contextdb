@@ -5,7 +5,10 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use contextdb::{Create, Database, DatabaseOpenOptions, DatabasePlugin, Error, Value, params};
+use contextdb::{
+    ChangeSet, CommitSource, Create, Database, DatabaseOpenOptions, DatabasePlugin, DiskLimit,
+    Error, Value, params,
+};
 use support::*;
 
 /// Opens `folder` with these definitions, as named files.
@@ -230,6 +233,106 @@ CREATE OR REPLACE TRIGGER note_on_insert AFTER INSERT ON sites FOR EACH ROW EXEC
 }
 
 #[test]
+fn only_the_final_triggers_and_schedules_need_code_at_open() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let path = folder("definitions-replace-code");
+    let mut rust = DatabaseOpenOptions::default();
+    rust.trigger("note_on_insert", |_, _| Ok(()))
+        .schedule("check", |_| Ok(()))
+        .definition("base.sql", WALKTHROUGH_BASE)
+        .definition(
+            "rust.sql",
+            "CREATE TRIGGER note_on_insert ON camera_checks WHEN INSERT;
+             CREATE SCHEDULE timer EVERY 60 SECONDS TX (check);",
+        );
+    let db = open_with(&path, rust).unwrap();
+    let before = db.committed_watermark().unwrap();
+    close(db);
+
+    // Replacing just one still requires the other. An unchanged definition also
+    // checks all remaining registrations. None of these attempts saves anything.
+    let timer = "CREATE SCHEDULE timer EVERY 60 SECONDS;";
+    for (sql, missing) in [
+        (WALKTHROUGH_CAMERA, "check"),
+        (timer, "note_on_insert"),
+        (WALKTHROUGH_BASE, "note_on_insert"),
+    ] {
+        let refused = defined(&path, &[("partial.sql", sql)]).err();
+        assert!(
+            matches!(&refused, Some(Error::CallbackMissing {code, ..}) if code == missing),
+            "{refused:?}"
+        );
+    }
+    let mut admin = DatabaseOpenOptions::default();
+    admin
+        .without_code()
+        .definition("base.sql", WALKTHROUGH_BASE);
+    let db = open_with(&path, admin).unwrap();
+    assert_eq!(db.committed_watermark().unwrap(), before);
+    assert!(matches!(
+        refusal(&db, &camera_insert(1, 4)),
+        Error::CallbackMissing { .. }
+    ));
+    close(db);
+
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = clock_options(Arc::new(At(now.clone())));
+    options
+        .definition("camera.sql", WALKTHROUGH_CAMERA)
+        .definition("timer.sql", timer);
+    let db = open_with(&path, options).unwrap();
+    assert_eq!(listed(&db, "schema.alter"), 2);
+    now.store(160, SeqCst);
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(listed(&db, "schedule.due"), 1);
+    let db = reopen(db, &path);
+    run(&db, &camera_insert(1, 4));
+    assert_eq!(note(&db, 1), text("Check camera connection"));
+}
+
+#[test]
+fn an_overridden_declaration_needs_no_code_or_targets_and_saves_no_event() {
+    let path = folder("definitions-winners");
+    let early = "CREATE TRIGGER note_on_insert ON absent WHEN INSERT;
+                   CREATE SCHEDULE timer EVERY 60 SECONDS TX (missing);
+                   CREATE ROUTE to_audit EVENT absent TO missing;
+                   CREATE SINK audit_log;
+                   CREATE EVENT TYPE tick WHEN SCHEDULE timer;
+                   CREATE ROUTE pulse EVENT tick TO audit_log;";
+    let mut options = DatabaseOpenOptions::default();
+    let heard = Arc::new(Heard::default());
+    options.plugin = Some(heard.clone());
+    options.definition("early.sql", early);
+    for (name, sql) in CAMERA_FILES {
+        options.definition(name, sql);
+    }
+    options.definition("timer.sql", "CREATE SCHEDULE timer EVERY 60 SECONDS;");
+    let db = open_with(&path, options.clone()).unwrap();
+    assert_eq!(
+        heard.0.lock().unwrap().len(),
+        22,
+        "one query and DDL per winner"
+    );
+    let events = shown(&db, "SHOW EVENTS WHERE type = 'schema.create'");
+    assert_eq!(events.len(), 11);
+    assert!(events.iter().all(|row| word(row, "principal") == "host"));
+    assert_eq!(word(&events[1], "subject"), "fill_camera_note");
+    assert_eq!(word(&events[7], "subject"), "note_on_insert");
+    assert_eq!(word(&events[9], "subject"), "pulse");
+    assert_eq!(word(&events[10], "subject"), "tick");
+    assert_eq!(listed(&db, "schema.alter"), 0);
+    assert_eq!(listed(&db, "commit"), 1);
+    run(&db, &camera_insert(1, 4));
+    assert_eq!(note(&db, 1), text("Inspect camera cable"));
+    let before = db.committed_watermark().unwrap();
+    close(db);
+    heard.0.lock().unwrap().clear();
+    let db = open_with(&path, options).unwrap();
+    assert!(heard.0.lock().unwrap().is_empty());
+    assert_eq!(db.committed_watermark().unwrap(), before);
+}
+
+#[test]
 fn an_update_after_an_insert_of_one_key_fires_the_update_trigger() {
     let path = folder("definitions-insert-then-update");
     let fill = "\
@@ -245,6 +348,37 @@ CREATE TRIGGER on_update AFTER UPDATE ON marks FOR EACH ROW EXECUTE FUNCTION saw
         .unwrap();
     tx.commit().unwrap();
     assert_eq!(rows(&db, "SELECT seen FROM marks")[0][0], text("updated"));
+}
+
+/// Refuse the requested commit attempt, counting from one, or none for zero.
+#[derive(Default)]
+struct Approvals {
+    refuse: usize,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl DatabasePlugin for Approvals {
+    fn before_commit(&self, changes: &ChangeSet, source: CommitSource) -> contextdb::Result<()> {
+        assert!(!changes.is_empty());
+        assert_eq!(source, CommitSource::AutoCommit);
+        let mut calls = self.calls.lock().unwrap();
+        calls.push("before");
+        if calls.iter().filter(|call| **call == "before").count() == self.refuse {
+            return Err(Error::PlanError("commit veto".into()));
+        }
+        Ok(())
+    }
+
+    fn after_commit(&self, _: &ChangeSet, _: CommitSource) {
+        self.calls.lock().unwrap().push("after");
+    }
+
+    fn commit_failed(&self, changes: &ChangeSet, source: CommitSource, error: &Error) {
+        assert!(!changes.is_empty());
+        assert_eq!(source, CommitSource::AutoCommit);
+        assert!(matches!(error, Error::PlanError(reason) if reason == "commit veto"));
+        self.calls.lock().unwrap().push("failed");
+    }
 }
 
 /// A plug-in that keeps every statement its two hooks hear.
@@ -373,6 +507,21 @@ fn a_refused_definition_deletes_no_old_event_when_the_store_is_short_of_room() {
         assert!(matches!(refused, Err(Error::PlanError(_))), "{refused:?}");
         close(db);
         if raw::saved_event_numbers(&probe).0 > before {
+            let saved = raw::saved_event_ids(&path);
+            for limit in [None, Some(DiskLimit::Unlimited)] {
+                let host = Arc::new(Approvals {
+                    refuse: 1,
+                    ..Default::default()
+                });
+                let mut options = DatabaseOpenOptions::default();
+                options.disk_limit = limit;
+                options.plugin = Some(host.clone());
+                options.definition("veto.sql", "CREATE SINK extra;");
+                let error = open_with(&path, options).err();
+                assert!(matches!(error, Some(Error::PlanError(s)) if s == "commit veto"));
+                assert_eq!(*host.calls.lock().unwrap(), ["before", "failed"]);
+                assert_eq!(raw::saved_event_ids(&path), saved);
+            }
             return;
         }
         let db = open(&path);
@@ -390,6 +539,8 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
     // found: a write there waits for the engine's maintenance worker to find it.
     let copy = folder("definitions-short-of-room-copy");
     std::fs::copy(path.join("data"), copy.join("data")).unwrap();
+    let raised = folder("definitions-raised-at-open");
+    std::fs::copy(path.join("data"), raised.join("data")).unwrap();
     close(db);
     // The worker is not started until the open returns, so the open's own write is refused at
     // once and waits for none.
@@ -398,6 +549,29 @@ fn an_open_with_definitions_short_of_room_is_refused_and_waits_for_no_maintenanc
     let refused = Database::open_with_options(&copy, engine).map(drop);
     support::assert_disk_refusal(refused);
     assert!(open(&copy).declared_events().unwrap().sinks.is_empty());
+
+    // A raise gives the very same definition room. The raise is saved first,
+    // and neither commit is repeated when the options are given again.
+    let mut options = DatabaseOpenOptions::default();
+    options.disk_limit = Some(DiskLimit::Unlimited);
+    let host = Arc::new(Approvals::default());
+    options.plugin = Some(host.clone());
+    options.definition("sink.sql", "CREATE SINK extra;");
+    let db = open_with(&raised, options.clone()).unwrap();
+    let events = shown(&db, "SHOW EVENTS LIMIT 4");
+    assert_eq!(word(&events[1], "type"), "schema.create");
+    assert_eq!(word(&events[3], "type"), "setting.set");
+    let before = db.committed_watermark().unwrap();
+    close(db);
+    let db = open_with(&raised, options).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::Unlimited);
+    assert_eq!(db.committed_watermark().unwrap(), before);
+    assert_eq!(db.declared_events().unwrap().sinks[0].name, "extra");
+    assert_eq!(
+        *host.calls.lock().unwrap(),
+        ["before", "before", "after", "after"],
+        "approve definitions, commit the raise, then confirm definitions"
+    );
 }
 
 #[test]
@@ -422,7 +596,17 @@ fn a_plug_in_refuses_an_index_a_definition_adds_to_a_stored_table() {
     run(&db, "CREATE INDEX notes_by_ctx ON notes (ctx)");
     run(&db, "DROP INDEX notes_by_ctx ON notes");
     close(db);
-    let db = defined(&path, &[files[1], ("index.sql", index)]).unwrap();
+    let host = Arc::new(Approvals::default());
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(host.clone());
+    options
+        .definition(files[1].0, files[1].1)
+        .definition("index.sql", index);
+    let db = open_with(&path, options.clone()).unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), ["before", "after"]);
+    close(db);
+    let db = open_with(&path, options).unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), ["before", "after"]);
     assert_eq!(
         ids(&db, "SELECT id FROM camera_checks WHERE missed_checks = 5"),
         [1]
@@ -456,11 +640,43 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
         !path.join("room.creating").exists(),
         "its own page is removed"
     );
+    // The definition commits to the unnamed file, then the host refuses the
+    // disk limit. Even with an engine worker, neither temporary file survives.
+    let absent = folder("definitions-refused-limit");
+    for (dir, create) in [(&path, Create::Fresh), (&absent, Create::IfMissing)] {
+        let host = Arc::new(Approvals {
+            refuse: 2,
+            ..Default::default()
+        });
+        let mut options = DatabaseOpenOptions::default();
+        options.create = create;
+        options.disk_limit = Some(DiskLimit::from_mib(64));
+        options.plugin = Some(host.clone());
+        options.definition("new.sql", "CREATE SINK extra;");
+        let error = Database::open_with_options(dir, options).err();
+        assert!(matches!(error, Some(Error::PlanError(s)) if s == "commit veto"));
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            ["before", "after", "before", "failed"]
+        );
+        for file in ["room.creating", "data.creating"] {
+            assert!(!dir.join(file).exists(), "{:?}", listing(dir));
+        }
+    }
+    assert!(!absent.join("data").exists());
+    assert!(!absent.join("room").exists());
+    assert_eq!(told(&path), before);
+    let db = open(&path);
+    assert_eq!(ids(&db, "SELECT id FROM camera_checks"), [1]);
+    assert!(db.declared_events().unwrap().sinks.is_empty());
+    close(db);
     // Accepted, the new store is counted once it is `data`, and the count is marked as made.
     let mut fresh = DatabaseOpenOptions::default();
     fresh.create = Create::Fresh;
+    fresh.disk_limit = Some(DiskLimit::from_mib(64));
     fresh.definition(CAMERA_FILES[0].0, CAMERA_FILES[0].1);
     let db = open_with(&path, fresh).unwrap();
+    assert_eq!(db.disk_limit().unwrap(), DiskLimit::from_mib(64));
     let page = told(&path);
     assert_eq!(&page[..8], b"counted1");
     let used = u64::from_ne_bytes(page[16..24].try_into().unwrap());

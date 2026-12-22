@@ -555,7 +555,9 @@ impl Open {
             let stored = Arc::clone(&locked(&self.newest).catalog);
             self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
-        self.host(|plugin| plugin.before_commit(changes, staged.source))?;
+        if !staged.definitions_approved {
+            self.host(|plugin| plugin.before_commit(changes, staged.source))?;
+        }
         stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
             if changes.streaming() {
                 stage::written(changes, catalog, quota, each)

@@ -13,9 +13,9 @@ use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
 use crate::schema::{self, Precedence, Step};
-use crate::sql::ast::IfDeclared;
+use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::sql::{self, DefinitionStatement, Plan};
-use crate::types::{Definition, Error, Result};
+use crate::types::{Definition, Error, Kind, Result};
 
 /// The statements of the definitions, in the order given, and the memory lease, held under the
 /// quota they were read with, that pays for their text and plans.
@@ -36,6 +36,34 @@ impl ReadStatement<'_> {
     /// `error` as a refusal of this statement: its definition's name and its line first.
     fn refused(&self, error: Error) -> Error {
         sql::at_line(self.definition, self.statement.line, error)
+    }
+
+    /// A reference to an earlier declaration still binds when that declaration is
+    /// overridden. On a new store its target first exists when the winner runs.
+    /// A route can in turn need a sink or event type waiting for that winner.
+    fn waiting_for(&self, earlier: &[Self], catalog: &schema::Catalog) -> Option<(Kind, String)> {
+        use NamedDeclaration::*;
+        let missing = |kind, name: &str| {
+            let key = (kind, name.to_owned());
+            let declared = |s: &Self| match &s.statement.plan {
+                Plan::DeclareNamed(d, _) => d.identity() == (kind, name),
+                _ => false,
+            };
+            (catalog.named_entry(&key).is_none() && earlier.iter().any(declared)).then_some(key)
+        };
+        let Plan::DeclareNamed(decl, _) = &self.statement.plan else {
+            return None;
+        };
+        let function = |name| missing(Kind::Function, name);
+        match decl {
+            Trigger(d) => d.trigger_type.function().and_then(function),
+            Sink(d) => d.sink_type.function().and_then(function),
+            Route(d) => {
+                missing(Kind::EventType, &d.event_type).or_else(|| missing(Kind::Sink, &d.sink))
+            }
+            EventType(d) => d.source.schedule().and_then(|s| missing(Kind::Schedule, s)),
+            Function(_) | Schedule(_) => None,
+        }
     }
 }
 
@@ -78,8 +106,14 @@ impl Open {
     /// declared.
     pub(super) fn rehearse(&self, definitions: &ReadDefinitions<'_>) -> Result<bool> {
         let mut staged = self.begin()?;
-        let ran = self.stage_definitions(definitions, &mut staged, true)?;
-        Ok(!ran.is_empty())
+        let changed = self.stage_definitions(definitions, &mut staged, true)?;
+        self.triggers.check_callbacks(&staged.catalog)?;
+        if !changed {
+            return Ok(false);
+        }
+        self.host(|plugin| plugin.before_commit(&staged.changes, staged.source))
+            .inspect_err(|error| self.failed(&staged.changes, staged.source, error))?;
+        Ok(true)
     }
 
     /// Applies the definitions under the writer's `turn`, in one transaction written through to
@@ -88,12 +122,13 @@ impl Open {
     pub(super) fn define(&self, turn: Held<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
         let mut stage = turn.stage(true, &Reader::admin())?;
         let result = self.stage_definitions(&definitions, &mut stage.1, false);
-        let (stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
+        let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
+        stage.1.definitions_approved = true;
         stage.commit(CommitKind::User)
     }
 
     /// Declares into `staged` each statement that differs from the catalog as staged so far, as
-    /// `Database::execute` declares it. Answers the statements that are to be declared.
+    /// `Database::execute` declares it. Answers whether any declaration ran.
     ///
     /// After all of them, each one that ran is checked against the catalog as they left it,
     /// the later statements first: when two disagree, the refusal names the later one, from
@@ -104,16 +139,38 @@ impl Open {
     ///
     /// A refusal carries the definition's name and the statement's line, unless it is
     /// `Error::is_engine_error`.
-    fn stage_definitions<'d>(
+    fn stage_definitions(
         &self,
-        definitions: &'d ReadDefinitions<'d>,
+        definitions: &ReadDefinitions<'_>,
         staged: &mut Staged,
         rehearsal: bool,
-    ) -> Result<Vec<&'d ReadStatement<'d>>> {
+    ) -> Result<bool> {
         let (generation, reader) = (self.cancelled.load(Relaxed), Reader::admin());
         let stored = Arc::clone(&staged.catalog);
         let mut ran = Vec::new();
-        for stmt in &definitions.statements {
+        let statements = &definitions.statements;
+        let mut next = 0..statements.len();
+        let mut skipped = false;
+        let mut waiting: Vec<(usize, (Kind, String))> = Vec::new();
+        loop {
+            let ready = waiting
+                .iter()
+                .position(|(_, key)| staged.catalog.named_entry(key).is_some());
+            let Some(at) = ready.map(|i| waiting.remove(i).0).or_else(|| next.next()) else {
+                // References between named declarations are acyclic. Only names
+                // already declared in these definitions can be waited for.
+                debug_assert!(waiting.is_empty());
+                break;
+            };
+            let stmt = &statements[at];
+            if stmt.precedence == Precedence::Overridden {
+                skipped = true;
+                continue;
+            }
+            if skipped && let Some(key) = stmt.waiting_for(&statements[..at], &staged.catalog) {
+                waiting.push((at, key));
+                continue;
+            }
             let plan = &stmt.statement.plan;
             let standing = schema::standing(plan, &staged.catalog, &staged.quota);
             let plan = match schema::step(stmt.precedence, standing.map_err(|e| stmt.refused(e))?) {
@@ -127,16 +184,24 @@ impl Open {
                     other => other,
                 },
             };
-            ran.push(stmt);
             let on_stored = schema::subject(&plan).is_some_and(|t| stored.table(t).is_some());
             let text = stmt.statement.text;
             let mut run = || {
                 if let (true, Plan::CreateIndex(index), true) = (rehearsal, &plan, on_stored) {
-                    staged.catalog = Arc::new(schema::stage_index_metadata(
-                        index,
-                        &staged.catalog,
-                        &staged.quota,
-                    )?);
+                    // A plug-in sees the staged schema record even when the index is
+                    // the only change. Neither rehearsal fills the index from rows.
+                    staged.catalog = Arc::new(if self.plugin.is_some() {
+                        schema::declare(
+                            &plan,
+                            &staged.catalog,
+                            &mut staged.changes,
+                            crate::system::now_millis(&*self.clock),
+                            &staged.quota,
+                        )?
+                        .catalog
+                    } else {
+                        schema::stage_index_metadata(index, &staged.catalog, &staged.quota)?
+                    });
                     return Ok(QueryResult::affected(0, 0));
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
@@ -157,8 +222,15 @@ impl Open {
                 }),
             };
             result.map_err(|e| stmt.refused(e))?;
+            // Keep the author's order for the saved events and for naming refusals.
+            let position = ran.partition_point(|&prior| prior < at);
+            ran.insert(position, at);
+            if !rehearsal && position + 1 < ran.len() {
+                staged.declared[position..].rotate_right(1);
+            }
         }
-        for stmt in ran.iter().rev() {
+        for &at in ran.iter().rev() {
+            let stmt = &statements[at];
             let catalog = &staged.catalog;
             schema::check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
             self.check_sink_kind(
@@ -169,6 +241,6 @@ impl Open {
             )
             .map_err(|e| stmt.refused(e))?;
         }
-        Ok(ran)
+        Ok(!ran.is_empty())
     }
 }

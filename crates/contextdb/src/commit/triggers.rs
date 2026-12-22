@@ -51,9 +51,8 @@ pub(crate) struct Triggers {
 }
 
 impl Triggers {
-    /// The code given at open, charged; unless opened without code, the first stored trigger
-    /// or schedule of `catalog` that runs Rust code and has none refuses the open.
-    pub(crate) fn new(quota: &Quota, code: Code, catalog: &Catalog) -> Result<Self> {
+    /// The code given at open, charged before any definitions are staged.
+    pub(super) fn new(quota: &Quota, code: Code) -> Result<Self> {
         let triggers = code
             .triggers
             .iter()
@@ -63,19 +62,23 @@ impl Triggers {
             .iter()
             .map(|(n, c)| n.len() + size_of_val(&**c));
         let bytes = triggers.chain(schedules).map(|b| b + 160).sum::<usize>();
-        let triggers = Self {
+        Ok(Self {
             _held: quota.lease(bytes as u64, "trigger and schedule code")?,
             without_code: code.without,
             code,
             firing: Mutex::new(None),
             running: Mutex::new(()),
-        };
-        if !triggers.without_code {
+        })
+    }
+
+    /// Check the triggers and schedules that will remain after the open's definitions.
+    pub(super) fn check_callbacks(&self, catalog: &Catalog) -> Result<()> {
+        if !self.without_code {
             for (event, _) in catalog.named_values() {
-                triggers.require_callback(event)?;
+                self.require_callback(event)?;
             }
         }
-        Ok(triggers)
+        Ok(())
     }
 
     /// Checks the Rust code needed to declare a trigger or TX schedule.

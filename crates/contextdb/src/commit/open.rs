@@ -64,6 +64,7 @@ impl Open {
             quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,
+            definitions_approved: false,
             counted: 0,
             reader: query::Reader::admin(),
             memory_limit: None,
