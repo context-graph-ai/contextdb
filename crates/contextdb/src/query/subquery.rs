@@ -12,7 +12,7 @@ use super::plan::{self, Each, Given, Source};
 use super::{Subquery, SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
 use crate::memory::Lease;
 use crate::schema::Catalog;
-use crate::sql::ast::Select;
+use crate::sql::ast::{OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
 use crate::sql::{Expr, MAX_EXPR_NESTING, Plan, depth_error, inside};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, heap_bytes};
@@ -533,6 +533,69 @@ pub(super) fn expressions(select: &SelectPlan) -> impl Iterator<Item = SelectExp
             expr,
             in_graph: true,
         }))
+}
+
+/// Visits expression parameters in a function statement, including nested
+/// SELECTs. LIMIT and OFFSET are counts with their own binding rules.
+pub(super) fn parameters(plan: &mut Plan, visit: &dyn Fn(&mut String)) {
+    fn expression(expr: &mut Expr, visit: &dyn Fn(&mut String)) {
+        match expr {
+            Expr::Parameter(name) => visit(name),
+            Expr::Subquery(query) | Expr::InSubquery { query, .. } => select(query, visit),
+            _ => {}
+        }
+        crate::sql::inside_mut(expr, |inner| expression(inner, visit));
+    }
+
+    fn select(query: &mut Select, visit: &dyn Fn(&mut String)) {
+        for (_, inner) in &mut query.with {
+            select(inner, visit);
+        }
+        for (_, inner) in &mut query.union {
+            select(inner, visit);
+        }
+        let joined = query.joins.iter_mut().map(|join| &mut join.item);
+        for item in query.from.iter_mut().chain(joined) {
+            if let FromItem::Graph(graph) = item {
+                let columns = graph.columns.iter_mut().map(|c| &mut c.expr);
+                for expr in columns.chain(&mut graph.filter) {
+                    expression(expr, visit);
+                }
+            }
+        }
+        let columns = query.columns.iter_mut().map(|c| &mut c.expr);
+        let joins = query.joins.iter_mut().filter_map(|join| join.on.as_mut());
+        let order = query.order_by.iter_mut().map(|key| &mut key.expr);
+        let rest = query
+            .filter
+            .iter_mut()
+            .chain(&mut query.group_by)
+            .chain(&mut query.having);
+        for expr in columns.chain(joins).chain(rest).chain(order) {
+            expression(expr, visit);
+        }
+    }
+
+    let apply = |expr: &mut Expr| expression(expr, visit);
+    match plan {
+        Plan::Select(query) => select(query, visit),
+        Plan::Insert(insert) => {
+            insert.values.iter_mut().flatten().for_each(apply);
+            if let Some(OnConflict::DoUpdate { assignments, .. }) = &mut insert.on_conflict {
+                for (_, value) in assignments {
+                    apply(value);
+                }
+            }
+        }
+        Plan::Update(update) => {
+            for (_, value) in &mut update.assignments {
+                apply(value);
+            }
+            update.where_clause.iter_mut().for_each(apply);
+        }
+        Plan::Delete(delete) => delete.where_clause.iter_mut().for_each(apply),
+        _ => {}
+    }
 }
 
 /// Adds the SELECTs written in `expr`, at any depth, to `found`.

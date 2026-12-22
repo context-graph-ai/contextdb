@@ -258,7 +258,7 @@ CREATE FUNCTION RoW_NuMbEr AS 'SELECT 1';
 error: SchemaInvalid | schema invalid: 'row_number' is a function built into the engine
 
 # The firing row's declared column types are available through nested SELECTs too.
-CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, b BOOLEAN, u UUID, v VECTOR(2));
+CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, b BOOLEAN, u UUID, v VECTOR(2), other TEXT);
 CREATE FUNCTION f AS 'SELECT 1 WHERE (SELECT $t.id) = 7';
 CREATE FUNCTION nested_id AS 'SELECT 1 WHERE (SELECT (SELECT $t.id)) = 7';
 CREATE FUNCTION wrong_text AS 'SELECT 1 WHERE $t.s = 7';
@@ -272,6 +272,36 @@ error: PlanError | plan error: cannot compare BOOLEAN with INTEGER
 CREATE FUNCTION wrong_limit AS 'SELECT 1 LIMIT $t.s';
 ----
 error: PlanError | plan error: LIMIT $t.s needs a whole number that is not negative
+
+# Each firing column stays distinct throughout the declaration check.
+CREATE FUNCTION distinct_text AS 'SELECT DISTINCT $t.s ORDER BY $t.other';
+----
+error: PlanError | plan error: for SELECT DISTINCT, ORDER BY expressions must appear in the select list
+
+CREATE FUNCTION wrong_cte AS 'WITH w AS (SELECT 1 AS x UNION ALL SELECT 1 WHERE $t.s = 7) SELECT x FROM w';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+CREATE FUNCTION wrong_join AS 'SELECT 1 FROM t JOIN sites ON $t.s = sites.id';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+CREATE FUNCTION wrong_graph AS 'SELECT 1 FROM GRAPH_TABLE(
+  edges MATCH (a)-[]->(n) WHERE $t.s = depth COLUMNS (n.id AS node))';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+CREATE FUNCTION wrong_delete AS 'DELETE FROM sites WHERE id IN (SELECT 1 WHERE $t.s = 7)';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+CREATE FUNCTION wrong_update AS 'UPDATE t SET b = ($t.s = 7)';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
+
+CREATE FUNCTION wrong_conflict AS 'INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET b = ($t.s = 7)';
+----
+error: PlanError | plan error: cannot compare TEXT with INTEGER
 
 # The vector's length is known, while text to be read as a UUID is checked on firing.
 CREATE FUNCTION nearest AS 'SELECT id FROM t ORDER BY v <=> $t.v LIMIT 1';

@@ -731,12 +731,18 @@ pub(crate) fn check_function(
     }
     let mut held = quota.lease(0, "query")?;
     let mut params = HashMap::new();
+    let mut has_text = false;
     if let RowRead::Columns { table, columns } = &function.reads {
         let firing = catalog
             .table(table)
             .ok_or_else(|| Error::TableNotFound(table.clone()))?;
-        let entry = crate::memory::node::<(String, Value)>() + table.len() as u64 + 1;
-        held.grow(columns.iter().map(|c| entry + c.len() as u64).sum())?;
+        let entry = crate::memory::node::<(String, Value)>() + 1;
+        held.grow(
+            columns
+                .iter()
+                .map(|c| entry + (table.len() + c.len()) as u64)
+                .sum(),
+        )?;
         params.reserve(columns.len());
         for column in columns {
             let at = firing.column(column)?;
@@ -747,7 +753,12 @@ pub(crate) fn check_function(
                 ColumnType::Integer => Value::Int64(0),
                 ColumnType::Real => Value::Float64(0.0),
                 ColumnType::Boolean => Value::Bool(false),
-                ColumnType::Text => Value::Null,
+                ColumnType::Text => {
+                    has_text = true;
+                    held.grow(entry + column.len() as u64)?;
+                    params.insert(crate::schema::param_name("", column), Value::Null);
+                    Value::Null
+                }
                 ColumnType::Json => Value::Json(serde_json::Value::Null),
                 ColumnType::Timestamp => Value::Timestamp(0),
                 ColumnType::TxId => Value::TxId(Default::default()),
@@ -760,10 +771,22 @@ pub(crate) fn check_function(
             params.insert(crate::schema::param_name(table, column), value);
         }
     }
+    // SQL requires an identifier after $. In a private copy, $.column marks
+    // unknown TEXT without making distinct columns equal. LIMIT and OFFSET
+    // still use the original names, as does the plan kept for firing.
+    let mut plan = std::borrow::Cow::Borrowed(&function.plan);
+    if has_text {
+        held.grow(crate::sql::planning(&function.declared.text))?;
+        subquery::parameters(plan.to_mut(), &|name| {
+            if let Some(dot) = name.find('.')
+                && params.contains_key(&name[dot..])
+            {
+                name.drain(..dot);
+            }
+        });
+    }
     let given = (catalog, read, &Reader::admin(), quota);
-    super::bind::declaring(&params, || {
-        check_and_explain(&function.plan, &params, given, (0, None, 0)).map(drop)
-    })
+    check_and_explain(&plan, &params, given, (0, None, 0)).map(drop)
 }
 
 /// Runs the checks EXPLAIN runs on `plan`, with `params` bound and no row read, and returns the
