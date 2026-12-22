@@ -370,8 +370,8 @@ impl Open {
     }
 
     /// A firing row is supplied by a trigger or route. The tables in the SQL itself are
-    /// separate dependencies, even for a sink with no route. Rebind only statements that
-    /// use the changed table, leaving other functions and added columns alone.
+    /// separate dependencies, even for a sink with no route. Bind the statement when it
+    /// is attached, then rebind it when a table it uses loses a name.
     fn check_function_targets(
         plan: &Plan,
         catalog: &Catalog,
@@ -379,7 +379,33 @@ impl Open {
         changes: &ChangeSet,
         quota: &Quota,
     ) -> Result<()> {
+        let check = |decl: &NamedDeclaration, changed: Option<&str>| {
+            let function = match decl {
+                NamedDeclaration::Trigger(d) => d.trigger_type.function(),
+                NamedDeclaration::Sink(d) => d.sink_type.function(),
+                _ => None,
+            };
+            let Some(name) = function else { return Ok(()) };
+            let function = next.function_entry(name, changes)?;
+            let _held = quota.lease(function.bytes(), "binding a function")?;
+            if let Some(table) = changed
+                && !query::tables_read(&function.plan, Some(catalog), None)?.contains(table)
+            {
+                return Ok(());
+            }
+            query::check_function(function, next, changes, quota).map_err(|error| {
+                if error.is_engine_error() {
+                    return error;
+                }
+                let (kind, user) = decl.identity();
+                let noun = kind.words().0;
+                Error::SchemaInvalid {
+                    reason: format!("{noun} '{user}' cannot run function '{name}': {error}"),
+                }
+            })
+        };
         let table = match plan {
+            Plan::DeclareNamed(decl, _) => return check(decl, None),
             Plan::DropTable(drop) if catalog.table(&drop.name).is_some() => &drop.name,
             Plan::AlterTable(alter)
                 if matches!(
@@ -391,38 +417,9 @@ impl Open {
             }
             _ => return Ok(()),
         };
-        for (decl, _) in catalog.named_values() {
-            let function = match decl {
-                NamedDeclaration::Trigger(d) => d.trigger_type.function(),
-                NamedDeclaration::Sink(d) => d.sink_type.function(),
-                _ => None,
-            };
-            let Some(name) = function else { continue };
-            let function = catalog.function_entry(name, changes)?;
-            let _held = quota.lease(function.bytes(), "binding a function")?;
-            let targets = match query::tables_read(&function.plan, Some(catalog), None) {
-                // A table may already have been dropped while the function was unattached.
-                // Its absence must not prevent a change to an unrelated table.
-                Err(Error::TableNotFound(_)) => query::tables_read(&function.plan, None, None)?,
-                other => other?,
-            };
-            if !targets.contains(table) {
-                continue;
-            }
-            if let Err(error) = query::check_function(function, next, changes, quota) {
-                if error.is_engine_error() {
-                    return Err(error);
-                }
-                let (kind, user) = decl.identity();
-                let noun = kind.words().0;
-                return Err(Error::SchemaInvalid {
-                    reason: format!(
-                        "{noun} '{user}' runs function '{name}', which needs table '{table}': {error}"
-                    ),
-                });
-            }
-        }
-        Ok(())
+        // DROP TABLE removes its own triggers. Only attachments that survive can object.
+        next.named_values()
+            .try_for_each(|(decl, _)| check(decl, Some(table)))
     }
 
     /// Stages one declaration, with the entries of each index and the records of each kept

@@ -358,8 +358,15 @@ ALTER TABLE trigger_target RENAME COLUMN spare TO spare_renamed;
 ALTER TABLE trigger_target DROP COLUMN spare_renamed;
 DROP TRIGGER write_on_insert;
 ALTER TABLE trigger_target RENAME COLUMN used TO moved;
+CREATE TRIGGER write_on_insert AFTER INSERT ON dependency_source FOR EACH ROW EXECUTE FUNCTION write_target();
+----
+error: SchemaInvalid
+
 ALTER TABLE trigger_target DROP COLUMN moved;
 DROP TABLE trigger_target;
+CREATE TRIGGER write_on_insert AFTER INSERT ON dependency_source FOR EACH ROW EXECUTE FUNCTION write_target();
+----
+error: SchemaInvalid
 
 # A SQL sink protects its function body even before a route feeds it, including nested SELECTs.
 CREATE TABLE sink_target (id INTEGER PRIMARY KEY, used TEXT, spare TEXT);
@@ -381,5 +388,31 @@ ALTER TABLE sink_target ADD COLUMN added TEXT;
 ALTER TABLE sink_target DROP COLUMN spare;
 DROP SINK dependency_sink;
 ALTER TABLE sink_target RENAME COLUMN used TO moved;
+CREATE SINK dependency_sink FUNCTION read_target;
+----
+error: SchemaInvalid
+
 ALTER TABLE sink_target DROP COLUMN moved;
 DROP TABLE sink_target;
+CREATE SINK dependency_sink FUNCTION read_target;
+----
+error: SchemaInvalid
+
+# A table takes its own trigger with it. Other users of the same function still need the table.
+CREATE TABLE own_target (id INTEGER PRIMARY KEY);
+CREATE FUNCTION read_own AS 'SELECT id FROM own_target';
+CREATE TRIGGER own_insert AFTER INSERT ON own_target FOR EACH ROW EXECUTE FUNCTION read_own();
+CREATE TRIGGER other_insert AFTER INSERT ON dependency_source FOR EACH ROW EXECUTE FUNCTION read_own();
+CREATE SINK other_sink FUNCTION read_own;
+DROP TABLE own_target;
+----
+error: SchemaInvalid
+
+DROP TRIGGER other_insert;
+DROP TABLE own_target;
+----
+error: SchemaInvalid
+
+DROP SINK other_sink;
+DROP TABLE own_target;
+DROP FUNCTION read_own;
