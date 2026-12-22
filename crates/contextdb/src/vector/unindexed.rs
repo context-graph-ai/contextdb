@@ -4,6 +4,7 @@
 use crate::settings::UnindexedVectorLimit;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::ops::Bound::{Excluded, Unbounded};
 
 use super::build::{self, Build};
 use super::directory::{self, Partition};
@@ -87,13 +88,13 @@ impl Committed {
 }
 
 /// One staged row whose vector leaves a key tuple, arrives under one, or both.
-struct Move {
+struct Move<S = Vec<u8>> {
     vector: VectorId,
     row: Key,
     leaves: Option<Key>,
     enters: Option<Key>,
     /// The slot of the vector that arrives, the value of its pending record.
-    slot: Vec<u8>,
+    slot: S,
 }
 
 /// One partition the commit's rows touch.
@@ -140,7 +141,8 @@ pub(crate) fn track_unindexed(
     apply_moves(changes, catalog, quota, before, moves, held)
 }
 
-/// Stages the new column's default vectors for the rows its declaration inherited.
+/// Stages the new column's default vectors for the rows its declaration inherited, holding
+/// only one batch of moves beside the change set and sharing one slot across all moves.
 pub(crate) fn fill_default(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -148,42 +150,63 @@ pub(crate) fn fill_default(
     column: &VectorColumn,
     quota: &Quota,
 ) -> Result<()> {
-    use std::ops::Bound::Unbounded;
+    const BATCH: usize = 128;
     let at = position(table, &column.column, changes)?;
     let Value::Vector(default) = &table.missing[at] else {
         return Ok(());
     };
-    let mut held = quota.lease(slot_len(default.len()) as u64, "transaction")?;
-    let mut slot = vec![0; slot_len(default.len())];
+    let bytes = slot_len(default.len());
+    let _slot = quota.lease(bytes as u64, "vector default slot")?;
+    let mut slot = vec![0; bytes];
     write_slot(default, &mut slot);
-    let mut cover = quota.peak_lease("vector default row")?;
-    let mut moves = Vec::new();
-    for old in changes.rows(table.id, Unbounded, Unbounded, false, &mut cover)? {
-        let (key, row) = old?;
-        let (enters, _) = tuples(table, column, Some(&row), None, changes, &mut held)?;
-        if let Some(tuple) = &enters {
-            held.grow((key.as_bytes().len() + tuple.as_bytes().len() + slot.len()) as u64)?;
-            held.room(&mut moves, usize::MAX)?;
-            moves.push(Move {
-                vector: column.id,
-                row: key,
-                leaves: None,
-                enters,
-                slot: slot.clone(),
-            });
+    let mut cursor_held = quota.lease(0, "vector default cursor")?;
+    let mut cursor = None;
+    let mut totals = Totals::default();
+    loop {
+        let mut held = quota.lease(0, "transaction")?;
+        let mut moves = Vec::new();
+        {
+            let mut cover = quota.peak_lease("vector default row")?;
+            let _key = quota.lease(crate::store::KEY_LIMIT as u64, "vector default row key")?;
+            let from = cursor.as_ref().map_or(Unbounded, Excluded);
+            for old in changes.rows(table.id, from, Unbounded, false, &mut cover)? {
+                let (key, row) = old?;
+                let (enters, _) = tuples(table, column, Some(&row), None, changes, &mut held)?;
+                let Some(tuple) = &enters else { continue };
+                held.grow((key.as_bytes().len() + tuple.as_bytes().len()) as u64)?;
+                held.room(&mut moves, BATCH)?;
+                moves.push(Move {
+                    vector: column.id,
+                    row: key,
+                    leaves: None,
+                    enters,
+                    slot: slot.as_slice(),
+                });
+                if moves.len() == BATCH {
+                    break;
+                }
+            }
         }
+        if moves.len() < BATCH {
+            return apply_moves(changes, catalog, quota, &totals, moves, held).map(drop);
+        }
+        // A full batch stopped on its last entering row. A short batch reached the end,
+        // even if the scan passed over rows in states that exclude vectors.
+        let last = &moves[BATCH - 1].row;
+        let previous = cursor_held.bytes();
+        cursor_held.grow(last.as_bytes().len() as u64)?;
+        cursor = Some(last.clone());
+        cursor_held.shrink(previous);
+        totals = apply_moves(changes, catalog, quota, &totals, moves, held)?.totals;
     }
-    drop(slot);
-    drop(cover);
-    apply_moves(changes, catalog, quota, &Totals::default(), moves, held).map(drop)
 }
 
-fn apply_moves(
+fn apply_moves<S: AsRef<[u8]>>(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     quota: &Quota,
     before: &Totals,
-    moves: Vec<Move>,
+    moves: Vec<Move<S>>,
     mut held: Lease,
 ) -> Result<Committed> {
     let mut result = Committed {
@@ -293,7 +316,7 @@ fn apply_moves(
             .checked_add(1)
             .ok_or_else(|| changes.damaged(directory::SHORT))?;
         let unindexed = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
-        changes.put_vector(unindexed, moved.slot.clone())?;
+        changes.put_vector(unindexed, moved.slot.as_ref().to_vec())?;
         pending = plus(changes, pending, 1)?;
         if changes
             .setting(UnindexedVectorLimit as usize)?

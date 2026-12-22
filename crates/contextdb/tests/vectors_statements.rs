@@ -124,10 +124,8 @@ fn added_vector_defaults_are_searchable_and_counted_through_row_changes() {
             );
             let partition = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR jobs.v");
             assert_eq!(partition.len(), 1, "{declaration}");
-            assert_eq!(
-                support::whole(&partition[0], "live_rows"),
-                wanted.len() as i64
-            );
+            let live = support::whole(&partition[0], "live_rows");
+            assert_eq!(live, wanted.len() as i64, "{declaration}");
             db.verify()
                 .expect("verify the store after a row or column change");
         };
@@ -153,6 +151,35 @@ fn added_vector_defaults_are_searchable_and_counted_through_row_changes() {
         );
         check(&[2], true);
     }
+
+    let folder = support::folder("partitioned-vector-default");
+    let db = support::open(&folder);
+    support::run(
+        &db,
+        "CREATE TABLE jobs (id INTEGER PRIMARY KEY, shard INTEGER NOT NULL)",
+    );
+    let tx = db.transaction().expect("begin");
+    for id in 1..=513 {
+        support::run(&tx, &format!("INSERT INTO jobs VALUES ({id}, {})", id % 2));
+    }
+    tx.commit().expect("commit");
+    support::run(
+        &db,
+        "ALTER TABLE jobs ADD COLUMN v VECTOR(2) PARTITION_KEY(shard) DEFAULT '[1.0, 2.0]'",
+    );
+    let db = support::reopen(db, &folder);
+    let counts = || {
+        support::shown(&db, "SHOW VECTOR_PARTITIONS FOR jobs.v")
+            .iter()
+            .map(|row| support::whole(row, "live_rows"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(), [256, 257]);
+    db.verify().expect("verify after reopen");
+    let deleted = support::run(&db, "DELETE FROM jobs WHERE id <= 512");
+    assert_eq!(deleted.rows_affected(), 512);
+    assert_eq!(counts(), [1]);
+    db.verify().expect("verify after deletion");
 }
 
 #[test]
