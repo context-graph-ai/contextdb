@@ -98,13 +98,17 @@ impl PassReport {
 
     /// After commit, count the outcome in the pass and in the sink counters allocated
     /// when the delivery was chosen.
-    fn count_saved_outcome(&mut self, open: &Open, called: &CallOutcome) {
+    fn count_saved_outcome(&mut self, open: &Open, called: &CallOutcome, remains_owed: bool) {
+        self.progressed = true;
         let outcome = called.outcome;
         let delivered = outcome == DeliveryOutcome::Delivered;
         self.delivered += u64::from(delivered);
         let record = called.record;
         let uncertain =
             outcome == DeliveryOutcome::Uncertain || record.state == PendingState::InFlight;
+        let settled_uncertain = (!remains_owed
+            && (uncertain || record.state == PendingState::Uncertain))
+            .then(|| locked(&open.newest).commit);
         open.deliveries
             .update_counters(&called.id.sink, |counters| {
                 let metrics = &mut counters.metrics;
@@ -113,6 +117,10 @@ impl PassReport {
                 metrics.retried += u64::from(record.attempts > 0);
                 metrics.uncertain += u64::from(uncertain);
                 metrics.permanent_failures += u64::from(outcome == DeliveryOutcome::Permanent);
+                if let Some(at) = settled_uncertain {
+                    let count = counters.settled_uncertain.map_or(0, |(_, count)| count);
+                    counters.settled_uncertain = Some((at, count + 1));
+                }
             });
     }
 
@@ -269,7 +277,7 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
             // Looked up before every call: a callback connected or disconnected, or a sink
             // declared again, during the pass is what the next call uses.
             let Some(runner) = Runner::of(open, &pass.sinks[at].name)? else {
-                pass.sinks[at].done = true;
+                pass.sinks[at].finish();
                 continue;
             };
             if let Runner::Function(..) = *runner {
@@ -278,7 +286,7 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
             }
             let state = &mut pass.sinks[at];
             let Some(next) = choose::select(open, &runner, state, &mut pass.report)? else {
-                state.done = true;
+                state.finish();
                 continue;
             };
             // Made before anything commits, so counting the delivery afterwards cannot fail.
@@ -286,7 +294,9 @@ fn calls(open: &Open, pass: &mut PassState) -> Result<()> {
                 .with_or_create_sink_counters(&open.quota, &state.name, |_| ())?;
             match &*runner {
                 Runner::Function(_, function) => {
-                    run_sql_delivery(open, (&runner, function), next, pass)?;
+                    if !run_sql_delivery(open, (&runner, function), next, pass)? {
+                        continue;
+                    }
                 }
                 Runner::Callback(callback) => {
                     // The outcome stays in `last` until the commit that saves it succeeds.
@@ -469,6 +479,23 @@ impl SinkState {
             self.held.shrink(route.len() as u64);
         }
     }
+
+    /// Releases the route retained to mark where a resumed pass started.
+    fn clear_wrap(&mut self) {
+        if let Wrap::AfterLog(_, route) | Wrap::UpTo(_, route) =
+            std::mem::replace(&mut self.wrap, Wrap::No)
+        {
+            self.held.shrink(route.len() as u64);
+        }
+        self.from_log = 0;
+    }
+
+    /// Stops choosing for this sink and releases the positions it will not resume from.
+    fn finish(&mut self) {
+        self.done = true;
+        self.clear_pending_after();
+        self.clear_wrap();
+    }
 }
 
 impl PassState {
@@ -506,7 +533,8 @@ impl PassState {
         let position = open.newest()?.0.sink_position(&state.name, &mut held)?;
         state.scan = position.map_or(state.scan, |position| position.next);
         state.clear_pending_after();
-        (state.in_log, state.skipped, state.wrap) = (false, false, Wrap::No);
+        state.clear_wrap();
+        (state.in_log, state.skipped) = (false, false);
         Ok(())
     }
 
@@ -524,14 +552,17 @@ impl PassState {
         }
         let resume = self.capped.then(|| {
             let stops = self.sinks.into_iter().map(|mut sink| {
-                sink.held.give(&mut self.held, sink.held.bytes());
                 let partway = sink.callback && !sink.done;
-                let after = sink.pending_after.filter(|_| partway);
-                let from_log = if partway { sink.from_log } else { 0 };
+                let from_log = sink.from_log;
+                sink.clear_wrap();
+                if !partway {
+                    sink.clear_pending_after();
+                }
+                sink.held.give(&mut self.held, sink.held.bytes());
                 Stop {
                     sink: sink.name,
-                    after,
-                    from_log,
+                    after: sink.pending_after,
+                    from_log: if partway { from_log } else { 0 },
                 }
             });
             Resume::new(stops.collect(), self.at, self.held)

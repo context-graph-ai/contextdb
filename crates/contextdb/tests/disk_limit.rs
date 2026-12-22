@@ -4,6 +4,72 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use support::Child;
 use support::Run;
+
+#[test]
+fn denials_that_cannot_fit_on_disk_wait_until_there_is_room() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    for disk_full in [false, true] {
+        let folder = support::folder(&format!("denial-disk-pressure-{disk_full}"));
+        let mut options = DatabaseOpenOptions::default();
+        let armed = Arc::new(AtomicBool::new(false));
+        let refusals = Arc::new(AtomicU64::new(0));
+        if disk_full {
+            let (armed, refusals, file) = (armed.clone(), refusals.clone(), folder.join("data"));
+            options.storage = Some(support::failing_storage(move |call| {
+                if let support::Call::Resize(len) = call
+                    && armed.load(SeqCst)
+                    && len > std::fs::metadata(&file)?.len()
+                {
+                    refusals.fetch_add(1, SeqCst);
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            }));
+        }
+        let db = support::workev::open_with(&folder, options).unwrap();
+        support::run(
+            &db,
+            "CREATE TABLE t (id INT PRIMARY KEY, cx UUID CONTEXT_ID)",
+        );
+        let scoped = support::in_contexts(&db, &[1]);
+        // A large name takes several data pages in the saved commit's header.
+        let caller = support::named(&scoped, support::agent(&"x".repeat(512 << 10)));
+        for _ in 0..2 {
+            let cx = support::context(2);
+            let attempt = format!("INSERT INTO t VALUES (1, '{cx}')");
+            assert!(matches!(
+                support::refusal(&caller, &attempt),
+                Error::ContextScopeViolation { .. }
+            ));
+        }
+        drop((caller, scoped));
+        if disk_full {
+            armed.store(true, SeqCst);
+        } else {
+            db.set_disk_limit(support::data_file(&folder)).unwrap();
+        }
+        let denied = "SHOW EVENTS WHERE type = 'access.denied'";
+        let report = db.run_maintenance_cycle().expect("defer the denial count");
+        assert!(report.compacted_pages.is_some());
+        assert_eq!(report.deferred, Some(0));
+        assert!(support::shown(&db, denied).is_empty());
+        if disk_full {
+            assert!(refusals.load(SeqCst) > 0);
+            armed.store(false, SeqCst);
+        } else {
+            db.set_disk_limit(DiskLimit::Unlimited).unwrap();
+        }
+        db.run_maintenance_cycle().unwrap();
+        let saved = support::shown(&db, denied);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(support::json(&saved[0], "body")["count"], 2);
+        db.verify().unwrap();
+        support::close(db);
+    }
+}
+
 #[test]
 fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     let folder = support::folder("disk-limit");

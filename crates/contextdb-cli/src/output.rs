@@ -291,7 +291,15 @@ impl Output {
             for sink in value["sinks"].as_array_mut().into_iter().flatten() {
                 sink["callback_registered"] = Json::Null;
                 for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
-                    if key != "queued" && key != "uncertain" {
+                    if !matches!(
+                        key.as_str(),
+                        "queued"
+                            | "waiting_bytes"
+                            | "missed_deliveries"
+                            | "missed_before"
+                            | "blocked_on_event"
+                            | "uncertain"
+                    ) {
                         *v = Json::Null;
                     }
                 }

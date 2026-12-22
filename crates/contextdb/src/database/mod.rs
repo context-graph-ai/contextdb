@@ -874,8 +874,7 @@ impl<A> Database<A> {
                     admit()?;
                     open.check_sink_cascade_depth(open.deliveries.cause_here())
                 })?;
-                let through = !matches!(plan, Plan::Insert(_));
-                let mut staged = held.stage(through, reader)?;
+                let mut staged = held.stage_plan(&plan, reader)?;
                 staged.alone(alone.is_some());
                 let quota = &staged.quota;
                 let selection = match &plan {

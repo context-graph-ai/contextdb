@@ -384,6 +384,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let failed = shown_event_id(&row_events(&db)[1]);
     assert_eq!(shown["blocked_on_event"], text(&failed.to_string()));
     assert_eq!(shown["last_failure"], text("function failed"));
+    assert_eq!(db.sink_metrics("runner").unwrap().retried, 0);
     assert_reported_metrics(&db.sink_metrics("runner").unwrap(), &shown);
     let offline = ReadSession::open_with_options(&folder, reader_options(None)).unwrap();
     let report = offline.event_bus_status().unwrap();
@@ -394,6 +395,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     db.run_maintenance_cycle().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
     assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(2));
+    assert_eq!(db.sink_metrics("runner").unwrap().retried, 1);
     // The pending events predate the new column and use its default.
     let use_fallback = "CREATE OR REPLACE FUNCTION record_run AS \
          'INSERT INTO runs (id, label) VALUES ($jobs.id, COALESCE($jobs.label, $jobs.fallback))'";
@@ -416,6 +418,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     let metrics = db.sink_metrics("runner").unwrap();
     assert_reported_metrics(&metrics, &shown);
     assert!(metrics.entries_examined > 0);
+    assert_eq!(metrics.retried, 2);
     // A delivery saved with its effects is never run again.
     close(db);
     let db = open(&folder);
@@ -434,6 +437,39 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     let latest = rows(&db, "SELECT id, label FROM runs WHERE id = 4");
     assert_eq!(latest, [row(4, "current")]);
+
+    // The first attempt finds the omitted label in the live row, then fails on the duplicate id.
+    db.run_all(&[
+        "INSERT INTO runs VALUES (5, 'existing')",
+        &format!("INSERT INTO jobs (id, label) VALUES (5, '{label}')"),
+    ]);
+    let events = row_events(&db);
+    assert_eq!(json(&events[0], "body")["omitted_columns"][0], "label");
+    let pending = shown_event_id(&events[0]);
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    let shown = sink_row(&db, "runner");
+    assert_eq!(shown["attempts"], Value::Int64(1));
+    assert_eq!(shown["last_failure"], text("function failed"));
+    let metrics = db.sink_metrics("runner").unwrap();
+    assert_eq!(metrics.blocked_on_event, Some(pending));
+    assert_eq!(metrics.queued, 1);
+    assert_eq!(metrics.missed_deliveries, 0);
+    assert_eq!(metrics.delivered, 1);
+    assert_eq!(metrics.retried, 0);
+
+    // The retry cannot bind the omitted label once the source row is gone.
+    run(&db, "DELETE FROM jobs WHERE id = 5");
+    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    let metrics = db.sink_metrics("runner").unwrap();
+    assert_eq!(metrics.blocked_on_event, None);
+    assert_eq!(metrics.queued, 0);
+    assert_eq!(metrics.missed_deliveries, 1);
+    assert_eq!(metrics.delivered, 1);
+    assert_eq!(metrics.retried, 1);
+    assert_eq!(
+        rows(&db, "SELECT id, label FROM runs WHERE id = 5"),
+        [row(5, "existing")]
+    );
 }
 
 #[test]
@@ -1106,3 +1142,5 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
         "counted in the report and the sink's counters"
     );
 }
+
+include!("sql_delivery.rs");

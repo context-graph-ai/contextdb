@@ -17,6 +17,237 @@ fn verify_and_close(db: Database) {
     support::close(db);
 }
 
+const DENIED_EVENTS: &str = "SHOW EVENTS WHERE type = 'access.denied' LIMIT 1000";
+
+#[test]
+fn denial_flushes_commit_one_bounded_batch_per_caller() {
+    let db = support::workev::open_with(
+        &support::folder("bounded-denial-flush"),
+        contextdb::DatabaseOpenOptions::default(),
+    )
+    .unwrap();
+    let tx = db.transaction().unwrap();
+    for i in 0..65 {
+        run(
+            &tx,
+            &format!("CREATE TABLE t{i} (id INT PRIMARY KEY, cx UUID CONTEXT_ID)"),
+        );
+    }
+    tx.commit().unwrap();
+    let scoped = support::in_contexts(&db, &[1]);
+    let second = support::named(&scoped, support::agent("other"));
+    for i in 0..65 {
+        let cx = support::context(2);
+        let denied = format!("INSERT INTO t{i} VALUES (1, '{cx}')");
+        for _ in 0..2 {
+            assert!(matches!(
+                support::refusal(&scoped, &denied),
+                Error::ContextScopeViolation { .. }
+            ));
+        }
+    }
+    let cx = support::context(2);
+    assert!(matches!(
+        support::refusal(&second, &format!("INSERT INTO t0 VALUES (1, '{cx}')")),
+        Error::ContextScopeViolation { .. }
+    ));
+
+    for (saved, more) in [(32, true), (64, true), (65, false)] {
+        let report = db.run_maintenance_cycle().unwrap();
+        assert_eq!(report.work_remaining, Some(more));
+        let events = support::shown(&db, DENIED_EVENTS);
+        let host: std::collections::BTreeMap<_, _> = events
+            .iter()
+            .filter(|row| support::word(row, "principal") == "host")
+            .map(|row| (support::word(row, "subject"), support::json(row, "body")))
+            .collect();
+        assert_eq!(events.len(), saved + 1);
+        assert_eq!(host.len(), saved);
+        for i in 0..saved {
+            assert_eq!(host[&format!("t{i}")]["count"], 2);
+        }
+        assert!(events.iter().any(|row| {
+            support::word(row, "principal") == "agent:other"
+                && support::word(row, "subject") == "t0"
+                && support::json(row, "body")["count"] == 1
+        }));
+    }
+    drop((second, scoped));
+    verify_and_close(db);
+}
+
+#[test]
+fn memory_pressure_defers_a_denial_and_other_callers_still_flush() {
+    let db = support::open(&support::folder("denial-memory-pressure"));
+    run(
+        &db,
+        "CREATE TABLE t (id INT PRIMARY KEY, cx UUID CONTEXT_ID)",
+    );
+    let scoped = support::in_contexts(&db, &[1]);
+    // The principal is charged to the queue once, but saving its summary needs space for
+    // the name again. Leave enough memory for a small caller to commit.
+    let named = support::named(&scoped, support::agent(&"x".repeat(512 << 10)));
+    let cx = support::context(2);
+    let denied = format!("INSERT INTO t VALUES (1, '{cx}')");
+    for caller in [&named, &named, &scoped] {
+        assert!(matches!(
+            support::refusal(caller, &denied),
+            Error::ContextScopeViolation { .. }
+        ));
+    }
+    drop((named, scoped));
+    let room = support::used(&db) + support::limit_work_bytes() + (32 << 10);
+    db.set_memory_limit(room as u64).unwrap();
+    let report = db.run_maintenance_cycle().expect("defer the large caller");
+    assert_eq!(report.work_remaining, Some(false));
+    assert_eq!(report.deferred, Some(0));
+    let saved = support::shown(&db, DENIED_EVENTS);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(support::word(&saved[0], "principal"), "host");
+    assert_eq!(support::json(&saved[0], "body")["count"], 1);
+
+    db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
+        .unwrap();
+    db.run_maintenance_cycle().unwrap();
+    let saved = support::shown(&db, DENIED_EVENTS);
+    assert_eq!(saved.len(), 2);
+    assert_eq!(support::word(&saved[0], "principal").len(), (512 << 10) + 6);
+    assert_eq!(support::json(&saved[0], "body")["count"], 2);
+    verify_and_close(db);
+}
+
+#[test]
+fn age_retention_writes_before_a_denial_flush_even_if_the_flush_fails() {
+    use std::sync::atomic::AtomicBool;
+
+    let now = Arc::new(AtomicU64::new(100));
+    let synced = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
+    let disk_synced = synced.clone();
+    options.storage = Some(support::storage(move |call| {
+        if matches!(call, support::Call::Sync) {
+            disk_synced.store(true, SeqCst);
+        }
+    }));
+    let refuse = armed.clone();
+    let retention_wrote = synced.clone();
+    options.plugin = Some(support::refusing_plugin(move || {
+        refuse.swap(false, SeqCst).then(|| {
+            assert!(
+                retention_wrote.load(SeqCst),
+                "expired events are retired first"
+            );
+            "denial commit refused by host"
+        })
+    }));
+    let db = support::open_with(&support::folder("denial-after-retention"), options).unwrap();
+    db.run_all(&[
+        "SET EVENT_RETENTION_AGE '1 second'",
+        "CREATE TABLE t (id INT PRIMARY KEY, cx UUID CONTEXT_ID)",
+    ]);
+    let stale = saved_range(&db).newest;
+    let scoped = support::in_contexts(&db, &[1]);
+    let cx = support::context(2);
+    assert!(matches!(
+        support::refusal(&scoped, &format!("INSERT INTO t VALUES (1, '{cx}')")),
+        Error::ContextScopeViolation { .. }
+    ));
+    drop(scoped);
+    now.store(110, SeqCst);
+    synced.store(false, SeqCst);
+    armed.store(true, SeqCst);
+    assert!(matches!(
+        db.run_maintenance_cycle(),
+        Err(Error::PlanError(msg)) if msg == "denial commit refused by host"
+    ));
+    assert!(!still_saved(&db, stale));
+    assert!(support::shown(&db, DENIED_EVENTS).is_empty());
+    db.run_maintenance_cycle().unwrap();
+    assert_eq!(support::shown(&db, DENIED_EVENTS).len(), 1);
+    verify_and_close(db);
+}
+
+#[test]
+fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
+    for policy in ["fail-loud", "catch-up"] {
+        let now = Arc::new(AtomicU64::new(100));
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut options = support::clock_options(Arc::new(support::At(now.clone())));
+        let attempts = calls.clone();
+        options.schedule("fail", move |_| {
+            attempts.fetch_add(1, SeqCst);
+            Err(Error::PlanError("schedule refused".into()))
+        });
+        let db = support::workev::open_with(
+            &support::folder(&format!("isolated-schedule-{policy}")),
+            options,
+        )
+        .unwrap();
+        db.run_all(&[
+            "SET EVENT_RETENTION_AGE '1 second'",
+            "CREATE TABLE old (id INT PRIMARY KEY) RETAIN 1 SECONDS",
+            "INSERT INTO old VALUES (1)",
+            "CREATE TABLE notes (id INT PRIMARY KEY)",
+            "CREATE EVENT TYPE note WHEN INSERT ON notes",
+            "CREATE SINK later MAX_WAITING_BYTES 64K",
+            "CREATE ROUTE pending_note EVENT note TO later",
+            "INSERT INTO notes VALUES (1)",
+            "CREATE SCHEDULE z_tick EVERY 10 SECONDS",
+        ]);
+        let within = if policy == "catch-up" {
+            " WITHIN 120 SECONDS"
+        } else {
+            ""
+        };
+        run(
+            &db,
+            &format!(
+                "CREATE SCHEDULE a_failure EVERY 10 SECONDS TX (fail) \
+                 MISSED_TICK_POLICY '{policy}'{within}"
+            ),
+        );
+        support::declare_docs(&db, 2, "INDEXING_THRESHOLD 100000");
+        support::insert_doc(&db, 1, "a", Some(vec![1.0, 0.0])).unwrap();
+        let oldest = saved_range(&db).oldest;
+        now.store(135, SeqCst);
+
+        let error = db.run_maintenance_cycle().unwrap_err();
+        if policy == "fail-loud" {
+            assert!(matches!(error, Error::MissedTicksExceeded { ticks: 3, .. }));
+            assert_eq!(calls.load(SeqCst), 0);
+        } else {
+            assert!(matches!(&error, Error::PlanError(msg) if msg == "schedule refused"));
+            assert_eq!(calls.load(SeqCst), 1);
+        }
+        assert_eq!(support::int(&db, "SELECT COUNT(*) FROM old"), 0);
+        assert!(!still_saved(&db, oldest));
+        assert_eq!(
+            rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len(),
+            1
+        );
+        let report = db.last_maintenance_cycle().unwrap().unwrap();
+        assert_eq!(report.failure, Some(error.to_string()));
+        assert_eq!(report.vector.maintenance_vectors_done, Some(1));
+        assert!(report.compacted_pages.is_some());
+        assert_eq!(report.deferred, Some(1));
+
+        let next = db.run_maintenance_cycle();
+        if policy == "catch-up" {
+            assert!(matches!(next, Err(Error::PlanError(msg)) if msg == "schedule refused"));
+            assert_eq!(calls.load(SeqCst), 2, "the next missed tick is still due");
+        } else {
+            next.expect("the missed ticks have been settled");
+            assert_eq!(calls.load(SeqCst), 0);
+        }
+        assert_eq!(
+            rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len(),
+            1
+        );
+        verify_and_close(db);
+    }
+}
+
 /// A closed store whose seven user commits saved nine events, and where each sits, oldest
 /// first: a CREATE TABLE's two, five inserts' one each, and a CREATE INDEX's two.
 fn store_with_events(name: &str) -> (PathBuf, Vec<EventId>) {

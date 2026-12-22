@@ -17,7 +17,7 @@ impl PassState {
     }
 
     pub(super) fn pause(&mut self, open: &Open, id: PendingId<'_>, runner: &Runner) -> Result<()> {
-        self.sinks[self.at].done = true;
+        self.sinks[self.at].finish();
         self.report
             .note_tried_and_owed(open, id, runner, OnRetry::Pause)
     }
@@ -38,18 +38,25 @@ impl PassState {
                 if sink.skipped {
                     advance_past(changes, (&sink.name, sink.scan), None)?;
                 }
-                if let Some(mut position) = changes.staged_position(&sink.name)?
-                    && sink.memory_refused
-                {
-                    position.last_failure = Some(DeliveryFailure::OutOfMemory);
-                    changes.put_sink_position(&sink.name, &position)?;
-                }
+                sink.stage_memory_refusal(changes)?;
             }
             Ok(())
         })?;
         self.last = None;
         for sink in &mut self.sinks {
             (sink.skipped, sink.memory_refused) = (false, false);
+        }
+        Ok(())
+    }
+}
+
+impl SinkState {
+    fn stage_memory_refusal(&self, changes: &mut ChangeSet) -> Result<()> {
+        if self.memory_refused
+            && let Some(mut position) = changes.staged_position(&self.name)?
+        {
+            position.last_failure = Some(DeliveryFailure::OutOfMemory);
+            changes.put_sink_position(&self.name, &position)?;
         }
         Ok(())
     }
@@ -80,8 +87,11 @@ pub(super) fn admit_delivery(
 ) -> Result<Saved<Admission>> {
     let state = &mut pass.sinks[pass.at];
     let last = pass.last.as_ref();
-    with_outcome_saved(open, &mut pass.report, last, |work, held, now| {
+    let saved = with_outcome_saved(open, &mut pass.report, last, |work, held, now| {
         let changes = work.changes;
+        // Refusals seen since the previous callback follow its saved outcome and precede
+        // this admission. A failure from the next callback can therefore supersede them.
+        state.stage_memory_refusal(changes)?;
         let delivery = &next.delivery;
         if let Some(reason) = unavailable(open, runner, delivery, Some(changes))? {
             return Ok(reason);
@@ -112,7 +122,9 @@ pub(super) fn admit_delivery(
         let details = delivery.details();
         stage_outcome(changes, details, outcome, now, Some(work.catalog))?;
         Ok(Admission::Settled)
-    })
+    })?;
+    state.memory_refused = false;
+    Ok(saved)
 }
 
 /// Reads the header again under the writer's turn if a write may have changed the reader's
@@ -187,7 +199,7 @@ pub(super) fn with_outcome_saved<T>(
     let result = stage(work, &mut held, now)?;
     staged.commit(Bookkeeping)?;
     if let Some(called) = saved {
-        report.count_saved_outcome(open, called);
+        report.count_saved_outcome(open, called, retry);
     }
     Ok(Saved { result, retry })
 }

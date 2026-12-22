@@ -25,6 +25,7 @@ struct Caller {
 }
 
 const INDEX_BYTES: u64 = node::<(u64, usize)>();
+const SAVE_COUNTS: usize = 32;
 
 /// A first-in, first-out queue that can also find an entry by its hash.
 ///
@@ -155,28 +156,41 @@ impl AccessDenials {
         }
     }
 
-    /// Saves one caller at a time, without holding the pending counts lock during the write.
-    /// A failed save keeps its counts. New refusals from the caller being saved stay queued.
+    /// Saves at most one batch per caller, without holding the pending lock during a write.
+    /// Returns whether a caller that made progress still has counts queued. Callers refused
+    /// for room keep their counts and move to the back so the other callers get a turn.
     pub(crate) fn save_each(
         &self,
         save: &mut dyn FnMut(PrincipalRef<'_>, &[Count]) -> Result<()>,
-    ) -> Result<u64> {
+    ) -> Result<bool> {
         let mut pending = locked(&self.pending);
         let Some(queue) = pending.as_ref() else {
-            return Ok(0);
+            return Ok(false);
         };
         let callers = queue.entries.len();
-        for saved_callers in 0..callers {
-            let Some((_, caller @ Caller { saving: false, .. })) =
-                pending.as_mut().and_then(|queue| queue.entries.front_mut())
-            else {
-                return Ok(saved_callers as u64);
+        let mut more = false;
+        for _ in 0..callers {
+            let queue = pending.as_mut().expect("the queue being saved");
+            let Some((_, caller @ Caller { saving: false, .. })) = queue.entries.front_mut() else {
+                break;
             };
-            let counts = caller.counts.entries.iter().map(|(_, count)| count);
+            let counts = caller
+                .counts
+                .entries
+                .iter()
+                .take(SAVE_COUNTS)
+                .map(|(_, count)| count);
             let bytes = counts.len() * size_of::<Count>()
                 + counts.clone().map(|c| c.target.len()).sum::<usize>();
             let mut copy = caller.counts.held.split(0);
-            copy.grow(bytes as u64)?;
+            if let Err(error) = copy.grow(bytes as u64) {
+                if !matches!(error, Error::MemoryLimitExceeded { .. }) {
+                    return Err(error);
+                }
+                let (hash, caller) = queue.pop();
+                queue.push(hash, caller);
+                continue;
+            }
             let principal = caller.principal.clone();
             let saved: Vec<_> = counts.cloned().collect();
             caller.saving = true;
@@ -184,55 +198,48 @@ impl AccessDenials {
             let result = catch_unwind(AssertUnwindSafe(|| save(principal.as_deref(), &saved)));
             drop(principal);
             pending = locked(&self.pending);
-            // While saving, the caller stays at the front of the queue.
-            let finish_without_caller = |pending, result: std::thread::Result<Result<()>>| {
-                drop(pending);
-                result
-                    .unwrap_or_else(|panic| resume_unwind(panic))
-                    .map(|()| saved_callers as u64)
-            };
-            let Some(queue) = pending.as_mut() else {
-                return finish_without_caller(pending, result);
-            };
-            let Some((_, caller)) = queue.entries.front_mut() else {
-                return finish_without_caller(pending, result);
-            };
+            // Other saves cannot move the front while its write is in flight.
+            let queue = pending.as_mut().expect("the queue being saved");
+            let (_, caller) = queue.entries.front_mut().expect("the caller being saved");
             caller.saving = false;
-            match result {
+            let progressed = match result {
                 Ok(Ok(())) => {
-                    for ((_, count), old) in caller.counts.entries.iter_mut().zip(&saved) {
+                    // Return only increments noted during this save to the back of the queue.
+                    let counts = &mut caller.counts;
+                    for old in &saved {
+                        let (hash, mut count) = counts.pop();
                         count.count = count.count.saturating_sub(old.count);
+                        if count.count == 0 {
+                            let bytes = INDEX_BYTES + count.target.capacity() as u64;
+                            counts.held.shrink(bytes);
+                        } else {
+                            counts.push(hash, count);
+                        }
                     }
+                    true
                 }
+                Ok(Err(
+                    Error::DiskLimitExceeded { .. }
+                    | Error::DiskFull { .. }
+                    | Error::MemoryLimitExceeded { .. },
+                )) => false,
                 Ok(Err(error)) => return Err(error),
                 Err(panic) => {
                     drop(pending);
                     resume_unwind(panic);
                 }
-            }
-            // Take every count off the front once and put back those still above zero, so the
-            // saved ones are dropped and the rest, including counts first noted during the save,
-            // stay in the order they were first noted.
-            let counts = &mut caller.counts;
-            for _ in 0..counts.entries.len() {
-                let (hash, count) = counts.pop();
-                if count.count == 0 {
-                    let bytes = INDEX_BYTES + count.target.capacity() as u64;
-                    counts.held.shrink(bytes);
-                } else {
-                    counts.push(hash, count);
-                }
-            }
+            };
             let (hash, caller) = queue.pop();
             if caller.counts.entries.is_empty() {
                 queue.held.shrink(INDEX_BYTES);
             } else {
+                more |= progressed;
                 queue.push(hash, caller);
             }
         }
         if pending.as_ref().is_some_and(|q| q.entries.is_empty()) {
             *pending = None;
         }
-        Ok(callers as u64)
+        Ok(more)
     }
 }

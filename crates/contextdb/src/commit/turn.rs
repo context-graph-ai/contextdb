@@ -154,6 +154,12 @@ impl<'a> Held<'a> {
         Ok(Stage(self, staged))
     }
 
+    /// Begins a planned statement, keeping INSERT's row changes in memory for upserts
+    /// and for dispatching triggers on the resulting operations.
+    pub(crate) fn stage_plan(self, plan: &Plan, reader: &query::Reader) -> Result<Stage<'a>> {
+        self.stage(!matches!(plan, Plan::Insert(_)), reader)
+    }
+
     /// A statement's transaction begun under the turn for `reader`, numbered before it runs,
     /// and written through when `through` says so.
     pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {

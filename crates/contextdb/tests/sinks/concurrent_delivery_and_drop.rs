@@ -1096,9 +1096,8 @@ impl contextdb::Clock for AfterRefusal {
     }
 }
 
-/// A function replaced after its delivery was refused and before the refusal is saved leaves
-/// the sink clean: nothing is saved for the old function, and the replacement takes the
-/// delivery in the same pass.
+/// Replacing a function before its refusal is saved leaves the delivery waiting for the next
+/// pass, with the sink's attempt count and failure status intact.
 #[test]
 fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean() {
     let folder = folder("function-replaced-during-refusal");
@@ -1129,6 +1128,15 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
     let report = db.run_maintenance_cycle().unwrap();
     let replaced = replaced.lock().unwrap().take();
     assert!(matches!(replaced, Some(Ok(()))), "{replaced:?}");
+    assert_eq!(report.delivered, Some(0));
+    assert_eq!(report.work_remaining, Some(true));
+    assert!(rows(&*db, "SELECT id FROM runs").is_empty());
+    let shown = sink_row(&db, "runner");
+    assert_eq!(shown["waiting"], Value::Int64(1));
+    assert_eq!(shown["attempts"], Value::Int64(0));
+    assert_eq!(shown["last_failure"], Value::Null);
+
+    let report = db.run_maintenance_cycle().unwrap();
     assert_eq!(report.delivered, Some(1));
     assert_eq!(rows(&*db, "SELECT id FROM runs"), [[Value::Int64(101)]]);
     let shown = sink_row(&db, "runner");
@@ -1273,3 +1281,5 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
         assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(true));
     }
 }
+
+include!("callback_metrics.rs");

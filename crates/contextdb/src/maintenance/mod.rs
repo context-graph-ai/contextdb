@@ -65,18 +65,18 @@ pub(crate) fn cycle(
         report.reclaimed_bytes = before.zip(length()).map(|(was, is)| was.saturating_sub(is));
         result
     }));
-    let result = result.unwrap_or_else(|panic| Err(crate::system::panicked(&*panic)));
-    match &result {
-        Ok(again) => {
+    let result = result
+        .unwrap_or_else(|panic| Err(crate::system::panicked(&*panic)))
+        .and_then(|(again, schedule_failure)| {
             // A delivery held by another pass, a PURGE or a seek is work left, though this cycle
             // does not wait for it.
             let busy = report.work_remaining == Some(true);
-            report.work_remaining = Some(*again || busy || report.compaction_waiting_on.is_some());
-        }
+            report.work_remaining = Some(again || busy || report.compaction_waiting_on.is_some());
+            schedule_failure.map_or(Ok(again), Err)
+        });
+    if let Err(error) = &result {
         // A failure a step named in full is kept.
-        Err(error) => {
-            report.failure.get_or_insert_with(|| error.to_string());
-        }
+        report.failure.get_or_insert_with(|| error.to_string());
     }
     publish(open, report.clone());
     result.map(|again| (report, again))
@@ -109,7 +109,7 @@ fn stages(
     state: &State,
     partial: bool,
     report: &mut MaintenanceReport,
-) -> Result<bool> {
+) -> Result<(bool, Option<Error>)> {
     let recovery = recover(open, report)?;
     // A cancel returns the interruption from the stage it reaches.
     let begun = open.cancels(0);
@@ -120,7 +120,8 @@ fn stages(
         }),
     };
     let delivery = deliver(open, report)?;
-    let mut changed = run_schedules(open)? || delivery.progressed;
+    let schedules = run_schedules(open);
+    let mut changed = schedules.as_ref().is_ok_and(|&ran| ran) || delivery.progressed;
     // Rows removed in this cycle are gone before its vector steps, which build for what stays.
     let more_removal = remove::run(open, state, report, &check)?;
     changed |= report.removed_records.unwrap_or(0) > 0 || report.removal_advanced == Some(true);
@@ -130,7 +131,13 @@ fn stages(
     });
     let delivery_deferred = delivery.deferred;
     drop(delivery);
-    changed |= open.access_denials.save_each(&mut |principal, counts| {
+    {
+        let turn = open.turn()?;
+        let before = open.newest()?.0.commit();
+        open.delete_old_events_over_cap(&turn, None)?;
+        changed |= open.newest()?.0.commit() != before;
+    }
+    let more_denials = open.access_denials.save_each(&mut |principal, counts| {
         let mut staged = open.turn()?.begin()?;
         let changes = staged.work().changes;
         // The commit summary supplies the time of every refusal saved with it.
@@ -144,16 +151,11 @@ fn stages(
             changes.put_event(commit, change).map(drop)
         });
         let (staged, ()) = staged.finish_staging(result).map_err(|r| r.into_error())?;
-        staged.commit(Refusals { principal })
-    })? > 0;
-    let (view, catalog) = {
-        let turn = open.turn()?;
-        let before = open.newest()?.0.commit();
-        open.delete_old_events_over_cap(&turn, None)?;
-        let newest = open.newest()?;
-        changed |= newest.0.commit() != before;
-        newest
-    };
+        staged.commit(Refusals { principal })?;
+        changed = true;
+        Ok(())
+    })?;
+    let (view, catalog) = open.newest()?;
     let mut listed = open.quota.lease(0, "maintenance")?;
     let totals = locked(&open.live).clone();
     let work = vector::unindexed_work(&view, &catalog, &mut listed, &totals)?;
@@ -293,10 +295,12 @@ fn stages(
     // Recovery leaves vector work and compaction for the following cycle, even
     // when this step classified the final page. Deliveries ready now and unfinished removal
     // sweeps can go on even when this cycle removed nothing.
-    Ok(recovery.is_some()
+    let again = recovery.is_some()
         || more_delivery
+        || more_denials
         || more_removal == remove::Remaining::Ready
-        || changed && (runnable || more_compaction))
+        || changed && (runnable || more_compaction);
+    Ok((again, schedules.err()))
 }
 
 /// Keeps in the folder's `space` file the partitions refused for room, each with the stamp of
@@ -530,7 +534,7 @@ pub(crate) fn export(
 /// Runs due schedules against one clock sample. Reports committed progress.
 /// TX schedules pause on an open without code. An event schedule saves its
 /// tick and next due time together even when no route matches.
-pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
+fn run_schedules(open: &Arc<Open>) -> Result<bool> {
     use crate::types::MissedTickPolicy::*;
     let Some(_running) = crate::system::try_locked(&open.triggers.running) else {
         return Ok(false);
@@ -653,6 +657,7 @@ pub(crate) fn run_schedules(open: &Arc<Open>) -> Result<bool> {
                     settlement.commit(Bookkeeping)?;
                 }
                 failure.get_or_insert(error);
+                break;
             }
             changed = true;
         }

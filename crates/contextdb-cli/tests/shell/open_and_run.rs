@@ -1,4 +1,67 @@
 #[test]
+fn offline_event_status_keeps_saved_sink_metrics() {
+    let (dir, store) = folder_with_store("offline-event-status");
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.maintenance = contextdb::Maintenance::Caller;
+    let writer = Database::open_with_options(&store, options).unwrap();
+    for sql in [
+        "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
+        "CREATE TABLE runs (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE FUNCTION copy_job AS 'INSERT INTO runs VALUES ($jobs.id, $jobs.label)'",
+        "CREATE EVENT TYPE made WHEN INSERT ON jobs",
+        "CREATE SINK runner FUNCTION copy_job MAX_WAITING_BYTES 512 OVERFLOW_POLICY 'drop-oldest'",
+        "CREATE ROUTE job_route EVENT made TO runner",
+    ] {
+        run_sql(&writer, sql);
+    }
+    // Overflow drops the oldest deliveries. A remaining job fails its delivery's NOT NULL check.
+    for id in 0..16 {
+        run_sql(&writer, &format!("INSERT INTO jobs VALUES ({id}, NULL)"));
+    }
+    writer.run_maintenance_cycle().unwrap();
+    let saved = writer.sink_metrics("runner").unwrap();
+    assert!(saved.queued > 0, "{saved:?}");
+    assert!(saved.waiting_bytes > 0, "{saved:?}");
+    assert!(saved.missed_deliveries > 0, "{saved:?}");
+    assert!(saved.missed_before.is_some(), "{saved:?}");
+    assert!(saved.blocked_on_event.is_some(), "{saved:?}");
+    assert!(saved.entries_examined > 0, "{saved:?}");
+    writer.close().unwrap();
+
+    let run = run_json(&dir, &store, ".events status\n").ok();
+    let printed = documents(&run.stdout);
+    let event_status = &printed[0]["events"];
+    assert_eq!(event_status["live"], false, "{event_status}");
+    let sinks = event_status["sinks"].as_array().unwrap();
+    assert_eq!(sinks.len(), 1, "{event_status}");
+    let sink = &sinks[0];
+    assert_eq!(sink["name"], "runner");
+    assert_eq!(sink.get("callback_registered"), Some(&Json::Null));
+    let metrics = &sink["metrics"];
+    let expected = json!(saved);
+    for key in [
+        "queued",
+        "waiting_bytes",
+        "missed_deliveries",
+        "missed_before",
+        "blocked_on_event",
+        "uncertain",
+    ] {
+        assert_eq!(metrics.get(key), expected.get(key), "{key}: {metrics}");
+    }
+    for key in [
+        "delivered",
+        "retried",
+        "permanent_failures",
+        "entries_examined",
+        "window_refusals",
+        "window_refused",
+    ] {
+        assert_eq!(metrics.get(key), Some(&Json::Null), "{key}: {metrics}");
+    }
+}
+
+#[test]
 fn reading_a_missing_store_is_refused_and_creates_nothing() {
     let (dir, store) = folder_with_store("reading-a-missing-store");
 

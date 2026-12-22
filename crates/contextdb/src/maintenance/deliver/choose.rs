@@ -103,11 +103,12 @@ pub(super) fn select(
     let (view, catalog) = open.newest()?;
     let looked = (&view, &*catalog);
     loop {
-        let scanned = state.scan;
+        let mut examined = 0;
         let candidate = next_candidate(
             looked,
             runner,
             state,
+            &mut examined,
             &|_| None,
             &|id, record, event_type, pending, bytes| {
                 prepare_delivery(
@@ -120,10 +121,10 @@ pub(super) fn select(
                 )
             },
         )?;
-        if !matches!(candidate, Candidate::End) && state.scan != scanned {
+        if examined != 0 {
             open.deliveries
                 .with_or_create_sink_counters(&open.quota, &state.name, |counters| {
-                    counters.metrics.entries_examined += 1
+                    counters.metrics.entries_examined += examined
                 })?;
         }
         let memory_refused = match candidate {
@@ -169,7 +170,7 @@ fn has_ready_delivery(
             .map(|tried| tried.action)
     };
     loop {
-        match next_candidate(looked, runner, state, &skip, &|_, _, _, _, _| {
+        match next_candidate(looked, runner, state, &mut 0, &skip, &|_, _, _, _, _| {
             Ok(Candidate::Selected(()))
         })? {
             Candidate::Selected(()) => return Ok(true),
@@ -184,11 +185,12 @@ fn has_ready_delivery(
 /// it (`Wrap`). The sink's position moves past each delivery looked at. Of an event's routes to
 /// the sink, the first by name is chosen; the others become pending with it and are chosen
 /// next. For the same runner, skip memory refusals and stop at a failed call.
-/// Hands each eligible delivery to `choose` while its event is lent. Counts nothing.
+/// Hands each eligible delivery to `choose` while its event is lent. Counts matching log entries.
 fn next_candidate<T>(
     (view, catalog): (&View, &Catalog),
     runner: &Runner,
     state: &mut SinkState,
+    examined: &mut u64,
     skip: &dyn Fn(PendingId<'_>) -> Option<OnRetry>,
     choose: &impl Fn(
         PendingId<'_>,
@@ -216,9 +218,9 @@ fn next_candidate<T>(
             Ok(Candidate::Skipped(None))
         }
     };
-    let sink = state.name.as_str();
     let mut found = None;
     if !state.in_log {
+        let sink = state.name.as_str();
         let after = state
             .pending_after
             .as_ref()
@@ -252,7 +254,14 @@ fn next_candidate<T>(
                 state.clear_pending_after();
                 state.pending_after = next;
             }
+            if matches!(candidate, Candidate::End) {
+                state.clear_wrap();
+            }
             return Ok(candidate);
+        }
+        if matches!(state.wrap, Wrap::UpTo(..)) {
+            state.clear_wrap();
+            return Ok(Candidate::End);
         }
         state.in_log = true;
     }
@@ -262,14 +271,15 @@ fn next_candidate<T>(
     if let Wrap::AfterLog(last, route) = &state.wrap
         && state.from_log >= LOG_SHARE
     {
-        view.pending_deliveries(sink, None, &mut |id, _| {
+        view.pending_deliveries(&state.name, None, &mut |id, _| {
             spent = (id.event, id.route) <= (*last, route.as_str());
             Ok(false)
         })?;
         if !spent {
-            state.wrap = Wrap::No;
+            state.clear_wrap();
         }
     }
+    let sink = state.name.as_str();
     let range = (Included(state.scan), Unbounded);
     view.events_oldest_first(range, &mut |event, bytes| {
         if spent {
@@ -281,6 +291,7 @@ fn next_candidate<T>(
         let Some(route) = saved.routes_to(sink).next() else {
             return Ok(true);
         };
+        *examined += 1;
         let route = route.route;
         let id = PendingId { sink, event, route };
         found = Some(match skip(id) {
@@ -298,7 +309,7 @@ fn next_candidate<T>(
         state.in_log = false;
         state.wrap = Wrap::UpTo(last, last_route);
         state.from_log = 0;
-        return next_candidate((view, catalog), runner, state, skip, choose);
+        return next_candidate((view, catalog), runner, state, examined, skip, choose);
     };
     if matches!(candidate, Candidate::Selected(_)) {
         // Its other routes, pending once it is marked, are looked at next.

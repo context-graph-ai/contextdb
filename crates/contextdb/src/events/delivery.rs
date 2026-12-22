@@ -12,7 +12,7 @@ use crate::sql::ast::NamedDeclaration;
 use crate::store::{PendingState, Read as _, View};
 use crate::system::locked;
 use crate::types::event::{CommitCause, EventId};
-use crate::types::{Error, Principal, Result, SinkError, SinkEvent};
+use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -49,6 +49,9 @@ impl ConnectedSink {
 /// pass reads no event twice. A seek resets the scan.
 pub(crate) struct SinkCounters {
     pub(crate) metrics: SinkMetrics,
+    /// Deliveries settled in this open with at least one uncertain call, and a committed
+    /// watermark at which they had all settled.
+    pub(crate) settled_uncertain: Option<(TxId, u64)>,
     pub(crate) scan: Option<EventId>,
     _held: Lease,
 }
@@ -103,7 +106,7 @@ pub(crate) struct Resume {
     /// The sink of `stops` that made the pass's last call.
     caller: usize,
     /// Charges `stops`, moved from the pass that made them.
-    _held: Lease,
+    held: Lease,
 }
 
 /// Where a pass that made all its calls left one sink.
@@ -123,7 +126,7 @@ impl Resume {
         Self {
             stops,
             caller,
-            _held: held,
+            held,
         }
     }
 
@@ -140,7 +143,10 @@ impl Resume {
     /// Forgets where the pass left `sink`, which a seek moved or a drop removed.
     fn reset(&mut self, sink: &str) {
         for stop in self.stops.iter_mut().filter(|stop| stop.sink == sink) {
-            (stop.after, stop.from_log) = (None, 0);
+            if let Some((_, route)) = stop.after.take() {
+                self.held.shrink(route.len() as u64);
+            }
+            stop.from_log = 0;
         }
     }
 }
@@ -291,6 +297,7 @@ impl Deliveries {
             let held = quota.lease((sink.len() + 256) as u64, "sink counters")?;
             counters.entry(sink.into()).or_insert(SinkCounters {
                 metrics: SinkMetrics::default(),
+                settled_uncertain: None,
                 scan: None,
                 _held: held,
             })
@@ -329,8 +336,14 @@ impl Deliveries {
         key: &mut Lease,
     ) -> Result<SinkMetrics> {
         let mut metrics = SinkMetrics::default();
+        let mut settled_uncertain = 0;
         if live && let Some(kept) = locked(&self.counters).get(sink) {
             metrics = kept.metrics.clone();
+            if let Some((at, count)) = kept.settled_uncertain
+                && at <= view.commit()
+            {
+                settled_uncertain = count;
+            }
         }
         let position = view.sink_position(sink, key)?;
         metrics.queued = position.map_or(0, |position| position.waiting);
@@ -338,15 +351,19 @@ impl Deliveries {
         metrics.missed_deliveries = position.map_or(0, |position| position.missed_deliveries);
         metrics.missed_before = position.and_then(|position| position.missed_before);
         metrics.blocked_on_event = None;
-        let mut uncertain = 0;
+        let mut pending_uncertain = 0;
         view.pending_deliveries(sink, None, &mut |id, delivery| {
             if delivery.failed() && metrics.blocked_on_event.is_none() {
                 metrics.blocked_on_event = Some(id.event);
             }
-            uncertain += u64::from(delivery.state != PendingState::Idle);
+            pending_uncertain += u64::from(delivery.state != PendingState::Idle);
             Ok(true)
         })?;
-        metrics.uncertain = metrics.uncertain.max(uncertain);
+        // Settled and pending deliveries are disjoint. The live count can be higher if
+        // a callback returned more than one uncertain outcome for the same delivery.
+        metrics.uncertain = metrics
+            .uncertain
+            .max(settled_uncertain.saturating_add(pending_uncertain));
         Ok(metrics)
     }
 
