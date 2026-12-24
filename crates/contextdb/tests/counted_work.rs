@@ -1114,7 +1114,7 @@ fn a_filtered_search_under_the_default_read_limits_works_in_proportion_to_the_co
         let (ctx, ids) = (format!("c{c}"), c * 1250 + 1..=(c + 1) * 1250);
         support::load_docs(&db, ids, &ctx, |n| support::gathered(n, 16));
     }
-    support::maintenance(&db);
+    support::index_all(&db);
     let session = ReadSession::open(&folder, ReadLimits::default()).unwrap();
     let query = support::gathered(60_000, 16);
     let work = |filter: &str, mode: &str| {

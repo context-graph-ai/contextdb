@@ -3,11 +3,11 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 
 use crate::memory::{Lease, Quota, node};
-use crate::system::locked;
+use crate::system::{Ordered, ordered};
 use crate::types::event::{AccessDenialRule as Rule, PrincipalRef};
 use crate::types::{Error, Principal, Result};
 
@@ -87,7 +87,7 @@ impl<T> Fifo<T> {
 
 /// Groups refused writes by caller, target and rule until maintenance records them.
 pub(crate) struct AccessDenials {
-    pending: Mutex<Option<Fifo<Caller>>>,
+    pending: Ordered<Option<Fifo<Caller>>, 4>,
     hashes: RandomState,
     dropped: Arc<AtomicU64>,
 }
@@ -95,7 +95,7 @@ pub(crate) struct AccessDenials {
 impl AccessDenials {
     pub(crate) fn new(dropped: Arc<AtomicU64>) -> Self {
         Self {
-            pending: Mutex::default(),
+            pending: Ordered::default(),
             hashes: RandomState::new(),
             dropped,
         }
@@ -116,7 +116,7 @@ impl AccessDenials {
             rule,
             count: 1,
         };
-        let mut pending = locked(&self.pending);
+        let mut pending = ordered(&self.pending);
         let lease = || quota.lease(0, "access denials").expect("a zero-byte lease");
         let callers = pending.get_or_insert_with(|| Fifo::new(lease()));
         let principal_hash = self.hashes.hash_one(principal);
@@ -156,90 +156,92 @@ impl AccessDenials {
         }
     }
 
-    /// Saves at most one batch per caller, without holding the pending lock during a write.
-    /// Returns whether a caller that made progress still has counts queued. Callers refused
-    /// for room keep their counts and move to the back so the other callers get a turn.
-    pub(crate) fn save_each(
+    /// Save one batch. If one principal needs more room, try the others once.
+    pub(crate) fn save_refused_write_counts(
         &self,
         save: &mut dyn FnMut(PrincipalRef<'_>, &[Count]) -> Result<()>,
     ) -> Result<bool> {
-        let mut pending = locked(&self.pending);
-        let Some(queue) = pending.as_ref() else {
+        let callers = ordered(&self.pending)
+            .as_ref()
+            .map_or(0, |q| q.entries.len());
+        for i in 0..callers {
+            match self.save_front(save) {
+                Err(Error::MemoryLimitExceeded { .. }) if i + 1 < callers => continue,
+                result => return result,
+            }
+        }
+        Ok(false)
+    }
+
+    fn save_front(
+        &self,
+        save: &mut dyn FnMut(PrincipalRef<'_>, &[Count]) -> Result<()>,
+    ) -> Result<bool> {
+        let mut pending = ordered(&self.pending);
+        let Some(queue) = pending.as_mut() else {
             return Ok(false);
         };
-        let callers = queue.entries.len();
-        let mut more = false;
-        for _ in 0..callers {
-            let queue = pending.as_mut().expect("the queue being saved");
-            let Some((_, caller @ Caller { saving: false, .. })) = queue.entries.front_mut() else {
-                break;
-            };
-            let counts = caller
-                .counts
-                .entries
-                .iter()
-                .take(SAVE_COUNTS)
-                .map(|(_, count)| count);
-            let bytes = counts.len() * size_of::<Count>()
-                + counts.clone().map(|c| c.target.len()).sum::<usize>();
-            let mut copy = caller.counts.held.split(0);
-            if let Err(error) = copy.grow(bytes as u64) {
-                if !matches!(error, Error::MemoryLimitExceeded { .. }) {
-                    return Err(error);
-                }
-                let (hash, caller) = queue.pop();
-                queue.push(hash, caller);
-                continue;
+        let Some((_, caller @ Caller { saving: false, .. })) = queue.entries.front_mut() else {
+            return Ok(false);
+        };
+        let counts = caller
+            .counts
+            .entries
+            .iter()
+            .take(SAVE_COUNTS)
+            .map(|(_, count)| count);
+        let bytes = counts.len() * size_of::<Count>()
+            + counts.clone().map(|c| c.target.len()).sum::<usize>();
+        let mut copy = caller.counts.held.split(0);
+        if let Err(error) = copy.grow(bytes as u64) {
+            if !matches!(error, Error::MemoryLimitExceeded { .. }) {
+                return Err(error);
             }
-            let principal = caller.principal.clone();
-            let saved: Vec<_> = counts.cloned().collect();
-            caller.saving = true;
-            drop(pending);
-            let result = catch_unwind(AssertUnwindSafe(|| save(principal.as_deref(), &saved)));
-            drop(principal);
-            pending = locked(&self.pending);
-            // Other saves cannot move the front while its write is in flight.
-            let queue = pending.as_mut().expect("the queue being saved");
-            let (_, caller) = queue.entries.front_mut().expect("the caller being saved");
-            caller.saving = false;
-            let progressed = match result {
-                Ok(Ok(())) => {
-                    // Return only increments noted during this save to the back of the queue.
-                    let counts = &mut caller.counts;
-                    for old in &saved {
-                        let (hash, mut count) = counts.pop();
-                        count.count = count.count.saturating_sub(old.count);
-                        if count.count == 0 {
-                            let bytes = INDEX_BYTES + count.target.capacity() as u64;
-                            counts.held.shrink(bytes);
-                        } else {
-                            counts.push(hash, count);
-                        }
-                    }
-                    true
-                }
-                Ok(Err(
-                    Error::DiskLimitExceeded { .. }
-                    | Error::DiskFull { .. }
-                    | Error::MemoryLimitExceeded { .. },
-                )) => false,
-                Ok(Err(error)) => return Err(error),
-                Err(panic) => {
-                    drop(pending);
-                    resume_unwind(panic);
-                }
-            };
             let (hash, caller) = queue.pop();
-            if caller.counts.entries.is_empty() {
-                queue.held.shrink(INDEX_BYTES);
-            } else {
-                more |= progressed;
-                queue.push(hash, caller);
+            queue.push(hash, caller);
+            return Err(error);
+        }
+        let principal = caller.principal.clone();
+        let saved: Vec<_> = counts.cloned().collect();
+        caller.saving = true;
+        drop(pending);
+        let result = catch_unwind(AssertUnwindSafe(|| save(principal.as_deref(), &saved)));
+        drop(principal);
+        pending = ordered(&self.pending);
+        // Other saves cannot move the front while its write is in flight.
+        let queue = pending.as_mut().expect("the queue being saved");
+        let (_, caller) = queue.entries.front_mut().expect("the caller being saved");
+        caller.saving = false;
+        if let Ok(Ok(())) = result {
+            // Return only increments noted during this save to the back of the queue.
+            let counts = &mut caller.counts;
+            for old in &saved {
+                let (hash, mut count) = counts.pop();
+                count.count = count.count.saturating_sub(old.count);
+                if count.count == 0 {
+                    let bytes = INDEX_BYTES + count.target.capacity() as u64;
+                    counts.held.shrink(bytes);
+                } else {
+                    counts.push(hash, count);
+                }
+            }
+        }
+        let (hash, caller) = queue.pop();
+        if caller.counts.entries.is_empty() {
+            queue.held.shrink(INDEX_BYTES);
+        } else {
+            queue.push(hash, caller);
+        }
+        match result {
+            Ok(saved) => saved?,
+            Err(panic) => {
+                drop(pending);
+                resume_unwind(panic)
             }
         }
         if pending.as_ref().is_some_and(|q| q.entries.is_empty()) {
             *pending = None;
         }
-        Ok(more)
+        Ok(pending.is_some())
     }
 }

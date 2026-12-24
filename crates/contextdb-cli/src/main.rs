@@ -10,7 +10,7 @@ mod tests;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use contextdb::{
-    Database, DatabaseOpenOptions, DiskLimit, Maintenance, MemoryLimit, ReadLimits, ReadSession,
+    Database, DatabaseOpenOptions, DiskLimit, MemoryLimit, ReadLimits, ReadSession,
     ReadSessionOptions,
 };
 use output::Output;
@@ -29,7 +29,6 @@ use std::{
     after_help = "SQL ends at ;. .help lists shell commands. Refusals continue by default and fail piped runs.
 Read sessions create nothing. --write creates a missing store and waits for an existing writer.
 Read statements have no row or byte ceiling unless given; time defaults to 5,000 ms; read memory to 16 MiB.
-A piped writer defaults to caller-driven maintenance and runs one cycle before close.
 Exit: 0 success; 1 refused input or storage failure; 2 invalid arguments; 130 interrupted."
 )]
 struct Args {
@@ -52,9 +51,6 @@ struct Args {
     /// A file of declarations, applied when the store is opened. May be given more than once.
     #[arg(long, requires = "write")]
     definition: Vec<PathBuf>,
-    /// engine or caller; requires --write.
-    #[arg(long, value_parser=maintenance, requires="write")]
-    maintenance: Option<Maintenance>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..), requires="write")]
     maintenance_poll_ms: Option<u64>,
     #[arg(long)]
@@ -134,13 +130,6 @@ enum Inspect {
     SyncApplyState {
         path: PathBuf,
     },
-}
-fn maintenance(text: &str) -> Result<Maintenance, String> {
-    match text {
-        "engine" => Ok(Maintenance::Engine),
-        "caller" => Ok(Maintenance::Caller),
-        _ => Err("use engine or caller".into()),
-    }
 }
 impl Args {
     fn limits(&self) -> ReadLimits {
@@ -258,16 +247,10 @@ fn run(
     output: Output,
 ) -> contextdb::Result<u8> {
     let terminal = std::io::stdin().is_terminal();
-    let mode = args.maintenance.unwrap_or(if terminal {
-        Maintenance::Engine
-    } else {
-        Maintenance::Caller
-    });
     let writer = if args.write {
         let mut options = DatabaseOpenOptions::default();
         options.memory_limit = args.memory_limit;
         options.disk_limit = args.disk_limit;
-        options.maintenance = mode;
         for file in definitions {
             options.definition(&file.name, &file.text);
         }
@@ -306,34 +289,13 @@ fn run(
         }
     });
     interrupt::install().expect("installing the Ctrl-C handler");
-    let store = shell::Store {
-        reader,
-        writer,
-        mode,
-    };
+    let store = shell::Store { reader, writer };
     let (ok, interrupted) = shell::run(&store, output, args.stop_at_first_refusal, terminal);
-    let cycled = finish(store, terminal, output)?;
-    Ok(if interrupted {
-        130
-    } else {
-        u8::from(!(ok && cycled))
-    })
-}
-/// The run's end, however it ended: a piped caller-driven writer's closing cycle, whether it
-/// succeeded, and the close, whose failure is the run's.
-fn finish(store: shell::Store, terminal: bool, output: Output) -> contextdb::Result<bool> {
     drop(store.reader);
-    let Some(db) = store.writer else {
-        return Ok(true);
-    };
-    let cycle = || {
-        db.run_maintenance_cycle()
-            .map_err(|e| output.error(&e, None))
-    };
-    let cycled = terminal || store.mode != Maintenance::Caller || cycle().is_ok();
-    db.close()
-        .map(|()| cycled)
-        .map_err(contextdb::CloseError::into_error)
+    if let Some(db) = store.writer {
+        db.close().map_err(contextdb::CloseError::into_error)?;
+    }
+    Ok(if interrupted { 130 } else { u8::from(!ok) })
 }
 /// Opens for writing without the store's code, which the program owns: its schedules wait, and
 /// a write to a table with a trigger is refused.

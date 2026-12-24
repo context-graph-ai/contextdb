@@ -155,7 +155,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             tx.commit().unwrap();
             let delivered = connect(&db, "audit").events;
             let refused = db
-                .connect_sink("undeclared", None, |_| Ok(()))
+                .connect_sink("undeclared", None, |_, _, answer| answer.success())
                 .err()
                 .unwrap();
             assert!(matches!(refused, Error::SinkNotDeclared { .. }));
@@ -302,7 +302,7 @@ fn trigger_writes_and_the_firing_rows_commit_or_roll_back_together() {
             assert!(delivered.lock().unwrap().is_empty());
             let expected = usize::from(committed) * 2;
             assert_eq!(
-                db.run_maintenance_cycle().unwrap().delivered,
+                db.finish_background_work().unwrap().delivered,
                 Some(expected as u64)
             );
             assert_eq!(delivered.lock().unwrap().len(), expected);
@@ -501,7 +501,7 @@ fn callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_bey
 #[test]
 fn a_sink_is_delivered_to_once_for_each_event() {
     // Runnable sinks bypass pending work; deletes keep defaults; JSON stays inside the limit.
-    for case in "delivered transient uncertain permanent pending denied dropped replacement
+    for case in "delivered transient uncertain skipped pending denied dropped replacement
                     connected starved settled evolved json json12"
         .split_whitespace()
     {
@@ -534,12 +534,12 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         if case == "settled" {
             let (sent, received) = std::sync::mpsc::channel();
             let _connected = db
-                .connect_sink("outgoing", None, move |event| {
+                .connect_sink("outgoing", None, move |_, event, answer| {
                     if event.values()["id"] != Value::Int64(1) {
-                        return Err(SinkError::Permanent("bad".into()));
+                        return answer.skip("bad");
                     }
                     sent.send(event.event_id).unwrap();
-                    Ok(())
+                    answer.success()
                 })
                 .unwrap();
             let refused: String = (1..=256).map(|id| format!("(-{id}),")).collect();
@@ -553,33 +553,36 @@ fn a_sink_is_delivered_to_once_for_each_event() {
             continue;
         }
         if case == "replacement" {
-            replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(&db);
+            replacing_a_sink_repeats_the_event_in_flight(&db);
             continue;
         }
         if case == "connected" {
             a_connection_disconnects_only_its_own_code(&db);
             continue;
         }
+        let (measured, measurement) = std::sync::mpsc::channel();
         let charged = Arc::new(Mutex::new((0, None::<ScopedDatabase>)));
         let attempts = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
         let register = |db: &contextdb::Database, case: &'static str| {
             let seen = attempts.clone();
             let charge = charged.clone();
+            let measured = measured.clone();
             charged.lock().unwrap().1 = Some(db.scoped_with_constraints(None, None, None));
             let contexts = (case == "denied").then(|| context_set(&[]));
             let _connected = db
                 .scoped_with_constraints(contexts, None, None)
-                .connect_sink("outgoing", None, move |event| {
+                .connect_sink("outgoing", None, move |_, event, answer| {
                     let mut charge = charge.lock().unwrap();
                     charge.0 = charge.1.as_ref().unwrap().memory_used().unwrap();
+                    measured.send(()).unwrap();
                     seen.lock().unwrap().push(event.clone());
                     match case {
                         "transient" | "json" | "json12" => {
-                            Err(SinkError::Transient("retry".into()))
+                            answer.failure(SinkError::Transient("retry".into()))
                         }
-                        "uncertain" => Err(SinkError::OutcomeUncertain("retry".into())),
-                        "permanent" => Err(SinkError::Permanent("refused".into())),
-                        _ => Ok(()),
+                        "uncertain" => answer.failure(SinkError::OutcomeUncertain("retry".into())),
+                        "skipped" => answer.skip("refused"),
+                        _ => answer.success(),
                     }
                 })
                 .unwrap();
@@ -625,43 +628,52 @@ fn a_sink_is_delivered_to_once_for_each_event() {
         }
         assert!(attempts.lock().unwrap().is_empty());
         let success = ["delivered", "starved", "evolved"].contains(&case);
-        let pass = db.run_maintenance_cycle().unwrap();
+        if json {
+            // Measure one delivery without stacks leased to concurrent engine jobs.
+            db.step_background_work().unwrap();
+            measurement.recv().unwrap();
+        }
+        let pass = db.finish_background_work().unwrap();
         let ceiling = baseline + bytes as u64 + (1 << 20);
         assert!(!json || charged.lock().unwrap().0 <= ceiling);
-        assert!(case != "dropped" || pass.deferred == Some(0));
-        assert!(case != "starved" || pass.deferred == Some(300));
-        let first = count.min(256) as u64;
+        assert!(case != "dropped" || pass.deferred_deliveries == Some(0));
+        assert!(case != "starved" || pass.deferred_deliveries == Some(300));
+        let first = count as u64;
         assert_eq!(pass.delivered, Some(if success { first } else { 0 }));
         let attempted =
             usize::from(!matches!(case, "pending" | "denied" | "dropped")) * first as usize;
         assert_eq!(attempts.lock().unwrap().len(), attempted);
-        if matches!(case, "pending" | "transient" | "uncertain" | "permanent") {
+        if matches!(case, "pending" | "transient" | "uncertain" | "skipped") {
             let metrics = db.sink_metrics("outgoing").unwrap();
-            assert_eq!(metrics.queued, u64::from(!success && case != "permanent"));
+            assert_eq!(metrics.queued, u64::from(!success && case != "skipped"));
             assert_eq!(metrics.delivered, u64::from(success));
             assert_eq!(metrics.uncertain, u64::from(case == "uncertain"));
-            assert_eq!(metrics.permanent_failures, u64::from(case == "permanent"));
+            let sinks = support::shown(&db, "SHOW SINKS");
+            assert_eq!(
+                sinks[0]["skipped"],
+                Value::Int64(i64::from(case == "skipped"))
+            );
             let status = db.event_bus_status().unwrap();
             assert_eq!(status.event_types[0].name, "added");
             assert_eq!(status.sinks[0].metrics, metrics);
             assert_eq!(status.sinks[0].callback_registered, case != "pending");
             assert_eq!(status.routes[0].sink, "outgoing");
         }
-        // K9: delivered disappears, permanent is terminal, other cases stay pending.
+        // K9: delivered disappears, skipped is terminal, other cases stay pending.
         charged.lock().unwrap().1.take();
         let db = reopen(db, &folder);
         register(&db, "delivered");
         let retry = matches!(case, "transient" | "uncertain" | "pending") || json;
-        let delivered = db.run_maintenance_cycle().unwrap().delivered;
-        assert_eq!(delivered, Some(u64::from(retry || count > 256)));
-        assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+        let delivered = db.finish_background_work().unwrap().delivered;
+        assert_eq!(delivered, Some(u64::from(retry)));
+        assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
         if case != "dropped" {
             let kept = count + 300 * i64::from(case == "starved") - i64::from(case == "evolved");
             assert_eq!(int(&db, "SELECT COUNT(*) FROM notices"), kept);
         }
         charged.lock().unwrap().1.take();
         let calls = attempts.lock().unwrap();
-        assert_eq!(calls.len(), attempted + usize::from(retry || count > 256));
+        assert_eq!(calls.len(), attempted + usize::from(retry));
         for (index, event) in calls.iter().enumerate() {
             assert_eq!(event.route, "notify");
             assert_eq!(event.event_type, "added");
@@ -741,18 +753,18 @@ fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let connect = |code: &'static str| {
         let calls = calls.clone();
-        db.connect_sink("outgoing", None, move |event| {
+        db.connect_sink("outgoing", None, move |_, event, answer| {
             calls
                 .lock()
                 .unwrap()
                 .push((code, event.values()["id"].clone()));
-            Ok(())
+            answer.success()
         })
         .unwrap()
     };
     let deliver = |id: i64| {
         run(db, &format!("INSERT INTO notices (id) VALUES ({id})"));
-        db.run_maintenance_cycle().unwrap().delivered
+        db.finish_background_work().unwrap().delivered
     };
     let first = connect("first");
     assert_eq!(deliver(1), Some(1));
@@ -771,7 +783,7 @@ fn a_connection_disconnects_only_its_own_code(db: &contextdb::Database) {
 }
 
 // The replacement row shares the outcome table's declarations and caller-driven store.
-fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::Database) {
+fn replacing_a_sink_repeats_the_event_in_flight(db: &contextdb::Database) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();
     let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -783,70 +795,76 @@ fn replacing_a_sink_during_a_pass_keeps_one_delivery_per_action(db: &contextdb::
     let (release, resume) = std::sync::mpsc::sync_channel(0);
     let resume = Mutex::new(resume);
     let _connected = db
-        .connect_sink("outgoing", None, move |event| {
+        .connect_sink("outgoing", None, move |_, event, answer| {
             enter(&running, &high);
             seen.lock().unwrap().push(event.event_id);
             started.send(()).unwrap();
             resume.lock().unwrap().recv().unwrap();
             running.fetch_sub(1, SeqCst);
-            Ok(())
+            answer.success()
         })
         .unwrap();
     run(db, "INSERT INTO notices (id) VALUES (1)");
     std::thread::scope(|scope| {
-        let pass = scope.spawn(|| db.run_maintenance_cycle().unwrap());
+        let pass = scope.spawn(|| db.finish_background_work().unwrap());
         entered.recv().unwrap();
+        let (replay, replayed) = std::sync::mpsc::channel();
         let (seen, running, high) = (calls.clone(), active.clone(), peak.clone());
         let _connected = db
-            .connect_sink("outgoing", None, move |event| {
+            .connect_sink("outgoing", None, move |_, event, answer| {
                 enter(&running, &high);
+                replay.send(()).unwrap();
                 seen.lock().unwrap().push(event.event_id);
                 running.fetch_sub(1, SeqCst);
-                Ok(())
+                answer.success()
             })
             .unwrap();
-        // K9/CDB-030: replacement neither holds the commit lock nor duplicates in-flight work.
         run(db, "INSERT INTO notices (id) VALUES (2)");
-        let another = scope.spawn(|| db.run_maintenance_cycle().unwrap());
+        replayed.recv().unwrap();
         release.send(()).unwrap();
-        let delivered =
-            pass.join().unwrap().delivered.unwrap() + another.join().unwrap().delivered.unwrap();
-        assert_eq!(
-            delivered + db.run_maintenance_cycle().unwrap().delivered.unwrap(),
-            2
-        );
+        assert_eq!(pass.join().unwrap().delivered, Some(2));
     });
-    assert_eq!(peak.load(SeqCst), 1, "one worker delivers at a time");
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert!(
-        calls[0] < calls[1],
-        "the pass reads delivery records in order"
+    assert_eq!(
+        peak.load(SeqCst),
+        2,
+        "new code runs while the voided call is out"
     );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0], calls[1]);
+    assert!(calls[1] < calls[2]);
 }
 #[test]
-fn unloadable_head_defers_and_later_deliveries_arrive() {
+fn an_unloadable_head_holds_later_deliveries_in_order() {
     let path = folder("unloadable-head");
     let db = queue_sizes_on(open(&path), [2 << 20, 2 << 20, 2 << 20, 2 << 20, 8]);
     let seen = connect(&db, "outgoing").events;
     run(&db, "CREATE TABLE points(id INT PRIMARY KEY,v VECTOR(2))");
     run(&db, "INSERT INTO points VALUES(1,[1,0])");
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     // Read before the limit is lowered: listing an event reads its 2 MiB body.
     let saved = insert_events(&db);
     let limit = (support::opening::open_floor() + (1 << 20)) as u64;
     db.set_memory_limit(limit).unwrap();
-    let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!((first.delivered, first.deferred), (Some(1), Some(4)));
+    let first = db.finish_background_work().unwrap();
+    assert_eq!(
+        (first.delivered, first.deferred_deliveries),
+        (Some(0), Some(1))
+    );
     assert_eq!(first.vector.maintenance_vectors_done, Some(1));
-    assert_eq!(row_ids(&seen), [5]);
+    assert!(row_ids(&seen).is_empty());
     let m = || db.sink_metrics("outgoing").unwrap();
-    assert_eq!((m().window_refusals, m().queued), (4, 4));
-    assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(4));
-    assert_eq!((m().window_refusals, m().window_refused), (8, true));
-    assert_eq!(m().entries_examined, 5, "each event is counted once");
+    assert_eq!((m().window_refusals, m().queued), (1, 5));
+    assert_eq!(
+        db.finish_background_work().unwrap().deferred_deliveries,
+        Some(1)
+    );
+    assert_eq!((m().window_refusals, m().window_refused), (2, true));
+    assert_eq!(m().entries_examined, 1, "only the head was examined");
     db.set_memory_limit(128 << 20).unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(4));
-    assert_eq!(row_ids(&seen), [5, 1, 2, 3, 4]);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(5));
+    assert_eq!(row_ids(&seen), [1, 2, 3, 4, 5]);
+    assert_eq!(m().entries_examined, 5);
     for event in seen.lock().unwrap().iter() {
         let Value::Int64(id) = event.values()["id"] else {
             panic!("integer id")
@@ -858,7 +876,7 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
             text(&"x".repeat(if id == 5 { 8 } else { 2 << 20 }))
         );
     }
-    assert_eq!((m().window_refusals, m().window_refused), (8, false));
+    assert_eq!((m().window_refusals, m().window_refused), (2, false));
     assert_eq!(m().queued, 0);
 
     // Keep compaction from starting between the two passes.
@@ -867,17 +885,17 @@ fn unloadable_head_defers_and_later_deliveries_arrive() {
     let tail = queue_sizes_on(tail, [8; 256].into_iter().chain([2 << 20]));
     connect(&tail, "outgoing");
     tail.set_memory_limit(limit).unwrap();
-    let first = tail.run_maintenance_cycle().unwrap();
+    let first = tail.finish_background_work().unwrap();
     assert_eq!(first.delivered, Some(256));
-    assert_eq!(first.work_remaining, Some(true));
-    let second = tail.run_maintenance_cycle().unwrap();
-    assert_eq!(second.deferred, Some(1));
+    assert_eq!(first.work_remaining, Some(false));
+    let second = tail.finish_background_work().unwrap();
+    assert_eq!(second.deferred_deliveries, Some(1));
     assert_eq!(second.work_remaining, Some(false));
 }
 #[test]
 fn retry_keeps_body_and_slice_cleanup_is_atomic() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-    for terminal in ["success", "permanent", "purge"] {
+    for terminal in ["success", "skipped", "purge"] {
         let path = folder(&format!("delivery-slices-{terminal}"));
         let db = queue_sizes_on(open(&path), [1 << 20]);
         close(db);
@@ -893,13 +911,16 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
         let tried = Arc::new(Mutex::new(None));
         let first = tried.clone();
         let _connected = db
-            .connect_sink("outgoing", None, move |event| {
+            .connect_sink("outgoing", None, move |_, event, answer| {
                 *first.lock().unwrap() = Some(event.event_id);
-                Err(SinkError::OutcomeUncertain("retry".into()))
+                answer.failure(SinkError::OutcomeUncertain("retry".into()))
             })
             .unwrap();
         bytes.store(0, SeqCst);
-        assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
+        assert_eq!(
+            db.finish_background_work().unwrap().deferred_deliveries,
+            Some(1)
+        );
         let tried = tried.lock().unwrap().expect("the sink was called");
         assert!(bytes.load(SeqCst) < 256 << 10, "retry rewrote the body");
         let db = reopen(db, &path);
@@ -919,27 +940,27 @@ fn retry_keeps_body_and_slice_cleanup_is_atomic() {
                 .unwrap();
             run(&db, "PURGE FROM queued WHERE id=1");
             let _connected = db
-                .connect_sink("outgoing", None, |event| {
+                .connect_sink("outgoing", None, |_, event, answer| {
                     assert_eq!(event.values()["id"], Value::Int64(2));
-                    Ok(())
+                    answer.success()
                 })
                 .unwrap();
-            assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(128));
+            assert_eq!(db.finish_background_work().unwrap().delivered, Some(128));
             run(&db, "DELETE FROM queued");
         } else {
             run(&db, "DELETE FROM queued");
             let _connected = db
-                .connect_sink("outgoing", None, move |event| {
+                .connect_sink("outgoing", None, move |_, event, answer| {
                     assert_eq!(event.event_id, tried, "the retry keeps the event's id");
                     assert_eq!(event.values()["body"], text(&"x".repeat(1 << 20)));
                     if terminal == "success" {
-                        Ok(())
+                        answer.success()
                     } else {
-                        Err(SinkError::Permanent("stop".into()))
+                        answer.skip("stop")
                     }
                 })
                 .unwrap();
-            db.run_maintenance_cycle().unwrap();
+            db.finish_background_work().unwrap();
         }
         db.set_memory_limit(256 << 20).unwrap();
         assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
@@ -975,16 +996,16 @@ fn a_purge_is_refused_inside_a_sink() {
     let refusal = Arc::new(Mutex::new(None));
     let (weak, seen) = (Arc::downgrade(&db), refusal.clone());
     let _connected = db
-        .connect_sink("outgoing", None, move |_| {
+        .connect_sink("outgoing", None, move |_, _, answer| {
             let own = weak
                 .upgrade()
                 .unwrap()
                 .execute("PURGE FROM queued", &params! {});
             *seen.lock().unwrap() = Some(own.err());
-            Ok(())
+            answer.success()
         })
         .unwrap();
-    db.run_maintenance_cycle().expect("the drive completes");
+    db.finish_background_work().expect("the drive completes");
     assert!(
         matches!(
             refusal.lock().unwrap().take(),
@@ -1112,9 +1133,8 @@ fn delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit()
     let limit = support::opening::open_floor() + (2 << 20);
     db.set_memory_limit(limit as u64).unwrap();
     let kept = connect(&db, "outgoing").events;
-    let batches = [0; 3].map(|_| db.run_maintenance_cycle().unwrap().delivered);
-    assert_eq!(batches[..2], [Some(256); 2], "a cycle delivers one batch");
-    assert_eq!(batches[2], Some(88));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(600));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert!(row_ids(&kept).into_iter().eq(1..=600));
     let kept = kept.lock().unwrap();
     // Across the batches, each row comes with its own saved event's id, by the one route.
@@ -1169,7 +1189,7 @@ fn a_commit_the_plug_in_or_the_disk_refuses_queues_and_delivers_nothing() {
         );
         let db = open(&path);
         let heard = connect(&db, "outgoing").events;
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         let metrics = db.sink_metrics("outgoing").unwrap();
         let rows = int(&db, "SELECT COUNT(*) FROM queued");
         assert!(
@@ -1233,11 +1253,11 @@ fn hidden_events_are_settled_and_only_visible_events_are_delivered() {
         &with_labels(&in_contexts(&db, &[1]), &["public"]),
         "outgoing",
     );
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(row_ids(&narrowed.events), [3]);
     assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
     let whole = connect(&db, "outgoing");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert!(row_ids(&whole.events).is_empty());
 }
 
@@ -1292,10 +1312,14 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
         );
     }
     let as_a = named(&db, restored.clone());
-    let refused = as_a.connect_sink("outgoing", Some(agent("b")), |_| Ok(()));
+    let refused = as_a.connect_sink("outgoing", Some(agent("b")), |_, _, answer| {
+        answer.success()
+    });
     assert!(refused.is_err_and(|error| matches!(error, Error::SinkPrincipalMismatch)));
     let _as_itself = as_a
-        .connect_sink("outgoing", Some(agent("a")), |_| Ok(()))
+        .connect_sink("outgoing", Some(agent("a")), |_, _, answer| {
+            answer.success()
+        })
         .expect("the handle's own principal");
     // The full handle's sink, connected as agent `a`, is delivered only the row `a` holds a
     // grant for, although the full handle itself sees both.
@@ -1306,14 +1330,14 @@ fn a_sink_connected_as_a_principal_is_held_to_its_grants_and_to_its_handle() {
         db.execute(insert, &params! { "id" => id, "acl" => acl(n) })
             .expect("a notice");
     }
-    db.run_maintenance_cycle().expect("a maintenance cycle");
+    db.finish_background_work().expect("a maintenance cycle");
     assert_eq!(row_ids(&delivered), [1]);
     // Connected as the host, declared, the sink holds no grants and is delivered nothing.
     let as_host = connect_as(&db, "outgoing", Some(contextdb::Principal::HOST)).events;
     let insert = "INSERT INTO notices VALUES (3, $acl)";
     db.execute(insert, &params! { "acl" => acl(1) })
         .expect("a notice");
-    db.run_maintenance_cycle().expect("a maintenance cycle");
+    db.finish_background_work().expect("a maintenance cycle");
     assert!(as_host.lock().unwrap().is_empty());
     assert_eq!(
         row_ids(&delivered),
@@ -1332,25 +1356,31 @@ fn a_sink_connected_as_a_large_principal_is_charged_for_it() {
     let long = "n".repeat(2 << 20);
     let actor = Subject::agent(long.clone()).expect("named");
     let large = Principal::delegated(actor, Subject::human(long).expect("named"));
-    let refused = db.connect_sink("outgoing", Some(large.clone()), |_| Ok(()));
+    let refused = db.connect_sink("outgoing", Some(large.clone()), |_, _, answer| {
+        answer.success()
+    });
     assert!(refused.is_err_and(|e| matches!(e, Error::MemoryLimitExceeded { .. })));
     let scoped = db.scoped_with_constraints(None, None, Some(large));
-    let refused_inherited = scoped.connect_sink("outgoing", None, |_| Ok(()));
+    let refused_inherited = scoped.connect_sink("outgoing", None, |_, _, answer| answer.success());
     assert!(refused_inherited.is_err_and(|e| matches!(e, Error::MemoryLimitExceeded { .. })));
     run(&db, "CREATE SINK second TYPE callback");
     let small = Principal::agent("a").expect("named");
     let _connected = db
-        .connect_sink("outgoing", Some(small), |_| Ok(()))
+        .connect_sink("outgoing", Some(small), |_, _, answer| answer.success())
         .expect("a small principal fits");
     // An explicitly supplied `Principal::HOST` also allocates its own `Arc<Principal>`, so it is
     // charged on registration and released when disconnected.
     let before_host = used();
-    let as_none = db.connect_sink("second", None, |_| Ok(())).unwrap();
+    let as_none = db
+        .connect_sink("second", None, |_, _, answer| answer.success())
+        .unwrap();
     let none_charge = used() - before_host;
     as_none.disconnect();
     assert_eq!(used(), before_host);
     let as_host = db
-        .connect_sink("second", Some(Principal::HOST), |_| Ok(()))
+        .connect_sink("second", Some(Principal::HOST), |_, _, answer| {
+            answer.success()
+        })
         .unwrap();
     assert!(used() - before_host > none_charge);
     as_host.disconnect();

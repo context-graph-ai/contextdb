@@ -1,5 +1,4 @@
 use super::*;
-use contextdb::Maintenance;
 use std::collections::BTreeMap;
 use support::records::{DIM, assert_derived, grouped, id_of, key_of, number, slots, under};
 use support::*;
@@ -49,12 +48,8 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
     );
     assert_eq!(int(&open(&copy), "SELECT COUNT(*) FROM docs"), 0);
 
-    for (mode, zero) in [
-        (Maintenance::Caller, true),
-        (Maintenance::Caller, false),
-        (Maintenance::Engine, false),
-    ] {
-        let folder = support::folder(&format!("purge-derived-{mode:?}-{zero}"));
+    for (held, zero) in [(true, true), (true, false), (false, false)] {
+        let folder = support::folder(&format!("purge-derived-{held}-{zero}"));
         let mut db = open(&folder);
         declare_docs(&db, DIM, "PARTITION_KEY(ctx) INDEXING_THRESHOLD 1000");
         load_docs(&db, 1..=2000, "a", |n| {
@@ -73,7 +68,7 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
                 |n| gathered(n, DIM),
             );
         }
-        maintenance(&db);
+        index_all(&db);
         let original = snapshot(&db, &folder.join("original"));
         let (group_blocks, centres, members) = grouped(&original);
         assert!(centres[0].iter().any(|x| *x != 0.0));
@@ -104,15 +99,17 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
             (changed, "c"),
         ] {
             run(&db, &format!("UPDATE docs SET ctx='{ctx}' WHERE id={id}"));
-            cycle(&db);
+            index_all(&db);
         }
         run(&db, &format!("UPDATE docs SET v=NULL WHERE id={changed}"));
         load_docs(&db, 2001..=11000, "a", |n| gathered(n, DIM));
         load_docs(&db, 40000..=48999, "d", |n| gathered(n, DIM));
         erased.extend([2001, 30258]);
         let mut before = Records::new();
+        // Every vector is due, and one step at a time stops with both partitions' builds under way.
+        run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
         for cycle in 0..80 {
-            db.run_maintenance_cycle().unwrap();
+            db.step_background_work().unwrap();
             before = snapshot(&db, &folder.join(format!("cycle-{cycle}")));
             if before
                 .keys()
@@ -179,10 +176,9 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
         run(&db, "UPDATE copies SET body = ''");
         run(&db, "DROP INDEX by_id ON secrets");
         run(&db, "DROP TABLE copies");
-        if mode == Maintenance::Engine {
+        if !held {
             close(db);
-            let mut options = at(100);
-            options.maintenance = mode;
+            let options = at(100);
             db = Database::open_with_options(&folder, options).unwrap();
         }
         let ids = erased
@@ -197,7 +193,7 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
         close(db);
         let db = open(&folder);
         let after = snapshot(&db, &folder.join("after"));
-        if mode == Maintenance::Caller {
+        if held {
             assert!(
                 kept.iter().all(|(k, v)| after.get(k) == Some(v)),
                 "unselected build or Left changed"
@@ -284,12 +280,12 @@ fn a_purge_leaves_no_copy_in_either_commit_slot() {
         let delivered = Arc::new(Mutex::new(0));
         let seen = delivered.clone();
         let _connected = db
-            .connect_sink("absent", None, move |_| {
+            .connect_sink("absent", None, move |_, _, answer| {
                 *seen.lock().unwrap() += 1;
-                Ok(())
+                answer.success()
             })
             .unwrap();
-        maintenance(&db);
+        index_all(&db);
         assert_eq!(*delivered.lock().unwrap(), 0, "erased event was delivered");
         assert_derived(&snapshot(&db, &folder.join("regrouped")));
         run(&db, "PURGE FROM docs");
@@ -586,15 +582,15 @@ fn delivered<T: Send + 'static>(
     let sent = Arc::new(Mutex::new(Vec::new()));
     let seen = sent.clone();
     let _connected = db
-        .connect_sink("absent", None, move |event| {
+        .connect_sink("absent", None, move |_, event, answer| {
             let Value::Int64(id) = event.values()["id"] else {
                 panic!("an id")
             };
             seen.lock().unwrap().push((id, also(event.values())));
-            Ok(())
+            answer.success()
         })
         .unwrap();
-    while db.run_maintenance_cycle().unwrap().work_remaining == Some(true) {}
+    while db.finish_background_work().unwrap().work_remaining == Some(true) {}
     std::mem::take(&mut *sent.lock().unwrap())
 }
 

@@ -1,34 +1,55 @@
-/// Memory refusals and call failures share a durable last-failure field.
+/// Only a failure reported by the first call changes the durable failure field.
 #[test]
 fn last_callback_failure_follows_delivery_order() {
     use contextdb::SinkError;
 
     for (failure, error) in [
-        ("permanent", SinkError::Permanent("stop".into())),
         ("transient", SinkError::Transient("later".into())),
         ("uncertain", SinkError::OutcomeUncertain("unknown".into())),
     ] {
         for (order, sizes, expected) in [
-            ("before", [2 << 20, 8], failure),
-            ("after", [8, 2 << 20], "out of memory"),
+            ("before", [2 << 20, 8], Value::Null),
+            ("after", [8, 2 << 20], text(failure)),
         ] {
             let path = folder(&format!("callback-memory-{order}-{failure}"));
             let db = queue_sizes_on(open(&path), sizes);
-            // A failed retry can settle on its first call, so the pass can visit the next row.
-            run(&db, "CREATE OR REPLACE SINK outgoing MAX_ATTEMPTS 1");
+            run(
+                &db,
+                "CREATE OR REPLACE SINK outgoing SUSPEND_AFTER_FAILURES 1",
+            );
             let error = error.clone();
             let _connected = db
-                .connect_sink("outgoing", None, move |_| Err(error.clone()))
+                .connect_sink("outgoing", None, move |_, _, answer| {
+                    answer.failure(error.clone())
+                })
                 .unwrap();
             db.set_memory_limit((opening::open_floor() + (1 << 20)) as u64)
                 .unwrap();
-            let report = db.run_maintenance_cycle().unwrap();
-            assert_eq!((report.delivered, report.deferred), (Some(0), Some(1)));
+            let report = db.finish_background_work().unwrap();
+            assert_eq!(
+                (report.delivered, report.deferred_deliveries),
+                (Some(0), Some(1))
+            );
             let metrics = db.sink_metrics("outgoing").unwrap();
-            assert_eq!((metrics.queued, metrics.window_refusals), (1, 1));
-            assert_eq!(sink_row(&db, "outgoing")["last_failure"], text(expected));
+            assert_eq!(
+                (metrics.queued, metrics.window_refusals),
+                (2, u64::from(order == "before"))
+            );
+            assert_eq!(sink_row(&db, "outgoing")["last_failure"], expected);
             let db = reopen(db, &path);
-            assert_eq!(sink_row(&db, "outgoing")["last_failure"], text(expected));
+            assert_eq!(sink_row(&db, "outgoing")["last_failure"], expected);
+            assert_eq!(
+                sink_row(&db, "outgoing")["failures_in_a_row"],
+                Value::Int64(i64::from(order == "after"))
+            );
+            db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
+                .unwrap();
+            if order == "after" {
+                run(&db, "ALTER SINK outgoing RESUME");
+            }
+            let recovered = connect(&db, "outgoing");
+            assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
+            assert_eq!(row_ids(&recovered.events), [1, 2]);
             close(db);
         }
     }
@@ -42,10 +63,9 @@ fn insert_small_callback_rows(db: &Database, ids: std::ops::RangeInclusive<i64>)
     );
 }
 
-/// A capped pass resumes the log, then wraps to an earlier delivery. Unrelated entries
-/// examined before the wrap and sibling pending routes add nothing to the log metric.
+/// Sibling routes keep order across a memory wait. Each event is examined once.
 #[test]
-fn wrapping_to_pending_sibling_routes_keeps_log_counts_and_order() {
+fn waiting_sibling_routes_keep_log_counts_and_order() {
     for (name, more) in [("empty-log", false), ("share-spent", true)] {
         let path = folder(&format!("callback-wrap-{name}"));
         let options = clock_options(Arc::new(At(Default::default())));
@@ -61,20 +81,20 @@ fn wrapping_to_pending_sibling_routes_keeps_log_counts_and_order() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let calls = seen.clone();
         let _connected = db
-            .connect_sink("outgoing", None, move |event| {
+            .connect_sink("outgoing", None, move |_, event, answer| {
                 let Value::Int64(id) = event.values()["id"] else {
                     panic!("integer row id");
                 };
                 calls.lock().unwrap().push((id, event.route.clone()));
-                Ok(())
+                answer.success()
             })
             .unwrap();
         db.set_memory_limit((opening::open_floor() + (1 << 20)) as u64)
             .unwrap();
-        assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(256));
+        assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
         let before = db.sink_metrics("outgoing").unwrap();
-        assert_eq!((before.queued, before.window_refusals), (2, 1));
-        seen.lock().unwrap().clear();
+        assert_eq!((before.queued, before.window_refusals), (258, 1));
+        assert!(seen.lock().unwrap().is_empty());
 
         db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
             .unwrap();
@@ -89,66 +109,48 @@ fn wrapping_to_pending_sibling_routes_keeps_log_counts_and_order() {
             "CREATE ROUTE other_route EVENT other_made TO elsewhere",
         );
         run(&db, "INSERT INTO other_events VALUES (1)");
-        let expected_examined = if more {
+        if more {
             insert_small_callback_rows(&db, 130..=258);
-            assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(256));
-            seen.lock().unwrap().clear();
-            before.entries_examined + 128
-        } else {
-            before.entries_examined
-        };
-
-        let wrapped = db.run_maintenance_cycle().unwrap();
-        assert_eq!(wrapped.delivered, Some(2));
+        }
+        let last = if more { 258 } else { 129 };
+        let expected: Vec<_> = (1..=last)
+            .flat_map(|id| ["notify", "sibling"].map(|r| (id, r.to_owned())))
+            .collect();
         assert_eq!(
-            *seen.lock().unwrap(),
-            [(1, "notify"), (1, "sibling")].map(|(id, route)| (id, route.to_owned()))
+            db.finish_background_work().unwrap().delivered,
+            Some(2 * last as u64)
         );
+        assert_eq!(*seen.lock().unwrap(), expected);
         assert_eq!(
             db.sink_metrics("outgoing").unwrap().entries_examined,
-            expected_examined
+            last as u64
         );
-        if more {
-            seen.lock().unwrap().clear();
-            assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-            assert_eq!(
-                *seen.lock().unwrap(),
-                [(258, "notify"), (258, "sibling")].map(|(id, route)| (id, route.to_owned()))
-            );
-        }
         assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
         close(db);
     }
 }
 
-/// Interrupt a large delivery, reopen under a smaller cap, then interrupt a small delivery
-/// while the large one is still owed. Both are uncertain throughout recovery.
+/// Interrupt a large delivery twice. Its identity and uncertainty survive both kills.
 #[test]
 fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
     if let Some(role) = role() {
         let db = open(&role.folder);
-        let expected = if role.name == "large" {
-            1
-        } else {
-            db.set_memory_limit((opening::open_floor() + (1 << 20)) as u64)
-                .unwrap();
-            2
-        };
+        let expected = 1;
         let _connected = db
-            .connect_sink("outgoing", None, move |event| {
+            .connect_sink("outgoing", None, move |_, event, _answer| {
                 assert_eq!(event.values()["id"], Value::Int64(expected));
                 say(format!("cut {}", event.event_id));
                 wait_to_be_killed("inside callback")
             })
             .unwrap();
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         panic!("expected the callback to wait to be killed");
     }
 
     let path = folder("callback-uncertainty-after-two-kills");
     close(queue_sizes_on(open(&path), [2 << 20, 8]));
     let mut interrupted = Vec::new();
-    for name in ["large", "small"] {
+    for name in ["large", "retry"] {
         let mut child = Child::start(
             "interrupted_callback_uncertainty_stays_visible_as_calls_recover",
             name,
@@ -170,17 +172,19 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
             offline.sinks[0].metrics.queued,
             offline.sinks[0].metrics.uncertain
         ),
-        (2, 2)
+        (2, 1)
     );
     drop((offline, reader));
-
-    let db = Arc::new(open(&path));
+    assert_eq!(interrupted[0], interrupted[1]);
+    let (now, opts) = sink_clock();
+    now.store(1_700_000_000, std::sync::atomic::Ordering::SeqCst);
+    let db = Arc::new(open_with(&path, opts).unwrap());
     db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
         .unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (writer, during) = (Arc::downgrade(&db), seen.clone());
     let _connected = db
-        .connect_sink("outgoing", None, move |event| {
+        .connect_sink("outgoing", None, move |_, event, answer| {
             let writer = writer.upgrade().unwrap();
             let mut calls = during.lock().unwrap();
             let first = !calls.iter().any(|(id, _)| *id == event.event_id);
@@ -189,31 +193,37 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
                 writer.sink_metrics("outgoing").unwrap().uncertain,
             ));
             if event.values()["id"] == Value::Int64(3) && first {
-                Err(contextdb::SinkError::OutcomeUncertain("unknown".into()))
+                answer.failure(contextdb::SinkError::OutcomeUncertain("unknown".into()))
             } else {
-                Ok(())
+                answer.success()
             }
         })
         .unwrap();
-    assert_eq!(db.sink_metrics("outgoing").unwrap().uncertain, 2);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [(interrupted[0], 2), (interrupted[1], 2)]
-    );
+    assert_eq!(db.sink_metrics("outgoing").unwrap().uncertain, 1);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
+    {
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], (interrupted[0], 1));
+        assert!(events[1].0 > events[0].0);
+    }
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.queued, metrics.uncertain), (0, 2));
+    assert_eq!((metrics.queued, metrics.uncertain), (0, 1));
 
     insert_small_callback_rows(&db, 3..=3);
-    assert_eq!(db.run_maintenance_cycle().unwrap().deferred, Some(1));
+    assert_eq!(
+        db.finish_background_work().unwrap().deferred_deliveries,
+        Some(1)
+    );
     let pending = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((pending.queued, pending.uncertain), (1, 3));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!((pending.queued, pending.uncertain), (1, 2));
+    next_poll(&now);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let calls = seen.lock().unwrap();
     assert_eq!(calls[2], calls[3], "retry of a known uncertain outcome");
-    assert_eq!(calls[3].1, 3);
+    assert_eq!(calls[3].1, 2);
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.queued, metrics.uncertain), (0, 3));
+    assert_eq!((metrics.queued, metrics.uncertain), (0, 2));
 }
 
 #[test]
@@ -221,12 +231,15 @@ fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertai
     let path = folder("uncertain-callback-grant-revoked");
     let db = store_with_grants(&path, Default::default(), &[], &[(1, 1)]);
     let connection = db
-        .connect_sink("out", Some(agent("a")), |_| {
-            Err(contextdb::SinkError::OutcomeUncertain("unknown".into()))
+        .connect_sink("out", Some(agent("a")), |_, _, answer| {
+            answer.failure(contextdb::SinkError::OutcomeUncertain("unknown".into()))
         })
         .unwrap();
-    let first = db.run_maintenance_cycle().unwrap();
-    assert_eq!((first.delivered, first.deferred), (Some(0), Some(1)));
+    let first = db.finish_background_work().unwrap();
+    assert_eq!(
+        (first.delivered, first.deferred_deliveries),
+        (Some(0), Some(1))
+    );
     run(&db, "DELETE FROM grants WHERE id = 1");
     connection.disconnect();
 
@@ -236,13 +249,16 @@ fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertai
     let seen = Arc::new(Mutex::new(Vec::new()));
     let calls = seen.clone();
     let connection = db
-        .connect_sink("out", Some(agent("a")), move |event| {
+        .connect_sink("out", Some(agent("a")), move |_, event, answer| {
             calls.lock().unwrap().push(event.event_id);
-            Ok(())
+            answer.success()
         })
         .unwrap();
-    let settled = db.run_maintenance_cycle().unwrap();
-    assert_eq!((settled.delivered, settled.deferred), (Some(0), Some(0)));
+    let settled = db.finish_background_work().unwrap();
+    assert_eq!(
+        (settled.delivered, settled.deferred_deliveries),
+        (Some(0), Some(0))
+    );
     let after = db.sink_metrics("out").unwrap();
     assert_eq!((after.queued, after.uncertain), (0, 1));
     assert_eq!(

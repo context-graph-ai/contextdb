@@ -55,16 +55,17 @@ pub(crate) fn row_routes(
     types.flat_map(move |event_type| routes_from(catalog.on(table, Kind::Route), event_type))
 }
 
-/// The routes from the event types of `schedule`, by event type and then by name.
-pub(crate) fn schedule_routes<'c>(
+/// Routes from a job event, by event type and then by name.
+pub(crate) fn job_routes<'c>(
     catalog: &'c Catalog,
-    schedule: &'c str,
+    kind: crate::types::event::EventType,
+    name: &'c str,
 ) -> impl Iterator<Item = ListeningRoute<'c>> {
     let types = catalog
         .named_values()
         .filter_map(move |(declared, _)| match declared {
             NamedDeclaration::EventType(event_type)
-                if event_type.source.schedule() == Some(schedule) =>
+                if event_type.source.job() == Some((kind, name)) =>
             {
                 Some(event_type)
             }

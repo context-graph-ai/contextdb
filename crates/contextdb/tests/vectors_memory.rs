@@ -174,13 +174,14 @@ fn vector_search_ends_complete_or_refused() {
     );
     support::close(db);
 
+    support::run(&support::open(&folder), "SET UNINDEXED_VECTOR_LIMIT 1");
     // A cycle under a limit too small for it is refused by name, and nothing was sealed.
     let db = support::open_limited(&folder, opening + 64 * KIB);
     let before = support::used(&db);
-    match db.run_maintenance_cycle() {
-        Err(Error::MemoryLimitExceeded { .. }) => {}
-        other => panic!("a cycle with 64 KiB to work in got {other:?}"),
-    }
+    assert_eq!(
+        db.finish_background_work().unwrap().memory_refused,
+        Some(true)
+    );
     assert_eq!(
         support::used(&db),
         before,
@@ -222,7 +223,7 @@ fn a_find_keeps_one_batch_of_slots_whatever_the_coded_tail_it_walks() {
         support::declare_docs(&db, DIMENSION, "INDEXING_THRESHOLD 1000 COMPACTION NONE");
         support::run(&db, "CREATE INDEX docs_tag ON docs (tag)");
         support::load_docs(&db, 1..=1000, "a", |n| support::vector(n, DIMENSION));
-        support::maintenance(&db);
+        support::index_all(&db);
         let (tied, last) = (2024..=2027, 1000 + tail);
         let near = |n| tied.contains(&n).then(|| query.clone());
         support::load_docs(&db, 1001..=last, "a", |n| {
@@ -232,7 +233,7 @@ fn a_find_keeps_one_batch_of_slots_whatever_the_coded_tail_it_walks() {
             &db,
             &format!("UPDATE docs SET tag = 99 WHERE id IN (2024, 2025, 2026, 2027, {last})"),
         );
-        support::maintenance(&db);
+        support::index_all(&db);
         let partition = support::the_partition(&db);
         let groups = support::whole(&partition, "lists") as u64;
         let sealed = support::whole(&partition, "pending_tuples") == 0;
@@ -720,7 +721,8 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
     // its block, 100 removals and its entry, about 30 KiB together. Sealing all 4,000 at once
     // would stage 4,000 removals at 128 bytes and more each, 512,000 bytes, beside the block
     // being built: twice the 393,216 bytes this limit leaves.
-    let tight: usize = support::opening::open_floor() + support::limit_commit_bytes() + 384 * KIB;
+    let work = support::limit_commit_bytes() + 384 * KIB;
+    let tight = support::opening::open_floor() + work + work / 15;
     const { assert!(BLOCK + 100 * KIB < 384 * KIB && 384 * KIB < BLOCK + ROWS as usize * 128) };
     // A limit under which no partition's working set fits: it leaves half of one block.
     let short: usize = support::opening::open_floor() + 128 * KIB;
@@ -735,6 +737,7 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
         support::insert_docs(&tx, first..first + 1000, DIMENSION, partition);
         tx.commit().expect("commit");
     }
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
 
     // A separate 512 MiB reader finds ten rows over all partitions and over one partition.
@@ -812,9 +815,11 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
 
     // Two hundred more vectors come to wait in one partition.
     let db = support::open(&folder);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
     let tx = db.transaction().expect("begin");
     support::insert_docs(&tx, ROWS + 1..=ROWS + 200, DIMENSION, |_| "p07".to_owned());
     tx.commit().expect("commit");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
     let wanted = wanted_now();
     let read_before = searched(&wanted, "two hundred unindexed");
@@ -824,17 +829,11 @@ fn a_cycle_under_a_tight_limit_seals_what_fits_and_is_refused_only_when_one_part
     // no commit was made and nothing is counted.
     let db = support::open_limited(&folder, short);
     let (set_aside, position) = (support::used(&db), support::watermark(&db));
-    match db.run_maintenance_cycle() {
-        Err(Error::MemoryLimitExceeded {
-            operation,
-            limit_bytes,
-            ..
-        }) => {
-            assert_eq!(operation, "maintenance");
-            assert_eq!(limit_bytes, short as u64);
-        }
-        other => panic!("a cycle with half a block of room got {other:?}"),
-    }
+    let counts = db.finish_background_work().unwrap();
+    assert_eq!(counts.memory_refused, Some(true));
+    assert_eq!(counts.vector.maintenance_vectors_done, Some(0));
+    assert_eq!(counts.vector.maintenance_vectors_remaining, Some(200));
+    assert!(db.maintenance_jobs().unwrap().iter().any(|j|matches!(j.job,contextdb::JobName::WaitingVectors{..})&&matches!(&j.state,contextdb::JobState::Waits(w) if matches!(&w[..],[contextdb::WaitsFor::Memory{..}]))));
     assert_eq!(
         support::used(&db),
         set_aside,

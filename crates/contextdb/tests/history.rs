@@ -3,7 +3,7 @@
 
 mod support;
 
-use contextdb::{Database, MaintenanceReport, Value, VerifyReport, params};
+use contextdb::{Database, Value, VerifyReport, WorkCounts, params};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -76,7 +76,7 @@ fn a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_
     );
     let removed: u64 = (0..8)
         .map(|_| {
-            db.run_maintenance_cycle()
+            db.step_background_work()
                 .unwrap()
                 .versions_removed
                 .unwrap_or(0)
@@ -211,7 +211,7 @@ fn a_cleanup_goes_in_batches_that_each_leave_the_store_whole() {
     let options = support::clock_options(Arc::new(support::At(at.clone())));
     let (shared, armed) = support::cancelling(&support::folder("history-batches"), options);
     let db = &*shared;
-    let records = |batches: &[(MaintenanceReport, VerifyReport)]| {
+    let records = |batches: &[(WorkCounts, VerifyReport)]| {
         batches
             .iter()
             .map(|b| support::count(b.0.removed_records))

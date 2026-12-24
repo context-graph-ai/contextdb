@@ -79,7 +79,7 @@ fn a_channel_listens_in_its_own_directory_when_it_fits_and_closes_after_that_dir
     std::fs::create_dir(&short).unwrap();
     std::fs::write(short.join(&name), b"sentinel").unwrap();
     let (closed, close) = std::sync::mpsc::channel();
-    system::launch(move || {
+    system::launch(None, move || {
         drop(db);
         let _ = closed.send(());
     })

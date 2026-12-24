@@ -2,19 +2,32 @@
 //! handed to the one commit function in `commit`.
 //!
 //! It never has a second way to commit: a statement run on its own, a transaction, a change of
-//! the memory limit and every step of a maintenance cycle each build a change set and hand it
+//! the memory limit and every background save each build a change set and hand it
 //! to the same function.
 
 mod events;
+crate::maintenance::test_util::controls!();
+impl Database {
+    /// Lists the jobs of this open and what each needs to go on.
+    pub fn maintenance_jobs(
+        &self,
+    ) -> Result<crate::memory::Owned<Vec<maintenance::MaintenanceJob>>> {
+        let open = self.control("SHOW MAINTENANCE_JOBS")?;
+        let mut held = open.quota.lease(0, "maintenance jobs")?;
+        let jobs = open.jobs().report(&open, &mut held)?;
+        Ok(crate::Owned::charged(jobs, held))
+    }
+}
+
 pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, Erasure, Open, Sent};
+use crate::commit::{CommitKind, Erasure, OpenStore, Sent};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
-use crate::settings::{Declared, DiskLimit, MaintenancePollInterval, MemoryLimit};
+use crate::settings::{Declared, DiskLimit, MemoryLimit};
 pub use events::SinkConnection;
 mod scoped;
 #[cfg(test)]
@@ -31,9 +44,9 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-use crate::maintenance::{self, Maintenance, MaintenanceReport};
+use crate::maintenance;
 use crate::memory::Quota;
 use crate::query::{self, QueryResult};
 use crate::reader::{Channel, Draining, OwnerRequestHandler, Retirements, Unstarted};
@@ -41,10 +54,8 @@ use crate::reader::{ReadLimits, ReadProgressObserver, ReadSession, ReadSessionOp
 use crate::reader::{RowVersions, row_versions};
 use crate::reader::{defer, listening_here, retiring_here};
 use crate::schema;
-use crate::sql::ast::{BinOp, ColumnRef};
-use crate::sql::{self, Effect, Expr, Plan};
-use crate::store::{Cell, Read};
-use crate::system;
+use crate::sql::{self, Effect, Plan};
+use crate::system::{self, ordered};
 use crate::types::{Error, Result, StoreId, TableMeta, TxId, Value};
 
 /// One store folder, held for writing.
@@ -78,8 +89,77 @@ pub type ScopedDatabase = Database<Scoped>;
 /// and writes as this reader.
 #[derive(Clone)]
 struct Handle {
-    writer: Arc<Writer>,
+    writer: Access,
     reader: query::Reader,
+}
+
+/// Owners share the right to start statements. A sink borrows it one statement at a time.
+#[derive(Clone)]
+enum Access {
+    Owner(Arc<Owner>),
+    // A saved handle can still report a closed store without keeping the writer alive.
+    Sink(Arc<crate::commit::Gate>, Weak<Writer>),
+}
+
+/// Only the program owns the writer. Its last handle closes admission to new statements.
+struct Owner(Arc<Writer>);
+
+/// An owner's borrow keeps the store open. A sink holds the writer only
+/// during its statement and releases it before the gate wakes close.
+enum Statement<'a> {
+    Owner(&'a Arc<Writer>, u64),
+    Sink(Arc<Writer>, crate::commit::Statement<'a>),
+}
+impl Access {
+    fn gate(&self) -> &Arc<crate::commit::Gate> {
+        match self {
+            Self::Owner(owner) => &owner.0.open.gate,
+            Self::Sink(gate, _) => gate,
+        }
+    }
+    fn enter(&self) -> Result<Statement<'_>> {
+        match self {
+            Self::Owner(owner) => Ok(Statement::Owner(&owner.0, owner.0.open.cancels(0))),
+            Self::Sink(gate, writer) => {
+                let held = gate.enter(false)?;
+                let writer = writer.upgrade().ok_or_else(|| Error::StoreClosed {
+                    path: gate.folder.clone(),
+                })?;
+                Ok(Statement::Sink(writer, held))
+            }
+        }
+    }
+}
+impl Statement<'_> {
+    fn writer(&self) -> &Arc<Writer> {
+        match self {
+            Self::Owner(writer, _) => writer,
+            Self::Sink(writer, _) => writer,
+        }
+    }
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Owner(_, generation) => *generation,
+            Self::Sink(_, held) => held.generation,
+        }
+    }
+    fn worker(&self) -> &maintenance::BackgroundWorker {
+        self.writer().worker.as_ref().unwrap()
+    }
+    fn jobs(&self) -> &maintenance::Jobs {
+        &self.worker().jobs
+    }
+}
+impl std::ops::Deref for Statement<'_> {
+    type Target = Arc<OpenStore>;
+    fn deref(&self) -> &Self::Target {
+        &self.writer().open
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.open.finish();
+    }
 }
 
 impl<A> Clone for Database<A> {
@@ -105,7 +185,7 @@ impl<A> CloseError<A> {
         match self {
             CloseError::StillHeld(db) => Error::StoreIo {
                 operation: "close",
-                path: db.inner.writer.folder.clone(),
+                path: db.inner.writer.gate().folder.clone(),
                 reason: "the store is still held by another handle, an open transaction or \
                          code it is running"
                     .into(),
@@ -160,12 +240,10 @@ impl RequestConnection {
     }
 }
 
-/// The clones of a handle share this value; the worker thread holds the store only for its run.
+/// The writer joins the worker and request listeners when the last statement releases it.
 struct Writer {
-    /// What maintenance keeps between cycles, let go after the open store.
-    state: Arc<maintenance::State>,
-    open: Arc<Open>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    open: Arc<OpenStore>,
+    worker: Option<maintenance::BackgroundWorker>,
     requests: Arc<Requests>,
     /// The generation the next request connection is given.
     next: AtomicU64,
@@ -191,32 +269,13 @@ impl Requests {
     }
 }
 
-/// Whether `worker` is this thread, which nothing may join from itself.
-fn is_here(worker: &std::thread::JoinHandle<()>) -> bool {
-    worker.thread().id() == std::thread::current().id()
-}
-
-/// Stops maintenance and joins its worker, unless this is the worker's thread: it ends when its
-/// call returns, and the store closes then.
-fn stop(open: &Open, worker: Option<std::thread::JoinHandle<()>>) {
-    open.signal.stop();
-    if let Some(worker) = worker.filter(|worker| !is_here(worker)) {
-        let _ = worker.join();
-    }
-}
-
 impl Writer {
-    /// Whether this is the maintenance worker's thread, which no close may join from itself.
-    fn on_worker(&self) -> bool {
-        self.worker.as_ref().is_some_and(is_here)
-    }
-
     /// Whether this thread runs code the store's close would wait for: the worker's, a
     /// trigger's, a schedule's, a plug-in hook's, delivery code, a request listener's, or a
     /// request channel's drain.
     fn held_here(&self) -> bool {
         let retirements = &self.requests.retirements;
-        self.on_worker()
+        self.open.signal.notice.here()
             || crate::commit::running_here(&self.open)
             || listening_here(retirements)
             || retiring_here(retirements)
@@ -247,11 +306,10 @@ impl Drop for Writer {
         }
         let worker = self.worker.take();
         if listening_here(retirements) || retiring_here(retirements) {
-            let open = self.open.clone();
-            defer(retirements, Box::new(move || stop(&open, worker)));
+            defer(retirements, Box::new(move || drop(worker)));
         } else {
             retirements.wait();
-            stop(&self.open, worker);
+            drop(worker);
         }
     }
 }
@@ -261,7 +319,8 @@ impl Database {
     /// new store, so this never returns [`crate::Error::StoreMissing`].
     ///
     /// After a clean close this takes a few milliseconds whatever the store's size. After a
-    /// writer that was killed, the open first reads every page the store has in use.
+    /// writer that was killed, the open reads the pages of the newest commit. A background
+    /// job finds the free pages.
     ///
     /// # Errors
     ///
@@ -271,7 +330,7 @@ impl Database {
     /// [`crate::Error::DatabaseOpenInThisProcess`] when this process already writes the store
     /// and the open gives neither a deadline nor a cancel: use `clone()` for a second handle.
     /// Returns [`crate::Error::CallbackMissing`] if a stored Rust trigger
-    /// or TX schedule needs code. SQL functions need no host registration.
+    /// or callback schedule needs code. SQL functions need no host registration.
     /// [`crate::Error::StoreIo`] when
     /// the folder or a file in it cannot be created, read or written, and
     /// [`crate::Error::StoreCorrupted`] when stored data fails its check.
@@ -283,69 +342,35 @@ impl Database {
 
     /// [`Database::open`] with options.
     ///
-    /// The default waits without a deadline and starts a maintenance worker. For one
-    /// attempt on contention, pass the current clock time as `deadline`; for host-driven
-    /// maintenance use `Maintenance::Caller`. An open of a store this process already writes
+    /// The default waits without a deadline and starts the background jobs. For one
+    /// attempt on contention, pass the current clock time as `deadline`. An open of a store this process already writes
     /// is refused at once unless you give a deadline or cancel; use `clone()` for a second
     /// handle.
     ///
     /// # Errors
     ///
     /// The open errors listed on `Database::open`, including `StoreIo` if path
-    /// canonicalization or maintenance-thread creation fails.
+    /// canonicalization or the start of the background worker fails.
     pub fn open_with_options(
         path: impl AsRef<Path>,
         mut options: DatabaseOpenOptions,
     ) -> Result<Database> {
         let (channel_dir, given) = (options.channel_dir.take(), options.disk_limit);
-        let (open, pending) = Open::start(path.as_ref(), options, maintenance::verify)?;
+        let (open, pending) = OpenStore::start(path.as_ref(), options, maintenance::verify)?;
         let failed = |e: Error| e.past_damage(open.store.past_damage(), path.as_ref());
         let folder = crate::store::canonical(path.as_ref()).map_err(failed)?;
-        let state = Arc::new(maintenance::State::default());
-        let worker = if open.maintenance == Maintenance::Engine {
-            let open = open.clone();
-            let maintained = state.clone();
-            let (poll_open, failing) = (open.clone(), open.clone());
-            let default = MaintenancePollInterval.default();
-            Some(
-                system::worker(
-                    open.signal.clone(),
-                    open.clock.clone(),
-                    (default, move || {
-                        let (view, _) = poll_open.newest()?;
-                        let declared = view.setting(MaintenancePollInterval as usize)?;
-                        Ok(declared.number().unwrap_or(default))
-                    }),
-                    move |partial| {
-                        maintenance::cycle(&open, &maintained, partial).map(|(_, again)| again)
-                    },
-                    move |reason| {
-                        let failure = Some(reason);
-                        maintenance::publish(
-                            &failing,
-                            MaintenanceReport {
-                                failure,
-                                ..Default::default()
-                            },
-                        );
-                    },
-                )
-                .map_err(|error| Error::StoreIo {
-                    operation: "open",
-                    path: path.as_ref().into(),
-                    reason: crate::types::excerpt(error),
-                })
-                .map_err(failed)?,
-            )
-        } else {
-            None
-        };
+        let worker = maintenance::BackgroundWorker::start(&open)
+            .map_err(|error| Error::StoreIo {
+                operation: "open",
+                path: path.as_ref().into(),
+                reason: crate::types::excerpt(error),
+            })
+            .map_err(failed)?;
         let channel_dir = channel_dir.unwrap_or_else(|| folder.clone());
         let db = Database::of(Handle {
-            writer: Arc::new(Writer {
-                state,
+            writer: Access::Owner(Arc::new(Owner(Arc::new(Writer {
                 open: open.clone(),
-                worker,
+                worker: Some(worker),
                 folder,
                 channel_dir,
                 requests: Arc::new(Requests {
@@ -353,7 +378,7 @@ impl Database {
                     retirements: Arc::default(),
                 }),
                 next: AtomicU64::new(0),
-            }),
+            })))),
             reader: query::Reader::admin(),
         });
         // A raise needed for definitions is already saved. A lower limit can wait for
@@ -365,6 +390,7 @@ impl Database {
         }
         pending.publish_new_file(&open.store).map_err(failed)?;
         open.store.admitted();
+        db.opened()?.worker().let_jobs_start();
         Ok(db)
     }
 
@@ -378,8 +404,8 @@ impl Database {
         namespace: &str,
         handler: Arc<dyn OwnerRequestHandler>,
     ) -> Result<RequestConnection> {
-        self.opened()?;
-        let writer = &self.inner.writer;
+        let open = self.control("serve_requests")?;
+        let writer = open.writer();
         let requests = &writer.requests;
         // Declared after `handler`, so the handler's last reference never drops under it.
         let mut slot = locked(&requests.slot);
@@ -448,7 +474,10 @@ impl Database {
     ///
     /// A damaged settings record can return `StoreCorrupted`; the prior limit remains in force.
     pub fn set_memory_limit(&self, limit: impl Into<crate::types::MemoryLimit>) -> Result<()> {
-        let (open, limit) = (self.opened()?, Declared::from(limit.into()));
+        let (open, limit) = (
+            self.control("set_memory_limit")?,
+            Declared::from(limit.into()),
+        );
         open.set_and_delete_old_events(MemoryLimit, limit, false)
             .map(drop)
     }
@@ -472,7 +501,10 @@ impl Database {
     /// `Bytes(u64::MAX)` and `Bytes(u64::MAX - 1)` are refused, and the limit stays what it
     /// was.
     pub fn set_disk_limit(&self, limit: impl Into<crate::types::DiskLimit>) -> Result<()> {
-        let (open, limit) = (self.opened()?, Declared::from(limit.into()));
+        let (open, limit) = (
+            self.control("set_disk_limit")?,
+            Declared::from(limit.into()),
+        );
         open.set_and_delete_old_events(DiskLimit, limit, false)
             .map(drop)
     }
@@ -488,7 +520,7 @@ impl Database {
     /// inconsistent indexes/counts; `StoreIo` on storage failures; `MemoryLimitExceeded`
     /// when verification cannot reserve its working memory, plus the control refusals above.
     pub fn verify(&self) -> Result<crate::Owned<crate::VerifyReport>> {
-        let open = self.opened()?;
+        let open = self.control("verify")?;
         let (view, catalog) = open.newest()?;
         maintenance::verify(&view, &catalog, &open.quota)
     }
@@ -498,76 +530,16 @@ impl Database {
     /// no writer open to keep `identity.key`.
     /// Refuses an existing destination, damaged source data, or insufficient MEMORY_LIMIT.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
-        let open = self.opened()?;
+        let open = self.control("export_snapshot")?;
         let view = open.store.view()?;
         maintenance::export(&view, dest.as_ref(), &open.quota, system::new_store_id())
     }
 
     /// Exports one committed moment as a backup that keeps the source's store id.
     pub fn export_backup(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
-        let open = self.opened()?;
+        let open = self.control("export_backup")?;
         let view = open.store.view()?;
         maintenance::export(&view, dest.as_ref(), &open.quota, view.store_id()?)
-    }
-
-    /// Runs one cycle of maintenance and returns what it did.
-    ///
-    /// A cycle first advances every partition with an IVF due or being built
-    /// by one step, each step in a commit of its own: a build begins, moves its centroids
-    /// once over a sample of at most 64 vectors a group, gives the vectors of whole blocks their
-    /// groups in at most 4,194,304 comparisons, packs whole groups of at most 4,096 vectors
-    /// together into new blocks, measures at most 4,194,304 vectors or binary codes against its
-    /// questions, or puts the new IVF in force. A step that goes past its bound does so
-    /// by one block, one group or one question. A store with nothing to do is left as it is,
-    /// and no commit is made. Next it expires due retained rows in batches of up to
-    /// 1,024 keys, with at most 8,192 older backlog removals per cycle, then seals at
-    /// most 4,096 pending vectors into blocks. Newly sealed vectors are available
-    /// to the next cycle's build step. Expiry permanently removes rows through DELETE's
-    /// rules; `SYNC SAFE` does not fence unsynced rows in this version.
-    ///
-    /// Vector maintenance preserves search answers; row expiry can remove due rows.
-    ///
-    /// Under a memory limit with no room to seal everything, a cycle seals the partitions it has
-    /// room for, at least one. A step of a build that has no room is not an error: the cycle
-    /// records the bytes the step needed, reports the partition as stalled, and goes on.
-    ///
-    /// The engine worker runs cycles by default. With [`Maintenance::Caller`] the host
-    /// calls this while `work_remaining` is `Some(true)`. Yield while `compaction_waiting_on` names a reader; the worker
-    /// waits for its next poll. Memory-stalled vector builds wait for room.
-    /// A step is worked out with no lock held, so other calls on the handle wait only for a
-    /// step's commit, as they wait for any other commit, and never for its arithmetic; readers
-    /// do not wait.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::Error::MemoryLimitExceeded`] when the memory limit has no room to seal the
-    /// pending vectors of one partition, list build work, or expire rows. Sealing holds
-    /// one block's bytes (256 KiB less 64) for its
-    /// whole run, the keys of the pending vectors it collected (at most 4,096, each key's bytes
-    /// plus 24), the partition's record, and one row with its vector at a time; then nothing
-    /// was sealed. [`crate::Error::StoreIo`] or [`crate::Error::StoreCorrupted`] when the store
-    /// cannot be read or written.
-    /// The commits made before the error stay, and every vector is still found by a search.
-    ///
-    /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
-    pub fn run_maintenance_cycle(&self) -> Result<MaintenanceReport> {
-        let (open, state) = (self.opened()?, &self.inner.writer.state);
-        maintenance::cycle(open, state, true).map(|(report, _)| report)
-    }
-
-    /// One step of the tidy-up now, whatever share of the file is free; `work_remaining` says
-    /// whether its pass goes on. A reader holding moved pages is reported. After a crash the
-    /// step is one of the free-page recovery it left owed, as `recovery_advanced` says.
-    pub fn compact_now(&self) -> Result<MaintenanceReport> {
-        let (open, state) = (self.opened()?, &self.inner.writer.state);
-        let mut report = MaintenanceReport::default();
-        let before = open.store.recovery_state()?.used_bytes;
-        let more = maintenance::recover(open, &mut report)?.is_some()
-            || maintenance::compact(open, state, true, &mut report)?;
-        report.reclaimed_bytes =
-            Some(before.saturating_sub(open.store.recovery_state()?.used_bytes));
-        report.work_remaining = Some(more || report.compaction_waiting_on.is_some());
-        Ok(report)
     }
 
     pub fn page_slack_ratio(&self) -> Option<f64> {
@@ -583,24 +555,24 @@ impl Database {
     ///
     /// The control refusals above.
     pub fn work_done(&self) -> Result<WorkDone> {
-        let open = self.opened()?;
-        let work = *locked(&open.work);
+        let open = self.control("work_done")?;
+        let work = *ordered(&open.work);
         Ok(work)
     }
 }
 
 impl Handle {
     /// Count a refused write under the same principal a successful commit would record.
-    fn note_denial(&self, error: &Error) {
-        let open = &self.writer.open;
+    fn note_denial(&self, open: &OpenStore, error: &Error) {
         let principal = CommitKind::User.principal(&self.reader);
         open.access_denials.note(&open.quota, principal, error);
+        open.signal.name(crate::commit::REFUSED);
     }
 
     /// The open store, refused on the firing thread during dispatch and after a failed write.
-    fn opened(&self) -> Result<&Arc<Open>> {
-        let open = &self.writer.open;
-        if open.triggers.firing_here() || crate::commit::active(open) {
+    fn opened(&self) -> Result<Statement<'_>> {
+        let open = self.writer.enter()?;
+        if open.triggers.firing_here() || crate::commit::active(&open) {
             return Err(Error::CallbackReentry {
                 operation: "a database control operation".into(),
             });
@@ -608,14 +580,6 @@ impl Handle {
         open.store.valid()?;
         Ok(open)
     }
-}
-
-fn lock_delivery_outside_sink<'a>(open: &'a Open, statement: &str) -> Result<MutexGuard<'a, ()>> {
-    if open.deliveries.in_sink_call() {
-        let operation = format!("{statement} inside a sink");
-        return Err(Error::CallbackReentry { operation });
-    }
-    Ok(locked(&open.deliveries.active))
 }
 
 impl<A> Database<A> {
@@ -626,8 +590,15 @@ impl<A> Database<A> {
         }
     }
 
+    /// The open store for the control operation `name`, which only a handle that sees everything
+    /// may ask for.
+    fn control(&self, name: &str) -> Result<Statement<'_>> {
+        query::admin(&self.inner.reader, Some(name))?;
+        self.opened()
+    }
+
     /// The open store, refused as [`Handle::opened`] refuses it.
-    fn opened(&self) -> Result<&Arc<Open>> {
+    fn opened(&self) -> Result<Statement<'_>> {
         self.inner.opened()
     }
 
@@ -647,13 +618,16 @@ impl<A> Database<A> {
             .quota
             .lease(bytes.saturating_add(128), "commit subscription")?;
         let (tx, rx) = mpsc::sync_channel(capacity);
-        locked(&open.subscribers).0.push((sent(tx), held));
+        ordered(&open.subscribers).0.push((sent(tx), held));
         Ok(rx)
     }
 
-    /// Cancels the statement or the maintenance cycle this handle is running; later ones run.
+    /// Cancels the statements and background runs under way. Later ones can run.
     pub fn cancel(&self) {
-        self.inner.writer.open.cancels(1);
+        if let Ok(open) = self.inner.writer.enter() {
+            open.cancels(1);
+            open.signal.changed();
+        }
     }
 
     /// Whether this open created or recreated its data file.
@@ -670,15 +644,21 @@ impl<A> Database<A> {
 
     /// Host-supplied health.
     pub fn plugin_health(&self) -> PluginHealth {
-        self.inner.writer.open.host(|plugin| plugin.health())
+        self.inner.writer.enter().map_or_else(
+            |e| PluginHealth::Unhealthy(e.to_string()),
+            |open| open.host(|plugin| plugin.health()),
+        )
     }
 
     /// Host-supplied description.
     pub fn plugin_describe(&self) -> serde_json::Value {
-        self.inner.writer.open.host(|plugin| plugin.describe())
+        self.inner.writer.enter().map_or_else(
+            |_| serde_json::json!({}),
+            |open| open.host(|plugin| plugin.describe()),
+        )
     }
 
-    fn planned(&self, text: &str) -> Result<(Planned, &Arc<Open>)> {
+    fn planned(&self, text: &str) -> Result<(Planned, Statement<'_>)> {
         let open = self.opened()?;
         Ok((open.plans().planned(text, &open.quota)?, open))
     }
@@ -730,7 +710,7 @@ impl<A> Database<A> {
             scope_labels: None,
             principal: None,
         };
-        ReadSession::live(open, open.path(), options, self.inner.reader.clone())
+        ReadSession::live(&open, open.path(), options, self.inner.reader.clone())
     }
 
     /// A table as it was declared, as of the newest commit: its columns, its UNIQUE rules, its
@@ -745,7 +725,7 @@ impl<A> Database<A> {
     /// Metadata reads use the reader quota and bounds, as statement reads do.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
         let open = self.opened()?;
-        locked(&open.newest).catalog.meta_answer(name, &open.quota)
+        ordered(&open.newest).catalog.meta_answer(name, &open.quota)
     }
 
     /// The older versions of one row, as [`crate::ReadSession::row_versions`] lists them.
@@ -764,9 +744,8 @@ impl<A> Database<A> {
     /// `declared_events` before any names are copied.
     pub fn declared_events(&self) -> Result<crate::Owned<crate::types::DeclaredEvents>> {
         use sql::ast::NamedDeclaration::*;
-        let open = self.opened()?;
-        query::admin(&self.inner.reader, Some("declared_events"))?;
-        let newest = locked(&open.newest);
+        let open = self.control("declared_events")?;
+        let newest = ordered(&open.newest);
         let held = newest.catalog.answering(&open.quota, 1)?;
         let mut answer = crate::types::DeclaredEvents::default();
         for (event, _) in newest.catalog.named_values() {
@@ -804,15 +783,15 @@ impl<A> Database<A> {
     /// the removed row. A trigger may refuse the write with
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`,
     /// `TriggerFunctionFailed` or its own error. Missing Rust code for
-    /// CREATE TRIGGER or a TX schedule gives `CallbackMissing`. Control
+    /// CREATE TRIGGER or a callback schedule gives `CallbackMissing`. Control
     /// calls on the firing thread can return `CallbackReentry`. SQL through
     /// [`crate::InSave`] belongs to the firing transaction. A later SQL
     /// sink failure leaves this commit intact. RAISE returns Raised directly
     /// or as the cause of TriggerFunctionFailed. SHOW SINKS reports saved
-    /// function refusals. Maintenance returns engine and registration errors.
+    /// function refusals. See [`Database::maintenance_jobs`] for background failures.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let open = self.opened()?;
-        let generation = open.cancelled.load(Relaxed);
+        let generation = open.generation();
         let (mut seen, mut writes) = (None, false);
         let reader = &self.inner.reader;
         // The code a DROP SINK disconnects, let go once no lock is held.
@@ -823,11 +802,57 @@ impl<A> Database<A> {
             writes = effect != Effect::Reads;
             let alone = plan.runs_alone();
             match (&plan, alone) {
+                (Plan::Vacuum, Some(statement)) => {
+                    query::admin(reader, Some(statement))?;
+                    let (bytes, readers) = open.jobs().vacuum(&open)?;
+                    return Ok(QueryResult::answer(
+                        vec!["given_back_bytes".into(), "waits_for".into()],
+                        vec![vec![
+                            Value::Int64(bytes as i64),
+                            if readers {
+                                Value::from("readers")
+                            } else {
+                                Value::Null
+                            },
+                        ]],
+                        open.quota.lease(256, "VACUUM")?,
+                    ));
+                }
+                (Plan::ResumeSchedule(name), Some(statement)) => {
+                    query::admin(reader, Some(statement))?;
+                    let mut stage = open.turn()?.begin()?;
+                    let mut due = stage.catalog.schedules.get(name).copied().ok_or_else(|| {
+                        Error::SchemaInvalid {
+                            reason: format!("schedule '{name}' does not exist"),
+                        }
+                    })?;
+                    due.suspended = false;
+                    due.failures_in_a_row = 0;
+                    stage.work().save_due(name, due)?;
+                    stage.commit(CommitKind::Bookkeeping)?;
+                    open.signal.wake();
+                    return Ok(QueryResult::affected(0, 0));
+                }
+                (Plan::ResumeSink(sink), Some(_)) => {
+                    query::admin(reader, alone)?;
+                    events::commit_bookkeeping(&open, None, |changes, catalog| {
+                        catalog.require_sink(sink)?;
+                        if let Some(mut position) = changes.staged_position(sink)? {
+                            position.suspended = false;
+                            position.failures_in_a_row = 0;
+                            changes.put_sink_position(sink, &position)?;
+                        }
+                        Ok(())
+                    })?;
+                    locked(&open.routed).changed.insert(sink.clone());
+                    open.signal.name(crate::commit::ROUTED);
+                    return Ok(QueryResult::affected(0, 0));
+                }
                 (Plan::SkipEvent { sink, event, route }, Some(statement)) => {
                     query::admin(reader, alone)?;
+                    events::outside_sink(&open, statement)?;
                     events::commit_bookkeeping(
-                        open,
-                        statement,
+                        &open,
                         Some((sink, crate::events::SinkMovement::Skip)),
                         |changes, catalog| {
                             catalog.require_sink(sink)?;
@@ -839,7 +864,8 @@ impl<A> Database<A> {
                 }
                 (Plan::RegenerateStoreId, Some(statement)) => {
                     query::admin(reader, alone)?;
-                    events::commit_bookkeeping(open, statement, None, |changes, _| {
+                    events::outside_sink(&open, statement)?;
+                    events::commit_bookkeeping(&open, None, |changes, _| {
                         changes.put_store_id(system::new_store_id())
                     })?;
                     return Ok(QueryResult::affected(0, 0));
@@ -867,14 +893,11 @@ impl<A> Database<A> {
                 if effect == Effect::Declares {
                     open.host(|plugin| plugin.on_ddl(sql))?;
                 }
+                if let Some(statement) = alone {
+                    events::outside_sink(&open, statement)?;
+                }
                 // Taken before the statement reads anything, so no other commit can overtake it.
-                let _delivery = alone
-                    .map(|statement| lock_delivery_outside_sink(open, statement))
-                    .transpose()?;
-                let held = open.writing_turn_after_deleting_old_events(&|| {
-                    admit()?;
-                    open.check_sink_cascade_depth(open.deliveries.cause_here())
-                })?;
+                let held = open.writing_turn_after_deleting_old_events(&admit)?;
                 let mut staged = held.stage_plan(&plan, reader)?;
                 staged.alone(alone.is_some());
                 let quota = &staged.quota;
@@ -893,7 +916,7 @@ impl<A> Database<A> {
                         let staged = &mut staged;
                         let work = staged.work();
                         let result = crate::erase::stage(
-                            open, selections, mode, params, work, now, examined,
+                            &open, selections, mode, params, work, now, examined,
                         )
                         .map(|count| QueryResult::affected(count, counted.examined.get()))
                         .map(|done| done.evaluated(counted.evaluations.get()));
@@ -917,6 +940,9 @@ impl<A> Database<A> {
                 };
                 released = detached;
                 committed?;
+                if matches!(plan, Plan::Purge(_)) {
+                    open.jobs().purge(&open)?;
+                }
                 Ok(result.measured(&quota, reader))
             } else {
                 // Check the answer against the view the statement read.
@@ -930,7 +956,7 @@ impl<A> Database<A> {
         drop(released);
         query::handed(result, seen.as_ref()).inspect_err(|error| {
             if writes {
-                self.inner.note_denial(error);
+                self.inner.note_denial(&open, error);
             }
         })
     }
@@ -946,7 +972,10 @@ impl<A> Database<A> {
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     pub fn transaction(&self) -> Result<Transaction<'_>> {
         let open = self.opened()?;
-        let staged = open.transaction_stage(&self.inner.reader)?;
+        let staged = open.transaction_stage(
+            &self.inner.reader,
+            matches!(self.inner.writer, Access::Owner(_)),
+        )?;
         Ok(Transaction {
             staged: RefCell::new(staged),
             db: &self.inner,
@@ -984,7 +1013,7 @@ impl<A> Database<A> {
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
         let open = self.opened()?;
-        locked(&open.newest).catalog.table_names(&open.quota, None)
+        ordered(&open.newest).catalog.table_names(&open.quota, None)
     }
 
     /// A table's declaration as SQL text, as of the newest commit: the `CREATE TABLE` statement
@@ -999,7 +1028,7 @@ impl<A> Database<A> {
     /// `CallbackReentry` is also returned during trigger callback dispatch.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         let open = self.opened()?;
-        locked(&open.newest).declaration(table, &open.quota)
+        ordered(&open.newest).declaration(table, &open.quota)
     }
 
     /// The number of the newest commit on disk: 0 for a store nothing was ever committed to,
@@ -1012,11 +1041,11 @@ impl<A> Database<A> {
     ///
     /// Returns `CallbackReentry` on the firing thread during trigger dispatch.
     ///
-    /// The default engine worker can commit maintenance and advance this number without any
-    /// host write; a refused write whose triggers fired advances it by the commit that stores
+    /// Background jobs can commit and advance this number without any host write.
+    /// A refused write whose triggers fired advances it by the commit that stores
     /// their rolled-back entries, past numbers other writes may hold.
     pub fn committed_watermark(&self) -> Result<TxId> {
-        Ok(locked(&self.opened()?.newest).commit)
+        Ok(ordered(&self.opened()?.newest).commit)
     }
 
     /// What a statement would do as of the newest commit, without running it, as text of one
@@ -1045,39 +1074,37 @@ impl<A> Database<A> {
     }
 
     /// Lets go of the store, so that the next writer can open it. Every commit that returned is
-    /// already on disk. Closing stops and joins the maintenance worker and the request
-    /// listeners, then runs the close hook, finishes the rebuild of the free-page map an open
-    /// after a kill left owed, commits the map, flushes and closes the file. A full store leaves
-    /// the map unsaved, and the next open rebuilds it. It does not run a final maintenance
-    /// cycle. Closing is optional: dropping the last handle does the same and ignores the
-    /// result.
+    /// already on disk. Closing stops the background worker and the request listeners
+    /// and waits for them. It lets a save finish, including its triggers. A program sink or schedule
+    /// can still be running. If a view still holds the file, the next writer recovers the
+    /// free pages. Dropping the last handle also closes the store and ignores the result.
     ///
     /// # Errors
     ///
     /// [`CloseError::StillHeld`], with this handle given back and nothing stopped, while
-    /// another clone is open, a transaction is open (one that was `mem::forget`-ed included),
+    /// another owner or its transaction holds the store,
     /// or the call is made from code the store runs: a trigger, a schedule, a plug-in hook,
     /// delivery code, a request handler or one of its cancellation callbacks, or the maintenance
     /// worker. [`CloseError::Failed`] with the drive's or the store's first failure, else the
     /// close hook's.
     pub fn close(self) -> std::result::Result<(), CloseError<A>> {
-        if self.inner.writer.held_here() {
+        let Access::Owner(owner) = &self.inner.writer else {
+            return Err(CloseError::StillHeld(self));
+        };
+        let writer = &owner.0;
+        if Arc::strong_count(owner) > 1
+            || writer.open.gate.here()
+            || writer.held_here()
+            || writer.open.transactions_open() != 0
+        {
             return Err(CloseError::StillHeld(self));
         }
-        let Handle { writer, reader } = self.inner;
-        let held = |writer| {
-            Err(CloseError::StillHeld(Database::of(Handle {
-                writer,
-                reader,
-            })))
-        };
-        match Arc::try_unwrap(writer) {
-            Ok(writer) if writer.open.transactions_open() == 0 => {
-                writer.shut().map_err(CloseError::Failed)
-            }
-            Ok(writer) => held(Arc::new(writer)),
-            Err(writer) => held(writer),
-        }
+        let writer = writer.clone();
+        drop(self);
+        Arc::into_inner(writer)
+            .unwrap()
+            .shut()
+            .map_err(CloseError::Failed)
     }
 }
 
@@ -1119,10 +1146,11 @@ impl Transaction<'_> {
         let result = open.observed(sql, || {
             let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
             effect = Some(plan.effect());
+            let _stage = crate::memory::Place::<0>::take();
             let draft = &mut *self.staged.borrow_mut();
             let mark = draft.changes.mark();
-            let generation = open.cancelled.load(Relaxed);
-            let result = draft.run(&plan, (sql, parsing, form), params, generation);
+            let generation = open.generation();
+            let result = draft.run(&open, &plan, (sql, parsing, form), params, generation);
             if result.is_err() {
                 let work = draft.work();
                 work.changes.rewind(mark);
@@ -1131,8 +1159,11 @@ impl Transaction<'_> {
             result
         });
         match effect {
-            Some(Effect::Reads) => query::handed(result, Some(self.staged.borrow().changes.base())),
-            Some(_) => result.inspect_err(|error| self.db.note_denial(error)),
+            Some(Effect::Reads) => {
+                let _stage = crate::memory::Place::<0>::take();
+                query::handed(result, Some(self.staged.borrow().changes.base()))
+            }
+            Some(_) => result.inspect_err(|error| self.db.note_denial(&open, error)),
             None => result,
         }
     }
@@ -1166,11 +1197,11 @@ impl Transaction<'_> {
     /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
     /// or `CallbackReentry` or `CallbackActive`.
     pub fn commit(self) -> Result<()> {
-        self.db.opened()?;
+        let open = self.db.opened()?;
         self.staged
             .into_inner()
-            .commit()
-            .inspect_err(|error| self.db.note_denial(error))
+            .commit(&open)
+            .inspect_err(|error| self.db.note_denial(&open, error))
     }
 
     /// The transaction's number, taken when it began: above every commit there was then and
@@ -1179,6 +1210,7 @@ impl Transaction<'_> {
     /// [`crate::Error::TxIdOutOfRange`]. The commit carries this number, or the next after the
     /// newest commit when another commit has taken this number or a higher one meanwhile.
     pub fn id(&self) -> TxId {
+        let _stage = crate::memory::Place::<0>::take();
         self.staged.borrow().number
     }
 
@@ -1202,55 +1234,15 @@ impl Transaction<'_> {
         predicates: &[(String, Value)],
     ) -> Result<bool> {
         let open = self.db.opened()?;
-        let staged = &mut *self.staged.borrow_mut();
-        let found = staged
-            .catalog
-            .table(table)
-            .ok_or_else(|| Error::TableNotFound(table.to_owned()))?;
-        let columns = &found.meta.columns;
-        let mut needed = vec![false; columns.len()];
-        let mut held = Vec::new();
-        for (name, value) in predicates {
-            let at = found.column(name)?;
-            needed[at] = true;
-            held.push((at, crate::types::typed(table, &columns[at], value.clone())?));
-        }
-        let filter = Expr::BinaryOp {
-            left: Box::new(Expr::Column(ColumnRef {
-                table: None,
-                column: key_column.to_owned(),
-            })),
-            op: BinOp::Eq,
-            right: Box::new(Expr::Parameter("key".to_owned())),
-        };
-        let params = HashMap::from([("key".to_owned(), key_value.clone())]);
-        let kept = query::Kept::new(open.quota.peak_lease("expression evaluation")?);
-        let asked = query::Asked {
-            keys: None,
-            table: found,
-            filter: Some(&filter),
-            assigned: &[],
-            needed: &needed,
-            reader: &self.db.reader,
-            examined: None,
-            ctx: query::EvalContext::new(&params, 0, &kept),
-        };
-        let id = found.id;
-        let rows =
-            query::rows_for_write(&asked, None, &staged.catalog, &staged.changes, &open.quota)?;
-        let read = staged.changes.rows_read.get();
-        locked(&open.work).rows_read += read - std::mem::replace(staged.work().counted, read);
-        let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
-            return Ok(false);
-        };
-        if held
-            .iter()
-            .any(|(at, value)| !matches!(&cells[*at], Cell::Here(holds) if query::sort_order(holds, value).is_eq()))
-        {
-            return Ok(false);
-        }
-        staged.work().changes.guard_row(id, key, held)?;
-        Ok(true)
+        let _stage = crate::memory::Place::<0>::take();
+        open.guard(
+            &mut self.staged.borrow_mut().staged,
+            &self.db.reader,
+            table,
+            key_column,
+            key_value,
+            predicates,
+        )
     }
 
     /// Rolls back now. What the transaction staged is held in memory only, so this drops it,
@@ -1259,23 +1251,19 @@ impl Transaction<'_> {
 }
 
 impl Database {
-    /// The last completed cycle.
-    pub fn last_maintenance_cycle(&self) -> Result<Option<MaintenanceReport>> {
-        let open = self.opened()?;
-        Ok(locked(&open.last_cycle).clone())
-    }
     /// Best-effort commit wake-ups, with room for 1,024 events.
     pub fn subscribe(&self) -> Result<Receiver<CommitEvent>> {
         self.subscribe_with_capacity(1024)
     }
     /// A full channel drops its notification and never blocks a commit. Zero means one slot.
     pub fn subscribe_with_capacity(&self, capacity: usize) -> Result<Receiver<CommitEvent>> {
+        query::admin(&self.inner.reader, Some("subscribe_with_capacity"))?;
         self.subscription(capacity.max(1), Sent::Full)
     }
     /// The open subscriptions and the notices sent and dropped since the store was opened.
     pub fn subscription_health(&self) -> Result<SubscriptionMetrics> {
-        let open = self.opened()?;
-        let (subscribers, sent, dropped) = &*locked(&open.subscribers);
+        let open = self.control("subscription_health")?;
+        let (subscribers, sent, dropped) = &*ordered(&open.subscribers);
         Ok(SubscriptionMetrics {
             active_channels: subscribers.len(),
             events_sent: *sent,
@@ -1284,7 +1272,7 @@ impl Database {
     }
     /// Declared events and confirmed delivery counters.
     pub fn event_bus_status(&self) -> Result<crate::Owned<EventBusStatus>> {
-        let open = self.opened()?;
+        let open = self.control("event_bus_status")?;
         let (view, catalog) = open.newest()?;
         let mode = crate::events::StatusMode::Live {
             opened_without_code: open.triggers.without_code,
@@ -1293,7 +1281,7 @@ impl Database {
     }
     /// Confirmed outcomes and committed pending depth.
     pub fn sink_metrics(&self, sink: &str) -> Result<SinkMetrics> {
-        let open = self.opened()?;
+        let open = self.control("sink_metrics")?;
         let (view, _) = open.newest()?;
         open.deliveries.metrics(&open.quota, &view, sink)
     }

@@ -3,6 +3,18 @@
 
 mod define;
 mod disk_control;
+/// Work a committed change may have left.
+pub(crate) const FREED: u32 = 1;
+pub(crate) const OWED: u32 = 64;
+pub(crate) const EXPIRY: u32 = 128;
+pub(crate) const MAKE_ROOM: u32 = 256;
+pub(crate) const SPACE: u32 = 512;
+pub(crate) const VECTORS: u32 = 2;
+pub(crate) const ROUTED: u32 = 4;
+pub(crate) const ROOM: u32 = 8;
+pub(crate) const RETIRE: u32 = 16;
+pub(crate) const REFUSED: u32 = 32;
+
 mod observers;
 mod open;
 mod plugin;
@@ -12,8 +24,8 @@ pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, active};
 pub use triggers::InSave;
-pub(crate) use triggers::{HostRun, Triggers, fire, running_here, set_firing, with_bound};
-pub(crate) use turn::{CommitKind, Draft, Refusal, Turn};
+pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
+pub(crate) use turn::{CommitKind, Draft, Stage};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use std::cell::RefCell;
@@ -30,11 +42,9 @@ use crate::sql::plan::KeptPlans;
 use crate::sql::{self, Effect, Plan};
 use crate::stage;
 use crate::store::{ChangeSet, Create, Read, Store, Unnamed, View, WrapStorage};
-use crate::system::{self, Clock, locked};
+use crate::system::{self, Clock, Ordered, locked, ordered};
 pub use crate::types::CommitSource;
-use crate::types::{
-    Ceiling, Definition, Error, Maintenance, MaintenanceReport, Result, TriggerContext, TxId, Value,
-};
+use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
 use crate::vector::{self, Tally};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
@@ -134,8 +144,7 @@ pub struct DatabaseOpenOptions {
     /// reads, writes and syncs it only through what this returns. `None`, the default, uses the
     /// file as it is.
     pub storage: Option<WrapStorage>,
-    /// Who drives maintenance; the default is the engine worker.
-    pub maintenance: Maintenance,
+    pub(crate) held: bool,
     /// How long a write on another thread waits for a running callback; `None` is 60 seconds.
     pub callback_wait: Option<std::time::Duration>,
     /// Directory for the optional writer request channel; None uses the store folder. On macOS,
@@ -161,8 +170,8 @@ impl DatabaseOpenOptions {
         self
     }
 
-    /// Names the Rust code run by TX (name). A later registration replaces
-    /// an earlier one. `EVERY <n> SECONDS` needs no registration.
+    /// Registers the code for `EXECUTE CALLBACK name`. A later registration
+    /// replaces an earlier one. A schedule that saves ticks needs no code.
     pub fn schedule<F>(&mut self, name: &str, code: F) -> &mut Self
     where
         F: Fn(&InSave<'_>) -> Result<()> + Send + Sync + 'static,
@@ -207,7 +216,7 @@ impl DatabaseOpenOptions {
     }
 
     /// Opens for administration even when stored Rust code is missing.
-    /// TX schedules pause without consuming ticks. Event schedules, SQL
+    /// Callback schedules pause without consuming ticks. Event schedules, SQL
     /// triggers and SQL sinks still run. A write to a table with an
     /// unregistered Rust trigger fails with [`crate::Error::CallbackMissing`].
     pub fn without_code(&mut self) -> &mut Self {
@@ -239,29 +248,40 @@ pub struct WorkDone {
     pub vectors_compared: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct Routed {
+    pub(crate) events: std::collections::BTreeSet<String>,
+    pub(crate) changed: std::collections::BTreeSet<String>,
+}
+
 /// One store held for writing. A call holds it for as long as the call runs, so the folder is
 /// let go when the handle has let go and the last running call has returned.
-pub(crate) struct Open {
+pub(crate) struct OpenStore {
     /// The first field, so that the close hook runs before the store is let go.
     closes: Closes,
-    this: Weak<Open>,
-    pub(crate) last_cycle: Mutex<Option<MaintenanceReport>>,
+    pub(crate) gate: Arc<Gate>,
+    pub(crate) expiry: Mutex<std::collections::BTreeMap<crate::store::TableId, i64>>,
+    pub(crate) routed: Mutex<Routed>,
+    pub(crate) disk_jobs: Ordered<disk_control::DiskJobs, 4>,
+    pub(crate) sink_calls: Arc<crate::events::Calls<crate::events::SinkAnswer>>,
+    pub(crate) schedule_calls: Arc<crate::events::Calls<ScheduleAnswer>>,
+    pub(crate) interval: std::sync::atomic::AtomicU64,
     plans: KeptPlans,
     pub(crate) statements: Arc<Statements>,
     /// The content check `SHOW VERIFY` runs, given by the layer that owns it.
     verify: query::Verify,
     plugin: Option<Arc<dyn DatabasePlugin>>,
-    pub(crate) subscribers: Mutex<observers::Subscribers>,
+    pub(crate) subscribers: Ordered<observers::Subscribers, 4>,
     pub(crate) deliveries: Arc<crate::events::Deliveries>,
     pub(crate) access_denials: crate::events::AccessDenials,
     pub(crate) triggers: Triggers,
     path: PathBuf,
     storage: Option<WrapStorage>,
     pub(crate) quota: Quota,
-    pub(crate) live: Mutex<vector::Totals>,
-    pub(crate) work: Mutex<WorkDone>,
+    pub(crate) live: Ordered<vector::Totals, 4>,
+    pub(crate) work: Ordered<WorkDone, 4>,
     pub(crate) signal: Arc<system::Signal>,
-    pub(crate) maintenance: Maintenance,
+    pub(crate) held: bool,
     pub(crate) clock: Arc<dyn Clock>,
     /// The limit this open started under, which a later `SET MEMORY_LIMIT` may not go above.
     started_under: Option<u64>,
@@ -274,9 +294,9 @@ pub(crate) struct Open {
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
     /// and to read it again after a read that failed, never while a commit goes to the disk.
-    pub(crate) newest: Mutex<Core>,
+    pub(crate) newest: Ordered<Core, 3>,
     /// The highest number a transaction was given or a commit carries.
-    numbered: Mutex<u64>,
+    numbered: Ordered<u64, 4>,
     /// The free pages to make before the next write, `ROOM_PAGES` included, after a write ran
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
@@ -284,6 +304,8 @@ pub(crate) struct Open {
     /// Committed retention scan progress. Only the turn's holder exchanges it under this mutex.
     retention: Mutex<crate::store::Retention>,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
+    /// A trigger in a save observes explicit cancellation, never shutdown.
+    trigger_cancels: std::sync::atomic::AtomicU64,
     /// One count for each open transaction, beside this one.
     transactions: Arc<()>,
     /// The last field, so that the view above is dropped before the folder is let go.
@@ -320,6 +342,14 @@ pub(crate) struct Work<'a> {
     pub(crate) quota: &'a Quota,
     pub(crate) reader: &'a query::Reader,
     pub(crate) number: TxId,
+}
+impl Work<'_> {
+    pub(crate) fn save_due(&mut self, name: &str, next: schema::NextDue) -> Result<()> {
+        let mut catalog = self.catalog.next(self.quota)?;
+        catalog.advance_schedule(name, next, self.changes)?;
+        *self.catalog = Arc::new(catalog);
+        Ok(())
+    }
 }
 impl Staged {
     fn work(&mut self) -> Work<'_> {
@@ -454,7 +484,7 @@ impl Core {
     }
 }
 
-/// The close hook, run once by whichever close takes it first: `Open::close`, or the drop of a
+/// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a
 /// store let go otherwise, whose result is ignored.
 struct Closes(Option<Arc<dyn DatabasePlugin>>);
 impl Closes {
@@ -469,7 +499,72 @@ impl Drop for Closes {
     }
 }
 
-impl Open {
+/// A program statement holds the store until it ends. Between statements a sink
+/// or schedule holds only this gate. A trigger belongs to a save already admitted.
+pub(crate) struct Gate {
+    store: Weak<OpenStore>,
+    pub(crate) folder: PathBuf,
+    signal: Arc<system::Signal>,
+    active: Mutex<Vec<std::thread::ThreadId>>,
+    ended: std::sync::Condvar,
+}
+pub(crate) struct Statement<'a> {
+    pub(crate) open: Arc<OpenStore>,
+    pub(crate) generation: u64,
+    // Drop the store reference before waking a closing owner.
+    _end: End<'a>,
+}
+struct End<'a>(&'a Gate);
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        let mut active = locked(&self.0.active);
+        let here = std::thread::current().id();
+        let index = active.iter().position(|id| *id == here).unwrap();
+        active.swap_remove(index);
+        self.0.ended.notify_all();
+    }
+}
+impl Gate {
+    pub(crate) fn enter(&self, saving: bool) -> Result<Statement<'_>> {
+        let mut active = locked(&self.active);
+        let closed = || Error::StoreClosed {
+            path: self.folder.clone(),
+        };
+        if !saving && self.signal.stopped() {
+            return Err(closed());
+        }
+        let open = self.store.upgrade().ok_or_else(closed)?;
+        let generation = open.statement_cancels().load(Relaxed);
+        active.push(std::thread::current().id());
+        Ok(Statement {
+            open,
+            generation,
+            _end: End(self),
+        })
+    }
+    pub(crate) fn here(&self) -> bool {
+        locked(&self.active).contains(&std::thread::current().id())
+    }
+}
+impl OpenStore {
+    pub(crate) fn finish(&self) {
+        let mut active = locked(&self.gate.active);
+        self.cancelled.fetch_add(1, Relaxed);
+        self.signal.stop();
+        // A statement dropping the last owner lets the writer go when it ends.
+        if !active.contains(&std::thread::current().id()) {
+            while !active.is_empty() {
+                active = self
+                    .gate
+                    .ended
+                    .wait(active)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+}
+
+impl OpenStore {
     /// The store's close by its last holder: the hook, taken before it runs so an unwinding hook
     /// is not run again by the drop, then the storage library's last work, whose failure
     /// outranks the hook's.
@@ -481,7 +576,7 @@ impl Open {
     }
 }
 
-impl Open {
+impl OpenStore {
     pub(crate) fn plans(&self) -> &KeptPlans {
         &self.plans
     }
@@ -509,7 +604,7 @@ impl Open {
         path: &Path,
         options: DatabaseOpenOptions,
         verify: query::Verify,
-    ) -> Result<(Arc<Open>, Unnamed)> {
+    ) -> Result<(Arc<OpenStore>, Unnamed)> {
         // The opening option is the session's ceiling, and the only one. A disk limit given is
         // refused, as `SET DISK_LIMIT` refuses it, before a file is touched or replaced.
         crate::settings::sized(options.memory_limit)?;
@@ -551,7 +646,7 @@ impl Open {
             .map_err(|e| e.past_damage(dropped, path))
     }
 
-    /// The rest of [`Open::start`], on the store it opened.
+    /// The rest of [`OpenStore::start`], on the store it opened.
     fn start_on(
         (store, unnamed): (Store, Unnamed),
         quota: Quota,
@@ -559,7 +654,7 @@ impl Open {
         path: &Path,
         mut options: DatabaseOpenOptions,
         verify: query::Verify,
-    ) -> Result<(Arc<Open>, Unnamed)> {
+    ) -> Result<(Arc<OpenStore>, Unnamed)> {
         let mut cache_limit = ceiling;
         let view = crate::store::Viewing::view_on(&store, quota.standing(), false)?;
         let settings = view.settings()?;
@@ -590,10 +685,28 @@ impl Open {
             plugin.on_open()?;
         }
         let deliveries = Arc::new(crate::events::Deliveries::default());
-        let open = Arc::new_cyclic(|this| Open {
+        // Keep the commit workspace out of the reserve. Deleting even one event needs it.
+        let signal = Arc::new(system::Signal::new(quota.notice(crate::store::DRAIN_BYTES)));
+        store.wake_for_index(&signal);
+        let poll = crate::settings::MaintenancePollInterval;
+        let open = Arc::new_cyclic(|this| OpenStore {
             closes: Closes(options.plugin.clone()),
-            this: this.clone(),
-            last_cycle: Mutex::new(None),
+            gate: Arc::new(Gate {
+                store: this.clone(),
+                folder: path.into(),
+                signal: signal.clone(),
+                active: Mutex::default(),
+                ended: Default::default(),
+            }),
+            expiry: Mutex::default(),
+            routed: Mutex::default(),
+            disk_jobs: Ordered::default(),
+            interval: settings[poll as usize]
+                .number()
+                .unwrap_or(poll.default())
+                .into(),
+            sink_calls: Arc::new(crate::events::Calls::new(signal.clone())),
+            schedule_calls: Arc::new(crate::events::Calls::new(signal.clone())),
             plans,
             statements: Arc::new(Statements::new(
                 &quota,
@@ -610,22 +723,23 @@ impl Open {
             retention: Mutex::default(),
             path: path.into(),
             storage: options.storage.clone(),
-            live: Mutex::new(live),
-            work: Mutex::new(WorkDone::default()),
-            signal: Arc::new(system::Signal::default()),
-            maintenance: options.maintenance,
-            numbered: Mutex::new(newest.commit.0),
+            live: Ordered::new(live),
+            work: Ordered::new(WorkDone::default()),
+            signal,
+            held: options.held,
+            numbered: Ordered::new(newest.commit.0),
             extra_room_target: Default::default(),
             cancelled: Default::default(),
+            trigger_cancels: Default::default(),
             transactions: Arc::default(),
             started_under: ceiling,
             past_damage,
             disk: Mutex::new(disk_started_under),
             quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
-            committing: turn::Turn(Mutex::new(false), Default::default()),
+            committing: turn::Turn::default(),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
-            newest: Mutex::new(newest),
+            newest: Ordered::new(newest),
             store,
         });
         // On failure, discard the temporary files before giving up writer ownership.
@@ -638,7 +752,7 @@ impl Open {
             {
                 open.set_and_delete_old_events(DiskLimit, limit, false)?;
             }
-            // The maintenance worker is not started yet, so the turn waits for no cycle.
+            // Jobs start only after the definitions are committed.
             let turn = open.turn()?.delete_old_events_without_waiting()?;
             open.define(turn, listed)?;
         }

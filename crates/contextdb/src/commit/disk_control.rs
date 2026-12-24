@@ -14,10 +14,8 @@
 //!
 //! The write can still start with fewer than eight pages free. It waits only
 //! when less than 4 KiB is left to grow into and either maintenance is still
-//! finding the free pages or no freed page can be reused. When maintenance
-//! runs automatically, we wake it and look again after each pass, and refuse
-//! the write once a pass frees nothing. When the caller runs maintenance, we
-//! refuse the write at once so that the caller can run it.
+//! finding the free pages or no freed page can be reused. We ask the jobs
+//! that free space once, and wait as long as one of them can go on.
 //!
 //! # Pages an open reader still uses
 //!
@@ -39,7 +37,8 @@
 //!
 //! # Event retention
 //!
-//! The log's declared size and age limits are applied before each write. A sink is owed an
+//! A write deletes old events over the size limit at its end. The job deletes any excess
+//! left, events past their age and those past a newly declared limit. A sink is owed an
 //! event while its scan of the log has not yet passed the event, or while a delivery of the
 //! event to it is still pending. Retention never deletes an event owed to a sink that declares
 //! a backlog limit. Deleting events to free disk room keeps an owed event only for a sink whose
@@ -53,18 +52,33 @@ use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use crate::types::SinkDecl;
 use std::num::NonZeroU64;
 
+/// Latest assessment of the jobs that can make room for a write.
+#[derive(Default)]
+pub(crate) struct DiskJobs {
+    pub(crate) can_go_on: bool,
+    pub(crate) no_memory: bool,
+    pub(crate) reopen: bool,
+}
+
+impl DiskJobs {
+    fn pending(&self, open: &OpenStore) -> bool {
+        self.can_go_on
+            || open.signal.work.load(Relaxed)
+                & (OWED | FREED | RETIRE | EXPIRY | ROOM | MAKE_ROOM | SPACE)
+                != 0
+    }
+}
+
 /// The pages kept free for a write at a disk limit: a measured allowance for one commit and its
 /// event, which take 5 pages typically and 8 at the most.
 const ROOM_PAGES: u64 = 8;
 const EVENTS_DELETED: &str =
     "the oldest saved events were deleted to free the room it missed; run it again";
 
-pub(super) fn retention_size_ceiling(read: &impl Read, size: Option<Declared>) -> Result<Ceiling> {
-    let size = match size {
-        Some(size) => EventRetentionSize.effective(size),
-        None => read.effective(EventRetentionSize)?,
-    };
-    Ok(size.map_or(Ceiling::Unlimited, Ceiling::Bytes))
+pub(super) fn retention_size_ceiling(read: &impl Read) -> Result<Ceiling> {
+    Ok(read
+        .effective(EventRetentionSize)?
+        .map_or(Ceiling::Unlimited, Ceiling::Bytes))
 }
 
 /// What deleting old events for a write's room found: the disk usage when the write must wait
@@ -80,17 +94,13 @@ enum RoomStep {
     Done,
 }
 
-impl Open {
+impl OpenStore {
     /// Takes the writer's turn for a host write first, and then deletes old events while
     /// holding it. Each time it takes the turn it runs `check`. If `check` fails, its error is
     /// returned and nothing is deleted. Otherwise, still holding the turn, it deletes the oldest
     /// saved events, in commits of their own, while the disk is short of room or events are
     /// past retention, and then returns the turn to the caller for the write. If there is still
-    /// no room and the engine runs maintenance, the writer gives up the turn, wakes maintenance
-    /// and waits for it to finish a cycle, then takes the turn again and looks again; the
-    /// declarations can change in between, which is why `check` runs again. A write inside a
-    /// sink callback or under caller-run maintenance is refused immediately when room is still
-    /// short. A waiting writer is refused after a cycle that freed nothing.
+    /// no room, the writer waits outside the turn while a job can free space.
     pub(crate) fn writing_turn_after_deleting_old_events(
         &self,
         check: &dyn Fn() -> Result<()>,
@@ -105,7 +115,7 @@ impl Open {
         &self,
         check: &dyn Fn() -> Result<(bool, T)>,
     ) -> Result<(turn::Held<'_>, T)> {
-        let mut waited = false;
+        let mut asked = false;
         loop {
             let held = self.turn()?;
             let (immediate, checked) = check()?;
@@ -115,27 +125,17 @@ impl Open {
             let Some(usage) = self.delete_old_events_before_write(&held)? else {
                 return Ok((held, checked));
             };
-            if self.maintenance != Maintenance::Engine || self.deliveries.in_sink_call() {
+            if !asked && !self.held {
+                self.signal.name(MAKE_ROOM);
+                asked = true;
+            }
+            let seen = self.signal.changes();
+            if self.held || self.signal.stopped() || !ordered(&self.disk_jobs).pending(self) {
                 return Err(self.no_room_now(usage)?);
             }
-            let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
-            let removed = last_cycle.removed_records.unwrap_or(0);
-            let expired = last_cycle.expired_rows.unwrap_or(0);
-            if waited
-                && last_cycle.recovery_advanced != Some(true)
-                && last_cycle.removal_advanced != Some(true)
-                && last_cycle.compaction_advanced != Some(true)
-                && removed + expired == 0
-            {
-                return Err(self.nothing_to_free(usage)?);
-            }
-            let generation = self.signal.generation();
             drop(held);
-            self.signal.wake();
-            if !self.signal.wait_progress(generation) {
-                return Err(self.nothing_to_free(usage)?);
-            }
-            waited = true;
+            self.signal
+                .wait(seen, Duration::from_millis(self.interval.load(Relaxed)));
         }
     }
 
@@ -148,17 +148,17 @@ impl Open {
         let wait = self
             .delete_old_events_until_room(held, Retention::default())?
             .wait_usage;
-        if wait.is_none() {
-            self.delete_old_events_over_cap(held, None)?;
-        }
         Ok(wait)
     }
 
     /// The error for a write refused at `usage` that does not wait for maintenance: free space
     /// is still being found, and maintenance should be run, or else nothing more can be freed.
     pub(super) fn no_room_now(&self, usage: crate::store::DiskUsage) -> Result<Error> {
+        if ordered(&self.disk_jobs).reopen {
+            return Ok(no_room(usage, "open the store again"));
+        }
         if self.store.recovery_state()?.finding.is_some() {
-            let hint = "free space is being found; run maintenance";
+            let hint = "free space is being found; try again when recovery finishes";
             return Ok(no_room(usage, hint));
         }
         self.nothing_to_free(usage)
@@ -167,12 +167,11 @@ impl Open {
     /// The error for a write refused at `usage` when nothing more can be freed: open readers
     /// still use the freed pages, maintenance was refused memory, or nothing is left to delete.
     fn nothing_to_free(&self, usage: crate::store::DiskUsage) -> Result<Error> {
-        let last_cycle = locked(&self.last_cycle).clone().unwrap_or_default();
         Ok(no_room(
             usage,
             if self.store.readers_hold()? {
                 crate::store::READERS
-            } else if last_cycle.memory_refused == Some(true) {
+            } else if ordered(&self.disk_jobs).no_memory {
                 "maintenance was refused memory and could free no space; raise the memory limit"
             } else {
                 "nothing is left to free; raise the disk limit or remove data"
@@ -245,7 +244,7 @@ impl Open {
     /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/old_events.rs`)
     /// counted. The callers are a refused commit (`commit/turn.rs`), a statement refused while it
     /// stages a part (`Database::execute` in `database/mod.rs`) and a function sink's delivery
-    /// refused for room (`maintenance/deliver/sql.rs`).
+    /// refused for room (`maintenance/event_delivery/sql.rs`).
     pub(crate) fn delete_old_events_for_missing_room(
         &self,
         held: &turn::Held<'_>,
@@ -297,7 +296,7 @@ impl Open {
     ) -> Result<bool> {
         let holds = SinkDecl::holds_events_for_room;
         let deleted =
-            self.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)?;
+            self.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)? > 0;
         if deleted {
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
@@ -306,30 +305,13 @@ impl Open {
         Ok(deleted)
     }
 
-    /// Deletes one batch of the oldest saved events past the log's retention limits, as
-    /// `commit_oldest_events_batch` does, reading at most `DELETE_BATCH_KEYS` events. Every sink
-    /// with a backlog limit keeps the events it is still owed from deletion. Answers false when
-    /// there was nothing to delete.
-    fn delete_oldest_retention_batch(
-        &self,
-        _held: &turn::Held<'_>,
-        keep: Ceiling,
-        last: Option<TxId>,
-        saved_before: Option<i64>,
-        scan: &mut Retention,
-    ) -> Result<bool> {
-        let holds = SinkDecl::holds_events_past_retention;
-        self.commit_oldest_events_batch(keep, last, saved_before, DELETE_BATCH_KEYS, holds, scan)
-    }
-
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
     /// kept, the scan moves on to the next `keys` events without writing a commit. When
     /// `sink_holds` answers true for a sink's declaration, the events that sink is still owed
     /// are kept. The deletion is a commit of its own, synced so
-    /// that the next write can reuse the pages it freed. When `last` is given, no event of a
-    /// later commit is deleted. Answers false when there was nothing to delete. Only the two
-    /// callers above call it, each under the writer's turn.
+    /// that the next write can reuse the pages it freed. Answers the number deleted. The caller
+    /// holds the writer's turn.
     ///
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
     /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
@@ -342,7 +324,7 @@ impl Open {
         mut keys: u64,
         sink_holds: fn(&SinkDecl) -> bool,
         scan: &mut Retention,
-    ) -> Result<bool> {
+    ) -> Result<u64> {
         let (view, catalog) = self.newest()?;
         let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
         loop {
@@ -350,9 +332,10 @@ impl Open {
             scan.cache(&self.quota);
             let staged =
                 changes.stage_old_events_deletion(keep, keys, scan, last, saved_before, &holds);
+            let count = changes.events_deleted();
             let done = match staged {
                 Ok(false) if scan.more() => continue,
-                Ok(false) => return Ok(false),
+                Ok(false) => return Ok(0),
                 Ok(true) => self.store.commit(&mut changes),
                 Err(refused) => Err(refused),
             };
@@ -365,22 +348,38 @@ impl Open {
                 }
                 done => {
                     self.adopt(done?, catalog, Default::default());
-                    return Ok(true);
+                    self.signal.name(FREED);
+                    return Ok(count);
                 }
             }
         }
     }
 
-    /// Applies the log's size and age limits while holding the writer's turn, in batches that
-    /// each read at most `DELETE_BATCH_KEYS` events, kept ones included. When `last` is given,
-    /// events of later commits are left alone.
-    pub(crate) fn delete_old_events_over_cap(
+    /// In the same turn, retire up to the number of events the write added, counting
+    /// those it already deleted. Its own events stay even if they alone exceed the limit.
+    pub(super) fn delete_for_write(
         &self,
-        held: &turn::Held<'_>,
-        last: Option<TxId>,
+        commit: TxId,
+        mut left: u64,
+        scan: &mut Retention,
     ) -> Result<()> {
+        let keep = retention_size_ceiling(&self.newest()?.0)?;
+        let holds = SinkDecl::holds_events_past_retention;
+        let last = Some(TxId(commit.0 - 1));
+        while left > 0 && scan.more() {
+            // Each batch needs a sync, and the write holds its turn until the last one.
+            let keys = left.min(1_024);
+            left -= self.commit_oldest_events_batch(keep, last, None, keys, holds, scan)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the log's size and age limits while holding the writer's turn, in batches that
+    /// each read at most `DELETE_BATCH_KEYS` events, kept ones included.
+    pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
+        let _held = self.turn_for_job()?;
         let (view, _) = self.newest()?;
-        let keep = retention_size_ceiling(&view, None)?;
+        let keep = retention_size_ceiling(&view)?;
         let saved_before = view
             .effective(EventRetentionAge)?
             .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age));
@@ -400,22 +399,26 @@ impl Open {
             Ceiling::Unlimited => true,
         };
         if bytes == cached.pinned_bytes || saved_before.is_none() && within_size {
-            return Ok(());
+            return Ok(false);
         }
         let mut scan = std::mem::take(&mut *cached);
         drop(cached);
         drop(view);
-        // The cache records the earliest time of any event that age retention keeps. Only a
-        // pass that reaches the end of the log can move that earliest time later: a pass that
-        // stops at `last` has not read the times of the commits after it.
-        if saved_before.is_some() && last.is_none() {
+        if saved_before.is_some() && !scan.more() {
             scan.earliest = Earliest::Empty;
         }
-        while self.delete_oldest_retention_batch(held, keep, last, saved_before, &mut scan)?
-            && scan.more()
-        {}
+        // Every sink with a backlog limit keeps the events it is still owed.
+        let holds = SinkDecl::holds_events_past_retention;
+        let keys = DELETE_BATCH_KEYS;
+        let deleted =
+            self.commit_oldest_events_batch(keep, None, saved_before, keys, holds, &mut scan)?;
+        let more = deleted > 0 && scan.more();
+        // Only a complete pass can rule out an older event beyond this batch.
+        if more {
+            scan.earliest = Earliest::Unknown;
+        }
         *locked(&self.retention) = scan;
-        Ok(())
+        Ok(more)
     }
 }
 

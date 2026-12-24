@@ -34,10 +34,8 @@ pub(super) fn insert_gathered(db: &Database, ids: std::ops::RangeInclusive<u64>)
 
 /// Opens the store in a folder with every maintenance cycle left to the test.
 pub(super) fn opened(folder: &Path) -> Database {
-    let options = crate::DatabaseOpenOptions {
-        maintenance: crate::Maintenance::Caller,
-        ..Default::default()
-    };
+    let mut options = crate::DatabaseOpenOptions::default();
+    options.hold_background_work();
     Database::open_with_options(folder, options).expect("open the store")
 }
 
@@ -70,8 +68,11 @@ fn vectors_for_damage(test: &str, count: u64) -> (PathBuf, Database) {
 }
 
 pub(super) fn advance_to(folder: &Path, mut db: Database, reached: Reached) -> Database {
+    db.execute("SET UNINDEXED_VECTOR_LIMIT 1", &HashMap::new())
+        .unwrap();
     for cycle in 1..=40 {
-        db.run_maintenance_cycle().expect("a maintenance cycle");
+        db.step_background_work().expect("discover due builds");
+        db.step_background_work().expect("step each build");
         let (store, quota, column, entry) = beneath(folder, db);
         let view = store.view().expect("the newest commit");
         let held = &mut quota.lease(0, "query").expect("a lease");
@@ -368,7 +369,29 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         .expect("open");
     let view = store.view().expect("the newest commit");
     let catalog = Catalog::load(&view, &quota).expect("tables");
-    let cycle: StageWith = &|changes, catalog, quota| seal(changes, catalog, quota, 4096).map(drop);
+    let cycle: StageWith = &|changes, catalog, quota| {
+        let c = &catalog.table("docs").unwrap().vectors[0];
+        let mut held = quota.lease(262080, "maintenance")?;
+        let pending = changes.vector_number(crate::store::VectorNumber::Pending)?;
+        let dimension = catalog.table("docs").unwrap().dimension(c).get();
+        let mut first = None;
+        crate::vector::build::entries(&*changes, c, None, &mut |tuple, p| {
+            first = Some((tuple.clone(), p));
+            Ok(false)
+        })?;
+        if let Some((tuple, p)) = first {
+            let of = (c, dimension);
+            crate::vector::seal::seal_partition(
+                changes,
+                of,
+                (&tuple, p),
+                &mut held,
+                4096,
+                pending,
+            )?;
+        }
+        Ok(())
+    };
     let given = match damage {
         Damage::Tuple | Damage::Live => {
             let declared = &catalog.table("docs").unwrap().vectors[0];
@@ -584,19 +607,28 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 assert!(matches!(read, Err(Error::StoreCorrupted { .. })));
                 let check = db.verify().map(drop);
                 for _ in 0..99 {
-                    db.run_maintenance_cycle().unwrap();
+                    db.step_background_work().unwrap();
                 }
-                let last = db.run_maintenance_cycle().unwrap().vector;
+                let last = db.step_background_work().unwrap().vector;
                 assert_eq!(count(last.maintenance_vectors_remaining), 0);
                 assert_eq!(ten(&db, "INDEXED").unwrap(), ten(&db, "EXACT").unwrap());
                 ("the whole-store check", check)
             } else {
-                let (path, cycles) = if left {
-                    ("a later cycle", 40)
-                } else {
-                    ("a cycle", 1)
-                };
-                let outcome = (0..cycles).try_for_each(|_| db.run_maintenance_cycle().map(drop));
+                let path = if left { "a later step" } else { "a step" };
+                let outcome = db.finish_background_work().and_then(|_| {
+                    let jobs = db.maintenance_jobs()?;
+                    for job in jobs.iter() {
+                        if let crate::JobState::Failed(crate::Failure::Other(error)) = &job.state
+                            && let Error::StoreCorrupted { path, reason } = error.as_ref()
+                        {
+                            return Err(Error::StoreCorrupted {
+                                path: path.clone(),
+                                reason: reason.clone(),
+                            });
+                        }
+                    }
+                    Ok(())
+                });
                 (path, outcome)
             };
             if building {

@@ -90,15 +90,15 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let db = store_with_grants(&folder, options, &[], &[(1, 1), (2, 2), (3, 1)]);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (into, arm) = (seen.clone(), clock.clone());
-    let code = db.connect_sink("out", Some(agent("a")), move |event| {
+    let code = db.connect_sink("out", Some(agent("a")), move |_, event, answer| {
         into.lock().unwrap().push(event.values()["id"].clone());
         arm.arm();
-        Ok(())
+        answer.success()
     });
     let mut code = Some(code.expect("connect code that reads as agent a"));
     let disconnect = move || code.take().map_or((), SinkConnection::disconnect);
     *clock.action.lock().unwrap() = Some(Box::new(disconnect));
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         [Value::Int64(1)],
@@ -106,7 +106,7 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     );
     assert_eq!(report.delivered, Some(1));
     let next = connect(&db, "out");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     assert_eq!(row_ids(&next.events), [2, 3]);
     // After an idle gap the sink starts at its first new delivery. Disconnect this time
     // from before_commit, after selection and the check under the turn but before the call.
@@ -119,16 +119,16 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
     let event = shown_event_id(&row_events(&db)[0]);
     assert_eq!(sink_row(&db, "out")["next_event"], text(&event.to_string()));
     *during_admission.lock().unwrap() = Some(next.connection);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert_eq!(row_ids(&next.events), [2, 3]);
     let metrics = db.sink_metrics("out").unwrap();
     assert_eq!((metrics.queued, metrics.uncertain), (1, 0));
     let pending = sink_row(&db, "out");
-    assert_ne!(pending["next_event"], text(&event.to_string()));
+    assert_eq!(pending["next_event"], text(&event.to_string()));
     assert_eq!(whole(&pending, "attempts"), 0);
     db.verify().unwrap();
     let replacement = connect(&db, "out");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(row_ids(&replacement.events), [4]);
     assert_eq!(replacement.events.lock().unwrap()[0].event_id, event);
     drop(replacement);
@@ -158,14 +158,14 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
     *clock.action.lock().unwrap() = Some(Box::new(move || _ = go.wait()));
     let (seen, (start, started)) = (Arc::new(Mutex::new(Vec::new())), mpsc::channel());
     let (into, arm) = (seen.clone(), clock.clone());
-    let code = db.connect_sink("out", Some(agent("a")), move |event| {
+    let code = db.connect_sink("out", Some(agent("a")), move |_, event, answer| {
         into.lock().unwrap().push(event.values()["id"].clone());
         if event.values()["id"] == Value::Int64(1) {
             start.send(()).unwrap();
             inside.wait();
             arm.arm();
         }
-        Ok(())
+        answer.success()
     });
     let code = code.expect("connect code that reads as agent a");
     std::thread::scope(|scope| {
@@ -174,7 +174,7 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
             started.recv().unwrap();
             run(db, "DELETE FROM grants WHERE id = 1");
         });
-        assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+        assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
         revoking.join().unwrap();
     });
     let sink = sink_row(&db, "out");
@@ -183,7 +183,7 @@ fn a_row_whose_grant_goes_while_its_delivery_waits_for_the_turn_is_not_handed_ov
     assert_eq!(sink["missed_deliveries"], Value::Int64(0));
     assert_eq!(sink["last_failure"], Value::Null);
     grant(&db, 2);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert_eq!(*seen.lock().unwrap(), [Value::Int64(1)]);
     code.disconnect();
     close(db);
@@ -215,9 +215,9 @@ fn scoped_sinks_see_a_move_and_purge_from_their_own_contexts() {
         &params! {"ctx" => context(2)},
     )
     .unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     run(&db, "PURGE FROM notes WHERE id = 1");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let payloads = |kept: &Mutex<Vec<SinkEvent>>| -> Vec<SinkPayload> {
         kept.lock()
             .unwrap()
@@ -258,74 +258,49 @@ fn scoped_sinks_see_a_move_and_purge_from_their_own_contexts() {
     assert_eq!(hidden["missed_deliveries"], Value::Int64(0));
 }
 
-/// Sink `a`'s code answers three rows in one pass, and each answer is saved while sink `b`'s
-/// row waits to be marked; the clock read there connects new code to `b` each time. Code
-/// replaced after `b`'s row was chosen is never called. The pass stops `b` at the first stale
-/// choice and finishes, `b` still owing its row and more work reported. The next cycle, with no
-/// more replacement, hands the row once to the code connected last.
+/// Code replaced between choosing and marking a delivery is never called.
 #[test]
-fn code_replaced_after_each_choice_is_never_called_and_the_cycle_ends() {
+fn code_replaced_after_each_choice_is_never_called_and_the_job_finishes() {
     let folder = folder("replaced-after-choice");
-    let clock = Arc::new(Hooked::default());
-    let options = clock_options(clock.clone());
-    let db = Arc::new(open_with(&folder, options).expect("open"));
-    db.run_all(&[
-        "CREATE TABLE t (id INT PRIMARY KEY)",
-        "CREATE TABLE u (id INT PRIMARY KEY)",
-        "CREATE EVENT TYPE made_t WHEN INSERT ON t",
-        "CREATE EVENT TYPE made_u WHEN INSERT ON u",
-        "CREATE SINK a TYPE callback",
-        "CREATE SINK b TYPE callback",
-        "CREATE ROUTE to_a EVENT made_t TO a",
-        "CREATE ROUTE to_b EVENT made_u TO b",
-        "INSERT INTO t VALUES (1), (2), (3)",
-        "INSERT INTO u VALUES (1)",
-    ]);
-    // Each call to `b`'s code records which connection it was, counted from 0.
+    let arm = Arc::new(Mutex::new(None::<Box<dyn FnMut() + Send>>));
+    let before = arm.clone();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.plugin = Some(refusing_plugin(move || {
+        if let Some(replace) = before.lock().unwrap().as_mut() {
+            std::thread::scope(|s| s.spawn(replace).join().unwrap());
+        }
+        None
+    }));
+    let db = Arc::new(open_with(&folder, options).unwrap());
+    declare_out(&db);
+    run(&*db, "CREATE ROUTE to_out EVENT made TO out");
+    run(&*db, "INSERT INTO t VALUES (1)");
     let called = Arc::new(Mutex::new(Vec::new()));
-    let mut connect_b = {
+    let mut replace = {
         let (db, called) = (Arc::downgrade(&db), called.clone());
         let mut made = 0;
         move || {
+            if made == 4 {
+                return;
+            }
             let (into, number) = (called.clone(), made);
             made += 1;
-            let code = move |_: &SinkEvent| {
-                into.lock().unwrap().push(number);
-                Ok(())
-            };
-            let db = db.upgrade().expect("the store is open");
-            drop(db.connect_sink("b", None, code).expect("connect code to b"));
+            db.upgrade()
+                .unwrap()
+                .connect_sink("out", None, move |_, _, answer| {
+                    into.lock().unwrap().push(number);
+                    answer.success();
+                })
+                .unwrap();
         }
     };
-    connect_b();
-    *clock.action.lock().unwrap() = Some(Box::new(connect_b));
-    let arm = clock.clone();
-    let a = db.connect_sink("a", None, move |_| {
-        arm.arm();
-        Ok(())
-    });
-    let a = a.expect("connect code to a");
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!(report.delivered, Some(3), "only `a` is delivered");
-    assert_eq!(report.work_remaining, Some(true), "`b` still owes its row");
-    assert!(
-        called.lock().unwrap().is_empty(),
-        "no replaced code is called"
-    );
-    assert_eq!(sink_row(&db, "b")["waiting"], Value::Int64(1));
-    // `a` is answered, so the clock is armed no more and `b` keeps its last code.
-    let report = db.run_maintenance_cycle().unwrap();
+    replace();
+    *arm.lock().unwrap() = Some(Box::new(replace));
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
-    assert_eq!(
-        *called.lock().unwrap(),
-        [3],
-        "once, by the code connected last"
-    );
-    assert_eq!(sink_row(&db, "b")["waiting"], Value::Int64(0));
-    a.disconnect();
-    clock.action.lock().unwrap().take();
-    let db = Arc::into_inner(db).expect("the only handle");
-    close(db);
+    assert_eq!(*called.lock().unwrap(), [3]);
+    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
+    close(Arc::into_inner(db).unwrap());
 }
 
 /// A sink is dropped only once no route sends to it, and then wholly: `SHOW SINKS` no longer
@@ -345,20 +320,20 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
     let calls = Arc::new(Mutex::new(0));
     let refusing = |db: &Database| {
         let counted = calls.clone();
-        let code = db.connect_sink("out", None, move |_| {
+        let code = db.connect_sink("out", None, move |_, _, answer| {
             *counted.lock().unwrap() += 1;
-            Err(contextdb::SinkError::Transient("later".into()))
+            answer.failure(contextdb::SinkError::Transient("later".into()))
         });
         code.expect("connect code that asks again")
     };
     let code = refusing(&db);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     drop(code);
     close(db);
     assert!(!raw::pending_deliveries(&folder).is_empty());
     let db = open(&folder);
     let code = refusing(&db);
-    run(&db, "CREATE OR REPLACE SINK out MAX_ATTEMPTS 3");
+    run(&db, "CREATE OR REPLACE SINK out SUSPEND_AFTER_FAILURES 3");
     let refused = refusal(&db, "DROP SINK out");
     assert!(
         matches!(&refused, Error::SchemaInvalid { reason } if reason.contains("route 'a'")),
@@ -375,7 +350,7 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
         "{names:?}"
     );
     let called = *calls.lock().unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     assert_eq!(
         *calls.lock().unwrap(),
         called,
@@ -402,7 +377,7 @@ fn a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean() {
         "INSERT INTO t VALUES (3)",
     ]);
     let next = connect(&db, "out");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(
         row_ids(&next.events),
         [3],
@@ -441,13 +416,13 @@ fn drop_sink_is_refused_inside_a_transaction_or_a_sinks_code() {
     drop(tx);
     let inside = Arc::new(Mutex::new(None));
     let (into, handle) = (inside.clone(), Arc::downgrade(&db));
-    let code = db.connect_sink("out", None, move |_| {
+    let code = db.connect_sink("out", None, move |_, _, answer| {
         let db = handle.upgrade().expect("the store is open");
         *into.lock().unwrap() = db.execute("DROP SINK spare", &params! {}).err();
-        Ok(())
+        answer.success()
     });
     let code = code.expect("connect code that drops a sink");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let refused = inside.lock().unwrap().take();
     assert!(
         matches!(&refused, Some(Error::CallbackReentry { operation }) if operation == "DROP SINK inside a sink"),
@@ -523,7 +498,7 @@ fn code_connected_during_a_drop_sink_goes_with_it() {
     let (handle, into) = (Arc::downgrade(&db), during.clone());
     let connect_during = move || {
         let db = handle.upgrade().expect("the store is open");
-        *into.lock().unwrap() = Some(db.connect_sink("out", None, |_| Ok(())));
+        *into.lock().unwrap() = Some(db.connect_sink("out", None, |_, _, answer| answer.success()));
     };
     *clock.action.lock().unwrap() = Some(Box::new(connect_during));
     clock.arm_at(2);
@@ -568,11 +543,13 @@ fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
     let clock = Arc::new(Hooked::default());
     let db = store_with_one_sink(&folder, &clock);
     run(&*db, "CREATE SINK spare TYPE callback");
-    let spare = db.connect_sink("spare", None, |_| Ok(())).unwrap();
+    let spare = db
+        .connect_sink("spare", None, |_, _, answer| answer.success())
+        .unwrap();
     let held = DisconnectOnDrop(Some(spare));
-    let code = db.connect_sink("out", None, move |_| {
+    let code = db.connect_sink("out", None, move |_, _, answer| {
         let _held = &held;
-        Ok(())
+        answer.success()
     });
     let code = code.expect("connect code that holds the other connection");
     run(&*db, "DROP ROUTE a");
@@ -610,9 +587,11 @@ fn a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage() {
     damaged("place-without-sink", ("out", "ghost"), |_| {}, ghost);
     // `out`, with no code, is owed the most a count holds; `spare` asks to retry its row.
     let delivered: Meets = |db| {
-        let retry = |_: &SinkEvent| Err(contextdb::SinkError::Transient("later".into()));
+        let retry = |_, _, answer: contextdb::SinkResponse| {
+            answer.failure(contextdb::SinkError::Transient("later".into()))
+        };
         let _code = db.connect_sink("spare", None, retry)?;
-        db.run_maintenance_cycle().map(drop)
+        db.finish_background_work().map(drop)
     };
     let most = |place: &mut [u8]| place[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
     let counted = (delivered, "inconsistent sink position");
@@ -655,14 +634,14 @@ fn a_sink_declared_again_while_its_drop_tells_the_plugin_starts_disconnected_and
     };
     let kept = Arc::new(Mutex::new(Vec::new()));
     let into = kept.clone();
-    let code = db.connect_sink("out", None, move |event| {
+    let code = db.connect_sink("out", None, move |_, event, answer| {
         let _guard = &guard;
         into.lock().unwrap().push(event.clone());
-        Ok(())
+        answer.success()
     });
     // Dropping the connection leaves the code connected: the sink's registry is its only hold.
     drop(code.expect("connect code that runs a drop when let go"));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(db.sink_metrics("out").unwrap().delivered, 1);
     run(&*db, "DROP ROUTE a");
     paused
@@ -740,18 +719,18 @@ fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentr
     };
     let own: Arc<Mutex<Option<SinkConnection>>> = Arc::new(Mutex::new(None));
     let slot = own.clone();
-    let code = db.connect_sink("out", None, move |_| {
+    let code = db.connect_sink("out", None, move |_, _, answer| {
         let _guard = &guard;
         if let Some(connection) = slot.lock().unwrap().take() {
             connection.disconnect();
         }
-        Ok(())
+        answer.success()
     });
     *own.lock().unwrap() = Some(code.expect("connect code that disconnects itself"));
     // The connection holds the code, and the code holds its own slot: let go of the test's
     // hold so the code's only other hold is the delivery pass's.
     drop(own);
-    db.run_maintenance_cycle().expect("maintenance returns");
+    db.finish_background_work().expect("maintenance returns");
     let returned = returned.lock().unwrap().take();
     assert!(
         matches!(&returned, Some((Err(Error::CallbackReentry { .. }), _))),
@@ -761,65 +740,63 @@ fn a_callback_let_go_by_the_pass_whose_destructor_drops_a_sink_is_refused_reentr
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
-/// Code connected while a pass holds the writer's turn to mark a delivery chosen for other code,
-/// and disconnected at once on another thread, is let go on that thread and never by the pass,
-/// which compares connections under its turn without taking a hold on any code. What the code
-/// holds writes a row when it is let go; the write waits for the turn and commits. The pass
-/// hands nothing to the code it chose for, now replaced, and the row stays owed.
+/// A disconnect during admission lets go of the code on the disconnecting thread.
+/// Its destructor writes a row, which needs the turn currently held by admission.
 #[test]
 fn code_disconnected_while_a_pass_holds_the_turn_is_let_go_by_the_disconnect() {
+    struct OnDrop(Arc<Barrier>, RunsWhenLetGo);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.wait();
+        }
+    }
     let folder = folder("let-go-by-disconnect");
-    let clock = Arc::new(Hooked::default());
-    let db = store_with_one_sink(&folder, &clock);
+    let gate = Arc::new(Barrier::new(2));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (inside, once) = (gate.clone(), armed.clone());
+    let mut opts = contextdb::DatabaseOpenOptions::default();
+    opts.plugin = Some(refusing_plugin(move || {
+        if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            inside.wait();
+            inside.wait();
+        }
+        None
+    }));
+    let db = Arc::new(open_with(&folder, opts).unwrap());
+    declare_out(&db);
+    run(&*db, "CREATE ROUTE a EVENT made TO out");
+    run(&*db, "INSERT INTO t VALUES (1)");
     run(&*db, "CREATE TABLE gone (id INT PRIMARY KEY)");
     let returned = Arc::new(Mutex::new(None));
-    let (hand, handed) = mpsc::channel::<SinkConnection>();
-    let replace = {
-        let (db, returned) = (Arc::downgrade(&db), returned.clone());
-        move || {
-            let (sql, returned) = ("INSERT INTO gone VALUES (1)", returned.clone());
-            let guard = RunsWhenLetGo {
-                db: db.clone(),
-                sql,
-                returned,
-            };
-            let open = db.upgrade().expect("the store is open");
-            let code = open.connect_sink("out", None, move |_| {
-                let _guard = &guard;
-                Ok(())
-            });
-            hand.send(code.expect("connect the replacement")).unwrap();
-        }
-    };
-    *clock.action.lock().unwrap() = Some(Box::new(replace));
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let (into, arm) = (seen.clone(), clock.clone());
-    let first = db.connect_sink("out", None, move |event| {
-        into.lock().unwrap().push(event.values()["id"].clone());
-        arm.arm();
-        Ok(())
-    });
-    let first = first.expect("connect the code the pass chooses for");
-    let disconnected = std::thread::scope(|scope| {
-        let disconnecting = scope.spawn(move || {
-            handed.recv().expect("the code is replaced").disconnect();
-            std::thread::current().id()
-        });
-        db.run_maintenance_cycle().unwrap();
-        // Lets go of the sender, so a disconnect that was never handed its code ends.
-        drop(clock.action.lock().unwrap().take());
-        disconnecting.join().unwrap()
+    let guard = OnDrop(
+        gate.clone(),
+        RunsWhenLetGo {
+            db: Arc::downgrade(&db),
+            sql: "INSERT INTO gone VALUES (1)",
+            returned: returned.clone(),
+        },
+    );
+    let connection = db
+        .connect_sink("out", None, move |_, _, _| {
+            let _guard = &guard.1;
+            panic!("disconnected code must not run");
+        })
+        .unwrap();
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let drive = scope.spawn(|| db.finish_background_work().unwrap());
+        gate.wait();
+        connection.disconnect();
+        assert_eq!(drive.join().unwrap().delivered, Some(0));
     });
     let returned = returned.lock().unwrap().take();
     assert!(
-        matches!(&returned, Some((Ok(()), on)) if *on == disconnected),
+        matches!(&returned,Some((Ok(()),on)) if *on==std::thread::current().id()),
         "{returned:?}"
     );
     assert_eq!(rows(&*db, "SELECT id FROM gone"), [[Value::Int64(1)]]);
-    assert_eq!(*seen.lock().unwrap(), [Value::Int64(1)]);
     assert_eq!(db.sink_metrics("out").unwrap().queued, 1);
-    first.disconnect();
-    close(Arc::into_inner(db).expect("the only handle"));
+    close(Arc::into_inner(db).unwrap());
 }
 
 /// One cycle of `rotation`: its report's delivered and deferred counts, calls in order and readiness.
@@ -834,7 +811,8 @@ fn rotation(
     ready: fn(&str, i64, usize) -> bool,
     (passes, between): (usize, fn(&Database, usize)),
 ) -> (Database, Vec<Pass>) {
-    let db = open(&folder(name));
+    let (now, opts) = sink_clock();
+    let db = open_with(&folder(name), opts).unwrap();
     run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
     run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
     for sink in sinks {
@@ -846,7 +824,7 @@ fn rotation(
     let codes: Vec<SinkConnection> = (sinks.iter())
         .map(|sink| {
             let (name, calls) = (sink.clone(), calls.clone());
-            let code = db.connect_sink(sink, None, move |event| {
+            let code = db.connect_sink(sink, None, move |_, event, answer| {
                 let Value::Int64(id) = event.values()["id"] else {
                     panic!("a row id");
                 };
@@ -854,8 +832,8 @@ fn rotation(
                 let before = calls.iter().filter(|c| c.0 == name && c.1 == id).count();
                 calls.push((name.clone(), id));
                 match ready(&name, id, before) {
-                    true => Ok(()),
-                    false => Err(contextdb::SinkError::Transient("later".into())),
+                    true => answer.success(),
+                    false => answer.failure(contextdb::SinkError::Transient("later".into())),
                 }
             });
             code.expect("connect code that retries")
@@ -864,13 +842,14 @@ fn rotation(
     let mut made = Vec::new();
     for pass in 0..passes {
         if pass > 0 {
+            next_poll(&now);
             between(&db, pass);
         }
         let before = calls.lock().unwrap().len();
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.finish_background_work().unwrap();
         let called = calls.lock().unwrap()[before..].to_vec();
         made.push((
-            (report.delivered, report.deferred),
+            (report.delivered, report.deferred_deliveries),
             called,
             report.work_remaining,
         ));
@@ -886,31 +865,32 @@ fn insert_rows(db: &Database, ids: std::ops::Range<i64>) {
 }
 
 /// A failed callback stops only its sink. Recovery retries the failed row before later
-/// rows, and the 256-call cap still rotates both within a backlog and across sinks.
+/// rows, and other sinks can all drain their backlogs.
 #[test]
-fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
+fn a_failure_stops_only_its_sink_and_the_retry_comes_first() {
     let out = ["out".to_owned()];
     let ready = |_: &str, id: i64, before: usize| id != 1 || before > 0;
     let (db, made) = rotation("resume-within-sink", (&out, 257), ready, (3, |_, _| {}));
     assert_eq!(made[0].0, (Some(0), Some(1)));
     assert_eq!(made[0].2, Some(false));
     assert_eq!(made[0].1, [("out".to_owned(), 1)], "stop at the failure");
-    assert_eq!(made[1].0.0, Some(256));
+    assert_eq!(made[1].0.0, Some(257));
     let ids: Vec<i64> = made[1].1.iter().map(|(_, id)| *id).collect();
     assert_eq!(
         ids,
-        (1..=256).collect::<Vec<_>>(),
+        (1..=257).collect::<Vec<_>>(),
         "retry first, then in order"
     );
-    assert_eq!(made[2].1, [("out".to_owned(), 257)]);
+    assert!(made[2].1.is_empty());
     assert_eq!(db.sink_metrics("out").unwrap().queued, 0);
     close(db);
 
     let sinks: Vec<String> = (0..257).map(|at| format!("s{at:03}")).collect();
     let ready = |sink: &str, _: i64, _: usize| sink == "s256";
     let (db, made) = rotation("resume-across-sinks", (&sinks, 1), ready, (2, |_, _| {}));
-    assert_eq!((made[0].0.0, made[0].1.len()), (Some(0), 256));
-    assert_eq!(made[1].0.0, Some(1));
+    assert_eq!((made[0].0.0, made[0].1.len()), (Some(1), 257));
+    assert_eq!(made[1].0.0, Some(0));
+    assert_eq!(made[1].1.len(), 256);
     let s256 = db.sink_metrics("s256").unwrap();
     assert_eq!((s256.delivered, s256.queued), (1, 0));
     close(db);
@@ -918,15 +898,16 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     let sinks = ["a", "b", "c"].map(str::to_owned);
     let ready = |_: &str, _: i64, _: usize| true;
     let (db, made) = rotation("resume-each-sink", (&sinks, 100), ready, (2, |_, _| {}));
-    assert_eq!(made[0].0.0, Some(256));
-    let each = |sink: &str| made[0].1.iter().filter(|c| c.0 == sink).count();
-    assert_eq!([each("a"), each("b"), each("c")], [86, 85, 85], "in turn");
-    assert_eq!(made[1].0.0, Some(44));
-    assert_eq!(
-        made[1].1[..3],
-        [("b", 86), ("c", 86), ("a", 87)].map(|(sink, id)| (sink.to_owned(), id)),
-        "the next pass begins at the sink after the last caller, each where it was left"
-    );
+    assert_eq!(made[0].0.0, Some(300));
+    for sink in &sinks {
+        let ids = made[0]
+            .1
+            .iter()
+            .filter(|(s, _)| s == sink)
+            .map(|(_, id)| *id);
+        assert!(ids.eq(1..=100));
+    }
+    assert_eq!(made[1].0.0, Some(0));
     assert_eq!(db.sink_metrics("b").unwrap().delivered, 100);
     close(db);
 
@@ -938,8 +919,12 @@ fn a_capped_pass_leaves_no_retry_and_no_sink_behind_for_good() {
     let (db, made) = rotation("retry-among-new-rows", (&sinks, 128), ready, (3, more));
     assert_eq!(made[0].1.len(), 129, "the other sink drains its backlog");
     assert_eq!(made[0].0, (Some(128), Some(1)));
-    assert_eq!(made[1].1.len(), 256);
-    assert_eq!(made[1].1[0], ("a".to_owned(), 1), "the retry first");
+    assert_eq!(made[1].1.len(), 384);
+    assert_eq!(
+        made[1].1.iter().find(|(s, _)| s == "a").unwrap().1,
+        1,
+        "the retry first"
+    );
     assert_eq!(made[2].1.len(), 256);
     assert_eq!(db.sink_metrics("a").unwrap().retried, 1);
     close(db);
@@ -963,7 +948,7 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
         pending_backlog(&db, rows, 1000);
         run(&db, "DROP ROUTE r_out");
         close(db);
-        assert_eq!(raw::pending_deliveries(&folder).len(), rows);
+        assert!(raw::pending_deliveries(&folder).is_empty());
         type Removal = fn(&Database) -> contextdb::Result<()>;
         let seek: Removal = |db| db.seek_sink("out", None);
         let drop_sink: Removal = |db| db.execute("DROP SINK out", &params! {}).map(drop);
@@ -971,7 +956,13 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
             let copy = support::folder("backlog-under-one-limit-copy");
             std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
             let db = open_limited(&copy, limit as usize);
+            assert_eq!(db.sink_metrics("out").unwrap().queued, rows as u64);
             let removed = removal(&db);
+            if name == "seek" {
+                assert_eq!(db.sink_metrics("out").unwrap().queued, rows as u64);
+            } else {
+                assert!(shown(&db, "SHOW SINKS").is_empty());
+            }
             close(db);
             let left = raw::pending_deliveries(&copy).len();
             assert!(
@@ -980,8 +971,8 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
             );
         }
     }
-    // A long backlog makes the seek write several parts before commit. At the disk limit,
-    // a refused part must release its pages and make room for the next seek.
+    // Even at the disk limit, moving one offset over a long backlog fits without
+    // spending a record for each delivery or discarding events to make room.
     let folder = folder("many-routes");
     let db = open(&folder);
     run(
@@ -1004,28 +995,21 @@ fn a_seek_or_drop_removes_a_backlog_of_any_length_under_one_memory_limit() {
     }
     tx.commit().unwrap();
     pending_backlog(&db, 8000, 8000);
+    assert_eq!(db.sink_metrics("out").unwrap().queued, 320_000);
     close(db);
     let oldest = raw::saved_event_ids(&folder)[0];
     let db = open(&folder);
-    run(&db, "CREATE TABLE fill (id INT PRIMARY KEY, body TEXT)");
-    db.set_disk_limit(data_file(&folder)).unwrap();
-    // These page-sized rows spend the space left by the 320,000 pending records
-    // just before the inserts themselves would start retiring old events.
-    for id in 0..485 {
-        let row = params! { "id" => id, "body" => letters(id, 3000) };
-        db.execute("INSERT INTO fill VALUES ($id, $body)", &row)
-            .unwrap();
-    }
+    let limit = data_file(&folder);
+    db.set_disk_limit(limit).unwrap();
+    db.seek_sink("out", None).unwrap();
+    assert_eq!(db.sink_metrics("out").unwrap().queued, 320_000);
+    assert!(data_file(&folder) <= limit);
     assert!(still_saved(&db, oldest));
-    let refused = db.seek_sink("out", None);
-    support::assert_disk_refusal(refused);
-    assert!(!still_saved(&db, oldest));
-    db.seek_sink("out", None).expect("retry after making room");
     close(db);
     assert!(raw::pending_deliveries(&folder).is_empty());
 }
 
-/// Make every grant lookup exceed the remaining quota, so the pass leaves all routes pending.
+/// A grant lookup that exceeds the remaining quota leaves all routes owed.
 /// The principal is shared. The filter would have to make several copies of its name.
 fn pending_backlog(db: &Database, rows: usize, batch: usize) {
     let other = context(2);
@@ -1038,13 +1022,16 @@ fn pending_backlog(db: &Database, rows: usize, batch: usize) {
     let room = if rows == 8000 { 256 } else { 24 };
     let principal = agent(&"x".repeat(room << 19));
     let code = db
-        .connect_sink("out", Some(principal), |_| {
+        .connect_sink("out", Some(principal), |_, _, _| {
             panic!("grant lookup should fail")
         })
         .unwrap();
     db.set_memory_limit(db.memory_used().unwrap() + (room << 20) as u64)
         .unwrap();
-    db.run_maintenance_cycle().unwrap();
+    assert_eq!(
+        db.finish_background_work().unwrap().memory_refused,
+        Some(true)
+    );
     code.disconnect();
     db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
         .unwrap();
@@ -1096,8 +1083,8 @@ impl contextdb::Clock for AfterRefusal {
     }
 }
 
-/// Replacing a function before its refusal is saved leaves the delivery waiting for the next
-/// pass, with the sink's attempt count and failure status intact.
+/// Only the replacement may save the delivery if the old function is replaced
+/// before its refusal can be saved.
 #[test]
 fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean() {
     let folder = folder("function-replaced-during-refusal");
@@ -1125,7 +1112,7 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
     plugin
         .armed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.step_background_work().unwrap();
     let replaced = replaced.lock().unwrap().take();
     assert!(matches!(replaced, Some(Ok(()))), "{replaced:?}");
     assert_eq!(report.delivered, Some(0));
@@ -1136,7 +1123,7 @@ fn a_function_replaced_while_its_refusal_is_saved_leaves_the_replacement_clean()
     assert_eq!(shown["attempts"], Value::Int64(0));
     assert_eq!(shown["last_failure"], Value::Null);
 
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
     assert_eq!(rows(&*db, "SELECT id FROM runs"), [[Value::Int64(101)]]);
     let shown = sink_row(&db, "runner");
@@ -1191,8 +1178,11 @@ fn a_change_of_sink_kind_never_deletes_the_events_that_refuse_it() {
                     let tx = db.transaction().unwrap();
                     run(&tx, change);
                     let refused = tx.commit().unwrap_err();
-                    assert!(matches!(&refused, Error::SchemaInvalid { reason }
-                        if reason.contains("waiting deliveries")), "{refused:?}");
+                    assert!(
+                        matches!(&refused, Error::SchemaInvalid { reason }
+                        if reason.contains("waiting deliveries")),
+                        "{refused:?}"
+                    );
                     assert_eq!(saved_events(&db), saved);
                     refusal(&db, change)
                 }
@@ -1231,10 +1221,12 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
                 sql,
                 returned: returned.clone(),
             };
-            let code = db.connect_sink(sink, None, move |_| {
-                let _guard = &guard;
-                Ok(())
-            }).unwrap();
+            let code = db
+                .connect_sink(sink, None, move |_, _, answer| {
+                    let _guard = &guard;
+                    answer.success()
+                })
+                .unwrap();
             (code, returned)
         };
         let (out, first) = attach("out", "DROP SINK spare");
@@ -1251,7 +1243,9 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
         assert_eq!(sink_row(&db, "out")["connected"], Value::Bool(true));
         // While the replacement is notifying its host, switch back and reconnect. The old
         // callback must already be detached, and its later release must spare the new code.
-        paused.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        paused
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let (connected, _new) = std::thread::scope(|scope| {
             let replacing = scope.spawn(|| {
                 if transaction {
@@ -1265,7 +1259,9 @@ fn a_change_of_sink_kind_releases_only_replaced_callbacks_outside_the_turn() {
             paused.meet.wait();
             run(&*db, callback);
             let connected = sink_row(&db, "out")["connected"].clone();
-            let new = db.connect_sink("out", None, |_| Ok(())).unwrap();
+            let new = db
+                .connect_sink("out", None, |_, _, answer| answer.success())
+                .unwrap();
             paused.meet.wait();
             replacing.join().unwrap();
             (connected, new)

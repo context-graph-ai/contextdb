@@ -2,9 +2,7 @@
 use crate::input::{Scan, comment_end, scan};
 use crate::interrupt;
 use crate::output::{Json, Output, json};
-use contextdb::{
-    Cursor, Database, Error, Maintenance, QueryResult, ReadSession, Result, Transaction,
-};
+use contextdb::{Cursor, Database, Error, QueryResult, ReadSession, Result, Transaction};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use std::collections::HashMap;
@@ -15,7 +13,6 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 pub struct Store {
     pub reader: Arc<ReadSession>,
     pub writer: Option<Database>,
-    pub mode: Maintenance,
 }
 const HELP: &[&str] = &[
     "<statement>; Run SQL; BEGIN; COMMIT; ROLLBACK; need --write.",
@@ -23,7 +20,7 @@ const HELP: &[&str] = &[
     ".explain <sql>      Show the path a statement would take, without running it.",
     "DECLARE <name> [NO SCROLL] CURSOR FOR <query>; FETCH [<n> | NEXT] [FROM | IN] <name>;",
     "CLOSE <name> | ALL; Page a read; FETCH gives 1 row unless told more.",
-    ".events status   .maintenance run | status (needs --write)",
+    ".events status   SHOW MAINTENANCE_JOBS;   VACUUM; (needs --write)",
     "SHOW VECTOR_INDEXES; SHOW VECTOR_PARTITIONS; Describe vectors.",
     "SHOW STATEMENT_STATISTICS; RESET STATEMENT_STATISTICS; Count the work of statements.",
     "SHOW EVENTS [WHERE ...] [LIMIT n [OFFSET m]]; Inspect saved commit events (newest first).",
@@ -238,24 +235,10 @@ impl<'a> Shell<'a> {
             }
             (Some(".quit" | ".exit" | "\\q"), None, _) => return ControlFlow::Break(()),
             (Some(".verify"), None, _) => return self.statement("SHOW CONTENT_SIZE"),
-            (Some(".events"), Some("status"), None) => self.measured("events", self.store.reader.event_bus_status()
-            .map(|v|json!(&*v))),
-            (Some(".maintenance"),Some("run"),None)=>self.store.writer.as_ref().ok_or(Error::ReadOnlySession).and_then(Database::run_maintenance_cycle).map(|r|self.output.status("maintenance_cycle",r)),
-            (Some(".maintenance"), Some("compact"), steps) => self.store.writer.as_ref().ok_or(Error::ReadOnlySession).and_then(|db| {
-                let steps = steps.map_or(Ok(u32::MAX), str::parse::<u32>).map_err(|_| Error::ParseError("steps is a whole number".into()))?;
-                let (mut report, mut moved) = (Default::default(), 0);
-                for _ in 0..steps {
-                    report = db.compact_now()?;
-                    moved += report.compacted_pages.unwrap_or(0);
-                    if report.work_remaining != Some(true) || report.compaction_waiting_on.is_some() {
-                        break;
-                    }
-                }
-                report.compacted_pages = Some(moved);
-                report.page_slack_ratio = db.page_slack_ratio();
-                Ok(report)
-            }).map(|r| self.output.status("maintenance_cycle", r)),
-            (Some(".maintenance"),Some("status"),None)=>self.measured("maintenance",self.store.writer.as_ref().ok_or(Error::ReadOnlySession).and_then(|db|Ok(json!({"mode":if self.store.mode==Maintenance::Engine {"engine"}else{"caller"},"last_cycle":db.last_maintenance_cycle()?,"opened_past_damage":db.opened_past_damage()?})))),
+            (Some(".events"), Some("status"), None) => self.measured(
+                "events",
+                self.store.reader.event_bus_status().map(|v| json!(&*v)),
+            ),
             (Some(".trace"), Some(state @ ("on" | "off")), None) => {
                 self.trace = state == "on";
                 Ok(self.output.trace_state(state))

@@ -35,7 +35,10 @@ pub enum Statement {
     ShowReport(Show),
     /// `RESET STATEMENT_STATISTICS`: empties the record of statements.
     ResetStatements,
-    /// End the failed deliveries of an event still owed to a sink.
+    Vacuum,
+    ResumeSink(String),
+    ResumeSchedule(String),
+    /// End the deliveries of an event still owed to a sink.
     SkipEvent {
         sink: String,
         event: crate::types::event::EventId,
@@ -58,6 +61,7 @@ pub enum Report {
     Functions,
     /// Reports each schedule's name and ability to run.
     Schedules,
+    MaintenanceJobs,
     StoreId,
 }
 

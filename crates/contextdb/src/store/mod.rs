@@ -37,6 +37,8 @@ mod reader;
 mod record;
 mod recovery;
 pub(crate) use recovery::{DiskMeasurement, DiskUsage};
+mod jobs_file;
+pub(crate) use jobs_file::JobRow;
 mod space;
 #[cfg(test)]
 mod tests;
@@ -107,8 +109,8 @@ pub(crate) use record::{
     join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
 };
 pub(crate) use sinks::{
-    DeliveryFailure, OwnedPendingId, PendingDelivery, PendingId, PendingState, SinkPosition,
-    SinkRecord, read_record,
+    DeliveryFailure, DoneBy, OwnedPendingId, PendingDelivery, PendingId, PendingState,
+    SinkPosition, SinkRecord, read_record,
 };
 pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
 
@@ -591,6 +593,7 @@ type MapCover = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
 struct Failures {
     io: std::sync::OnceLock<io::Error>,
     broken: AtomicBool,
+    closed: AtomicBool,
 }
 
 /// What a store holds of its folder however it is held: the page maps' memory, the folder's
@@ -636,7 +639,7 @@ impl Unnamed {
 /// file is let go before the lock on the folder is. Every file the writer opens is opened in
 /// `dir`, the folder as it was when the writer took it, wherever that has since moved.
 pub(crate) struct Store {
-    data: Arc<redb::Database>,
+    data: Option<Arc<redb::Database>>,
     pins: Pins,
     _locks: [Locked; 2],
     /// After the locks, so this process's entry goes only once they are let go.
@@ -657,7 +660,18 @@ pub(crate) struct Store {
 type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
 /// A writer's moment holds its pin, its failures, the data file, and the damaged IVFs it met.
 type Pin = (Arc<AtomicBool>, MapCover, Arc<redb::Database>, Marks);
-pub(super) type Marks = Arc<Mutex<BTreeSet<(VectorId, u32)>>>;
+type Marks = Arc<Damage>;
+#[derive(Default)]
+struct Damage {
+    jobs: std::sync::OnceLock<Arc<jobs_file::Live>>,
+    indexes: Mutex<BTreeSet<(VectorId, u32)>>,
+    signal: std::sync::OnceLock<Weak<crate::system::Signal>>,
+}
+impl Store {
+    pub(crate) fn wake_for_index(&self, signal: &Arc<crate::system::Signal>) {
+        let _ = self.marks.signal.set(Arc::downgrade(signal));
+    }
+}
 
 /// A read of the storage library and, in a reading process, the file that holds its commit.
 type Fixed = (ReadTransaction, Option<Arc<Hold>>, Option<Pin>);
@@ -686,7 +700,7 @@ impl Viewing for Store {
     fn view_on(&self, standing: &Quota, _alone: bool) -> Result<View> {
         let fixed = (|| -> Stored<Fixed> {
             let mut held = locked(&self.pins);
-            let read = self.data.begin_read()?;
+            let read = self.data().begin_read()?;
             let commit = read.commit_id();
             let pin = held
                 .get(&commit)
@@ -703,7 +717,7 @@ impl Viewing for Store {
                 Some((
                     pin,
                     self.held.maps.clone(),
-                    self.data.clone(),
+                    self.data().clone(),
                     self.marks.clone(),
                 )),
             ))
@@ -740,7 +754,29 @@ fn sound(maps: &MapCover, at: &Path) -> Result<()> {
     folder::sound(maps).map_err(|e| failure::failed(at, "read", e))
 }
 
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.take_file();
+    }
+}
+
 impl Store {
+    fn data(&self) -> &Arc<redb::Database> {
+        self.data.as_ref().unwrap()
+    }
+
+    // A view may outlive the folder locks. While we still hold our reference, bar
+    // the storage library's eventual close from writing over a later writer.
+    fn take_file(&mut self) -> Option<redb::Database> {
+        match Arc::try_unwrap(self.data.take()?) {
+            Ok(file) => Some(file),
+            Err(_held) => {
+                self.held.maps.2.closed.store(true, AtomicOrdering::Release);
+                None
+            }
+        }
+    }
+
     pub(crate) fn valid(&self) -> Result<()> {
         sound(&self.held.maps, &self.held.folder)
     }
@@ -749,16 +785,10 @@ impl Store {
         Health(Arc::downgrade(&self.held.maps), self.held.folder.clone())
     }
 
-    /// The storage library's own close. A view still held means the file is not closed, and
-    /// that is a failure, never a close. After a write, sync or length of the data file failed,
-    /// a failed close returns that first failure.
-    pub(crate) fn close(self) -> Result<()> {
-        let Some(data) = Arc::into_inner(self.data) else {
-            return Err(Error::StoreIo {
-                operation: "close",
-                path: self.held.folder.to_path_buf(),
-                reason: "the store is still referenced, so its file was not closed".into(),
-            });
+    /// Close a file we hold alone. With views outstanding the next open recovers it.
+    pub(crate) fn close(mut self) -> Result<()> {
+        let Some(data) = self.take_file() else {
+            return Ok(());
         };
         let first = self
             .held
@@ -783,7 +813,7 @@ impl Store {
     }
 
     pub(crate) fn past_damage(&self) -> bool {
-        self.data.opened_past_damaged_commit()
+        self.data().opened_past_damaged_commit()
     }
 
     /// Opens the folder for writing, creating the store if the folder is missing or empty.
@@ -916,7 +946,7 @@ impl Store {
         }
         self.fit();
         let unfinished = Unfinished(&self.held.maps.2.broken);
-        let written = write::write(&self.data, changes.borrow_mut(), &self.surplus);
+        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
         std::mem::forget(unfinished);
         match written {
             Ok(commit) => Ok(TxId(commit)),
@@ -924,7 +954,7 @@ impl Store {
                 let error = failure::failed(&self.held.folder, "commit", error);
                 let mut error = changes
                     .borrow_mut()
-                    .record_write_shortfall(&self.data, error);
+                    .record_write_shortfall(self.data(), error);
                 if let Error::DiskLimitExceeded {
                     current_bytes,
                     limit_bytes,

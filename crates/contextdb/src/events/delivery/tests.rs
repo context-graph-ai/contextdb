@@ -11,15 +11,15 @@ use crate::types::Ceiling;
 fn a_connection_is_compared_through_its_lent_entry_and_never_held() {
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     let entry = Arc::new(ConnectedSink {
-        code: Box::new(|_| Ok(())),
+        code: Box::new(|_, _, answer| answer.success()),
         reader: Reader::admin(),
         generation: 7,
         _held: quota.lease(0, "sink registration").expect("a lease"),
     });
     let (lent, held) = (&*entry, Arc::downgrade(&entry));
-    assert!(lent.is(7) && !lent.is(8));
+    assert_eq!(lent.generation, 7);
     let deliveries = Deliveries::default();
-    locked(&deliveries.callbacks).insert("out".into(), entry);
+    ordered(&deliveries.callbacks).insert("out".into(), entry);
     let asked = [("out", 7), ("out", 8), ("other", 7)];
     let connected = asked.map(|(name, generation)| deliveries.connected_as(name, generation));
     assert_eq!(connected, [true, false, false]);

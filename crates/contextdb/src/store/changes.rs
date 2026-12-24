@@ -64,8 +64,13 @@ pub struct ChangeSet {
     /// A sink moved or was removed, so events once pinned may now be eligible.
     pub(crate) retention_changed: bool,
     pub(crate) released: old_events::Released,
-    /// Continue a bounded retention scan after the commit releases its memory.
-    pub(crate) more_retention: bool,
+    /// More old events may have to go. The count is this write's remaining share, zero for a
+    /// change of limits. The job deals with the rest.
+    pub(crate) more_retention: Option<u64>,
+    pub(crate) versions_owed: bool,
+    pub(crate) expiry: BTreeMap<TableId, i64>,
+    pub(crate) void_sinks: std::collections::BTreeSet<String>,
+    pub(crate) routed: std::collections::BTreeSet<String>,
     /// The bytes of the large value a refused write left unwritten.
     pub(super) unwritten: u64,
     /// The extra pages a write refused at the disk limit needs to run again.
@@ -255,7 +260,11 @@ impl ChangeSet {
             next_event_index: 0,
             retention_changed: false,
             released: old_events::Released::new(quota.lease(0, "released pins")?),
-            more_retention: false,
+            more_retention: None,
+            versions_owed: false,
+            expiry: BTreeMap::new(),
+            void_sinks: Default::default(),
+            routed: Default::default(),
             unwritten: 0,
             missing_pages: None,
             copied: Vec::new(),
@@ -613,11 +622,11 @@ impl ChangeSet {
     }
 
     /// A named runtime cursor uses the same charged record journal as a sink's position.
-    pub(crate) fn put_schedule(&mut self, name: &str, due: Option<u64>) -> Result<()> {
-        let bytes = STAGED_BYTES + 2 * (name.len() + 1) as u64 + 8;
+    pub(crate) fn put_schedule(&mut self, name: &str, due: Option<[u8; 13]>) -> Result<()> {
+        let bytes = STAGED_BYTES + 2 * (name.len() + 1) as u64 + 13;
         self.write_room(bytes)?;
         let key = Key([&[SCHEDULE][..], name.as_bytes()].concat());
-        self.stage_record(key, due.map(|n| n.to_le_bytes().to_vec()), bytes)?;
+        self.stage_record(key, due.map(|n| n.to_vec()), bytes)?;
         Ok(())
     }
 

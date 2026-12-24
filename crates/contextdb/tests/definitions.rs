@@ -59,11 +59,11 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
     );
     // Each sink reads from its own place: the audit log's reading leaves the alert desk owed.
     let audit = connect(&db, "audit_log").events;
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(row_ids(&audit), [7]);
     // A seek sends the audit log back to its oldest kept event, and it is handed row 7 again.
     db.seek_sink("audit_log", None).unwrap();
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(row_ids(&audit), [7, 7]);
     let desk = sink_row(&db, "alert_desk");
     assert_eq!(desk["waiting"], Value::Int64(1));
@@ -73,7 +73,7 @@ fn the_camera_walkthrough_runs_from_definitions_with_no_code() {
     let db = defined(&path, &CAMERA_FILES).unwrap();
     let alerts = connect(&db, "alert_desk").events;
     assert_eq!(
-        db.run_maintenance_cycle().unwrap().delivered,
+        db.finish_background_work().unwrap().delivered,
         Some(1),
         "caught up after a restart"
     );
@@ -243,7 +243,7 @@ fn only_the_final_triggers_and_schedules_need_code_at_open() {
         .definition(
             "rust.sql",
             "CREATE TRIGGER note_on_insert ON camera_checks WHEN INSERT;
-             CREATE SCHEDULE timer EVERY 60 SECONDS TX (check);",
+             CREATE SCHEDULE timer EVERY 60 SECONDS EXECUTE CALLBACK check;",
         );
     let db = open_with(&path, rust).unwrap();
     let before = db.committed_watermark().unwrap();
@@ -283,7 +283,7 @@ fn only_the_final_triggers_and_schedules_need_code_at_open() {
     let db = open_with(&path, options).unwrap();
     assert_eq!(listed(&db, "schema.alter"), 2);
     now.store(160, SeqCst);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(listed(&db, "schedule.due"), 1);
     let db = reopen(db, &path);
     run(&db, &camera_insert(1, 4));
@@ -294,7 +294,7 @@ fn only_the_final_triggers_and_schedules_need_code_at_open() {
 fn an_overridden_declaration_needs_no_code_or_targets_and_saves_no_event() {
     let path = folder("definitions-winners");
     let early = "CREATE TRIGGER note_on_insert ON absent WHEN INSERT;
-                   CREATE SCHEDULE timer EVERY 60 SECONDS TX (missing);
+                   CREATE SCHEDULE timer EVERY 60 SECONDS EXECUTE CALLBACK missing;
                    CREATE ROUTE to_audit EVENT absent TO missing;
                    CREATE SINK audit_log;
                    CREATE EVENT TYPE tick WHEN SCHEDULE timer;
@@ -456,7 +456,7 @@ fn a_plug_in_hears_each_definition_and_each_function_it_runs() {
         connect(&db, "audit_log").events,
         connect(&db, "alert_desk").events,
     );
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!((row_ids(&audit), row_ids(&desk)), (vec![7], vec![7]));
 }
 

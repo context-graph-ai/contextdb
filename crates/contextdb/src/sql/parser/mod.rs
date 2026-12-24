@@ -198,6 +198,9 @@ fn statement(pair: Pair) -> Result<Statement> {
         Rule::select_stmt => select(pair).map(Statement::Select),
         Rule::reset_stmt => Ok(Statement::ResetStatements),
         Rule::regenerate_store_id_stmt => Ok(Statement::RegenerateStoreId),
+        Rule::vacuum_stmt => Ok(Statement::Vacuum),
+        Rule::resume_sink => Ok(Statement::ResumeSink(first_ident(pair))),
+        Rule::resume_schedule => Ok(Statement::ResumeSchedule(first_ident(pair))),
         Rule::skip_event_stmt => {
             let mut parts = pair.into_inner();
             Ok(Statement::SkipEvent {
@@ -257,7 +260,7 @@ fn statement(pair: Pair) -> Result<Statement> {
 const SINK_CLAUSES: &str = "invalid CREATE SINK clause; after its name a sink may take TYPE \
                             callback or FUNCTION function, then MAX_WAITING_BYTES size, \
                             OVERFLOW_POLICY 'drop-oldest' or 'refuse-writes' (which needs \
-                            MAX_WAITING_BYTES) and MAX_ATTEMPTS n, each optional";
+                            MAX_WAITING_BYTES) and SUSPEND_AFTER_FAILURES n, each optional";
 
 /// The refusal for text the grammar does not read: where it stopped and the word it stopped at.
 /// In a CREATE SINK statement, or when the statement it stopped in is not known, no word is

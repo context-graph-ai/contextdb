@@ -42,8 +42,23 @@ pub(crate) fn stage_retention(
             {
                 changes.delete_index(id, &old.key, &key)?;
             }
-            if let Some(new) = changes.row(table.id, &key, &mut cover)?.and_then(entry) {
-                changes.put_index(id, new, key)?;
+            if let Some(row) = changes.row(table.id, &key, &mut cover)? {
+                let due = match table
+                    .rules
+                    .expires_column
+                    .map(|at| table.cell(&row, at))
+                    .as_deref()
+                {
+                    Some(Cell::Here(Value::Timestamp(t))) => *t,
+                    _ => {
+                        if let Some(new) = entry(row) {
+                            changes.put_index(id, new, key)?;
+                        }
+                        table.expires(now)
+                    }
+                };
+                let first = changes.expiry.entry(table.id).or_insert(due);
+                *first = (*first).min(due);
             }
         }
     }

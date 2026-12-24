@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
-use super::{Open, Staged};
+use super::{OpenStore, Staged};
 use crate::events::triggers_on;
 use crate::memory::{Lease, Quota};
 use crate::query::{QueryResult, Reader};
@@ -18,7 +18,7 @@ use crate::settings::{CascadeDepthLimit, Setting};
 use crate::sql::Plan;
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{Key, Read, StagedValues, TableId, TriggerRow};
-use crate::system::locked;
+use crate::system::{locked, ordered};
 use crate::types::{
     Error, Result, RowOperation, ScheduleDecl, ScheduleKind, TriggerContext, TriggerType, Value,
     heap_bytes,
@@ -26,11 +26,11 @@ use crate::types::{
 
 pub(crate) type TriggerCode = dyn Fn(&InSave<'_>, &TriggerContext) -> Result<()> + Send + Sync;
 pub(crate) type ScheduleCode = dyn Fn(&InSave<'_>) -> Result<()> + Send + Sync;
-/// A callback on the stack: the thread it runs on, its name, and whether it is a schedule.
-type ActiveCallback = (ThreadId, String, bool);
+/// A callback on the stack: the thread it runs on, and its name.
+type ActiveCallback = (ThreadId, String);
 
 /// The code a store's triggers and schedules run, named at open: a trigger's by the trigger, a
-/// schedule's by its `TX` name. `without` opens with none of it.
+/// schedule's by its callback name. `without` opens with none of it.
 #[derive(Clone, Default)]
 pub(crate) struct Code {
     pub(crate) triggers: BTreeMap<String, Arc<TriggerCode>>,
@@ -44,10 +44,8 @@ pub(crate) struct Triggers {
     /// Opened without code: schedules are paused and a write to a table whose triggers have no
     /// code is refused when its statement is admitted.
     pub(crate) without_code: bool,
-    /// What is firing now, on which thread: a SQL trigger function, a Rust trigger or a
-    /// schedule's callback.
+    /// The trigger firing now and its thread.
     firing: Mutex<Option<ActiveCallback>>,
-    pub(crate) running: Mutex<()>,
 }
 
 impl Triggers {
@@ -67,7 +65,6 @@ impl Triggers {
             without_code: code.without,
             code,
             firing: Mutex::new(None),
-            running: Mutex::new(()),
         })
     }
 
@@ -81,7 +78,7 @@ impl Triggers {
         Ok(())
     }
 
-    /// Checks the Rust code needed to declare a trigger or TX schedule.
+    /// Checks the Rust code needed to declare a trigger or callback schedule.
     /// SQL triggers and event schedules require no registration.
     pub(crate) fn require_callback(&self, declared: &NamedDeclaration) -> Result<()> {
         match declared {
@@ -92,7 +89,10 @@ impl Triggers {
                 name,
                 kind: ScheduleKind::Callback { name: code, .. },
                 ..
-            }) => self.schedule_callback(name, code).map(drop),
+            }) if !self.code.schedules.contains_key(code) => Err(Error::CallbackMissing {
+                declaration: name.clone(),
+                code: code.clone(),
+            }),
             _ => Ok(()),
         }
     }
@@ -113,10 +113,10 @@ impl Triggers {
         matches!(&*locked(&self.firing), Some((on, ..)) if *on == std::thread::current().id())
     }
 
-    pub(crate) fn firing_elsewhere(&self) -> Option<(String, bool)> {
+    pub(crate) fn firing_elsewhere(&self) -> Option<String> {
         let here = std::thread::current().id();
         let on = locked(&self.firing).clone();
-        on.filter(|on| on.0 != here).map(|on| (on.1, on.2))
+        on.filter(|on| on.0 != here).map(|on| on.1)
     }
 
     fn trigger_callback(&self, name: &str) -> Result<&TriggerCode> {
@@ -130,7 +130,7 @@ impl Triggers {
             })
     }
 
-    /// Finds the Rust code registered under `callback` for TX. If absent,
+    /// Finds the Rust code registered for a schedule under `callback`. If absent,
     /// CallbackMissing names both the schedule and the missing registration.
     pub(crate) fn schedule_callback(
         &self,
@@ -147,7 +147,7 @@ impl Triggers {
 
 /// Whether this thread runs code of `open`'s store: a trigger, a schedule, a plug-in hook or
 /// delivery code.
-pub(crate) fn running_here(open: &Open) -> bool {
+pub(crate) fn running_here(open: &OpenStore) -> bool {
     open.triggers.firing_here() || super::active(open) || open.deliveries.in_sink_call()
 }
 
@@ -169,13 +169,137 @@ pub(crate) fn running_here(open: &Open) -> bool {
 /// shared::<contextdb::InSave<'static>>();
 /// ```
 pub struct InSave<'s> {
-    open: &'s Open,
+    gate: &'s super::Gate,
+    saving: bool,
     staged: &'s RefCell<Staged>,
     reader: &'s Reader,
     _here: PhantomData<*const ()>,
 }
 
+pub(crate) enum ScheduleAnswer {
+    Wrote(Box<super::Draft>),
+    Failed(Error),
+    Panicked(String),
+}
+impl super::Draft {
+    pub(crate) fn schedule(
+        self,
+        gate: Arc<super::Gate>,
+        next: crate::schema::NextDue,
+        code: &ScheduleCode,
+    ) -> ScheduleAnswer {
+        let mut rows = self.staged;
+        rows.kind = super::Staging::Rows;
+        let staged = RefCell::new(rows);
+        let save = InSave {
+            gate: &gate,
+            saving: false,
+            staged: &staged,
+            reader: &Reader::admin(),
+            _here: PhantomData,
+        };
+        match catch_unwind(AssertUnwindSafe(|| code(&save))) {
+            Ok(Ok(())) => ScheduleAnswer::Wrote(Box::new(super::Draft {
+                staged: staged.into_inner(),
+                transaction: None,
+                next: Some(next),
+            })),
+            Ok(Err(e)) => ScheduleAnswer::Failed(e),
+            Err(p) => ScheduleAnswer::Panicked(crate::system::panic_text(&*p).into()),
+        }
+    }
+}
+impl OpenStore {
+    pub(crate) fn guard(
+        &self,
+        staged: &mut Staged,
+        reader: &Reader,
+        table: &str,
+        key_column: &str,
+        key_value: &Value,
+        predicates: &[(String, Value)],
+    ) -> Result<bool> {
+        use crate::{
+            query,
+            sql::{
+                Expr,
+                ast::{BinOp, ColumnRef},
+            },
+            store::Cell,
+        };
+        let found = staged
+            .catalog
+            .table(table)
+            .ok_or_else(|| Error::TableNotFound(table.to_owned()))?;
+        let columns = &found.meta.columns;
+        let mut needed = vec![false; columns.len()];
+        let mut held = Vec::new();
+        for (name, value) in predicates {
+            let at = found.column(name)?;
+            needed[at] = true;
+            held.push((at, crate::types::typed(table, &columns[at], value.clone())?));
+        }
+        let filter = Expr::BinaryOp {
+            left: Box::new(Expr::Column(ColumnRef {
+                table: None,
+                column: key_column.to_owned(),
+            })),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Parameter("key".to_owned())),
+        };
+        let params = HashMap::from([("key".to_owned(), key_value.clone())]);
+        let kept = query::Kept::new(self.quota.peak_lease("expression evaluation")?);
+        let asked = query::Asked {
+            keys: None,
+            table: found,
+            filter: Some(&filter),
+            assigned: &[],
+            needed: &needed,
+            reader,
+            examined: None,
+            ctx: query::EvalContext::new(&params, 0, &kept),
+        };
+        let id = found.id;
+        let rows =
+            query::rows_for_write(&asked, None, &staged.catalog, &staged.changes, &self.quota)?;
+        let read = staged.changes.rows_read.get();
+        ordered(&self.work).rows_read += read - std::mem::replace(staged.work().counted, read);
+        let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
+            return Ok(false);
+        };
+        if held
+            .iter()
+            .any(|(at, value)| !matches!(&cells[*at], Cell::Here(holds) if query::sort_order(holds, value).is_eq()))
+        {
+            return Ok(false);
+        }
+        staged.work().changes.guard_row(id, key, held)?;
+        Ok(true)
+    }
+}
 impl InSave<'_> {
+    fn store(&self) -> Result<super::Statement<'_>> {
+        self.gate.enter(self.saving)
+    }
+
+    /// Guards the row until the commit of this save.
+    pub fn guard_row_conditions(
+        &self,
+        table: &str,
+        key_column: &str,
+        key_value: &Value,
+        predicates: &[(String, Value)],
+    ) -> Result<bool> {
+        self.store()?.open.guard(
+            &mut self.staged.borrow_mut(),
+            self.reader,
+            table,
+            key_column,
+            key_value,
+            predicates,
+        )
+    }
+
     /// Runs one SQL statement inside the firing transaction, as [`crate::Transaction::execute`]
     /// runs one. To refuse the save, return an error from the code.
     ///
@@ -184,7 +308,8 @@ impl InSave<'_> {
     /// The statement's own refusals, and [`crate::Error::CallbackReentry`] for a `SET` or a
     /// `DROP TRIGGER`.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let open = self.open;
+        let held = self.store()?;
+        let open = &held.open;
         let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
         let refused = plan
             .admin_only()
@@ -194,22 +319,23 @@ impl InSave<'_> {
                 operation: operation.into(),
             });
         }
-        self.run_planned(&plan, (sql, parsing, form), params)
+        self.run_planned(held, &plan, (sql, parsing, form), params)
     }
 
     /// Runs a planned statement inside the firing transaction: the plug-in's `on_query` hears
     /// it, it is staged, and a refusal rewinds it.
     fn run_planned(
         &self,
+        held: super::Statement<'_>,
         plan: &Plan,
         (sql, parsing, form): (&str, Lease, Option<Arc<str>>),
         params: &HashMap<String, Value>,
     ) -> Result<QueryResult> {
-        let open = self.open;
+        let open = &held.open;
         open.observed(sql, || {
             let staged = &mut *self.staged.borrow_mut();
             let mark = staged.changes.mark();
-            let generation = open.cancelled.load(Relaxed);
+            let generation = held.generation;
             let text = (sql, parsing, form);
             let result = open.run(plan, text, params, staged, self.reader, generation);
             if result.is_err() {
@@ -222,10 +348,10 @@ impl InSave<'_> {
 }
 
 /// Clears the firing thread's marker on return and on unwinding.
-struct Firing<'a>(&'a Open);
+struct Firing<'a>(&'a OpenStore);
 impl Drop for Firing<'_> {
     fn drop(&mut self) {
-        set_firing(self.0, None, false);
+        set_firing(self.0, None);
     }
 }
 
@@ -266,8 +392,8 @@ struct Dispatch<'c> {
 
 /// A write after host code ran on it. The write comes back even when the code failed, so that
 /// the caller can undo it and let go of its storage transaction.
-pub(crate) struct HostRun<W> {
-    pub(crate) write: W,
+pub(crate) struct HostRun {
+    pub(crate) write: Staged,
     pub(crate) result: Result<()>,
 }
 
@@ -291,7 +417,7 @@ pub(crate) struct HostRun<W> {
 /// statement's answer is thrown away. Its refusal refuses the write with
 /// `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it is.
 /// The rows it wrote fire triggers one level deeper.
-pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
+pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |op| {
         changes.changed_tables().any(|table| {
@@ -306,7 +432,7 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
         };
     }
     let quota = staged.quota.clone();
-    let begun = open.cancels(0);
+    let begun = open.trigger_cancels.load(Relaxed);
     let through = changes
         .operation
         .filter(|&op| changes.streaming() && fires(op));
@@ -370,11 +496,11 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
                     name,
                     params,
                 } => {
-                    set_firing(open, Some(trigger_name.clone()), false);
+                    set_firing(open, Some(trigger_name.clone()));
                     run_function(save, trigger_name, function, name, &params)?;
                 }
             }
-            (open.cancels(0) == begun)
+            (open.trigger_cancels.load(Relaxed) == begun)
                 .then_some(())
                 .ok_or(Error::QueryCanceled {
                     statement_timeout: false,
@@ -388,9 +514,10 @@ pub(crate) fn fire(open: &Open, staged: Staged) -> HostRun<Staged> {
 }
 
 /// Runs the program's code for one row; a panic of it refuses the write.
-fn run_code(open: &Open, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
+fn run_code(open: &OpenStore, save: &InSave<'_>, context: TriggerContext) -> Result<()> {
     let callback = open.triggers.trigger_callback(&context.trigger_name)?;
-    set_firing(open, Some(context.trigger_name.clone()), false);
+    set_firing(open, Some(context.trigger_name.clone()));
+    let _locks = crate::memory::OuterLocks::take();
     catch_unwind(AssertUnwindSafe(|| callback(save, &context))).map_err(|payload| {
         let text = crate::system::panic_text(&*payload);
         Error::TriggerCallbackFailed {
@@ -411,7 +538,7 @@ fn run_function(
 ) -> Result<()> {
     let text = &function.declared.text;
     let parsing = crate::sql::charge(text, &save.staged.borrow().quota)?;
-    let ran = save.run_planned(&function.plan, (text, parsing, None), params);
+    let ran = save.run_planned(save.store()?, &function.plan, (text, parsing, None), params);
     ran.map(drop)
         .map_err(|error| match error.is_engine_error() {
             true => error,
@@ -485,23 +612,23 @@ fn fired<'c>(
 
 /// Changes the firing marker under the commit lock. The first callback wakes indefinite
 /// waiters so they can apply the rules for waiting behind a callback.
-pub(crate) fn set_firing(open: &Open, name: Option<String>, schedule: bool) {
+fn set_firing(open: &OpenStore, name: Option<String>) {
     let _turn = locked(&open.committing.0);
     let on = std::thread::current().id();
     let mut firing = locked(&open.triggers.firing);
     let starting = firing.is_none() && name.is_some();
-    *firing = name.map(|name| (on, name, schedule));
+    *firing = name.map(|name| (on, name));
     if starting {
         open.committing.1.notify_all();
     }
 }
 
 /// Lends the write to `run`, host code, and takes it back when the code returns or panics.
-pub(crate) fn with_bound(
-    open: &Open,
+fn with_bound(
+    open: &OpenStore,
     mut staged: Staged,
     run: impl FnOnce(&InSave<'_>) -> Result<()>,
-) -> HostRun<Staged> {
+) -> HostRun {
     // To its callbacks, what was staged before they run is rows, as a statement's rows are.
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
@@ -512,7 +639,8 @@ pub(crate) fn with_bound(
     let staged = RefCell::new(staged);
     let _firing = Firing(open);
     let result = run(&InSave {
-        open,
+        gate: &open.gate,
+        saving: true,
         staged: &staged,
         reader: &reader,
         _here: PhantomData,

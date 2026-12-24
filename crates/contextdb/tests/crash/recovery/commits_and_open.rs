@@ -9,10 +9,15 @@ fn a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing() {
     let test = "a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing";
     // Run once to the end to learn how many storage calls three commits make: at least a write
     // and a sync each. Three commits fill both commit slots and write over the first again.
-    let (_, calls, _) = learned(test, "writer", &store_with_rows("kill-count", 0), None);
+    let (_, calls, _) = learned(
+        test,
+        "writer",
+        &store_with_rows("kill-writer-count", 0),
+        None,
+    );
     assert!(calls >= 6, "three commits made {calls} writes and syncs");
 
-    let store = store_with_rows("kill-source", 0);
+    let store = store_with_rows("kill-writer-source", 0);
     let sequel = support::folder("kill-again");
     let mut from = 0;
     for_each_stop(test, "writer", 1..=calls, store, |k, folder, before| {
@@ -178,7 +183,7 @@ fn a_damaged_page_of_an_indexed_search_is_refused_as_damage_by_name() {
     let db = support::open(&folder);
     support::declare_docs(&db, DIMENSION, "INDEXING_THRESHOLD 100");
     support::load_docs(&db, 1..=300, "a", |n| support::gathered(n, DIMENSION));
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(groups(&db), Value::Int64(17), "the IVF is built");
     support::load_docs(&db, 301..=310, "a", |n| support::gathered(n, DIMENSION));
     let sql = support::by_mode(None, "INDEXED", 10);

@@ -1,0 +1,455 @@
+//! Hand one event at a time to each sink without waiting for code.
+use super::{
+    jobs::*,
+    user_code::{self, ReportedFailure},
+};
+use crate::{
+    commit::{
+        CommitKind::{Bookkeeping, Reaction},
+        OpenStore,
+    },
+    events::{self, CallOut, SinkAnswer, SinkResponse},
+    memory::Lease,
+    query::{Reader, Visible},
+    schema::{Catalog, RowRead},
+    store::{
+        Access, Cell, ChangeSet, DeliveryFailure, DoneBy, EventRecord, Key, OwnedPendingId,
+        PendingDelivery, PendingId, PendingState, Read as _, RowHeader, SinkPosition, StoredEvent,
+        View, event_bill,
+    },
+    system::{self, ordered},
+    types::{
+        Error, Result, RowOperation, SinkEvent, SinkPayload, Value,
+        event::{CommitCause, EventId, EventType},
+    },
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Bound::{Included, Unbounded},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SqlSink {
+    pub(crate) name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProgramSink {
+    pub(crate) name: String,
+}
+
+mod choose;
+mod progress;
+mod sql;
+pub(crate) use progress::skip_event;
+
+struct Delivery {
+    id: OwnedPendingId,
+    next: u32,
+    bill: u64,
+    pending: Option<PendingDelivery>,
+    kind: String,
+}
+
+fn cause(event: EventId, previous: Option<CommitCause>) -> CommitCause {
+    CommitCause::new(
+        event,
+        previous.map_or(0, CommitCause::depth).saturating_add(1),
+    )
+}
+
+fn failure_commit<'a>(name: &'a str, position: &SinkPosition) -> crate::commit::CommitKind<'a> {
+    if position.suspended {
+        crate::commit::CommitKind::Job(
+            EventType::SinkSuspended,
+            name,
+            position.failures_in_a_row.into(),
+        )
+    } else {
+        Bookkeeping
+    }
+}
+
+fn saved(
+    step: &mut StepContext<'_>,
+    sink: &str,
+    delivered: bool,
+    state: JobState,
+    suspended: bool,
+) -> JobState {
+    if let JobState::Failed(f) = &state {
+        step.counts.failure = Some(f.text());
+        step.state.count(|counts| counts.defer(1));
+        if suspended {
+            return JobState::Waits(vec![WaitsFor::Resume]);
+        }
+    }
+    if delivered {
+        step.store.deliveries.update_counters(sink, |c| {
+            c.metrics.delivered += 1;
+            c.metrics.window_refused = false;
+        });
+        step.state
+            .count(|counts| *counts.delivered.get_or_insert(0) += 1);
+    }
+    state
+}
+
+// The place and declaration must still be the ones read. A grant or a value read
+// from a live row can also have changed in a commit that left the log alone.
+fn current(
+    changes: &ChangeSet,
+    snapshot: &ChangeSet,
+    name: &str,
+    position: SinkPosition,
+    reads_live: bool,
+) -> Result<Option<SinkPosition>> {
+    if changes.commit() == snapshot.commit() {
+        return Ok(Some(position));
+    }
+    if reads_live || changes.base().schema_commit()? != snapshot.base().schema_commit()? {
+        return Ok(None);
+    }
+    snapshot.valid()?;
+    Ok(changes
+        .staged_position(name)?
+        .filter(|p| p.still_at(position)))
+}
+
+fn examined(open: &OpenStore, delivery: &Delivery) -> Result<()> {
+    let id = delivery.id.borrowed();
+    open.deliveries
+        .with_or_create_sink_counters(&open.quota, id.sink, |c| {
+            if c.scan != Some(id.event) {
+                c.scan = Some(id.event);
+                c.metrics.entries_examined += 1;
+            }
+        })
+}
+
+/// What the code said: why the sink is done with the event, or the failure it reported.
+fn outcome(answer: &SinkAnswer) -> std::result::Result<DoneBy, ReportedFailure> {
+    match answer {
+        SinkAnswer::Success => Ok(DoneBy::Success),
+        SinkAnswer::Skip(reason) => Ok(DoneBy::Skip(reason.clone())),
+        SinkAnswer::Failure(error) => Err(ReportedFailure::by_sink(error.clone())),
+        SinkAnswer::Panicked(text) => Err(ReportedFailure::by_panic(text.clone())),
+    }
+}
+
+impl CallbackJob for ProgramSink {
+    type Answer = SinkAnswer;
+    fn start_call(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        self.advance(step, None)
+    }
+    fn answered(&self, store: &OpenStore) -> Option<(CallOut, Self::Answer)> {
+        store.sink_calls.take_answer(&self.name)
+    }
+    fn finish_call(
+        &self,
+        call: CallOut,
+        answer: Self::Answer,
+        step: &mut StepContext<'_>,
+    ) -> Result<JobState> {
+        let result = self.advance(step, Some((&call, &answer)));
+        // A failed or overtaken admission can leave this answer to be saved again.
+        if matches!(result, Err(_) | Ok(JobState::MoreToDo)) {
+            step.store.sink_calls.put_answer(&self.name, call, answer);
+        }
+        result
+    }
+}
+struct Reply<'a> {
+    delivery: Delivery,
+    call: &'a CallOut,
+    result: std::result::Result<DoneBy, ReportedFailure>,
+}
+
+struct NextDelivery {
+    delivery: Delivery,
+    body: Result<Option<SinkEvent>>,
+    generation: u64,
+    reads_live: bool,
+    held: Lease,
+}
+
+struct Launch {
+    start: std::sync::mpsc::Sender<CallOut>,
+    retry: bool,
+    previous: PendingState,
+    generation: u64,
+}
+
+impl ProgramSink {
+    /// Settle the answer and mark the next delivery in flight in the same write.
+    fn advance(
+        &self,
+        step: &mut StepContext<'_>,
+        answer: Option<(&CallOut, &SinkAnswer)>,
+    ) -> Result<JobState> {
+        let open = step.store;
+        let name = &self.name;
+        let calls = &open.sink_calls;
+        let (view, catalog) = open.newest()?;
+        let Some((_, decl)) = catalog.sink(name) else {
+            return Ok(JobState::Done);
+        };
+        if decl.sink_type.function().is_some() {
+            return Ok(JobState::Done);
+        }
+        let Some(position) = view.sink_position(name, step.memory)? else {
+            return Ok(if open.deliveries.connected(decl) {
+                JobState::Done
+            } else {
+                JobState::Waits(vec![WaitsFor::Code])
+            });
+        };
+        if position.suspended {
+            return Ok(JobState::Waits(vec![WaitsFor::Resume]));
+        }
+        let code = ordered(&open.deliveries.callbacks)
+            .get(name)
+            .map(|c| (c.reader.clone(), c.generation));
+        let snapshot = ChangeSet::new(view, &open.quota)?;
+        let mut after = position;
+        let reply = if let Some((call, answer)) = answer {
+            let first = choose::head(&snapshot, name, &position)?.filter(Delivery::in_flight);
+            let Some(delivery) = first else {
+                // Overflow or retention took the delivery. Its code still had to finish.
+                let _turn = open.turn_for_job()?;
+                if calls.is_out(name, call) {
+                    calls.make_void(name);
+                }
+                return Ok(step.go_on(Saved::Overtaken, 0));
+            };
+            let result = outcome(answer);
+            if result.is_ok() {
+                after
+                    .done(
+                        DoneBy::Success,
+                        delivery.id.event,
+                        delivery.next,
+                        delivery.bill,
+                        0,
+                    )
+                    .ok_or_else(|| snapshot.damaged("inconsistent sink position"))?;
+            }
+            Some(Reply {
+                delivery,
+                call,
+                result,
+            })
+        } else {
+            None
+        };
+        // Scan the log and load the next body without holding up other writers.
+        let next = if let Some((reader, generation)) = code
+            && reply.as_ref().is_none_or(|r| r.result.is_ok())
+            && let Some(delivery) = choose::head(&snapshot, name, &after)?
+        {
+            examined(open, &delivery)?;
+            let mut held = open.quota.lease(0, "delivery")?;
+            let body = choose::prepare(snapshot.base(), &catalog, &reader, &delivery, &mut held);
+            Some(NextDelivery {
+                delivery,
+                body,
+                generation,
+                reads_live: !reader.is_admin(),
+                held,
+            })
+        } else {
+            None
+        };
+        self.save(step, decl, snapshot, position, reply, next)
+    }
+
+    /// Recheck the position and the connection under the turn before saving either change.
+    fn save(
+        &self,
+        step: &mut StepContext<'_>,
+        decl: &crate::types::SinkDecl,
+        snapshot: ChangeSet,
+        position: SinkPosition,
+        reply: Option<Reply<'_>>,
+        next: Option<NextDelivery>,
+    ) -> Result<JobState> {
+        let open = step.store;
+        let name = &self.name;
+        let calls = &open.sink_calls;
+        let reads_live = next.as_ref().is_some_and(|next| next.reads_live);
+        let mut stage = open.turn_for_job()?.begin()?;
+        let changes = stage.work().changes;
+        if reply.as_ref().is_some_and(|r| !calls.is_out(name, r.call))
+            || next
+                .as_ref()
+                .is_some_and(|next| !open.deliveries.connected_as(name, next.generation))
+        {
+            return Ok(step.go_on(Saved::Overtaken, 0));
+        }
+        let Some(mut position) = current(changes, &snapshot, name, position, reads_live)? else {
+            return Ok(step.go_on(Saved::Overtaken, 0));
+        };
+        drop(snapshot);
+        let now = system::now_millis(&*open.clock);
+        let mut delivered = false;
+        let mut finished = 0;
+        let answered = reply.is_some();
+        if let Some(Reply {
+            delivery: first,
+            call,
+            result,
+        }) = reply
+        {
+            let by = match result {
+                Ok(DoneBy::Skip(_)) if calls.purged(call) => DoneBy::Skip(String::new()),
+                Ok(by) => by,
+                Err(mut failure) => {
+                    if calls.purged(call) {
+                        failure.clear_text();
+                    }
+                    let state =
+                        first.fail(changes, &mut position, decl.suspend_after_failures, failure)?;
+                    stage.commit_call(failure_commit(name, &position), || calls.make_void(name))?;
+                    if position.last_failure == Some(DeliveryFailure::Uncertain) {
+                        open.deliveries
+                            .update_counters(name, |c| c.metrics.uncertain += 1);
+                    }
+                    return Ok(saved(step, name, false, state, position.suspended));
+                }
+            };
+            delivered = matches!(by, DoneBy::Success);
+            first.done(
+                changes,
+                &mut position,
+                by,
+                now,
+                decl.max_waiting_bytes.is_some(),
+            )?;
+            finished += 1;
+        }
+        let mut settled_uncertain = false;
+        let mut launch = None;
+        let state = if let Some(NextDelivery {
+            delivery: next,
+            body,
+            generation,
+            held,
+            ..
+        }) = next
+        {
+            match body {
+                Ok(Some(event)) => {
+                    let id = event.event_id;
+                    let cause = cause(id, event.cause);
+                    let deliveries = open.deliveries.clone();
+                    let calls = std::sync::Arc::downgrade(calls);
+                    let sink = name.clone();
+                    let start = user_code::prepare(self, step, move |ticket| {
+                        let Some(calls) = calls.upgrade() else { return };
+                        let code = {
+                            let callbacks = ordered(&deliveries.callbacks);
+                            if !calls.is_out(&sink, &ticket) {
+                                return;
+                            }
+                            let Some(code) =
+                                callbacks.get(&sink).filter(|c| c.generation == generation)
+                            else {
+                                calls.make_void(&sink);
+                                return;
+                            };
+                            code.clone()
+                        };
+                        let response = SinkResponse::new(sink.clone(), ticket, &calls);
+                        let _held = held;
+                        #[allow(clippy::disallowed_methods, reason = "the program sink's call")]
+                        let result =
+                            deliveries.during_sink_call(cause, move || code.call(event, response));
+                        calls.end_call(&sink, result.err().map(|p| system::panic_text(&*p).into()));
+                    })?;
+                    let mut mark = next.pending.unwrap_or(PendingDelivery::FRESH);
+                    let retry = mark.failed();
+                    let previous = mark.state;
+                    mark.state = PendingState::InFlight;
+                    changes.put_pending(next.id.borrowed(), mark)?;
+                    launch = Some(Launch {
+                        start,
+                        retry,
+                        previous,
+                        generation,
+                    });
+                    JobState::Waits(vec![WaitsFor::Response { event_id: id }])
+                }
+                Ok(None) => {
+                    settled_uncertain = next.pending.is_some_and(|p| {
+                        matches!(p.state, PendingState::InFlight | PendingState::Uncertain)
+                    });
+                    next.done(
+                        changes,
+                        &mut position,
+                        DoneBy::NotVisible,
+                        now,
+                        decl.max_waiting_bytes.is_some(),
+                    )?;
+                    finished += 1;
+                    JobState::MoreToDo
+                }
+                Err(error @ Error::MemoryLimitExceeded { .. }) => {
+                    open.deliveries.update_counters(name, |c| {
+                        c.metrics.window_refused = true;
+                        c.metrics.window_refusals += 1;
+                    });
+                    step.state.count(|counts| counts.defer(1));
+                    error.into()
+                }
+                Err(e) => return Err(e),
+            }
+        } else if open.deliveries.connected(decl) {
+            if position.waiting == 0 {
+                JobState::Done
+            } else {
+                JobState::MoreToDo
+            }
+        } else {
+            step.state.count(|counts| counts.defer(position.waiting));
+            JobState::Waits(vec![WaitsFor::Code])
+        };
+        if !changes.is_empty() {
+            let kind = launch.as_ref().map_or(Bookkeeping, |call| {
+                crate::commit::CommitKind::Admission(name, call.generation)
+            });
+            let at = changes.commit_number();
+            let start = stage.commit_call(kind, || {
+                open.deliveries.update_counters(name, |c| {
+                    let count =
+                        u64::from(settled_uncertain) + u64::from(answered && c.retrying_uncertain);
+                    if count > 0 {
+                        c.settled_uncertain =
+                            Some((at, c.settled_uncertain.map_or(0, |(_, n)| n) + count));
+                    }
+                    if let Some(Launch {
+                        retry, previous, ..
+                    }) = launch
+                    {
+                        c.metrics.retried += u64::from(retry);
+                        c.metrics.uncertain += u64::from(previous == PendingState::InFlight);
+                        c.retrying_uncertain =
+                            matches!(previous, PendingState::InFlight | PendingState::Uncertain);
+                    }
+                });
+                if let Some(Launch { start, .. }) = launch {
+                    Some((start, calls.hand_out(name)))
+                } else {
+                    calls.make_void(name);
+                    None
+                }
+            })?;
+            let Some(start) = start else {
+                return Ok(step.go_on(Saved::Overtaken, 0));
+            };
+            step.counts.start = start;
+            step.counts.finished += finished;
+            return Ok(saved(step, name, delivered, state, false));
+        }
+        Ok(state)
+    }
+}

@@ -489,7 +489,8 @@ fn the_largest_indexing_threshold_is_declared_and_served() {
         assert_eq!(partitions.len(), 1, "{state}: partitions shown");
     };
     served("twenty pending rows");
-    let report = db.run_maintenance_cycle().expect("a maintenance cycle");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    let report = db.step_background_work().expect("a maintenance cycle");
     assert_eq!(support::count(report.vector.maintenance_vectors_done), 20);
     served("twenty sealed rows");
 }

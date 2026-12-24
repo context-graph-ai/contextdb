@@ -344,9 +344,9 @@ impl<'a> Walk<'a> {
     fn finish(self) -> Result<crate::Owned<VerifyReport>> {
         self.events.finish(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
-            let owed = self.view.deliveries_from(sink, position.next)?;
-            if pending.checked_add(owed.deliveries) != Some(position.waiting)
-                || pending_bytes.checked_add(owed.bytes) != Some(position.waiting_bytes)
+            let owed = self.view.deliveries_from(sink, position.next())?;
+            if position.waiting.checked_add(pending) != Some(owed.deliveries)
+                || position.waiting_bytes.checked_add(pending_bytes) != Some(owed.bytes)
             {
                 let damage =
                     format!("sink {sink} has an inconsistent count of queued deliveries or bytes");
@@ -401,7 +401,19 @@ impl<'a> Walk<'a> {
                 self.held.grow(
                     sink.len() as u64 + crate::memory::node::<(String, SinkPosition, u64, u64)>(),
                 )?;
-                let met = (position, 0, 0);
+                let mut met = (position, 0, 0);
+                if position.route(position.next()) != 0 {
+                    view.with_event(position.next(), |bytes| {
+                        let count = view
+                            .read_event(bytes)?
+                            .routes()
+                            .take(position.route(position.next()) as usize)
+                            .filter(|r| r.sink == sink)
+                            .count() as u64;
+                        met = (position, count, count * event_bill(bytes));
+                        Ok(())
+                    })?;
+                }
                 self.sinks.insert(sink.to_owned(), met);
             }
             SinkRecord::Pending(id, delivery) => {
@@ -417,11 +429,14 @@ impl<'a> Walk<'a> {
                 })?;
                 // A delivery is uncertain only once a call was made.
                 let uncertain = delivery.state == PendingState::Uncertain;
-                if id.event >= position.next || routed != 1 || uncertain && delivery.attempts == 0 {
+                if id.event < position.next() || routed != 1 || uncertain && delivery.attempts == 0
+                {
                     return Err(bad());
                 }
-                *pending += 1;
-                *pending_bytes = pending_bytes.checked_add(bill).ok_or_else(bad)?;
+                if delivery.state == PendingState::Skipped {
+                    *pending += 1;
+                    *pending_bytes = pending_bytes.checked_add(bill).ok_or_else(bad)?;
+                }
             }
         }
         Ok(())

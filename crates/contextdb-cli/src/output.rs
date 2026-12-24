@@ -348,16 +348,12 @@ impl Output {
             rows.push(row);
         }
         let columns = columns.into_iter().collect::<Vec<_>>();
-        let unknown = Value::Text("unknown".into());
         let rows = rows
             .iter()
             .map(|r| {
                 columns
                     .iter()
-                    .map(|c| match r.get(c) {
-                        Some(Value::Null) if c == "page_slack_ratio" => unknown.clone(),
-                        cell => cell.cloned().unwrap_or(Value::Null),
-                    })
+                    .map(|c| r.get(c).cloned().unwrap_or(Value::Null))
                     .collect()
             })
             .collect::<Vec<_>>();

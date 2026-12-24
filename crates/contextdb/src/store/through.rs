@@ -12,7 +12,7 @@ pub(super) const ERASED: u8 = 2;
 impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
         self.fit();
-        (changes.data, changes.first) = (Some(self.data.clone()), Some(changes.base.clone()));
+        (changes.data, changes.first) = (Some(self.data().clone()), Some(changes.base.clone()));
     }
 }
 

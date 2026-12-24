@@ -30,15 +30,18 @@ fn deleted_edges_are_reclaimed_by_maintenance_and_compaction_rewrites_only_the_p
     support::run(&db, "DELETE FROM edges WHERE id <= 10");
     let before = support::data_file(&folder);
     let held = db.transaction().unwrap();
-    let waiting = db.run_maintenance_cycle().unwrap().compaction_waiting_on;
-    assert_eq!(waiting, Some(WaitingOn::Readers), "a reader holds pages");
+    let waiting = db.step_background_work().unwrap().compaction_waiting_on;
+    assert_eq!(waiting, Some(WaitsFor::Readers), "a reader holds pages");
     drop(held);
     let start = sent.load(Ordering::SeqCst);
     support::maintenance(&db);
-    let idle = db.run_maintenance_cycle().unwrap();
+    let idle = db.step_background_work().unwrap();
     let written = sent.load(Ordering::SeqCst);
     assert_eq!(idle.work_remaining, Some(false), "reclaim ran to idle");
-    assert_eq!((idle.compaction_waiting_on, idle.deferred), (None, Some(0)));
+    assert_eq!(
+        (idle.compaction_waiting_on.clone(), idle.deferred_rows),
+        (None, Some(0))
+    );
     let length = support::data_file(&folder);
     // The pages the delete freed belong to the newest commit, so this cycle gives back at most
     // the older free pages at the end of the file.
@@ -47,7 +50,7 @@ fn deleted_edges_are_reclaimed_by_maintenance_and_compaction_rewrites_only_the_p
         2 * (written - start) < before,
         "only pruned pages are rewritten"
     );
-    db.run_maintenance_cycle().unwrap();
+    db.step_background_work().unwrap();
     assert_eq!(sent.load(Ordering::SeqCst), written, "idle writes nothing");
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM edges"), 390);
     db.verify().unwrap();
@@ -76,12 +79,14 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
             });
         }
     };
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     fill(&db, 1, 400);
     support::maintenance(&db);
     fill(&db, 501, 200);
+    support::cycle(&db); // discover the ten builds
     let before = support::watermark(&db).get();
     let report = support::cycle(&db);
-    let commits = support::watermark(&db).get() - before - 1;
+    let commits = support::watermark(&db).get() - before;
     assert!(
         commits == 10 && count(report.remaining_partitions) == 10,
         "a commit for each of ten partitions, none twice"
@@ -101,7 +106,7 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
     )
     .unwrap();
     at.store(110, Ordering::SeqCst);
-    let cycle = db.run_maintenance_cycle().unwrap();
+    let cycle = db.finish_background_work().unwrap();
     assert!(
         cycle.expired_rows == Some(1),
         "a stalled partition does not hold back expiry"
@@ -113,7 +118,7 @@ fn a_wake_advances_every_needy_partition_once_and_a_stall_skips_none_and_blocks_
         "only the large partition is stalled: {cycle:?}"
     );
     assert!(
-        db.last_maintenance_cycle().unwrap().is_some(),
+        db.maintenance_jobs().unwrap().iter().any(|job|matches!(job.state,contextdb::JobState::Waits(ref on) if on.iter().any(|w|matches!(w,WaitsFor::Memory{..})))),
         "the cycle ran to its end"
     );
 }
@@ -148,13 +153,13 @@ fn automatic_compaction_waits_its_interval_after_a_sweep_ends() {
         );
         support::run(&db, &format!("INSERT INTO t VALUES ({}, 'x')", -at - 1));
     };
-    let moved = || count(db.run_maintenance_cycle().unwrap().compacted_pages);
+    let moved = || count(db.step_background_work().unwrap().compacted_pages);
     slack(0);
     assert_eq!(moved(), 0, "the first look opens the first window");
     clock.fetch_add(3600, Ordering::SeqCst);
     assert!(moved() > 0, "a pass starts at the window's end");
     // The interval never holds a pass under way: it runs to its end with the clock still.
-    let end = |_| db.run_maintenance_cycle().unwrap().work_remaining == Some(false);
+    let end = |_| db.step_background_work().unwrap().work_remaining == Some(false);
     assert!((0..1000).any(end), "no end of work in 1,000 cycles");
     slack(10_000);
     // The interval is stamped when the pass ends, and new free pages inside it start no pass.
@@ -206,7 +211,7 @@ fn space_no_commit_used_for_an_interval_is_given_back() {
     // One cycle a window later each time: the default MIN_INTERVAL is 60 seconds.
     let window = || {
         at.fetch_add(61, Ordering::SeqCst);
-        db.run_maintenance_cycle().unwrap()
+        db.step_background_work().unwrap()
     };
     let (mut moved, mut rested) = (0, false);
     for _ in 0..full / 4096 {
@@ -286,6 +291,7 @@ fn refused_vector_step_reports_zero_completed_rows() {
     let tx = db.transaction().expect("begin");
     support::insert_docs(&tx, 1..=200, DIMENSION, |_| String::from("a"));
     tx.commit().expect("commit");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     // Pack the store right up to its disk limit and pin a reader so no page can be reused;
     // the vector build step's commit must then be refused for disk space.
     let limit = support::data_file(&folder);

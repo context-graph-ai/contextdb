@@ -378,9 +378,9 @@ pub fn connect<A>(on: &Database<A>, sink: &str) -> RecordingSink {
 pub fn connect_as<A>(on: &Database<A>, sink: &str, principal: Option<Principal>) -> RecordingSink {
     let events = Arc::new(Mutex::new(Vec::new()));
     let into = events.clone();
-    let connection = on.connect_sink(sink, principal, move |event| {
-        into.lock().unwrap().push(event.clone());
-        Ok(())
+    let connection = on.connect_sink(sink, principal, move |_, event, response| {
+        into.lock().unwrap().push(event);
+        response.success();
     });
     let connection = connection.expect("connect code that keeps its events");
     RecordingSink { events, connection }

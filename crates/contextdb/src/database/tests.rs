@@ -92,7 +92,7 @@ use crate::vector::tests::report;
 #[test]
 fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     use crate::{
-        Clock, Maintenance, params,
+        Clock, params,
         store::{Key, Read},
     };
     use std::{
@@ -122,16 +122,13 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     std::fs::create_dir_all(&folder).unwrap();
     let clock = Arc::new(At(AtomicU64::new(100), Mutex::new(None)));
     let open = |storage| {
-        Database::open_with_options(
-            &folder,
-            DatabaseOpenOptions {
-                clock: Some(clock.clone()),
-                storage,
-                maintenance: Maintenance::Caller,
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        let mut options = DatabaseOpenOptions {
+            clock: Some(clock.clone()),
+            storage,
+            ..DatabaseOpenOptions::default()
+        };
+        options.hold_background_work();
+        Database::open_with_options(&folder, options).unwrap()
     };
     let run = |db: &Database, sql: &str| db.execute(sql, &params! {}).unwrap();
     let edge = "CREATE TABLE edges (id INT PRIMARY KEY, source_id UUID NOT NULL, target_id UUID NOT NULL, edge_type TEXT NOT NULL, expires TIMESTAMP EXPIRES) RETAIN 1 SECONDS";
@@ -224,6 +221,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
         &db,
         "CREATE TABLE docs (id INT PRIMARY KEY, ctx TEXT NOT NULL, expires TIMESTAMP EXPIRES, v VECTOR(4) PARTITION_KEY(ctx) INDEXING_THRESHOLD 2000) RETAIN 1 SECONDS",
     );
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     let load = |ids: std::ops::RangeInclusive<i64>, ctx: &str, due: bool| {
         let tx = db.transaction().unwrap();
         for id in ids {
@@ -233,7 +231,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     };
     let drain = |db: &Database| {
         for ran in 1..=100 {
-            let v = db.run_maintenance_cycle().unwrap().vector;
+            let v = db.step_background_work().unwrap().vector;
             if v.remaining_partitions == Some(0) && v.maintenance_vectors_remaining == Some(0) {
                 break;
             }
@@ -256,25 +254,16 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     for action in ["extend", "drop", "replace"] {
         restore();
         let db = Arc::new(open(None));
-        let opened = db.opened().unwrap();
-        let state = &db.inner.writer.state;
-        let expiry = super::locked(&state.expiry);
-        let (_, catalog) = opened.newest().unwrap();
         let (entered, seen) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         *clock.1.lock().unwrap() = Some((entered, wait));
         let (answer, result) = mpsc::channel();
         let other = db.clone();
-        let thread = crate::system::launch(move || {
-            answer.send(other.run_maintenance_cycle()).unwrap();
+        let thread = crate::system::launch(None, move || {
+            answer.send(other.finish_background_work()).unwrap();
         })
         .unwrap();
         seen.recv().unwrap();
-        let owners = Arc::strong_count(&catalog);
-        release.send(()).unwrap();
-        while Arc::strong_count(&catalog) <= owners {
-            std::thread::yield_now();
-        }
         match action {
             "extend" => {
                 run(&db, "ALTER TABLE edges SET RETAIN 100 SECONDS");
@@ -289,7 +278,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
                 db.execute("INSERT INTO edges VALUES (1, '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000002', 'E', $past)", &params! {"past"=>Value::Timestamp(99_000)}).unwrap();
             }
         }
-        drop(expiry);
+        release.send(()).unwrap();
         let cycle = result.recv().unwrap();
         thread.join().unwrap();
         let report = cycle.unwrap();
@@ -299,25 +288,24 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
                 Err(Error::TableNotFound(_))
             ));
         } else {
-            graph_answers(&db, true);
+            graph_answers(&db, action == "extend");
         }
-        parents(&db, &[1, 5000, 10000]);
+        parents(&db, &[5000, 10000]);
         children(&db, false);
         assert_eq!(
             (
                 report.vector.remaining_partitions,
                 report.vector.maintenance_vectors_remaining
             ),
-            (Some(1), Some(10)),
-            "expiry exposes untouched partition a"
+            (Some(0), Some(0)),
+            "expiry completes work on the exposed partition"
         );
-        // The cycle that expires rows starts work on the partition they expose.
         let shown = run(&db, "SHOW VECTOR_PARTITIONS FOR docs.v");
         assert!(
             shown
                 .rows()
                 .iter()
-                .any(|r| r.iter().any(|v| v == &Value::Text("building".into())))
+                .all(|r| r.iter().any(|v| v == &Value::Text("idle".into())))
         );
         db.verify().unwrap();
         Arc::into_inner(db)
@@ -359,19 +347,19 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     restore();
     let db = open(fault.options(Default::default()).storage);
     let db = fault.refuse_cycle(db, || open(fault.options(Default::default()).storage));
+    // The failed table's batch is atomic. Independent tables can already be done.
     parents(&db, &[1, 2, 5000, 10000]);
-    children(&db, true);
-    graph_answers(&db, true);
     db.verify().unwrap();
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!(report.deferred, Some(2));
+    let report = db.finish_background_work().unwrap();
+    assert!(report.deferred_rows.unwrap() >= 1);
     graph_answers(&db, false);
-    parents(&db, &[1, 5000, 10000]);
-    children(&db, false);
-    assert_eq!(report::count(report.expired_rows), 13);
-    assert_eq!(db.run_maintenance_cycle().unwrap().expired_rows, Some(1));
     parents(&db, &[5000, 10000]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().expired_rows, Some(0));
+    children(&db, false);
+    assert_eq!(
+        run(&db, "SELECT count(*) FROM docs").rows(),
+        [[Value::Int64(1998)]]
+    );
+    assert_eq!(db.step_background_work().unwrap().expired_rows, Some(0));
     db.verify().unwrap();
     db.close().unwrap();
 }
@@ -433,7 +421,7 @@ fn a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused() {
         run(sql);
     }
     let open = db.opened().expect("open");
-    let asked = super::events::asked_sink(open, "out").expect("asked");
+    let asked = super::events::asked_sink(&open, "out").expect("asked");
     for sql in [
         "DROP ROUTE a",
         "DROP SINK out",
@@ -442,7 +430,8 @@ fn a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused() {
     ] {
         run(sql);
     }
-    let seek = super::events::seek_declared(open, "out", asked.as_ref(), None);
+    let seek = super::events::seek_declared(&open, "out", asked.as_ref(), None);
+    drop(open);
     assert!(
         matches!(&seek, Err(Error::SinkNotDeclared { sink_name }) if sink_name == "out"),
         "{seek:?}"

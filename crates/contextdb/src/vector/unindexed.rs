@@ -293,15 +293,15 @@ fn apply_moves<S: AsRef<[u8]>>(
                 changes.put_vector(record, entered.encode())?;
                 changes.put_vector_number(VectorNumber::Pending, *pending)?;
                 let mut sealing = quota.lease(super::block::BLOCK_BYTES as u64, "maintenance")?;
-                let (done, ..) = seal::seal_partition(
+                let dimension = table.dimension(column).get();
+                *pending -= seal::seal_partition(
                     changes,
-                    catalog,
+                    (column, dimension),
+                    (tuple, *entered),
                     &mut sealing,
-                    (moved.vector, entered.number),
                     entered.unindexed as usize,
                     *pending,
                 )?;
-                *pending -= done;
                 *entered =
                     directory::partition(&*changes, column, tuple)?.expect("a sealed partition");
                 Ok(())

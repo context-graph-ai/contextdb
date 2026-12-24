@@ -1,5 +1,5 @@
 //! One standalone removal, choosing from its first view and writing bounded parts.
-use crate::commit::{Erasure, Open, Work};
+use crate::commit::{Erasure, OpenStore, Work};
 use crate::memory::Lease;
 use crate::query::{self, Visible};
 use crate::schema::{Catalog, Reference, Table};
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 type Cached<'a> = (Rules<'a>, Option<Result<Visible<'a>>>);
 
 pub(crate) fn stage(
-    open: &Open,
+    open: &OpenStore,
     selections: &[Delete],
     mode: Erasure,
     params: &HashMap<String, Value>,
@@ -200,7 +200,7 @@ pub(crate) fn stage(
 /// omits a column the condition needs. Selected copies must be writable. Only the columns
 /// that visibility, the condition and the references read are loaded. Returns how many keys it took.
 fn rowless(
-    open: &Open,
+    open: &OpenStore,
     changes: &mut ChangeSet,
     given: &Given,
     first: &View,

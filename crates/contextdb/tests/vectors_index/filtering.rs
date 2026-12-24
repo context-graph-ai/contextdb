@@ -181,7 +181,7 @@ fn a_filtered_find_is_answered_by_its_cheaper_route_in_every_mode() {
     let tied = params! { "v" => gathered(1) };
     db.execute("UPDATE docs SET v = $v WHERE id <= 1100", &tied)
         .expect("tie");
-    support::maintenance(&db);
+    support::index_all(&db);
     let tie = |mode| {
         let order = "v <=> $q, tag DESC, id DESC";
         let sql = format!(
@@ -279,7 +279,7 @@ fn a_find_over_unsealed_vectors_reads_no_more_rows_than_after_sealing() {
     support::load_docs(&db, 1..=5000, "a", gathered);
     let (sql, query) = (support::by_mode(None, "", 10), question(6));
     let unsealed = support::answer(&db, &sql, &query);
-    support::maintenance(&db);
+    support::index_all(&db);
     let sealed = support::answer(&db, &sql, &query);
     assert_eq!(unsealed.rows(), sealed.rows(), "sealing changes no answer");
     let (before, after) = (unsealed.rows_examined(), sealed.rows_examined());
@@ -367,7 +367,7 @@ fn grouped_docs(
 ) -> (contextdb::Database, support::Stored) {
     let (_, db) = vecsearch::docs(name, DIMENSION, GROUPED);
     support::load_docs(&db, 1..=2000, "a", vector);
-    support::maintenance(&db);
+    support::index_all(&db);
     let groups = lists(&support::the_partition(&db));
     assert!(
         matches!(groups, Value::Int64(groups) if groups > 1),
@@ -459,7 +459,7 @@ fn rows_tied_at_the_walks_last_distance_all_reach_the_order_by() {
     let (_, db) = vecsearch::docs("tied-at-the-cutoff", DIMENSION, "INDEXING_THRESHOLD 100");
     support::load_docs(&db, 1..=600, "a", |_| gathered(1));
     support::run(&db, "CREATE INDEX docs_tag ON docs (tag)");
-    support::maintenance(&db);
+    support::index_all(&db);
     let query = question(0);
     let sql = |filter: &str, mode: &str| {
         let order = "ORDER BY v <=> $q, tag DESC, id DESC";
@@ -491,7 +491,7 @@ fn an_exact_search_with_ties_at_its_cutoff_stays_within_its_bounds() {
     let (_, db) = vecsearch::docs("tied-exact-bounds", DIMENSION, "INDEXING_THRESHOLD 100");
     support::load_docs(&db, 1..=1, "a", |_| question(0));
     support::load_docs(&db, 2..=1000, "a", |_| gathered(1));
-    support::maintenance(&db);
+    support::index_all(&db);
     let sql =
         |order| format!("SELECT id FROM docs ORDER BY v <=> $q{order} USE VECTOR EXACT LIMIT 1");
     let near = support::answer(&db, &sql(""), &question(0));
@@ -607,7 +607,7 @@ fn with_five_under_b(name: &str) -> (contextdb::Database, support::Stored) {
     let clauses = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000";
     let (_, db) = support::built(name, DIMENSION, clauses, 2000);
     support::load_docs(&db, 2001..=2005, "b", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     let stored = support::stored(&db, support::DOCS);
     (db, stored)
 }

@@ -163,7 +163,7 @@ fn a_refused_sink_clause_is_neither_repeated_nor_saved() {
     let saved = format!("{:?}", support::run(&db, SAVED).rows());
     let sink = ": invalid CREATE SINK clause; after its name a sink may take TYPE callback or \
                 FUNCTION function, then MAX_WAITING_BYTES size, OVERFLOW_POLICY 'drop-oldest' \
-                or 'refuse-writes' (which needs MAX_WAITING_BYTES) and MAX_ATTEMPTS n, each \
+                or 'refuse-writes' (which needs MAX_WAITING_BYTES) and SUSPEND_AFTER_FAILURES n, each \
                 optional";
     // A URL or a quoted function in any CREATE SINK is refused at its place, and never shown.
     // One statement alone stops at the `;` after a first one, a definition reads on.
@@ -283,12 +283,15 @@ fn a_schedule_callback_refuses_ddl() {
     let db = support::open_with(&folder, options).expect("open");
     support::run(
         &db,
-        "CREATE SCHEDULE ddl_job EVERY '10 seconds' TX (make_table)",
+        "CREATE SCHEDULE ddl_job EVERY '10 seconds' EXECUTE CALLBACK make_table",
     );
     now.store(110, SeqCst);
-    let refused = db.run_maintenance_cycle();
+    let refused = db.finish_background_work().unwrap();
     assert!(
-        matches!(refused, Err(Error::MixedSchemaAndRowWrite)),
+        refused
+            .failure
+            .as_ref()
+            .is_some_and(|e| e.contains(&Error::MixedSchemaAndRowWrite.to_string())),
         "schedule callback runs in a row-write transaction and refuses DDL: {refused:?}"
     );
     support::close(db);

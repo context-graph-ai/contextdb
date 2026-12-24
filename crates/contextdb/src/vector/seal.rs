@@ -3,94 +3,77 @@
 use super::binary::{code_len, codes_of};
 use super::block::{self, BLOCK_BYTES, BROKEN, BlockReader, BlockWriter};
 use super::build::Work;
-use super::directory;
+use super::directory::{self, Partition};
 use super::ivf;
 use super::pack;
 use super::slot::slot_len;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
-use crate::types::{Error, Result};
+use crate::types::Result;
 
 /// What a store is told when a pending record is not of a row that has a vector in a
 /// partition of a VECTOR column, which [`super::track_unindexed`] keeps true of every one.
 const UNINDEXED: &str = "a pending record of the vector part is of no row with a vector";
 
-/// Stages the sealing of the first `most` pending vectors, in the order of column number,
-/// partition number and row key.
-///
-/// Returns the vectors moved. No row is read.
-///
-/// The vectors of a partition are added to its last tail block while that block has room and
-/// is not closed, and to new blocks after it, so every block from the first that is not closed
-/// on but the last is full. Each is the slot its pending record holds, copied as it is, and
-/// its pending record is removed. In a partition that has a mean every block that is staged
-/// comes with the record of its binary codes, each taken from the mean. Nothing is staged when
-/// nothing is pending.
-///
-/// Every byte is reserved before it is taken. The blocks, the removals and the partition
-/// records it stages are charged to the change set's lease as they are staged. What it
-/// works with is held by one lease it takes from `quota`, named `maintenance`: the keys
-/// and slots of the pending records it collected, one block being put together (`BLOCK_BYTES`, taken once
-/// and kept for the call), the partition record it is adding to, the partition's mean,
-/// and the record of one block's binary codes until it is staged.
-///
-/// A pending record, a partition record, a block or a count with inconsistent
-/// metadata yields `StoreCorrupted`.
-///
-/// It works a partition at a time. When the memory limit has no room for a further partition,
-/// that partition is left as it was and the call ends with those before it staged. It is
-/// refused only when there is no room for the first partition, and then nothing is staged.
+/// Find a partition whose waiting list has reached the declared limit. The scan does
+/// not need the writer's turn. Recheck it under the turn in seal.
+pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Result<Option<Work>> {
+    let mut due = None;
+    let Some(limit) = read
+        .setting(crate::settings::UnindexedVectorLimit as usize)?
+        .number()
+    else {
+        return Ok(None);
+    };
+    super::build::entries(read, column, None, &mut |tuple, p| {
+        if p.unindexed > 0
+            && u64::from(p.unindexed) >= limit
+            && due.as_ref().is_none_or(|w: &Work| p.number < w.number)
+        {
+            due = Some(Work {
+                vector: column.id,
+                number: p.number,
+                tuple: tuple.clone(),
+            });
+        }
+        Ok(true)
+    })?;
+    Ok(due)
+}
 pub(crate) fn seal(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     quota: &Quota,
-    most: usize,
+    work: &Work,
 ) -> Result<u64> {
-    sealing(changes, catalog, quota, most, false).map(|(done, _)| done)
-}
-
-/// [`seal`], with `alone` of the first partition only; also gives that partition's column and
-/// key tuple.
-pub(crate) fn sealing(
-    changes: &mut ChangeSet,
-    catalog: &Catalog,
-    quota: &Quota,
-    most: usize,
-    alone: bool,
-) -> Result<(u64, Option<Work>)> {
-    let (mut done, mut first) = (0, None);
-    let mut remaining = changes.vector_number(VectorNumber::Pending)?;
-    if remaining == 0 {
-        return Ok((done, first));
-    }
-    // One block is put together at a time, so its bytes are taken once.
-    let mut held = quota.lease(BLOCK_BYTES as u64, "maintenance")?;
-    let mut next = Some((VectorId(0), 0));
-    while let Some(from) = next
-        && (done as usize) < most
+    let Some((table, column)) = catalog.vector(work.vector) else {
+        return Ok(0);
+    };
+    let Some(p) = directory::partition(&*changes, column, &work.tuple)? else {
+        return Ok(0);
+    };
+    let limit = changes
+        .setting(crate::settings::UnindexedVectorLimit as usize)?
+        .number();
+    if p.number != work.number
+        || p.unindexed == 0
+        || limit.is_none_or(|n| u64::from(p.unindexed) < n)
     {
-        let mark = changes.mark();
-        let room = most - done as usize;
-        match seal_partition(changes, catalog, &mut held, from, room, remaining) {
-            Ok((sealed, following, sealed_at)) => {
-                done += sealed;
-                remaining -= sealed;
-                next = following.filter(|_| !alone);
-                first = first.or(sealed_at);
-            }
-            Err(refused) => {
-                changes.rewind(mark);
-                let no_room = matches!(refused, Error::MemoryLimitExceeded { .. });
-                if done == 0 || !no_room {
-                    return Err(refused);
-                }
-                break;
-            }
-        }
-        held.shrink(held.bytes() - BLOCK_BYTES as u64);
+        return Ok(0);
     }
-    Ok((done, first))
+    let mut held = quota.lease(BLOCK_BYTES as u64, "maintenance")?;
+    let pending = changes.vector_number(VectorNumber::Pending)?;
+    let most = (p.unindexed as usize).min(4096);
+    let dimension = table.dimension(column).get();
+    seal_partition(
+        changes,
+        (column, dimension),
+        (&work.tuple, p),
+        &mut held,
+        most,
+        pending,
+    )
 }
 
 /// Bytes one pending vector will occupy in a block, beside its four-byte count.
@@ -98,47 +81,28 @@ pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
     (super::slot::slot_len(dimension) + 4 + key.as_bytes().len()) as u64
 }
 
-/// A column and partition number on the pending list.
-type PartitionAt = (VectorId, u32);
-
-/// Stages the sealing of one partition: the first that has a pending record at `from`, a
-/// column and a partition number, or after it. Seals at most `most` of its vectors, of the
-/// `remaining` that are pending over every column. Answers how many it sealed and the next
-/// column and partition number with a pending record, `None` when it met none, and the column
-/// and key tuple of the partition it sealed.
+/// Stages the sealing of at most `most` of the waiting vectors of `column`'s `partition`, which
+/// is filed under `tuple`, of the `remaining` that wait over every column. Answers how many.
 pub(super) fn seal_partition(
     changes: &mut ChangeSet,
-    catalog: &Catalog,
+    (column, dimension): (&VectorColumn, usize),
+    (tuple, mut partition): (&Key, Partition),
     held: &mut Lease,
-    from: PartitionAt,
     most: usize,
     remaining: u64,
-) -> Result<(u64, Option<PartitionAt>, Option<Work>)> {
+) -> Result<u64> {
+    let (vector, number) = (column.id, partition.number);
     let first = Key::from_values(&[], &[])?;
-    let mut found: Option<(&VectorColumn, u32, usize)> = None;
-    let mut following = None;
     let (mut keys, mut slots): (Vec<Key>, Vec<u8>) = (Vec::new(), Vec::new());
     changes.vectors(
-        VectorRecord::Pending(from.0, from.1, &first),
+        VectorRecord::Pending(vector, number, &first),
         &mut |record, slot| {
-            let VectorRecord::Pending(vector, number, key) = record else {
+            let VectorRecord::Pending(id, part, key) = record else {
                 return Ok(false);
             };
-            let dimension = match found {
-                Some((column, part, _)) if (column.id, part) != (vector, number) => {
-                    following = Some((vector, number));
-                    return Ok(false);
-                }
-                Some((_, _, dimension)) => dimension,
-                None => {
-                    let (table, column) = catalog
-                        .vector(vector)
-                        .ok_or_else(|| changes.damaged(UNINDEXED))?;
-                    let dimension = table.dimension(column).get();
-                    found = Some((column, number, dimension));
-                    dimension
-                }
-            };
+            if (id, part) != (vector, number) {
+                return Ok(false);
+            }
             if !super::slot::valid_slot(slot, dimension) {
                 return Err(changes.damaged(UNINDEXED));
             }
@@ -149,22 +113,10 @@ pub(super) fn seal_partition(
             Ok(keys.len() < most)
         },
     )?;
-    let Some((column, number, dimension)) = found else {
-        return Ok((0, None, None));
-    };
-    let vector = column.id;
+    if keys.is_empty() {
+        return Ok(0);
+    }
     let len = slot_len(dimension);
-    // The partition is the one its record numbers so.
-    let mut named = None;
-    super::build::entries(&*changes, column, None, &mut |tuple, partition| {
-        let found = partition.number == number;
-        if found {
-            named = Some((tuple.clone(), partition));
-        }
-        Ok(!found)
-    })?;
-    let (tuple, mut partition) = named.ok_or_else(|| changes.damaged(UNINDEXED))?;
-    held.grow(tuple.as_bytes().len() as u64 + 64)?;
 
     // The mean is read once, and held until the partition is done.
     let mean = partition
@@ -229,19 +181,11 @@ pub(super) fn seal_partition(
         .unindexed
         .checked_sub(keys.len() as u32)
         .ok_or_else(|| changes.damaged(directory::SHORT))?;
-    changes.put_vector(VectorRecord::Partition(vector, &tuple), partition.encode())?;
+    changes.put_vector(VectorRecord::Partition(vector, tuple), partition.encode())?;
     let left = remaining.checked_sub(sealed);
     let left = left.ok_or_else(|| changes.damaged(directory::SHORT))?;
     changes.put_vector_number(VectorNumber::Pending, left)?;
-    Ok((
-        sealed,
-        following,
-        Some(Work {
-            vector,
-            number,
-            tuple,
-        }),
-    ))
+    Ok(sealed)
 }
 
 /// Stages again the binary codes of a block of `under` from `mean`, or, with none, removes them.

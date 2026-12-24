@@ -79,9 +79,12 @@
 //!    its running statements and every answer it handed out are gone, everything the session took
 //!    has been given back.
 
+mod limit;
+pub(crate) use limit::{Notice, OuterLocks, Place};
+
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
 use crate::types::{Ceiling, Error, GIB, MIB, MemoryLimit, Result};
@@ -298,6 +301,8 @@ struct Counts {
     parent: Option<Quota>,
     /// The opening cushion as standing memory draws on it, before it asks for fresh room.
     standing: OnceLock<Quota>,
+    notice: OnceLock<Arc<Notice>>,
+    waiting: AtomicBool,
 }
 
 impl Quota {
@@ -320,6 +325,8 @@ impl Quota {
                 outside: AtomicU64::new(0),
                 parent,
                 standing: OnceLock::new(),
+                notice: OnceLock::new(),
+                waiting: false.into(),
             }),
         }
     }
@@ -418,22 +425,37 @@ impl Quota {
         counts.limit.load(SeqCst).min(counts.pending.load(SeqCst))
     }
 
+    fn available_limit(&self, limit: u64) -> u64 {
+        self.counts
+            .notice
+            .get()
+            .map_or(limit, |notice| notice.available_limit(limit))
+    }
+
     /// Counts `bytes` as spoken for, or refuses and counts nothing.
     ///
     /// With no ceiling the only request refused is one that would carry the count past what a
     /// `u64` holds, which no machine has.
     fn take(&self, bytes: u64, operation: &'static str) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let counts = &*self.counts;
         let mut used = counts.used.load(SeqCst);
         loop {
             let limit = self.held_under();
-            let available = limit.saturating_sub(used);
-            if bytes > available {
-                return Err(refused(operation, bytes, available, limit));
+            let next = used.saturating_add(bytes);
+            // The share reserved for statements is at most one MiB.
+            if limit.saturating_sub(next) < MIB {
+                let allowed = self.available_limit(limit);
+                let available = allowed.saturating_sub(used);
+                if bytes > available {
+                    return Err(refused(operation, bytes, available, allowed));
+                }
             }
             match counts
                 .used
-                .compare_exchange_weak(used, used + bytes, SeqCst, SeqCst)
+                .compare_exchange_weak(used, next, SeqCst, SeqCst)
             {
                 Ok(_) if self.held_under() == limit => {
                     if let Some(parent) = &counts.parent
@@ -442,7 +464,7 @@ impl Quota {
                         counts.used.fetch_sub(bytes, SeqCst);
                         return Err(refused);
                     }
-                    counts.peak.fetch_max(used + bytes, SeqCst);
+                    counts.peak.fetch_max(next, SeqCst);
                     return Ok(());
                 }
                 // The limit changed between the look and the count: uncount, and ask again.
@@ -453,7 +475,15 @@ impl Quota {
     }
 
     fn give_back(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         self.counts.used.fetch_sub(bytes, SeqCst);
+        if self.counts.waiting.load(SeqCst)
+            && let Some(notice) = self.counts.notice.get()
+        {
+            notice.changed();
+        }
         if let Some(parent) = &self.counts.parent {
             parent.give_back(bytes);
         }
@@ -543,8 +573,10 @@ impl Lease {
     /// The bytes this lease's quota, and every quota above it, could still give.
     pub(crate) fn free(&self) -> u64 {
         let quotas = std::iter::successors(Some(&self.quota), |q| q.counts.parent.as_ref());
-        let left = |c: &Counts| c.limit.load(SeqCst).saturating_sub(c.used.load(SeqCst));
-        quotas.map(|q| left(&q.counts)).min().unwrap_or(u64::MAX)
+        quotas
+            .map(|q| q.available_limit(q.held_under()).saturating_sub(q.used()))
+            .min()
+            .unwrap_or(u64::MAX)
     }
 }
 

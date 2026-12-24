@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub(crate) use crate::commit::Core;
-use crate::commit::Open;
+use crate::commit::OpenStore;
 use crate::query::{Statements, admin};
 use crate::sql::plan::KeptPlans;
 use crate::system::locked;
@@ -289,7 +289,7 @@ impl ReadSession {
         })
     }
     pub(crate) fn live(
-        open: &Arc<Open>,
+        open: &Arc<OpenStore>,
         path: &Path,
         options: ReadSessionOptions,
         reader: query::Reader,

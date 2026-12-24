@@ -432,7 +432,7 @@ fn a_text_longer_than_one_mebibyte_and_a_vector_are_stored_as_they_are() {
     // The pass runs until it reports its end of work; the file never grows on the way.
     for step in 0.. {
         assert!(step < 1000, "no end of work in 1,000 cycles");
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.finish_background_work().unwrap();
         let length = data_file(&folder);
         assert!(
             length <= previous,
@@ -449,7 +449,7 @@ fn a_text_longer_than_one_mebibyte_and_a_vector_are_stored_as_they_are() {
     let idle = (previous, position);
     for _ in 0..3 {
         let began = calls.load(SeqCst);
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.finish_background_work().unwrap();
         assert_eq!(report.compacted_pages, Some(0));
         assert_eq!(report.reclaimed_bytes, Some(0));
         assert_eq!(
@@ -719,7 +719,7 @@ fn a_commit_with_no_room_to_compress_is_written_plain() {
     insert_note(&tx, 1, &body);
     tx.commit().expect("commit under no limit");
     for _ in 0..3 {
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
     }
     support::close(db);
     let length = data_file(&folder);

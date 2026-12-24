@@ -296,6 +296,23 @@ impl Table {
         &self.shapes[index].0
     }
 
+    /// Expiry of a stamped row without an explicit expiry timestamp.
+    pub(crate) fn expires(&self, stamp: u32) -> i64 {
+        use crate::types::RetainUnit::*;
+        let retain = self.meta.retain.as_ref().unwrap();
+        let scale = match retain.unit {
+            Seconds => 1,
+            Minutes => 60,
+            Hours => 3600,
+            Days => 86400,
+        };
+        let start = stamp.max(self.rules.retain_since.unwrap_or_default());
+        u64::from(start)
+            .saturating_add(retain.count.saturating_mul(scale))
+            .saturating_mul(1000)
+            .min(i64::MAX as u64) as i64
+    }
+
     pub(crate) fn retention_entry(&self, row: &Row) -> Option<Entry> {
         let shape = &self.shapes.get(self.meta.indexes.len())?.0;
         let null = |at| *self.cell(row, at) == Cell::Here(Value::Null);
@@ -402,7 +419,56 @@ pub(crate) fn field_key(field: &serde_json::Value) -> Option<Value> {
 }
 
 const TABLE_NODE: u64 = memory::node::<(String, Arc<Owned<Table>>)>();
-const SCHEDULE_NODE: u64 = memory::node::<(String, u64)>();
+const SCHEDULE_NODE: u64 = memory::node::<(String, NextDue)>();
+
+/// One schedule's saved place, independent of the declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct NextDue {
+    pub(crate) at_ms: u64,
+    pub(crate) failures_in_a_row: u32,
+    pub(crate) suspended: bool,
+    pub(crate) last_failure: Option<&'static str>,
+}
+const WORDS: [Option<&str>; 4] = [
+    None,
+    Some("code failed"),
+    Some("code panicked"),
+    Some("runs missed"),
+];
+impl NextDue {
+    pub(crate) fn after(self, schedule: &crate::types::ScheduleDecl, ticks: u64) -> Result<Self> {
+        let at_ms = schedule
+            .every_ms
+            .checked_mul(ticks)
+            .and_then(|n| self.at_ms.checked_add(n))
+            .ok_or_else(|| {
+                Error::PlanError(format!(
+                    "schedule '{}' has no representable next due time",
+                    schedule.name
+                ))
+            })?;
+        Ok(Self { at_ms, ..self })
+    }
+    fn record(self) -> [u8; 13] {
+        let mut bytes = [0; 13];
+        bytes[..8].copy_from_slice(&self.at_ms.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.failures_in_a_row.to_le_bytes());
+        bytes[12] = WORDS
+            .iter()
+            .position(|word| *word == self.last_failure)
+            .unwrap() as u8
+            | (u8::from(self.suspended) << 7);
+        bytes
+    }
+    fn read(bytes: &[u8; 13]) -> Option<Self> {
+        Some(Self {
+            at_ms: u64::from_le_bytes(bytes[..8].try_into().ok()?),
+            failures_in_a_row: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            suspended: bytes[12] & 128 != 0,
+            last_failure: *WORDS.get(usize::from(bytes[12] & 127))?,
+        })
+    }
+}
 /// A declaration kept under a name, with what it is charged.
 pub(crate) type Named = (NamedDeclaration, u64);
 
@@ -425,7 +491,7 @@ pub(crate) struct Catalog {
     pub(crate) named: BTreeMap<(Kind, String), Arc<Owned<Named>>>,
     /// Each function of `named`, planned, by name.
     functions: BTreeMap<String, Arc<Owned<Function>>>,
-    pub(crate) schedules: BTreeMap<String, u64>,
+    pub(crate) schedules: BTreeMap<String, NextDue>,
     tables: BTreeMap<String, Arc<Owned<Table>>>,
     ids: BTreeMap<TableId, Arc<Owned<On>>>,
     vectors: BTreeMap<VectorId, TableId>,
@@ -451,10 +517,10 @@ impl Catalog {
     pub(crate) fn advance_schedule(
         &mut self,
         name: &str,
-        due: u64,
+        due: NextDue,
         changes: &mut ChangeSet,
     ) -> Result<()> {
-        changes.put_schedule(name, Some(due))?;
+        changes.put_schedule(name, Some(due.record()))?;
         if let Some(current) = self.schedules.get_mut(name) {
             *current = due;
             return Ok(());
@@ -567,6 +633,8 @@ impl Catalog {
                 let Record::Schedule(name, due) = view.runtime_record(key, value)? else {
                     unreachable!()
                 };
+                let due =
+                    NextDue::read(due).ok_or_else(|| view.damaged("an invalid schedule cursor"))?;
                 catalog.schedules.insert(name.to_owned(), due);
                 Ok(true)
             },

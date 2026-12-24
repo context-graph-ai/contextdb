@@ -93,10 +93,11 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         assert_eq!(answer[0].key, Value::Int64(2001), "{state}");
     };
 
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     let first = support::watermark(&db);
     every_mode_answers(&db, &query, "before any cycle");
     assert_eq!(support::watermark(&db), first);
-    for number in 1..=18_u64 {
+    for number in 1..=19_u64 {
         if number == 6 {
             // A write between two cycles commits and is found.
             support::insert_doc(&db, 2001, "a", Some(late.clone())).expect("a write in a build");
@@ -109,7 +110,7 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         .unwrap();
         second.store(100 + number, Ordering::SeqCst);
         let before = support::watermark(&db).get();
-        let cycle = db.run_maintenance_cycle().unwrap();
+        let cycle = db.step_background_work().unwrap();
         assert_eq!(
             cycle.expired_rows,
             Some(1),
@@ -120,18 +121,18 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         let report = cycle.vector;
         let commits = support::watermark(&db).get() - before - 1;
         // The vectors the cycle reports done and left, the partitions left, and its commits:
-        // a cycle advances builds before it seals, so the first seals, the second begins, ten
+        // the first seals, the second discovers the build, the third begins, ten
         // find centroids, one gives every slot its group, one packs, two measure, one switches,
-        // and the eighteenth has nothing to do. The sixth also seals the row written before it.
+        // and the nineteenth has nothing to do. The late row sealed in its own commit.
         // Physical compaction can advance on any cycle; it never adds a logical commit to the
         // build and expiry counts below.
         let wanted = match number {
             1 => (2000, 2000, 1, 1),
-            6 => (1, 2000, 1, 2),
-            14 => (2000, 0, 1, 1),
-            15 | 16 => (0, 0, 1, 1),
-            17 => (0, 0, 0, 1),
-            18 => (0, 0, 0, 0),
+            2 => (0, 2000, 1, 0),
+            15 => (2000, 0, 1, 1),
+            16 | 17 => (0, 0, 1, 1),
+            18 => (0, 0, 0, 1),
+            19 => (0, 0, 0, 0),
             _ => (0, 2000, 1, 1),
         };
         assert_eq!(
@@ -146,11 +147,11 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         );
         let partition = support::the_partition(&db);
         let probes = support::field(&partition, "probes").clone();
-        if number < 17 {
-            let state = if number == 1 { "pending" } else { "building" };
+        if number < 18 {
+            let state = if number <= 2 { "pending" } else { "building" };
             assert_eq!(state_of(&partition).0, state, "after cycle {number}");
             assert_eq!((lists_of(&partition), probes), (None, Value::Null));
-            let packed = if number < 14 { 0 } else { 2000 };
+            let packed = if number < 15 { 0 } else { 2000 };
             assert_eq!(progress(&partition), [2000, packed, 2000 - packed]);
             // Until the switch every mode returns what EXACT returns.
             every_mode_answers(&db, &query, &format!("after cycle {number}"));
@@ -194,6 +195,7 @@ fn sealing_after_a_ivf_keeps_a_code_of_every_slot() {
     let (_, db) = support::built("sealing-after-ivf", GROUPED, AT_1000, 2000);
     let before = index_bytes(&db);
     support::load_docs(&db, 2001..=2300, "a", gathered);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 300);
     // 300 binary codes, and the count of the one tail block they are in.
     assert_eq!(index_bytes(&db) - before, 300 * 4 + 4);
@@ -215,18 +217,22 @@ fn vectors_sealed_while_a_first_build_starts_are_found_after_the_switch() {
     // A cycle advances builds before it seals: the first seals, and the second begins the
     // partition's first build. Of the 3,500 rows written then, their commit seals a whole
     // block, and the third cycle seals the start of the next.
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 2000);
     assert_eq!(state(&db).0, "pending");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
+    support::cycle(&db);
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 0);
     assert_eq!(state(&db).0, "building");
     support::load_docs(&db, 2001..=5500, "a", wide);
     let left = support::whole(&support::the_partition(&db), "pending_tuples");
     assert!(0 < left && left < 3500, "the commit sealed a block");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(
         count(support::cycle(&db).maintenance_vectors_done),
         left as u64
     );
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!((state(&db).0, lists(&db)), ("idle".to_owned(), Some(45)));
 
     // Every search under INDEXED answers, and a row sealed in those cycles is the first row
@@ -241,7 +247,9 @@ fn vectors_sealed_while_a_first_build_starts_are_found_after_the_switch() {
 #[test]
 fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
     let (_, small) = support::built("one-group-late-tail", GROUPED, "INDEXING_THRESHOLD 20", 20);
+    support::run(&small, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::run(&small, "DELETE FROM docs WHERE id <= 10");
+    support::cycle(&small);
     support::cycle(&small);
     support::load_docs(&small, 21..=21, "a", gathered);
     support::cycle(&small);
@@ -257,7 +265,7 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
     let clauses = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000";
     let (_, db) = support::built("ivf-no-stale", GROUPED, clauses, 1000);
     support::load_docs(&db, 1001..=2000, "b", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     // 150 rows of a get another vector and 150 rows of b are deleted: each leaves a slot.
     let tx = db.transaction().expect("begin");
     for id in 1..=150_i64 {
@@ -276,6 +284,7 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
             .collect()
     };
     assert_eq!(stale(&db), [150, 150]);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
 
     for ran in 1..=100 {
         let report = support::cycle(&db);
@@ -329,15 +338,20 @@ fn a_build_packs_each_slot_live_at_its_source_once_whatever_departs_after() {
         let state = |db: &Database| state(db).0;
         before.then(|| move_to(1));
         if early {
-            support::cycle(&db);
+            support::seal_all(&db);
             assert_eq!(state(&db), "idle", "case {n}");
         }
         [2, 3].into_iter().for_each(move_to);
-        support::cycle(&db); // begins the build, then seals what is pending
+        support::cycle(&db); // discover the build
+        support::cycle(&db); // start from the sealed slots
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+        support::cycle(&db);
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
         assert_eq!(state(&db), "building", "case {n}");
         let mut packed = 0;
         if !before {
             move_to(1);
+            support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
             packed += count(support::cycle(&db).maintenance_vectors_done);
         }
         support::run(&db, "DELETE FROM docs WHERE id = 1");
@@ -374,20 +388,22 @@ fn a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share()
         let clauses = format!("INDEXING_THRESHOLD 50{clause}");
         let (_, db) = support::built(name, GROUPED, &clauses, 100);
         support::load_docs(&db, 101..=99 + share, "a", gathered);
-        support::maintenance(&db);
+        support::index_all(&db);
         assert_eq!(state(&db), named("idle", "none"), "{name}: one below");
         assert_eq!(lists(&db), Some(10), "{name}: one below");
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
         support::load_docs(&db, 100 + share..=100 + share, "a", gathered);
         let was = (support::watermark(&db), state(&db));
         support::answer(&db, &support::by_mode(None, "INDEXED", 3), &gathered(1));
         let now = (support::watermark(&db), state(&db));
         assert_eq!(now, was, "{name}: a search starts no regrouping");
         support::cycle(&db);
+        support::cycle(&db);
         assert_eq!(state(&db), named("building", "changes"), "{name}");
-        assert_eq!(support::maintenance(&db).0, 5, "{name}: no training rounds");
+        assert_eq!(support::index_all(&db).0, 5, "{name}: no training rounds");
         assert_eq!(lists(&db), Some(10), "{name}: kept groups");
         support::load_docs(&db, 101 + share..=225, "a", gathered);
-        assert!(support::maintenance(&db).0 > 10, "{name}: trained anew");
+        assert!(support::index_all(&db).0 > 10, "{name}: trained anew");
         assert_eq!(lists(&db), Some(15), "{name}: a doubling");
         assert_eq!(
             state(&db),
@@ -404,34 +420,37 @@ fn a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share()
         let (_, db) = support::built(reason, GROUPED, &clauses, 100);
         support::run(&db, "DELETE FROM docs WHERE id <= 10");
         support::cycle(&db);
+        support::cycle(&db);
         assert_eq!(state(&db), named("building", reason), "{shares}");
     }
 
     // Slots rows have left: 10 in 100.
     let (_, db) = support::built("regroup-tombstones", GROUPED, "INDEXING_THRESHOLD 50", 100);
     support::run(&db, "DELETE FROM docs WHERE id < 10");
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(state(&db), named("idle", "none"), "9 slots left behind");
     support::run(&db, "DELETE FROM docs WHERE id = 10");
     support::cycle(&db);
+    support::cycle(&db);
     assert_eq!(state(&db), named("building", "tombstones"));
-    support::maintenance(&db);
+    support::index_all(&db);
     for round in 0..2 {
         db.execute(
             "UPDATE docs SET v = $v",
             &params! { "v" => gathered(70000 + round) },
         )
         .expect("turn over the vectors");
-        support::maintenance(&db);
+        support::index_all(&db);
     }
     assert_eq!(lists(&db), Some(13), "turnover finds centroids anew");
 
     let (_, db) = support::built("regroup-mixed", GROUPED, "INDEXING_THRESHOLD 50", 100);
     support::load_docs(&db, 101..=115, "a", gathered);
     support::run(&db, "DELETE FROM docs WHERE id <= 4");
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(state(&db), named("idle", "none"), "19 changes");
     support::run(&db, "DELETE FROM docs WHERE id = 5");
+    support::cycle(&db);
     support::cycle(&db);
     assert_eq!(state(&db), named("building", "changes"), "20 changes");
     // Under COMPACTION NONE the first IVF stays, whatever changes.
@@ -439,7 +458,7 @@ fn a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share()
     let (_, db) = support::built("regroup-none", GROUPED, clauses, 100);
     support::load_docs(&db, 101..=150, "a", gathered);
     support::run(&db, "DELETE FROM docs WHERE id <= 25");
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(state(&db), named("idle", "none"));
     assert_eq!(lists(&db), Some(10));
     let partition = support::the_partition(&db);
@@ -451,7 +470,7 @@ fn a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share()
         &db,
         "ALTER TABLE docs ALTER COLUMN v SET COMPACTION DEFAULT",
     );
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(state(&db), named("idle", "none"));
     assert_eq!(tombstones(&db), 0);
 }
@@ -461,16 +480,19 @@ fn a_cycle_under_a_tight_limit_records_the_stall_and_the_old_ivf_serves() {
     // A round over 22 centroids of 512 numbers takes 135,168 bytes for its sums and centroids;
     // the limit leaves 98,304 over what an open sets aside.
     const WIDE: usize = 512;
-    let limit: usize = support::opening::open_floor() + support::limit_commit_bytes() + (96 << 10);
+    let extra = support::limit_commit_bytes() + (96 << 10);
+    let limit = support::opening::open_floor() + extra + extra / 15;
     let (folder, db) = support::built("stalled-build", WIDE, "INDEXING_THRESHOLD 200", 400);
     support::load_docs(&db, 401..=480, "a", |n| support::gathered(n, WIDE));
     // This cycle seals the 80 and begins the regrouping they make due.
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 80);
     let stored = support::stored(&db, support::DOCS);
     support::close(db);
     let db = support::open_limited(&folder, limit);
     support::cycle(&db);
-    let report = match db.run_maintenance_cycle() {
+    support::cycle(&db);
+    let report = match db.finish_background_work() {
         Ok(report) => report.vector,
         Err(error) => panic!("a cycle whose step does not fit was refused: {error:?}"),
     };
@@ -508,7 +530,7 @@ fn a_cycle_under_a_tight_limit_records_the_stall_and_the_old_ivf_serves() {
     support::assert_sound(&result, &stored, |_| true, &query, 10, "while stalled");
     // A host's loop of cycles ends at its first cycle when all that is left is stalled.
     assert_eq!(
-        support::maintenance(&db).0,
+        support::index_all(&db).0,
         1,
         "cycles run while all left is stalled"
     );
@@ -516,7 +538,7 @@ fn a_cycle_under_a_tight_limit_records_the_stall_and_the_old_ivf_serves() {
     // The open's limit is the session's ceiling, so room is made by opening with more.
     support::close(db);
     let db = support::open_limited(&folder, 64 << 20);
-    support::maintenance(&db);
+    support::index_all(&db);
     let partition = support::the_partition(&db);
     assert_eq!(state_of(&partition), ("idle".to_owned(), "none".to_owned()));
     assert_eq!(lists_of(&partition), Some(20), "kept centroids");

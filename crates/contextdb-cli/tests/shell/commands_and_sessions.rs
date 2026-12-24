@@ -272,44 +272,29 @@ fn compact_runs_to_the_end_and_stops_for_a_reader() {
     // Half of 2,000 large rows deleted from the low end: once leaves a delete empties join, the
     // pass still has pages to move past its first step, where the next compact meets the reader.
     let sql = (1..=2000).map(row).collect::<String>();
-    let free = format!("{CREATE_NOTES}BEGIN;\n{sql}COMMIT;\nDELETE FROM notes WHERE id < 1001;\n");
-    run_write(&dir, &store, free);
-    let cycle = |input: &str| {
-        let run = shell(&dir, &[arg(&store), "--write", "--json"], input);
-        documents(&run.stdout).pop().unwrap()["maintenance_cycle"].clone()
+    let create = CREATE_NOTES.replace(");", ") HISTORY CURRENT ONLY SYNC OFF;");
+    let free = format!("{create}BEGIN;\n{sql}COMMIT;\nDELETE FROM notes WHERE id < 1001;\n");
+    run_write(&dir, &store, free).ok();
+    let vacuum = |input: &str| {
+        let run = shell(&dir, &[arg(&store), "--write", "--json"], input).ok();
+        documents(&run.stdout).pop().unwrap()["result"]["rows"][0].clone()
     };
-    let one = cycle(".maintenance compact 1\n");
-    let stepped = one["compacted_pages"].as_u64() <= Some(256) && one["work_remaining"] == true;
-    assert!(stepped, "compact report {one}");
-    let held = cycle("DECLARE c CURSOR FOR SELECT id FROM notes;\n.maintenance compact\n");
-    assert_eq!(
-        held["compaction_waiting_on"], "Readers",
-        "an open cursor keeps its view: stop"
-    );
-    assert_eq!(
-        held["work_remaining"], true,
-        "a stop for a reader leaves work owed"
-    );
-    // With the reader gone the next compact moves the pages that were left and reaches the end;
-    // how many depends on where pages were placed. No disk limit is set, so nothing was refused.
-    let rest = cycle(".maintenance compact\n");
-    assert!(
-        rest["compacted_pages"].as_u64() >= Some(1) && rest["work_remaining"] == false,
-        "the pages left move, then the pass ends: {rest}"
-    );
-    assert_ne!(
-        rest["compaction_disk_refused"], true,
-        "no room was refused: {rest}"
-    );
-    // A later compact has nothing left, and a session that moves nothing, or does nothing,
-    // leaves the file as it was.
     let length = || std::fs::metadata(store.join("data")).unwrap().len();
-    let ended = length();
-    let all = cycle(".maintenance compact\n");
-    assert!(
-        all["compacted_pages"].as_u64() == Some(0) && all["work_remaining"] == false,
-        "compact report {all}"
+    let held = vacuum("DECLARE c CURSOR FOR SELECT id FROM notes;\nVACUUM;\n");
+    assert_eq!(
+        held["waits_for"], "readers",
+        "an open cursor keeps its view: {held}"
     );
+    let before = length();
+    let rest = vacuum("VACUUM;\n");
+    let ended = length();
+    assert_eq!(rest["waits_for"], Json::Null);
+    assert!(ended < before, "{rest}");
+    let given = rest["given_back_bytes"].as_u64().unwrap();
+    assert!(given > 0 && given <= before - ended, "{rest}");
+    let all = vacuum("VACUUM;\n");
+    assert_eq!(all["given_back_bytes"], json!(0));
+    assert_eq!(all["waits_for"], Json::Null);
     assert_eq!(
         length(),
         ended,
@@ -616,7 +601,7 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
     let (dir, store) = folder_with_store("which-session");
     let rows: Vec<String> = (1000..=1500).map(|n| format!("({n}, 'n')")).collect();
     let input = format!(
-        "{CREATE_NOTES}SET MEMORY_LIMIT 64M;\nSHOW MEMORY_LIMIT;\n\
+        "{CREATE_NOTES}SET MEMORY_LIMIT 64M;\nVACUUM;\nSHOW MEMORY_LIMIT;\n\
          WITH n AS (SELECT id FROM notes) SELECT id FROM n;\nSHOW MEMORY_LIMIT;\n\
          INSERT INTO notes (id, body) VALUES (1, '{}');\n\
          INSERT INTO notes (id, body) VALUES {};\n\
@@ -631,7 +616,7 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
         .filter_map(|document| Some(document.get("result")?["rows"].clone()))
         .collect();
     assert_eq!(
-        results[0][0]["limit"],
+        results[1][0]["limit"],
         json!(64 << 20),
         "SHOW reads what SET set"
     );
@@ -643,8 +628,8 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
             .expect("SHOW gives used bytes")
     };
     assert_eq!(
-        used(2),
-        used(0) + line,
+        used(3),
+        used(1) + line,
         "a WITH leaves only its statement line charged to the writer"
     );
     // The WITH is the read session's: under a one-row read limit its two rows are refused,
@@ -668,7 +653,7 @@ fn a_writing_shell_sends_each_statement_to_the_session_that_answers_it() {
         run.stderr
     );
     assert_eq!(
-        results[3].as_array().map(Vec::len),
+        results[4].as_array().map(Vec::len),
         Some(501),
         "all 501 rows print"
     );

@@ -39,10 +39,10 @@ mod train;
 mod unindexed;
 
 pub(crate) use build::{
-    Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
+    Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
-pub(crate) use seal::{seal, sealing};
+pub(crate) use seal::{seal, waiting_partition};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
 pub(crate) use slot::{Reduced, distance};
 pub(crate) use tally::Tally;

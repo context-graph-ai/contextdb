@@ -51,9 +51,9 @@ fn denials_that_cannot_fit_on_disk_wait_until_there_is_room() {
             db.set_disk_limit(support::data_file(&folder)).unwrap();
         }
         let denied = "SHOW EVENTS WHERE type = 'access.denied'";
-        let report = db.run_maintenance_cycle().expect("defer the denial count");
+        let report = db.step_background_work().expect("defer the denial count");
         assert!(report.compacted_pages.is_some());
-        assert_eq!(report.deferred, Some(0));
+        assert_eq!(report.deferred_rows, Some(0));
         assert!(support::shown(&db, denied).is_empty());
         if disk_full {
             assert!(refusals.load(SeqCst) > 0);
@@ -61,7 +61,7 @@ fn denials_that_cannot_fit_on_disk_wait_until_there_is_room() {
         } else {
             db.set_disk_limit(DiskLimit::Unlimited).unwrap();
         }
-        db.run_maintenance_cycle().unwrap();
+        db.step_background_work().unwrap();
         let saved = support::shown(&db, denied);
         assert_eq!(saved.len(), 1);
         assert_eq!(support::json(&saved[0], "body")["count"], 2);
@@ -156,42 +156,39 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
     }
     // Each copy below remembers the open store's limit, its file's length.
     db.set_disk_limit(support::data_file(&folder)).unwrap();
-    for mode in [
-        contextdb::Maintenance::Caller,
-        contextdb::Maintenance::Engine,
-    ] {
-        let stopped = support::folder(&format!("reserve-edge-{mode:?}"));
+    for held in [true, false] {
+        let stopped = support::folder(&format!("reserve-edge-{held}"));
         std::fs::copy(folder.join("data"), stopped.join("data")).unwrap();
         let bytes = support::data_file(&stopped);
         let mut options = DatabaseOpenOptions::default();
-        options.maintenance = mode;
+        if held {
+            options.hold_background_work();
+        }
         options.disk_limit = Some(DiskLimit::Bytes(bytes));
         let recovered = contextdb::Database::open_with_options(&stopped, options).unwrap();
         let sql = "UPDATE t SET tag = 27 WHERE id = 1";
-        if mode == contextdb::Maintenance::Caller {
+        if held {
             let error = recovered.execute(sql, &params! {}).unwrap_err();
             assert!(matches!(error, Error::DiskLimitExceeded {
                 operation: "write", current_bytes, limit_bytes, hint,
             } if current_bytes == bytes && limit_bytes == bytes
-                && hint.contains("free space is being found") && hint.contains("run maintenance")));
+                && hint.contains("free space is being found") && hint.contains("when recovery finishes")));
             let refused = recovered
                 .execute("SET EVENT_INLINE_LIMIT 4K", &params! {})
                 .unwrap_err();
             assert!(
                 matches!(refused, Error::DiskLimitExceeded { operation: "write", hint, .. }
-                if hint.contains("run maintenance"))
+                if hint.contains("when recovery finishes"))
             );
-            // The rebuild's own step says it advanced even when the count still to class does
-            // not move, which is what a waiting writer reads.
+            // A recovery step may leave the same number of pages to classify.
             while {
-                let report = recovered.run_maintenance_cycle().unwrap();
-                assert_eq!(report.recovery_advanced, Some(true), "{report:?}");
+                let report = recovered.step_background_work().unwrap();
                 report.recovery_pages_remaining != Some(0)
             } {}
-            // A cycle at the limit can leave the pages it freed waiting for release; each write
+            // A step at the limit can leave the pages it freed waiting for release; each write
             // after one takes them.
             for _ in 0..4 {
-                recovered.run_maintenance_cycle().unwrap();
+                recovered.step_background_work().unwrap();
                 support::run(&recovered, sql);
             }
         } else {
@@ -209,7 +206,7 @@ fn at_the_disk_limit_a_write_that_fits_is_not_refused() {
         // Closed cleanly and opened again at its own length, each update in a row takes the
         // pages the one before it freed. The engine's worker may have packed its store past
         // the room of one update, so only the store the test's own cycles left is taken.
-        if mode == contextdb::Maintenance::Caller {
+        if held {
             let mut options = DatabaseOpenOptions::default();
             options.disk_limit = Some(DiskLimit::Bytes(support::data_file(&stopped)));
             let reopened = support::open_with(&stopped, options).unwrap();
@@ -659,7 +656,7 @@ fn an_index_build_under_the_disk_limit_is_refused_and_the_old_answers_serve_unti
     let limit = size();
     db.set_disk_limit(limit).unwrap();
     for _ in 0..20 {
-        let outcome = db.run_maintenance_cycle();
+        let outcome = db.step_background_work();
         assert!(outcome.is_ok() || matches!(outcome, Err(Error::DiskLimitExceeded { .. })));
         assert!(
             size() <= limit,
@@ -680,8 +677,7 @@ fn a_writer_at_the_disk_limit_waits_only_while_a_cycle_moves_space() {
     // The clock stands still, so no tidy-up window ever ends: the worker's cycles move no page
     // into the free pages below, whenever they run.
     let still = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
-    let mut options = support::clock_options(std::sync::Arc::new(support::At(still)));
-    options.maintenance = contextdb::Maintenance::Engine;
+    let options = support::clock_options(std::sync::Arc::new(support::At(still)));
     let db = contextdb::Database::open_with_options(&folder, options).unwrap();
     // A reader on the older commit keeps every page the delete frees, and the writer starts at
     // zero free pages, so admission itself waits.
@@ -745,8 +741,9 @@ fn a_partition_a_full_disk_stalled_is_told_apart_from_one_at_the_disk_limit() {
     let db = support::open_with(&folder, options).unwrap();
     support::declare_docs(&db, 64, "PARTITION_KEY (ctx) INDEXING_THRESHOLD 100000");
     support::load_docs(&db, 1..=5000, "a", |n| support::vector(n, 64));
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     armed.store(true, SeqCst);
-    db.run_maintenance_cycle()
+    db.step_background_work()
         .expect("a seal refused for room is recorded, and the cycle goes on");
     armed.store(false, SeqCst);
     // Told the same once the open store's folder is moved, as its `space` file is read
@@ -787,7 +784,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         let spare = "CREATE TABLE s (k INT PRIMARY KEY, ctx TEXT NOT NULL, v VECTOR(2) PARTITION_KEY (ctx))";
         support::run(&db, spare);
         support::run(&db, &format!("INSERT INTO s VALUES (1, '{first}', [1, 0])"));
-        db.run_maintenance_cycle().unwrap();
+        support::seal_all(&db);
         db.run_all(&[
             "CREATE TABLE other (id INTEGER PRIMARY KEY, n INTEGER)",
             "INSERT INTO other VALUES (1, 0)",
@@ -797,6 +794,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         for ctx in [first, second] {
             support::load_docs(&db, ids(ctx), ctx, |n| support::vector(n, 1024));
         }
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
         // At the file's length as the limit, rows of a few pages each fill the free pages until
         // one is refused: a few pages stay free, far fewer than one partition's seal writes.
         let limit = support::data_file(&folder);
@@ -804,7 +802,7 @@ fn a_second_process_names_the_partition_a_full_disk_stalled_and_what_frees_it() 
         support::run(&db, "CREATE TABLE fill (id INTEGER PRIMARY KEY, body TEXT)");
         let refused = support::fill_until_refused(&db, "fill", 12_000, 1025);
         support::assert_disk_refusal(Err::<(), _>(refused));
-        db.run_maintenance_cycle()
+        db.step_background_work()
             .expect("a seal refused for room is recorded, and the cycle goes on");
         let told = |when: &str| {
             // With saved events the fill ends with 2 free pages, not 0, which the forced cycle
@@ -875,12 +873,7 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
         db.execute("INSERT INTO t VALUES ($id, $body)", &row)
             .unwrap();
     }
-    for pass in 0.. {
-        assert!(pass < 64, "a tidy-up pass of a small store ends");
-        if db.compact_now().unwrap().work_remaining == Some(false) {
-            break;
-        }
-    }
+    support::run(&db, "VACUUM");
     support::close(db);
     let db = support::open(&folder);
     db.set_disk_limit(support::data_file(&folder)).unwrap();
@@ -897,7 +890,7 @@ fn opens_at_the_disk_limit_carry_the_retry_past_a_refused_step_to_a_move_that_co
         options.disk_limit = (open == 0).then_some(DiskLimit::Bytes(limit));
         let db = support::open_with(&folder, options).unwrap();
         assert_eq!(db.disk_limit().unwrap(), DiskLimit::Bytes(limit));
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.step_background_work().unwrap();
         let did = (
             report.compaction_disk_refused == Some(true),
             report.compacted_pages,

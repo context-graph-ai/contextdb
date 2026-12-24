@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::turn::Held;
-use super::{CommitKind, Open, Staged};
+use super::{CommitKind, OpenStore, Staged};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
@@ -61,13 +61,13 @@ impl ReadStatement<'_> {
             Route(d) => {
                 missing(Kind::EventType, &d.event_type).or_else(|| missing(Kind::Sink, &d.sink))
             }
-            EventType(d) => d.source.schedule().and_then(|s| missing(Kind::Schedule, s)),
+            EventType(d) => d.source.target().and_then(|(k, s)| missing(k, s)),
             Function(_) | Schedule(_) => None,
         }
     }
 }
 
-impl Open {
+impl OpenStore {
     /// Reads every definition into its statements, and finds for each whether a later
     /// definition declares the same thing. The text and plans are held under `quota`, the limit
     /// the store remembers, before the writer's turn is taken.

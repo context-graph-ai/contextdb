@@ -218,7 +218,10 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
         Ok(())
     });
     let db = support::open_with(&folder, options.clone()).unwrap();
-    run(&db, "CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)");
+    run(
+        &db,
+        "CREATE SCHEDULE timer EVERY '10 seconds' EXECUTE CALLBACK advance",
+    );
     run(&db, "CREATE INDEX docs_tag ON docs (ctx, tag)");
     run(&db, "ALTER TABLE docs SET MAINTAIN COUNT (ctx)");
     support::insert_doc(&db, 2001, "a", Some(support::gathered(2001, 16))).unwrap();
@@ -286,8 +289,8 @@ fn an_exported_snapshot_opens_and_answers_as_its_source_did() {
     // The copied schedule falls due at the same second as its source's: both run then.
     for (time, due) in [(109, 0), (110, 2)] {
         now.store(time, SeqCst);
-        copy.run_maintenance_cycle().unwrap();
-        db.run_maintenance_cycle().unwrap();
+        copy.step_background_work().unwrap();
+        db.step_background_work().unwrap();
         assert_eq!(
             runs.load(SeqCst),
             due,
@@ -430,8 +433,7 @@ fn the_thread_count_follows_open_handles_only() {
     // The clock given at open is held by every thread the handle starts; once the handle closes
     // none holds it, so the engine's worker is gone with it.
     let clock = Arc::new(support::At(Arc::default()));
-    let mut options = support::clock_options(clock.clone());
-    options.maintenance = contextdb::Maintenance::Engine;
+    let options = support::clock_options(clock.clone());
     let db = Database::open_with_options(support::folder("threads-engine"), options).unwrap();
     assert!(
         Arc::strong_count(&clock) > 2,
@@ -439,6 +441,7 @@ fn the_thread_count_follows_open_handles_only() {
     );
     // An import and an append leave the threads as they were.
     support::declare(&db);
+    db.finish_background_work().unwrap();
     let census = support::threads();
     support::insert_together(&db, 1..=1000);
     support::insert_together(&db, 1001..=1001);
@@ -947,18 +950,12 @@ fn compacting_with_no_disk_limit_leaves_the_commit_number_and_the_next_commit_is
     let db = support::reopen(db, &folder);
     run(&db, "DELETE FROM notes WHERE id < 3");
     let before = support::watermark(&db);
-    for step in 0.. {
-        assert!(step < 64, "the pass ends");
-        let report = db.compact_now().unwrap();
-        assert_eq!(
-            support::watermark(&db),
-            before,
-            "compaction step {step} moved the commit number: {report:?}"
-        );
-        if report.work_remaining == Some(false) {
-            break;
-        }
-    }
+    run(&db, "VACUUM");
+    assert_eq!(
+        support::watermark(&db),
+        before,
+        "compaction moved the commit number"
+    );
     let db = support::reopen(db, &folder);
     assert_eq!(
         support::watermark(&db),

@@ -159,11 +159,9 @@ fn named_declaration(
         next.mention(route, true, quota)?;
     }
     if let Schedule(d) = decl {
-        let first = (now.max(0) as u64).checked_add(d.every_ms).ok_or_else(|| {
-            Error::PlanError(format!(
-                "schedule '{name}' has no representable next due time"
-            ))
-        })?;
+        let mut start = next.schedules.get(name).copied().unwrap_or_default();
+        start.at_ms = now.max(0) as u64;
+        let first = start.after(d, 1)?;
         next.advance_schedule(name, first, changes)?;
     }
     let mut declared = Declared::from(next);

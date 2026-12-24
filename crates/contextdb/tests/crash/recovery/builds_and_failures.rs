@@ -8,6 +8,7 @@ fn store_to_build(name: &str, rows: i64) -> PathBuf {
     let db = support::open(&folder);
     support::declare_docs(&db, DIMENSION, &format!("INDEXING_THRESHOLD {}", rows / 3));
     support::load_docs(&db, 1..=rows, "a", |n| support::gathered(n, DIMENSION));
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
     folder
 }
@@ -101,7 +102,7 @@ fn a_killed_build_goes_on_from_its_record() {
     // Finish recovery without consuming a committed vector-build step.
     let position = support::watermark(&db);
     loop {
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.step_background_work().unwrap();
         assert_eq!(report.vector.maintenance_vectors_done, Some(0));
         assert_eq!(support::watermark(&db), position);
         if count(report.recovery_pages_remaining) == 0 {
@@ -233,15 +234,15 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     if let Some(role) = support::role() {
         let db = support::open(&role.folder);
         let _connected = db
-            .connect_sink("outgoing", None, |e| match e.values()["id"] {
+            .connect_sink("outgoing", None, |_, e, answer| match e.values()["id"] {
                 Value::Int64(2) => {
                     support::say(format!("cut {} {}", e.event_id, e.route));
                     support::wait_to_be_killed("calling 2")
                 }
-                _ => Ok(()),
+                _ => answer.success(),
             })
             .unwrap();
-        return assert!(db.run_maintenance_cycle().is_ok());
+        return assert!(db.finish_background_work().is_ok());
     }
     let folder = support::folder("kill-in-sink-call");
     support::close(support::delivery_queue(&folder, 8, 2));
@@ -269,7 +270,7 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     drop((status, reader));
     let db = support::open(&folder);
     let _connected = db
-        .connect_sink("outgoing", None, move |e| {
+        .connect_sink("outgoing", None, move |_, e, answer| {
             assert_eq!(
                 e.values()["id"],
                 Value::Int64(2),
@@ -277,10 +278,10 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
             );
             let again = (e.event_id, e.route.clone());
             assert_eq!(again, cut, "it comes again by the same event id and route");
-            Ok(())
+            answer.success()
         })
         .unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let uncertain = db.sink_metrics("outgoing").unwrap().uncertain;
     assert_eq!(uncertain, 1, "a call begun and never finished is uncertain");
 }

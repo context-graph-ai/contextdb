@@ -19,7 +19,7 @@ This is the first version of contextdb 2. What it has:
   of edges (`GRAPH_TABLE`);
 - vector search: the rows nearest a vector by cosine distance, each with its distance, over
   vectors that a column may keep in partitions; exact on request, and through an index that
-  `run_maintenance_cycle` builds and brings up to date once a column holds many vectors; a
+  contextdb builds and updates as the column grows. A
   search can be ranked by a formula the column declares (`USE RANK`);
 - `EXPLAIN` of any `SELECT`, `INSERT`, `UPDATE` or `DELETE`, which says how it would be answered;
 - transactions, whose conflicts are decided when they commit;
@@ -96,31 +96,71 @@ fn main() -> contextdb::Result<()> {
 
 It prints `buy oat milk: 0.006` and then `call the plumber: 1.000`. Call `db.close()` when you
 are done, as the later programs do: it takes the handle and lets the store go at once. Closing is
-optional; dropping the last handle does the same and ignores the result. While another clone or
-an open transaction still holds the store, or when called from code the store runs, `close`
-closes nothing and gives the handle back in `CloseError::StillHeld`; a failure of the drive or
+optional. Dropping the last handle does the same and ignores the result. Another clone or
+a transaction opened on your own handle keeps the store open. In that case, or when called
+from code the store runs, `close` gives the handle back in `CloseError::StillHeld`. A failure of the drive or
 the close hook is `CloseError::Failed`.
 <!-- enforced by: the_last_close_returns_the_first_failure_and_closes_the_file -->
 
-Maintenance runs automatically by default; a host choosing `Maintenance::Caller` calls
-`db.run_maintenance_cycle()?` as its report directs (see Maintenance under Vector search);
-a search before that still finds every vector, and reads more to do it. The worker exists
-only while a writing handle is open; read-only sessions start no maintenance. The default
-poll interval is 60,000 milliseconds, persisted with `SET MAINTENANCE_POLL_INTERVAL` and
-inspected with `SHOW MAINTENANCE_POLL_INTERVAL`. A due vector build also wakes the worker.
-Timer and caller cycles seal partial vector tails; a vector wake advances builds and expiry
-without sealing those tails. Expiry is asynchronous: a due row stays readable until removed.
-A cycle that fails or panics keeps the commits it made: `last_maintenance_cycle()` gives its
-counts with `failure` saying why (a panic is `MaintenanceFailed`), a writer waiting on
-maintenance is woken, and the worker tries again after one poll interval, or at once when
-woken; a caller-driven cycle returns the error.
-<!-- enforced by: a_failed_maintenance_turn_is_published_and_retried_from_committed_work -->
-Closing stops and joins the worker; it does not request a final cycle. In the shell,
-`.maintenance run` runs one cycle, and a piped `--write` run, whose maintenance is the caller's
-unless `--maintenance engine` is given, runs one before it closes. Keep a writing host open for
-automatic maintenance, or call `run_maintenance_cycle` in an embedded host.
+### Background jobs
 
-This page is also the crate's documentation, and the documentation tests compile this program as it is written here.
+While a program has the store open for writing, contextdb builds indexes, delivers events,
+runs schedules and frees space. Each sink, schedule and index build has its own job. A job
+waiting for memory, disk space or your code leaves other jobs free to run. Read-only sessions
+start no jobs. Closing finishes a save under way, including its triggers. It does not wait
+for a program sink or a schedule callback. Work left over continues at the next writing open.
+
+Run `SHOW MAINTENANCE_JOBS` in the program or in a shell beside it. In Rust,
+`db.maintenance_jobs()?` lists the same jobs as `MaintenanceJob` values.
+
+| Column | Meaning |
+|---|---|
+| `job` | The work and what it belongs to, such as a sink or a vector partition |
+| `state` | `more_to_do` while it has work, `done`, `waits` or `failed` |
+| `waits_for` | What would let the job continue, such as a response or room in a sink |
+| `overtaken` | Consecutive times a write got in first and the job had to start its step again |
+| `last_failure` | The latest failure in this open, including the text your code supplied |
+| `finished` | How much this job has finished in this open, for example the number of deliveries |
+
+The `job` column names the work. It can be `free page recovery`, `old events`,
+`dropped records`, `expired rows <table>`, `compaction`, `refused write counts`,
+`sink <name>`, `schedule <name>`, `due indexes <table>.<column>`,
+`waiting vectors <table>.<column>` or `index <table>.<column> <partition>`.
+
+Read `waits_for` to see what the job needs.
+
+| Value | Meaning |
+|---|---|
+| A number | A time in milliseconds since 1970 |
+| `60000 ms`, for example | A delay before the next attempt |
+| `response to 812.0`, for example | Your code has yet to answer that event |
+| `end of its code` | The schedule's code is running |
+| `code` | No code is connected or registered |
+| `room in sink embed`, for example | The named sink has reached its limit |
+| `memory: n bytes` | The step needs that many more bytes |
+| `DISK_LIMIT` | The step needs room under the disk limit |
+| `disk full` | The drive needs free space |
+| `readers` | Readers still hold pages |
+| `recovery` | A job is finding the free pages |
+| `referring rows` | Other rows still refer to an expired row |
+| `RESUME` | The sink or schedule is suspended |
+
+A job keeps the steps already saved if a later step fails. The worker retries an engine
+failure after one poll interval or when new work calls for that job. A free page recovery
+that finds the store damaged stops until the store is opened again.
+`SET MAINTENANCE_POLL_INTERVAL` saves the interval in milliseconds
+(default 60,000). `SHOW MAINTENANCE_POLL_INTERVAL` reads it back. A commit can wake a job
+at once, and a schedule wakes when due.
+
+Failure text can contain row values. Protect the store folder, including the file `jobs`
+that the shell reads. `PURGE` clears the text both there and in memory. A clean close
+removes the file. With no writer, `SHOW MAINTENANCE_JOBS` returns `JobsUnknown`.
+It also returns `JobsUnknown` with `program_running` true if the program is running
+but the shell cannot read its report. The shell waits about a second for a missing
+file, for example when the drive is full. Use `SHOW SINKS` and `SHOW SCHEDULES` for the saved positions and failure counts.
+<!-- enforced by: no_wake_is_lost, a_panic_is_the_state_of_one_job, letting_go_waits_for_saves_and_for_no_code, a_shell_beside_the_program_sees_its_jobs -->
+
+This page is also the crate's documentation. The documentation tests compile its Rust examples.
 Rust 1.90 or newer; Linux and macOS. Licence: Apache-2.0. It is developed in the open at
 <https://github.com/context-graph-ai/contextdb> by the context-graph-ai organisation.
 
@@ -205,7 +245,7 @@ SHOW VECTOR_INDEXES;
 SHOW VECTOR_PARTITIONS [FOR table.column] [LIMIT count [OFFSET start]];
 SHOW STATEMENT_STATISTICS [LIMIT count [OFFSET start]];   RESET STATEMENT_STATISTICS;
 SHOW EVENTS [WHERE condition] [LIMIT count [OFFSET start]];
-SHOW SINKS;   SHOW SCHEDULES;   SHOW STORE_ID;
+SHOW SINKS;   SHOW SCHEDULES;   SHOW STORE_ID;   SHOW MAINTENANCE_JOBS;   VACUUM;
 SET EVENT_RETENTION_SIZE size | UNLIMITED;
 SET EVENT_RETENTION_AGE 'duration' | UNLIMITED;
 SET CASCADE_DEPTH_LIMIT count;
@@ -219,14 +259,17 @@ DROP FUNCTION [IF EXISTS] name;
 SHOW FUNCTIONS;
 CREATE EVENT TYPE name WHEN INSERT | UPDATE | DELETE ON table [INCLUDE (column, ...)];
 CREATE EVENT TYPE name WHEN PURGE ON table;
-CREATE EVENT TYPE name WHEN SCHEDULE schedule;
+CREATE EVENT TYPE name WHEN SCHEDULE schedule [MISSED | SUSPENDED];
+CREATE EVENT TYPE name WHEN SINK sink SUSPENDED;
 CREATE [OR REPLACE] SINK name [TYPE callback | FUNCTION function]
-  [MAX_WAITING_BYTES size] [OVERFLOW_POLICY 'drop-oldest' | 'refuse-writes'] [MAX_ATTEMPTS n];
+  [MAX_WAITING_BYTES size] [OVERFLOW_POLICY 'drop-oldest' | 'refuse-writes'] [SUSPEND_AFTER_FAILURES n];
 ALTER SINK name SKIP EVENT 'commit.index' [ROUTE route];
+ALTER SINK name RESUME;
 CREATE ROUTE name EVENT event_type TO sink [WHERE column IN (value, ...)];
 CREATE SCHEDULE name EVERY n SECONDS | 'duration';
-CREATE SCHEDULE name EVERY n SECONDS | 'duration' TX (callback)
-  [MISSED_TICK_POLICY 'skip-and-audit' | 'catch-up' | 'fail-loud' [WITHIN n SECONDS]];
+CREATE SCHEDULE name EVERY n SECONDS | 'duration' EXECUTE CALLBACK callback
+  [MISSED_TICK_POLICY 'skip' | 'catch-up' [WITHIN n SECONDS] | 'fail-and-audit'] [SUSPEND_AFTER_FAILURES n];
+ALTER SCHEDULE name RESUME;
 DROP TRIGGER [IF EXISTS] name [ON table];
 DROP ROUTE [IF EXISTS] name;
 DROP SINK [IF EXISTS] name;
@@ -652,8 +695,8 @@ current values it needs.
 A callback sink delivers after commit through the code connected with
 `connect_sink(name, principal, deliver)`, which replaces any code connected to that sink. It
 returns a `SinkConnection`: `disconnect()` takes the code off again, and dropping the connection
-leaves it connected. A sink without connected code keeps its place, and a pass does not read
-what it is owed. `SHOW EVENTS` is the administrative view of the saved log. `connect_sink`
+leaves it connected. A sink without code waits at its place without reading its backlog.
+`SHOW EVENTS` is the administrative view of the saved log. `connect_sink`
 delivers events according to the visibility of its handle and principal.
 
 Each `SinkEvent` carries its `event_id`, whose `commit()` is the commit that saved it. The
@@ -661,8 +704,8 @@ event also carries the saved time in `committed_at_ms`, the commit's `cause`, th
 `route` and `event_type`, and the `payload` available to the sink. `SinkPayload::Row` carries
 the table, operation, values by column and `omitted_columns`. `SinkPayload::Purge` carries
 the table and primary key.
-`SinkPayload::ScheduleDue` carries the schedule name and goes only to code connected through
-an unnarrowed handle.
+`SinkPayload::ScheduleDue` carries the schedule name. `SinkSuspended`, `ScheduleSuspended`
+and `ScheduleMissed` carry the name and count. These events go only to an administrative connection.
 
 For CloudEvents 1.0, use `urn:uuid:<store UUID>` as `source` and the event ID string as `id`.
 Use `event_type` as `type`, convert `committed_at_ms` from milliseconds since the Unix epoch
@@ -698,23 +741,23 @@ SQL or the row. A failed delivery still owed holds up later events for that sink
 succeeds or the delivery ends.
 <!-- enforced by: excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refused, a_function_sink_decodes_only_the_values_it_reads, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, sink_limits_account_for_overflow_and_keep_owed_events_past_retention -->
 
-A delivery whose event the writer's memory limit cannot hold is not a failure: it is passed
-over and stays owed, later events go ahead of it, `sink_metrics(name)` counts it in
-`window_refusals` and keeps `window_refused` true until the sink's next delivery, and it is
-delivered once the limit admits it. Delivery reads a sink's events from the log in batches as
-it reaches them, so a long backlog is delivered under a small memory limit.
-<!-- enforced by: unloadable_head_defers_and_later_deliveries_arrive, delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit -->
+If the first event will not fit in memory, that sink waits at the event. Later events
+keep their order. `sink_metrics(name)` counts these refusals in `window_refusals`.
+A long backlog can be delivered one event at a time under a small memory limit.
+<!-- enforced by: an_unloadable_head_holds_later_deliveries_in_order, delivery_reads_a_long_backlog_in_batches_from_the_store_under_a_small_limit -->
 
-`ALTER SINK name SKIP EVENT 'commit.index'` ends the failed deliveries still owed for that
-event, or only the named route with `ROUTE route`, and counts them as missed. It returns
-`SinkNotDeclared` for an unknown sink and `SinkDeliveryNotOwed` for a declared sink with no
-matching failed delivery. Skipping requires an admin, runs alone and saves no event.
+`ALTER SINK name SKIP EVENT 'commit.index'` ends the deliveries still owed at that event,
+or only the named route with `ROUTE route`, and counts them as missed. It returns
+`SinkNotDeclared` for an unknown sink and `SinkNotAtEvent` if the event or route is
+not due there. It requires an administrator, runs alone and saves no event.
 
-With `MAX_ATTEMPTS n`, the nth failed try ends the delivery as missed for either kind of
-sink. Omit the setting for no attempt limit. An engine failure, missing Rust code or a
-memory refusal ends the cycle with an error and saves nothing for that attempt. For example,
-if a function writes a table whose Rust trigger has no code, the cycle returns
-`CallbackMissing` before deleting any event for room. The delivery stays owed.
+`SUSPEND_AFTER_FAILURES n` suspends the sink at its event after `n` consecutive failures.
+Only a failure of its code counts. A full disk, an engine error or a lack of memory leaves
+the delivery owed. `ALTER SINK name RESUME` clears the failure count and lets it try again.
+Only an administrator can run `RESUME`, as a statement of its own.
+Without a suspension limit the sink keeps retrying. A new connection, a changed declaration,
+a new function, a seek or an operator skip can start it again before the next poll.
+A new event alone cannot shorten a failed delivery's wait.
 
 `connect_sink` on a function sink returns `SinkIsSqlFunction`. A function a sink runs
 cannot be dropped (`function 'f' is run by sink 's'; drop or replace the sink first`) until
@@ -722,14 +765,13 @@ the sink is dropped or runs another function. If a replacement function would re
 its routes or triggers do not supply, `CREATE OR REPLACE FUNCTION` refuses the change before
 deleting any event for room.
 
-The maintenance report counts confirmed deliveries of both kinds. A host answer counts once
-it is saved against its delivery. If the event was erased while the code ran, the answer
-does not count. An answer is saved even when the cycle then stops on an error, so the code
-is not called again for it. The shell registers no host callbacks.
+A program's answer counts once it is saved. If the event is lost to overflow or retention
+while the code runs, the sink waits for the answer and then discards it. If a save needs
+room, the engine keeps the answer and tries to save it again. The shell connects no code.
 
 `DROP SINK` runs only as a statement of its own. Like `PURGE`, it returns
 `RequiresStandaloneExecution` inside a transaction or a trigger's save and `CallbackReentry`
-inside a sink's code. It waits for a delivery pass under way, removes the sink's
+inside a sink's code. It removes the sink's
 place and pending deliveries in its own commit, and disconnects its code, so its function may
 then be dropped, and a sink declared again under the name starts at the next event saved for it
 with no attempts or failure left over. A `seek_sink` that waits behind the drop is then refused
@@ -739,9 +781,7 @@ and a place kept for a sink not declared is damage to `verify`.
 
 Delivery is at least once: a receiver recognises a repeat by `SinkEvent::event_id` and
 `SinkEvent::route` together, and one event comes twice when two routes lead to the same sink,
-in the order of the routes' names. Code that asks to be tried again waits for a later poll: the
-report's `work_remaining` does not count it until other code is connected. Maintenance run from
-inside a sink's code does not count the pass that called that code as work remaining.
+in the order of the routes' names.
 
 `PURGE FROM table [WHERE condition], ...` erases the rows it selects in every table it names,
 with their kept versions, their vectors and the payloads of their earlier row events. Each table
@@ -779,30 +819,36 @@ they fit, recording the gap while keeping the events for other sinks. `'refuse-w
 a byte limit and refuses a write that would exceed it with `SinkBacklogFull`; purge events
 can still be saved. `CREATE OR REPLACE SINK` keeps the sink's place and refuses a switch
 between a callback and a SQL function while deliveries are waiting. A new waiting limit
-takes effect on the next write that feeds the sink, and a new attempt limit on the next
-failed try. `MAX_ATTEMPTS` must be positive. Setting changes require an admin and save a
-`setting.set` event.
+takes effect on the next write that feeds the sink. A new suspension limit applies to the
+next failure, including an answer to a call already out. `SUSPEND_AFTER_FAILURES` takes
+a positive count. Setting changes require an admin and save a `setting.set` event.
 
 `seek_sink(name, Some(event_id))` sends a sink back or forward to hand it its
 events from that one on, and `seek_sink(name, None)` from the oldest kept; a place before the
 oldest event kept is refused with `HistoryTrimmed`, one past the newest with `EventNotSaved`.
 `SHOW SINKS` prints, for each declared sink, `name`, `type` (`callback` or `function`),
-`connected` (false for a function sink), `next_event`, `waiting` (the deliveries it is still
+`connected` (false for a function sink, NULL without live connection data),
+`next_event`, `waiting` (the deliveries it is still
 owed), `last_delivered_at`, `attempts` (of its oldest pending delivery, zero with none),
-`last_failure` (`transient`, `uncertain`, `permanent`, `out of memory`, `function failed` or
-`cascade limit`), and `missed_before`, where a recorded backlog gap ends. It also prints
-`blocked_on_event`, the oldest failed event still owed or NULL, `waiting_bytes`, the size of
-the deliveries still owed, the declared `max_waiting_bytes`, `max_attempts` and
-`overflow_policy`, and `missed_deliveries`. Rust exposes these on `SinkDecl`, with `SinkOverflowPolicy::DropOldest`
-or `SinkOverflowPolicy::RefuseWrites`. Either maximum is NULL in SQL when omitted.
+`last_failure` (`transient`, `uncertain`, `function failed` or `code panicked`) and
+`missed_before`, where a recorded backlog gap ends. `blocked_on_event` is the oldest
+failed event still owed or NULL. `waiting_bytes` counts the bytes still owed.
+`max_waiting_bytes` and `overflow_policy` give the declared limit and policy.
+`missed_deliveries` counts deliveries lost to retention, a sink's byte limit,
+an operator skip or the loss of a row the function needed.
+`suspend_after_failures` gives the declared failure limit. An omitted limit is NULL.
+`failures_in_a_row` counts consecutive failures. `skipped` counts the program's skips.
+`last_skip_reason` keeps up to the first 64 bytes of the reason, ending at a character
+boundary, until a `PURGE`. `state` is `running`,
+`waiting_for_code`, `suspended` or `unknown`. An independent reader gets `unknown`
+when no live report is available. A suspension is saved and remains visible after close.
 Rust `SinkMetrics` reports `waiting_bytes`, `missed_deliveries`, `missed_before` and
 `blocked_on_event` with the same meanings. Its in-memory `entries_examined` diagnostic resets
 for the sink after a successful `seek_sink` and on reopen. Failed seeks and `ALTER SINK SKIP EVENT`
-preserve it. `missed_deliveries` counts deliveries lost to retention, a sink's byte limit,
-the cascade limit, a skip, the last allowed try or the loss of a row the function needed.
+preserve it.
 `CREATE EVENT TYPE` returns `SchemaInvalid` for the reserved name `commit` and names beginning
-with `setting.`, `schema.`, `row.`, `schedule.` or `access.`.
-<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_cycle_ends, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all, skip_and_attempt_limits_settle_failed_deliveries -->
+with `setting.`, `schema.`, `row.`, `sink.`, `schedule.` or `access.`.
+<!-- enforced by: a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none, each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name, a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_delivers, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under, a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text, a_function_sink_decodes_only_the_values_it_reads, sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll, at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event, an_answer_is_saved_when_choosing_for_a_later_sink_fails, a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered, vacuum_inside_a_sink_does_not_wait_for_the_call, a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted, code_disconnected_after_a_delivery_is_chosen_is_not_called, code_replaced_after_each_choice_is_never_called_and_the_job_finishes, a_dropped_sink_leaves_nothing_behind_and_its_name_starts_clean, drop_sink_is_refused_inside_a_transaction_or_a_sinks_code, a_seek_begun_during_a_drop_sink_is_refused_and_makes_no_place, a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused, code_connected_during_a_drop_sink_goes_with_it, a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns, a_place_kept_for_a_sink_not_declared_or_counting_past_a_count_is_damage, a_dropped_event_type_another_write_routed_since_is_refused_at_commit, a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once, a_kill_while_a_sql_sink_streams_its_update_saves_each_delivery_whole_or_not_at_all, skip_and_resume_advance_a_suspended_sink -->
 
 
 `DROP TRIGGER`, `DROP ROUTE`, `DROP SINK`, `DROP EVENT TYPE` and `DROP SCHEDULE` accept
@@ -828,11 +874,8 @@ transaction inserted into another table. `PURGE` fires no triggers. The code use
 `InSave::execute` to write inside the firing transaction with the writing handle's permissions. It runs before
 final constraint validation, may supply referenced parents, and cascades up to
 `CASCADE_DEPTH_LIMIT`, which defaults to 16. An error, panic or deeper trigger firing
-refuses the complete commit. The same setting bounds a separate chain when a sink's commit
-feeds another sink. A SQL sink delivery at the limit ends with `cascade limit`, without running
-its function, and the sink continues with later events. A callback sink's code is still called
-at the limit, and a write it makes there returns `SinkCascadeDepthExceeded`. A limit
-of zero permits no trigger or reaction.
+refuses the complete commit. This limit applies to triggers. A sink can feed another
+sink at any depth, so make sure the chain of changes can end.
 A `SinkEvent` saved by a reaction carries a `CommitCause`. Its `event_id()` names the event
 the reaction answered, and `depth()` gives the number of reactions from the independent
 write. An independent write has no cause. An open of a store with a trigger whose code
@@ -842,7 +885,7 @@ or the error the code returned. `InSave` permits SQL only, is neither `Send` nor
 lives only for the call; `SET MEMORY_LIMIT` and control calls are refused.
 `declared_events()?.triggers` lists the declarations. Trigger code prepares database rows.
 External notifications must wait for durable commit.
-<!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it, a_sql_sink_stops_its_own_reactions_at_the_declared_depth, a_callback_can_write_up_to_the_limit_without_leaking_its_cause -->
+<!-- enforced by: trigger_writes_and_the_firing_rows_commit_or_roll_back_together, callback_writes_fire_triggers_through_the_cap_and_refuse_the_whole_commit_beyond_it, a_sql_sink_follows_its_own_reactions_past_the_trigger_limit, a_callback_can_write_past_the_trigger_limit_without_leaking_its_cause -->
 
 A trigger may instead run a function: one `SELECT`, `INSERT`, `UPDATE` or `DELETE` kept under a
 name, with no Rust code, so it also runs in `contextdb --write`. The function reads the row that
@@ -874,37 +917,46 @@ handle that is not narrowed. A row inserted and then updated in one transaction 
 table's `UPDATE` triggers.
 <!-- enforced by: the_camera_walkthrough_runs_from_definitions_with_no_code, an_update_after_an_insert_of_one_key_fires_the_update_trigger, every_script_gives_its_expected_output -->
 
-`CREATE SCHEDULE beat EVERY 60 SECONDS` with no `TX` needs no code, and runs in whole seconds
-(`EVERY '1 minute'` is the same; `EVERY '1500 milliseconds'` is refused). Each time it is due it saves
-one `schedule.due` event, subject the schedule's name, principal `system` and body `{}`, in the
-same commit as its next due time, even when no route selects it; several intervals missed save
-one tick. `CREATE EVENT TYPE beat_due WHEN SCHEDULE beat` lets routes take the tick to a sink,
-and a function sink whose function reads no row runs once for each tick and route. A tick
-reaches sinks in the cycle after it is saved, and the report's `work_remaining` says so. An
-event type names a schedule that exists and has no `TX` (`schedule 's' runs TX and emits no
-schedule event`), a route from a schedule has no `WHERE`, and a schedule an event type uses is
-not dropped. `SHOW SCHEDULES` lists each schedule's `name` and `state` for a handle that is not
-narrowed: `running`, `waiting_for_code` for a `TX` schedule of a writer opened without code, or
-`unknown` with no writer to ask.
+`CREATE SCHEDULE beat EVERY 60 SECONDS` needs no code. Its interval must be a whole
+number of seconds. When one or more runs are due, the schedule saves one `schedule.due`
+event and its next due time together, even with no route. The event names the schedule,
+has principal `system` and has body `{}`. `CREATE EVENT TYPE beat_due WHEN SCHEDULE beat`
+lets routes send it to sinks. A route from a schedule takes no `WHERE`.
 <!-- enforced by: an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it -->
 
-For `CREATE SCHEDULE timer EVERY '10 seconds' TX (advance)`, name its code at open with
-`DatabaseOpenOptions::schedule("advance", code)`, where the code is
-`Fn(&InSave) -> Result<()> + Send + Sync + 'static`. It writes through the `InSave` it is
-handed. Declaring schedules requires a full handle. Each successful run's rows, the row events
-its routes select and next due time commit together. A failed run discards its writes, consumes the tick
-and returns an error through the maintenance cycle. Due-time progress survives reopen and does
-not invalidate an unrelated open row transaction.
+`CREATE SCHEDULE timer EVERY '10 seconds' EXECUTE CALLBACK advance` runs the code
+registered at open with `DatabaseOpenOptions::schedule("advance", code)`. The code is
+`Fn(&InSave) -> Result<()> + Send + Sync + 'static`. It uses `InSave::execute` in a
+transaction of its own while other writers can still commit. Use `guard_row_conditions`
+when a write depends on a row you read. If another write wins the race, the schedule
+runs again. A successful run saves the rows, their events and the next due time together.
 
-The default `skip-and-audit` policy runs once for the ticks due. `catch-up` runs each tick in its
-`WITHIN n SECONDS` window; an omitted window is zero seconds. `fail-loud` consumes multiple due
-ticks and returns `MissedTicksExceeded`.
+An error or panic discards the writes and leaves the run due. The schedule tries again
+after a poll interval or when its next run falls due. `SUSPEND_AFTER_FAILURES n` stops
+it after `n` consecutive failures. `ALTER SCHEDULE timer RESUME` clears the count.
+Only an administrator can run `RESUME`, as a statement of its own.
+`SHOW SCHEDULES` gives `name`, `state`, `due` in milliseconds, `suspend_after_failures`,
+`failures_in_a_row` and `last_failure`. The states have the same meanings as for a sink.
+`last_failure` is `code failed`, `code panicked` or `runs missed` when a failure
+has been recorded. `SHOW MAINTENANCE_JOBS` gives the full text in this open.
+
+When several runs are due, `MISSED_TICK_POLICY` decides what happens.
+
+- `'skip'` (the default) runs the callback once for all of them.
+- `'catch-up' WITHIN n SECONDS` runs it for each due time within the window.
+  The window defaults to zero seconds.
+- `'fail-and-audit'` skips the runs and records `runs missed` and a `schedule.missed`
+  event with their count.
+
+Use `WHEN SCHEDULE timer MISSED`, `WHEN SCHEDULE timer SUSPENDED` or
+`WHEN SINK name SUSPENDED` in an event type to route these reports.
+In `SHOW EVENTS`, `schedule.missed` carries `missed_runs`. Both `sink.suspended`
+and `schedule.suspended` carry `failures`.
 
 `DatabaseOpenOptions::without_code()` opens for an administrative tool that does not own the
-store's code, as `contextdb --write` does: no saved trigger or schedule refuses the open, its `TX`
-schedules wait for code, with no due tick run, advanced or marked missed, its event schedules and
-function sinks still run, and a write to a table with a trigger is refused at its statement with
-`CallbackMissing`.
+store's code, as `contextdb --write` does. Its callback schedules wait for code with no due
+tick run, advanced or marked missed. Event schedules, SQL triggers and function sinks
+still run. A write that needs an unregistered Rust trigger returns `CallbackMissing`.
 <!-- enforced by: a_schedule_runs_its_callback_on_any_handle -->
 
 A host installs `Arc<dyn DatabasePlugin>` in `DatabaseOpenOptions::plugin` (`Some(plugin)`);
@@ -938,10 +990,133 @@ outcome counters for this open and, in `queued`, the deliveries it is still owed
 saved place, so they remain visible after reopen. The full handle has these reports and the
 subscriptions carrying `CommitEvent`. `event_bus_status()` also reports
 `access_denials_dropped`, the number of refusals the engine had no memory to count.
-Each event type's status names its `source` (a row change, a purge or a schedule),
-and each schedule's `state` is `running`,
-`waiting_for_code` or `unknown`, as `SHOW SCHEDULES` prints it.
+Each event type names its `source`. The live writer also reports each schedule's
+`state`. A separate reader can see the writer's job report through `SHOW SCHEDULES`.
 <!-- enforced by: a_plug_in_refusal_leaves_nothing_and_subscribers_hear_only_after_disk_confirms, a_sink_is_delivered_to_once_for_each_event, a_narrowed_reader_is_told_the_same_whatever_is_done_to_rows_it_may_not_see, scoped_commit_wakeups_coalesce_and_report_only_commit_numbers -->
+
+### Writing a program sink
+A program sink is Rust code of yours that contextdb calls with each event saved for it. Say a program keeps an embedding model in memory, and an agent
+hands it each finished turn. The turn is saved, and saving is done at once. The saved turn wakes two sinks: `embed` makes its vector, and `understand`
+asks a model what the agent wants. Neither waits for the other, and neither holds up a read or a write. The intent that `understand` saves wakes
+`suggest`, which searches for what the next turn may need. Which event goes to which sink is SQL, and is changed without touching the Rust code.
+```rust
+use contextdb::{Database, DatabaseOpenOptions, SinkError, SinkEvent, SinkPayload, Value, params};
+use std::{error::Error, sync::mpsc};
+
+const WIRING: &str = "
+    CREATE TABLE turns (id TEXT PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL);
+    CREATE TABLE turn_vectors (turn_id TEXT PRIMARY KEY REFERENCES turns(id), v VECTOR(3));
+    CREATE TABLE intents (turn_id TEXT PRIMARY KEY REFERENCES turns(id), intent TEXT NOT NULL);
+    CREATE EVENT TYPE turn_saved WHEN INSERT ON turns;  CREATE EVENT TYPE intent_saved WHEN INSERT ON intents;
+    CREATE SINK embed SUSPEND_AFTER_FAILURES 5;         CREATE SINK understand;         CREATE SINK suggest;
+    CREATE ROUTE to_embed EVENT turn_saved TO embed;    CREATE ROUTE to_understand EVENT turn_saved TO understand;
+    CREATE ROUTE to_suggest EVENT intent_saved TO suggest;
+";
+
+// Stands for a model in this process, or for a call to a server.
+fn embed(text: &str) -> Result<Vec<f32>, String> { Ok(vec![text.len() as f32, 1.0, 0.0]) }
+
+enum Embedded { Saved, Skipped(&'static str) }
+fn embed_turn(db: &Database, event: &SinkEvent) -> Result<Embedded, Box<dyn Error>> {
+    let SinkPayload::Row { values, .. } = &event.payload else { return Ok(Embedded::Skipped("not a row")) };
+    let id = &values["id"];
+    loop {
+        let found = db.execute("SELECT text FROM turns WHERE id = $id", &params! {"id" => id.clone()})?;
+        let Some(Value::Text(text)) = found.rows().first().map(|row| &row[0]) else { return Ok(Embedded::Skipped("turn deleted")) };
+        if matches!(text.trim(), "" | "OK") { return Ok(Embedded::Skipped("nothing to embed")) }
+        let vector = embed(text)?; // slow, and no transaction is open
+        let tx = db.transaction()?;
+        if !tx.guard_row_conditions("turns", "id", id, &[("text".to_owned(), Value::Text(text.clone()))])? {
+            continue; // the turn has changed since it was read: read it again
+        }
+        let save = "INSERT INTO turn_vectors (turn_id, v) VALUES ($id, $v) ON CONFLICT (turn_id) DO UPDATE SET v = $v";
+        tx.execute(save, &params! {"id" => id.clone(), "v" => vector})?;
+        match tx.commit() {
+            Ok(()) => return Ok(Embedded::Saved),
+            Err(contextdb::Error::ConditionalUpdateConflict { .. }) => {} // it changed just before the save: the same
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+#     let previous = std::env::current_dir()?;
+#     let path = std::env::temp_dir().join(contextdb::Uuid::new_v4().to_string());
+#     std::fs::create_dir(&path)?;
+#     std::env::set_current_dir(&path)?;
+    let mut options = DatabaseOpenOptions::default();
+    options.definition("wiring.sql", WIRING);
+    let db = Database::open_with_options("./agents", options)?;
+    let (tell, told) = mpsc::channel();
+    db.connect_sink("embed", None, move |db, event, response| {
+        match embed_turn(&db, &event) {
+            Ok(Embedded::Saved) => response.success(),
+            Ok(Embedded::Skipped(why)) => response.skip(why),
+            Err(error) => response.failure(SinkError::Transient(error.to_string())),
+        }
+        tell.send(()).ok();
+    })?;
+    for (id, text) in [("t-1", "book a table for four"), ("t-2", "OK")] {
+        db.execute("INSERT INTO turns (id, agent, text) VALUES ($id, 'scout', $text)", &params! {"id" => id, "text" => text})?;
+        told.recv()?; // only so that this example can print what the sink did
+    }
+    println!("{} vector", db.execute("SELECT turn_id FROM turn_vectors", &params! {})?.rows().len());
+#     assert_eq!(db.execute("SELECT turn_id FROM turn_vectors", &params! {})?.rows().len(), 1);
+#     drop(db);
+#     std::env::set_current_dir(previous)?;
+#     std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+```
+In a new folder it prints `1 vector`. `understand` and `suggest` are connected in the same way; until then their events are kept for them.
+
+**Save only if what you read is still so.** `guard_row_conditions` names the row and what you read in it. It answers `false` when the row has changed
+already, and the commit is refused with `ConditionalUpdateConflict` when it changes just before the save. Nothing has failed then, so do not say
+`failure`: read the row again and start over, as `embed_turn` does.
+
+**`db`** is the store, a `Database` like your own. It reads and writes as the principal that the second argument of `connect_sink` names; `None` is that
+of the `Database` the sink is connected through. With a principal it is no administrator, and what needs one answers `AdminRequired`. Use `db`, and
+not a clone of your own `Database`: a clone inside the code keeps the store open.
+
+**`event`** says what was saved: `event_id`, `route`, `event_type`, `committed_at_ms`, `cause` and `payload`. The payload of a changed row is
+`SinkPayload::Row` with its table, its operation and its values; a value too large to be carried is named in `omitted_columns`, and the row has it.
+
+**`response`** says how it ended. One event is out at a time, and the next one comes when you have said one of these:
+
+| | Say it when | Then |
+|---|---|---|
+| `response.success()` | the work is done | the next event comes |
+| `response.skip("why")` | there is nothing to do, or it can never succeed | the next event comes; `SHOW SINKS` counts it and shows the reason |
+| `response.failure(SinkError::Transient(..))` | it did not work, and may work later | the same event comes again after about one `MAINTENANCE_POLL_INTERVAL` |
+| `response.failure(SinkError::OutcomeUncertain(..))` | something outside may have been done or not | the same. A panic, or a `response` that is dropped, means this |
+
+You can say it later and from any thread. Move `db` and `response` to where the work goes on, and return:
+```rust
+# use contextdb::{Database, SinkEvent, SinkError};
+# fn understand_turn(_: &Database, _: &(), _: &SinkEvent) -> contextdb::Result<()> { Ok(()) }
+# fn register(db: &Database, client: std::sync::Arc<()>) -> contextdb::Result<()> {
+db.connect_sink("understand", None, move |db, event, response| {
+    let client = client.clone();
+    std::thread::spawn(move || match understand_turn(&db, &client, &event) { // your function: asks the model, saves the intent
+        Ok(()) => response.success(),
+        Err(error) => response.failure(SinkError::Transient(error.to_string())),
+    });
+})?;
+# Ok(())
+# }
+```
+- **contextdb sets no time limit.** Put one on your own call, and say `failure` when it has passed.
+- **The code uses the database as any program does,** with every statement and call. While it is being called, five are refused on its thread with
+  `CallbackReentry`: `PURGE`, `DROP SINK`, `ALTER SINK .. SKIP EVENT`, `REGENERATE STORE_ID` and `Database::seek_sink`.
+- **Code that never comes back** holds up its own sink alone. `ALTER SINK embed SKIP EVENT '812.0'` passes over the event, and the sink goes on; so do
+  `seek_sink`, new code for the sink, and `DROP SINK` with `CREATE SINK`. The old code runs on beside the new, and its response counts for nothing.
+- **Do slow work with no transaction open.** Read, ask the model, then begin the transaction that saves, with the guard in it.
+- **An event can come twice,** after a crash or a failure, with the same `event_id` and `route`. Save so that twice is the same as once, as `ON
+  CONFLICT .. DO UPDATE` does above, and give the two to a service outside as the key of the request.
+- **Failures one after another.** After five, `embed` above is suspended and stands still at its event; `ALTER SINK embed RESUME` starts it again.
+  `CREATE EVENT TYPE embed_stopped WHEN SINK embed SUSPENDED` makes an event of it that you can route. Without the clause it tries on.
+- **There is nothing to close.** The store closes when your last `Database` goes, whatever the code did with its `db`. Work that is still out then gets
+  `StoreClosed` from its next statement, and its event comes again at the next start.
 
 ## Who may see and write a row
 
@@ -954,9 +1129,9 @@ handle with no declared principal (`None`) acts as `Principal::HOST`, and each c
 events name the principal that made it. The engine's own commits name `system`, which no handle
 may act as: `Principal::try_from` refuses such a saved principal with `Error::PrincipalSystem`. Such a handle is a `ScopedDatabase`, which is never
 administrative: only the full handle `Database::open` gives may run `CREATE`, `ALTER`, `DROP`,
-`SET MEMORY_LIMIT`, `SHOW EVENTS`, `SHOW SINKS`, `SHOW FUNCTIONS`, `SHOW SCHEDULES`, and the two
-`SHOW VECTOR_*` statements, and only it has `declared_events` and the
-store's control calls, such as `set_memory_limit` and `run_maintenance_cycle`. `SHOW EVENTS`
+`SET MEMORY_LIMIT`, `SHOW EVENTS`, `SHOW SINKS`, `SHOW FUNCTIONS`, `SHOW SCHEDULES`,
+`SHOW MAINTENANCE_JOBS`, `VACUUM` and the two `SHOW VECTOR_*` statements. Only it has
+`declared_events`, `set_memory_limit` and `maintenance_jobs`. `SHOW EVENTS`
 prints the retained events newest first (default `LIMIT 100`). Its columns are `commit`,
 `index`, `at`, `type`, `subject`, `principal`, `caused_by`, `cascade_depth` and `body`.
 Every event in a commit shares its cause and depth, which are NULL and zero for an
@@ -1302,47 +1477,30 @@ keeps a one-bit binary code of every vector, an eighth of the size of its one-by
 is made once and replaced whole; a vector written after it waits in blocks of its own, each
 with its binary codes, until the partition is grouped again.
 
-`Database::run_maintenance_cycle` does this work in bounded steps; the engine worker runs it
-automatically unless the open chooses `Maintenance::Caller`. One call takes one step for each
-partition with an IVF due or being built, expires due retained rows, then seals at most
-4,096 unindexed vectors, each
-step in a commit of its own: begin, train centroids when needed, file the
-vectors under them, pack the groups into blocks, measure (twice), and put the new IVF in
-force. A partition is grouped again when the vectors written, removed or changed since reach
+Each partition's index build advances in bounded steps, each saved separately.
+The job trains centroids when needed, assigns each vector to a group, packs the groups
+into blocks, measures the index and puts the new IVF in force. A partition is grouped again when the vectors written, removed or changed since reach
 `CHANGE_PERCENT` of its IVF (20 when left out) or the removed or changed ones reach
 `TOMBSTONE_PERCENT` (10); `COMPACTION NONE` never groups it again. A regroup reuses its
 centres and group count until the partition doubles or its changed slots reach a turnover;
 then it trains again. Each build renews the partition mean and each centre from its packed
 members. `UNINDEXED_VECTOR_LIMIT` is a persisted, per-partition limit on vectors
 not yet in blocks, inspected with `SHOW UNINDEXED_VECTOR_LIMIT` and changed with
-`SET UNINDEXED_VECTOR_LIMIT`. Its default is one block of the column. A commit reaching the
-limit seals whole blocks of the partitions it touched in that commit; index building stays
-with maintenance.
+`SET UNINDEXED_VECTOR_LIMIT`. Its default is one block of the column. A write seals
+a block when the next vector will not fit or the count reaches the declared limit.
+Lowering the limit can leave vectors already due. A background job seals them.
+Vectors below the limit remain searchable however long they wait.
 <!-- enforced by: a_partition_is_grouped_again_only_when_its_changes_reach_the_declared_share, every_build_renews_the_mean_and_each_centroid_from_its_members -->
 
-The call returns a `MaintenanceReport`. Call again while
-`work_remaining` is `Some(true)`; `Some(false)` means there is no further runnable work,
-including compaction. Yield while `compaction_waiting_on` names a reader; the worker waits
-for its next poll. A field is `None` when the cycle did not measure it, never as a zero or a
-completion. Memory-stalled builds wait for room.
-Its `vector` field describes
-vector work:
-`maintenance_vectors_done` and `maintenance_vectors_remaining` (vectors), `remaining_partitions`
-(partitions with an IVF due or being built) and `stalled_partitions` (those whose last step
-the memory limit refused; a further cycle does nothing for them until the limit is raised, and
-with no limit declared none stall). All four fields are `Option<u64>`: `Some(0)` means zero
-and `None` means not measured, never completed. The program below loops until
-`work_remaining` is no longer `Some(true)`.
-The cycle also expires due retained rows; `expired_rows` counts removals and `deferred` counts
-protected rows. `delivered` counts delivered events and `compacted_pages` counts pages moved.
-Expiry handles newly due ranges and at most 8,192 older backlog rows per cycle, in
-commits of up to 1,024 keys. Inspect retained tables for protected rows counted by `deferred`;
-a deferred row can remain until its references allow deletion.
+Use `SHOW MAINTENANCE_JOBS` to see which partition is building and what a stalled
+job needs. Raising a limit can let the job resume. The expiry job of each retained
+table runs independently. A due row stays readable until the batch that removes it
+commits. A reference can keep a parent row past its expiry time.
 <!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives -->
 
-A step is worked out with no lock held, so a write waits only for a step's commit and a reader
-not at all, and a search made between two cycles finds every vector: it sees the IVF in
-force when the statement began, whole, or the one before it, whole, never a mix. An exact
+An index build computes each step outside the writer's turn. Other writes can go
+through during that work. A search uses the whole IVF in force when the statement
+began, even if the build finishes while the search runs. An exact
 search returns the same rows with the same distances whether or not vectors are sealed; sealed,
 it reads far fewer rows, and the result's `QueryResult::rows_examined` says how many it read.
 
@@ -1449,7 +1607,7 @@ it is without the bound.
 <!-- enforced by: a_distance_bound_cuts_the_search_and_answers_as_the_exact_scan_does, explain_names_the_distance_bound_a_search_is_cut_off_at, a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored -->
 
 ```text
-notes.embedding cannot be searched INDEXED for this statement now: its index is behind its writes, or the statement's filter leaves the index nothing to choose among; run a maintenance cycle, or use EXACT or AUTO
+notes.embedding cannot be searched INDEXED for this statement now: its index is behind its writes; try again when it is built, or use EXACT or AUTO
 ```
 
 `QueryResult::distance_evaluations` counts the work of a similarity search: the centroids it
@@ -1460,10 +1618,10 @@ exact one, and can count more when it leaves few groups out, because it estimate
 every vector it keeps; each of those counts an eighth of the bytes. `Database::explain`, and
 `ReadSession::explain`, return what a statement would do, without running it (the `EXPLAIN`
 statement under Statements gives the same lines as the rows of a `QUERY PLAN` column). This
-program builds a store of 2,000 vectors, runs maintenance as above, and searches it both ways:
+program builds a store of 2,000 vectors and searches it both ways.
 
 ```rust,no_run
-use contextdb::{params, Database, DatabaseOpenOptions, Maintenance};
+use contextdb::{params, Database, Error};
 
 // A number from -1 to 1 for each seed, the same on every machine.
 fn spread(seed: u64) -> f32 {
@@ -1482,9 +1640,8 @@ fn vector(id: u64) -> Vec<f32> {
 }
 
 fn main() -> contextdb::Result<()> {
-    let mut options = DatabaseOpenOptions::default();
-    options.maintenance = Maintenance::Caller;
-    let db = Database::open_with_options("./notes-index", options)?;
+    let db = Database::open("./notes-index")?;
+    db.execute("SET UNINDEXED_VECTOR_LIMIT 1", &params! {})?;
     db.execute(
         "CREATE TABLE notes (id INTEGER PRIMARY KEY, embedding VECTOR(8) INDEXING_THRESHOLD 1000)",
         &params! {},
@@ -1498,23 +1655,18 @@ fn main() -> contextdb::Result<()> {
     }
     tx.commit()?;
 
-    // Maintenance: seal the new vectors and group them, a bounded step at a time.
-    let mut cycles = 0;
-    loop {
-        let report = db.run_maintenance_cycle()?;
-        cycles += 1;
-        if report.work_remaining != Some(true) {
-            break;
-        }
-    }
-    println!("{cycles} cycles");
-
     let mut ids = Vec::new();
     for mode in ["EXACT", "INDEXED"] {
         let sql = format!(
             "SELECT id FROM notes ORDER BY embedding <=> $q USE VECTOR {mode} LIMIT 10"
         );
-        let found = db.execute(&sql, &params! { "q" => vector(5000) })?;
+        let query = params! { "q" => vector(5000) };
+        let found = loop {
+            match db.execute(&sql, &query) {
+                Err(Error::VectorIndexedRouteUnavailable { .. }) => std::thread::yield_now(),
+                result => break result?,
+            }
+        };
         println!("{mode}: {} distance evaluations", found.distance_evaluations());
         ids.push(found.rows().to_vec());
     }
@@ -1524,10 +1676,10 @@ fn main() -> contextdb::Result<()> {
 }
 ```
 
-It prints, for the first run (`./notes-index` must not exist):
+This example waits for the index. An application that needs an answer immediately can
+use `AUTO`. A run in a fresh folder prints the following output.
 
 ```text
-17 cycles
 EXACT: 2019 distance evaluations
 INDEXED: 225 distance evaluations
 the same ten rows: true
@@ -1646,15 +1798,12 @@ column with no `PARTITION_KEY` has one row in `SHOW VECTOR_PARTITIONS`, with `pa
 `{}`, and a partitioned column with no vector has none. A partition's `maintenance_state` is `idle`, `pending` (an IVF is due and not begun),
 `building` or `stalled`, and its `maintenance_reason` says why maintenance has work: `unindexed`,
 `changes`, `tombstones`, `damaged`, `memory_limit`, `disk_limit` or `disk_full`. For `pending`
-and `building` the `recovery_action` is `run a maintenance cycle`; for `stalled` it is
+and `building` the `recovery_action` is `none`. For `stalled` it is
 `raise the memory limit`, `raise the disk limit or free space` at the disk limit, or
 `free space on this disk` when the disk itself is full.
-The action is computed from state alone: `maintenance_reason = damaged` can accompany
-`idle` and `recovery_action = none`. In that case drive maintenance anyway: its work list
-checks the damaged IVF and queues a rebuild. Use the writing worker or an embedded
-`Database::run_maintenance_cycle`, or `.maintenance run` in a `contextdb --write` shell. This
-repairs a derived IVF only. A `StoreCorrupted` error from another record needs the store-damage procedure
-below, rather than repeated maintenance calls.
+`maintenance_reason = damaged` can accompany `idle` and `recovery_action = none`.
+The writer checks the damaged IVF and queues a rebuild. This repairs a derived IVF
+only. For `StoreCorrupted` on another record, see the store damage procedure below.
 
 ## Reading in order, paging and what a route decides
 
@@ -1735,8 +1884,7 @@ An open of a store this process already writes is refused at once with
 `DatabaseOpenInThisProcess` unless you give a deadline or cancel; use `clone()` for a second
 handle. To try once without waiting
 on contention, use `open_with_options` with `deadline` set to the current time of its clock.
-Set `maintenance = Maintenance::Caller` as well if the host must drive all maintenance;
-default options start a worker thread.
+Each writer starts its own background worker.
 The shell says that a writer holds the store, with its path and no process number, and waits too.
 <!-- enforced by: a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_cancel -->
 
@@ -1962,6 +2110,7 @@ notes/
   writer     short writer-startup admission marker
   writer.sock  optional request-channel socket on Linux, while registered
   space      what maintenance must remember past a commit the disk limit refused
+  jobs       the writer's latest job report for other sessions
   room       one page: the bytes the store's files hold, and the disk limit in force
   readers/   one small file per reader, while a statement of its runs
   work/      one folder per statement holding rows larger than memory, while it or its cursor runs
@@ -2045,8 +2194,7 @@ both, and nobody cleans anything by hand. Readers open and answer at once. The n
 reads the pages of the newest commit to prove it whole, not every page of the store. The free-page
 recovery a crash leaves owed is done in steps by maintenance with the store already open. Under a
 disk limit, while that recovery is owed, a write that finds the file within the room kept for
-recovery below the limit waits for it, or under `Maintenance::Caller` is refused with
-`DiskLimitExceeded` telling the host to run maintenance. Once it has ended, a store stopped at
+recovery below the limit waits for it. Once recovery ends, a store stopped at
 its disk limit serves a write that fits in the pages earlier commits freed. The historical figures and their source revisions
 belong in the [performance results](../../docs/performance/README.md).
 <!-- enforced by: a_kill_at_any_storage_call_of_a_commit_leaves_all_or_nothing, a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_whole_writing_open_reads_only_the_last_commit_pages, at_the_disk_limit_a_write_that_fits_is_not_refused, at_the_size_limit_a_write_takes_the_pages_earlier_commits_freed_once_it_releases_them -->
@@ -2057,8 +2205,9 @@ Declare `RETAIN n SECONDS`, `MINUTES`, `HOURS` or `DAYS` to expire rows during m
 The period starts at the commit that writes the row; existing rows start at the declaration of
 retention when that is later. A `TIMESTAMP EXPIRES` column overrides the period when non-NULL:
 its timestamp is when the row is due, and `i64::MAX` pins it. NULL uses the period. With no
-`RETAIN`, `EXPIRES` removes nothing. Reads never remove rows. The cycle removes due rows through
-DELETE's row-removal path and defers a parent still protected by references.
+`RETAIN`, `EXPIRES` removes nothing. Reads never remove rows. Expiry removes a row,
+updates its indexes and saves its events without firing a `DELETE` trigger.
+A parent protected by references waits until they allow deletion.
 `SYNC SAFE` is retained in the declaration; its sync-aware retention fence is not active
 in this version. It does not protect unsynced rows from expiry here.
 <!-- enforced by: each_retained_row_leaves_at_the_second_its_judgement_gives, every_script_gives_its_expected_output -->
@@ -2069,9 +2218,9 @@ A table keeps the version of a row that an `UPDATE` replaces or a `DELETE` remov
 none at all. `HISTORY CURRENT ONLY` is refused beside `IMMUTABLE`, and on a table that sends its
 rows out (one that declares neither `SYNC OFF` nor `SYNC PULL ONLY`) unless it also declares
 `SYNC CONFLICT KEEP LATEST`. `ALTER TABLE ... SET HISTORY CURRENT ONLY` hides the kept versions
-from its own commit on, and maintenance removes them in batches that each leave the store
-whole, counted in the report's `versions_removed`; `SET HISTORY ALL` keeps the versions of later
-changes again. A read session held at one moment (`into_one_moment`) still reads a row as it
+from its own commit on. A background job removes them in batches that each leave the store
+whole. The `finished` count of `dropped records` in `SHOW MAINTENANCE_JOBS` includes them.
+`SET HISTORY ALL` keeps the versions of later changes again. A read session held at one moment (`into_one_moment`) still reads a row as it
 stood, and `PURGE` removes a purged row's versions. `verify` counts their bytes in each table's
 `versions`.
 
@@ -2094,36 +2243,32 @@ vector payload/index structures, not the whole file or free space.
 To measure a stopped store from a shell, use `wc -c < ./notes/data` for file length and
 `du -k ./notes/data` for allocated KiB, then compare against your application's own current
 data-byte total. Neither is per-table or free-space accounting. Deleted and expired pages
-are reused by later writes, and the maintenance cycle compacts them: space that no commit used
-for the whole interval is given back when it is at least the start share of the file. The
-interval is `MIN_INTERVAL` (60 seconds when the store declares none; `MIN_INTERVAL 0` makes it
-one commit) and the start share `START_RATIO` (0.05). The cycle then moves pages toward the
-start of the file, at most 256 in one cycle, or one whole value when a single value spans
-more, until free pages fall to `STOP_RATIO` (0.02), and
-the free pages left at the end of the file are cut off `data`. `compacted_pages` counts the
-pages a cycle moved, `reclaimed_bytes` the bytes `data` lost over the cycle, and a cycle reports `compaction_waiting_on` while a reader still holds pages
-it moved. A store that keeps taking new rows while as many old ones expire stays at about one
-size, and after erasing, pages freed in small pieces close below a value that spans several
-pages are cleared so that the value moves down and the file shortens.
+are reused by later writes. The compaction job gives unused space back to the disk
+when it stays free for `MIN_INTERVAL` (60 seconds by default) and reaches `START_RATIO`
+(0.05 by default). `MIN_INTERVAL 0` makes the interval one commit. Each step moves
+up to 256 pages toward the start of the file, or a whole value if it spans more pages.
+The job stops at `STOP_RATIO` (0.02 by default). Free pages at the end of `data` are cut off.
+
+Run `VACUUM` to reclaim space even below the automatic threshold. It waits for free page
+recovery and compacts in small saves, allowing other writes between them. It returns
+`given_back_bytes` and `waits_for`. If a reader still holds pages, `waits_for` says
+`readers`. Otherwise it is NULL. Run `VACUUM` as a statement of its own.
 <!-- enforced by: a_season_stays_level, a_compaction_pass_ends_with_a_large_block_at_the_end_of_the_file -->
 
 `START_RATIO` must exceed `STOP_RATIO`, including after a reset to `DEFAULT`. A writer
-refuses to open a store with equal or reversed ratios (`StoreCorrupted`). If an older
-version saved such a pair after a reset, use that version to reset both ratios before
-upgrading with `SET STORAGE_COMPACTION START_RATIO DEFAULT` and
-`SET STORAGE_COMPACTION STOP_RATIO DEFAULT`.
+refuses to open a store with equal or reversed ratios (`StoreCorrupted`).
 <!-- enforced by: numbers_and_events_past_their_bounds_are_refused_or_damage -->
 
 After a kill, if the newest saved commit is damaged on disk, the store opens on the commit
 before it and says so: `Database::opened_past_damage()` returns that commit's number for the
-life of the handle, the shell prints a notice at open, and `.maintenance status` shows
-`opened_past_damage`. A read session answers the same only on a store opened from a folder
+life of the handle and the shell prints a notice at open.
+A read session answers the same only on a store opened from a folder
 marked read-only; on an ordinary folder it reads the commit before and answers `None`, and the
 report is the writer's. If that open then fails, its error is `OpenedPastDamage`, naming the
 cause. The dropped commit's rows are gone and earlier rows are intact; restore them from a
 backup or the source data if they matter. A cleanly closed store is not checked at open; damage
 there is `StoreCorrupted` when read, and a damaged header slot there refuses the open.
-<!-- enforced by: a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status, an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause, a_two_phase_commit_is_not_read_at_open, a_damaged_two_phase_slot_refuses_the_open -->
+<!-- enforced by: a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_store_opened_past_a_damaged_commit_names_the_commit_once, an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause, a_two_phase_commit_is_not_read_at_open, a_damaged_two_phase_slot_refuses_the_open -->
 
 A store's `data` carries its store format number, written and flushed to disk (fsync) when the
 store is created; `ReadSession::store_format()` returns it as a `StoreFormat`, the number and the
@@ -2165,7 +2310,7 @@ contextdb ./notes --write    read and write it, creating it if it is missing
 ```
 
 `--write` opens without the store's code, which the program that owns the store gives: its
-schedules wait for that program, and a write to a table with a trigger is refused with
+callback schedules wait for that program, and a write that needs an unregistered Rust trigger is refused with
 `CallbackMissing` naming the trigger.
 
 A statement ends at `;`. `BEGIN;`, `COMMIT;` and `ROLLBACK;` run a transaction, which needs

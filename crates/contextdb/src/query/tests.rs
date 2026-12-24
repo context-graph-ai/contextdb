@@ -8,7 +8,7 @@ use crate::schema::Catalog;
 use crate::sql::ast::Statement;
 use crate::store::{ChangeSet, Key, Store};
 use crate::{
-    Database, DatabaseOpenOptions, Maintenance,
+    Database, DatabaseOpenOptions,
     types::{Ceiling, Value},
 };
 
@@ -31,10 +31,8 @@ fn a_real_compares_as_a_key_holds_it() {
 fn a_json_literal_is_read_once_for_one_statement() {
     let quota = Quota::new(Ceiling::Unlimited).expect("a statement quota");
     let folder = crate::vector::tests::fresh("json-cache");
-    let options = DatabaseOpenOptions {
-        maintenance: Maintenance::Caller,
-        ..DatabaseOpenOptions::default()
-    };
+    let mut options = DatabaseOpenOptions::default();
+    options.hold_background_work();
     let db = Database::open_with_options(&folder, options.clone()).unwrap();
     let no = crate::params! {};
     for sql in [

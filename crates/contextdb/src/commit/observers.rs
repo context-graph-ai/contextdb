@@ -3,9 +3,9 @@ use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{SyncSender, TrySendError};
 
-thread_local! { static HOST: RefCell<Vec<*const Open>> = const { RefCell::new(Vec::new()) }; }
-pub(crate) fn active(open: &Open) -> bool {
-    HOST.with(|held| held.borrow().contains(&(open as *const Open)))
+thread_local! { static HOST: RefCell<Vec<*const OpenStore>> = const { RefCell::new(Vec::new()) }; }
+pub(crate) fn active(open: &OpenStore) -> bool {
+    HOST.with(|held| held.borrow().contains(&(open as *const OpenStore)))
 }
 struct Host;
 impl Drop for Host {
@@ -28,13 +28,14 @@ pub(crate) enum Sent {
     Scoped(SyncSender<TxId>),
 }
 pub(crate) type Subscribers = (Vec<(Sent, Lease)>, u64, u64);
-impl Open {
+impl OpenStore {
     pub(crate) fn host<T>(&self, call: impl FnOnce(&dyn DatabasePlugin) -> T) -> T {
         if self.plugin.is_none() {
             return call(&CorePlugin);
         }
-        HOST.with(|held| held.borrow_mut().push(self as *const Open));
+        HOST.with(|held| held.borrow_mut().push(self as *const OpenStore));
         let _host = Host;
+        let _locks = crate::memory::OuterLocks::take();
         call(self.plugin())
     }
     pub(crate) fn plugin(&self) -> &dyn DatabasePlugin {
@@ -75,7 +76,7 @@ impl Open {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.host(|plugin| plugin.after_commit(changes, source))
         }));
-        let (subscribers, sent, dropped) = &mut *locked(&self.subscribers);
+        let (subscribers, sent, dropped) = &mut *ordered(&self.subscribers);
         fn keep<T>(
             result: std::result::Result<(), TrySendError<T>>,
             sent: &mut u64,

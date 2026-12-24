@@ -1,3 +1,24 @@
+fn sink_state(db: &Database, name: &str) -> contextdb::JobState {
+    db.maintenance_jobs()
+        .unwrap()
+        .iter()
+        .find(|job| matches!(&job.job,contextdb::JobName::Sink{sink} if sink == name))
+        .unwrap()
+        .state
+        .clone()
+}
+
+fn sink_clock() -> (
+    Arc<std::sync::atomic::AtomicU64>,
+    contextdb::DatabaseOpenOptions,
+) {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(1_800_000_000));
+    (now.clone(), clock_options(Arc::new(At(now))))
+}
+fn next_poll(now: &std::sync::atomic::AtomicU64) {
+    now.fetch_add(60, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The `SHOW EVENTS` rows of the row events, newest first.
 fn row_events(db: &Database) -> Vec<Shown> {
     let saved = shown(db, "SHOW EVENTS LIMIT 1000000");
@@ -46,15 +67,18 @@ fn a_table_no_route_selects_saves_no_row_event_and_a_pass_reads_none() {
     // A route on another table selects none of these rows: each commit saved its summary alone.
     assert!(row_events(&db).is_empty());
     assert_eq!(listed(&db, "commit"), commits + 3);
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!((report.delivered, report.deferred), (Some(0), Some(0)));
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(
+        (report.delivered, report.deferred_deliveries),
+        (Some(0), Some(0))
+    );
     let metrics = db.sink_metrics("outgoing").unwrap();
     assert_eq!((metrics.entries_examined, metrics.queued), (0, 0));
     assert_eq!(sink_row(&db, "outgoing")["waiting"], Value::Int64(0));
     // The routed table beside it saves its row and delivers it.
     run(&db, "INSERT INTO queued VALUES (1, 'x')");
     assert_eq!(row_events(&db).len(), 1);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(row_ids(&kept), [1]);
 }
 
@@ -87,13 +111,16 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     assert_eq!(unseen["blocked_on_event"], Value::Null);
     assert!(whole(&unseen, "waiting_bytes") > 0);
     assert_eq!(unseen["max_waiting_bytes"], Value::Null);
-    assert_eq!(unseen["max_attempts"], Value::Null);
+    assert_eq!(unseen["suspend_after_failures"], Value::Null);
     assert_eq!(unseen["overflow_policy"], text("drop-oldest"));
     assert_eq!(unseen["missed_deliveries"], Value::Int64(0));
     assert_reported_metrics(&db.sink_metrics("early").unwrap(), &unseen);
     let early = connect(&db, "early").events;
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!((report.delivered, report.deferred), (Some(3), Some(3)));
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(
+        (report.delivered, report.deferred_deliveries),
+        (Some(3), Some(3))
+    );
     assert_eq!(row_ids(&early), [1, 2, 3]);
     let delivered: Vec<_> = {
         let events = early.lock().unwrap();
@@ -125,7 +152,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     db.seek_sink("early", Some(delivered[1])).unwrap();
     assert_eq!(db.sink_metrics("early").unwrap().entries_examined, 0);
     assert_eq!(sink_row(&db, "early")["waiting"], Value::Int64(2));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     let again = early.lock().unwrap();
     assert!(
         again[3..]
@@ -139,7 +166,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
         events: late,
         connection,
     } = connect(&db, "late");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(3));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(3));
     assert_eq!(row_ids(&late), [1, 2, 3]);
     // Seeking to the reserved u32::MAX index moves to index 0 of the next commit without
     // corrupting the sink position record.
@@ -149,7 +176,7 @@ fn each_sink_keeps_its_own_place_and_seek_sink_sends_it_back_or_refuses_by_name(
     )
     .unwrap();
     assert_eq!(sink_row(&db, "early")["waiting"], Value::Int64(2));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     let after_max = early.lock().unwrap();
     assert!(
         after_max[5..]
@@ -256,8 +283,11 @@ fn a_long_backlog_for_a_sink_with_no_code_is_passed_over_while_a_connected_sink_
         db.execute("INSERT INTO small VALUES ($id)", &params! { "id" => id })
             .unwrap();
     }
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!((report.delivered, report.deferred), (Some(3), Some(10_000)));
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(
+        (report.delivered, report.deferred_deliveries),
+        (Some(3), Some(10_000))
+    );
     assert_eq!(row_ids(&active), [1, 2, 3]);
     // The pass read none of the paused sink's backlog, and the active sink's own three alone.
     let paused = db.sink_metrics("paused").unwrap();
@@ -345,7 +375,8 @@ fn an_event_type_may_not_take_a_name_the_engine_saves_its_own_events_under() {
 #[test]
 fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_without_its_text() {
     let folder = folder("function-sink");
-    let db = open(&folder);
+    let (now, options) = sink_clock();
+    let db = open_with(&folder, options).unwrap();
     db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
         "CREATE TABLE runs (id INT PRIMARY KEY, label TEXT NOT NULL)",
@@ -358,7 +389,9 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         "INSERT INTO jobs VALUES (2, NULL)",
         "INSERT INTO jobs VALUES (3, 'c')",
     ]);
-    let refused = db.connect_sink("runner", None, |_| Ok(())).err();
+    let refused = db
+        .connect_sink("runner", None, |_, _, answer| answer.success())
+        .err();
     assert!(
         matches!(refused, Some(Error::SinkIsSqlFunction { .. })),
         "{refused:?}"
@@ -371,11 +404,11 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     );
     // The jobs are committed; the runs wait for delivery.
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 0);
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
     assert_eq!(rows(&db, "SELECT id FROM runs"), [[Value::Int64(1)]]);
     let shown = sink_row(&db, "runner");
-    assert_eq!(shown.len(), 15);
+    assert_eq!(shown.len(), 19);
     assert_eq!(shown["type"], text("function"));
     assert!(!db.event_bus_status().unwrap().sinks[0].callback_registered);
     assert_eq!(shown["connected"], Value::Bool(false));
@@ -391,8 +424,9 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert!(!report.live);
     assert_reported_metrics(&report.sinks[0].metrics, &shown);
     drop((report, offline));
-    // A refused delivery is tried again in a later cycle, in order, until the function takes it.
-    db.run_maintenance_cycle().unwrap();
+    // A refused delivery is tried again at the next poll.
+    next_poll(&now);
+    db.finish_background_work().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 1);
     assert_eq!(sink_row(&db, "runner")["attempts"], Value::Int64(2));
     assert_eq!(db.sink_metrics("runner").unwrap().retried, 1);
@@ -403,7 +437,8 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         "ALTER TABLE jobs ADD COLUMN fallback TEXT DEFAULT 'none'",
         use_fallback,
     ]);
-    let report = db.run_maintenance_cycle().unwrap();
+    next_poll(&now);
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(2));
     assert_eq!(report.work_remaining, Some(false));
     let runs = rows(&db, "SELECT id, label FROM runs ORDER BY id");
@@ -421,9 +456,9 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(metrics.retried, 2);
     // A delivery saved with its effects is never run again.
     close(db);
-    let db = open(&folder);
+    let db = open_with(&folder, clock_options(Arc::new(At(now.clone())))).unwrap();
     assert_eq!(db.sink_metrics("runner").unwrap().entries_examined, 0);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 3);
     let label = "x".repeat(2 << 10);
     let omit_label =
@@ -436,7 +471,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
     assert_eq!(body["omitted_columns"][0], "label");
     run(&db, "UPDATE jobs SET label = 'current' WHERE id = 4");
     run(&db, use_fallback);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let latest = rows(&db, "SELECT id, label FROM runs WHERE id = 4");
     assert_eq!(latest, [row(4, "current")]);
 
@@ -447,10 +482,11 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
         &format!("INSERT INTO jobs (id, label) VALUES (5, '{label}')"),
         use_fallback,
     ]);
+    next_poll(&now);
     let events = row_events(&db);
     assert_eq!(json(&events[0], "body")["omitted_columns"][0], "label");
     let pending = shown_event_id(&events[0]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let shown = sink_row(&db, "runner");
     assert_eq!(shown["attempts"], Value::Int64(1));
     assert_eq!(shown["last_failure"], text("function failed"));
@@ -463,7 +499,8 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
 
     // The retry cannot bind the omitted label once the source row is gone.
     run(&db, "DELETE FROM jobs WHERE id = 5");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    next_poll(&now);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let metrics = db.sink_metrics("runner").unwrap();
     assert_eq!(metrics.blocked_on_event, None);
     assert_eq!(metrics.queued, 0);
@@ -477,7 +514,7 @@ fn a_function_sink_commits_its_writes_with_its_bookmark_and_saves_a_refusal_with
 }
 
 #[test]
-fn skip_and_attempt_limits_settle_failed_deliveries() {
+fn skip_and_resume_advance_a_suspended_sink() {
     let db = open(&folder("sink-skip"));
     db.run_all(&[
         "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
@@ -489,7 +526,7 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
         "INSERT INTO jobs VALUES (1, NULL)",
         "INSERT INTO jobs VALUES (2, 'good')",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let blocked = sink_row(&db, "out");
     let Value::Text(event) = &blocked["blocked_on_event"] else {
         panic!("failed delivery must identify its event: {blocked:?}");
@@ -499,7 +536,7 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
     assert!(matches!(err, Error::SinkNotDeclared { .. }));
     assert!(matches!(
         refusal(&db, &format!("{skip} ROUTE wrong")),
-        Error::SinkDeliveryNotOwed { .. }
+        Error::SinkNotAtEvent { .. }
     ));
     let commits = listed(&db, "commit");
     let scanned = db.sink_metrics("out").unwrap().entries_examined;
@@ -507,19 +544,25 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
     run(&db, &format!("{skip} ROUTE to_out"));
     assert_eq!(db.sink_metrics("out").unwrap().entries_examined, scanned);
     assert_eq!(listed(&db, "commit"), commits);
-    assert!(matches!(
-        refusal(&db, &skip),
-        Error::SinkDeliveryNotOwed { .. }
-    ));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert!(matches!(refusal(&db, &skip), Error::SinkNotAtEvent { .. }));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
 
     run(&db, "INSERT INTO jobs VALUES (3, NULL)");
     run(&db, "INSERT INTO jobs VALUES (4, 'also good')");
     run(
         &db,
-        "CREATE OR REPLACE SINK out FUNCTION record_run MAX_ATTEMPTS 1",
+        "CREATE OR REPLACE SINK out FUNCTION record_run SUSPEND_AFTER_FAILURES 1",
     );
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    let suspended = sink_row(&db, "out");
+    assert_eq!(suspended["state"], text("suspended"));
+    assert_eq!(suspended["waiting"], Value::Int64(2));
+    let Value::Text(at) = &suspended["blocked_on_event"] else {
+        panic!("missing failed event")
+    };
+    run(&db, &format!("ALTER SINK out SKIP EVENT '{at}'"));
+    run(&db, "ALTER SINK out RESUME");
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(
         rows(&db, "SELECT id FROM runs ORDER BY id"),
         [[Value::Int64(2)], [Value::Int64(4)]]
@@ -528,29 +571,29 @@ fn skip_and_attempt_limits_settle_failed_deliveries() {
     assert_eq!(position["waiting"], Value::Int64(0));
     assert_eq!(position["waiting_bytes"], Value::Int64(0));
     assert_eq!(position["blocked_on_event"], Value::Null);
-    assert_eq!(position["max_attempts"], Value::Int64(1));
+    assert_eq!(position["suspend_after_failures"], Value::Int64(1));
     assert_eq!(position["missed_deliveries"], Value::Int64(2));
     assert_eq!(position["last_failure"], text("function failed"));
     db.verify().expect("settled deliveries leave a sound store");
 }
 
 #[test]
-fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
+fn a_sql_sink_follows_its_own_reactions_past_the_trigger_limit() {
     let db = open(&folder("sink-cascade"));
     db.run_all(&[
         "SET CASCADE_DEPTH_LIMIT 2",
         "CREATE TABLE jobs (id INT PRIMARY KEY, n INT NOT NULL)",
-        "CREATE FUNCTION advance AS 'UPDATE jobs SET n = n + 1 WHERE id = $jobs.id'",
+        "CREATE FUNCTION advance AS 'UPDATE jobs SET n = n + 1 WHERE id = $jobs.id AND n < 13'",
         "CREATE EVENT TYPE changed WHEN UPDATE ON jobs",
         "CREATE SINK out FUNCTION advance",
         "CREATE ROUTE to_out EVENT changed TO out",
         "INSERT INTO jobs VALUES (1, 0)",
         "UPDATE jobs SET n = 10 WHERE id = 1",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    assert_eq!(int(&db, "SELECT n FROM jobs"), 12);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(4));
+    assert_eq!(int(&db, "SELECT n FROM jobs"), 13);
     let events = row_events(&db);
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
     for (depth, event) in events.iter().rev().enumerate() {
         assert_eq!(whole(event, "cascade_depth"), depth as i64);
     }
@@ -558,18 +601,18 @@ fn a_sql_sink_stops_its_own_reactions_at_the_declared_depth() {
         let prior = shown_event_id(&pair[1]).to_string();
         assert_eq!(pair[0]["caused_by"], text(&prior));
     }
-    assert_eq!(events[2]["caused_by"], Value::Null);
+    assert_eq!(events[3]["caused_by"], Value::Null);
     let sink = sink_row(&db, "out");
-    assert_eq!(sink["last_failure"], text("cascade limit"));
-    assert_eq!(sink["missed_deliveries"], Value::Int64(1));
+    assert_eq!(sink["last_failure"], Value::Null);
+    assert_eq!(sink["missed_deliveries"], Value::Int64(0));
     assert_eq!(sink["waiting"], Value::Int64(0));
     run(&db, "UPDATE jobs SET n = 20 WHERE id = 1");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
-    assert_eq!(int(&db, "SELECT n FROM jobs"), 22);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
+    assert_eq!(int(&db, "SELECT n FROM jobs"), 20);
 }
 
 #[test]
-fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
+fn a_callback_can_write_past_the_trigger_limit_without_leaking_its_cause() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
     for (name, full) in [("callback-depth", false), ("callback-depth-full", true)] {
@@ -592,8 +635,8 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
         let writer = db.clone();
         let callback_clock = now.clone();
         let _code = db
-            .connect_sink("out", None, move |event| {
-                let json = serde_json::to_value(event).unwrap();
+            .connect_sink("out", None, move |_, event, answer| {
+                let json = serde_json::to_value(&event).unwrap();
                 assert_eq!(json["event_id"], event.event_id.to_string());
                 assert_eq!(json["committed_at_ms"], event.committed_at_ms);
                 assert_eq!(json["route"], "to_out");
@@ -615,86 +658,63 @@ fn a_callback_can_write_up_to_the_limit_without_leaking_its_cause() {
                     callback_clock.store(3456, SeqCst);
                     run(&writer, "INSERT INTO t VALUES (2)");
                     callback_clock.store(4567, SeqCst);
-                } else {
+                } else if id == 2 {
                     assert_eq!(event.committed_at_ms, 3456);
                     let cause = event.cause.unwrap();
                     assert_eq!(cause.event_id(), parent.lock().unwrap().unwrap());
                     assert_eq!(cause.depth(), 1);
-                    assert_eq!(json["cause"], serde_json::json!({
-                        "event_id": cause.event_id().to_string(), "depth": 1,
-                    }));
-                    let restored: CommitCause = serde_json::from_value(json["cause"].clone()).unwrap();
+                    assert_eq!(
+                        json["cause"],
+                        serde_json::json!({
+                            "event_id": cause.event_id().to_string(), "depth": 1,
+                        })
+                    );
+                    let restored: CommitCause =
+                        serde_json::from_value(json["cause"].clone()).unwrap();
                     assert_eq!(restored.event_id(), cause.event_id());
                     assert_eq!(restored.depth(), cause.depth());
                     let saved = saved_events(&writer);
                     assert!(saved.contains(&event.event_id));
-                    let sql = "INSERT INTO t VALUES (3)";
-                    let check_refusal = |refused| {
-                        assert!(
-                            matches!(&refused, Error::SinkCascadeDepthExceeded { sink, depth: 2 } if sink == "out"),
-                            "{refused:?}"
-                        );
-                    };
-
-                    check_refusal(refusal(&writer, sql));
-                    assert_eq!(saved_events(&writer), saved, "the statement deleted nothing");
-
                     let tx = writer.transaction().unwrap();
-                    run(&tx, sql);
-                    check_refusal(tx.commit().unwrap_err());
-                    assert_eq!(saved_events(&writer), saved, "the transaction deleted nothing");
-
-                    check_refusal(refusal(&writer, "SET CASCADE_DEPTH_LIMIT 4"));
-                    assert_eq!(saved_events(&writer), saved, "SET deleted nothing");
-                    check_refusal(writer.set_memory_limit(64 * 1024 * 1024u64).unwrap_err());
-                    assert_eq!(saved_events(&writer), saved, "set_memory_limit deleted nothing");
+                    run(&tx, "INSERT INTO t VALUES (3)");
+                    tx.commit().unwrap();
+                    run(&writer, "SET CASCADE_DEPTH_LIMIT 4");
+                    writer.set_memory_limit(64 * 1024 * 1024u64).unwrap();
                     let limit = writer.disk_limit().unwrap();
-                    check_refusal(writer.set_disk_limit(limit).unwrap_err());
-                    assert_eq!(saved_events(&writer), saved, "set_disk_limit deleted nothing");
-                    // A no-op declaration takes the same checks. Another writer can turn
-                    // it into a real declaration before commit by dropping its table.
-                    let tx = writer.transaction().unwrap();
-                    if full {
-                        run(&tx, "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY)");
-                    } else {
+                    writer.set_disk_limit(limit).unwrap();
+                    if !full {
+                        let tx = writer.transaction().unwrap();
                         run(&tx, "CREATE TABLE IF NOT EXISTS spare (id INT PRIMARY KEY)");
                         std::thread::scope(|scope| {
-                            scope.spawn(|| run(&writer, "DROP TABLE spare")).join().unwrap();
-                        });
-                    }
-                    let before = saved_events(&writer);
-                    check_refusal(tx.commit().unwrap_err());
-                    assert_eq!(saved_events(&writer), before);
-                    if full {
-                        // A duplicate insert on another thread still makes room.
-                        let refused = std::thread::scope(|scope| {
                             scope
-                                .spawn(|| refusal(&writer, "INSERT INTO t VALUES (1)"))
+                                .spawn(|| run(&writer, "DROP TABLE spare"))
                                 .join()
-                                .unwrap()
+                                .unwrap();
                         });
-                        assert!(matches!(refused, Error::UniqueViolation { .. }), "{refused:?}");
-                        assert!(!still_saved(&writer, saved[0]), "the ordinary write made room");
+                        tx.commit().unwrap();
                     }
                     *checked_in_callback.lock().unwrap() = true;
+                } else {
+                    assert_eq!(id, 3);
+                    assert_eq!(event.cause.unwrap().depth(), 2);
                 }
-                Ok(())
+                answer.success()
             })
             .unwrap();
         now.store(1234, SeqCst);
         run(&db, "INSERT INTO t VALUES (1)");
         now.store(2345, SeqCst);
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.finish_background_work().unwrap();
         assert!(*checked.lock().unwrap(), "{report:?}");
         if !full {
-            assert_eq!(report.delivered, Some(2));
-            run(&db, "INSERT INTO t VALUES (3)");
+            assert_eq!(report.delivered, Some(3));
+            run(&db, "INSERT INTO t VALUES (4)");
             assert_eq!(
                 row_events(&db)
                     .iter()
                     .map(|r| whole(r, "cascade_depth"))
                     .collect::<Vec<_>>(),
-                [0, 1, 0]
+                [0, 2, 1, 0]
             );
         }
     }
@@ -723,27 +743,27 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     let called = Arc::new(Mutex::new(Vec::new()));
     let into = called.clone();
     let uncertain = db
-        .connect_sink("out", None, move |event| {
+        .connect_sink("out", None, move |_, event, answer| {
             into.lock().unwrap().push(event.route.clone());
-            Err(contextdb::SinkError::OutcomeUncertain("retry".into()))
+            answer.failure(contextdb::SinkError::OutcomeUncertain("retry".into()))
         })
         .unwrap();
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!(report.deferred, Some(1));
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(report.deferred_deliveries, Some(1));
     assert_eq!(report.work_remaining, Some(false));
     assert_eq!(*called.lock().unwrap(), ["a"], "z must wait for a");
     uncertain.disconnect();
     called.lock().unwrap().clear();
     let into = called.clone();
-    let retrying = db.connect_sink("out", None, move |event| {
+    let retrying = db.connect_sink("out", None, move |_, event, answer| {
         into.lock().unwrap().push(event.route.clone());
         if event.route == "a" {
-            return Ok(());
+            return answer.success();
         }
-        Err(contextdb::SinkError::Transient("later".into()))
+        answer.failure(contextdb::SinkError::Transient("later".into()))
     });
     let retrying = retrying.expect("connect code that asks to be tried again");
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(
         *called.lock().unwrap(),
         ["a", "z"],
@@ -756,25 +776,26 @@ fn sibling_routes_go_in_name_order_and_a_retry_waits_for_a_later_poll() {
     );
     drop(retrying);
     let kept = connect(&db, "out");
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
     let events = kept.events.lock().unwrap();
     assert!(events.iter().map(|e| e.route.as_str()).eq(["z"]));
     drop(events);
     drop(kept);
 
-    run(&db, "CREATE OR REPLACE SINK out MAX_ATTEMPTS 1");
+    run(&db, "CREATE OR REPLACE SINK out SUSPEND_AFTER_FAILURES 1");
     let _connection = db
-        .connect_sink("out", None, |_| {
-            Err(contextdb::SinkError::Transient("later".into()))
+        .connect_sink("out", None, |_, _, answer| {
+            answer.failure(contextdb::SinkError::Transient("later".into()))
         })
         .unwrap();
     run(&db, "INSERT INTO t VALUES (2)");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let position = sink_row(&db, "out");
-    assert_eq!(position["missed_deliveries"], Value::Int64(2));
-    assert_eq!(position["waiting_bytes"], Value::Int64(0));
-    assert_eq!(position["blocked_on_event"], Value::Null);
+    assert_eq!(position["missed_deliveries"], Value::Int64(0));
+    assert_eq!(position["waiting"], Value::Int64(2));
+    assert_eq!(position["state"], text("suspended"));
+    assert!(matches!(position["blocked_on_event"], Value::Text(_)));
     close(db);
 }
 
@@ -804,7 +825,7 @@ fn a_function_sink_decodes_only_the_values_it_reads() {
     insert(&db, 1);
     close(db);
     let db = open_limited(&folder, LIMIT);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(rows(&db, "SELECT id FROM seen"), [[Value::Int64(1)]]);
     close(db);
     let db = open(&folder);
@@ -816,10 +837,10 @@ fn a_function_sink_decodes_only_the_values_it_reads() {
     insert(&db, 2);
     close(db);
     let db = open_limited(&folder, LIMIT);
-    let refused = db.run_maintenance_cycle();
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(report.memory_refused, Some(true));
     assert!(
-        matches!(refused, Err(Error::MemoryLimitExceeded { .. })),
-        "{refused:?}"
+        matches!(sink_state(&db,"bodies"),contextdb::JobState::Waits(w) if matches!(&w[..],[contextdb::WaitsFor::Memory{..}]))
     );
     let shown = sink_row(&db, "bodies");
     assert_eq!(shown["waiting"], Value::Int64(1));
@@ -903,10 +924,9 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
     }
     close(db);
     let db = open_audited(&folder, false);
-    let missing = db.run_maintenance_cycle();
+    db.finish_background_work().unwrap();
     assert!(
-        matches!(&missing, Err(Error::CallbackMissing { declaration, .. }) if declaration == "audited"),
-        "{missing:?}"
+        matches!(sink_state(&db,"recorder"),contextdb::JobState::Waits(w) if matches!(&w[..],[contextdb::WaitsFor::Code]))
     );
     assert_eq!(saved_events(&db), saved, "the delivery deleted nothing");
     let shown = sink_row(&db, "recorder");
@@ -918,7 +938,7 @@ fn at_a_full_disk_a_refused_declaration_or_missing_code_deletes_no_saved_event()
     // With the code back and room to write, the delivery is made.
     let db = open_audited(&folder, true);
     db.set_disk_limit(data_file(&folder) + (1 << 20)).unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     assert_eq!(rows(&db, "SELECT id FROM audit"), [[Value::Int64(1)]]);
     close(db);
 }
@@ -942,26 +962,26 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
         "INSERT INTO secret VALUES (1, NULL)",
     ]);
     let first = connect(&db, "first");
-    let narrowed = db.connect_sink("second", Some(agent("reader")), |_| Ok(()));
+    let narrowed = db.connect_sink("second", Some(agent("reader")), |_, _, answer| {
+        answer.success()
+    });
     let narrowed = narrowed.expect("connect code that reads as an agent");
-    let failed = db.run_maintenance_cycle();
+    db.finish_background_work().unwrap();
     assert!(
-        matches!(failed, Err(Error::SchemaInvalid { .. })),
-        "{failed:?}"
+        matches!(sink_state(&db,"second"), contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::SchemaInvalid{..}))
     );
     assert_eq!(row_ids(&first.events), [1]);
     assert_eq!(sink_row(&db, "first")["waiting"], Value::Int64(0));
     drop(narrowed);
     let second = connect(&db, "second");
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
     assert_eq!(row_ids(&first.events), [1], "the first sink is called once");
     assert_eq!(row_ids(&second.events), [1]);
     drop((first, second));
     close(db);
 
-    // If flushing a callback answer before a SQL sink fails, the fallback flush at the end of
-    // the pass still has the answer and saves it, so the callback is never called twice.
+    // A refused save keeps the answer for the retry. The callback runs only once.
     struct FailOnce(std::sync::atomic::AtomicBool);
     impl contextdb::DatabasePlugin for FailOnce {
         fn before_commit(
@@ -976,7 +996,7 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
         }
     }
     let fail = Arc::new(FailOnce(std::sync::atomic::AtomicBool::new(false)));
-    let mut opts = contextdb::DatabaseOpenOptions::default();
+    let (now, mut opts) = sink_clock();
     opts.plugin = Some(fail.clone());
     let db = open_with(&support::folder("answer-kept-on-flush-failure"), opts).unwrap();
     db.run_all(&[
@@ -990,22 +1010,23 @@ fn an_answer_is_saved_when_choosing_for_a_later_sink_fails() {
         "INSERT INTO t VALUES (1)",
     ]);
     let seen = Arc::new(Mutex::new(Vec::new()));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let (seen_cb, fail_cb) = (seen.clone(), fail.clone());
     let conn = db
-        .connect_sink("a", None, move |ev| {
+        .connect_sink("a", None, move |_, ev, answer| {
             seen_cb.lock().unwrap().push(ev.clone());
             fail_cb.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
+            answer.success()
         })
         .unwrap();
-    let failed = db.run_maintenance_cycle();
+    db.finish_background_work().unwrap();
     assert!(
-        matches!(failed, Err(Error::PlanError(ref msg)) if msg == "flush refused"),
-        "{failed:?}"
+        matches!(sink_state(&db,"a"),contextdb::JobState::Failed(contextdb::Failure::Other(e)) if matches!(&*e,Error::PlanError(msg) if msg=="flush refused"))
     );
     assert_eq!(row_ids(&seen), [1]);
-    assert_eq!(sink_row(&db, "a")["waiting"], Value::Int64(0));
-    let report = db.run_maintenance_cycle().unwrap();
+    assert_eq!(sink_row(&db, "a")["waiting"], Value::Int64(1));
+    next_poll(&now);
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
     assert_eq!(row_ids(&seen), [1], "callback is not called a second time");
     drop(conn);
@@ -1021,29 +1042,19 @@ fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
     let db = store_with_one_sink(&folder, &clock);
     let (entered, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let (inside, after) = (entered.clone(), done.clone());
-    let code = db.connect_sink("out", None, move |_| {
+    let code = db.connect_sink("out", None, move |_, _, answer| {
         inside.wait();
         after.wait();
-        Ok(())
+        answer.success()
     });
     let code = code.expect("connect code that waits for the drop");
     std::thread::scope(|scope| {
-        let cycle = scope.spawn(|| db.run_maintenance_cycle());
+        let cycle = scope.spawn(|| db.finish_background_work());
         entered.wait();
-        // The drop holds the writer's turn until the pass chooses row 2. Both
-        // row 1's outcome and row 2's admission then see the erased events.
-        let watch = Arc::downgrade(&db);
-        *clock.action.lock().unwrap() = Some(Box::new(move || {
-            done.wait();
-            let db = watch.upgrade().unwrap();
-            while db.sink_metrics("out").unwrap().entries_examined < 2 {
-                std::thread::yield_now();
-            }
-        }));
-        clock.arm_at(2);
         run(&*db, "DROP TABLE t");
+        done.wait();
         let report = cycle.join().unwrap().unwrap();
-        assert_eq!(report.deferred, Some(0));
+        assert_eq!(report.deferred_deliveries, Some(0));
         assert_eq!(report.delivered, Some(0), "no outcome was saved");
     });
     assert_eq!(db.sink_metrics("out").unwrap().delivered, 0);
@@ -1053,30 +1064,27 @@ fn a_call_whose_event_is_erased_while_it_runs_is_not_counted_delivered() {
     assert!(raw::pending_deliveries(&folder).is_empty());
 }
 
-/// Maintenance run from inside a sink's own code does not report the pass that called the code
-/// as work it must wait for.
+/// Compaction requested by a sink never waits for its caller.
 #[test]
-fn maintenance_inside_a_sinks_code_does_not_wait_on_its_own_pass() {
+fn vacuum_inside_a_sink_does_not_wait_for_the_call() {
     let folder = folder("maintenance-inside-sink");
     let db = open(&folder);
     declare_out(&db);
     run(&db, "CREATE ROUTE to_out EVENT made TO out");
     run(&db, "INSERT INTO t VALUES (1)");
-    let handle = Arc::new(Mutex::new(Some(db.clone())));
     let nested = Arc::new(Mutex::new(Vec::new()));
-    let (inner, into) = (handle.clone(), nested.clone());
-    let code = db.connect_sink("out", None, move |_| {
-        if let Some(db) = inner.lock().unwrap().as_ref() {
-            let report = db.run_maintenance_cycle().expect("a cycle inside the sink");
-            into.lock().unwrap().push(report.work_remaining);
-        }
-        Ok(())
-    });
-    let code = code.expect("connect code that runs maintenance");
-    let report = db.run_maintenance_cycle().unwrap();
+    let into = nested.clone();
+    let code = db
+        .connect_sink("out", None, move |db, _, answer| {
+            into.lock()
+                .unwrap()
+                .push(shown(&db, "VACUUM")[0]["waits_for"].clone());
+            answer.success()
+        })
+        .unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(1));
-    assert_eq!(*nested.lock().unwrap(), [Some(false)]);
-    handle.lock().unwrap().take();
+    assert_eq!(*nested.lock().unwrap(), [Value::Null]);
     drop(code);
     close(db);
 }
@@ -1104,7 +1112,7 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
         run(&db, &sql);
     }
     // Route `a` inserts row 1; route `z` repeats it and is refused, so it stays pending.
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(db.sink_metrics(name).unwrap().queued, 1);
     let replaced = "CREATE OR REPLACE FUNCTION f AS 'INSERT INTO done (id) VALUES ($t.id + 100)'";
     run(&db, replaced);
@@ -1121,7 +1129,7 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
             Err(Error::MemoryLimitExceeded { .. }) => continue,
             Err(other) => panic!("opening under a limit failed for another reason: {other:?}"),
         };
-        let cycle = db.run_maintenance_cycle();
+        let cycle = db.finish_background_work();
         let metrics = db.sink_metrics(name);
         drop(db);
         let db = open(&copy);
@@ -1131,6 +1139,9 @@ fn a_pending_delivery_after_a_reopen_is_refused_whole_or_delivered_and_counted()
         match cycle {
             Err(Error::MemoryLimitExceeded { .. }) => {
                 assert_eq!((done, waiting), (1, 1), "refused at {limit}");
+            }
+            Ok(report) if report.memory_refused == Some(true) && report.delivered == Some(0) => {
+                assert_eq!((done, waiting), (1, 1), "waiting at {limit}");
             }
             Ok(report) => {
                 assert_eq!((done, waiting), (2, 0), "delivered at {limit}");

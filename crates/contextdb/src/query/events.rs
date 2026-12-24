@@ -384,6 +384,12 @@ fn body(change: &Change<'_>) -> serde_json::Value {
             };
             object([("rule", J::from(rule)), ("count", J::from(*count))])
         }
+        Change::SinkSuspended { failures, .. } | Change::ScheduleSuspended { failures, .. } => {
+            serde_json::json!({"failures":failures})
+        }
+        Change::ScheduleMissed { missed_runs, .. } => {
+            serde_json::json!({"missed_runs":missed_runs})
+        }
         _ => J::Object(serde_json::Map::new()),
     }
 }

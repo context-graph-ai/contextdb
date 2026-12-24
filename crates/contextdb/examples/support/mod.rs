@@ -158,14 +158,16 @@ fn mean(numbers: impl Iterator<Item = i64>) -> String {
 /// Runs maintenance cycles until one reports nothing remaining, and answers how many it ran:
 /// no vector unindexed, and no partition with an IVF due or being built that is not stalled.
 pub fn maintenance(db: &Database) -> Fallible<u64> {
+    db.execute("SET UNINDEXED_VECTOR_LIMIT 1", &Values::new())?;
     for cycle in 1..=10_000_000 {
-        let report = db.run_maintenance_cycle()?.vector;
+        let report = db.step_background_work()?.vector;
         if report.maintenance_vectors_remaining == Some(0)
             && report.remaining_partitions <= report.stalled_partitions
         {
             if report.stalled_partitions > Some(0) {
                 return Err("a partition's build is stalled for memory".into());
             }
+            db.execute("SET UNINDEXED_VECTOR_LIMIT DEFAULT", &Values::new())?;
             return Ok(cycle);
         }
     }
@@ -201,7 +203,7 @@ pub fn built(prefix: &str, db: Database, store: &Path, held: u64) -> Fallible<()
         mebibytes(bytes_on_disk(store)?),
         "MiB",
     );
-    while db.run_maintenance_cycle()?.work_remaining == Some(true) {}
+    while db.step_background_work()?.work_remaining == Some(true) {}
     let name = |what: &str| format!("{prefix}{what}");
     line(&name("maintenance"), seconds(time), "s");
     line(&name("maintenance_cycles"), cycles, "cycles");

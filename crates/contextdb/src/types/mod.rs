@@ -729,6 +729,12 @@ pub struct TriggerContext {
 #[serde(tag = "source", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EventSource {
+    /// A sink stopped after consecutive failures.
+    SinkSuspended { sink: String },
+    /// A schedule stopped after consecutive failures.
+    ScheduleSuspended { schedule: String },
+    /// A schedule audited the runs it missed.
+    ScheduleMissed { schedule: String },
     /// A committed row change.
     #[non_exhaustive]
     Row {
@@ -752,17 +758,31 @@ pub enum EventSource {
 }
 
 impl EventSource {
-    /// The schedule a tick source names.
-    pub(crate) fn schedule(&self) -> Option<&str> {
-        match self {
-            Self::Schedule { schedule } => Some(schedule),
-            Self::Row { .. } | Self::Purge { .. } => None,
-        }
+    pub(crate) fn job(&self) -> Option<(event::EventType, &str)> {
+        use event::EventType::*;
+        Some(match self {
+            Self::Schedule { schedule } => (ScheduleDue, schedule),
+            Self::SinkSuspended { sink } => (SinkSuspended, sink),
+            Self::ScheduleSuspended { schedule } => (ScheduleSuspended, schedule),
+            Self::ScheduleMissed { schedule } => (ScheduleMissed, schedule),
+            Self::Row { .. } | Self::Purge { .. } => return None,
+        })
+    }
+    pub(crate) fn target(&self) -> Option<(Kind, &str)> {
+        self.job().map(|(kind, name)| {
+            (
+                if kind == event::EventType::SinkSuspended {
+                    Kind::Sink
+                } else {
+                    Kind::Schedule
+                },
+                name,
+            )
+        })
     }
 }
 
-/// How a sink handles each delivery. A sink is handed saved events after their commit, by a
-/// delivery pass, so it has a type of its own, separate from [`TriggerType`].
+/// How a sink handles each saved event after its commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SinkType {
@@ -857,8 +877,8 @@ pub struct SinkDecl {
     pub max_waiting_bytes: Option<u64>,
     /// What to do when a commit would take the sink past its limit.
     pub overflow_policy: SinkOverflowPolicy,
-    /// End a delivery at this many failed attempts. An unset limit allows retries indefinitely.
-    pub max_attempts: Option<std::num::NonZeroU32>,
+    /// Suspend delivery after this many consecutive failures.
+    pub suspend_after_failures: Option<std::num::NonZeroU32>,
 }
 
 impl SinkDecl {
@@ -889,13 +909,14 @@ pub enum SinkOverflowPolicy {
 }
 
 /// A schedule that emits a tick or runs Rust code registered with
-/// [`crate::DatabaseOpenOptions::schedule`] under the name inside TX(...).
+/// [`crate::DatabaseOpenOptions::schedule`] under the name after `EXECUTE CALLBACK`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScheduleDecl {
     /// Identifies the stored next due time.
     pub(crate) name: String,
     /// Positive milliseconds between ticks, in whole seconds for an event.
     pub(crate) every_ms: u64,
+    pub(crate) suspend_after_failures: Option<std::num::NonZeroU32>,
     /// The work due at each tick.
     pub(crate) kind: ScheduleKind,
 }
@@ -907,7 +928,7 @@ pub(crate) enum ScheduleKind {
     SaveTick,
     /// Run the registered Rust callback inside the scheduler's transaction.
     Callback {
-        /// The registration name in TX(...), independent of the schedule name.
+        /// The registration name after `EXECUTE CALLBACK`, independent of the schedule name.
         name: String,
         /// How to handle ticks missed while the callback could not run.
         missed_tick_policy: MissedTickPolicy,
@@ -923,6 +944,8 @@ pub(crate) enum ScheduleKind {
 pub enum ScheduleState {
     /// The writer can save ticks or run the registered Rust-callback schedule.
     Running,
+    /// The failure limit was reached. An administrator must resume this schedule.
+    Suspended,
     /// This writer was opened without code; Rust-callback ticks stay due until a writer opens with code.
     WaitingForCode,
     /// No live writer was available to report this schedule's state.
@@ -933,6 +956,7 @@ impl ScheduleState {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Suspended => "suspended",
             Self::WaitingForCode => "waiting_for_code",
             Self::Unknown => "unknown",
         }
@@ -948,15 +972,16 @@ pub(crate) enum StatusMode {
     Offline,
     /// A running writer supplies connection and delivery counters.
     Live {
-        /// The writer opened without code, so TX callbacks wait.
+        /// The writer opened without code, so callback schedules wait.
         opened_without_code: bool,
     },
 }
 
 impl StatusMode {
     /// Reports whether this source can run the schedule.
-    pub(crate) fn schedule_state(self, kind: &ScheduleKind) -> ScheduleState {
+    pub(crate) fn schedule_state(self, kind: &ScheduleKind, suspended: bool) -> ScheduleState {
         match (self, kind) {
+            _ if suspended => ScheduleState::Suspended,
             (Self::Offline, _) => ScheduleState::Unknown,
             (
                 Self::Live {
@@ -981,9 +1006,12 @@ pub enum Quantization {
 /// What a schedule does with ticks missed while it could not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissedTickPolicy {
-    SkipAndAudit,
+    /// Runs once for all the runs that are due.
+    Skip,
+    /// Runs for each due time within the window.
     CatchUp,
-    FailLoud,
+    /// Skips the runs and records how many were missed.
+    FailAndAudit,
 }
 
 /// One definition: SQL text of declarations (tables, indexes, functions, triggers, event
@@ -1153,6 +1181,12 @@ impl ScopeLabel {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum SinkPayload {
+    /// A sink stopped after consecutive failures.
+    SinkSuspended { sink: String, failures: u32 },
+    /// A schedule stopped after consecutive failures.
+    ScheduleSuspended { schedule: String, failures: u32 },
+    /// A schedule audited the runs it missed.
+    ScheduleMissed { schedule: String, missed_runs: u64 },
     /// Carried values of a changed row. A visibility change can be delivered as an insert or delete.
     #[non_exhaustive]
     Row {
@@ -1199,13 +1233,13 @@ pub struct SinkEvent {
     /// The data available to this receiver.
     pub payload: SinkPayload,
 }
-/// The host's acknowledgement of an external action.
+/// Why a program sink's work on an event failed, given to `SinkResponse::failure`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SinkError {
+    /// It did not work and may work later.
     Transient(String),
     /// The delivery may have acted; it is tried again under the same `event_id` and `route`.
     OutcomeUncertain(String),
-    Permanent(String),
 }
 
 /// `REFERENCES table (column, ...)`, with its `ON STATE` rule when one was written.
@@ -1266,20 +1300,6 @@ pub(crate) fn not_carried(what: &str, instead: &str) -> Error {
     Error::PlanError(format!("{what} is not part of this library: {instead}"))
 }
 
-/// Who drives a store's maintenance cycles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Maintenance {
-    /// The engine runs one worker for the lifetime of the writing handles.
-    /// It polls at persisted `MAINTENANCE_POLL_INTERVAL` (60,000 ms by default)
-    /// and wakes for due vector builds. Timer/caller cycles also seal partial tails;
-    /// a vector wake does not. Read-only sessions start no worker; close joins it
-    /// without requesting a final cycle. Due rows remain readable until expiry runs.
-    #[default]
-    Engine,
-    /// The host calls [`crate::Database::run_maintenance_cycle`].
-    Caller,
-}
-
 /// Content key/value bytes of one table, excluding physical page overhead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentSize {
@@ -1296,89 +1316,4 @@ pub struct ContentSize {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerifyReport {
     pub tables: Vec<ContentSize>,
-}
-
-/// What one cycle of maintenance did, as [`crate::Database::run_maintenance_cycle`] returns it.
-/// A field is `None` when the cycle did not measure it, never a zero or a completion signal.
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
-#[non_exhaustive]
-pub struct MaintenanceReport {
-    /// Whether maintenance work remains, including reader-blocked compaction. `None` is
-    /// not measured; yield when `compaction_waiting_on` names a reader. Memory-stalled work waits.
-    pub work_remaining: Option<bool>,
-    /// What the cycle did for vector search.
-    pub vector: VectorMaintenanceReport,
-    /// Events delivered in this cycle.
-    pub delivered: Option<u64>,
-    /// Rows removed by expiry.
-    pub expired_rows: Option<u64>,
-    /// Versions removed that their table no longer keeps or whose row was removed.
-    pub versions_removed: Option<u64>,
-    /// Records removed in the cycle's batches: rows with their entries, versions, index entries,
-    /// vector records and slices of large values, at most 1,024 a batch beside one row's own.
-    pub removed_records: Option<u64>,
-    /// Whether an owed range still holds records after the cycle's last batch.
-    pub owed: Option<bool>,
-    /// Whether a batch moved an owed range on, if only past newer versions to its stored place.
-    pub removal_advanced: Option<bool>,
-    /// True when the removal loop or the tidy-up was refused memory in this cycle.
-    pub memory_refused: Option<bool>,
-    /// True when the cycle's tidy-up step was refused room; the pass keeps its last place.
-    pub compaction_disk_refused: Option<bool>,
-    /// Pages moved by the cycle's tidy-up step: at most the allowance of 256 pages read and
-    /// written, except that a step's first movable block moves whatever its size.
-    pub compacted_pages: Option<u64>,
-    /// Pages the tidy-up step read to find what to move.
-    pub compaction_pages_read: Option<u64>,
-    /// Pages the tidy-up step wrote: the copies and the pages above them.
-    pub compaction_pages_written: Option<u64>,
-    /// Bytes the data file lost from the start of the cycle (or `compact_now`) to its end; 0
-    /// when it did not shrink.
-    pub reclaimed_bytes: Option<u64>,
-    /// Whether the tidy-up moved pages or its place, or was refused with a smaller move owed.
-    pub compaction_advanced: Option<bool>,
-    /// Work deferred to a later cycle.
-    pub deferred: Option<u64>,
-    /// `Readers` when a reader still holds moved pages.
-    pub compaction_waiting_on: Option<WaitingOn>,
-    /// Free pages over all pages, measured before a compaction step ran; `None` when none ran.
-    pub compaction_free_ratio: Option<f64>,
-    /// Bytes of pages in use holding no content, as a share; the shell fills it once per report.
-    pub page_slack_ratio: Option<f64>,
-    /// Old pages still to classify after a kill; zero when known.
-    pub recovery_pages_remaining: Option<u64>,
-    /// Whether the rebuild of the free-page record took a step in this cycle.
-    pub recovery_advanced: Option<bool>,
-    /// Why the cycle ended early, beside the counts of what it committed before; `None` after
-    /// a cycle that finished. A failure before any cycle ran leaves every count `None`.
-    pub failure: Option<String>,
-}
-
-/// Why page reclamation waits; no reason is reported until a cycle observes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum WaitingOn {
-    /// A reader still holds the pages moved.
-    Readers,
-}
-
-/// The part of a [`MaintenanceReport`] about vector search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
-#[non_exhaustive]
-pub struct VectorMaintenanceReport {
-    /// How many vectors this cycle moved from pending lists into blocks, added to how many
-    /// it packed into the blocks of an IVF being built.
-    pub maintenance_vectors_done: Option<u64>,
-    /// How many vectors still wait after this cycle, over every column of the store: those on
-    /// a pending list, those a build under way has not packed, and those of partitions whose
-    /// IVF is due and not begun. Those of a stalled build are not counted: no further
-    /// cycle packs them until it has the memory.
-    pub maintenance_vectors_remaining: Option<u64>,
-    /// How many partitions have an IVF due or being built after this cycle.
-    pub remaining_partitions: Option<u64>,
-    /// How many of those had their last step refused for want of memory. A further cycle does
-    /// nothing for them until the memory limit is raised or memory is let go, and with no
-    /// limit declared there are none. These counts describe vector work only; use
-    /// [`MaintenanceReport::work_remaining`] to decide whether to run another cycle.
-    /// `None` means not measured, never completed.
-    pub stalled_partitions: Option<u64>,
 }

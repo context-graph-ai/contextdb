@@ -1,9 +1,11 @@
 //! Machine operations: the host's clock, bounded lock waits, and the maintenance worker.
 //! Scheduling reads time only through `Clock`; a timer wake alone never makes a poll due.
 
-use crate::types::{Error, Result, StoreId, Uuid};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+mod launch;
+pub(crate) use launch::{launch, prepare_index};
+
+use crate::types::{Error, StoreId, Uuid};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where the engine gets the time of day.
@@ -43,6 +45,11 @@ pub(crate) fn now_millis(clock: &dyn Clock) -> i64 {
     }
 }
 
+/// [`now_millis`] of a program's clock, whose code may panic.
+pub(crate) fn sample(clock: &dyn Clock) -> std::thread::Result<i64> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| now_millis(clock)))
+}
+
 /// Makes a store's id. The one place in the engine that draws a random number.
 #[allow(
     clippy::disallowed_methods,
@@ -52,14 +59,14 @@ pub(crate) fn new_store_id() -> StoreId {
     StoreId(Uuid::new_v4())
 }
 
-/// Pause between lock attempts; the caller owns the deadline and cancellation checks.
+/// Pause between attempts to take a file lock or read the writer's job report.
 ///
 /// Timed retry waits (`pause` and timed `stopped_within`) are allowed only inside `system` and
-/// only where the OS offers no wakeup event for the condition (`flock` with deadline/cancel, or
+/// only where the OS offers no wakeup event for the condition (`flock` with deadline/cancel, a missing job file, or
 /// `EMFILE`/`ENFILE` descriptor recovery) — never to synchronize threads.
 #[allow(clippy::disallowed_methods, reason = "caller bounds wait")]
-pub(crate) fn pause() {
-    std::thread::sleep(std::time::Duration::from_millis(1));
+pub(crate) fn pause(at_most: Duration) {
+    std::thread::sleep(at_most);
 }
 
 /// Completes a possibly partial operation; cancellation wins over an elapsed deadline.
@@ -87,125 +94,62 @@ pub(crate) fn wait_for(
             return Ok(Err(false));
         }
         if at == was {
-            pause();
+            pause(Duration::from_millis(1));
         }
     }
     Ok(Ok(()))
 }
 
-/// Independent worker wake state; it never owns the writing handles.
-#[derive(Default)]
+pub(crate) const INDEX_DAMAGE: u32 = 1 << 31;
+
+/// Every change that can end a wait advances the same counter, including returned memory.
 pub(crate) struct Signal {
-    state: Mutex<(bool, bool, u64)>,
-    woken: Condvar,
+    pub(crate) notice: Arc<crate::memory::Notice>,
+    pub(crate) work: std::sync::atomic::AtomicU32,
+    pub(crate) purges: std::sync::atomic::AtomicUsize,
+    stopped: std::sync::atomic::AtomicBool,
 }
-
 impl Signal {
-    pub(crate) fn wake(&self) {
-        locked(&self.state).1 = true;
-        self.woken.notify_all();
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        locked(&self.state).2
-    }
-
-    pub(crate) fn progress(&self) {
-        locked(&self.state).2 += 1;
-        self.woken.notify_all();
-    }
-
-    pub(crate) fn wait_progress(&self, generation: u64) -> bool {
-        let waited = self.woken.wait_while(locked(&self.state), |state| {
-            !state.0 && state.2 == generation
-        });
-        !waited.unwrap_or_else(PoisonError::into_inner).0
-    }
-
-    pub(crate) fn stop(&self) {
-        locked(&self.state).0 = true;
-        self.woken.notify_all();
-    }
-
-    /// Admits one try after a failure: true for a pending wake, which it takes, or once
-    /// `interval` has passed with none; false once stopped. Progress wakes it to wait again.
-    fn admit(&self, interval: Duration) -> bool {
-        let waited = self
-            .woken
-            .wait_timeout_while(locked(&self.state), interval, |state| !state.0 && !state.1);
-        let mut state = waited.unwrap_or_else(PoisonError::into_inner).0;
-        state.1 = false;
-        !state.0
-    }
-}
-
-/// Starts an engine-owned thread; callers join it before releasing their owner.
-#[allow(clippy::disallowed_methods, reason = "engine workers start only here")]
-pub(crate) fn launch(
-    run: impl FnOnce() + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new().spawn(run)
-}
-
-/// A timer wakes maintenance; the handle's clock decides when to poll. A turn that fails is
-/// told to `failed` when its cycle has not published it, and is tried again once a wake, which
-/// the try takes, or one poll interval admits it: the last good poll's, else `poll.0`.
-pub(crate) fn worker(
-    signal: Arc<Signal>,
-    clock: Arc<dyn Clock>,
-    poll: (u64, impl Fn() -> Result<u64> + Send + 'static),
-    mut cycle: impl FnMut(bool) -> Result<bool> + Send + 'static,
-    failed: impl Fn(String) + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    launch(move || {
-        let (mut last, mut interval) = (None, poll.0);
-        let (mut again, mut partial, mut retry) = (false, false, false);
-        loop {
-            let admitted = std::mem::take(&mut retry);
-            if admitted && !signal.admit(Duration::from_millis(interval)) {
-                return;
-            }
-            let turn = catch_unwind(AssertUnwindSafe(|| {
-                // The host clock may block or call back into the engine.
-                let since = match last {
-                    Some(at) => at,
-                    None => *last.insert(now_millis(&*clock)),
-                };
-                let elapsed = now_millis(&*clock).saturating_sub(since).max(0) as u64;
-                interval = (poll.1)()?;
-                let mut state = locked(&signal.state);
-                if state.0 {
-                    return Ok(true);
-                }
-                if elapsed >= interval {
-                    partial = true;
-                } else if !admitted && !again && !state.1 {
-                    let delay = Duration::from_millis(interval - elapsed);
-                    return Ok(wait_at_most(&signal.woken, state, delay).0);
-                }
-                // A wake that came after a try's admission is left for the next turn.
-                state.1 &= admitted;
-                drop(state);
-                // The cycle has published its own failure; the sealing clock is the last
-                // sealing cycle's.
-                let cycled = cycle(partial);
-                (again, retry) = (*cycled.as_ref().unwrap_or(&false), cycled.is_err());
-                if partial {
-                    last = Some(now_millis(&*clock));
-                }
-                partial &= again;
-                Ok(false)
-            }));
-            match turn.unwrap_or_else(|panic| Err(panicked(&*panic))) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => {
-                    failed(error.to_string());
-                    retry = true;
-                }
-            }
+    pub(crate) fn new(notice: Arc<crate::memory::Notice>) -> Self {
+        Self {
+            notice,
+            work: u32::MAX.into(),
+            purges: 0.into(),
+            stopped: false.into(),
         }
-    })
+    }
+    pub(crate) fn wake(&self) {
+        self.name(u32::MAX)
+    }
+    pub(crate) fn name(&self, work: u32) {
+        self.work
+            .fetch_or(work, std::sync::atomic::Ordering::SeqCst);
+        self.changed();
+    }
+    pub(crate) fn changes(&self) -> u64 {
+        let _change = crate::memory::Place::<7>::take();
+        *locked(&self.notice.changes)
+    }
+    pub(crate) fn changed(&self) {
+        self.notice.changed()
+    }
+    pub(crate) fn wait(&self, seen: u64, at_most: Duration) {
+        let _change = crate::memory::Place::<7>::take();
+        let _wait =
+            self.notice
+                .woken
+                .wait_timeout_while(locked(&self.notice.changes), at_most, |n| {
+                    *n == seen && !self.stopped()
+                });
+    }
+    pub(crate) fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.changed()
+    }
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// What a caught panic said.
@@ -612,19 +556,34 @@ pub(crate) fn default_memory_limit(minimum: u64) -> u64 {
     crate::memory::default_writer_memory_limit_bytes(machine_memory(), minimum)
 }
 
+#[derive(Default)]
+pub(crate) struct Ordered<T, const N: usize>(Mutex<T>);
+impl<T, const N: usize> Ordered<T, N> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+}
+pub(crate) fn ordered<T, const N: usize>(lock: &Ordered<T, N>) -> Guard<'_, T, N> {
+    let place = crate::memory::Place::take();
+    Guard(locked(&lock.0), place)
+}
+pub(crate) struct Guard<'a, T, const N: usize>(MutexGuard<'a, T>, crate::memory::Place<N>);
+impl<T, const N: usize> std::ops::Deref for Guard<'_, T, N> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T, const N: usize> std::ops::DerefMut for Guard<'_, T, N> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
 /// Takes a lock. None of this part's locks is held across a step that can leave what the lock
 /// guards half changed, so a holder that panicked left it whole.
 pub(crate) fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Takes a lock nobody holds, poisoned or not, as [`locked`] does; `None` while another holds it.
-pub(crate) fn try_locked<T>(lock: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    match lock.try_lock() {
-        Ok(held) => Some(held),
-        Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
 }
 
 /// The first page of a file mapped shared, so every program that maps it reads and changes one

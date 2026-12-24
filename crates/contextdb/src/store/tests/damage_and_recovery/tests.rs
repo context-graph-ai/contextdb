@@ -5,13 +5,11 @@ use super::super::disk::{
     VECTORS, VERSIONS, entry_of, setting_key,
 };
 use super::super::{PendingDelivery, PendingId, SinkRecord, read_record};
-use crate::{Database, Maintenance, ReadSession, params};
+use crate::{Database, ReadSession, params};
 
 fn manual_writer(folder: &Path) -> Database {
-    let options = DatabaseOpenOptions {
-        maintenance: Maintenance::Caller,
-        ..DatabaseOpenOptions::default()
-    };
+    let mut options = DatabaseOpenOptions::default();
+    options.hold_background_work();
     Database::open_with_options(folder, options).unwrap()
 }
 
@@ -32,7 +30,7 @@ fn verify_view(folder: &Path) -> Result<()> {
 #[test]
 fn sink_records_refuse_invalid_counts_and_keys() {
     let place_key = [SINK_POS, b'P', b's'];
-    let place = [0; 58];
+    let place = [0; 74];
     assert!(matches!(
         read_record(&place_key, &place),
         Some(SinkRecord::Position("s", _))

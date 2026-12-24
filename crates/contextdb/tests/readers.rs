@@ -180,7 +180,7 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         match turn {
             "" | "open" => (),
             "commit" => db.transaction().unwrap().commit().map(drop).unwrap(),
-            "maintenance" => db.run_maintenance_cycle().map(drop).unwrap(),
+            "maintenance" => db.finish_background_work().map(drop).unwrap(),
             sql => drop(support::run(&db, sql)),
         }
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
@@ -351,7 +351,7 @@ fn a_row_its_vector_and_its_edge_changed_together_are_read_at_one_moment() {
     );
     db.verify().unwrap();
     // The index changes after the kept moment, so the two views of it differ.
-    support::maintenance(&db);
+    support::index_all(&db);
     let shown = at("SHOW VECTOR_INDEXES", Some(&kept));
     assert_ne!(
         shown.rows(),
@@ -578,7 +578,7 @@ fn a_killed_reader_leaves_one_file_that_the_next_open_clears() {
         "a refused PURGE changed nothing"
     );
     support::insert(&db, ROWS + 1..=ROWS + 1);
-    let compacted = db.run_maintenance_cycle().unwrap().compacted_pages;
+    let compacted = db.finish_background_work().unwrap().compacted_pages;
     assert_eq!(
         compacted.unwrap_or(0),
         0,
@@ -829,7 +829,7 @@ fn a_reader_sees_one_ivf_whole_while_the_writer_builds_and_switches() {
     // The writer adds a fifth, and builds and switches to the IVF that makes due. The
     // switch removes every record of the IVF the reader is inside.
     support::load_docs(&db, 2001..=2400, "a", |n| support::gathered(n, GROUPED));
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(
         support::field(&support::the_partition(&db), "lists"),
         &Value::Int64(45)
@@ -894,6 +894,7 @@ fn stepper(role: &support::Role) {
         }
     }));
     let db = support::open_with(&role.folder, options).expect("open the store for writing");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     for _ in 0..3 {
         if support::word(&support::the_partition(&db), "maintenance_state") == "building" {
             break;
@@ -939,13 +940,14 @@ fn a_replaced_grouping_is_freed_when_its_last_reader_goes() {
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     support::declare_docs(&db, DIMENSION, "INDEXING_THRESHOLD 1000");
     support::load_docs(&db, 1..=1000, "a", |n| support::gathered(n, DIMENSION));
-    support::maintenance(&db);
+    support::index_all(&db);
     let first = support::whole(&support::the_partition(&db), "durable_vector_bytes") as u64;
     let held = db.transaction().expect("a reader of the first IVF");
     support::load_docs(&db, 1001..=1500, "a", |n| support::gathered(n, DIMENSION));
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     let mut states = Vec::new();
     while states.len() < 100 && states.last().is_none_or(|state| state != "idle") {
-        db.run_maintenance_cycle().expect("a maintenance cycle");
+        db.step_background_work().expect("one step");
         states.push(support::word(
             &support::the_partition(&db),
             "maintenance_state",

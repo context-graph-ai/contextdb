@@ -247,12 +247,20 @@ pub fn text(value: &str) -> Value {
 /// Runs maintenance cycles until nothing is left for one to do, and returns how many vectors
 /// the cycles sealed and packed between them. Nothing else in the tests seals or groups.
 pub fn seal_all(db: &Database) -> u64 {
-    maintenance(db).1
+    index_all(db).1
 }
 
-/// One maintenance cycle, which must not be refused.
-pub fn cycle(db: &Database) -> contextdb::VectorMaintenanceReport {
-    match db.run_maintenance_cycle() {
+/// Make every pending vector due, then restore the default for later writes.
+pub fn index_all(db: &Database) -> (u64, u64) {
+    run(db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    let result = maintenance(db);
+    run(db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
+    result
+}
+
+/// One step per ready job.
+pub fn cycle(db: &Database) -> contextdb::VectorCounts {
+    match db.step_background_work() {
         Ok(report) => report.vector,
         Err(error) => panic!("a maintenance cycle was refused: {error:?}"),
     }
@@ -264,7 +272,7 @@ pub fn cycle(db: &Database) -> contextdb::VectorMaintenanceReport {
 pub fn maintenance(db: &Database) -> (u64, u64) {
     let (mut done, mut vector_cycles) = (0, None);
     for ran in 1..=100_000_u64 {
-        let report = db.run_maintenance_cycle().expect("a maintenance cycle");
+        let report = db.step_background_work().expect("a maintenance cycle");
         let vector = report.vector;
         done += count(vector.maintenance_vectors_done);
         if count(vector.maintenance_vectors_remaining) == 0
@@ -330,7 +338,7 @@ pub fn built(name: &str, dimension: usize, clauses: &str, rows: i64) -> (PathBuf
     let db = open(&folder);
     declare_docs(&db, dimension, clauses);
     load_docs(&db, 1..=rows, "a", |n| gathered(n, dimension));
-    maintenance(&db);
+    index_all(&db);
     (folder, db)
 }
 
@@ -409,7 +417,7 @@ pub fn assert_sound(
 /// How the refusal of an INDEXED search over an index behind its writes goes on after the
 /// column's name: a maintenance cycle cures it.
 pub const INDEXED_REFUSED: &str = " cannot be searched INDEXED for this statement now: its index \
-    is behind its writes; run a maintenance cycle, or use EXACT or AUTO";
+    is behind its writes; try again when it is built, or use EXACT or AUTO";
 
 /// Asserts that a search of `docs.v` was refused as one whose index is behind its writes.
 pub fn assert_indexed_refused(outcome: contextdb::Result<QueryResult>, what: &str) {

@@ -552,7 +552,7 @@ fn vector_partition_limit_counts_and_refuses() {
     let updated = support::run(&db, "UPDATE docs SET tag = tag + 100");
     assert_eq!(updated.rows_affected(), sealed.0.len() as u64);
     let position = support::watermark(&db);
-    let cycle = db.run_maintenance_cycle().expect("a cycle").vector;
+    let cycle = db.step_background_work().expect("a cycle").vector;
     assert_eq!(
         vecmaint::done_left(&cycle),
         (0, 0),
@@ -796,7 +796,7 @@ fn an_indexed_search_over_one_several_or_all_partitions_returns_all_ten_of_exact
     for (first, ctx) in [(1, "a"), (1251, "b"), (2501, "c")] {
         support::load_docs(&db, first..=first + 1249, ctx, |n| support::vector(n, 32));
     }
-    support::maintenance(&db);
+    support::index_all(&db);
     // The work an index saves is the numbers script's to measure: at 1,250 vectors a partition
     // with the threshold forced low is not a store a default would build.
     for filter in [Some("ctx = 'a'"), Some("ctx IN ('a', 'b')"), None] {

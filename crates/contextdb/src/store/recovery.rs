@@ -51,12 +51,12 @@ pub(crate) struct DiskRoom {
 
 impl Store {
     pub(crate) fn recovery_step(&self, allowance: usize) -> Result<u64> {
-        (self.data.recovery_step(allowance))
+        (self.data().recovery_step(allowance))
             .map_err(|e| failure::failed(&self.held.folder, "recovery", e))
     }
 
     pub(crate) fn recovery_state(&self) -> Result<DiskState> {
-        let (finding, used_bytes, limit) = (self.data.recovery_state())
+        let (finding, used_bytes, limit) = (self.data().recovery_state())
             .map_err(|e| failure::failed(&self.held.folder, "recovery", e))?;
         Ok(DiskState {
             finding,
@@ -168,6 +168,6 @@ impl Store {
         let left = limit
             .bytes()
             .map(|limit| limit - used.min(limit).saturating_sub(len));
-        self.data.set_file_size_limit(left);
+        self.data().set_file_size_limit(left);
     }
 }

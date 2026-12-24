@@ -175,7 +175,7 @@ fn vector_of(seed: u64, dimensions: usize) -> Vec<f32> {
 }
 
 /// 20,000 vectors of 384 numbers, sealed, and the 10 nearest of 100 others.
-fn vectors(folder: &Path) -> Result<()> {
+fn vectors(folder: &Path) -> Fallible<()> {
     const ROWS: i64 = 20_000;
     const PER_COMMIT: i64 = 500;
     const DIMENSIONS: usize = 384;
@@ -194,12 +194,7 @@ fn vectors(folder: &Path) -> Result<()> {
         }
         tx.commit()?;
     }
-    while db
-        .run_maintenance_cycle()?
-        .vector
-        .maintenance_vectors_remaining
-        > Some(0)
-    {}
+    support::maintenance(&db)?;
     let mut times = Vec::new();
     for n in -5..100 {
         let q = vector_of((ROWS + 6 + n) as u64, DIMENSIONS);
@@ -499,7 +494,7 @@ fn sightings_case(rows: usize, folder: &Path) -> Fallible<()> {
 fn contexts_case(rows: usize, contexts: usize, folder: &Path) -> Fallible<()> {
     let store = folder.join("store");
     let mut options = DatabaseOpenOptions::default();
-    options.maintenance = contextdb::Maintenance::Caller;
+    options.hold_background_work();
     let db = Database::open_with_options(&store, options)?;
     db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, context INTEGER NOT NULL, embedding VECTOR(768) PARTITION_KEY (context) MAX_PARTITIONS 4096)", &params! {})?;
     let sightings = Sightings::new(rows);
@@ -672,7 +667,7 @@ impl contextdb::Clock for ExpiryClock {
 }
 fn statement_options(parent: bool) -> DatabaseOpenOptions {
     let mut options = DatabaseOpenOptions::default();
-    options.maintenance = contextdb::Maintenance::Caller;
+    options.hold_background_work();
     options.clock = parent.then_some(std::sync::Arc::new(ExpiryClock));
     options
 }
@@ -771,8 +766,13 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
     let sql = match which {
         "vector_purge_small" | "vector_purge_large" => "PURGE FROM removed WHERE id>0",
         "parent_expiry_small" | "parent_expiry_large" => {
+            let expected = if which == "parent_expiry_small" {
+                512
+            } else {
+                1024
+            };
             for _ in 0..count {
-                std::hint::black_box(db.run_maintenance_cycle()?);
+                assert_eq!(db.finish_background_work()?.expired_rows, Some(expected));
             }
             return Ok(());
         }
@@ -1026,7 +1026,7 @@ fn camera(rate: usize, seconds: u64, period: Option<u64>, folder: &Path) -> Fall
         );
         line(&label("find_rows_examined"), found.rows_examined(), "rows");
         line(&label("find"), milliseconds(time), "ms");
-        let c = db.last_maintenance_cycle()?.unwrap_or_default();
+        let c = db.step_background_work()?;
         let show = |what: &str, x: Option<f64>| line(&label(what), x.unwrap_or(f64::NAN), "");
         show("compaction_free_ratio", c.compaction_free_ratio);
         show("page_slack_ratio", db.page_slack_ratio());

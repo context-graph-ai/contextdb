@@ -404,7 +404,7 @@ impl Channel {
                 // A listener that drained its own channel ends its retirement only now.
                 drop(RETIRING.take());
             };
-            self.threads.push(system::launch(run).map_err(io)?);
+            self.threads.push(system::launch(None, run).map_err(io)?);
         }
         crate::store::link_channel(&self.folder, &self.endpoint.directory).map_err(io)
     }

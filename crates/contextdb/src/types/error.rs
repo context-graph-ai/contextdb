@@ -22,13 +22,12 @@ pub enum Error {
     SinkNotDeclared { sink_name: String },
     /// This write would take the sink over its declared waiting-byte limit.
     SinkBacklogFull { sink: String },
-    /// The sink owes no failed delivery matching the requested event and route.
-    SinkDeliveryNotOwed {
+    /// The sink stands at another event or has none waiting.
+    SinkNotAtEvent {
+        at: Option<crate::types::event::EventId>,
         sink: String,
         event_id: crate::types::event::EventId,
     },
-    /// A write from this sink would exceed the declared reaction depth.
-    SinkCascadeDepthExceeded { sink: String, depth: u32 },
     /// `text` is not an event id, `<commit>.<index>`.
     EventIdInvalid { text: String },
     /// The supplied text is not a store UUID.
@@ -67,7 +66,7 @@ pub enum Error {
     /// One text, table list, or event count in a saved event exceeded the 32-bit limit the
     /// binary format can hold.
     EventTooLarge,
-    /// A Rust trigger or TX schedule needs code absent from this open.
+    /// A Rust trigger or callback schedule needs code absent from this open.
     /// `declaration` identifies the trigger or schedule. `code` is the missing
     /// registration. The write is refused, including when a SQL sink attempted it.
     CallbackMissing { declaration: String, code: String },
@@ -88,14 +87,21 @@ pub enum Error {
     },
     /// A write waited past `callback_wait` behind a trigger's callback.
     CallbackActive { operation: String },
-    /// A callback asked for what it may not do while it runs: a control operation, `SET`,
-    /// `DROP TRIGGER`, a `PURGE` in a sink, or a write behind a schedule's callback.
+    /// A trigger or schedule asked for a control operation, `SET` or `DROP TRIGGER`.
+    /// A sink asked for `PURGE`, `DROP SINK`, `ALTER SINK .. SKIP EVENT`,
+    /// `REGENERATE STORE_ID` or `Database::seek_sink`.
     CallbackReentry { operation: String },
-    /// A maintenance cycle panicked: `reason` is what the panic said. The commits it made
-    /// before stand, and the next cycle goes on from them.
+    /// A background job failed. Its completed steps remain committed.
     MaintenanceFailed { reason: String },
-    /// Fail-loud schedules refuse multiple due ticks after consuming them.
-    MissedTicksExceeded { ticks: u32, policy: String },
+    /// The schedule missed more than one run and recorded the count.
+    ScheduleMissedRuns { schedule: String, missed_runs: u64 },
+    /// The program has let go of the store a sink was using.
+    StoreClosed { path: PathBuf },
+    /// No writer is running or its report is unavailable. `program_running` tells the two apart.
+    JobsUnknown {
+        path: PathBuf,
+        program_running: bool,
+    },
     /// The statement names a table that is not declared. Carries the bare table name. Returned
     /// by `execute`, `declaration`, `table_meta`, `explain` and `guard_row_conditions`.
     TableNotFound(String),
@@ -178,8 +184,9 @@ pub enum Error {
     ReadOnlySession,
     /// A purge cut off this held view before it could publish its answer.
     AuthoritativeErasure,
-    /// PURGE and DROP SINK run only as a statement of their own, never inside an explicit
-    /// transaction or a trigger's save.
+    /// `PURGE`, `VACUUM`, `DROP SINK`, `ALTER SINK .. RESUME`, `ALTER SINK .. SKIP EVENT`,
+    /// `ALTER SCHEDULE .. RESUME` and `REGENERATE STORE_ID` must each run as a statement
+    /// of its own, outside an explicit transaction or a trigger's save.
     RequiresStandaloneExecution { statement: &'static str },
     /// Only SELECT statements can be opened as cursors.
     CursorInvalidStatement,
@@ -305,7 +312,7 @@ pub enum Error {
     /// A search asked for `INDEXED`, with `USE VECTOR INDEXED` or through the column's
     /// `SEARCH_MODE INDEXED`, and a partition it selects is behind its writes. Such a search is
     /// never answered with an exact scan under the indexed name; `EXACT` and `AUTO` answer,
-    /// and a maintenance cycle brings the index up to its writes.
+    /// and a background job brings the index up to its writes.
     VectorIndexedRouteUnavailable { index: VectorIndexRef },
     /// A search asked for `INDEXED` with a filter on rows that no index or key serves for some
     /// partition it selects. Only the schema or the statement cures it.
@@ -449,9 +456,24 @@ fn refused(
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::MissedTicksExceeded { ticks, policy } => write!(
+            Error::ScheduleMissedRuns { schedule, missed_runs } => write!(
                 f,
-                "{ticks} missed ticks exceeded schedule policy '{policy}'"
+                "schedule '{schedule}' missed {missed_runs} runs and made none of them, as its \
+                 policy 'fail-and-audit' says; it goes on when it is due next"
+            ),
+            Error::StoreClosed { path } => write!(
+                f,
+                "the store {} is closed: the program has let go of it", path.display()
+            ),
+            Error::JobsUnknown { path, program_running: true } => write!(
+                f,
+                "the program that has {} open could not write how its jobs stand; the drive \
+                 may be full", path.display()
+            ),
+            Error::JobsUnknown { path, program_running: false } => write!(
+                f,
+                "the jobs of {} run only while a program has it open for writing. None has now, \
+                 and nothing runs. SHOW SINKS and SHOW SCHEDULES show what is saved", path.display()
             ),
             Error::ParseError(detail) => write!(f, "parse error: {detail}"),
             Error::MaintenanceFailed { reason } => write!(f, "maintenance failed: {reason}"),
@@ -465,21 +487,13 @@ impl fmt::Display for Error {
                  MAX_WAITING_BYTES: give it a larger size, or add OVERFLOW_POLICY 'drop-oldest' to drop the sink's oldest \
                  owed events instead. Left out, MAX_WAITING_BYTES puts no limit on the sink"
             ),
-            Error::SinkDeliveryNotOwed { sink, event_id } => write!(
-                f,
-                "sink '{sink}' owes no matching failed delivery of event {event_id}, so nothing \
-                 was skipped. Only a delivery that failed and is still owed can be skipped. \
-                 Check SHOW SINKS: blocked_on_event is the sink's oldest failed event still \
-                 owed, or NULL when it has none. Make sure the event id and the route are the \
-                 ones you meant before skipping again; with ROUTE only that route's failed \
-                 delivery is skipped, without it every failed delivery of the event is"
-            ),
-            Error::SinkCascadeDepthExceeded { sink, depth } => write!(
-                f,
-                "a write by sink '{sink}' at depth {depth} exceeds the cascade limit. Raise it \
-                 with SET CASCADE_DEPTH_LIMIT, or stop the sink writing to a table a route \
-                 sends back to it"
-            ),
+            Error::SinkNotAtEvent { sink, event_id, at } => {
+                write!(f, "sink '{sink}' is not at event {event_id}; ")?;
+                match at {
+                    Some(at) => write!(f, "it is at {at}"),
+                    None => write!(f, "it has no event waiting"),
+                }
+            }
             Error::EventIdInvalid { text } => {
                 write!(f, "'{text}' is not an event id: an id is <commit>.<index>, such as 41.0")
             }
@@ -747,7 +761,7 @@ write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.di
             Error::VectorIndexedRouteUnavailable { index } => write!(
                 f,
                 "{index} cannot be searched INDEXED for this statement now: its index is behind \
-                 its writes; run a maintenance cycle, or use EXACT or AUTO"
+                 its writes; try again when it is built, or use EXACT or AUTO"
             ),
             Error::VectorIndexedFilterUnindexed { index } => write!(
                 f,

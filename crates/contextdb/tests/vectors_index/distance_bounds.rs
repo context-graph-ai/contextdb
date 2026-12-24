@@ -90,7 +90,7 @@ fn past_the_most_partition_tuples_every_mode_answers_from_the_partitions_named()
         .expect("a row");
     }
     tx.commit().expect("commit");
-    support::maintenance(&db);
+    support::index_all(&db);
     let list = |from: i64| {
         (from..from + 3000)
             .map(|n| n.to_string())

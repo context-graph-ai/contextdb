@@ -251,17 +251,16 @@ fn a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together() {
             let heard = Arc::new(AtomicU64::new(0));
             let sink = heard.clone();
             let _connected = db
-                .connect_sink("out", None, move |_| {
+                .connect_sink("out", None, move |_, _, answer| {
                     sink.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
+                    answer.success()
                 })
                 .unwrap();
             let queued = db.sink_metrics("out").unwrap().queued as i64;
-            let delivered = count(db.run_maintenance_cycle().unwrap().delivered) as i64;
+            let delivered = count(db.finish_background_work().unwrap().delivered) as i64;
             let all = (queued, delivered, heard.load(Ordering::SeqCst) as i64);
             assert!(rows == 0 || rows == 300, "killed at call {k}: {rows} rows");
-            let first = rows.min(256); // a cycle delivers at most 256
-            assert_eq!(all, (rows, first, first), "killed at call {k}: one per row");
+            assert_eq!(all, (rows, rows, rows), "killed at call {k}: one per row");
         },
     );
 }

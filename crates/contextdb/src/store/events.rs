@@ -204,8 +204,11 @@ fn put_change<W: io::Write>(
             put(out, &[rule.code()]);
             put(out, &count.to_le_bytes());
         }
-        Change::ScheduleDue { .. } => {
-            return refused("a schedule event must be saved with its routes");
+        Change::ScheduleDue { .. }
+        | Change::SinkSuspended { .. }
+        | Change::ScheduleSuspended { .. }
+        | Change::ScheduleMissed { .. } => {
+            return refused("a job event must be saved with its routes");
         }
         Change::RowInsert { .. }
         | Change::RowUpdate { .. }
@@ -270,24 +273,29 @@ fn put(out: &mut (impl io::Write + ?Sized), bytes: &[u8]) {
 }
 
 impl ChangeSet {
-    /// Saves the tick even when no route selects it. Returns its id and bytes per route.
-    pub(crate) fn put_schedule_due(
+    /// Saves a job event even when no route selects it. Returns its id and bytes per route.
+    pub(crate) fn put_job_event(
         &mut self,
         commit: Commit<'_>,
-        schedule: &str,
+        kind: EventType,
+        name: &str,
+        count: u64,
         routes: &[EventRoute<'_>],
     ) -> Result<(EventId, u64)> {
         let id = self.next_event(commit)?;
-        let put_tick = |out: &mut dyn io::Write| -> Result<()> {
-            put(out, &[PLAIN, EventType::ScheduleDue.code()]);
-            put_text(out, schedule)?;
+        let put_job = |out: &mut dyn io::Write| -> Result<()> {
+            put(out, &[PLAIN, kind.code()]);
+            put_text(out, name)?;
+            if kind != EventType::ScheduleDue {
+                put(out, &count.to_le_bytes());
+            }
             put_routes(out, routes)
         };
         let mut len = record::Length(0);
-        put_tick(&mut len)?;
+        put_job(&mut len)?;
         let charge = self.counted(&key(id), len.0 as u64)?;
         let mut record = Vec::with_capacity(len.0);
-        put_tick(&mut record)?;
+        put_job(&mut record)?;
         let encoded = EncodedEvent {
             record,
             compressor_room: 0,
@@ -831,14 +839,14 @@ pub(crate) enum StoredEvent<'a> {
 
 impl<'a> StoredEvent<'a> {
     /// The saved routes of a row or tick, empty for other events. Opens no body.
-    pub(super) fn routes(self) -> impl Iterator<Item = EventRoute<'a>> {
+    pub(crate) fn routes(self) -> impl Iterator<Item = EventRoute<'a>> {
         let head = match self {
             Self::Kept(record) => record.head,
             Self::Erased => return saved_routes(&[]),
         };
         saved_routes(match head {
             Head::Row(_, header) => header.routes,
-            Head::Tick { routes, .. } => routes,
+            Head::Job { routes, .. } => routes,
             _ => &[],
         })
     }
@@ -925,7 +933,12 @@ enum Head<'a> {
     Schema(SchemaOp, SchemaObject, &'a str),
     AccessDenied(&'a str),
     Row(EventType, RowHeader<'a>),
-    Tick { schedule: &'a str, routes: &'a [u8] },
+    Job {
+        kind: EventType,
+        name: &'a str,
+        count: u64,
+        routes: &'a [u8],
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -952,7 +965,7 @@ pub(super) fn read_event(bytes: &[u8]) -> Option<StoredEvent<'_>> {
     }
     let (form, head, mut rest) = split_head(bytes)?;
     let body = match form {
-        _ if matches!(head, Head::Tick { .. }) && (form != PLAIN || !rest.is_empty()) => {
+        _ if matches!(head, Head::Job { .. }) && (form != PLAIN || !rest.is_empty()) => {
             return None;
         }
         PLAIN => Body::Plain(rest),
@@ -1028,10 +1041,30 @@ fn split_head(mut rest: &[u8]) -> Option<(u8, Head<'_>, &[u8])> {
             };
             Head::Row(kind, header)
         }
-        EventType::ScheduleDue => Head::Tick {
-            schedule: take_text(&mut rest)?,
-            routes: take_routes(&mut rest)?,
-        },
+        kind @ (EventType::ScheduleDue
+        | EventType::SinkSuspended
+        | EventType::ScheduleSuspended
+        | EventType::ScheduleMissed) => {
+            let name = take_text(&mut rest)?;
+            let count = if kind == EventType::ScheduleDue {
+                0
+            } else {
+                u64::from_le_bytes(*take(&mut rest)?)
+            };
+            if matches!(
+                kind,
+                EventType::SinkSuspended | EventType::ScheduleSuspended
+            ) && u32::try_from(count).is_err()
+            {
+                return None;
+            }
+            Head::Job {
+                kind,
+                name,
+                count,
+                routes: take_routes(&mut rest)?,
+            }
+        }
     };
     Some((form, head, rest))
 }
@@ -1078,6 +1111,13 @@ fn take_subject<'a>(tag: u8, bytes: &mut &'a [u8]) -> Option<Subject<&'a str>> {
 }
 
 impl<'a> EventRecord<'a> {
+    pub(crate) fn job_count(&self) -> Option<u64> {
+        if let Head::Job { count, .. } = self.head {
+            Some(count)
+        } else {
+            None
+        }
+    }
     pub(crate) fn event_type(&self) -> EventType {
         match self.head {
             Head::Commit(..) => EventType::Commit,
@@ -1085,16 +1125,8 @@ impl<'a> EventRecord<'a> {
             Head::Schema(op, ..) => op.event_type(),
             Head::Row(kind, _) => kind,
             Head::AccessDenied(_) => EventType::AccessDenied,
-            Head::Tick { .. } => EventType::ScheduleDue,
+            Head::Job { kind, .. } => kind,
         }
-    }
-
-    /// Every saved route to this sink, including distinct routes from the same event.
-    pub(crate) fn routes_to<'s>(
-        &self,
-        sink: &'s str,
-    ) -> impl Iterator<Item = EventRoute<'a>> + use<'a, 's> {
-        StoredEvent::Kept(*self).routes_to(sink)
     }
 
     /// The object, table or schedule named by the event. Summaries have no subject.
@@ -1102,7 +1134,7 @@ impl<'a> EventRecord<'a> {
         match self.head {
             Head::Commit(..) => None,
             Head::Setting(name) | Head::Schema(.., name) => Some(name),
-            Head::Tick { schedule, .. } => Some(schedule),
+            Head::Job { name, .. } => Some(name),
             Head::AccessDenied(target) => Some(target),
             Head::Row(_, header) => Some(header.table_name),
         }
@@ -1300,7 +1332,24 @@ fn read_change<'a>(head: Head<'a>, mut body: &'a [u8]) -> Option<Change<'a>> {
             name,
             statement: std::str::from_utf8(std::mem::take(&mut body)).ok()?,
         },
-        Head::Tick { schedule, .. } => Change::ScheduleDue { schedule },
+        Head::Job {
+            kind, name, count, ..
+        } => match kind {
+            EventType::ScheduleDue => Change::ScheduleDue { schedule: name },
+            EventType::SinkSuspended => Change::SinkSuspended {
+                sink: name,
+                failures: count as u32,
+            },
+            EventType::ScheduleSuspended => Change::ScheduleSuspended {
+                schedule: name,
+                failures: count as u32,
+            },
+            EventType::ScheduleMissed => Change::ScheduleMissed {
+                schedule: name,
+                missed_runs: count,
+            },
+            _ => return None,
+        },
         Head::AccessDenied(target) => {
             let rule = AccessDenialRule::from_code(take::<1>(&mut body)?[0])?;
             let count = u64::from_le_bytes(*take(&mut body)?);

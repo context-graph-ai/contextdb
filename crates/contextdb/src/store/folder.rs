@@ -342,6 +342,9 @@ impl DataFile {
     }
 
     fn sound(&self) -> io::Result<&dyn StorageBackend> {
+        if self.1.2.closed.load(Ordering::Acquire) {
+            return Err(io::Error::other("the writer is closed"));
+        }
         sound(&self.1).map(|()| &*self.0)
     }
 
@@ -1210,7 +1213,7 @@ fn writing_in(
         .try_clone()
         .map_err(|e| failure::failed(folder, "open", e))?;
     let store = Store {
-        data,
+        data: Some(data),
         pins,
         _locks,
         here,
@@ -1230,7 +1233,7 @@ fn writing_in(
         },
     };
     let failed = |e| failure::failed(folder, "open", e).past_damage(store.past_damage(), folder);
-    super::write::prepare(&store.data).map_err(failed)?;
+    super::write::prepare(store.data()).map_err(failed)?;
     // The folder is counted under the readers gate held alone. Everything that can fail is done
     // with `room` unmarked, so a failure or a kill leaves readers counting `data` itself; a page
     // that was not marked waits for `data` on disk.

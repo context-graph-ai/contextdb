@@ -57,14 +57,25 @@ struct DeclarationResult {
 /// Hard representation bound: `u64::MAX` takes at most 20 ASCII decimal digits.
 const MAX_U64_DECIMAL_DIGITS: u64 = 20;
 
-impl Open {
+impl OpenStore {
     pub(crate) fn cancels(&self, add: u64) -> u64 {
+        if add == 0 {
+            return self.cancelled.load(Relaxed);
+        }
+        self.trigger_cancels.fetch_add(add, Relaxed);
         self.cancelled.fetch_add(add, Relaxed)
+    }
+    pub(super) fn statement_cancels(&self) -> &std::sync::atomic::AtomicU64 {
+        if self.triggers.firing_here() {
+            &self.trigger_cancels
+        } else {
+            &self.cancelled
+        }
     }
     /// A view of the newest commit and the tables declared as of it.
     pub(crate) fn newest(&self) -> Result<(View, Arc<Catalog>)> {
         self.store.valid()?;
-        locked(&self.newest).newest(&self.store, &self.quota)
+        ordered(&self.newest).newest(&self.store, &self.quota)
     }
 
     /// An empty transaction over the newest commit.
@@ -91,20 +102,24 @@ impl Open {
         })
     }
 
-    pub(crate) fn transaction_stage(&self, reader: &query::Reader) -> Result<turn::Draft> {
+    pub(crate) fn transaction_stage(
+        &self,
+        reader: &query::Reader,
+        count: bool,
+    ) -> Result<turn::Draft> {
         let mut staged = self.begin()?;
         staged.number = self.execution_number(staged.changes.base())?;
         staged.source = CommitSource::User;
         staged.reader = reader.clone();
-        Ok(turn::Draft(
-            self.this.clone(),
+        Ok(turn::Draft {
             staged,
-            self.transactions.clone(),
-        ))
+            transaction: count.then(|| self.transactions.clone()),
+            next: None,
+        })
     }
 
     pub(super) fn execution_number(&self, view: &View) -> Result<TxId> {
-        let mut last = locked(&self.numbered);
+        let mut last = ordered(&self.numbered);
         if *last >= u64::MAX - 1 {
             return Err(view.damaged("the store has exhausted its transaction numbers"));
         }
@@ -142,9 +157,13 @@ impl Open {
     ) -> Result<QueryResult> {
         let limits = crate::query::ReadLimits::unlimited();
         let connected = |sink: &crate::types::SinkDecl| self.deliveries.connected(sink);
-        let mut counted =
-            query::Work::new(&limits, &*self.clock, &self.cancelled, (None, self.verify))
-                .since(generation);
+        let mut counted = query::Work::new(
+            &limits,
+            &*self.clock,
+            self.statement_cancels(),
+            (None, self.verify),
+        )
+        .since(generation);
         counted.connected = Some(&connected);
         let opened_without_code = self.triggers.without_code;
         counted.status_mode = crate::types::StatusMode::Live {
@@ -155,7 +174,7 @@ impl Open {
         let (result, rows_read) = run(&counted);
         let affected = result.as_ref().map_or(0, QueryResult::rows_affected);
         self.statements.ran(form, &counted, affected);
-        let mut work = locked(&self.work);
+        let mut work = ordered(&self.work);
         work.rows_read += rows_read;
         work.vectors_compared += counted.evaluations.get();
         result
@@ -333,7 +352,7 @@ impl Open {
                     changes,
                     reader,
                     &self.quota,
-                    (now, Some(counted), Some(&self.figures(&settings)), charge),
+                    (now, Some(counted), Some(&settings), charge),
                 )
             }
             // A setting is not part of the transaction: it takes hold once its own commit has
@@ -552,17 +571,6 @@ impl Open {
         Ok(overtaken)
     }
 
-    /// What this handle tells a `SHOW` of itself, its settings read by `settings` when asked.
-    pub(crate) fn figures<'a>(
-        &self,
-        settings: &'a dyn Fn() -> Result<(View, Ceiling)>,
-    ) -> query::Figures<'a> {
-        query::Figures {
-            settings,
-            maintenance: self.maintenance,
-        }
-    }
-
     pub(crate) fn set_sql(
         &self,
         at: Setting,
@@ -626,7 +634,6 @@ impl Open {
             } else {
                 None
             };
-            self.check_sink_cascade_depth(self.deliveries.cause_here())?;
             let raise = (at == DiskLimit)
                 .then(|| crate::settings::disk_ceiling(n))
                 .filter(|next| *next > *locked(&self.disk));
@@ -642,6 +649,10 @@ impl Open {
             staged.commit(CommitKind::User)?;
             None
         };
+        if at == crate::settings::MaintenancePollInterval {
+            self.interval
+                .store(n.number().unwrap_or(at.default()), Relaxed);
+        }
         self.signal.wake();
         Ok(reply)
     }

@@ -1,0 +1,1183 @@
+//! Independent jobs and the state each step leaves for the worker.
+use super::{
+    State, compaction::*, event_delivery::*, expired_rows::ExpiredRows,
+    free_page_recovery::FreePageRecovery, remove::DroppedRecords, schedules::*,
+    user_code::ReportedFailure, vector_builds::*,
+};
+use crate::{
+    commit::{self, CommitKind, OpenStore, ScheduleAnswer},
+    events::{CallOut, Calls, SinkAnswer},
+    memory::Lease,
+    schema::Catalog,
+    sql::ast::NamedDeclaration,
+    store::JobRow,
+    system::{self, Ordered, locked, ordered},
+    types::{
+        Error, Result, ScheduleDecl, ScheduleKind, SinkDecl, SinkType, Value,
+        event::{Change, Commit, EventId},
+    },
+};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+
+/// One row of SHOW MAINTENANCE_JOBS.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct MaintenanceJob {
+    /// Which job.
+    pub job: JobName,
+    /// Whether it can run and what it needs.
+    pub state: JobState,
+    /// Consecutive saves overtaken by another write.
+    pub overtaken: u32,
+    /// Latest failure in this open.
+    pub last_failure: Option<String>,
+    /// Items finished in this open.
+    pub finished: u64,
+}
+
+/// The unit of background work.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum JobName {
+    /// Recover free pages after a crash.
+    FreePageRecovery,
+    /// Retire events past their limits.
+    OldEvents,
+    /// Reclaim records left by a drop or change in history.
+    DroppedRecords,
+    /// Remove rows past their retention time.
+    ExpiredRows { table: String },
+    /// Give free space back to the disk.
+    Compaction,
+    /// Save counts of refused writes.
+    RefusedWriteCounts,
+    /// Deliver events to one sink.
+    Sink { sink: String },
+    /// Run a schedule or emit its tick.
+    Schedule { schedule: String },
+    /// Find partitions due for an index build.
+    DueIndexes { table: String, column: String },
+    /// Move waiting vectors into blocks.
+    WaitingVectors { table: String, column: String },
+    /// Build one partition’s index.
+    Index {
+        table: String,
+        column: String,
+        partition: Vec<Value>,
+    },
+}
+
+pub(crate) trait EngineJob {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState>;
+}
+
+pub(crate) trait CallbackJob {
+    type Answer;
+    fn start_call(&self, step: &mut StepContext<'_>) -> Result<JobState>;
+    fn answered(&self, store: &OpenStore) -> Option<(CallOut, Self::Answer)>;
+    fn finish_call(
+        &self,
+        call: CallOut,
+        answer: Self::Answer,
+        step: &mut StepContext<'_>,
+    ) -> Result<JobState>;
+}
+
+#[derive(Default)]
+pub(crate) struct StepCounts {
+    pub(crate) finished: u64,
+    pub(crate) overtaken: u32,
+    pub(crate) failure: Option<String>,
+    pub(crate) start: Option<(std::sync::mpsc::Sender<CallOut>, CallOut)>,
+    pub(crate) retry: Option<i64>,
+    needed: u64,
+}
+
+pub(crate) struct StepContext<'a> {
+    pub(crate) store: &'a Arc<OpenStore>,
+    pub(crate) memory: &'a mut Lease,
+    pub(crate) state: &'a State,
+    pub(crate) counts: &'a mut StepCounts,
+}
+
+impl StepContext<'_> {
+    pub(crate) fn go_on(&mut self, saved: Saved, finished: u64) -> JobState {
+        match saved {
+            Saved::Yes => {
+                self.counts.finished += finished;
+                self.counts.overtaken = 0
+            }
+            Saved::Overtaken => self.counts.overtaken += 1,
+        }
+        JobState::MoreToDo
+    }
+}
+#[must_use]
+pub(crate) enum Saved {
+    Yes,
+    Overtaken,
+}
+
+/// Whether a job has work to do, has finished, waits or failed.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum JobState {
+    /// The job has work to do or is at work.
+    MoreToDo,
+    /// Nothing is due.
+    Done,
+    /// Any one of these conditions allows another step.
+    Waits(Vec<WaitsFor>),
+    /// The last attempt failed.
+    Failed(Failure),
+}
+
+/// A condition under which a job can go on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WaitsFor {
+    /// Time of day in milliseconds since the epoch.
+    Time { at_ms: i64 },
+    /// Delay before another attempt.
+    Interval { ms: u64 },
+    /// A sink has this event.
+    Response { event_id: EventId },
+    /// A schedule is running its callback.
+    EndOfCode,
+    /// Code is missing in this open.
+    Code,
+    /// A sink has reached its own limit.
+    RoomInSink { sink: String },
+    /// Additional bytes the step needs.
+    Memory { bytes: u64 },
+    /// Space under DISK_LIMIT.
+    DiskLimit,
+    /// Space on the drive.
+    DiskFull,
+    /// Readers still hold pages.
+    Readers,
+    /// Free pages are being found.
+    Recovery,
+    /// Other rows still refer to the expired rows.
+    ReferringRows,
+    /// The sink or schedule is suspended.
+    Resume,
+}
+
+/// Why a job stopped.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Failure {
+    /// A failure of user code.
+    Reported(ReportedFailure),
+    /// Free page recovery needs the store to reopen.
+    NeedsReopen(Arc<Error>),
+    /// An engine failure, tried again after the poll interval.
+    Other(Arc<Error>),
+}
+
+impl From<Error> for JobState {
+    fn from(error: Error) -> JobState {
+        use WaitsFor::*;
+        match error {
+            Error::MemoryLimitExceeded {
+                requested_bytes,
+                available_bytes,
+                ..
+            } => JobState::Waits(vec![Memory {
+                bytes: requested_bytes.saturating_sub(available_bytes),
+            }]),
+            Error::DiskLimitExceeded { .. } => JobState::Waits(vec![DiskLimit]),
+            Error::DiskFull { .. } => JobState::Waits(vec![DiskFull]),
+            Error::SinkBacklogFull { sink } => JobState::Waits(vec![RoomInSink { sink }]),
+            Error::CallbackMissing { .. } => JobState::Waits(vec![Code]),
+            other => JobState::Failed(Failure::Other(Arc::new(other))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Job {
+    FreePageRecovery(FreePageRecovery),
+    OldEvents(OldEvents),
+    DroppedRecords(DroppedRecords),
+    ExpiredRows(ExpiredRows),
+    Compaction(Compaction),
+    RefusedWriteCounts(RefusedWriteCounts),
+    DueIndexes(DueIndexes),
+    WaitingVectors(WaitingVectors),
+    IndexBuild(IndexBuild),
+    SqlSink(SqlSink),
+    ScheduleTick(ScheduleTick),
+    ProgramSink(ProgramSink),
+    ScheduleCallback(ScheduleCallback),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Priority {
+    AfterCrash,
+    FreesDisk,
+    UserWork,
+    Speeds,
+}
+
+impl Job {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn name(&self, catalog: &Catalog) -> Option<JobName> {
+        use JobName::*;
+        let column = |id| {
+            catalog
+                .vector(id)
+                .map(|(t, c)| (t.name.clone(), c.column.clone()))
+        };
+        Some(match self {
+            Job::FreePageRecovery(_) => FreePageRecovery,
+            Job::OldEvents(_) => OldEvents,
+            Job::DroppedRecords(_) => DroppedRecords,
+            Job::ExpiredRows(e) => ExpiredRows {
+                table: catalog.by_id(e.table)?.name.clone(),
+            },
+            Job::Compaction(_) => Compaction,
+            Job::RefusedWriteCounts(_) => RefusedWriteCounts,
+            Job::SqlSink(s) => Sink {
+                sink: s.name.clone(),
+            },
+            Job::ProgramSink(s) => Sink {
+                sink: s.name.clone(),
+            },
+            Job::ScheduleTick(s) => Schedule {
+                schedule: s.name.clone(),
+            },
+            Job::ScheduleCallback(s) => Schedule {
+                schedule: s.name.clone(),
+            },
+            Job::DueIndexes(e) => {
+                let (table, column) = column(e.column)?;
+                DueIndexes { table, column }
+            }
+            Job::WaitingVectors(e) => {
+                let (table, column) = column(e.column)?;
+                WaitingVectors { table, column }
+            }
+            Job::IndexBuild(i) => {
+                let (table, column) = column(i.work.vector)?;
+                Index {
+                    table,
+                    column,
+                    partition: i.work.tuple.values()?,
+                }
+            }
+        })
+    }
+    pub(crate) fn of_sink(sink: &SinkDecl) -> Job {
+        let name = sink.name.clone();
+        match sink.sink_type {
+            SinkType::Function { .. } => Job::SqlSink(SqlSink { name }),
+            SinkType::Callback => Job::ProgramSink(ProgramSink { name }),
+        }
+    }
+    pub(crate) fn of_schedule(schedule: &ScheduleDecl) -> Job {
+        let name = schedule.name.clone();
+        match schedule.kind {
+            ScheduleKind::SaveTick => Job::ScheduleTick(ScheduleTick { name }),
+            ScheduleKind::Callback { .. } => Job::ScheduleCallback(ScheduleCallback { name }),
+        }
+    }
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn priority(&self) -> Priority {
+        match self {
+            Job::FreePageRecovery(_) => Priority::AfterCrash,
+            Job::OldEvents(_)
+            | Job::DroppedRecords(_)
+            | Job::ExpiredRows(_)
+            | Job::Compaction(_) => Priority::FreesDisk,
+            Job::SqlSink(_)
+            | Job::ProgramSink(_)
+            | Job::ScheduleTick(_)
+            | Job::ScheduleCallback(_)
+            | Job::RefusedWriteCounts(_) => Priority::UserWork,
+            Job::DueIndexes(_) | Job::WaitingVectors(_) | Job::IndexBuild(_) => Priority::Speeds,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OldEvents;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RefusedWriteCounts;
+
+impl EngineJob for OldEvents {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        if step.store.delete_old_events_past_retention()? {
+            return Ok(step.go_on(Saved::Yes, 1));
+        }
+        let ms = step.store.interval.load(SeqCst);
+        Ok(JobState::Waits(vec![WaitsFor::Interval { ms }]))
+    }
+}
+
+impl EngineJob for RefusedWriteCounts {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        let open = step.store;
+        let mut finished = 0;
+        let more = open
+            .access_denials
+            .save_refused_write_counts(&mut |principal, counts| {
+                let mut staged = open.turn_for_job()?.begin()?;
+                let changes = staged.work().changes;
+                let commit = Commit::new(changes.commit_number(), 0, principal, None);
+                for denial in counts {
+                    changes.put_event(
+                        commit,
+                        Change::AccessDenied {
+                            target: &denial.target,
+                            rule: denial.rule,
+                            count: denial.count,
+                        },
+                    )?;
+                }
+                staged.commit(CommitKind::Refusals { principal })?;
+                finished = counts.len() as u64;
+                Ok(())
+            })?;
+        let next = step.go_on(Saved::Yes, finished);
+        Ok(if more { next } else { JobState::Done })
+    }
+}
+
+/// The worker is the only thread that admits a run. A change during a run leaves it named.
+struct Standing {
+    job: Job,
+    state: JobState,
+    counts: StepCounts,
+    running: bool,
+    /// Notifications during this run, or None if its declaration went away.
+    during: Option<u32>,
+    named: bool,
+    since: i64,
+    retry_at: i64,
+    memory: Option<Lease>,
+}
+
+impl Standing {
+    fn new(job: Job) -> Self {
+        Self {
+            job,
+            state: JobState::MoreToDo,
+            counts: StepCounts::default(),
+            running: false,
+            during: Some(0),
+            named: true,
+            since: 0,
+            retry_at: i64::MAX,
+            memory: None,
+        }
+    }
+    fn memory_wait(&self) -> bool {
+        !self.running
+            && self
+                .state
+                .waits()
+                .iter()
+                .any(|w| matches!(w, WaitsFor::Memory { .. }))
+    }
+
+    fn waits_no_later_than(&self, due: i64) -> bool {
+        !self.running
+            && self
+                .state
+                .waits()
+                .iter()
+                .any(|w| matches!(w, WaitsFor::Time { at_ms } if *at_ms <= due))
+    }
+
+    fn notified(&self, work: u32) -> bool {
+        self.state.waits().iter().any(|wait| match wait {
+            WaitsFor::RoomInSink { .. } => work & commit::ROOM != 0,
+            WaitsFor::DiskLimit | WaitsFor::ReferringRows => {
+                work & (commit::FREED | commit::SPACE) != 0
+            }
+            _ => false,
+        })
+    }
+
+    fn ready(&self, now: i64, free: u64, recovered: bool, alone: bool) -> bool {
+        if self.running {
+            return false;
+        }
+        // If the clock went back, reconsider timed waits against the new time.
+        let due = now >= self.retry_at || now < self.since && self.retry_at != i64::MAX;
+        match &self.state {
+            JobState::MoreToDo => true,
+            JobState::Done => self.named,
+            JobState::Failed(Failure::NeedsReopen(_)) => false,
+            JobState::Failed(Failure::Other(_)) => self.named || due,
+            JobState::Failed(Failure::Reported(_)) => due,
+            JobState::Waits(on) => on.iter().any(|w| match w {
+                WaitsFor::Response { .. } | WaitsFor::EndOfCode => true,
+                WaitsFor::Recovery => recovered,
+                WaitsFor::Memory { .. } if self.counts.needed == 0 => {
+                    // The opening allowance covers the first stack.
+                    alone || free >= STACK || due || self.named
+                }
+                WaitsFor::Memory { .. } => free >= self.counts.needed || due || self.named,
+                _ => self.named || due,
+            }),
+        }
+    }
+}
+
+pub(crate) struct Jobs {
+    pub(super) state: State,
+    pub(super) store: Weak<OpenStore>,
+    pub(super) signal: Arc<system::Signal>,
+    sink_calls: Arc<Calls<SinkAnswer>>,
+    schedule_calls: Arc<Calls<ScheduleAnswer>>,
+    list: Ordered<Vec<Standing>, 6>,
+    dirty: AtomicBool,
+    pub(super) writing: AtomicBool,
+    file: Mutex<()>,
+    vacuum: Mutex<()>,
+    pub(super) active: AtomicUsize,
+    pub(super) control: super::test_util::Control,
+}
+
+impl Jobs {
+    pub(super) fn new(open: &Arc<OpenStore>) -> Self {
+        Self {
+            store: Arc::downgrade(open),
+            signal: open.signal.clone(),
+            state: State::default(),
+            sink_calls: open.sink_calls.clone(),
+            schedule_calls: open.schedule_calls.clone(),
+            list: Ordered::default(),
+            dirty: true.into(),
+            writing: false.into(),
+            file: Mutex::default(),
+            vacuum: Mutex::default(),
+            active: 0.into(),
+            control: super::test_util::Control {
+                held: open.held,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn refresh(&self, open: &OpenStore, work: u32) {
+        let expiry =
+            (work & commit::EXPIRY != 0).then(|| std::mem::take(&mut *locked(&open.expiry)));
+        let routed =
+            (work & commit::ROUTED != 0).then(|| std::mem::take(&mut *locked(&open.routed)));
+        let due = std::mem::take(&mut *locked(&self.state.due));
+        let catalog = (work == u32::MAX).then(|| ordered(&open.newest).catalog.clone());
+        let mut list = ordered(&self.list);
+        if let Some(catalog) = catalog {
+            let count = list.len();
+            let mut all = vec![
+                Job::FreePageRecovery(FreePageRecovery),
+                Job::OldEvents(OldEvents),
+                Job::DroppedRecords(DroppedRecords),
+                Job::Compaction(Compaction),
+                Job::RefusedWriteCounts(RefusedWriteCounts),
+            ];
+            for table in catalog.tables() {
+                if table.meta.retain.is_some() {
+                    all.push(Job::ExpiredRows(ExpiredRows { table: table.id }));
+                }
+                for vector in &table.vectors {
+                    let column = vector.id;
+                    all.push(Job::DueIndexes(DueIndexes { column }));
+                    all.push(Job::WaitingVectors(WaitingVectors { column }));
+                }
+            }
+            for (decl, _) in catalog.named_values() {
+                match decl {
+                    NamedDeclaration::Schedule(d) => all.push(Job::of_schedule(d)),
+                    NamedDeclaration::Sink(d) => all.push(Job::of_sink(d)),
+                    _ => {}
+                }
+            }
+            list.retain_mut(|s| {
+                let present = match &s.job {
+                    Job::IndexBuild(i) => catalog.vector(i.work.vector).is_some(),
+                    job => all.contains(job),
+                };
+                s.during = present.then_some(0);
+                present || s.running
+            });
+            for job in all {
+                if !list.iter().any(|s| s.job == job) {
+                    list.push(Standing::new(job));
+                }
+            }
+            if list.len() != count {
+                self.dirty.store(true, SeqCst);
+            }
+        }
+        for (found, _held) in due {
+            for work in found {
+                let job = Job::IndexBuild(IndexBuild { work });
+                if let Some(s) = list.iter_mut().find(|s| s.job == job) {
+                    s.named = true
+                } else {
+                    list.push(Standing::new(job));
+                }
+            }
+        }
+        for s in &mut *list {
+            if matches!(s.state, JobState::Failed(Failure::NeedsReopen(_))) {
+                continue;
+            }
+            if s.running
+                && let Some(during) = &mut s.during
+            {
+                *during |= work;
+            }
+            let mask = match &s.job {
+                Job::ExpiredRows(e) => {
+                    let at = expiry.as_ref().and_then(|times| times.get(&e.table));
+                    if at.is_some_and(|due| !s.waits_no_later_than(*due)) {
+                        s.named = true;
+                    }
+                    0
+                }
+                Job::DroppedRecords(_) => commit::OWED,
+                Job::Compaction(_) => commit::FREED,
+                Job::OldEvents(_) => commit::RETIRE,
+                Job::RefusedWriteCounts(_) => commit::REFUSED,
+                Job::ProgramSink(ProgramSink { name }) | Job::SqlSink(SqlSink { name }) => {
+                    if let Some(routed) = &routed {
+                        s.named |= routed.events.contains(name);
+                        if routed.changed.contains(name) {
+                            s.named = true;
+                            s.retry_at = i64::MIN;
+                        }
+                    }
+                    0
+                }
+                Job::WaitingVectors(_) => commit::VECTORS,
+                Job::DueIndexes(_) => commit::VECTORS | system::INDEX_DAMAGE,
+                _ => 0,
+            };
+            s.named |= work == u32::MAX
+                || work & mask != 0
+                || work & commit::MAKE_ROOM != 0 && s.job.priority() == Priority::FreesDisk
+                || s.notified(work);
+        }
+    }
+    pub(crate) fn place_is_wanted(&self, by: Priority) -> bool {
+        ordered(&self.list)
+            .iter()
+            .any(|s| !s.running && s.job.priority() <= by && s.memory_wait())
+    }
+    fn stands(&self, job: &Job, mut state: JobState, purges: usize) {
+        let Some(open) = self.store.upgrade() else {
+            return;
+        };
+        let now = system::sample(&*open.clock).unwrap_or_default();
+        if let JobState::Waits(on) = &state
+            && on.iter().any(|w| matches!(w, WaitsFor::Memory { .. }))
+        {
+            self.state
+                .count(|counts| counts.memory_refused = Some(true));
+        }
+        if let JobState::Failed(f) = &state {
+            self.state.count(|counts| counts.failure = Some(f.text()));
+        }
+        if matches!(job, Job::Compaction(_)) {
+            let waits = |w| state.waits().contains(&w);
+            self.state.count(|counts| {
+                counts.compaction_waiting_on =
+                    waits(WaitsFor::Readers).then_some(WaitsFor::Readers);
+                counts.compaction_disk_refused = Some(waits(WaitsFor::DiskLimit));
+            });
+        }
+        let mut list = ordered(&self.list);
+        let at = list.iter().position(|s| s.job == *job).unwrap();
+        // Return this job at the back so its peers get the next turn.
+        let mut entry = list.remove(at);
+        let Some(during) = entry.during.replace(0) else {
+            self.dirty.store(true, SeqCst);
+            return;
+        };
+        entry.memory = None;
+        entry.running = false;
+        if matches!(job, Job::Compaction(_)) {
+            let mut request = locked(&self.state.vacuum);
+            if matches!(*request, Vacuum::Running { .. })
+                && (matches!(state, JobState::Done | JobState::Failed(_))
+                    || state.waits().contains(&WaitsFor::Readers))
+            {
+                *request = Vacuum::Answer(state.clone());
+            }
+        }
+        entry.since = now;
+        let poll = now.saturating_add_unsigned(open.interval.load(SeqCst));
+        let mut retry = match &state {
+            JobState::Waits(on) => on
+                .iter()
+                .map(|w| match w {
+                    WaitsFor::Time { at_ms } => *at_ms,
+                    WaitsFor::Interval { ms } => now.saturating_add_unsigned(*ms),
+                    WaitsFor::Memory { .. }
+                    | WaitsFor::Readers
+                    | WaitsFor::DiskLimit
+                    | WaitsFor::DiskFull
+                    | WaitsFor::ReferringRows => poll,
+                    _ => i64::MAX,
+                })
+                .min()
+                .unwrap_or(i64::MAX),
+            JobState::Failed(_) => poll,
+            _ => i64::MAX,
+        };
+        if let JobState::Failed(f) = &state {
+            entry.counts.failure = Some(f.text());
+            if let Some(next) = entry.counts.retry.take() {
+                retry = retry.min(next);
+            }
+        }
+        if self.signal.purges.load(SeqCst) != purges {
+            entry.counts.failure = None;
+            state.clear_text();
+        }
+        if !matches!((&entry.state, &state), (JobState::Waits(a), JobState::Waits(b)) if a == b) {
+            self.dirty.store(true, SeqCst);
+        }
+        // New code or a change of place may have arrived while this run ended.
+        entry.retry_at = entry.retry_at.min(retry);
+        entry.state = state;
+        entry.named = !matches!(entry.state, JobState::Failed(Failure::NeedsReopen(_)))
+            && (entry.named || entry.notified(during));
+        let start = entry.counts.start.take();
+        if !matches!(entry.job, Job::IndexBuild(_))
+            || entry.named
+            || !matches!(entry.state, JobState::Done)
+        {
+            list.push(entry);
+        }
+        drop(list);
+        drop(open);
+        if let Some((start, ticket)) = start {
+            let _ = start.send(ticket);
+        }
+        self.signal.changed();
+    }
+    pub(super) fn delay(&self, now: i64, interval: u64) -> u64 {
+        ordered(&self.list)
+            .iter()
+            .filter(|s| !s.running && s.retry_at > now)
+            .fold(interval, |delay, s| delay.min(s.retry_at.abs_diff(now)))
+    }
+}
+
+impl Failure {
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Reported(r) => r.to_string(),
+            Self::NeedsReopen(_) => "open the store again".into(),
+            Self::Other(error) => error.to_string(),
+        }
+    }
+}
+
+pub(crate) struct Now(pub(crate) i64);
+pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now) -> Vec<Job> {
+    let Some(open) = jobs.store.upgrade() else {
+        return vec![];
+    };
+    // Transfer notices to the job list without a gap in which a writer can see neither.
+    let work = {
+        let mut disk = ordered(&open.disk_jobs);
+        let work = jobs.signal.work.swap(0, SeqCst);
+        disk.can_go_on |= work != 0;
+        work
+    };
+    jobs.refresh(&open, work);
+    let mut disk = ordered(&open.disk_jobs);
+    let list = ordered(&jobs.list);
+    let recovered = list
+        .iter()
+        .any(|s| matches!(s.job, Job::FreePageRecovery(_)) && matches!(s.state, JobState::Done));
+    open.quota
+        .wake_on_return(list.iter().any(Standing::memory_wait));
+    let free = open.quota.free_for_runs();
+    let alone = jobs.active.load(SeqCst) == 0;
+    let mut found: Vec<_> = list
+        .iter()
+        .filter(|s| s.ready(now.0, free, recovered, alone))
+        .map(|s| s.job.clone())
+        .collect();
+    let frees = |s: &&Standing| s.job.priority() <= Priority::FreesDisk;
+    let busy = list
+        .iter()
+        .filter(frees)
+        .any(|s| s.running || found.contains(&s.job));
+    let finished = disk.can_go_on && !busy;
+    disk.can_go_on = busy;
+    disk.no_memory = list.iter().filter(frees).any(Standing::memory_wait);
+    disk.reopen = list
+        .iter()
+        .any(|s| matches!(s.state, JobState::Failed(Failure::NeedsReopen(_))));
+    drop(list);
+    drop(disk);
+    if finished {
+        jobs.signal.changed();
+    }
+    found.retain(|job| match job {
+        Job::ProgramSink(s) => !jobs.sink_calls.unanswered(&s.name),
+        Job::ScheduleCallback(s) => !jobs.schedule_calls.unanswered(&s.name),
+        _ => true,
+    });
+    found.sort_by_key(Job::priority);
+    found
+}
+
+/// Stacks are leased before launch. The final share remains available to statements.
+pub(super) const STACK: u64 = 2 << 20;
+impl Jobs {
+    /// The first stack fits in the opening allowance, even at the smallest limit.
+    pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore) -> bool {
+        let stack = if self.active.load(SeqCst) == 0 {
+            0
+        } else {
+            STACK
+        };
+        let memory = open.quota.lease(stack, "background work");
+        let mut list = ordered(&self.list);
+        let entry = list.iter_mut().find(|s| s.job == job).unwrap();
+        let waited = entry.memory_wait();
+        entry.counts.needed = 0;
+        entry.named = false;
+        entry.retry_at = i64::MAX;
+        let memory = match memory {
+            Ok(m) => m,
+            Err(e) => {
+                drop(list);
+                self.stands(&job, e.into(), self.signal.purges.load(SeqCst));
+                return false;
+            }
+        };
+        entry.memory = Some(memory);
+        entry.running = true;
+        if matches!(job, Job::Compaction(_)) {
+            let mut request = locked(&self.state.vacuum);
+            if matches!(*request, Vacuum::Asked) {
+                *request = Vacuum::Running { walk: None };
+            }
+        }
+        // An interval check leaves the report alone until it saves work.
+        if !matches!(entry.state.waits(), [WaitsFor::Interval { .. }]) {
+            entry.state = JobState::MoreToDo;
+            self.dirty.store(true, SeqCst);
+        }
+        drop(list);
+        let jobs = self.clone();
+        let weak = self.store.clone();
+        let next = job.clone();
+        self.active.fetch_add(1, SeqCst);
+        let started = system::launch(Some(STACK as usize), move || {
+            jobs.signal.notice.enter(true);
+            run(next, weak, jobs.clone());
+            jobs.active.fetch_sub(1, SeqCst);
+            jobs.signal.changed();
+        });
+        if let Err(e) = started {
+            self.active.fetch_sub(1, SeqCst);
+            self.stands(
+                &job,
+                Error::MaintenanceFailed {
+                    reason: e.to_string(),
+                }
+                .into(),
+                self.signal.purges.load(SeqCst),
+            );
+            return false;
+        }
+        waited
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn run(job: Job, store: Weak<OpenStore>, jobs: Arc<Jobs>) {
+    let purges = jobs.signal.purges.load(SeqCst);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (store, jobs) = (&store, &*jobs);
+        match &job {
+            Job::FreePageRecovery(j) => run_engine_job(j, &job, store, jobs),
+            Job::OldEvents(j) => run_engine_job(j, &job, store, jobs),
+            Job::DroppedRecords(j) => run_engine_job(j, &job, store, jobs),
+            Job::ExpiredRows(j) => run_engine_job(j, &job, store, jobs),
+            Job::Compaction(j) => run_engine_job(j, &job, store, jobs),
+            Job::RefusedWriteCounts(j) => run_engine_job(j, &job, store, jobs),
+            Job::DueIndexes(j) => run_engine_job(j, &job, store, jobs),
+            Job::WaitingVectors(j) => run_engine_job(j, &job, store, jobs),
+            Job::IndexBuild(j) => run_engine_job(j, &job, store, jobs),
+            Job::SqlSink(j) => run_engine_job(j, &job, store, jobs),
+            Job::ScheduleTick(j) => run_engine_job(j, &job, store, jobs),
+
+            Job::ProgramSink(j) => run_callback_job(j, &job, store, jobs),
+            Job::ScheduleCallback(j) => run_callback_job(j, &job, store, jobs),
+        }
+    }));
+    let state = result.unwrap_or_else(|p| system::panicked(&*p).into());
+    jobs.stands(&job, state, purges);
+}
+
+fn run_engine_job<J: EngineJob>(
+    job: &J,
+    key: &Job,
+    store: &Weak<OpenStore>,
+    jobs: &Jobs,
+) -> JobState {
+    steps(key, store, jobs, |step| job.run_step(step))
+}
+fn run_callback_job<J: CallbackJob>(
+    job: &J,
+    key: &Job,
+    store: &Weak<OpenStore>,
+    jobs: &Jobs,
+) -> JobState {
+    steps(key, store, jobs, |step| match job.answered(step.store) {
+        Some((call, answer)) => job.finish_call(call, answer, step),
+        None => job.start_call(step),
+    })
+}
+fn steps(
+    key: &Job,
+    store: &Weak<OpenStore>,
+    jobs: &Jobs,
+    one: impl Fn(&mut StepContext<'_>) -> Result<JobState>,
+) -> JobState {
+    let mut memory = ordered(&jobs.list)
+        .iter_mut()
+        .find(|s| s.job == *key)
+        .unwrap()
+        .memory
+        .take()
+        .unwrap();
+    let (stack, priority) = (memory.bytes(), key.priority());
+    let mut generation = None;
+    while !jobs.signal.stopped()
+        && let Some(open) = store.upgrade()
+    {
+        let now = open.cancels(0);
+        if *generation.get_or_insert(now) != now {
+            return Error::QueryCanceled {
+                statement_timeout: false,
+            }
+            .into();
+        }
+        if matches!(
+            key,
+            Job::IndexBuild(_) | Job::WaitingVectors(_) | Job::Compaction(_)
+        ) && open
+            .store
+            .recovery_state()
+            .is_ok_and(|s| s.finding.is_some())
+        {
+            return JobState::Waits(vec![WaitsFor::Recovery]);
+        }
+        let room = open.quota.free_for_runs();
+        let purges = jobs.signal.purges.load(SeqCst);
+        let mut counts = StepCounts::default();
+        let state = one(&mut StepContext {
+            store: &open,
+            memory: &mut memory,
+            state: &jobs.state,
+            counts: &mut counts,
+        })
+        .unwrap_or_else(Into::into);
+        memory.shrink(memory.bytes() - stack);
+        let state = match state {
+            JobState::Failed(Failure::Other(ref error))
+                if matches!(**error, Error::AuthoritativeErasure) =>
+            {
+                counts.overtaken += 1;
+                JobState::MoreToDo
+            }
+            JobState::Waits(ref waits) => {
+                for w in waits {
+                    if let WaitsFor::Memory { bytes } = w {
+                        counts.needed = room.saturating_add(*bytes);
+                    }
+                }
+                state
+            }
+            state => state,
+        };
+        if counts.finished > 0 && priority <= Priority::FreesDisk {
+            open.signal.name(commit::SPACE);
+        }
+        if matches!(key, Job::IndexBuild(_) | Job::WaitingVectors(_)) {
+            jobs.state.count(|report| {
+                *report.vector.maintenance_vectors_done.get_or_insert(0) += counts.finished
+            });
+        }
+        let mut list = ordered(&jobs.list);
+        let entry = list.iter_mut().find(|s| s.job == *key).unwrap();
+        if counts.finished > 0 {
+            entry.state = JobState::MoreToDo;
+        }
+        let saved = &mut entry.counts;
+        if counts.finished > 0 || counts.overtaken > 0 || counts.failure.is_some() {
+            jobs.dirty.store(true, SeqCst);
+        }
+        saved.finished += counts.finished;
+        if counts.finished > 0 || counts.overtaken > 0 {
+            saved.overtaken = if counts.overtaken > 0 {
+                saved.overtaken.saturating_add(counts.overtaken)
+            } else {
+                0
+            };
+        }
+        if counts.failure.is_some() && jobs.signal.purges.load(SeqCst) == purges {
+            saved.failure = counts.failure;
+        }
+        saved.needed = counts.needed;
+        saved.start = counts.start;
+        saved.retry = counts.retry;
+        drop(list);
+        if !matches!(state, JobState::MoreToDo)
+            || jobs.control.single()
+            || jobs.place_is_wanted(priority)
+        {
+            return state;
+        }
+    }
+    JobState::Done
+}
+
+impl WaitsFor {
+    fn text(&self) -> String {
+        use WaitsFor::*;
+        match self {
+            Time { at_ms } => at_ms.to_string(),
+            Interval { ms } => format!("{ms} ms"),
+            Response { event_id } => format!("response to {event_id}"),
+            EndOfCode => "end of its code".into(),
+            Code => "code".into(),
+            RoomInSink { sink } => format!("room in sink {sink}"),
+            Memory { bytes } => format!("memory: {bytes} bytes"),
+            DiskLimit => "DISK_LIMIT".into(),
+            DiskFull => "disk full".into(),
+            Readers => "readers".into(),
+            Recovery => "recovery".into(),
+            ReferringRows => "referring rows".into(),
+            Resume => "RESUME".into(),
+        }
+    }
+}
+
+impl MaintenanceJob {
+    fn row(self) -> JobRow {
+        use JobName::*;
+        let name = match self.job {
+            FreePageRecovery => "free page recovery".into(),
+            OldEvents => "old events".into(),
+            DroppedRecords => "dropped records".into(),
+            ExpiredRows { table } => format!("expired rows {table}"),
+            Compaction => "compaction".into(),
+            RefusedWriteCounts => "refused write counts".into(),
+            Sink { sink } => format!("sink {sink}"),
+            Schedule { schedule } => format!("schedule {schedule}"),
+            DueIndexes { table, column } => format!("due indexes {table}.{column}"),
+            WaitingVectors { table, column } => format!("waiting vectors {table}.{column}"),
+            Index {
+                table,
+                column,
+                partition,
+            } => format!("index {table}.{column} {}", crate::types::shown(&partition))
+                .trim_end()
+                .into(),
+        };
+        let (state, waits) = match self.state {
+            JobState::MoreToDo => ("more_to_do", None),
+            JobState::Done => ("done", None),
+            JobState::Waits(on) => (
+                "waits",
+                Some(on.iter().map(WaitsFor::text).collect::<Vec<_>>().join(", ")),
+            ),
+            JobState::Failed(_) => ("failed", None),
+        };
+        JobRow {
+            name,
+            state: state.into(),
+            waits,
+            overtaken: self.overtaken,
+            failure: self.last_failure,
+            finished: self.finished,
+        }
+    }
+}
+
+impl Jobs {
+    pub(crate) fn report(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<MaintenanceJob>> {
+        let catalog = ordered(&open.newest).catalog.clone();
+        let mut rows = vec![];
+        for s in ordered(&self.list).iter() {
+            held.room(&mut rows, usize::MAX)?;
+            held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
+            if let Some(job) = s.job.name(&catalog) {
+                rows.push(MaintenanceJob {
+                    job,
+                    state: s.state.clone(),
+                    overtaken: s.counts.overtaken,
+                    last_failure: s.counts.failure.clone(),
+                    finished: s.counts.finished,
+                });
+            }
+        }
+        Ok(rows)
+    }
+    pub(super) fn rows(&self, held: &mut Lease) -> Result<Vec<JobRow>> {
+        let open = self.store.upgrade().ok_or(Error::MaintenanceFailed {
+            reason: "store closed".into(),
+        })?;
+        Ok(self
+            .report(&open, held)?
+            .into_iter()
+            .map(MaintenanceJob::row)
+            .collect())
+    }
+}
+
+impl JobState {
+    fn waits(&self) -> &[WaitsFor] {
+        match self {
+            JobState::Waits(on) => on,
+            _ => &[],
+        }
+    }
+
+    fn clear_text(&mut self) {
+        if let JobState::Failed(Failure::Reported(r)) = self {
+            r.clear_text()
+        }
+    }
+}
+
+impl Jobs {
+    fn write(&self, open: &OpenStore) -> std::io::Result<()> {
+        let snapshot = || {
+            let mut held = open.quota.lease(0, "jobs").ok()?;
+            let rows = self.rows(&mut held).ok()?;
+            serde_json::to_vec(&rows).ok()
+        };
+        if snapshot().is_some_and(|bytes| open.store.write_jobs(&bytes).is_ok()) {
+            return Ok(());
+        }
+        open.store.remove_jobs()
+    }
+    pub(crate) fn purge(&self, open: &OpenStore) -> Result<()> {
+        let _file = locked(&self.file);
+        for entry in ordered(&self.list).iter_mut() {
+            entry.counts.failure = None;
+            entry.state.clear_text();
+        }
+        self.write(open).map_err(|e| Error::StoreIo {
+            operation: "purge",
+            path: open.path().to_owned(),
+            reason: e.to_string(),
+        })
+    }
+    pub(super) fn publish(self: &Arc<Self>, after: &mut i64, delay: u64) -> u64 {
+        if !self.dirty.load(SeqCst) || self.writing.load(SeqCst) {
+            return delay;
+        }
+        let now = system::now_millis(&*system::machine_clock());
+        if *after > now && after.abs_diff(now) <= 1000 {
+            return delay.min(after.abs_diff(now));
+        }
+        *after = now.saturating_add(1000);
+        self.writing.store(true, SeqCst);
+        self.dirty.store(false, SeqCst);
+        let jobs = self.clone();
+        if system::launch(None, move || {
+            {
+                let _file = locked(&jobs.file);
+                if let Some(open) = jobs.store.upgrade() {
+                    let _ = jobs.write(&open);
+                }
+            }
+            jobs.writing.store(false, SeqCst);
+            jobs.signal.changed();
+        })
+        .is_err()
+        {
+            self.writing.store(false, SeqCst);
+            self.dirty.store(true, SeqCst);
+        }
+        delay.min(1000)
+    }
+
+    pub(super) fn wait(&self, open: &OpenStore, seen: u64) -> Result<()> {
+        self.signal.wait(seen, std::time::Duration::from_secs(60));
+        if self.signal.stopped() {
+            return Err(Error::StoreClosed {
+                path: open.path().into(),
+            });
+        }
+        Ok(())
+    }
+    pub(crate) fn vacuum(&self, open: &OpenStore) -> Result<(u64, bool)> {
+        let generation = open.cancels(0);
+        let _one = locked(&self.vacuum);
+        let before = open.store.recovery_state()?.used_bytes;
+        {
+            let mut list = ordered(&self.list);
+            *locked(&self.state.vacuum) = Vacuum::Asked;
+            for s in list.iter_mut() {
+                s.named |= matches!(s.job, Job::Compaction(_))
+                    || matches!(s.job, Job::FreePageRecovery(_))
+                        && matches!(s.state, JobState::Failed(Failure::Other(_)));
+            }
+        }
+        self.signal.changed();
+        let done = loop {
+            let seen = self.signal.changes();
+            {
+                let list = ordered(&self.list);
+                let recovery = list
+                    .iter()
+                    .find(|s| matches!(s.job, Job::FreePageRecovery(_)));
+                let compact = list.iter().find(|s| matches!(s.job, Job::Compaction(_)));
+                if open.cancels(0) != generation {
+                    // Stop asking for more pages, but let a save already moving them finish.
+                    *locked(&self.state.vacuum) = Vacuum::Idle;
+                    if !compact.is_some_and(|s| s.running) {
+                        break Err(Error::QueryCanceled {
+                            statement_timeout: false,
+                        });
+                    }
+                }
+                if let Some(s) = recovery
+                    && let JobState::Failed(f) = &s.state
+                    && !s.named
+                {
+                    break Err(Error::MaintenanceFailed { reason: f.text() });
+                }
+                if let Vacuum::Answer(answer) = &*locked(&self.state.vacuum) {
+                    if let JobState::Failed(f) = answer {
+                        break Err(Error::MaintenanceFailed { reason: f.text() });
+                    }
+                    if recovery.is_some_and(|s| matches!(s.state, JobState::Done)) {
+                        break Ok(answer.waits().contains(&WaitsFor::Readers));
+                    }
+                }
+            }
+            if let Err(e) = self.wait(open, seen) {
+                break Err(e);
+            }
+        };
+        *locked(&self.state.vacuum) = Vacuum::Idle;
+        let waits = done?;
+        Ok((
+            before.saturating_sub(open.store.recovery_state()?.used_bytes),
+            waits,
+        ))
+    }
+}

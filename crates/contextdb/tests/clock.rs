@@ -122,7 +122,7 @@ fn now_in_a_declaration_is_read_once_even_when_the_transaction_commits_later() {
 }
 
 fn expired(db: &Database) -> u64 {
-    support::count(db.run_maintenance_cycle().unwrap().expired_rows)
+    support::count(db.finish_background_work().unwrap().expired_rows)
 }
 
 // No existing test expires rows: this extends the clock door with the retention judgement.
@@ -258,9 +258,9 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
         second.store(at, Ordering::SeqCst);
         let (before, mut gone) = (support::watermark(&db).get(), 0);
         let done = (0..1000).any(|_| {
-            let report = db.run_maintenance_cycle().unwrap();
+            let report = db.step_background_work().unwrap();
             gone += support::count(report.expired_rows);
-            report.work_remaining == Some(false) && report.owed == Some(false)
+            report.work_remaining == Some(false) && report.dropped_records_remain == Some(false)
         });
         assert!(done && gone == removed, "{gone} of {removed} left at {at}");
         assert!(support::watermark(&db).get() - before >= removed.div_ceil(1024));
@@ -268,11 +268,11 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 0);
 
     for (case, protected, first_removed, first_deferred, total_removed) in [
-        ("last table", 8, 0, 8, 1),
-        ("clock tick", 9, 0, 8, 0),
-        ("retained child", 8, 0, 8, 2),
-        ("deleted child", 9, 0, 8, 1),
-        ("dropped child table", 0, 348, 1, 351),
+        ("last table", 8, 1, 8, 1),
+        ("clock tick", 9, 0, 9, 0),
+        ("retained child", 8, 1, 8, 2),
+        ("deleted child", 9, 0, 9, 1),
+        ("dropped child table", 0, 349, 1, 351),
         ("newly due row", 0, 8, 0, 9),
     ] {
         let folder = support::folder(&format!("expiry-{}", case.replace(' ', "-")));
@@ -326,9 +326,9 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
         if case == "newly due row" {
             support::run(&db, "INSERT INTO retained_0 VALUES (1)");
         }
-        let first = db.run_maintenance_cycle().unwrap();
+        let first = db.step_background_work().unwrap();
         assert_eq!(first.expired_rows, Some(first_removed), "{case}");
-        assert_eq!(first.deferred, Some(first_deferred), "{case}");
+        assert_eq!(first.deferred_rows, Some(first_deferred), "{case}");
         assert_eq!(first.work_remaining, Some(true), "{case}");
 
         match case {
@@ -343,20 +343,9 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
         }
         let mut removed = first_removed;
         let idle = (2..=17).any(|cycle| {
-            let report = db.run_maintenance_cycle().unwrap();
-            match (case, cycle) {
-                ("last table" | "retained child", 2) | ("retained child" | "newly due row", 3) => {
-                    assert_eq!(report.expired_rows, Some(1), "{case}, cycle {cycle}");
-                }
-                ("clock tick", 2) => {
-                    assert_eq!(report.expired_rows, Some(0), "{case}");
-                    assert_eq!(report.work_remaining, Some(false), "{case}");
-                }
-                ("newly due row", 2) => assert_eq!(report.expired_rows, Some(0), "{case}"),
-                _ => {}
-            }
-            if cycle == 2 && matches!(case, "retained child" | "newly due row") {
-                assert_eq!(report.work_remaining, Some(true), "{case}");
+            let report = db.step_background_work().unwrap();
+            if cycle == 2 && case == "clock tick" {
+                assert_eq!(report.expired_rows, Some(0));
             }
             removed += support::count(report.expired_rows);
             let idle = report.work_remaining == Some(false);

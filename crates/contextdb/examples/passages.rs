@@ -77,7 +77,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use contextdb::serde_json::Value as Json;
-use contextdb::{Database, DatabaseOpenOptions, Maintenance, Uuid, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, Uuid, Value, params};
 use support::{
     AUTO, Asked, EXACT, Fallible, INDEXED, READER_LIMIT, Values, against, ask, counted, line,
     mebibytes, peak_resident_bytes, ratio, seconds, session, setting, spread, timed, times,
@@ -258,7 +258,7 @@ impl<'a> Case<'a> {
 /// quantization clause and with these clauses after `SEARCH_MODE AUTO`.
 fn create(store: &Path, with: &str, clauses: &str) -> Fallible<Database> {
     let mut options = DatabaseOpenOptions::default();
-    options.maintenance = Maintenance::Caller;
+    options.hold_background_work();
     let db = Database::open_with_options(store, options)?;
     db.execute(
         &format!(
@@ -344,7 +344,7 @@ fn import(dump: &Dump, count: usize, folder: &Path, find: bool, append: bool) ->
     let held = imported(dump, db, &store, &places, ("import", 0, 0), find)?;
     if append {
         let mut options = DatabaseOpenOptions::default();
-        options.maintenance = Maintenance::Caller;
+        options.hold_background_work();
         let db = Database::open_with_options(&store, options)?;
         imported(dump, db, &store, &places, ("append", 1 << 64, held), find)?;
     }
@@ -390,7 +390,7 @@ fn imported(
                 let mut held = 0;
                 for chunk in places.chunks(PER_COMMIT) {
                     held += load_salted(&db, dump, chunk, salt)?;
-                    db.run_maintenance_cycle()?;
+                    db.step_background_work()?;
                 }
                 support::maintenance(&db)?;
                 Ok(held)

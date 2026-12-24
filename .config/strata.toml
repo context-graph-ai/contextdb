@@ -6,7 +6,8 @@ check_dev = true
 
 [[crate]]
 name = "contextdb"
-allow = []
+# Its tests enable test-util through a dev-dependency on contextdb itself.
+allow = ["contextdb"]
 # No outside library is re-exported but the two the first program names: `Uuid` and `serde_json`.
 deny_reexport = ["redb", "serde", "serde_json", "uuid", "pest", "pest_derive", "lz4_flex", "libc"]
 allow_reexport = ["Uuid", "serde_json"]
@@ -162,6 +163,12 @@ allow = ["crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/types/f
 crates = ["contextdb"]
 
 [[forbid]]
+name = "scoped-thread-only-in-launch"
+patterns = ["spawn_scoped"]
+allow = ["crates/contextdb/src/system/launch.rs"]
+crates = ["contextdb"]
+
+[[forbid]]
 name = "timed-wait-only-in-system"
 patterns = ["wait_timeout", "wait_timeout_while", "Instant"]
 allow = ["crates/contextdb/src/system/**", "crates/contextdb/src/**/tests.rs"]
@@ -195,5 +202,7 @@ crates = ["contextdb"]
 [[forbid]]
 name = "thread-local-only-in-owners"
 patterns = ["thread_local"]
-allow = ["crates/contextdb/src/store/disk.rs", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/commit/observers.rs", "crates/contextdb/src/**/tests.rs"]
+# ENGINE identifies the open and whether this thread uses a run's share of memory.
+# HELD checks the order of locks on this thread in debug builds.
+allow = ["crates/contextdb/src/memory/limit.rs", "crates/contextdb/src/store/disk.rs", "crates/contextdb/src/reader/channel.rs", "crates/contextdb/src/commit/observers.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]

@@ -34,7 +34,7 @@ pub(crate) struct ReportEntry {
 
 impl Report {
     /// Every `SHOW` report the parser recognises.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::VectorIndexes,
         Self::VectorPartitions,
         Self::ContentSize,
@@ -44,6 +44,7 @@ impl Report {
         Self::Sinks,
         Self::Functions,
         Self::Schedules,
+        Self::MaintenanceJobs,
         Self::StoreId,
     ];
 
@@ -58,6 +59,7 @@ impl Report {
             Self::Events => ("SHOW EVENTS", true, [false, true, true]),
             Self::Sinks => ("SHOW SINKS", true, [false; 3]),
             Self::Functions => ("SHOW FUNCTIONS", true, [false; 3]),
+            Self::MaintenanceJobs => ("SHOW MAINTENANCE_JOBS", true, [false; 3]),
             Self::Schedules => ("SHOW SCHEDULES", true, [false; 3]),
             Self::StoreId => ("SHOW STORE_ID", false, [false; 3]),
         };
@@ -89,7 +91,7 @@ pub(crate) const EVENT_FIELDS: [&str; 9] = [
 /// `connected` reports a live host connection. `attempts` counts tries on the
 /// oldest pending delivery. With no pending record it is zero. A failed SQL attempt that leaves
 /// the event owed creates that record on the first try. `last_failure` is a category, never SQL.
-pub(crate) const SINK_FIELDS: [&str; 15] = [
+pub(crate) const SINK_FIELDS: [&str; 19] = [
     "name",
     "type",
     "connected",
@@ -102,13 +104,24 @@ pub(crate) const SINK_FIELDS: [&str; 15] = [
     "blocked_on_event",
     "waiting_bytes",
     "max_waiting_bytes",
-    "max_attempts",
+    "suspend_after_failures",
     "overflow_policy",
     "missed_deliveries",
+    "state",
+    "failures_in_a_row",
+    "skipped",
+    "last_skip_reason",
 ];
 
 /// The columns of SHOW SCHEDULES, one row per declared schedule.
-pub(crate) const SCHEDULE_FIELDS: [&str; 2] = ["name", "state"];
+pub(crate) const SCHEDULE_FIELDS: [&str; 6] = [
+    "name",
+    "state",
+    "due",
+    "suspend_after_failures",
+    "failures_in_a_row",
+    "last_failure",
+];
 
 /// The columns of SHOW FUNCTIONS, one row for each function, by name.
 pub(crate) const FUNCTION_FIELDS: [&str; 2] = ["name", "text"];
@@ -145,7 +158,11 @@ impl Statement {
             | Statement::Update(_)
             | Statement::Purge(_) => Effect::WritesRows,
             Statement::SetSetting(at, n) => Effect::Sets(*at, *n),
-            Statement::SkipEvent { .. } | Statement::RegenerateStoreId => Effect::Bookkeeps,
+            Statement::Vacuum
+            | Statement::ResumeSink(_)
+            | Statement::ResumeSchedule(_)
+            | Statement::SkipEvent { .. }
+            | Statement::RegenerateStoreId => Effect::Bookkeeps,
             Statement::Select(_)
             | Statement::ShowSetting(_)
             | Statement::Explain(_)
@@ -154,12 +171,14 @@ impl Statement {
         }
     }
 
-    /// The statement's name when it must run alone, holding delivery so that no delivery pass
-    /// runs beside it: never inside a transaction, a trigger's save or a sink's code.
+    /// The name of a statement that must run outside a transaction or a trigger's save.
     pub(crate) fn runs_alone(&self) -> Option<&'static str> {
         match self {
             Statement::Purge(_) => Some("PURGE"),
-            Statement::SkipEvent { .. }
+            Statement::Vacuum => Some("VACUUM"),
+            Statement::ResumeSink(_)
+            | Statement::ResumeSchedule(_)
+            | Statement::SkipEvent { .. }
             | Statement::RegenerateStoreId
             | Statement::DropNamed {
                 kind: crate::types::Kind::Sink,
@@ -182,7 +201,9 @@ impl Statement {
             Statement::DropIndex(_) => "DROP INDEX",
             Statement::SetSetting(at, _) => crate::settings::SETTINGS[*at as usize].0,
             Statement::ResetStatements => "RESET STATEMENT_STATISTICS",
-            Statement::SkipEvent { .. } => "ALTER SINK",
+            Statement::SkipEvent { .. } | Statement::ResumeSink(_) => "ALTER SINK",
+            Statement::ResumeSchedule(_) => "ALTER SCHEDULE",
+            Statement::Vacuum => "VACUUM",
             Statement::RegenerateStoreId => "REGENERATE STORE_ID",
             Statement::ShowReport(show) => {
                 let entry = show.report.entry();

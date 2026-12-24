@@ -153,6 +153,9 @@ pub(super) fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record
         (13, "row.purge"),
         (30, "access.denied"),
         (20, "schedule.due"),
+        (21, "sink.suspended"),
+        (22, "schedule.suspended"),
+        (23, "schedule.missed"),
     ];
     assert_eq!(types, expected);
     for event_type in EventType::ALL {
@@ -179,9 +182,9 @@ pub(super) fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record
     let rejected = |key: &[u8], value: &[u8]| super::super::read_record(key, value).is_none();
     let last = EventId::new(TxId(5), u32::MAX - 1);
     assert_eq!(last.following(), EventId::new(TxId(6), 0));
-    let mut position = [0; 58];
+    let mut position = [0; 74];
     position[20] = 6; // missed_before and last_failure are present.
-    position[41] = 6; // cascade limit
+    position[41] = 4; // callback panic
     position[42..50].copy_from_slice(&123_u64.to_le_bytes());
     position[50..58].copy_from_slice(&4_u64.to_le_bytes());
     assert!(rejected(b"\x0ePs", &position), "bytes without deliveries");
@@ -190,7 +193,7 @@ pub(super) fn each_event_type_and_schema_object_keeps_its_frozen_code_and_record
         super::super::read_record(b"\x0ePs", &position),
         Some(super::super::SinkRecord::Position("s", decoded))
             if decoded.waiting == 1 && decoded.waiting_bytes == 123 && decoded.missed_deliveries == 4
-                && decoded.last_failure == Some(super::super::DeliveryFailure::CascadeLimit)
+                && decoded.last_failure == Some(super::super::DeliveryFailure::Panicked)
     ));
     for (field, at) in [("next", 8), ("missed_before", 37)] {
         let mut bytes = position;
@@ -941,7 +944,13 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
     let mut ticks = Vec::new();
     for _ in 0..64 {
         let (event, bill) = changes
-            .put_schedule_due(commit, "nightly", &[event_route])
+            .put_job_event(
+                commit,
+                crate::types::event::EventType::ScheduleDue,
+                "nightly",
+                0,
+                &[event_route],
+            )
             .unwrap();
         let id = PendingId {
             sink: &sink,
@@ -951,7 +960,7 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
         changes.put_pending(id, PendingDelivery::FRESH).unwrap();
         ticks.push((event, bill));
     }
-    let next = ticks.last().unwrap().0.following();
+    let next = ticks[0].0;
     changes
         .add_waiting(
             &sink,
@@ -969,7 +978,9 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
         .put_event(commit, declared(SchemaOp::Create, "CREATE TABLE orders ()"))
         .unwrap();
     for due in 0..111 {
-        changes.put_schedule("another-schedule", Some(due)).unwrap();
+        changes
+            .put_schedule("another-schedule", Some([due; 13]))
+            .unwrap();
     }
     // The larger allowance lets pending removals approach the undo journal's next
     // allocation. The smaller allowance runs out of room for the keys first.
@@ -995,7 +1006,10 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
 
     let (kept, bytes) = kept_events(&store);
     let deleted = ticks.len() + 1 - kept.len();
-    assert!(deleted > 0 && deleted < ticks.len());
+    assert!(
+        deleted > 0 && deleted < ticks.len(),
+        "{folder} deleted {deleted}"
+    );
     let (kept_own, kept_ticks) = kept.split_last().unwrap();
     assert_eq!(*kept_own, own);
     let view = store.view().unwrap();
@@ -1003,7 +1017,7 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
     assert_eq!(view.oldest_event_mark().unwrap(), kept_ticks[0]);
     let mut lease = quota.lease(0, "read the sink position").unwrap();
     let position = view.sink_position(&sink, &mut lease).unwrap().unwrap();
-    assert_eq!(position.next, next);
+    assert_eq!(position.next(), next);
     assert_eq!(position.waiting, kept_ticks.len() as u64);
     assert_eq!(
         position.waiting_bytes,
@@ -1015,7 +1029,7 @@ fn retain_with_long_pending_keys(folder: &str, staging_room: u64) -> usize {
         Some(ticks[deleted - 1].0.following())
     );
     let mut pending = Vec::new();
-    view.pending_deliveries(&sink, None, &mut |id, _| {
+    view.pending_deliveries(&sink, &mut |id, _| {
         assert_eq!(id.route, route);
         pending.push(id.event);
         Ok(true)
@@ -1082,7 +1096,13 @@ pub(super) fn a_sink_owed_an_event_that_counts_nothing_waiting_is_damage_when_th
         event_type: "due",
         route: "r",
     };
-    let tick = changes.put_schedule_due(commit, "nightly", &[route]);
+    let tick = changes.put_job_event(
+        commit,
+        crate::types::event::EventType::ScheduleDue,
+        "nightly",
+        0,
+        &[route],
+    );
     let (tick, _) = tick.expect("stage the tick");
     let position = SinkPosition::new(tick);
     changes.put_sink_position("s", &position).expect("stage");
@@ -1214,10 +1234,16 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
                 route: "r",
             };
             let (tick, bill) = changes
-                .put_schedule_due(commit, "nightly", &[route])
+                .put_job_event(
+                    commit,
+                    crate::types::event::EventType::ScheduleDue,
+                    "nightly",
+                    0,
+                    &[route],
+                )
                 .expect("stage a tick");
             changes
-                .add_waiting("s", tick.following(), 1, bill)
+                .add_waiting("s", tick, 1, bill)
                 .expect("stage the owed delivery");
             let id = super::super::PendingId {
                 sink: "s",
@@ -1236,8 +1262,18 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
         .put_event(commit, summary)
         .expect("stage the summary");
     store.commit(changes).expect("commit");
-    let (later, ..) = save_and_delete_old(&held, (1, 40), (u64::MAX, ALL_EVENTS), false);
-    // Each event of the commit, newest first, as its index and its commit layer.
+    // A newer summary is outside the age bound.
+    let mut changes = ChangeSet::new(store.view().unwrap(), quota).unwrap();
+    let later = Commit::new(changes.commit_number(), 44, Principal::HOST, None);
+    let later = vec![
+        changes
+            .put_event(
+                later,
+                Change::CommitSummary(CommitSummary::new(0, NameList::staged(&[]))),
+            )
+            .unwrap(),
+    ];
+    store.commit(changes).unwrap();
     let layers = |below| {
         let (view, mut seen) = (store.view().expect("a view"), Vec::new());
         let mut lease = quota.lease(17, "walk").expect("a lease");
@@ -1264,20 +1300,20 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
         seen
     };
     let ann = (42, Principal::human("ann").expect("named"));
-    // The later commit saved no summary of its own, so the walks start below it.
+    // Read below the later commit.
     let below_later = Some(EventId::new(later[0].commit(), 0));
     let inside = Some(EventId::new(commit.id(), 4));
-    let delete = |changes: &mut ChangeSet, keys, last, before, pinned: bool| {
+    let delete = |changes: &mut ChangeSet, keys, before, pinned: bool| {
         changes
             .stage_old_events_deletion(
                 Ceiling::Unlimited,
                 keys,
                 &mut Retention::default(),
-                Some(last),
+                None,
                 Some(before),
                 &|sink| pinned && sink == "s",
             )
-            .expect("check age and commit bounds")
+            .expect("check age bound")
     };
     let begin = || ChangeSet::new(store.view().expect("a view"), quota).expect("begin");
     let expected = |indices: &[u32]| {
@@ -1287,12 +1323,10 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
             .collect::<Vec<_>>()
     };
     let mut changes = begin();
-    for (last, before) in [(commit.id(), 42), (TxId(commit.id().get() - 1), 43)] {
-        assert!(!delete(&mut changes, ALL_EVENTS, last, before, true));
-    }
+    assert!(!delete(&mut changes, ALL_EVENTS, 42, true));
     assert_eq!(layers(below_later), expected(&[4, 3, 2, 1, 0]));
     // The window spans two deletions and the pinned tick between them.
-    assert!(delete(&mut changes, 3, commit.id(), 43, true));
+    assert!(delete(&mut changes, 3, 43, true));
     store.commit(changes).expect("commit");
     let view = store.view().expect("a view");
     assert_eq!(
@@ -1306,7 +1340,7 @@ pub(super) fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_
     for (indices, holds) in [(&[4, 1][..], true), (&[4][..], false), (&[][..], false)] {
         let mut changes = begin();
         let keys = if holds { 2 } else { 1 };
-        assert!(delete(&mut changes, keys, commit.id(), 43, holds));
+        assert!(delete(&mut changes, keys, 43, holds));
         store.commit(changes).expect("commit");
         assert_eq!(layers(below_later), expected(indices));
     }

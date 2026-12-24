@@ -8,7 +8,8 @@ use crate::sql::Plan;
 use crate::sql::ast::{AlterAction, NamedDeclaration, Reference};
 use crate::sql::plan::CreateTablePlan;
 use crate::types::{
-    ColumnType, Error, EventSource, Kind, Result, RowOperation, ScheduleKind, SinkOverflowPolicy,
+    ColumnType, Error, EventSource, Kind, Result, RowOperation, ScheduleDecl, ScheduleKind,
+    SinkOverflowPolicy,
 };
 
 impl Catalog {
@@ -62,7 +63,7 @@ fn excludes(table: &Table, column: &str) -> bool {
 }
 
 /// Refuses a declaration whose table, function, schedule, event type or sink is missing, or
-/// whose schedule runs `TX`, and a DROP that would leave a user without its target: a function
+/// whose source requests ticks from a callback schedule, and a DROP that would leave a user without its target: a function
 /// a trigger or sink runs, a schedule an event type uses, or a sink or event type a route
 /// names. A DROP of a route, a trigger or a table, which no declaration here depends on, looks
 /// at nothing. Reads only the catalog supplied by the caller.
@@ -90,8 +91,9 @@ pub(crate) fn check_dependencies(plan: &Plan, catalog: &Catalog) -> Result<()> {
             "function '{name}' is run by sink '{}'; drop or replace the sink first",
             d.name
         )),
-        (Kind::Schedule, EventType(d)) if d.source.schedule() == Some(name) => Some(format!(
-            "schedule '{name}' is used by event type '{}'; drop or replace the event type first",
+        (_, EventType(d)) if d.source.target() == Some((*kind, name)) => Some(format!(
+            "{} '{name}' is used by event type '{}'; drop or replace the event type first",
+            kind.words().0,
             d.name
         )),
         (Kind::Sink, Route(d)) if d.sink == *name => Some(format!(
@@ -165,12 +167,15 @@ fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
                         }
                     }
                 }
-                EventSource::Schedule { schedule } => match named(Kind::Schedule, schedule) {
-                    None => return Err(missing("schedule", schedule)),
-                    Some(Schedule(d)) if d.kind != ScheduleKind::SaveTick => {
-                        return Err(runs_tx(schedule));
-                    }
-                    Some(_) => {}
+                EventSource::SinkSuspended { sink } => {
+                    named(Kind::Sink, sink).ok_or_else(|| missing("sink", sink))?;
+                }
+                EventSource::Schedule { schedule }
+                | EventSource::ScheduleSuspended { schedule }
+                | EventSource::ScheduleMissed { schedule } => match named(Kind::Schedule, schedule)
+                {
+                    Some(Schedule(declared)) => check_schedule_event(&d.source, declared)?,
+                    _ => return Err(missing("schedule", schedule)),
                 },
             }
         }
@@ -203,11 +208,18 @@ fn check_targets(decl: &NamedDeclaration, catalog: &Catalog) -> Result<()> {
     }
 }
 
-/// The refusal of an event type on a schedule that runs host code.
-fn runs_tx(schedule: &str) -> Error {
-    check::invalid(format!(
-        "schedule '{schedule}' runs TX and emits no schedule event"
-    ))
+/// Refuses a tick event of a schedule that runs host code, and a callback's event of a schedule
+/// that has none.
+fn check_schedule_event(source: &EventSource, schedule: &ScheduleDecl) -> Result<()> {
+    let name = &schedule.name;
+    let tick = matches!(source, EventSource::Schedule { .. });
+    match (tick, schedule.kind == ScheduleKind::SaveTick) {
+        (true, false) => Err(check::invalid(format!(
+            "schedule '{name}' runs a callback and emits no schedule event"
+        ))),
+        (false, true) => Err(check::invalid(format!("schedule '{name}' has no callback"))),
+        _ => Ok(()),
+    }
 }
 
 /// Rejects a standalone statement that would leave an invalid binding.
@@ -359,13 +371,14 @@ fn check_pairing(
     if matches!(decl, Trigger(_)) {
         return Ok(());
     }
-    if let Schedule(d) = decl
-        && d.kind != ScheduleKind::SaveTick
-        && catalog.named_values().any(|(declared, _)| {
-            matches!(declared, EventType(e) if e.source.schedule() == Some(&d.name))
-        })
-    {
-        return Err(runs_tx(&d.name));
+    if let Schedule(d) = decl {
+        for (item, _) in catalog.named_values() {
+            if let EventType(e) = item
+                && e.source.target() == Some((Kind::Schedule, d.name.as_str()))
+            {
+                check_schedule_event(&e.source, d)?;
+            }
+        }
     }
     let sink_function = |sink: &str| match named(Kind::Sink, sink) {
         Some(Sink(d)) => d.sink_type.function(),
@@ -394,7 +407,7 @@ fn check_pairing(
         };
         let function = sink_function(&route.sink);
         if matches!(decl, Function(d) if function != Some(&d.name))
-            || matches!(decl, Schedule(d) if event_type.source.schedule() != Some(&d.name))
+            || matches!(decl, Schedule(d) if event_type.source.target()!=Some((Kind::Schedule,d.name.as_str())))
         {
             continue;
         }
@@ -447,7 +460,10 @@ fn check_pairing(
                         ..
                     } => ("DELETE", false, true),
                     EventSource::Purge { .. } => ("PURGE", true, false),
-                    EventSource::Schedule { .. } => continue,
+                    EventSource::Schedule { .. }
+                    | EventSource::SinkSuspended { .. }
+                    | EventSource::ScheduleSuspended { .. }
+                    | EventSource::ScheduleMissed { .. } => continue,
                 };
                 for column in columns {
                     let omitted = |at: usize| {
@@ -469,15 +485,23 @@ fn check_pairing(
                     )));
                 }
             }
-            EventSource::Schedule { .. } => {
+            EventSource::Schedule { .. }
+            | EventSource::SinkSuspended { .. }
+            | EventSource::ScheduleSuspended { .. }
+            | EventSource::ScheduleMissed { .. } => {
+                let subject = if matches!(&event_type.source, EventSource::SinkSuspended { .. }) {
+                    "a sink suspension"
+                } else {
+                    "a schedule"
+                };
                 if route.where_in.is_some() {
                     return Err(check::invalid(format!(
-                        "route '{name}' cannot filter a schedule by a row column"
+                        "route '{name}' cannot filter {subject} by a row column"
                     )));
                 }
                 if let Some((f, read, _)) = read {
                     return Err(check::invalid(format!(
-                        "route '{name}' supplies a schedule to function '{f}', which reads a row \
+                        "route '{name}' supplies {subject} to function '{f}', which reads a row \
                          of table '{read}'"
                     )));
                 }

@@ -544,10 +544,10 @@ fn each_commit_names_its_principal_and_unchanged_declarations_save_no_schema_eve
     support::run(&human, "INSERT INTO t VALUES (2)");
     support::run(
         &db,
-        "CREATE SCHEDULE every_ten EVERY '10 seconds' TX (tick)",
+        "CREATE SCHEDULE every_ten EVERY '10 seconds' EXECUTE CALLBACK tick",
     );
     now.store(110, SeqCst);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(
         support::int(&db, "SELECT COUNT(*) FROM t WHERE id = 100"),
         1
@@ -679,8 +679,8 @@ fn a_cursor_that_stops_inside_a_commit_resumes_with_its_commit_and_principal() {
 fn refused_scoped_write_is_recorded_without_row_contents() {
     use std::sync::{Mutex, Weak};
 
+    use contextdb::ScopedDatabase;
     use contextdb::serde_json::json;
-    use contextdb::{DatabaseOpenOptions, ScopedDatabase};
 
     let refuse = |caller: &ScopedDatabase| {
         let tx = caller.transaction().unwrap();
@@ -692,7 +692,8 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     };
     let arrival = Arc::new(Mutex::new(None::<(Weak<ScopedDatabase>, bool)>));
     let pending = arrival.clone();
-    let mut options = DatabaseOpenOptions::default();
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = support::clock_options(Arc::new(support::At(now.clone())));
     options.plugin = Some(support::refusing_plugin(move || {
         let (caller, interrupted) = pending.lock().unwrap().take()?;
         let caller = caller.upgrade().unwrap();
@@ -716,7 +717,7 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     }
     let report = "SHOW EVENTS WHERE type = 'access.denied'";
     assert!(support::shown(&db, report).is_empty());
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     let denied = support::shown(&db, report);
     let field = |name| {
         denied
@@ -741,15 +742,14 @@ fn refused_scoped_write_is_recorded_without_row_contents() {
     };
     refuse(&caller);
     arm(false);
-    db.run_maintenance_cycle().unwrap();
+    db.step_background_work().unwrap();
     assert_eq!(counts(), [1, 1, 1, 2]);
     arm(true);
-    let error = db.run_maintenance_cycle().unwrap_err();
-    assert!(
-        matches!(error, Error::MaintenanceFailed { reason } if reason == "panic: save panicked")
-    );
+    let report = db.step_background_work().unwrap();
+    assert!(report.failure.unwrap().contains("save panicked"));
     assert_eq!(counts(), [1, 1, 1, 2]);
-    db.run_maintenance_cycle().unwrap();
+    now.store(160, SeqCst);
+    db.finish_background_work().unwrap();
     assert_eq!(counts(), [2, 1, 1, 1, 2]);
 
     db.run_all(&[

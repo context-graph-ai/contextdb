@@ -27,9 +27,9 @@ env:
   # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
   # only by the maintainer, never inside a fix (AGENTS.md). Neither size ever passes 150,000
   # lines or 1,000 tests.
-  SHIPPED_LINES: 48500
-  TESTS: 830
-  TEST_LINES: 61500
+  SHIPPED_LINES: 50500
+  TESTS: 870
+  TEST_LINES: 64000
 
 jobs:
   lint:
@@ -59,12 +59,18 @@ jobs:
         run: ./scripts/fork-entry-points.sh
       - name: No shipped file is longer than 1,500 lines
         run: test -z "$(find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
-      - name: No test-only name in shipped code
-        run: test -z "$(grep -rnE --include='*.rs' --exclude=tests.rs '_for_test|test[-_]seam|feature *= *"test' crates/contextdb/src crates/contextdb-cli/src)"
+      - name: Only the maintenance test controls use the test-util feature
+        run: |
+          find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec awk '
+            FILENAME == "crates/contextdb/src/maintenance/test_util.rs" { gsub(/feature = "test-util"/, "") }
+            /_for_test|test[-_]seam|feature *= *"test/ { print FILENAME, FNR, $0; exit 1 }
+          ' {} +
+      - name: Each match on all jobs denies wildcard arms
+        run: test "$(grep -Fc '#[deny(clippy::wildcard_enum_match_arm)]' crates/contextdb/src/maintenance/jobs.rs)" -eq 3
       - name: No ignored test
         run: test -z "$(grep -rn --include='*.rs' '#\[ignore' crates/contextdb crates/contextdb-cli)"
-      - name: Only the nine allow attributes that AGENTS.md names, and no expect attribute
-        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' crates/contextdb crates/contextdb-cli | wc -l)" -eq 9 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' crates/contextdb crates/contextdb-cli)"
+      - name: Only the eleven allow attributes that AGENTS.md names, and no expect attribute
+        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' crates/contextdb crates/contextdb-cli | wc -l)" -eq 11 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' crates/contextdb crates/contextdb-cli)"
       - name: No old name for the IVF index, its maintenance or its unindexed list
         run: |
           old=$(grep -rnIwiE --exclude-dir=target --exclude=aggregate.rs --exclude=group_by.sql --exclude=query-language.md 'upkeep|sketch|groupings?' docs crates | grep -vE 'joins, grouping|unions, grouping|a sort or a grouping' || true)

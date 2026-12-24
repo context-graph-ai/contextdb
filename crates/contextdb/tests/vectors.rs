@@ -129,7 +129,8 @@ fn exact_search_returns_the_true_nearest_vectors() {
         };
 
         through(&db, "unsealed");
-        let first = db.run_maintenance_cycle().expect("the first cycle").vector;
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+        let first = db.step_background_work().expect("the first cycle").vector;
         assert_eq!(
             support::count(first.maintenance_vectors_done),
             (rows as u64 - 1).min(4096),
@@ -195,7 +196,7 @@ fn exact_search_rescores_from_stored_vectors() {
             }
         }
         if step % 20 == 0 {
-            db.run_maintenance_cycle().expect("a cycle between changes");
+            db.step_background_work().expect("a cycle between changes");
         }
         if step % 5 != 0 {
             continue;
@@ -544,6 +545,7 @@ fn a_row_is_in_an_answer_once_after_its_vector_changes() {
         set_vector(&db, 7, had.last().cloned());
         once(&db, &had, &format!("after change {change} of the vector"));
     }
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     // After the next cycle two slots of row 7 are in blocks: the first and the newest.
     assert_eq!(
         support::count(support::cycle(&db).maintenance_vectors_done),

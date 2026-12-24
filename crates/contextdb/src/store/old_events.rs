@@ -18,7 +18,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use super::events::{
     CommitLayer, ERASED, EVENT_KEY_BYTES, EventRoute, StoredEvent, event_bill, event_id, key,
 };
-use super::sinks::{OwnedPendingId, PendingDelivery, PendingId, SinkPosition, pending_id};
+use super::sinks::{DoneBy, OwnedPendingId, POSITION_BYTES, PendingId, PendingState, SinkPosition};
 use super::{ChangeSet, Read as _, STAGED_BYTES};
 use crate::memory::{Grows, Lease, Quota};
 use crate::types::event::EventId;
@@ -323,6 +323,10 @@ impl Released {
 }
 
 impl ChangeSet {
+    pub(crate) fn events_deleted(&self) -> u64 {
+        self.deleting_old_events.as_ref().map_or(0, |d| d.count)
+    }
+
     /// Deletes the oldest saved events past the size or age limit, reading at most `keys`
     /// events in this call, kept ones included. When `holds` answers true for a sink, every
     /// event that sink is still owed is protected, and so is the summary of that event's commit.
@@ -332,8 +336,8 @@ impl ChangeSet {
     /// the records it walks are that moment's. (`record_write_shortfall` reads `first()`, the
     /// moment the write began, because only events saved before the write can be deleted for it.)
     ///
-    /// It never deletes this commit's own events, nor any event of a commit after `last` when
-    /// `last` is given. For each event it deletes, a sink still owed it loses its pending record,
+    /// It never deletes this commit's own events or events after the last commit given.
+    /// For each event it deletes, a sink still owed it loses its pending record,
     /// has it taken off `waiting`, and gets `missed_before`, in this same commit. A sink that had
     /// finished it, or that no route of it names, is left alone. A batch ends early when the
     /// sinks' records or the keys kept within the range would not fit the memory left.
@@ -473,13 +477,14 @@ impl ChangeSet {
         if !scan.more() && (!within_size(retained) || saved_before.is_some()) {
             scan.resume = next.map(|run| run.after);
         }
-        // A batch that read its full `keys` may end exactly at the last old event. Never take
-        // the writer's turn again only to find nothing after it, or only this write's events.
-        self.more_retention = !within_size(retained)
+        // A full batch may end exactly at the last event older than this write.
+        let more = !within_size(retained)
             && scan.more()
             && retained.checked_sub(added) != Some(scan.pinned_bytes)
             && self.next_event_index > 0
             && self.first().newest_saved_event()? >= scan.resume.map(|next| next.from);
+        self.more_retention =
+            more.then_some(u64::from(self.next_event_index).saturating_sub(deleting.count));
         deleting.stage(self, sinks)
     }
 
@@ -522,32 +527,17 @@ impl ChangeSet {
             sinks.drop_deliveries(self, id, record, event_bill(value), true, overflow)?;
             Ok(over(&sinks))
         };
-        // Pending deliveries may be arbitrarily far behind the sink's cursor.
-        // Visit each pending event once, settling all of its routes together.
         let mut stored = |id, bytes: Option<&[u8]>| {
             self.staged_or_stored(&key(id), bytes, |value| each(id, value))
                 .map(|more| more.unwrap_or(true))
         };
-        let mut seen = None;
         let mut more = true;
-        for pending in self.pending_keys(sink, None)? {
-            let event = pending_id(sink, &pending?.0).ok_or_else(damaged)?.event;
-            if seen != Some(event) {
-                seen = Some(event);
-                more = stored(event, None)?;
-                if !more {
-                    break;
-                }
-            }
-        }
-        let from = position.next;
-        if more {
-            self.base
-                .events_oldest_first((Included(from), Unbounded), &mut |id, value| {
-                    more = stored(id, Some(value))?;
-                    Ok(more)
-                })?;
-        }
+        let from = position.next();
+        self.base
+            .events_oldest_first((Included(from), Unbounded), &mut |id, value| {
+                more = stored(id, Some(value))?;
+                Ok(more)
+            })?;
         if more {
             let own = EventId::new(self.commit_number(), 0).max(from);
             for (event_key, value) in self.staged_events(own) {
@@ -602,7 +592,7 @@ impl ChangeSet {
 /// collected before they are staged. The memory of both lists is charged as they grow.
 struct SinkChanges {
     positions: BTreeMap<String, SinkPosition>,
-    pending: Vec<(OwnedPendingId, Option<PendingDelivery>)>,
+    pending: Vec<(OwnedPendingId, bool)>,
     staged_bytes: u64,
     released: Released,
     held: Lease,
@@ -625,7 +615,7 @@ fn growth_peak<T>(list: &impl Grows<T>, needed: usize) -> u64 {
 impl SinkChanges {
     // The staging charge counts both copies of each serialized key and the value (see sinks.rs).
     fn position_bytes(sink: &str) -> u64 {
-        STAGED_BYTES + 2 * (2 + sink.len() as u64) + 58
+        STAGED_BYTES + 2 * (2 + sink.len() as u64) + POSITION_BYTES as u64
     }
 
     fn pending_bytes(names: u64, present: bool) -> u64 {
@@ -655,7 +645,7 @@ impl SinkChanges {
             collected += names;
             staged += Self::pending_bytes(names, false);
             if !self.positions.contains_key(route.sink) {
-                collected += route.sink.len() as u64 + 112;
+                collected += route.sink.len() as u64 + 112 + POSITION_BYTES as u64;
                 staged += Self::position_bytes(route.sink);
                 positions += 1;
             }
@@ -678,13 +668,12 @@ impl SinkChanges {
         growth_peak(&changes.calls, changes.calls.len() + entries + 1)
     }
 
-    /// A sink is owed an event until its scan passes it, or longer while a delivery of it is
-    /// pending. Only changed positions are kept in the batch, so checking whether an event is
-    /// owed stages nothing.
+    /// An event can have several routes to the same sink, delivered in stored order.
     fn owed<'a>(
         &self,
         changes: &ChangeSet,
         event: EventId,
+        index: usize,
         route: EventRoute<'a>,
     ) -> Result<Option<(PendingId<'a>, SinkPosition)>> {
         let sink = route.sink;
@@ -700,7 +689,7 @@ impl SinkChanges {
             event,
             route: route.route,
         };
-        let owed = event >= position.next || changes.staged_pending(id)?.is_some();
+        let owed = event >= position.next() && index >= position.route(event) as usize;
         Ok(owed.then_some((id, position)))
     }
 
@@ -713,8 +702,8 @@ impl SinkChanges {
         record: StoredEvent<'_>,
         holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
-        for route in record.routes() {
-            if holds(route.sink) && self.owed(changes, id, route)?.is_some() {
+        for (index, route) in record.routes().enumerate() {
+            if holds(route.sink) && self.owed(changes, id, index, route)?.is_some() {
                 return Ok(true);
             }
         }
@@ -735,23 +724,42 @@ impl SinkChanges {
         missed: bool,
         overflow: Option<(&str, u64)>,
     ) -> Result<()> {
-        let mut advanced = false;
-        for route in record.routes() {
+        let mut routes = record.routes().enumerate().peekable();
+        while let Some((index, route)) = routes.next() {
             if overflow.is_some_and(|(sink, _)| route.sink != sink) {
                 continue;
             }
-            let Some((pending_id, mut position)) = self.owed(changes, id, route)? else {
+            let Some((pending_id, mut position)) = self.owed(changes, id, index, route)? else {
                 continue;
             };
-            let unread = id >= position.next;
-            let dropping = overflow.is_none_or(|(_, limit)| position.waiting_bytes > limit);
-            if dropping {
+            if overflow.is_none_or(|(_, limit)| position.waiting_bytes > limit) {
+                if let Some(delivery) = changes.staged_pending(pending_id)? {
+                    let names = (route.sink.len() + route.route.len()) as u64;
+                    self.held.grow(names)?;
+                    self.held.room(&mut self.pending, usize::MAX)?;
+                    let erased = !missed && delivery.state == PendingState::InFlight;
+                    self.pending.push((pending_id.owned(), erased));
+                    self.staged_bytes += Self::pending_bytes(names, false);
+                    if delivery.state == PendingState::Skipped {
+                        continue;
+                    }
+                }
                 if overflow.is_some() {
                     self.released.record(id)?;
                 }
                 let damaged = || changes.damaged("inconsistent sink position");
                 if missed {
-                    position.settle_missed(bill).map_err(|_| damaged())?;
+                    if overflow.is_some() {
+                        let next = if routes.peek().is_some() {
+                            index as u32 + 1
+                        } else {
+                            0
+                        };
+                        position.done(DoneBy::Overflow, id, next, bill, 0)
+                    } else {
+                        position.settle_missed(bill)
+                    }
+                    .ok_or_else(damaged)?;
                     let after = id.following();
                     position.missed_before =
                         Some(position.missed_before.map_or(after, |m| m.max(after)));
@@ -761,41 +769,24 @@ impl SinkChanges {
                 match self.positions.get_mut(route.sink) {
                     Some(saved) => *saved = position,
                     None => {
-                        self.held.grow(route.sink.len() as u64 + 112)?;
+                        self.held
+                            .grow(route.sink.len() as u64 + 112 + POSITION_BYTES as u64)?;
                         self.positions.insert(route.sink.to_owned(), position);
                         self.staged_bytes += Self::position_bytes(route.sink);
                     }
                 }
-                advanced |= unread;
             }
-            if dropping != unread {
-                let names = (route.sink.len() + route.route.len()) as u64;
-                self.held.grow(names)?;
-                self.held.room(&mut self.pending, usize::MAX)?;
-                let delivery = (!dropping).then_some(PendingDelivery::FRESH);
-                self.pending.push((pending_id.owned(), delivery));
-                self.staged_bytes += Self::pending_bytes(names, delivery.is_some());
-            }
-        }
-        if let Some((sink, _)) = overflow
-            && advanced
-        {
-            let position = self
-                .positions
-                .get_mut(sink)
-                .ok_or_else(|| changes.damaged("inconsistent sink position"))?;
-            position.next = id.following();
         }
         Ok(())
     }
 
     /// Stages the changed pending records and positions.
     fn stage(self, changes: &mut ChangeSet) -> Result<()> {
-        for (id, delivery) in &self.pending {
-            match delivery {
-                Some(delivery) => changes.put_pending(id.borrowed(), *delivery)?,
-                None => changes.remove_pending(id.borrowed())?,
+        for (id, erased) in &self.pending {
+            if *erased {
+                changes.void_sinks.insert(id.sink.clone());
             }
+            changes.remove_pending(id.borrowed())?;
         }
         for (sink, position) in &self.positions {
             changes.put_sink_position(sink, position)?;

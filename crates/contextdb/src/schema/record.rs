@@ -527,6 +527,18 @@ impl Stored for EventSource {
                 1u8.put(out);
                 schedule.put(out);
             }
+            EventSource::SinkSuspended { sink } => {
+                3u8.put(out);
+                sink.put(out);
+            }
+            EventSource::ScheduleSuspended { schedule } => {
+                4u8.put(out);
+                schedule.put(out);
+            }
+            EventSource::ScheduleMissed { schedule } => {
+                5u8.put(out);
+                schedule.put(out);
+            }
             EventSource::Purge { table } => {
                 2u8.put(out);
                 table.put(out);
@@ -540,6 +552,9 @@ impl Stored for EventSource {
             0 => Stored::get(read).map(|(table, operation)| EventSource::Row { table, operation }),
             1 => Stored::get(read).map(|schedule| EventSource::Schedule { schedule }),
             2 => Stored::get(read).map(|table| EventSource::Purge { table }),
+            3 => Stored::get(read).map(|sink| EventSource::SinkSuspended { sink }),
+            4 => Stored::get(read).map(|schedule| EventSource::ScheduleSuspended { schedule }),
+            5 => Stored::get(read).map(|schedule| EventSource::ScheduleMissed { schedule }),
             _ => None,
         }
     }
@@ -587,7 +602,7 @@ impl Stored for ScheduleKind {
         }
     }
 
-    /// Rejects unknown tags and incomplete TX records.
+    /// Rejects unknown tags and incomplete callback records.
     fn get(read: &mut Reader) -> Option<Self> {
         match u8::get(read)? {
             0 => Some(ScheduleKind::SaveTick),
@@ -607,14 +622,14 @@ fields! {
     TriggerDecl { name, table, operation, including_sync, trigger_type }
     FunctionDecl { name, text }
     EventTypeDecl { name, source, include_columns }
-    SinkDecl { name, sink_type, max_waiting_bytes, overflow_policy, max_attempts }
+    SinkDecl { name, sink_type, max_waiting_bytes, overflow_policy, suspend_after_failures }
     RouteWhereIn { column, values }
     RouteDecl { name, event_type, sink, where_in }
-    ScheduleDecl { name, every_ms, kind }
+    ScheduleDecl { name, every_ms, kind, suspend_after_failures }
 }
 kinds! {
     Kind { Table, Trigger, EventType, Sink, Route, Schedule, Function }
-    MissedTickPolicy { SkipAndAudit, CatchUp, FailLoud }
+    MissedTickPolicy { Skip, CatchUp, FailAndAudit }
     RowOperation { Insert, Update, Delete }
     SinkOverflowPolicy { DropOldest, RefuseWrites }
 }

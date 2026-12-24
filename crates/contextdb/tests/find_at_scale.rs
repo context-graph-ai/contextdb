@@ -88,7 +88,7 @@ fn a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_leng
     // most k kept slots after each group. The length is the store's length at rest, once space
     // maintenance has given back what the build freed.
     let (folder, db, sightings) = loaded(100_000);
-    asked(&db, &sightings, [970_918, 38_500, 999]);
+    asked(&db, &sightings, [964_126, 38_440, 999]);
     let questions = sightings.questions();
     for k in [10, 100] {
         let walked = support::answer(&db, &support::by_mode(None, "INDEXED", k), &questions[0]);
@@ -139,14 +139,13 @@ fn a_million_sightings_are_found_with_the_recorded_work_recall_and_length() {
     let (folder, db, sightings) = loaded(1_000_000);
     // The work counts come from the same walk: slot screening, the reach, and at most k kept
     // slots asked after each group.
-    asked(&db, &sightings, [6_883_270, 348_596, 1_000]);
+    asked(&db, &sightings, [6_881_670, 348_580, 1_000]);
     support::close(db);
-    // The length includes the slot reverse index PURGE reads.
-    // Each commit's saved event is in it: 3,145,728 bytes more than the 4,378,333,184 without.
-    assert_eq!(
-        support::data_file(&folder),
-        4_381_478_912,
-        "the data file's length"
+    // Jobs can save in either order, changing which pages are free at the file's end.
+    let bytes = support::data_file(&folder);
+    assert!(
+        bytes.abs_diff(4_381_478_912) <= 1 << 20,
+        "the data file's length: {bytes}"
     );
 }
 

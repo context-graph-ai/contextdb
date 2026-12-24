@@ -150,7 +150,7 @@ fn a_reduced_column_is_grouped_and_searched_as_any_other() {
     let clauses = format!("{REDUCED} SEARCH_MODE INDEXED");
     let (_, db) = support::built("reduced-grouped", DIMENSION, &clauses, 0);
     support::load_docs(&db, 1..=2000, "a", |n| support::gathered(n, DIMENSION));
-    support::maintenance(&db);
+    support::index_all(&db);
     let index = support::shown(&db, "SHOW VECTOR_INDEXES").remove(0);
     assert_eq!(support::word(&index, "quantization"), "SQ8");
     assert_eq!(

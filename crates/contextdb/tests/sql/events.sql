@@ -19,11 +19,11 @@ CREATE ROUTE added_to_audit EVENT note_added TO audit;
 CREATE ROUTE added_to_hook EVENT note_added TO hook WHERE body IN ('urgent', 'late');
 
 # A schedule names its interval, its callback, and what is done with ticks missed while closed.
-CREATE SCHEDULE hourly EVERY '1 hour' TX (tidy);
-CREATE SCHEDULE often EVERY '30 seconds' TX (sweep) MISSED_TICK_POLICY 'catch-up' WITHIN 120 SECONDS;
-CREATE SCHEDULE strict EVERY '5 minutes' TX (check) MISSED_TICK_POLICY 'fail-loud';
+CREATE SCHEDULE hourly EVERY '1 hour' EXECUTE CALLBACK tidy;
+CREATE SCHEDULE often EVERY '30 seconds' EXECUTE CALLBACK sweep MISSED_TICK_POLICY 'catch-up' WITHIN 120 SECONDS;
+CREATE SCHEDULE strict EVERY '5 minutes' EXECUTE CALLBACK check MISSED_TICK_POLICY 'fail-and-audit';
 # A schedule declared again under its name replaces the first, with no drop before it.
-CREATE SCHEDULE often EVERY '1 minute' TX (sweep);
+CREATE SCHEDULE often EVERY '1 minute' EXECUTE CALLBACK sweep;
 
 # Names fold as a table's do: unquoted is lower-cased, quoted is as written.
 CREATE ROUTE folded EVENT NOTE_ADDED TO Audit;
@@ -74,16 +74,16 @@ CREATE TRIGGER on_delete ON notes WHEN DELETE;
 CREATE TRIGGER on_delete_sync ON tags WHEN DELETE INCLUDING SYNC;
 
 # An interval is a positive whole number of milliseconds, seconds, minutes or hours, and the
-# policy for missed ticks is skip-and-audit, catch-up or fail-loud.
-CREATE SCHEDULE fortnightly EVERY '1 fortnight' TX (tidy);
+# policy for missed ticks is skip, catch-up or fail-and-audit.
+CREATE SCHEDULE fortnightly EVERY '1 fortnight' EXECUTE CALLBACK tidy;
 ----
 error: PlanError
 
-CREATE SCHEDULE never EVERY '0 seconds' TX (tidy);
+CREATE SCHEDULE never EVERY '0 seconds' EXECUTE CALLBACK tidy;
 ----
 error: PlanError
 
-CREATE SCHEDULE sometimes EVERY '1 hour' TX (tidy) MISSED_TICK_POLICY 'sometimes';
+CREATE SCHEDULE sometimes EVERY '1 hour' EXECUTE CALLBACK tidy MISSED_TICK_POLICY 'sometimes';
 ----
 error: PlanError
 
@@ -234,11 +234,11 @@ CREATE SINK invalid_policy OVERFLOW_POLICY 'refuse-writes';
 ----
 error: SchemaInvalid
 
-CREATE SINK invalid_attempts MAX_ATTEMPTS 0;
+CREATE SINK invalid_attempts SUSPEND_AFTER_FAILURES 0;
 ----
 error: ParseError
 
-CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 MAX_ATTEMPTS 3;
+CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 SUSPEND_AFTER_FAILURES 3;
 # A text past EVENT_INLINE_LIMIT, a NOT IN EVENTS column and a vector are named as omitted;
 # under the default limit of 1,024 bytes a short text stays in the event.
 INSERT INTO notes VALUES (1, 'a long body', 'a token', [1.0, 2.0]);
@@ -252,9 +252,9 @@ commit | index | at | type | subject | principal | caused_by | cascade_depth | b
 
 SHOW SINKS;
 ----
-name | type | connected | next_event | waiting | last_delivered_at | attempts | last_failure | missed_before | blocked_on_event | waiting_bytes | max_waiting_bytes | max_attempts | overflow_policy | missed_deliveries  (read 0, compared 0)
-audit | callback | false | NULL | 0 | NULL | 0 | NULL | NULL | NULL | 0 | NULL | NULL | drop-oldest | 0
-hook | callback | false | * | 0 | NULL | 0 | NULL | * | NULL | 0 | 1 | 3 | drop-oldest | 2
+name | type | connected | next_event | waiting | last_delivered_at | attempts | last_failure | missed_before | blocked_on_event | waiting_bytes | max_waiting_bytes | suspend_after_failures | overflow_policy | missed_deliveries | state | failures_in_a_row | skipped | last_skip_reason  (read 0, compared 0)
+audit | callback | false | NULL | 0 | NULL | 0 | NULL | NULL | NULL | 0 | NULL | NULL | drop-oldest | 0 | waiting_for_code | 0 | 0 | NULL
+hook | callback | false | * | 0 | NULL | 0 | NULL | * | NULL | 0 | 1 | 3 | drop-oldest | 2 | waiting_for_code | 0 | 0 | NULL
 
 CREATE OR REPLACE SINK hook MAX_WAITING_BYTES 1 OVERFLOW_POLICY 'refuse-writes';
 INSERT INTO notes VALUES (2, 'short', NULL, NULL);
@@ -263,7 +263,7 @@ error: SinkBacklogFull
 
 ALTER SINK hook SKIP EVENT '1.0' ROUTE added_to_audit;
 ----
-error: SinkDeliveryNotOwed
+error: SinkNotAtEvent
 
 # PURGE still commits, the purge event carries the key alone, and the purged row's insert
 # event is gone while another row's stays. Crossing the erased event still counts as a read.

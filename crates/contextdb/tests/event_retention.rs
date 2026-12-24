@@ -52,8 +52,12 @@ fn denial_flushes_commit_one_bounded_batch_per_caller() {
         Error::ContextScopeViolation { .. }
     ));
 
+    // Each step saves a bounded batch for the next caller in line.
+    let first = db.step_background_work().unwrap();
+    assert_eq!(first.work_remaining, Some(true));
+    assert_eq!(support::shown(&db, DENIED_EVENTS).len(), 32);
     for (saved, more) in [(32, true), (64, true), (65, false)] {
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.step_background_work().unwrap();
         assert_eq!(report.work_remaining, Some(more));
         let events = support::shown(&db, DENIED_EVENTS);
         let host: std::collections::BTreeMap<_, _> = events
@@ -96,11 +100,11 @@ fn memory_pressure_defers_a_denial_and_other_callers_still_flush() {
         ));
     }
     drop((named, scoped));
-    let room = support::used(&db) + support::limit_work_bytes() + (32 << 10);
+    let room = support::used(&db) + support::limit_work_bytes() + (128 << 10);
     db.set_memory_limit(room as u64).unwrap();
-    let report = db.run_maintenance_cycle().expect("defer the large caller");
+    let report = db.finish_background_work().expect("defer the large caller");
     assert_eq!(report.work_remaining, Some(false));
-    assert_eq!(report.deferred, Some(0));
+    assert_eq!(report.deferred_deliveries, Some(0));
     let saved = support::shown(&db, DENIED_EVENTS);
     assert_eq!(saved.len(), 1);
     assert_eq!(support::word(&saved[0], "principal"), "host");
@@ -108,7 +112,7 @@ fn memory_pressure_defers_a_denial_and_other_callers_still_flush() {
 
     db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
         .unwrap();
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     let saved = support::shown(&db, DENIED_EVENTS);
     assert_eq!(saved.len(), 2);
     assert_eq!(support::word(&saved[0], "principal").len(), (512 << 10) + 6);
@@ -117,7 +121,7 @@ fn memory_pressure_defers_a_denial_and_other_callers_still_flush() {
 }
 
 #[test]
-fn age_retention_writes_before_a_denial_flush_even_if_the_flush_fails() {
+fn age_retention_runs_even_if_a_denial_flush_fails() {
     use std::sync::atomic::AtomicBool;
 
     let now = Arc::new(AtomicU64::new(100));
@@ -131,15 +135,10 @@ fn age_retention_writes_before_a_denial_flush_even_if_the_flush_fails() {
         }
     }));
     let refuse = armed.clone();
-    let retention_wrote = synced.clone();
     options.plugin = Some(support::refusing_plugin(move || {
-        refuse.swap(false, SeqCst).then(|| {
-            assert!(
-                retention_wrote.load(SeqCst),
-                "expired events are retired first"
-            );
-            "denial commit refused by host"
-        })
+        refuse
+            .swap(false, SeqCst)
+            .then_some("denial commit refused by host")
     }));
     let db = support::open_with(&support::folder("denial-after-retention"), options).unwrap();
     db.run_all(&[
@@ -157,20 +156,25 @@ fn age_retention_writes_before_a_denial_flush_even_if_the_flush_fails() {
     now.store(110, SeqCst);
     synced.store(false, SeqCst);
     armed.store(true, SeqCst);
-    assert!(matches!(
-        db.run_maintenance_cycle(),
-        Err(Error::PlanError(msg)) if msg == "denial commit refused by host"
-    ));
+    let report = db.finish_background_work().unwrap();
+    assert!(
+        report
+            .failure
+            .unwrap()
+            .contains("denial commit refused by host")
+    );
+    assert!(synced.load(SeqCst));
     assert!(!still_saved(&db, stale));
     assert!(support::shown(&db, DENIED_EVENTS).is_empty());
-    db.run_maintenance_cycle().unwrap();
+    now.store(170, SeqCst);
+    db.finish_background_work().unwrap();
     assert_eq!(support::shown(&db, DENIED_EVENTS).len(), 1);
     verify_and_close(db);
 }
 
 #[test]
 fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
-    for policy in ["fail-loud", "catch-up"] {
+    for policy in ["fail-and-audit", "catch-up"] {
         let now = Arc::new(AtomicU64::new(100));
         let calls = Arc::new(AtomicU64::new(0));
         let mut options = support::clock_options(Arc::new(support::At(now.clone())));
@@ -203,7 +207,7 @@ fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
         run(
             &db,
             &format!(
-                "CREATE SCHEDULE a_failure EVERY 10 SECONDS TX (fail) \
+                "CREATE SCHEDULE a_failure EVERY 10 SECONDS EXECUTE CALLBACK fail \
                  MISSED_TICK_POLICY '{policy}'{within}"
             ),
         );
@@ -212,34 +216,52 @@ fn schedule_failures_leave_the_rest_of_maintenance_runnable_and_reported() {
         let oldest = saved_range(&db).oldest;
         now.store(135, SeqCst);
 
-        let error = db.run_maintenance_cycle().unwrap_err();
-        if policy == "fail-loud" {
-            assert!(matches!(error, Error::MissedTicksExceeded { ticks: 3, .. }));
+        run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+        let report = db.finish_background_work().unwrap();
+        let jobs = db.maintenance_jobs().unwrap();
+        let failed=jobs.iter().find(|j|matches!(&j.job,contextdb::JobName::Schedule{schedule} if schedule=="a_failure")).unwrap();
+        if policy == "fail-and-audit" {
+            let message = Error::ScheduleMissedRuns {
+                schedule: "a_failure".into(),
+                missed_runs: 3,
+            }
+            .to_string();
+            assert_eq!(failed.last_failure.as_ref(), Some(&message));
             assert_eq!(calls.load(SeqCst), 0);
+            let events = support::shown(&db, "SHOW EVENTS WHERE type = 'schedule.missed'");
+            assert_eq!(events.len(), 1);
+            assert_eq!(support::json(&events[0], "body")["missed_runs"], 3);
         } else {
-            assert!(matches!(&error, Error::PlanError(msg) if msg == "schedule refused"));
+            assert!(
+                failed
+                    .last_failure
+                    .as_ref()
+                    .unwrap()
+                    .contains("schedule refused")
+            );
             assert_eq!(calls.load(SeqCst), 1);
         }
+        drop(jobs);
         assert_eq!(support::int(&db, "SELECT COUNT(*) FROM old"), 0);
         assert!(!still_saved(&db, oldest));
         assert_eq!(
             rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len(),
             1
         );
-        let report = db.last_maintenance_cycle().unwrap().unwrap();
-        assert_eq!(report.failure, Some(error.to_string()));
         assert_eq!(report.vector.maintenance_vectors_done, Some(1));
         assert!(report.compacted_pages.is_some());
-        assert_eq!(report.deferred, Some(1));
-
-        let next = db.run_maintenance_cycle();
-        if policy == "catch-up" {
-            assert!(matches!(next, Err(Error::PlanError(msg)) if msg == "schedule refused"));
-            assert_eq!(calls.load(SeqCst), 2, "the next missed tick is still due");
-        } else {
-            next.expect("the missed ticks have been settled");
-            assert_eq!(calls.load(SeqCst), 0);
-        }
+        let sinks = support::shown(&db, "SHOW SINKS");
+        assert_eq!(sinks[0]["waiting"], contextdb::Value::Int64(1));
+        assert_eq!(
+            sinks[0]["state"],
+            contextdb::Value::from("waiting_for_code")
+        );
+        db.finish_background_work().unwrap();
+        assert_eq!(
+            calls.load(SeqCst),
+            u64::from(policy == "catch-up"),
+            "a retry waits for its time"
+        );
         assert_eq!(
             rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len(),
             1
@@ -283,29 +305,42 @@ fn a_schedule_failure_keeps_progress_in_the_cycle_report() {
         .unwrap();
     db.run_all(&[
         "CREATE SCHEDULE a_tick EVERY 10 SECONDS",
-        "CREATE SCHEDULE z_failure EVERY 10 SECONDS TX (fail) MISSED_TICK_POLICY 'fail-loud'",
+        "CREATE SCHEDULE z_failure EVERY 10 SECONDS EXECUTE CALLBACK fail MISSED_TICK_POLICY 'fail-and-audit'",
     ]);
     support::declare_docs(&db, 2, "INDEXING_THRESHOLD 100000");
     support::insert_doc(&db, 1, "a", Some(vec![1.0, 0.0])).unwrap();
 
-    // Admit the event tick and failed schedule settlement. Leave vector sealing for later.
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    // Two of the three independent saves fit. The third must wait for room.
     *budget.0.lock().unwrap() = Some(2);
     now.store(135, SeqCst);
-    let error = db.run_maintenance_cycle().unwrap_err();
-    assert!(matches!(error, Error::MissedTicksExceeded { ticks: 3, .. }));
-    let report = db.last_maintenance_cycle().unwrap().unwrap();
-    assert_eq!(report.failure, Some(error.to_string()));
-    assert_eq!(report.vector.maintenance_vectors_done, Some(0));
-    assert_eq!(report.vector.maintenance_vectors_remaining, Some(1));
-    assert_eq!(report.work_remaining, Some(true));
+    let report = db.finish_background_work().unwrap();
+    let jobs = db.maintenance_jobs().unwrap();
+    assert_eq!(jobs.iter().filter(|j|matches!(&j.state,contextdb::JobState::Waits(on) if on.contains(&contextdb::WaitsFor::DiskLimit))).count(),1,"{jobs:?}");
+    drop(jobs);
+    let events = || {
+        rows(
+            &db,
+            "SHOW EVENTS WHERE type IN ('schedule.due','schedule.missed')",
+        )
+        .len() as u64
+    };
     assert_eq!(
-        rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len(),
+        events() + report.vector.maintenance_vectors_done.unwrap(),
+        2
+    );
+    assert_eq!(
+        report.vector.maintenance_vectors_remaining,
+        Some(1 - report.vector.maintenance_vectors_done.unwrap())
+    );
+    *budget.0.lock().unwrap() = None;
+    let next = db.finish_background_work().unwrap();
+    assert_eq!(events(), 2);
+    assert_eq!(
+        next.vector.maintenance_vectors_done.unwrap()
+            + report.vector.maintenance_vectors_done.unwrap(),
         1
     );
-
-    *budget.0.lock().unwrap() = None;
-    let next = db.run_maintenance_cycle().unwrap();
-    assert_eq!(next.vector.maintenance_vectors_done, Some(1));
     assert_eq!(next.work_remaining, Some(false));
     verify_and_close(db);
 }
@@ -804,12 +839,13 @@ mod at_the_cap {
 
     #[test]
     fn at_the_smallest_memory_a_disk_limit_change_ends_a_store_past_the_cap_inside_it() {
-        // Once a new DISK_LIMIT is saved, the oldest saved events are deleted, in as many
-        // batches as it takes, until the events kept fit under the 64 MiB cap. This holds even
-        // at the smallest memory a writer is promised.
+        // Once a new DISK_LIMIT is answered, the background work deletes the oldest saved events,
+        // in as many batches as it takes, until the events kept fit under the 64 MiB cap. This
+        // holds even at the smallest memory a writer is promised.
         let (folder, _) = backlog("cap-smallest-memory-limit", DiskLimit::Bytes(1 << 30));
         let db = crate::smallest_writer(&folder);
         db.set_disk_limit(DiskLimit::Bytes(2 << 30)).unwrap();
+        db.finish_background_work().unwrap();
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(
@@ -861,27 +897,32 @@ mod at_the_cap {
     }
 
     #[test]
-    fn an_event_past_the_cap_is_kept_by_its_commit_and_gives_way_to_the_next() {
-        // An event past the cap is kept through the commit that saved it; the next commit
-        // deletes it to bring the log back under the cap.
+    fn an_event_past_the_cap_is_kept_by_its_commit_and_gives_way_after_the_next() {
+        // An event past the cap is kept through the commit that saved it, which deletes at
+        // least as many older events as it saved. After the next commit the background work
+        // brings the log back under the cap, and the event past it goes too.
         let (folder, db) = begun("cap-oversized-then-small");
         schema_changes(&db, 0, 200);
-        let before = support::saved_range(&db).newest;
+        let before = support::saved_events(&db);
         drop_index_with_oversized_event(&db);
         // The oversized commit's events: the schema event past the cap, then its summary.
         let kept = support::saved_events(&db);
-        let [oversized, _] = kept.as_slice() else {
-            panic!("only the oversized commit's events are kept: {kept:?}")
+        let [.., newest_before, oversized, _] = kept.as_slice() else {
+            panic!("the oversized commit's events are kept: {kept:?}")
         };
-        assert!(
-            *oversized > before,
-            "{oversized:?} is newer than {before:?}"
+        assert_eq!(
+            before.last(),
+            Some(newest_before),
+            "the oversized commit saved two events, and both are kept"
         );
+        let gone = before.iter().filter(|at| **at < kept[0]).count();
+        assert!(gone >= 2, "as many older events are deleted: {gone}");
         support::close(db);
         let (_, bytes) = support::raw::saved_event_numbers(&folder);
         assert!(bytes > CAP, "the oversized event is kept whole: {bytes}");
         let db = support::open(&folder);
         support::run(&db, "INSERT INTO h VALUES (1, 1)");
+        db.finish_background_work().unwrap();
         let after = support::saved_range(&db).oldest;
         assert!(
             after > *oversized,
@@ -926,99 +967,92 @@ mod at_the_cap {
         (limit, support::raw::saved_event_numbers(folder).1)
     }
 
-    fn assert_next_write_drains_log(folder: &Path, after: &str) {
+    fn assert_next_open_drains_log(folder: &Path, after: &str) {
         let db = support::open(folder);
+        db.finish_background_work().unwrap();
         support::run(&db, "INSERT INTO h VALUES (1, 1)");
         verify_and_close(db);
         let (_, bytes) = support::raw::saved_event_numbers(folder);
-        assert!(bytes <= CAP, "{after}: next write left {bytes} event bytes");
-    }
-
-    fn change_limit_in_child(new: DiskLimit, action: &str, done: &str) -> bool {
-        let Some(role) = support::role() else {
-            return false;
-        };
-        let (storage, calls) = support::faulting_before_call(role.number("stop_at"), true, false);
-        let mut options = DatabaseOpenOptions::default();
-        options.storage = Some(storage);
-        let db = opened(&role.folder, options);
-        support::say(format!("{action} {}", calls.load(Ordering::SeqCst)));
-        db.set_disk_limit(new).unwrap();
-        support::say(format!("{done} 1"));
-        support::close(db);
-        support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
-        true
+        assert!(bytes <= CAP, "{after}: next open left {bytes} event bytes");
     }
 
     #[test]
-    fn a_kill_in_a_disk_limit_raise_past_the_cap_leaves_the_counts_whole_and_the_next_write_ends_it()
+    fn a_kill_in_a_disk_limit_change_past_the_cap_leaves_the_counts_whole_and_the_next_open_ends_it()
      {
-        // Raising the disk limit of a store whose events are past their cap by more than a
-        // batch: the raise's commit deletes one batch of old events, and each later batch goes
-        // in a commit of its own. A kill at any storage call leaves the old limit with every
-        // event, or the new limit with only whole batches deleted; the counts match the events
-        // either way, and the next write brings the log inside its cap.
-        let test = "at_the_cap::a_kill_in_a_disk_limit_raise_past_the_cap_leaves_the_counts_whole_and_the_next_write_ends_it";
-        let (old, new) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(2 << 30));
-        if change_limit_in_child(new, "raising", "raised") {
+        // A new disk limit, higher or lower, for a store whose events are past their cap by more
+        // than a batch: after the answer the background work deletes the old events in batches,
+        // each in a commit of its own. A kill at
+        // any storage call leaves the old limit with every event, or the new limit with only
+        // whole batches deleted; the counts match the events either way, and the work of the
+        // next open brings the log inside its cap.
+        let test = "at_the_cap::a_kill_in_a_disk_limit_change_past_the_cap_leaves_the_counts_whole_and_the_next_open_ends_it";
+        if let Some(role) = support::role() {
+            let (storage, calls) =
+                support::faulting_before_call(role.number("stop_at"), true, false);
+            let mut options = DatabaseOpenOptions::default();
+            options.storage = Some(storage);
+            let db = opened(&role.folder, options);
+            support::say(format!("changing {}", calls.load(Ordering::SeqCst)));
+            db.set_disk_limit(DiskLimit::Bytes(role.number("limit")))
+                .unwrap();
+            support::say("changed 1");
+            db.finish_background_work().unwrap();
+            support::close(db);
+            support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
             return;
         }
-        let (source, own) = backlog("cap-raise-source", old);
-        let counted = support::folder("cap-raise-count");
-        std::fs::copy(source.join("data"), counted.join("data")).unwrap();
-        let (begins, calls, _) = support::learned(test, "raiser", &counted, Some("raising"));
-        // Whether a kill left the raise saved and its events still past the cap: the deleting
-        // after the raise's commit is the part a kill can cut short.
-        let mut seen = [false; 3];
-        support::for_each_stop(
-            test,
-            "raiser",
-            begins + 1..=calls,
-            source,
-            |k, folder, before| {
-                let raised = support::last_number(before, "raised").is_some();
-                let (limit, bytes) = recovered_limit_and_log_bytes(folder);
-                let kept = support::raw::saved_event_ids(folder);
-                if limit == old {
-                    assert!(
-                        !raised,
-                        "killed at storage call {k}: the raise was answered"
-                    );
-                    assert_eq!(
-                        kept, own,
-                        "killed at storage call {k}: the old limit keeps every event"
-                    );
-                } else {
-                    assert_eq!(limit, new, "killed at storage call {k}");
-                    let newest = own[own.len() - 1];
-                    let raise = kept.iter().filter(|at| **at > newest).count();
-                    assert_eq!(
-                        raise, 2,
-                        "killed at storage call {k}: the raise saved its commit's two events"
-                    );
-                    let gone = own.iter().filter(|at| **at < kept[0]).count();
-                    assert!(
-                        bytes <= CAP || gone % 64 == 0,
-                        "killed at storage call {k}: whole batches were deleted, {gone} events"
-                    );
-                }
-                seen[usize::from(limit == new) + usize::from(limit == new && bytes > CAP)] = true;
-                assert_next_write_drains_log(folder, &format!("killed at storage call {k}"));
-            },
-        );
-        assert_eq!(
-            seen,
-            [true, true, true],
-            "kills land before the raise commits, after it with events past the cap, and after \
-             they were deleted"
-        );
+        let old = DiskLimit::Bytes(1 << 30);
+        let (source, own) = backlog("cap-limit-source", old);
+        for limit in [2 << 30, 512 << 20] {
+            let (new, role) = (DiskLimit::Bytes(limit), format!("changer limit={limit}"));
+            let counted = support::folder("cap-limit-count");
+            std::fs::copy(source.join("data"), counted.join("data")).unwrap();
+            let (begins, calls, _) = support::learned(test, &role, &counted, Some("changing"));
+            // Whether a kill left the new limit saved and the events still past the cap: the
+            // deleting after the setting's commit is the part a kill can cut short.
+            let mut seen = [false; 3];
+            support::for_each_stop(
+                test,
+                &role,
+                begins + 1..=calls,
+                source.clone(),
+                |k, folder, before| {
+                    let at = format!("limit {limit}, killed at storage call {k}");
+                    let answered = support::last_number(before, "changed").is_some();
+                    let (now, bytes) = recovered_limit_and_log_bytes(folder);
+                    let kept = support::raw::saved_event_ids(folder);
+                    if now == old {
+                        assert!(!answered, "{at}: the change was answered");
+                        assert_eq!(kept, own, "{at}: the old limit keeps every event");
+                    } else {
+                        assert_eq!(now, new, "{at}");
+                        let newest = own[own.len() - 1];
+                        let saved = kept.iter().filter(|at| **at > newest).count();
+                        assert_eq!(saved, 2, "{at}: the change saved its commit's two events");
+                        let gone = own.iter().filter(|at| **at < kept[0]).count();
+                        assert!(
+                            bytes <= CAP || gone % 64 == 0,
+                            "{at}: whole batches were deleted, {gone} events"
+                        );
+                    }
+                    seen[usize::from(now == new) + usize::from(now == new && bytes > CAP)] = true;
+                    assert_next_open_drains_log(folder, &at);
+                },
+            );
+            assert_eq!(
+                seen,
+                [true, true, true],
+                "limit {limit}: kills land before the change commits, after it with events past \
+                 the cap, and after they were deleted"
+            );
+        }
     }
 
     #[test]
-    fn a_drain_refused_after_a_raise_is_returned_and_the_next_write_finishes_it() {
-        // The raise commits before old events are deleted down to the cap. If a write of that
-        // deleting fails, `set_disk_limit` returns the storage error, the raised limit stays
-        // saved, and the next write finishes deleting.
+    fn a_drain_that_fails_after_a_setting_is_told_and_the_next_open_finishes_it() {
+        // A setting is answered before the background work deletes old events down to the cap.
+        // If a write of that deleting fails, the storage error is told, the setting stays saved,
+        // and the work of the next open finishes deleting.
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
         let (old, raised) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(2 << 30));
@@ -1060,6 +1094,7 @@ mod at_the_cap {
         let (options, armed, seen, _) = watched((u64::MAX, u64::MAX));
         let db = opened(&copy, options);
         support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 777");
+        db.finish_background_work().unwrap();
         armed.store(true, SeqCst);
         support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 778");
         armed.store(false, SeqCst);
@@ -1067,32 +1102,39 @@ mod at_the_cap {
         support::close(db);
         assert!(one_commit.0 > 0, "a commit syncs the data file");
 
+        // The storage error stops the open, so the call that waited for the work tells it.
+        let assert_deleting_failed = |db: &Database| {
+            let told = db.finish_background_work().map(drop);
+            assert!(
+                matches!(&told, Err(contextdb::Error::StoreIo { .. })),
+                "a storage error in the deleting is told: {told:?}"
+            );
+        };
+
         // The raise's commit is one such commit; the write after it is the deleting's first.
         let (options, armed, _, failed) = watched(one_commit);
         let db = opened(&folder, options);
         armed.store(true, SeqCst);
-        let refused = db.set_disk_limit(raised);
+        db.set_disk_limit(raised)
+            .expect("the raise is saved, whatever the deleting after it meets");
+        assert!(!failed.load(SeqCst), "the raise's own writes went through");
+        assert_deleting_failed(&db);
         armed.store(false, SeqCst);
         assert!(
             failed.load(SeqCst),
             "a write after the raise's commit was failed"
         );
-        assert!(
-            matches!(&refused, Err(contextdb::Error::StoreIo { reason, .. })
-                if reason.contains("the giving way's first write fails")),
-            "the injected failure of the deleting after the raise comes back to the caller: \
-             {refused:?}"
-        );
         drop(db);
         let (limit, bytes) = recovered_limit_and_log_bytes(&folder);
         assert_eq!(limit, raised, "the raise is saved");
         assert!(bytes > CAP, "the deleting was cut short: {bytes}");
-        assert_next_write_drains_log(&folder, "after the refusal");
+        assert_next_open_drains_log(&folder, "after the failure");
 
         let (options, armed, _, failed) = watched(one_commit);
         let db = opened(&copy, options);
         armed.store(true, SeqCst);
         support::run(&db, "SET EVENT_RETENTION_SIZE 32M");
+        assert_deleting_failed(&db);
         armed.store(false, SeqCst);
         assert!(failed.load(SeqCst), "the deletion after the setting failed");
         drop(db);
@@ -1101,57 +1143,10 @@ mod at_the_cap {
         let db = support::open(&copy);
         let setting = support::shown(&db, "SHOW EVENTS WHERE type = 'setting.set' LIMIT 1");
         assert_eq!(support::json(&setting[0], "body")["to"], 32 << 20);
+        db.finish_background_work().unwrap();
         support::run(&db, "INSERT INTO h VALUES (1, 1)");
         verify_and_close(db);
         assert!(support::raw::saved_event_numbers(&copy).1 <= 32 << 20);
-    }
-
-    #[test]
-    fn a_kill_in_a_lowering_owed_more_than_one_batch_never_leaves_the_lower_limit_over_the_cap() {
-        // Before saving a lower disk limit, the oldest events past the cap are deleted, so a kill
-        // at any storage call never leaves the lower limit saved with the log over its cap. Only
-        // a raise saves its limit first.
-        let test = "at_the_cap::a_kill_in_a_lowering_owed_more_than_one_batch_never_leaves_the_lower_limit_over_the_cap";
-        let (old, new) = (DiskLimit::Bytes(1 << 30), DiskLimit::Bytes(512 << 20));
-        if change_limit_in_child(new, "lowering", "lowered") {
-            return;
-        }
-        let (source, _) = backlog("cap-lower-source", old);
-        let counted = support::folder("cap-lower-count");
-        std::fs::copy(source.join("data"), counted.join("data")).unwrap();
-        let (begins, calls, _) = support::learned(test, "lowerer", &counted, Some("lowering"));
-        // Whether a kill left the old limit or the lower one: the sweep must land on both sides.
-        let mut seen = [false; 2];
-        support::for_each_stop(
-            test,
-            "lowerer",
-            begins + 1..=calls,
-            source,
-            |k, folder, before| {
-                let (limit, bytes) = recovered_limit_and_log_bytes(folder);
-                if support::last_number(before, "lowered").is_some() {
-                    assert_eq!(
-                        limit, new,
-                        "killed at storage call {k}: the lowering was answered"
-                    );
-                }
-                if limit == new {
-                    assert!(
-                        bytes <= CAP,
-                        "killed at storage call {k}: the lower limit is saved with its events \
-                         over their cap: {bytes}"
-                    );
-                } else {
-                    assert_eq!(limit, old, "killed at storage call {k}");
-                }
-                seen[usize::from(limit == new)] = true;
-            },
-        );
-        assert_eq!(
-            seen,
-            [true, true],
-            "kills land before the lower limit is saved and after it"
-        );
     }
 
     #[test]
@@ -1225,7 +1220,7 @@ fn sink_limits_account_for_overflow_and_keep_owed_events_past_retention() {
     assert_eq!(whole(&sink_row(&db, "other"), "waiting"), count);
 
     run(&db, "SET EVENT_RETENTION_SIZE 4K");
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(whole(&sink_row(&db, "bounded"), "waiting"), waiting);
     assert!(whole(&sink_row(&db, "other"), "missed_deliveries") > 0);
 
@@ -1269,7 +1264,7 @@ fn excluded_column_is_fetched_for_a_function_and_invalid_declarations_are_refuse
         );
     }
     run(&db, "INSERT INTO t VALUES (1, 'private')");
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(rows(&db, "SELECT secret FROM result"), [[text("private")]]);
     let events = shown(
         &db,
@@ -1334,7 +1329,7 @@ fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
     run(&db, "INSERT INTO unpinned VALUES (2)");
     let rolled_back = saved_range(&db).newest;
     now.fetch_add(2 * 24 * 60 * 60, SeqCst);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert!(!still_saved(&db, old.oldest));
     assert!(still_saved(&db, pinned));
     assert!(!still_saved(&db, old.newest));
@@ -1346,10 +1341,38 @@ fn age_retention_removes_old_unpinned_events_but_keeps_owed_ones() {
     db.verify().unwrap();
 
     let code = support::connect(&db, "pinned");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     assert_eq!(support::row_ids(&code.events), [1, 2]);
     assert!(!still_saved(&db, held));
     assert!(!still_saved(&db, summary));
+    verify_and_close(db);
+}
+
+/// However many events are past the age limit, they are all gone when the background work is.
+#[test]
+fn age_retention_removes_every_old_event_at_once() {
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let options = support::clock_options(Arc::new(support::At(now.clone())));
+    let db = support::open_with(&support::folder("many-old-events"), options).unwrap();
+    run(&db, "SET EVENT_RETENTION_AGE '1 day'");
+    run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    run(&db, "CREATE EVENT TYPE made WHEN INSERT ON t");
+    run(&db, "CREATE SINK gone");
+    run(&db, "CREATE ROUTE r EVENT made TO gone");
+    let tx = db.transaction().unwrap();
+    for id in 1..=1_000 {
+        tx.execute("INSERT INTO t VALUES ($id)", &params! {"id" => id})
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    db.run_all(&["DROP ROUTE r", "DROP SINK gone"]); // the events are owed to nobody
+    let old = saved_events(&db).len();
+    assert!(old > 1_000, "one for each row");
+    now.fetch_add(2 * 24 * 60 * 60, SeqCst);
+    run(&db, "INSERT INTO t VALUES (1001)");
+    let young = saved_events(&db).split_off(old);
+    db.finish_background_work().unwrap();
+    assert_eq!(saved_events(&db), young, "all the others are too old");
     verify_and_close(db);
 }
 
@@ -1377,6 +1400,7 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
         (2, "SET EVENT_RETENTION_SIZE 4K"),
     ] {
         run(&db, setup);
+        db.finish_background_work().unwrap();
         now.fetch_add(1, SeqCst);
         reads.store(0, SeqCst);
         run(&db, &format!("INSERT INTO unpinned VALUES ({id})"));
@@ -1393,13 +1417,14 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
     run(&db, "CREATE SINK other FUNCTION copy MAX_WAITING_BYTES 1M");
     run(&db, "CREATE ROUTE second EVENT later TO other");
     run(&db, "INSERT INTO unpinned VALUES (4)");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     reads.store(0, SeqCst);
     run(&db, "CREATE TABLE fresh (id INTEGER PRIMARY KEY)");
     assert!(reads.load(SeqCst) < 4 << 20);
     let last = *kept.last().unwrap();
     db.seek_sink("pinned", Some(last)).unwrap();
     run(&db, "INSERT INTO unpinned VALUES (3)");
+    db.finish_background_work().unwrap();
     assert!(saved_range(&db).oldest >= last);
     verify_and_close(db);
 
@@ -1416,11 +1441,11 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
         "CREATE ROUTE to_unbounded EVENT later TO unbounded",
         "INSERT INTO unpinned VALUES (1), (2)",
     ]);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     let db = Arc::new(db);
     let writer = Arc::downgrade(&db);
     let _connection = db
-        .connect_sink("unbounded", None, move |event| {
+        .connect_sink("unbounded", None, move |_, event, answer| {
             if event.values()["id"] == contextdb::Value::Int64(2) {
                 // The previous delivery is saved, and maintenance has yet to scan for age.
                 let db = writer.upgrade().unwrap();
@@ -1429,9 +1454,9 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
                 let bytes = reads.load(SeqCst);
                 assert!(bytes < 4 << 20, "write after delivery read {bytes} bytes");
             }
-            Ok(())
+            answer.success()
         })
         .unwrap();
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     verify_and_close(Arc::into_inner(db).unwrap());
 }

@@ -67,9 +67,9 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     support::run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
     let mut expired = 0;
     let done = (0..1000).any(|_| {
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.step_background_work().unwrap();
         expired += count(report.expired_rows);
-        report.work_remaining == Some(false) && report.owed == Some(false)
+        report.work_remaining == Some(false) && report.dropped_records_remain == Some(false)
     });
     assert!(done && expired == 500, "{expired} of 500 rows expired");
     // Ratios declared through SQL survive reopen and steer both starting and an active walk.
@@ -106,7 +106,7 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     let stopped = |db: &Database| {
         for _ in 0..16 {
             let before = (support::data_file(&folder), support::watermark(db));
-            let cycle = db.run_maintenance_cycle().unwrap();
+            let cycle = db.step_background_work().unwrap();
             assert_eq!(cycle.compacted_pages, Some(0));
             assert_eq!(
                 cycle.compaction_free_ratio, None,
@@ -134,7 +134,7 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     let mut idle = false;
     for _ in 0..support::data_file(&folder) / 4096 {
         let before = writes.load(Ordering::SeqCst);
-        db.run_maintenance_cycle().unwrap();
+        db.step_background_work().unwrap();
         if writes.load(Ordering::SeqCst) == before {
             idle = true;
             break;
@@ -179,7 +179,7 @@ fn the_same_rows_in_more_commits_end_at_the_same_size() {
         }
         support::run(&db, "DELETE FROM notes WHERE id < 0");
         support::maintenance(&db);
-        while db.compact_now().unwrap().work_remaining != Some(false) {}
+        support::run(&db, "VACUUM");
         assert_eq!(
             support::int(&db, "SELECT COUNT(*) FROM notes"),
             1500 * SCALE

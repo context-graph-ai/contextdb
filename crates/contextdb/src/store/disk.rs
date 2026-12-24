@@ -576,7 +576,7 @@ pub(crate) enum Record<'a> {
     Count(CountId),
     Version(TableId, Row),
     Sink(&'a [u8], &'a [u8]),
-    Schedule(&'a str, u64),
+    Schedule(&'a str, &'a [u8; 13]),
     Event(EventId, &'a [u8]),
     Vector(VectorId, bool, VectorRecord<'a>, &'a [u8]),
 }
@@ -690,15 +690,18 @@ impl View {
 
     /// `error`; when it is damage met by the writer's process, [`READING`] is marked.
     fn mark(&self, error: Error) -> Error {
-        match (READING.take(), &error, &self.tables._pin) {
-            (Some(at), Error::StoreCorrupted { .. }, Some((.., marks))) => locked(marks).insert(at),
-            _ => false,
-        };
+        if let (Some(at), Error::StoreCorrupted { .. }, Some((.., marks))) =
+            (READING.take(), &error, &self.tables._pin)
+            && locked(&marks.indexes).insert(at)
+            && let Some(signal) = marks.signal.get().and_then(|s| s.upgrade())
+        {
+            signal.name(crate::system::INDEX_DAMAGE);
+        }
         error
     }
     /// True when the writer's process met damage in the IVF `number` of `vector`.
     pub(crate) fn marked(&self, vector: VectorId, number: u32) -> bool {
-        matches!(&self.tables._pin, Some((.., marks)) if locked(marks).contains(&(vector, number)))
+        matches!(&self.tables._pin, Some((.., marks)) if locked(&marks.indexes).contains(&(vector, number)))
     }
     pub(crate) fn folder(&self) -> &Path {
         &self.tables.folder
@@ -801,7 +804,7 @@ impl View {
             .and_then(|b| std::str::from_utf8(b).ok())
             .filter(|n| !n.is_empty())
             .ok_or_else(bad)?;
-        let due = u64::from_le_bytes(value.try_into().map_err(|_| bad())?);
+        let due = value.try_into().map_err(|_| bad())?;
         Ok(Record::Schedule(name, due))
     }
 

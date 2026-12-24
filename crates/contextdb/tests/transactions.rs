@@ -581,7 +581,7 @@ fn a_transaction_that_declares_a_table_may_not_also_write_rows() {
             format!("CREATE TRIGGER {q} ON {q} WHEN INSERT"),
             format!("CREATE EVENT TYPE {q} WHEN INSERT ON {q}"),
             format!("CREATE ROUTE {q} EVENT {q} TO {q}"),
-            format!("CREATE SCHEDULE {q} EVERY '1 hour' TX (tidy)"),
+            format!("CREATE SCHEDULE {q} EVERY '1 hour' EXECUTE CALLBACK tidy"),
         ]
     };
     for (n, order) in [(1, [0, 1, 2, 3, 4, 5]), (2, [1, 5, 0, 3, 4, 2])] {
@@ -658,6 +658,7 @@ fn a_statement_commits_while_a_cycle_works_out_a_step() {
     let db = support::open(&folder);
     support::declare_docs(&db, DIMENSION, "INDEXING_THRESHOLD 1000");
     support::load_docs(&db, 1..=2000, "a", |n| support::gathered(n, DIMENSION));
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     let report = support::cycle(&db);
     let partition = support::the_partition(&db);
     assert_eq!(
@@ -696,7 +697,7 @@ fn a_statement_commits_while_a_cycle_works_out_a_step() {
         let cycle = scope.spawn({
             let said = said.clone();
             move || {
-                let cycled = db.run_maintenance_cycle();
+                let cycled = db.finish_background_work();
                 said.send("cycle").expect("the test listens");
                 cycled
             }

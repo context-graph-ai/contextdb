@@ -620,10 +620,12 @@ const STAGED: usize = (BLOCK + 320 + 2 * 13)
 /// A limit that is exactly enough for that one partition: what an open sets aside, and
 /// every lease of one cycle, each once.
 fn sealing_limit(folder: &std::path::Path) -> usize {
-    support::opening::opening_charge(folder, None)
+    let limit = support::opening::opening_charge(folder, None)
         + WORKING
         + STAGED
-        + support::limit_commit_bytes()
+        + support::limit_commit_bytes();
+    // One sixteenth of the headroom stays available for foreground statements.
+    limit + (limit - support::opening::open_floor()) / 15
 }
 
 #[test]
@@ -647,6 +649,7 @@ fn a_sealing_cycle_with_exactly_the_room_it_reserves_completes_within_the_limit(
         .unwrap_or_else(|error| panic!("point {id} was refused: {error:?}"));
     }
     tx.commit().expect("commit the points");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
 
     let sealing_limit = sealing_limit(&folder);
@@ -735,7 +738,7 @@ fn one_cycle_under_the_limit(role: &support::Role) {
     fill_the_cache(&db);
     let cached = ALLOCATED.now.load(Ordering::Relaxed);
     support::say(format!("cached {}", cached.saturating_sub(before)));
-    match db.run_maintenance_cycle() {
+    match db.finish_background_work() {
         Ok(report) => {
             support::say(format!(
                 "done {}",
@@ -844,9 +847,10 @@ fn a_build_under_the_limit(role: &support::Role) {
         Ok(_) => support::say("committed 200"),
         Err(error) => support::say(format!("refused {error:?}")),
     }
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     for _ in 0..100 {
         fill_the_cache(&db);
-        match db.run_maintenance_cycle() {
+        match db.finish_background_work() {
             Ok(report) => {
                 let report = report.vector;
                 support::say(format!("stalled {}", count(report.stalled_partitions)));
@@ -967,7 +971,9 @@ fn delivery_allocation_row(role: &support::Role) {
         2 << 20
     };
     let db = support::open_limited(&role.folder, support::opening::open_floor() + room);
-    let _connected = db.connect_sink("outgoing", None, |_| Ok(())).unwrap();
+    let _connected = db
+        .connect_sink("outgoing", None, |_, _, answer| answer.success())
+        .unwrap();
     if !role.name.starts_with("delivery-wide") {
         fill_the_cache(&db);
     }
@@ -980,7 +986,7 @@ fn delivery_allocation_row(role: &support::Role) {
         } else if role.name == "delivery-metrics" {
             db.sink_metrics("outgoing")?.queued
         } else {
-            count(db.run_maintenance_cycle()?.delivered)
+            count(db.finish_background_work()?.delivered)
         };
         assert_eq!(count, if role.name.ends_with("10") { 10 } else { 1 });
         Ok(())

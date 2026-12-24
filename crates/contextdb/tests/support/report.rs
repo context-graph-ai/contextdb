@@ -144,7 +144,7 @@ impl Fault {
         self: &Arc<Self>,
         mut options: super::DatabaseOpenOptions,
     ) -> super::DatabaseOpenOptions {
-        options.maintenance = super::Maintenance::Caller;
+        options.hold_background_work();
         options.storage = Some(self.storage());
         options
     }
@@ -153,21 +153,20 @@ impl Fault {
         db: super::Database,
         reopen: impl FnOnce() -> super::Database,
     ) -> super::Database {
-        let before = db.committed_watermark().unwrap();
         self.arm(true);
-        let result = db.run_maintenance_cycle();
+        let result = db.step_background_work();
         self.arm(false);
         assert!(
-            matches!(&result, Err(super::Error::StoreIo { reason, .. }) if reason.contains(self.sentinel)),
+            result.as_ref().is_ok_and(|counts| counts
+                .failure
+                .as_ref()
+                .is_some_and(|s| s.contains(self.sentinel))),
             "{result:?}"
         );
-        assert_eq!(self.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // A failed read leaves the store open: later calls answer, and nothing was committed.
-        assert_eq!(
-            db.committed_watermark().unwrap(),
-            before,
-            "the store stays open"
-        );
+        assert!(self.hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        // Other jobs can commit independently. The store stays open and the
+        // watermark observed here must survive a reopen.
+        let before = db.committed_watermark().unwrap();
         db.close().unwrap();
         let db = reopen();
         assert_eq!(db.committed_watermark().unwrap(), before);

@@ -27,36 +27,59 @@
 use super::disk_control::retention_size_ceiling;
 use super::*;
 use crate::events;
-use crate::settings::{
-    CascadeDepthLimit, DiskLimit, EventInlineLimit, EventRetentionAge, EventRetentionSize, Setting,
-};
+use crate::settings::{DiskLimit, EventInlineLimit, EventRetentionAge, EventRetentionSize};
 use crate::sql::ast::NamedDeclaration::Sink;
 use crate::store::{DELETE_BATCH_KEYS, DiskMeasurement, Retention};
 use crate::types::event::{Commit, CommitCause, PrincipalRef};
 use crate::types::{Principal, SinkDecl};
 
-/// The writer's turn of one store: whether a write holds it, and the signal a waiting write
-/// wakes on.
-pub(crate) struct Turn(pub(crate) Mutex<bool>, pub(crate) std::sync::Condvar);
+/// Writers and at most one job queue in arrival order. Each departing job lets one more join.
+#[derive(Default)]
+pub(crate) struct Turn(pub(crate) Mutex<Line>, pub(crate) std::sync::Condvar);
+#[derive(Default)]
+pub(crate) struct Line {
+    next: u64,
+    saves: std::collections::VecDeque<u64>,
+    jobs: std::collections::VecDeque<(u64, Arc<std::sync::Condvar>)>,
+    job: Option<u64>,
+}
+impl Line {
+    fn leave(&mut self, n: u64) {
+        if self.saves.front() == Some(&n) {
+            self.saves.pop_front();
+        } else {
+            self.saves.retain(|id| *id != n);
+        }
+        if self.job == Some(n) {
+            self.job = self.jobs.pop_front().map(|(next, wake)| {
+                self.saves.push_back(next);
+                wake.notify_one();
+                next
+            });
+        }
+    }
+}
 
 /// Whose work is being committed and which events it must save.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitKind<'a> {
     /// A handle's work, stamped with its principal or Host.
     User,
-    /// Engine work such as a TX callback, stamped System.
-    Engine,
+    /// Successful callback, saved together with the time of its next run.
+    Run {
+        schedule: &'a str,
+        next: schema::NextDue,
+    },
     /// A SQL sink's commit answering a saved event, stamped System.
     Reaction { cause: CommitCause },
     /// Access refusals saved in the name of the caller whose writes were refused.
     Refusals { principal: PrincipalRef<'a> },
+    /// A delivery to code still connected after the plug-in checks the commit.
+    Admission(&'a str, u64),
     /// Internal progress. Routed rows still require a summary.
     Bookkeeping,
-    /// A System commit that must include a tick even with no listeners.
-    ScheduleDue {
-        /// The schedule whose next due time this write staged.
-        schedule: &'a str,
-    },
+    /// Routed job event, saved even without a listener.
+    Job(crate::types::event::EventType, &'a str, u64),
 }
 
 impl<'a> CommitKind<'a> {
@@ -74,12 +97,12 @@ impl<'a> CommitKind<'a> {
 
 /// The turn of one open store, held. Work is committed only as a [`Stage`] made from the turn,
 /// which carries it, so a turn of one store never commits the work of another.
-pub(crate) struct Held<'a>(&'a Open);
+pub(crate) struct Held<'a>(&'a OpenStore, u64, crate::memory::Place<1>);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        *locked(&self.0.committing.0) = false;
-        self.0.committing.1.notify_one();
+        locked(&self.0.committing.0).leave(self.1);
+        self.0.committing.1.notify_all();
     }
 }
 
@@ -87,20 +110,33 @@ impl Drop for Held<'_> {
 /// parts, never the work as a whole.
 pub(crate) struct Stage<'a>(pub(super) Held<'a>, pub(super) Staged);
 
-/// An open transaction's work. It holds the store that began it, which alone commits it, and a
-/// share of the count of open transactions until it is dropped. It holds no turn until it
-/// commits, and it lends out its parts, never the work as a whole. Its calls are made through a
-/// living handle, which holds the store, so the store is always there to upgrade to.
-pub(crate) struct Draft(pub(super) Weak<Open>, pub(super) Staged, pub(super) Arc<()>);
+/// The work of a transaction. A program's own handle counts it until commit or drop.
+pub(crate) struct Draft {
+    pub(crate) staged: Staged,
+    pub(super) transaction: Option<Arc<()>>,
+    pub(super) next: Option<schema::NextDue>,
+}
+
+impl Staged {
+    pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
+        let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
+        stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
+            if changes.streaming() {
+                stage::written(changes, catalog, quota, each)
+            } else {
+                changes.rows_changed().try_for_each(each)
+            }
+        })
+    }
+}
 
 impl Draft {
-    /// Commits the work under the turn of the store that began it.
-    pub(crate) fn commit(self) -> Result<()> {
-        // The transaction is counted open until its commit has returned.
-        let Draft(open, staged, _open) = self;
-        let open = open
-            .upgrade()
-            .expect("a transaction's handle holds its store");
+    pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
+        let Draft {
+            staged,
+            transaction: _count,
+            ..
+        } = self;
         // An empty transaction still checks its row guards under the turn, without deleting old
         // events as a writing turn would. A writing turn checks the schema and the cascade
         // depth against the newest commit before deleting old events.
@@ -111,33 +147,27 @@ impl Draft {
         {
             open.turn()?
         } else {
-            open.writing_turn_after_deleting_old_events(&|| {
-                open.schema_still_valid(&staged)?;
-                open.check_sink_cascade_depth(open.deliveries.cause_here())
-            })?
+            open.writing_turn_after_deleting_old_events(&|| open.schema_still_valid(&staged))?
         };
         Stage(held, staged).commit(CommitKind::User)
     }
 
     /// The parts a statement changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
-        self.1.work()
+        self.staged.work()
     }
 
     /// Runs one planned statement in the transaction, through the store that began it.
     pub(crate) fn run(
         &mut self,
+        open: &OpenStore,
         plan: &Plan,
         text: Text<'_>,
         params: &Params,
         generation: u64,
     ) -> Result<QueryResult> {
-        let open = self
-            .0
-            .upgrade()
-            .expect("a transaction's handle holds its store");
-        let reader = self.1.reader.clone();
-        open.run(plan, text, params, &mut self.1, &reader, generation)
+        let reader = self.staged.reader.clone();
+        open.run(plan, text, params, &mut self.staged, &reader, generation)
     }
 }
 
@@ -146,6 +176,10 @@ type Text<'t> = (&'t str, Lease, Option<Arc<str>>);
 type Params = HashMap<String, Value>;
 
 impl<'a> Held<'a> {
+    pub(crate) fn save_schedule(self, schedule: &str, draft: Draft) -> Result<()> {
+        let next = draft.next.unwrap();
+        Stage(self, draft.staged).commit(CommitKind::Run { schedule, next })
+    }
     /// Work begun under the turn, numbered at its commit.
     pub(crate) fn begin(self) -> Result<Stage<'a>> {
         let staged = self.0.begin()?;
@@ -179,12 +213,6 @@ impl Stage<'_> {
         self.1.alone = alone;
     }
 
-    /// The work let go and begun again, under the same turn.
-    pub(crate) fn again(&mut self) -> Result<()> {
-        self.1 = self.0.0.begin()?;
-        Ok(())
-    }
-
     /// The parts a statement or a maintenance step changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
         self.1.work()
@@ -203,16 +231,6 @@ impl Stage<'_> {
         open.run(plan, text, params, &mut self.1, &reader, generation)
     }
 
-    /// Runs `run`, host code of its store, on the work while the writer's turn is held. The work
-    /// comes back with `run`'s result, whether or not it failed, so the caller can still undo it.
-    pub(crate) fn bound(self, run: impl FnOnce(&InSave<'_>) -> Result<()>) -> HostRun<Self> {
-        let run = super::with_bound(self.0.0, self.1, run);
-        HostRun {
-            write: Stage(self.0, run.write),
-            result: run.result,
-        }
-    }
-
     /// Commits the work through the one commit function of the store whose turn it holds.
     /// Saves the work and its events in one transaction under the held turn.
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
@@ -224,8 +242,27 @@ impl Stage<'_> {
     pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
         let Stage(held, staged) = self;
         let open = held.0;
-        open.commit_as(held, staged, Open::commit_to_store, kind)
+        open.commit_as(held, staged, OpenStore::commit_to_store, kind)
             .map(drop)
+    }
+
+    /// Publish the call for the saved delivery before any seek or replacement can intervene.
+    pub(crate) fn commit_call<T>(
+        self,
+        kind: CommitKind<'_>,
+        publish: impl FnOnce() -> T,
+    ) -> Result<Option<T>> {
+        let Stage(held, staged) = self;
+        let open = held.0;
+        let (staged, written) = open
+            .write_settled(&held, staged, OpenStore::commit_to_store, kind)
+            .map_err(Refusal::into_error)?;
+        if written.is_none() {
+            return Ok(None);
+        }
+        let answer = publish();
+        open.after_commit(held, staged, written)?;
+        Ok(Some(answer))
     }
 
     /// Commits a user's DROP SINK of `dropping` as [`Self::commit`] does. Once the drop is
@@ -237,14 +274,15 @@ impl Stage<'_> {
         let Stage(held, staged) = self;
         let open = held.0;
         let kind = CommitKind::User;
-        let (staged, written) = match open.write_settled(&held, staged, Open::commit_to_store, kind)
-        {
-            Ok(settled) => settled,
-            Err(refusal) => return (Err(refusal.into_error()), None),
-        };
-        let detached = written
-            .as_ref()
-            .and_then(|_| open.deliveries.forget(dropping));
+        let (staged, written) =
+            match open.write_settled(&held, staged, OpenStore::commit_to_store, kind) {
+                Ok(settled) => settled,
+                Err(refusal) => return (Err(refusal.into_error()), None),
+            };
+        let detached = written.as_ref().and_then(|_| {
+            open.sink_calls.make_void(dropping);
+            open.deliveries.forget(dropping)
+        });
         (open.after_commit(held, staged, written).map(drop), detached)
     }
 
@@ -253,7 +291,12 @@ impl Stage<'_> {
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
         let Stage(held, staged) = self;
         held.0
-            .commit_as(held, staged, Open::commit_measuring_disk, CommitKind::User)
+            .commit_as(
+                held,
+                staged,
+                OpenStore::commit_measuring_disk,
+                CommitKind::User,
+            )
             .map_err(Refusal::into_error)
     }
 
@@ -327,32 +370,52 @@ impl std::ops::Deref for Stage<'_> {
 impl std::ops::Deref for Draft {
     type Target = Staged;
     fn deref(&self) -> &Staged {
-        &self.1
+        &self.staged
     }
 }
 
 impl Turn {
-    /// Waits for the turn of `open`'s store, without the publication `Open::turn` adds.
-    pub(crate) fn take(open: &Open) -> Result<Held<'_>> {
+    fn take(open: &OpenStore, job: bool) -> Result<Held<'_>> {
+        let place = crate::memory::Place::take();
         let this = &open.committing;
-        let (mut taken, mut first) = (locked(&this.0), None);
+        let mut taken = locked(&this.0);
+        taken.next += 1;
+        let mine = taken.next;
+        if job && taken.job.is_some() {
+            let wake = Arc::new(std::sync::Condvar::new());
+            taken.jobs.push_back((mine, wake.clone()));
+            while taken.job != Some(mine) {
+                taken = wake.wait(taken).unwrap_or_else(PoisonError::into_inner);
+            }
+        } else {
+            taken.saves.push_back(mine);
+            if job {
+                taken.job = Some(mine)
+            }
+        }
+        let mut first = None;
         let mut sampled = None;
-        while *taken {
-            let Some((callback, schedule)) = open.triggers.firing_elsewhere() else {
+        while taken.saves.front() != Some(&mine) {
+            let Some(callback) = open.triggers.firing_elsewhere() else {
                 sampled = None;
                 first = None;
                 taken = this.1.wait(taken).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
-            if schedule {
-                let operation = format!("a write behind schedule {callback}");
-                return Err(Error::CallbackReentry { operation });
-            }
             let Some(now) = sampled.take() else {
                 // Sample the host clock unlocked, then recheck who holds the turn.
                 drop(taken);
-                sampled = Some(system::now_millis(&*open.clock));
+                let time = system::sample(&*open.clock);
                 taken = locked(&this.0);
+                match time {
+                    Ok(now) => sampled = Some(now),
+                    Err(panic) => {
+                        taken.leave(mine);
+                        this.1.notify_all();
+                        drop(taken);
+                        std::panic::resume_unwind(panic);
+                    }
+                }
                 continue;
             };
             let waited =
@@ -360,32 +423,17 @@ impl Turn {
             let Some(left) = open.callback_wait.checked_sub(waited) else {
                 let waited = waited.as_millis();
                 let operation = format!("a write behind callback {callback} for {waited} ms");
+                taken.leave(mine);
+                this.1.notify_all();
                 return Err(Error::CallbackActive { operation });
             };
             taken = system::wait_at_most(&this.1, taken, left);
         }
-        *taken = true;
-        Ok(Held(open))
+        Ok(Held(open, mine, place))
     }
 }
 
-impl Open {
-    /// Checks a callback write against the newest cascade depth limit.
-    pub(crate) fn check_sink_cascade_depth(&self, cause: Option<CommitCause>) -> Result<()> {
-        if let Some(cause) = cause
-            && Setting::cascade_limit_exceeded(
-                self.newest()?.0.setting(CascadeDepthLimit as usize)?,
-                cause.depth(),
-            )
-        {
-            return Err(Error::SinkCascadeDepthExceeded {
-                sink: self.deliveries.active_sink(),
-                depth: cause.depth(),
-            });
-        }
-        Ok(())
-    }
-
+impl OpenStore {
     /// Makes a commit the newest, returning the previous catalog. A commit with a catalog of
     /// its own also drops the totals of the columns it dropped.
     pub(crate) fn adopt(
@@ -394,17 +442,17 @@ impl Open {
         catalog: Arc<Catalog>,
         totals: vector::Totals,
     ) -> Arc<Catalog> {
-        let mut last = locked(&self.numbered);
+        let mut last = ordered(&self.numbered);
         *last = (*last).max(commit.0);
         drop(last);
-        let declared = !Arc::ptr_eq(&locked(&self.newest).catalog, &catalog);
-        locked(&self.live).merge(totals, declared.then_some(&*catalog));
+        let declared = !Arc::ptr_eq(&ordered(&self.newest).catalog, &catalog);
+        ordered(&self.live).merge(totals, declared.then_some(&*catalog));
         let next = Core {
             commit,
             catalog,
             view: None,
         };
-        std::mem::replace(&mut *locked(&self.newest), next).catalog
+        std::mem::replace(&mut *ordered(&self.newest), next).catalog
     }
 
     /// Finishes a `PURGE` that is not finished yet. A `PURGE` commit leaves a mark that readers
@@ -426,7 +474,13 @@ impl Open {
 
     /// Takes the writer's turn, first finishing a `PURGE` that is not finished yet.
     pub(crate) fn turn(&self) -> Result<Held<'_>> {
-        let held = Turn::take(self)?;
+        let held = Turn::take(self, false)?;
+        self.publish(&held)?;
+        Ok(held)
+    }
+
+    pub(crate) fn turn_for_job(&self) -> Result<Held<'_>> {
+        let held = Turn::take(self, true)?;
         self.publish(&held)?;
         Ok(held)
     }
@@ -459,17 +513,14 @@ impl Open {
             CommitKind::User => self.deliveries.cause_here(),
             _ => None,
         };
-        if kind == CommitKind::User && (!staged.changes.is_empty() || !staged.declared.is_empty()) {
-            match self.check_sink_cascade_depth(cause) {
-                Err(error @ Error::SinkCascadeDepthExceeded { .. }) => {
-                    return Err(self.refuse_write_and_delete_old_events(held, staged, error));
-                }
-                checked => checked?,
-            }
-        }
         let (mut staged, overtaken) = self.settle_rows(held, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind, cause);
-        locked(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
+        if written.is_ok() && staged.erasing == Erasure::Purge {
+            self.signal
+                .purges
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        ordered(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
             Ok(written) => Ok((staged, written)),
             Err(error) => Err(self.refuse_write_and_delete_old_events(held, staged, error)),
@@ -519,12 +570,35 @@ impl Open {
         kind: CommitKind<'_>,
         cause: Option<CommitCause>,
     ) -> Result<Option<Written>> {
+        // A rebase may have refreshed the catalog while the callback ran.
+        if let CommitKind::Run { schedule, next } = kind {
+            staged.work().save_due(schedule, next)?;
+        }
         // A PURGE that matches no row still takes what is owed.
         let purge = staged.erasing == Erasure::Purge;
+        if purge {
+            for (decl, _) in staged.catalog.named_values() {
+                if let crate::sql::ast::NamedDeclaration::Sink(sink) = decl
+                    && let Some(mut position) = staged.changes.staged_position(&sink.name)?
+                    && position.reason().is_some()
+                {
+                    position.clear_reason();
+                    staged.changes.put_sink_position(&sink.name, &position)?;
+                }
+            }
+        }
         if staged.changes.is_empty() && !(purge && self.newest()?.0.any_owed()?) {
             return Ok(None);
         }
         self.check(staged, overtaken.as_ref())?;
+        let kind = if let CommitKind::Admission(name, generation) = kind {
+            if !self.deliveries.connected_as(name, generation) {
+                return Ok(None);
+            }
+            CommitKind::Bookkeeping
+        } else {
+            kind
+        };
         drop(overtaken);
         self.stamp_declared_retention(staged)?;
         let vectors = self.run_vector_passes(staged)?;
@@ -534,41 +608,115 @@ impl Open {
             self.stage_old_events_deletion(staged, &mut saved.retention)?;
         }
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
-        *locked(&self.retention) = saved.retention;
+        for name in &staged.changes.void_sinks {
+            self.sink_calls.make_void(name);
+        }
         let stored = self.adopt(commit, staged.catalog.clone(), vectors.totals);
+        if let Some(left @ 1..) = staged.changes.more_retention
+            && self
+                .delete_for_write(commit, left, &mut saved.retention)
+                .is_err()
+        {
+            // The write is saved. Let the job start at the oldest event still there.
+            saved.retention = Retention::default();
+        }
+        *locked(&self.retention) = saved.retention;
         // Registration checks the published catalog while holding the callback lock. Any
         // callback registered against the old one is now ours to release after the turn.
         for declaration in &mut staged.declared {
-            if let Some(sink) = changed_sink(&stored, &declaration.plan, Some(&staged.catalog))
-                && sink.sink_type.function().is_some()
-            {
-                declaration.detached = self.deliveries.forget(&sink.name);
+            if declaration.effect != CatalogEffect::Unchanged {
+                match &declaration.plan {
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Schedule,
+                        name,
+                        ..
+                    } => self.schedule_calls.make_void(name),
+                    Plan::DeclareNamed(crate::sql::ast::NamedDeclaration::Schedule(d), _) => {
+                        self.schedule_calls.make_void(&d.name)
+                    }
+                    Plan::DeclareNamed(Sink(d), _) => {
+                        locked(&self.routed).changed.insert(d.name.clone());
+                    }
+                    Plan::DeclareNamed(crate::sql::ast::NamedDeclaration::Function(f), _) => {
+                        let mut routed = locked(&self.routed);
+                        for (decl, _) in staged.catalog.named_values() {
+                            if let Sink(d) = decl
+                                && d.sink_type.function() == Some(&f.name)
+                            {
+                                routed.changed.insert(d.name.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(sink) = changed_sink(&stored, &declaration.plan, Some(&staged.catalog)) {
+                self.sink_calls.make_void(&sink.name);
+                if sink.sink_type.function().is_some() {
+                    declaration.detached = self.deliveries.forget(&sink.name);
+                }
             }
         }
         let mut event = saved.event;
         event.commit = commit;
-        let wake = vectors.wake || saved.wakes_delivery;
+        let wake = self.jobs_to_wake(staged, vectors.wake, saved.wakes_delivery);
         Ok(Some(Written { event, wake, disk }))
+    }
+
+    /// Name the jobs this commit can unblock and record the sinks and tables involved.
+    fn jobs_to_wake(&self, staged: &mut Staged, vectors: bool, delivery: bool) -> u32 {
+        let mut wake = 0;
+        if !staged.declared.is_empty() || staged.kind == Staging::Schema {
+            wake = u32::MAX;
+        }
+        let changes = &mut staged.changes;
+        if changes.versions_owed {
+            wake |= OWED;
+        }
+        if staged.erasing == Erasure::Purge
+            || changes.reclaim.is_some()
+            || changes
+                .changed_tables()
+                .any(|t| t.ops.may_include(crate::types::RowOperation::Delete))
+        {
+            wake |= FREED;
+        }
+        if !changes.expiry.is_empty() {
+            let mut due = locked(&self.expiry);
+            for (id, at) in std::mem::take(&mut changes.expiry) {
+                let earliest = due.entry(id).or_insert(at);
+                *earliest = (*earliest).min(at);
+            }
+            wake |= EXPIRY;
+        }
+        if vectors {
+            wake |= VECTORS;
+        }
+        if delivery {
+            locked(&self.routed).events.append(&mut changes.routed);
+            wake |= ROUTED;
+        }
+        if !changes.released.events.is_empty() || changes.retention_changed {
+            wake |= ROOM | RETIRE;
+        }
+        if changes.more_retention.is_some() {
+            wake |= RETIRE;
+        }
+        wake
     }
 
     /// After the plug-in approves the write, checks the table rules for each changed row. If
     /// the write was rebased, its original snapshot is used to detect concurrent changes.
     fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
-        let (changes, catalog, quota) = (&staged.changes, &staged.catalog, &staged.quota);
+        let (changes, catalog) = (&staged.changes, &staged.catalog);
         if !staged.declared.is_empty() {
-            let stored = Arc::clone(&locked(&self.newest).catalog);
+            let stored = Arc::clone(&ordered(&self.newest).catalog);
             self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
         if !staged.definitions_approved {
             self.host(|plugin| plugin.before_commit(changes, staged.source))?;
         }
-        stage::check_at_commit(changes, catalog, overtaken, quota, |each| {
-            if changes.streaming() {
-                stage::written(changes, catalog, quota, each)
-            } else {
-                changes.rows_changed().try_for_each(each)
-            }
-        })
+        staged.check_rows(overtaken)
     }
 
     /// Judge a write's declarations together against the catalog they make, but check what
@@ -642,7 +790,7 @@ impl Open {
         self.passes(changes, catalog, quota, &mut staged.passes)?;
         let mut vectors = staged.passes.take().expect("the passes just run");
         if staged.kind == Staging::Schema {
-            let stored = Arc::clone(&locked(&self.newest).catalog);
+            let stored = Arc::clone(&ordered(&self.newest).catalog);
             vectors.include_new_columns(changes, &stored, catalog)?;
         }
         Ok(vectors)
@@ -708,8 +856,8 @@ impl Open {
                 *saved |= table.id.event_bit();
             }
         }
-        if let CommitKind::ScheduleDue { schedule } = kind {
-            routed |= events::save_schedule_due(changes, commit, catalog, schedule, quota)?;
+        if let CommitKind::Job(kind, name, count) = kind {
+            routed |= events::save_job_event(changes, commit, catalog, kind, name, count, quota)?;
         }
         // A settlement, seek or DROP can release a pin even in a bookkeeping commit.
         // A replaced declaration can also change which outstanding deliveries pin events.
@@ -741,9 +889,8 @@ impl Open {
         })
     }
 
-    /// Stages the deletion of at most one batch of the oldest saved events past the log's
-    /// retention limits, honoring the events each sink with a backlog limit is still owed. Any
-    /// further batches wait until the commit releases its memory, and are deleted after it.
+    /// The first batch of events over the size limit goes with the write. A change of
+    /// retention or disk limits leaves all the work to the job.
     fn stage_old_events_deletion(
         &self,
         staged: &mut Staged,
@@ -752,7 +899,12 @@ impl Open {
         let (changes, catalog) = (&mut staged.changes, &staged.catalog);
         let size = changes.changed_setting(EventRetentionSize as usize);
         let age = changes.changed_setting(EventRetentionAge as usize);
-        let keep = retention_size_ceiling(changes, size)?;
+        if size.is_some() || age.is_some() || changes.changed_setting(DiskLimit as usize).is_some()
+        {
+            changes.more_retention = Some(0);
+            return Ok(());
+        }
+        let keep = retention_size_ceiling(changes)?;
         let holds = |name: &str| {
             let sink = catalog.sink(name);
             sink.is_some_and(|(_, sink)| sink.holds_events_past_retention())
@@ -760,7 +912,6 @@ impl Open {
         let keys = DELETE_BATCH_KEYS;
         retention.cache(&self.quota);
         changes.stage_old_events_deletion(keep, keys, retention, None, None, &holds)?;
-        changes.more_retention |= size.is_some() || age.is_some() || staged.raise.is_some();
         Ok(())
     }
 
@@ -836,11 +987,6 @@ impl Open {
     /// 3. The plug-in and subscribers hear of the commit, and maintenance or delivery is woken
     ///    when there is work for it.
     /// 4. The commit's own memory is given back.
-    /// 5. After a full batch, a disk limit raise or a retention change, delete expired
-    ///    and excess events through the commit that preceded this write.
-    ///
-    /// A disk limit raise stays committed if deletion fails and returns the failure to the
-    /// caller. After other commits, a failed drain wakes maintenance to retry it.
     fn after_commit(
         &self,
         held: Held<'_>,
@@ -854,24 +1000,13 @@ impl Open {
             Erasure::Purge => self.publish(&held).map(drop),
             _ => Ok(()),
         };
+        if wake != 0 {
+            self.signal.name(wake);
+        }
         drop(held);
         let changes = &staged.changes;
         self.confirmed(changes, staged.source, event);
-        if wake {
-            self.signal.wake();
-        }
-        let drain = changes.more_retention.then(|| changes.first().commit());
-        let raised = staged.raise.is_some();
         drop(staged);
-        let drained = drain.map_or(Ok(()), |last| {
-            self.delete_old_events_over_cap(&self.turn()?, Some(last))
-        });
-        if raised {
-            return published.and(drained).map(|()| disk);
-        }
-        if drained.is_err() {
-            self.signal.wake();
-        }
         published.map(|()| disk)
     }
 
@@ -929,7 +1064,7 @@ impl Open {
         state: &mut Option<vector::Committed>,
     ) -> Result<()> {
         stage::stage_retention(changes, catalog, self.now_seconds(), quota)?;
-        let live = locked(&self.live);
+        let live = ordered(&self.live);
         // A later part of the transaction counts on from the totals of its earlier parts.
         let (earlier, wake) = state.take().map_or((None, false), |v| {
             let mut totals = live.clone();
@@ -958,7 +1093,7 @@ impl Open {
 /// was asked for.
 struct Written {
     event: CommitEvent,
-    wake: bool,
+    wake: u32,
     disk: Option<DiskMeasurement>,
 }
 
@@ -995,9 +1130,9 @@ fn changed_sink<'a>(
     (function(before) != function(after)).then_some(after)
 }
 
-/// How a commit's changes go to the store: `Open::commit_to_store`, or
-/// `Open::commit_measuring_disk` when the disk it leaves is asked for.
-type ToStore = fn(&Open, &mut ChangeSet) -> Result<StoreCommit>;
+/// How a commit's changes go to the store: `OpenStore::commit_to_store`, or
+/// `OpenStore::commit_measuring_disk` when the disk it leaves is asked for.
+type ToStore = fn(&OpenStore, &mut ChangeSet) -> Result<StoreCommit>;
 
 /// A commit written to the store, and the disk measured around it when that was asked for.
 struct StoreCommit {

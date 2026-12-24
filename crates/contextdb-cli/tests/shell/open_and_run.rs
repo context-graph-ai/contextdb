@@ -2,7 +2,7 @@
 fn offline_event_status_keeps_saved_sink_metrics() {
     let (dir, store) = folder_with_store("offline-event-status");
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.maintenance = contextdb::Maintenance::Caller;
+    options.hold_background_work();
     let writer = Database::open_with_options(&store, options).unwrap();
     for sql in [
         "CREATE TABLE jobs (id INT PRIMARY KEY, label TEXT)",
@@ -18,7 +18,7 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     for id in 0..16 {
         run_sql(&writer, &format!("INSERT INTO jobs VALUES ({id}, NULL)"));
     }
-    writer.run_maintenance_cycle().unwrap();
+    writer.finish_background_work().unwrap();
     let saved = writer.sink_metrics("runner").unwrap();
     assert!(saved.queued > 0, "{saved:?}");
     assert!(saved.waiting_bytes > 0, "{saved:?}");
@@ -38,6 +38,7 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     assert_eq!(sink["name"], "runner");
     assert_eq!(sink.get("callback_registered"), Some(&Json::Null));
     let metrics = &sink["metrics"];
+    assert!(metrics.get("permanent_failures").is_none());
     let expected = json!(saved);
     for key in [
         "queued",
@@ -52,7 +53,6 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     for key in [
         "delivered",
         "retried",
-        "permanent_failures",
         "entries_examined",
         "window_refusals",
         "window_refused",
@@ -141,7 +141,7 @@ fn damaged_store(test: &str) -> (PathBuf, PathBuf, u64, String) {
     let (dir, store) = folder_with_store(test);
     let live = dir.join("live");
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.maintenance = contextdb::Maintenance::Caller;
+    options.hold_background_work();
     let db = Database::open_with_options(&live, options).unwrap();
     run_sql(
         &db,
@@ -159,13 +159,12 @@ fn damaged_store(test: &str) -> (PathBuf, PathBuf, u64, String) {
 }
 
 /// A store whose newest saved commit is damaged on disk opens on the commit before it: the shell
-/// says so once on its error stream when it opens, `.maintenance status` carries the commit it
-/// stands on, and the rows before the dropped commit are there.
+/// names that commit once on its error stream and returns the earlier rows.
 #[test]
-fn a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status() {
-    let (dir, store, before, said) = damaged_store("opened-past-a-damaged-commit");
+fn a_store_opened_past_a_damaged_commit_names_the_commit_once() {
+    let (dir, store, _, said) = damaged_store("opened-past-a-damaged-commit");
 
-    let input = format!(".maintenance status\n{SELECT_NOTES}");
+    let input = format!("SHOW MAINTENANCE_JOBS;\n{SELECT_NOTES}");
     let run = shell(&dir, &[arg(&store), "--write", "--json"], input).ok();
     assert_eq!(
         run.stderr.matches(&said).count(),
@@ -173,15 +172,7 @@ fn a_store_opened_past_a_damaged_commit_says_so_once_and_in_the_status() {
         "the notice is printed once, at open: {}",
         run.stderr
     );
-    let status = documents(&run.stdout)
-        .into_iter()
-        .find_map(|document| document.get("maintenance").cloned())
-        .expect("the status document");
-    assert_eq!(
-        status["opened_past_damage"],
-        json!(before),
-        "the status names the commit the store opened on: {status}"
-    );
+    assert!(run.stdout.contains("last_failure"));
     assert!(
         run.stdout.contains("first") && !run.stdout.contains("second"),
         "the dropped commit's row is gone and the earlier one is there: {}",
@@ -242,15 +233,11 @@ fn every_open_of_the_shell_says_so_once_when_it_opened_past_a_damaged_commit() {
     let run = shell(
         &dir,
         &[arg(&store), "--write", "--json"],
-        ".maintenance status\n",
+        "SHOW MAINTENANCE_JOBS;\n",
     )
     .ok();
     assert_eq!(notices(&run), 0, "a later --write open: {}", run.stderr);
-    let status = documents(&run.stdout)
-        .into_iter()
-        .find_map(|document| document.get("maintenance").cloned())
-        .expect("the status document");
-    assert_eq!(status["opened_past_damage"], Json::Null, "{status}");
+    assert!(run.stdout.contains("last_failure"));
 }
 
 #[test]
@@ -287,15 +274,14 @@ fn write_creates_a_missing_store() {
     let mut writer = Some(Database::open(&store).unwrap());
     let inspect = r#"inspect key store --table notes --key-json {"column":"id","value":{"Int64":1}} --column body --json"#;
     let read = "store --json";
-    let write = "store --write --json --maintenance caller";
-    let engine = "store --write --json --maintenance engine";
+    let write = "store --write --json";
     let fetch = "DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;\nFETCH 2 FROM c;\nCLOSE c extra;\nFETCH IN c;\nCLOSE c;\n";
     let close = "DECLARE c CURSOR FOR SELECT id FROM notes;\nCLOSE c;\n";
     let text = "store";
     let open = "DECLARE c CURSOR FOR SELECT id, body FROM notes ORDER BY id;\n";
     let pages = format!("{open}FETCH c;\nFETCH c;\nFETCH c;\n");
     let trace = ".trace on\nSELECT 1;\n.trace off\n";
-    let cycle = ".maintenance run\n.maintenance status\n";
+    let jobs = "SHOW MAINTENANCE_JOBS;\n";
     let callback = "\"callback_registered\":null";
     let count = "SELECT COUNT(*) AS n FROM notes;\n";
     let row_limit = "store --json --read-result-rows 1";
@@ -375,9 +361,9 @@ fn write_creates_a_missing_store() {
         (&share50, shown, "\"effective_percent\":50", 0),
         ("store --read-cache-share 101", "", "100", 2),
         ("store", "SET READ_CACHE_SHARE 10;", "READ_CACHE_SHARE", 1),
-        (write, ".maintenance status\n", "caller", 0),
-        (write, cycle, "work_remaining", 0),
-        (write, cycle, "versions_removed", 0),
+        (write, jobs, "finished", 0),
+        (write, jobs, "waits_for", 0),
+        (write, jobs, "last_failure", 0),
         (write, make.as_str(), "write PROBES n", 1),
         (
             write,
@@ -392,28 +378,19 @@ fn write_creates_a_missing_store() {
             1,
         ),
         (write, probed.as_str(), "(declared)", 0),
-        (write, ".maintenance compact\n", "compaction_free_ratio", 0),
-        (
-            write,
-            ".maintenance compact 1\n",
-            "compaction_free_ratio",
-            0,
-        ),
-        (write, ".maintenance run\n", "\"page_slack_ratio\":null", 0),
-        (write, ".maintenance run\n", "versions_removed", 0),
-        (
-            "store --write --maintenance caller",
-            ".maintenance run\n",
-            "unknown",
-            0,
-        ),
+        (write, "VACUUM;\n", "given_back_bytes", 0),
+        (write, "VACUUM;\n", "waits_for", 0),
+        (write, ".maintenance run\n", "maintenance", 1),
+        (write, ".maintenance compact\n", "maintenance", 1),
+        (write, ".maintenance status\n", "maintenance", 1),
+        ("store --write --maintenance caller", "", "--maintenance", 2),
         (
             write,
             "SET STORAGE_COMPACTION MAX_SWEEPS 1;\n",
             "MAX_SWEEPS",
             1,
         ),
-        (engine, ".maintenance status\n", "engine", 0),
+        ("store --write --maintenance engine", "", "--maintenance", 2),
         ("purge store --table notes --force", "", purged, 0),
         (read, count, "\"n\":0", 0),
         ("reset store --force", "", "reset", 0),
@@ -1099,7 +1076,7 @@ CREATE TABLE notes (
     for (flags, input) in [
         ("", ".schema notes\n"),
         ("--json", ".schema notes\n"),
-        ("--json --write", ".maintenance status\n"),
+        ("--json --write", ".schema notes\n"),
         ("", ".tables\n"),
     ] {
         let whole = at(u64::MAX, flags, input).stdout;
@@ -1145,14 +1122,19 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
         (&[arg(&store), "--write", "--json"][..], true),
         (&[arg(&store), "--json"], false),
     ] {
-        let run = shell(&dir, args, "SHOW MEMORY_LIMIT;\n").ok();
+        let input = if writer {
+            "VACUUM;\nSHOW MEMORY_LIMIT;\n"
+        } else {
+            "SHOW MEMORY_LIMIT;\n"
+        };
+        let run = shell(&dir, args, input).ok();
         let expected = if writer {
             opening::opening_charge(&store, None)
         } else {
             opening::reader_charge(&store, None)
         };
         assert_eq!(
-            documents(&run.stdout)[0]["result"]["rows"][0]["used"],
+            documents(&run.stdout).last().unwrap()["result"]["rows"][0]["used"],
             json!(expected),
             "used with no limit"
         );

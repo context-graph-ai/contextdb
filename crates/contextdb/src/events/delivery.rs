@@ -1,6 +1,4 @@
-//! The sinks' code connected in this open, and the counters a delivery pass keeps for each.
-//! What a sink is owed is in the store: `store/sinks.rs` keeps its position in the log and its
-//! pending deliveries, and `maintenance/deliver/` hands the events over.
+//! Connected code, outstanding calls and counters. Only a job saves an answer.
 use super::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
     StatusMode,
@@ -10,7 +8,7 @@ use crate::query::Reader;
 use crate::schema::Catalog;
 use crate::sql::ast::NamedDeclaration;
 use crate::store::{PendingState, Read as _, View};
-use crate::system::locked;
+use crate::system::{Ordered, locked, ordered};
 use crate::types::event::{CommitCause, EventId};
 use crate::types::{Error, Principal, Result, SinkError, SinkEvent, TxId};
 use std::collections::BTreeMap;
@@ -20,7 +18,156 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 mod tests;
 
-type Handler = dyn Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync;
+pub(crate) struct CallOut {
+    number: u64,
+    purges: usize,
+}
+pub(crate) enum SinkAnswer {
+    Success,
+    Skip(String),
+    Failure(SinkError),
+    Panicked(String),
+}
+enum Call<A> {
+    Unanswered,
+    Answered(CallOut, A),
+    Taken,
+    // Drop runs before the panic reaches the caller. Only the same thread can
+    // supply the panic text when it catches the unwind at the end of the call.
+    Panicking(CallOut, std::thread::ThreadId),
+}
+pub(crate) struct Calls<A> {
+    next: AtomicU64,
+    of: Ordered<BTreeMap<String, (u64, Call<A>)>, 5>,
+    signal: Arc<crate::system::Signal>,
+}
+impl<A> Calls<A> {
+    pub(crate) fn new(signal: Arc<crate::system::Signal>) -> Self {
+        Self {
+            next: AtomicU64::new(1),
+            of: Ordered::default(),
+            signal,
+        }
+    }
+
+    pub(crate) fn hand_out(&self, job: &str) -> CallOut {
+        let number = self.next.fetch_add(1, Relaxed);
+        ordered(&self.of).insert(job.into(), (number, Call::Unanswered));
+        let purges = self.signal.purges.load(Relaxed);
+        CallOut { number, purges }
+    }
+    pub(crate) fn purged(&self, call: &CallOut) -> bool {
+        self.signal.purges.load(Relaxed) != call.purges
+    }
+    pub(crate) fn unanswered(&self, job: &str) -> bool {
+        matches!(
+            ordered(&self.of).get(job),
+            Some((_, Call::Unanswered | Call::Panicking(..)))
+        )
+    }
+    pub(crate) fn put_answer(&self, job: &str, call: CallOut, answer: A) {
+        if let Some((out, state)) = ordered(&self.of).get_mut(job)
+            && *out == call.number
+            && matches!(state, Call::Taken | Call::Unanswered)
+        {
+            *state = Call::Answered(call, answer);
+            self.signal.changed();
+        }
+    }
+    pub(crate) fn take_answer(&self, job: &str) -> Option<(CallOut, A)> {
+        let mut of = ordered(&self.of);
+        let (_, state) = of.get_mut(job)?;
+        if !matches!(state, Call::Answered(..)) {
+            return None;
+        }
+        match std::mem::replace(state, Call::Taken) {
+            Call::Answered(call, answer) => Some((call, answer)),
+            _ => None,
+        }
+    }
+    pub(crate) fn is_out(&self, job: &str, call: &CallOut) -> bool {
+        ordered(&self.of)
+            .get(job)
+            .is_some_and(|(out, _)| *out == call.number)
+    }
+    pub(crate) fn make_void(&self, job: &str) {
+        ordered(&self.of).remove(job);
+        self.signal.changed();
+    }
+}
+impl Calls<SinkAnswer> {
+    /// Answers for code that let go of its response as it panicked, or after it caught a panic.
+    pub(crate) fn end_call(&self, job: &str, panic: Option<String>) {
+        let mut calls = ordered(&self.of);
+        if let Some((_, state)) = calls.get_mut(job)
+            && matches!(state, Call::Panicking(_, thread) if *thread == std::thread::current().id())
+            && let Call::Panicking(call, _) = std::mem::replace(state, Call::Taken)
+        {
+            let dropped = || SinkError::OutcomeUncertain("the response was dropped".into());
+            let answer = panic.map(SinkAnswer::Panicked);
+            *state = Call::Answered(
+                call,
+                answer.unwrap_or_else(|| SinkAnswer::Failure(dropped())),
+            );
+            self.signal.changed();
+        }
+    }
+}
+/// Answers one delivery. Dropping it leaves the outcome uncertain.
+pub struct SinkResponse {
+    sink: String,
+    thread: std::thread::ThreadId,
+    call: Option<CallOut>,
+    calls: std::sync::Weak<Calls<SinkAnswer>>,
+}
+impl SinkResponse {
+    pub(crate) fn new(sink: String, call: CallOut, calls: &Arc<Calls<SinkAnswer>>) -> Self {
+        Self {
+            sink,
+            thread: std::thread::current().id(),
+            call: Some(call),
+            calls: Arc::downgrade(calls),
+        }
+    }
+    /// The work finished successfully.
+    pub fn success(mut self) {
+        self.say(SinkAnswer::Success)
+    }
+    /// Pass over this event and record the reason.
+    pub fn skip(mut self, reason: impl Into<String>) {
+        self.say(SinkAnswer::Skip(reason.into()))
+    }
+    /// Retry the same event after the poll interval.
+    pub fn failure(mut self, error: SinkError) {
+        self.say(SinkAnswer::Failure(error))
+    }
+    fn say(&mut self, answer: SinkAnswer) {
+        if let (Some(call), Some(calls)) = (self.call.take(), self.calls.upgrade()) {
+            calls.put_answer(&self.sink, call, answer)
+        }
+    }
+}
+impl Drop for SinkResponse {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && self.thread == std::thread::current().id()
+            && let Some(calls) = self.calls.upgrade()
+            && let Some(call) = self.call.take()
+        {
+            if let Some((out, state)) = ordered(&calls.of).get_mut(&self.sink)
+                && *out == call.number
+            {
+                *state = Call::Panicking(call, self.thread);
+            }
+            return;
+        }
+        self.say(SinkAnswer::Failure(SinkError::OutcomeUncertain(
+            "the response was dropped".into(),
+        )))
+    }
+}
+
+type Handler = dyn Fn(Reader, SinkEvent, SinkResponse) + Send + Sync;
 
 pub(crate) enum SinkMovement {
     Seek,
@@ -29,29 +176,25 @@ pub(crate) enum SinkMovement {
 
 /// A sink's code, the reader it connected with, and the generation of its connection.
 pub(crate) struct ConnectedSink {
-    pub(crate) code: Box<Handler>,
+    code: Box<Handler>,
     pub(crate) reader: Reader,
     pub(crate) generation: u64,
     _held: Lease,
 }
 
 impl ConnectedSink {
-    /// Whether this is the connection of `generation`. Callers only borrow the connection to
-    /// compare it and never keep their own reference to it. So a caller that holds the writer's
-    /// turn can never end up with the last reference to the sink's code, whose drop would run
-    /// the code's destructor while the turn is held.
-    pub(crate) fn is(&self, generation: u64) -> bool {
-        self.generation == generation
+    pub(crate) fn call(&self, event: SinkEvent, response: SinkResponse) {
+        (self.code)(self.reader.clone(), event, response)
     }
 }
 
-/// A sink's counters in this open and, in memory, how far its scan of the log went, so an idle
-/// pass reads no event twice. A seek resets the scan.
+/// The sink's counters and the last event examined, so retries do not count it twice.
 pub(crate) struct SinkCounters {
     pub(crate) metrics: SinkMetrics,
     /// Deliveries settled in this open with at least one uncertain call, and a committed
     /// watermark at which they had all settled.
     pub(crate) settled_uncertain: Option<(TxId, u64)>,
+    pub(crate) retrying_uncertain: bool,
     pub(crate) scan: Option<EventId>,
     _held: Lease,
 }
@@ -60,95 +203,11 @@ pub(crate) struct SinkCounters {
 pub(crate) struct Deliveries {
     /// Shared with the refusal counts so live readers can report drops.
     pub(crate) access_denials_dropped: Arc<AtomicU64>,
-    pub(crate) callbacks: Mutex<BTreeMap<String, Arc<ConnectedSink>>>,
-    /// Held by a delivery pass, a `PURGE` and a seek, so that one runs at a time.
-    pub(crate) active: Mutex<()>,
-    active_thread: Mutex<ActiveCall>,
-    counters: Mutex<BTreeMap<String, SinkCounters>>,
+    pub(crate) callbacks: Ordered<BTreeMap<String, Arc<ConnectedSink>>, 2>,
+    causes: Mutex<Vec<(std::thread::ThreadId, CommitCause)>>,
+    counters: Ordered<BTreeMap<String, SinkCounters>, 4>,
     /// The generation the next connection is given.
     next: AtomicU64,
-    /// Goes up by one each time a delivery pass begins, or a sink is moved by a seek or
-    /// dropped. A pass remembers which deliveries it tried and left owed. If this count has
-    /// changed since the pass began, that list may be out of date and is ignored.
-    passes_and_seeks: AtomicU64,
-    /// Where the last pass that made all its calls left its sinks, for the next pass to go on
-    /// from.
-    resume: Mutex<Option<Resume>>,
-}
-
-/// The thread that is running a sink callback, or dropping a sink's code. Only a running
-/// callback has a cause, and only a running callback has a sink's name. The caller's string
-/// holding that name is moved here rather than copied, so no new memory is allocated for it,
-/// and it is moved back to the caller when the call ends, even when the call panics. Dropping
-/// a sink's code passes an empty string.
-#[derive(Default)]
-struct ActiveCall {
-    thread: Option<std::thread::ThreadId>,
-    sink: String,
-    cause: Option<CommitCause>,
-}
-
-struct Restore<'a>(&'a Mutex<ActiveCall>, ActiveCall, &'a mut String);
-
-impl Drop for Restore<'_> {
-    fn drop(&mut self) {
-        std::mem::swap(&mut *locked(self.0), &mut self.1);
-        *self.2 = std::mem::take(&mut self.1.sink);
-    }
-}
-
-/// Where the last delivery pass that made all its calls left each of its sinks, and which sink
-/// made its last call, so that the next pass goes on from there: every sink's deliveries get
-/// their turn however many calls the ones before them use.
-pub(crate) struct Resume {
-    /// Every sink of the pass, in the order the pass took them.
-    stops: Vec<Stop>,
-    /// The sink of `stops` that made the pass's last call.
-    caller: usize,
-    /// Charges `stops`, moved from the pass that made them.
-    held: Lease,
-}
-
-/// Where a pass that made all its calls left one sink.
-pub(crate) struct Stop {
-    pub(crate) sink: String,
-    /// For a callback sink left partway through its pending deliveries, the one it called or
-    /// looked at last there: the next pass takes the ones after it first.
-    pub(crate) after: Option<(EventId, String)>,
-    /// The deliveries it took from the log since it last went back for its older pending ones.
-    pub(crate) from_log: usize,
-}
-
-impl Resume {
-    /// Where a pass left `stops`, with `caller` the one that made its last call, and the lease
-    /// that charges them.
-    pub(crate) fn new(stops: Vec<Stop>, caller: usize, held: Lease) -> Self {
-        Self {
-            stops,
-            caller,
-            held,
-        }
-    }
-
-    /// Every sink of the pass, in its order.
-    pub(crate) fn stops(&self) -> &[Stop] {
-        &self.stops
-    }
-
-    /// The sink that made the pass's last call: the next pass begins at the sink after it.
-    pub(crate) fn caller(&self) -> Option<&str> {
-        self.stops.get(self.caller).map(|stop| stop.sink.as_str())
-    }
-
-    /// Forgets where the pass left `sink`, which a seek moved or a drop removed.
-    fn reset(&mut self, sink: &str) {
-        for stop in self.stops.iter_mut().filter(|stop| stop.sink == sink) {
-            if let Some((_, route)) = stop.after.take() {
-                self.held.shrink(route.len() as u64);
-            }
-            stop.from_log = 0;
-        }
-    }
 }
 
 impl Deliveries {
@@ -159,16 +218,20 @@ impl Deliveries {
     /// refuses the code, and one published after it finds the code and disconnects it.
     pub(crate) fn register<F>(
         &self,
-        (newest, quota): (&dyn Fn() -> Result<Arc<Catalog>>, &Quota),
+        (newest, quota, calls): (
+            &dyn Fn() -> Result<Arc<Catalog>>,
+            &Quota,
+            &Calls<SinkAnswer>,
+        ),
         name: &str,
         reader: &Reader,
         principal: Option<Principal>,
         deliver: F,
-    ) -> Result<u64>
+    ) -> Result<(u64, Option<Arc<ConnectedSink>>)>
     where
-        F: Fn(&SinkEvent) -> std::result::Result<(), SinkError> + Send + Sync + 'static,
+        F: Fn(Reader, SinkEvent, SinkResponse) + Send + Sync + 'static,
     {
-        let mut callbacks = locked(&self.callbacks);
+        let mut callbacks = ordered(&self.callbacks);
         let catalog = newest()?;
         let sink = catalog.require_sink(name)?;
         if sink.sink_type.function().is_some() {
@@ -200,20 +263,33 @@ impl Deliveries {
             _held: held,
         });
         let replaced = callbacks.insert(name.into(), entry);
+        // Keep a completed delivery. New code may retry a failed one at once.
+        let mut out = ordered(&calls.of);
+        if matches!(
+            out.get(name),
+            Some((
+                _,
+                Call::Unanswered
+                    | Call::Panicking(..)
+                    | Call::Answered(_, SinkAnswer::Failure(_) | SinkAnswer::Panicked(_))
+            ))
+        ) {
+            out.remove(name);
+        }
+        drop(out);
         // Code replaced is let go with no lock held, since what it holds may run code that
         // needs one.
         drop(callbacks);
-        drop(replaced);
-        Ok(generation)
+        Ok((generation, replaced))
     }
 
     /// Disconnects the sink's code if it is still the connection of `generation`; what it is
     /// owed stays in the store. The code is let go with no lock held.
     pub(crate) fn disconnect(&self, name: &str, generation: u64) {
-        let mut callbacks = locked(&self.callbacks);
+        let mut callbacks = ordered(&self.callbacks);
         let current = callbacks
             .get(name)
-            .is_some_and(|entry| entry.is(generation));
+            .is_some_and(|entry| entry.generation == generation);
         let removed = current.then(|| callbacks.remove(name));
         drop(callbacks);
         drop(removed);
@@ -222,64 +298,35 @@ impl Deliveries {
     /// Forgets a dropped sink after publication and under the writer's turn. Registration
     /// reads the published catalog under the callback lock, so a registration for this name
     /// still belongs to the dropped sink across policy replacements. Redeclaration needs
-    /// the writer's turn. A pass or readiness check that began before sees the sinks moved.
+    /// the writer's turn.
     /// Returns the removed code for the caller to let go once it holds no lock.
     pub(crate) fn forget(&self, name: &str) -> Option<Arc<ConnectedSink>> {
-        let removed = locked(&self.callbacks).remove(name);
-        locked(&self.counters).remove(name);
-        self.forget_stop(name);
+        let removed = ordered(&self.callbacks).remove(name);
+        ordered(&self.counters).remove(name);
         removed
     }
 
-    /// A seek moved the sink: the next pass scans it from its new position, and every pass
-    /// running sees the sinks moved. A sink with no counters has no scan to reset.
+    /// Start counting from a sink's new position. A seek also resets the number examined.
     pub(crate) fn sink_moved(&self, sink: &str, movement: SinkMovement) {
-        if let Some(counters) = locked(&self.counters).get_mut(sink) {
+        if let Some(counters) = ordered(&self.counters).get_mut(sink) {
             counters.scan = None;
             if matches!(movement, SinkMovement::Seek) {
                 counters.metrics.entries_examined = 0;
             }
         }
-        self.forget_stop(sink);
-    }
-
-    /// A seek or drop invalidates the saved stop and the running pass's list of attempts.
-    fn forget_stop(&self, sink: &str) {
-        if let Some(resume) = locked(&self.resume).as_mut() {
-            resume.reset(sink);
-        }
-        self.bump_passes_and_seeks();
-    }
-
-    /// The count of passes begun and sinks moved so far.
-    pub(crate) fn passes_and_seeks(&self) -> u64 {
-        self.passes_and_seeks.load(Relaxed)
-    }
-
-    /// Adds one to the count of passes and seeks, and answers the new count.
-    pub(crate) fn bump_passes_and_seeks(&self) -> u64 {
-        self.passes_and_seeks.fetch_add(1, Relaxed) + 1
-    }
-
-    /// Takes where the last pass that made all its calls left its sinks.
-    pub(crate) fn take_resume(&self) -> Option<Resume> {
-        locked(&self.resume).take()
-    }
-
-    /// Keeps where a pass left its sinks, `None` for one that did not make all its calls.
-    pub(crate) fn keep_resume(&self, resume: Option<Resume>) {
-        *locked(&self.resume) = resume;
     }
 
     pub(crate) fn connected(&self, sink: &crate::types::SinkDecl) -> bool {
-        sink.sink_type.function().is_none() && locked(&self.callbacks).contains_key(&sink.name)
+        sink.sink_type.function().is_none() && ordered(&self.callbacks).contains_key(&sink.name)
     }
 
     /// Whether the sink's code is the connection of `generation`. Keeps no reference to the
-    /// code: the registry's entry is only borrowed for the comparison in [`ConnectedSink::is`].
+    /// code: the registry's entry is only borrowed.
     pub(crate) fn connected_as(&self, name: &str, generation: u64) -> bool {
-        let callbacks = locked(&self.callbacks);
-        callbacks.get(name).is_some_and(|e| e.is(generation))
+        let callbacks = ordered(&self.callbacks);
+        callbacks
+            .get(name)
+            .is_some_and(|e| e.generation == generation)
     }
 
     /// Runs `change` on the sink's counters, making empty ones the first time and counting their
@@ -290,7 +337,7 @@ impl Deliveries {
         sink: &str,
         change: impl FnOnce(&mut SinkCounters) -> T,
     ) -> Result<T> {
-        let mut counters = locked(&self.counters);
+        let mut counters = ordered(&self.counters);
         let sink_counters = if let Some(kept) = counters.get_mut(sink) {
             kept
         } else {
@@ -298,6 +345,7 @@ impl Deliveries {
             counters.entry(sink.into()).or_insert(SinkCounters {
                 metrics: SinkMetrics::default(),
                 settled_uncertain: None,
+                retrying_uncertain: false,
                 scan: None,
                 _held: held,
             })
@@ -307,16 +355,9 @@ impl Deliveries {
 
     /// Changes the sink's counters when this open has them. Makes none and allocates nothing.
     pub(crate) fn update_counters(&self, sink: &str, change: impl FnOnce(&mut SinkCounters)) {
-        if let Some(counters) = locked(&self.counters).get_mut(sink) {
+        if let Some(counters) = ordered(&self.counters).get_mut(sink) {
             change(counters);
         }
-    }
-
-    /// Where the sink's scan stood at the end of the last pass that kept it. Makes no counters.
-    pub(crate) fn kept_scan(&self, sink: &str) -> Option<EventId> {
-        locked(&self.counters)
-            .get(sink)
-            .and_then(|counters| counters.scan)
     }
 
     /// The sink's metrics: this open's counters, and what the store says it is owed.
@@ -337,7 +378,7 @@ impl Deliveries {
     ) -> Result<SinkMetrics> {
         let mut metrics = SinkMetrics::default();
         let mut settled_uncertain = 0;
-        if live && let Some(kept) = locked(&self.counters).get(sink) {
+        if live && let Some(kept) = ordered(&self.counters).get(sink) {
             metrics = kept.metrics.clone();
             if let Some((at, count)) = kept.settled_uncertain
                 && at <= view.commit()
@@ -352,11 +393,14 @@ impl Deliveries {
         metrics.missed_before = position.and_then(|position| position.missed_before);
         metrics.blocked_on_event = None;
         let mut pending_uncertain = 0;
-        view.pending_deliveries(sink, None, &mut |id, delivery| {
+        view.pending_deliveries(sink, &mut |id, delivery| {
             if delivery.failed() && metrics.blocked_on_event.is_none() {
                 metrics.blocked_on_event = Some(id.event);
             }
-            pending_uncertain += u64::from(delivery.state != PendingState::Idle);
+            pending_uncertain += u64::from(matches!(
+                delivery.state,
+                PendingState::InFlight | PendingState::Uncertain
+            ));
             Ok(true)
         })?;
         // Settled and pending deliveries are disjoint. The live count can be higher if
@@ -368,7 +412,7 @@ impl Deliveries {
     }
 
     /// Lists the catalog's sources and destinations. A live writer opened
-    /// without code pauses only TX schedules. Offline counts come from storage.
+    /// without code pauses only callback schedules. Offline counts come from storage.
     pub(crate) fn status(
         &self,
         view: &View,
@@ -419,7 +463,7 @@ impl Deliveries {
                 }),
                 NamedDeclaration::Schedule(d) => status.schedules.push(ScheduleStatus {
                     name: d.name.clone(),
-                    state: mode.schedule_state(&d.kind),
+                    state: mode.schedule_state(&d.kind, catalog.schedules[&d.name].suspended),
                 }),
                 _ => {}
             }
@@ -427,46 +471,26 @@ impl Deliveries {
         Ok(crate::Owned::charged(status, held))
     }
 
-    /// Whether this thread is inside one of this store's host sink callbacks.
     pub(crate) fn in_sink_call(&self) -> bool {
-        locked(&self.active_thread).thread == Some(std::thread::current().id())
+        self.cause_here().is_some()
     }
 
-    /// The cause of a commit on this thread while it handles an event.
     pub(crate) fn cause_here(&self) -> Option<CommitCause> {
-        let call = locked(&self.active_thread);
-        call.cause
-            .filter(|_| call.thread == Some(std::thread::current().id()))
+        let me = std::thread::current().id();
+        locked(&self.causes)
+            .iter()
+            .find_map(|&(id, cause)| (id == me).then_some(cause))
     }
 
-    /// Copies the name only for a refused write with a cause on this thread.
-    pub(crate) fn active_sink(&self) -> String {
-        locked(&self.active_thread).sink.clone()
-    }
-
-    /// Runs a host sink with [`Deliveries::in_sink_call`] true for this store and catches its
-    /// panic, restoring the earlier thread and cause however the sink ends.
-    pub(crate) fn during_sink_call<T>(
+    pub(crate) fn during_sink_call(
         &self,
-        name: &mut String,
-        cause: Option<CommitCause>,
-        run: impl FnOnce() -> T,
-    ) -> std::thread::Result<T> {
-        let mut call = ActiveCall {
-            thread: Some(std::thread::current().id()),
-            sink: std::mem::take(name),
-            cause,
-        };
-        std::mem::swap(&mut *locked(&self.active_thread), &mut call);
-        let _restore = Restore(&self.active_thread, call, name);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-    }
-
-    /// Lets go of `held`, which may be the last hold on a sink's callback, as a sink call is
-    /// made: what the callback captured is dropped with this thread inside a sink call, so a
-    /// destructor that runs a statement needing the delivery lock the caller holds is refused
-    /// `CallbackReentry` instead of waiting on its own thread. A destructor's panic is caught.
-    pub(crate) fn release<T>(&self, held: T) {
-        let _ = self.during_sink_call(&mut String::new(), None, move || drop(held));
+        cause: CommitCause,
+        run: impl FnOnce(),
+    ) -> std::thread::Result<()> {
+        let me = std::thread::current().id();
+        locked(&self.causes).push((me, cause));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        locked(&self.causes).retain(|&(id, _)| id != me);
+        result
     }
 }

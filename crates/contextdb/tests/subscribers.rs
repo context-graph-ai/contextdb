@@ -329,7 +329,7 @@ fn a_ddl_veto_only_hears_declarations_the_transaction_can_run() {
         "CREATE SINK spare",
         "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE TRIGGER check_write ON t WHEN INSERT",
-        "CREATE SCHEDULE timer EVERY '10 seconds' TX (tick)",
+        "CREATE SCHEDULE timer EVERY '10 seconds' EXECUTE CALLBACK tick",
     ]);
     let tx = db.transaction().unwrap();
     let allowed = "CREATE TABLE blocked (id INT PRIMARY KEY)";
@@ -340,7 +340,7 @@ fn a_ddl_veto_only_hears_declarations_the_transaction_can_run() {
     run(&db, "INSERT INTO t VALUES (2)");
     assert_eq!(calls.load(SeqCst), 2);
     now.store(110, SeqCst);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(calls.load(SeqCst), 3);
     assert_eq!(*veto.0.lock().unwrap(), [allowed]);
 }

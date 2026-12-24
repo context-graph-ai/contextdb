@@ -93,9 +93,9 @@ fn a_saved_only_purge_sends_one_key_to_the_context_of_its_newest_matching_event(
         );
         let heard = heard.clone();
         let _connected = in_contexts(&db, &[ctx])
-            .connect_sink(sink, None, move |event| {
+            .connect_sink(sink, None, move |_, event, answer| {
                 heard.lock().unwrap().push((ctx, event.payload.clone()));
-                Ok(())
+                answer.success()
             })
             .unwrap();
     }
@@ -122,8 +122,8 @@ fn a_saved_only_purge_sends_one_key_to_the_context_of_its_newest_matching_event(
     assert_eq!(body["omitted_columns"], json!(["secret"]));
     assert!(body["row"].get("secret").is_none());
 
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let heard = heard.lock().unwrap();
     let [(2, SinkPayload::Purge { table, key, .. })] = heard.as_slice() else {
         panic!("the newest matching context receives one purge notice: {heard:?}");
@@ -215,8 +215,9 @@ fn refused_standalone_declarations_leave_expired_events_saved() {
     );
     assert!(rows(&db, "SHOW FUNCTIONS").is_empty());
 
-    // A valid write at the same clock value retires all the events that the refusals left.
+    // The retention job retires the old events and leaves the new declaration.
     run(&db, "CREATE INDEX ledger_note ON ledger (note)");
+    db.finish_background_work().unwrap();
     assert_eq!(rows(&db, SAVED).len(), 2);
 }
 
@@ -235,6 +236,7 @@ fn a_row_transaction_overtaken_by_ddl_leaves_expired_events_saved() {
     assert_eq!(rows(&db, SAVED), before);
     assert_eq!(ids(&db, "SELECT id FROM ledger ORDER BY id"), [1]);
     run(&db, "INSERT INTO ledger VALUES (3, 'fresh')");
+    db.finish_background_work().unwrap();
     assert_eq!(rows(&db, SAVED).len(), 1);
 }
 
@@ -459,7 +461,7 @@ fn a_saved_only_purge_erases_a_visible_copy_whose_filter_column_was_renamed() {
     // Retention can remove the ALTERs while a sink keeps the older copies. A
     // missing filter name is then undecidable, but visibility still applies.
     now.fetch_add(2 * 24 * 60 * 60, SeqCst);
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert!(rows(&db, "SHOW EVENTS WHERE type = 'schema.alter'").is_empty());
     assert_eq!(kept_ids(), [2, 4, 3]);
     assert_eq!(

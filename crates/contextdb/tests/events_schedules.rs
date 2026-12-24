@@ -9,11 +9,11 @@ use workev::open_with;
 fn a_schedule_runs_its_callback_on_any_handle() {
     for (kind, (policy, within, missed)) in [
         ("", "", 1),
-        ("skip-and-audit", "", 1),
+        ("skip", "", 1),
         ("catch-up", "", 0),
         ("catch-up", " WITHIN 120 SECONDS", 3),
         ("catch-up", " WITHIN 10 SECONDS", 1),
-        ("fail-loud", "", 0),
+        ("fail-and-audit", "", 0),
         ("refused", "", 1),
         ("drop-other", "", 1),
         ("row-tx", "", 1),
@@ -44,7 +44,8 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             "" | "refused" | "drop-other" | "row-tx" | "purge" => String::new(),
             _ => format!(" MISSED_TICK_POLICY '{policy}'{within}"),
         };
-        let ddl = format!("CREATE SCHEDULE timer EVERY '10 seconds' TX (advance){suffix}");
+        let ddl =
+            format!("CREATE SCHEDULE timer EVERY '10 seconds' EXECUTE CALLBACK advance{suffix}");
         let db = open_with(&folder, options()).unwrap();
         run(&db, "CREATE TABLE ticks (id INT PRIMARY KEY, calls INT)");
         run(&db, "INSERT INTO ticks VALUES (1, 0)");
@@ -67,7 +68,7 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         let listed = &status["schedules"][0];
         assert_eq!(listed["name"], "timer");
         assert_eq!(listed["state"], "running");
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(
             int(&db, "SELECT calls FROM ticks"),
             0,
@@ -82,7 +83,7 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             run(&db, "INSERT INTO unrelated VALUES (1)");
             run(&db, "PURGE FROM unrelated");
         }
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(int(&db, "SELECT calls FROM ticks"), 0);
         let pending = (policy == "row-tx").then(|| {
             let tx = db.transaction().unwrap();
@@ -90,8 +91,12 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             tx
         });
         now.store(110, SeqCst);
-        let first = db.run_maintenance_cycle();
-        assert_eq!(first.is_err(), policy == "refused", "{policy}: {first:?}");
+        let first = db.finish_background_work().unwrap();
+        assert_eq!(
+            first.failure.is_some(),
+            policy == "refused",
+            "{policy}: {first:?}"
+        );
         if let Some(tx) = pending {
             tx.commit()
                 .expect("due tick must preserve row transactions");
@@ -102,20 +107,25 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         close(db);
         let db = open_with(&folder, options()).unwrap();
         refusing.store(false, SeqCst);
-        db.run_maintenance_cycle().unwrap();
-        // No repeat at 110 after reopen: the due time advanced durably.
+        db.finish_background_work().unwrap();
+        // Only the refused run is still due at 110.
+        let prior = 1;
         assert_eq!(int(&db, "SELECT calls FROM ticks"), prior);
         close(db);
         now.store(145, SeqCst); // Closed across the ticks at 120, 130 and 140.
         let db = open_with(&folder, options()).unwrap();
         let events = connect(&db, "audit").events;
         let delivered = || events.lock().unwrap().len() as i64;
-        let result = db.run_maintenance_cycle();
-        assert_eq!(result.is_err(), policy == "fail-loud", "{policy}");
+        db.finish_background_work().unwrap();
+        assert_eq!(
+            rows(&db, "SHOW EVENTS WHERE type = 'schedule.missed'").len(),
+            usize::from(policy == "fail-and-audit"),
+            "{policy}"
+        );
         let calls = int(&db, "SELECT calls FROM ticks");
         assert_eq!(calls, prior + missed, "{policy}");
-        assert_eq!(delivered(), prior);
-        db.run_maintenance_cycle().unwrap();
+        assert_eq!(delivered(), prior + missed);
+        db.finish_background_work().unwrap();
         assert_eq!(delivered(), prior + missed);
         assert!(
             events
@@ -127,10 +137,10 @@ fn a_schedule_runs_its_callback_on_any_handle() {
         );
         close(db);
         let db = open_with(&folder, options()).unwrap();
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(int(&db, "SELECT calls FROM ticks"), prior + missed);
         now.store(150, SeqCst);
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(int(&db, "SELECT calls FROM ticks"), prior + missed + 1);
         now.store(160, SeqCst);
         close(db);
@@ -153,11 +163,11 @@ fn a_schedule_runs_its_callback_on_any_handle() {
             let db = open_with(&folder, bare()).unwrap();
             let status = serde_json::to_value(&*db.event_bus_status().unwrap()).unwrap();
             assert_eq!(status["schedules"][0]["state"], "waiting_for_code");
-            db.run_maintenance_cycle().unwrap();
+            db.finish_background_work().unwrap();
             assert_eq!(int(&db, "SELECT calls FROM ticks"), calls, "paused");
             close(db);
             let db = open_with(&folder, options()).unwrap();
-            db.run_maintenance_cycle().unwrap();
+            db.finish_background_work().unwrap();
             assert_eq!(
                 int(&db, "SELECT calls FROM ticks"),
                 calls + 1,
@@ -175,8 +185,9 @@ fn a_schedule_runs_its_callback_on_any_handle() {
 }
 
 #[test]
-fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {
-    let mut options = clock_options(Observer::new(Arc::new(AtomicU64::new(0)), 1000, false));
+fn a_write_goes_through_during_a_schedules_callback() {
+    let now = Arc::new(AtomicU64::new(100));
+    let mut options = clock_options(Arc::new(At(now.clone())));
     options.callback_wait = Some(std::time::Duration::from_millis(10));
     // The schedule's code writes through a handle made after the open, taken back at the end.
     let writer: Arc<Mutex<Option<contextdb::ScopedDatabase>>> = Default::default();
@@ -188,14 +199,16 @@ fn a_write_behind_a_schedules_callback_is_refused_naming_the_schedule() {
     });
     let db = open_with(&folder("schedule-wait"), options).unwrap();
     run(&db, "CREATE TABLE ticks (id INT PRIMARY KEY)");
-    run(&db, "CREATE SCHEDULE timer EVERY '1 seconds' TX (advance)");
-    *writer.lock().unwrap() = Some(db.scoped_with_constraints(None, None, None));
-    let error = db.run_maintenance_cycle().unwrap_err();
-    writer.lock().unwrap().take();
-    assert!(
-        matches!(&error, Error::CallbackReentry { operation } if operation.contains("timer")),
-        "a write behind a schedule's callback is refused as reentry, not after a wait, naming the schedule: {error:?}"
+    run(
+        &db,
+        "CREATE SCHEDULE timer EVERY '1 seconds' EXECUTE CALLBACK advance",
     );
+    *writer.lock().unwrap() = Some(db.scoped_with_constraints(None, None, None));
+    now.store(101, SeqCst);
+    let result = db.finish_background_work().unwrap();
+    writer.lock().unwrap().take();
+    assert_eq!(result.failure, None);
+    assert_eq!(int(&db, "SELECT id FROM ticks"), 1);
 }
 
 #[test]
@@ -227,17 +240,17 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
             .map(|row| row[3..].to_vec())
             .collect::<Vec<_>>()
     };
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert!(ticks(&db).is_empty(), "not due yet");
     // Three intervals pass: one tick, and the next due time is after now.
     now.store(1_185, SeqCst);
-    let saving = db.run_maintenance_cycle().unwrap();
+    let saving = db.finish_background_work().unwrap();
     assert_eq!(
         saving.work_remaining,
-        Some(true),
-        "the tick is owed to the counter"
+        Some(false),
+        "the counter has consumed the tick"
     );
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(
         int(&db, "SELECT n FROM beats"),
         1,
@@ -261,19 +274,32 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     let text = |t: &str| contextdb::Value::Text(t.into());
     assert_eq!(
         rows(&db, "SHOW SCHEDULES"),
-        [[text("beat"), text("running")]]
+        [[
+            text("beat"),
+            text("running"),
+            contextdb::Value::Int64(1_240_000),
+            contextdb::Value::Null,
+            contextdb::Value::Int64(0),
+            contextdb::Value::Null
+        ]]
     );
     let hidden = refusal(&narrowed, "SHOW SCHEDULES");
     assert!(matches!(hidden, Error::AdminRequired { .. }), "{hidden:?}");
     let hidden = connect(&narrowed, "pulse");
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert!(
         hidden.events.lock().unwrap().is_empty(),
         "a narrowed reader is not handed a tick"
     );
     drop(hidden);
     let connected = connect(&db, "pulse");
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
+    assert!(
+        connected.events.lock().unwrap().is_empty(),
+        "the hidden tick was passed over"
+    );
+    db.seek_sink("pulse", None).unwrap();
+    db.finish_background_work().unwrap();
     let heard: Vec<_> = connected
         .events
         .lock()
@@ -287,7 +313,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         format!("beat_to_pulse {due}"),
     ];
     assert_eq!(heard, expected);
-    // A TX schedule is named by no event type, and a used schedule is not dropped.
+    // A callback schedule is named by no event type, and a used schedule is not dropped.
     drop((connected, narrowed));
     close(db);
     let runs = Arc::new(AtomicU64::new(0));
@@ -298,11 +324,14 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         Ok(())
     });
     let db = open_with(&folder, options).unwrap();
-    run(&db, "CREATE SCHEDULE tx_beat EVERY '1 minute' TX (advance)");
+    run(
+        &db,
+        "CREATE SCHEDULE tx_beat EVERY '1 minute' EXECUTE CALLBACK advance",
+    );
     let refused = [
         (
             "CREATE EVENT TYPE tx_due WHEN SCHEDULE tx_beat",
-            "schedule 'tx_beat' runs TX and emits no schedule event",
+            "schedule 'tx_beat' runs a callback and emits no schedule event",
         ),
         (
             "CREATE EVENT TYPE no_due WHEN SCHEDULE nowhere",
@@ -313,8 +342,8 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
             "schedule 'beat' is used by event type 'also_due'; drop or replace the event type first",
         ),
         (
-            "CREATE SCHEDULE beat EVERY '1 minute' TX (advance)",
-            "schedule 'beat' runs TX and emits no schedule event",
+            "CREATE SCHEDULE beat EVERY '1 minute' EXECUTE CALLBACK advance",
+            "schedule 'beat' runs a callback and emits no schedule event",
         ),
         (
             "CREATE ROUTE filtered EVENT beat_due TO pulse WHERE kind IN ('a')",
@@ -347,7 +376,7 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
         "CREATE SCHEDULE quoted_beat EVERY '2 minutes'",
         "CREATE EVENT TYPE quoted_due WHEN SCHEDULE quoted_beat",
         "CREATE ROUTE quoted_to_pulse EVENT quoted_due TO pulse",
-        "CREATE SCHEDULE counted_tx EVERY 30 SECONDS TX (advance)",
+        "CREATE SCHEDULE counted_tx EVERY 30 SECONDS EXECUTE CALLBACK advance",
     ]);
     // Each runs at its own deadline: the counted TX interval calls its code at 30 seconds, and
     // the quoted interval saves its tick at two minutes.
@@ -357,17 +386,17 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     };
     for (after, calls) in [(29, 0), (30, 1)] {
         now.store(declared + after, SeqCst);
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(runs.load(SeqCst), calls, "TX code at {after} seconds");
         assert_eq!(quoted(&db), 0, "no tick at {after} seconds");
     }
     for (after, saved) in [(119, 0), (120, 1)] {
         now.store(declared + after, SeqCst);
-        db.run_maintenance_cycle().unwrap();
+        db.finish_background_work().unwrap();
         assert_eq!(quoted(&db), saved, "ticks at {after} seconds");
     }
     let error = refusal(&db, "CREATE SCHEDULE half_beat EVERY '1500 milliseconds'");
-    let whole = "a schedule with no TX runs in whole seconds: 1500 milliseconds";
+    let whole = "a schedule without a callback runs in whole seconds: 1500 milliseconds";
     assert!(
         matches!(&error, Error::PlanError(detail) if detail == whole),
         "{error:?}"
@@ -398,12 +427,16 @@ fn an_event_schedule_saves_one_tick_each_due_time_and_its_routes_deliver_it() {
     ]);
     let expiry = connect(&db, "expiry");
     now.store(101, SeqCst);
-    assert!(db.run_maintenance_cycle().unwrap().work_remaining == Some(true));
+    assert_eq!(
+        db.finish_background_work().unwrap().work_remaining,
+        Some(false)
+    );
+    assert_eq!(db.maintenance_jobs().unwrap().iter().filter(|j|matches!(&j.state, contextdb::JobState::Waits(w) if w.iter().any(|wait| matches!(wait, contextdb::WaitsFor::RoomInSink {sink} if sink=="bounded")))).count(),2);
     assert_eq!(int(&db, "SELECT COUNT(*) FROM blocked"), 1);
     assert_eq!(int(&db, "SELECT COUNT(*) FROM ready"), 0);
     assert!(ticks(&db).is_empty());
     run(&db, "CREATE OR REPLACE SINK bounded");
-    db.run_maintenance_cycle().unwrap();
+    db.finish_background_work().unwrap();
     assert_eq!(int(&db, "SELECT COUNT(*) FROM blocked"), 0);
     assert_eq!(expiry.events.lock().unwrap()[0].route, "routed_expiry");
     assert_eq!(ticks(&db).len(), 1);

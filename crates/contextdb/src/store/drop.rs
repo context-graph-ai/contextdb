@@ -95,13 +95,12 @@ pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<Owed<'a>> 
     })
 }
 
-/// What one batch of the removal loop did: the records it removed, how many of those were
-/// versions, and whether it moved on a range at all, if only its stored place.
+/// What one batch of the removal loop did: the records it removed, and how many of those were
+/// versions.
 #[derive(Debug, Default)]
 pub(crate) struct Reclaim {
     pub(crate) removed: u64,
     pub(crate) versions: u64,
-    pub(crate) advanced: bool,
 }
 
 /// The six byte tables in the order the record walk takes them: rows, index entries, kept
@@ -318,11 +317,9 @@ pub(super) fn reclaim(
             Some(more) if more == value => {}
             Some(more) => {
                 t[4].insert_discard(key.as_slice(), more.as_slice())?;
-                b.done.advanced = true;
             }
             None => {
                 drop(t[4].remove(key.as_slice())?);
-                b.done.advanced = true;
             }
         }
         at = [&key[..], &[0]].concat();

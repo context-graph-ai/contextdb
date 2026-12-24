@@ -26,10 +26,8 @@ fn folder(test: &str) -> PathBuf {
 }
 
 fn open(folder: &Path) -> Database {
-    let options = DatabaseOpenOptions {
-        maintenance: crate::Maintenance::Caller,
-        ..Default::default()
-    };
+    let mut options = DatabaseOpenOptions::default();
+    options.hold_background_work();
     Database::open_with_options(folder, options).expect("open the store")
 }
 

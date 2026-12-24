@@ -220,7 +220,6 @@ pub(crate) fn expire_keys(
     let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
     let given = Given::admin(&params, catalog, quota, &reader, &kept);
     let rules = Rules::of(table, &given)?;
-    changes.erasing = true;
     let mut seeing = quota.lease(0, "expiry")?;
     let mut visible = Visible::new(table, catalog, &reader, &mut seeing)?;
     rules.delete(None, Some((keys, true)), changes, partitions, &mut visible)

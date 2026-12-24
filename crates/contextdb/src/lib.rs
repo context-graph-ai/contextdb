@@ -23,9 +23,11 @@ pub use database::{
     RequestConnection, RouteStatus, ScheduleStatus, Scoped, ScopedDatabase, SinkConnection,
     SinkMetrics, SinkStatus, SubscriptionMetrics, Transaction, WorkDone,
 };
+maintenance::test_util::counts!();
+pub use events::SinkResponse;
 pub use maintenance::{
-    ContentSize, ExportReport, Maintenance, MaintenanceReport, VectorMaintenanceReport,
-    VerifyReport, WaitingOn,
+    ContentSize, ExportReport, Failure, JobName, JobState, MaintenanceJob, ReportedFailure,
+    VerifyReport, WaitsFor,
 };
 pub use memory::Owned;
 pub use query::QueryResult;

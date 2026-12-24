@@ -69,7 +69,7 @@ fn a_snapshot_searches_the_vectors_of_its_own_moment() {
     let snapshot = pinned(&db);
     support::run(&db, "DELETE FROM docs WHERE id <= 5");
     support::insert_doc(&db, 11, "a", Some(query.clone())).unwrap();
-    support::maintenance(&db);
+    support::index_all(&db);
     let at = |mode| {
         let sql = support::by_mode(None, mode, 10);
         let found = snapshot.execute(&sql, &params! {"q" => query.clone()});

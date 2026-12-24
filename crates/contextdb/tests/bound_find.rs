@@ -38,7 +38,7 @@ fn stored_sightings(name: &str) -> (Sightings, contextdb::Database) {
             tx.commit().expect("commit a thousand sightings");
         }
     }
-    support::maintenance(&db);
+    support::index_all(&db);
     (sightings, db)
 }
 
@@ -231,7 +231,7 @@ fn a_pending_row_beyond_the_bound_does_not_refuse_an_indexed_search() {
     for (id, near) in [(3, 0.9), (53, 0.9), (103, 0.9), (153, 0.9)] {
         support::insert_doc(&db, id, "a", Some(at(near))).expect("a sealed row");
     }
-    support::maintenance(&db);
+    support::index_all(&db);
     support::insert_doc(&db, 203, "a", Some(at(0.2))).expect("a pending row");
     let sql = |order: &str, mode: &str| {
         format!(

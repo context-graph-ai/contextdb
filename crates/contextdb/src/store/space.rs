@@ -26,12 +26,12 @@ pub(super) fn readers_hold(data: &redb::Database) -> Stored<bool> {
     Ok(data.begin_write()?.readers_hold_freed_pages()?)
 }
 
-/// What one compaction step did: pages read, moved and written, and whether the pass ended.
+/// What one compaction step did: pages moved and written, and whether the pass ended.
 pub(crate) struct Compacted {
-    pub(crate) read: u64,
     pub(crate) moved: u64,
     pub(crate) written: u64,
     pub(crate) ended: bool,
+    pub(crate) walked: bool,
 }
 
 /// The compaction retry and the partitions refused for room, as the writer decided them.
@@ -183,11 +183,11 @@ impl Store {
     /// has failed, and the pass keeps its last stored place. Also says whether the step had
     /// chosen a page to move, and the pages a refused step read.
     pub(crate) fn compaction_step(&self, stop: u64, k: u32) -> (Result<Compacted>, bool, u64) {
-        let (data, mut selected, mut read) = (&self.data, false, 0);
+        let (data, mut selected, mut read) = (self.data(), false, 0);
         self.fit();
         let mut step = || -> Stored<_> {
             let mut write = data.begin_write()?;
-            let from = write.compaction_position(false)?.0;
+            let (from, moved) = write.compaction_position(false)?;
             let at = from.as_deref();
             let (step, _) = write.compact_pages_choosing(
                 COMPACTION_PAGES,
@@ -197,14 +197,15 @@ impl Store {
                 &mut selected,
             )?;
             read = step.read;
+            // The moved bit resets when the next walk begins.
+            let walked = (moved || step.moved > 0) && !write.compaction_position(false)?.1;
             write.prepare_compaction_commit()?;
             write.commit()?;
-            let (read, moved, written, ended) = (step.read, step.moved, step.written, step.ended);
             Ok(Compacted {
-                read,
-                moved,
-                written,
-                ended,
+                moved: step.moved,
+                written: step.written,
+                ended: step.ended,
+                walked,
             })
         };
         let step = step().map_err(|e| failure::failed(&self.held.folder, "compaction", e));
@@ -219,14 +220,14 @@ impl Store {
     /// Whether one look finds a live reader holding back freed pages.
     pub(crate) fn readers_hold(&self) -> Result<bool> {
         self.fit();
-        readers_hold(&self.data).map_err(|e| failure::failed(&self.held.folder, "readers_hold", e))
+        readers_hold(self.data()).map_err(|e| failure::failed(&self.held.folder, "readers_hold", e))
     }
 
     /// With no disk limit, a commit of nothing under the turn, so a later transaction takes the
     /// pages the last commit freed; the commit number stays.
     pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<()> {
         self.fit();
-        let release = super::write::release_freed(&self.data);
+        let release = super::write::release_freed(self.data());
         release.map_err(|e| failure::failed(&self.held.folder, "release", e))
     }
 
@@ -239,7 +240,7 @@ impl Store {
         f: impl FnOnce(&redb::WriteTransaction) -> Stored<T>,
     ) -> Result<T> {
         self.fit();
-        let space = || -> Stored<_> { f(&self.data.begin_write()?) };
+        let space = || -> Stored<_> { f(&self.data().begin_write()?) };
         space().map_err(|e| failure::failed(&self.held.folder, "compaction", e))
     }
 }

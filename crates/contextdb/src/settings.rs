@@ -192,7 +192,7 @@ pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
             ),
             "STORAGE_COMPACTION MAX_SWEEPS" => crate::types::not_carried(
                 name,
-                "a page-bounded step runs once per cycle; the shell's maintenance compact [steps] runs more",
+                "a background job compacts in small steps and VACUUM compacts at once",
             ),
             _ => crate::types::not_supported(&format!("{verb} {name}")),
         })

@@ -146,11 +146,17 @@ pub enum EventType {
     AccessDenied,
     /// A schedule emitted a durable tick, even if no route selected it.
     ScheduleDue,
+    /// A sink reached its failure limit.
+    SinkSuspended,
+    /// A schedule reached its failure limit.
+    ScheduleSuspended,
+    /// A schedule made none of its missed runs.
+    ScheduleMissed,
 }
 
 impl EventType {
     /// The event types that `from_code` decodes from the event log.
-    pub(crate) const ALL: [EventType; 11] = [
+    pub(crate) const ALL: [EventType; 14] = [
         Self::Commit,
         Self::SettingSet,
         Self::SchemaCreate,
@@ -162,13 +168,23 @@ impl EventType {
         Self::RowPurge,
         Self::AccessDenied,
         Self::ScheduleDue,
+        Self::SinkSuspended,
+        Self::ScheduleSuspended,
+        Self::ScheduleMissed,
     ];
 
     /// Whether `name` is kept for the engine's own event types, in any letter case: `commit`,
     /// and every name under `setting.`, `schema.`, `row.`, `schedule.` and `access.`.
     pub(crate) fn is_reserved(name: &str) -> bool {
         let name = name.to_ascii_lowercase();
-        let families = ["setting.", "schema.", "row.", "schedule.", "access."];
+        let families = [
+            "setting.",
+            "schema.",
+            "row.",
+            "sink.",
+            "schedule.",
+            "access.",
+        ];
         name == "commit" || families.iter().any(|family| name.starts_with(family))
     }
 
@@ -200,6 +216,9 @@ impl EventType {
             Self::RowDelete => (12, "row.delete"),
             Self::RowPurge => (13, "row.purge"),
             Self::ScheduleDue => (20, "schedule.due"),
+            Self::SinkSuspended => (21, "sink.suspended"),
+            Self::ScheduleSuspended => (22, "schedule.suspended"),
+            Self::ScheduleMissed => (23, "schedule.missed"),
             Self::AccessDenied => (30, "access.denied"),
         }
     }
@@ -613,6 +632,12 @@ pub enum Change<'a> {
         rule: AccessDenialRule,
         count: u64,
     },
+    /// A sink reached its failure limit.
+    SinkSuspended { sink: &'a str, failures: u32 },
+    /// A schedule reached its failure limit.
+    ScheduleSuspended { schedule: &'a str, failures: u32 },
+    /// A schedule made none of its missed runs.
+    ScheduleMissed { schedule: &'a str, missed_runs: u64 },
     /// A due tick saved with the schedule's next due time.
     ScheduleDue {
         /// The name of the schedule that emitted this tick.
@@ -633,6 +658,9 @@ impl Change<'_> {
             Self::RowPurge { .. } => EventType::RowPurge,
             Self::AccessDenied { .. } => EventType::AccessDenied,
             Self::ScheduleDue { .. } => EventType::ScheduleDue,
+            Self::SinkSuspended { .. } => EventType::SinkSuspended,
+            Self::ScheduleSuspended { .. } => EventType::ScheduleSuspended,
+            Self::ScheduleMissed { .. } => EventType::ScheduleMissed,
         }
     }
 }

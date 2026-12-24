@@ -1,0 +1,241 @@
+//! Run schedules or save their ticks, without holding the turn across a callback.
+use super::{
+    jobs::*,
+    user_code::{self, ReportedFailure},
+};
+use crate::{
+    commit::{
+        CommitKind::{Bookkeeping, Job},
+        OpenStore, ScheduleAnswer,
+    },
+    events::CallOut,
+    query::Reader,
+    schema::{Catalog, NextDue},
+    sql::ast::NamedDeclaration,
+    store::Read,
+    system,
+    types::{Error, Kind, MissedTickPolicy, Result, ScheduleDecl, ScheduleKind, event::EventType},
+};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleTick {
+    pub(crate) name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleCallback {
+    pub(crate) name: String,
+}
+
+fn schedule<'a>(catalog: &'a Catalog, name: &str) -> Option<(&'a ScheduleDecl, NextDue)> {
+    let (NamedDeclaration::Schedule(decl), _) =
+        catalog.named_entry(&(Kind::Schedule, name.into()))?
+    else {
+        return None;
+    };
+    Some((decl, catalog.schedules[name]))
+}
+
+fn waiting(
+    mut stage: crate::commit::Stage<'_>,
+    decl: &ScheduleDecl,
+    mut due: NextDue,
+    now: u64,
+) -> Result<JobState> {
+    // A backward clock change cannot put the next run more than one interval away.
+    let latest = now.saturating_add(decl.every_ms);
+    if due.at_ms > latest {
+        due.at_ms = latest;
+        stage.work().save_due(&decl.name, due)?;
+        stage.commit(Bookkeeping)?;
+    }
+    Ok(JobState::Waits(vec![WaitsFor::Time {
+        at_ms: due.at_ms.min(i64::MAX as u64) as i64,
+    }]))
+}
+
+impl EngineJob for ScheduleTick {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        let open = step.store;
+        let mut stage = open.turn_for_job()?.begin()?;
+        let catalog = stage.catalog.clone();
+        let Some((decl, due)) = schedule(&catalog, &self.name) else {
+            return Ok(JobState::Done);
+        };
+        if decl.kind != ScheduleKind::SaveTick {
+            return Ok(JobState::Done);
+        }
+        let now = system::now_millis(&*open.clock).max(0) as u64;
+        if now < due.at_ms {
+            return waiting(stage, decl, due, now);
+        }
+        let next = due.after(decl, (now - due.at_ms) / decl.every_ms + 1)?;
+        stage.work().save_due(&self.name, next)?;
+        stage.commit(Job(EventType::ScheduleDue, &self.name, 0))?;
+        Ok(step.go_on(Saved::Yes, 1))
+    }
+}
+
+impl CallbackJob for ScheduleCallback {
+    type Answer = ScheduleAnswer;
+    fn start_call(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        let open = step.store;
+        let name = &self.name;
+        let turn = open.turn_for_job()?;
+        let (_, catalog) = open.newest()?;
+        let Some((decl, due)) = schedule(&catalog, name) else {
+            return Ok(JobState::Done);
+        };
+        let ScheduleKind::Callback {
+            name: code,
+            missed_tick_policy: policy,
+            catch_up_within_seconds: span,
+        } = &decl.kind
+        else {
+            return Ok(JobState::Done);
+        };
+        if due.suspended {
+            return Ok(JobState::Waits(vec![WaitsFor::Resume]));
+        }
+        if open.triggers.without_code {
+            return Ok(JobState::Waits(vec![WaitsFor::Code]));
+        }
+        let now = system::now_millis(&*open.clock).max(0) as u64;
+        if now < due.at_ms {
+            return waiting(turn.begin()?, decl, due, now);
+        }
+        let ticks = (now - due.at_ms) / decl.every_ms + 1;
+        let first = if *policy == MissedTickPolicy::CatchUp {
+            let cutoff = now.saturating_sub(u64::from(span.unwrap_or(0)) * 1000);
+            cutoff
+                .saturating_sub(due.at_ms)
+                .div_ceil(decl.every_ms)
+                .min(ticks)
+        } else {
+            ticks - 1
+        };
+        let mut next = due.after(decl, (first + 1).min(ticks))?;
+        let missed = *policy == MissedTickPolicy::FailAndAudit && ticks > 1;
+        if missed || first == ticks {
+            let mut stage = turn.begin()?;
+            if missed {
+                next.last_failure = Some("runs missed");
+                step.counts.failure = Some(
+                    Error::ScheduleMissedRuns {
+                        schedule: name.clone(),
+                        missed_runs: ticks,
+                    }
+                    .to_string(),
+                );
+            }
+            stage.work().save_due(name, next)?;
+            stage.commit(if missed {
+                Job(EventType::ScheduleMissed, name, ticks)
+            } else {
+                Bookkeeping
+            })?;
+            return Ok(step.go_on(Saved::Yes, 0));
+        }
+        next.failures_in_a_row = 0;
+        #[allow(clippy::disallowed_methods, reason = "the schedule's call")]
+        let code = open.triggers.schedule_callback(name, code)?;
+        let draft = open.transaction_stage(&Reader::admin(), false)?;
+        let gate = open.gate.clone();
+        let calls = Arc::downgrade(&open.schedule_calls);
+        let job = name.clone();
+        let start = user_code::prepare(self, step, move |call| {
+            if calls.upgrade().is_some_and(|c| c.is_out(&job, &call)) {
+                let answer = draft.schedule(gate, next, &*code);
+                if let Some(calls) = calls.upgrade() {
+                    calls.put_answer(&job, call, answer);
+                }
+            }
+        })?;
+        step.counts.start = Some((start, open.schedule_calls.hand_out(name)));
+        Ok(JobState::Waits(vec![WaitsFor::EndOfCode]))
+    }
+    fn answered(&self, store: &OpenStore) -> Option<(CallOut, Self::Answer)> {
+        store.schedule_calls.take_answer(&self.name)
+    }
+    fn finish_call(
+        &self,
+        call: CallOut,
+        answer: Self::Answer,
+        step: &mut StepContext<'_>,
+    ) -> Result<JobState> {
+        // Only a refused save needs this verdict. A trigger may yet supply a parent.
+        let own = match &answer {
+            ScheduleAnswer::Wrote(draft) => draft.check_rows(None).err().map(|e| e.to_string()),
+            _ => None,
+        };
+        let open = step.store;
+        let name = &self.name;
+        let turn = open.turn_for_job()?;
+        let calls = &open.schedule_calls;
+        if !calls.is_out(name, &call) {
+            return Ok(step.go_on(Saved::Overtaken, 0));
+        }
+        let (mut failure, turn) = match answer {
+            ScheduleAnswer::Failed(Error::AuthoritativeErasure) => {
+                calls.make_void(name);
+                return Ok(step.go_on(Saved::Overtaken, 0));
+            }
+            ScheduleAnswer::Failed(e) => (ReportedFailure::by_refusal(e)?, turn),
+            ScheduleAnswer::Panicked(text) => (ReportedFailure::by_panic(text), turn),
+            ScheduleAnswer::Wrote(draft) => {
+                let later = open.newest()?.0.commit() != draft.changes.commit();
+                match turn.save_schedule(name, *draft) {
+                    Ok(()) => {
+                        calls.make_void(name);
+                        return Ok(step.go_on(Saved::Yes, 1));
+                    }
+                    Err(Error::ConditionalUpdateConflict { .. } | Error::AuthoritativeErasure) => {
+                        return Ok(step.go_on(Saved::Overtaken, 0));
+                    }
+                    Err(
+                        ref e @ (Error::UniqueViolation { .. }
+                        | Error::SchemaInvalid { .. }
+                        | Error::CycleDetected { .. }
+                        | Error::ForeignKeyViolation { .. }),
+                    ) if later && own.as_ref() != Some(&e.to_string()) => {
+                        return Ok(step.go_on(Saved::Overtaken, 0));
+                    }
+                    Err(e) => (ReportedFailure::by_refusal(e)?, open.turn_for_job()?),
+                }
+            }
+        };
+        if !calls.is_out(name, &call) {
+            return Ok(step.go_on(Saved::Overtaken, 0));
+        }
+        if calls.purged(&call) {
+            failure.clear_text();
+        }
+        let mut stage = turn.begin()?;
+        let Some((decl, mut due)) = schedule(&stage.catalog, name) else {
+            return Ok(JobState::Done);
+        };
+        due.suspended = failure.count(&mut due.failures_in_a_row, decl.suspend_after_failures);
+        due.last_failure = Some(failure.word());
+        let now = system::now_millis(&*open.clock).max(0) as u64;
+        let next = due.after(decl, now.saturating_sub(due.at_ms) / decl.every_ms + 1)?;
+        stage.work().save_due(name, due)?;
+        stage.commit(if due.suspended {
+            Job(
+                EventType::ScheduleSuspended,
+                name,
+                due.failures_in_a_row.into(),
+            )
+        } else {
+            Bookkeeping
+        })?;
+        calls.make_void(name);
+        Ok(if due.suspended {
+            step.counts.failure = Some(failure.to_string());
+            JobState::Waits(vec![WaitsFor::Resume])
+        } else {
+            step.counts.retry = i64::try_from(next.at_ms).ok();
+            JobState::Failed(Failure::Reported(failure))
+        })
+    }
+}

@@ -23,6 +23,7 @@ stmt = _{
     | show_setting
     | reset_stmt
     | regenerate_store_id_stmt
+    | vacuum_stmt | resume_sink | resume_schedule
     | skip_event_stmt
     | explain_stmt
     | select_stmt
@@ -435,17 +436,22 @@ create_event_type_stmt = {
     ^"CREATE" ~ ^"EVENT" ~ ^"TYPE" ~ identifier ~ ^"WHEN"
     ~ (schedule_source | (event_trigger | ^"PURGE") ~ ^"ON" ~ identifier) ~ (^"INCLUDE" ~ columns)?
 }
-schedule_source = { ^"SCHEDULE" ~ identifier }
+schedule_source = { ^"SCHEDULE" ~ identifier ~ (suspended | missed)? | ^"SINK" ~ identifier ~ suspended }
+suspended = { ^"SUSPENDED" }
+missed = { ^"MISSED" }
 event_trigger = { ^"INSERT" | ^"UPDATE" | ^"DELETE" }
 // With no kind, the sink calls the host's Rust code.
 create_sink_stmt = {
     ^"CREATE" ~ or_replace? ~ ^"SINK" ~ identifier ~ (^"TYPE" ~ ^"callback" | sink_function)?
-    ~ (max_waiting_bytes | overflow_policy | max_attempts)*
+    ~ (max_waiting_bytes | overflow_policy | suspend_after_failures)*
 }
 max_waiting_bytes = { ^"MAX_WAITING_BYTES" ~ sink_size }
 sink_size = @{ ASCII_DIGIT+ ~ (^"K" | ^"M" | ^"G")? }
 overflow_policy = { ^"OVERFLOW_POLICY" ~ string }
-max_attempts = { ^"MAX_ATTEMPTS" ~ integer }
+suspend_after_failures = { ^"SUSPEND_AFTER_FAILURES" ~ integer }
+vacuum_stmt = { ^"VACUUM" }
+resume_sink = { ^"ALTER" ~ ^"SINK" ~ identifier ~ ^"RESUME" }
+resume_schedule = { ^"ALTER" ~ ^"SCHEDULE" ~ identifier ~ ^"RESUME" }
 skip_event_stmt = { ^"ALTER" ~ ^"SINK" ~ identifier ~ ^"SKIP" ~ ^"EVENT" ~ string ~ (^"ROUTE" ~ identifier)? }
 sink_function = { ^"FUNCTION" ~ identifier }
 create_route_stmt = { ^"CREATE" ~ ^"ROUTE" ~ identifier ~ ^"EVENT" ~ identifier ~ ^"TO" ~ identifier ~ route_where_clause? }
@@ -453,11 +459,10 @@ route_where_clause = { ^"WHERE" ~ identifier ~ ^"IN" ~ labels }
 drop_route_stmt = { ^"DROP" ~ ^"ROUTE" ~ if_exists? ~ identifier }
 drop_sink_stmt = { ^"DROP" ~ ^"SINK" ~ if_exists? ~ identifier }
 drop_event_type_stmt = { ^"DROP" ~ ^"EVENT" ~ ^"TYPE" ~ if_exists? ~ identifier }
-// With no TX the schedule saves a `schedule.due` tick in whole seconds; TX runs the Rust code
-// named. Either takes `<n> SECONDS` or a quoted duration.
+// Without a callback the schedule saves a `schedule.due` tick in whole seconds.
 create_schedule_stmt = {
     ^"CREATE" ~ ^"SCHEDULE" ~ identifier ~ ^"EVERY" ~ (schedule_seconds | string)
-    ~ (^"TX" ~ "(" ~ identifier ~ ")" ~ missed_tick_clause?)?
+    ~ (^"EXECUTE" ~ ^"CALLBACK" ~ identifier ~ missed_tick_clause? ~ suspend_after_failures?)?
 }
 schedule_seconds = { integer ~ ^"SECONDS" }
 missed_tick_clause = { ^"MISSED_TICK_POLICY" ~ string ~ (^"WITHIN" ~ integer ~ ^"SECONDS")? }

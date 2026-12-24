@@ -1,0 +1,179 @@
+//! Plan and build each partition independently, computing outside the turn to save.
+use super::jobs::*;
+use crate::{
+    commit::{self, CommitKind::Bookkeeping, OpenStore},
+    store::Read,
+    system::{self, locked, ordered},
+    types::{Error, Result},
+    vector,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DueIndexes {
+    pub(crate) column: crate::store::VectorId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WaitingVectors {
+    pub(crate) column: crate::store::VectorId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexBuild {
+    pub(crate) work: crate::vector::Work,
+}
+
+impl EngineJob for DueIndexes {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        let open = step.store;
+        let (view, catalog) = open.newest()?;
+        if let Some((_, column)) = catalog.vector(self.column) {
+            let vectors = ordered(&open.live).live(self.column);
+            let mut held = step.memory.split(0);
+            let mut due = vector::unindexed_work(&view, column, &mut held, vectors)?;
+            let mut i = 0;
+            while i < due.len() {
+                if vector::progress(&due[i], &view, &catalog, &mut held, vectors)?.1 > 0 {
+                    i += 1
+                } else {
+                    due.swap_remove(i);
+                }
+            }
+            if !due.is_empty() {
+                locked(&step.state.due).push((due, held));
+            }
+        }
+        Ok(JobState::Done)
+    }
+}
+
+impl EngineJob for WaitingVectors {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        let open = step.store;
+        let (view, catalog) = open.newest()?;
+        let Some((_, column)) = catalog.vector(self.column) else {
+            return Ok(JobState::Done);
+        };
+        let Some(work) = vector::waiting_partition(&view, column)? else {
+            return Ok(JobState::Done);
+        };
+        let base = view.commit();
+        drop(view);
+        let mut staged = open.turn_for_job()?.begin()?;
+        let s = staged.work();
+        let n = vector::seal(s.changes, s.catalog, s.quota, &work)?;
+        if n == 0 {
+            return Ok(step.go_on(Saved::Overtaken, 0));
+        }
+        if let Err(e) = staged.commit(Bookkeeping) {
+            if matches!(e, Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }) {
+                record_disk_wait(open, &work, base, step.memory, &e)?;
+            }
+            return Err(e);
+        }
+        open.signal.name(commit::VECTORS);
+        Ok(step.go_on(Saved::Yes, n))
+    }
+}
+fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
+    let mut staged = store.turn_for_job()?.begin()?;
+    ordered(&store.work).vectors_compared += step.compared;
+    if staged.catalog.vector(step.work.vector).is_none() {
+        return Ok((Saved::Overtaken, 0));
+    }
+    let vectors = ordered(&store.live).live(step.work.vector);
+    let done = vector::stage_step(step, staged.work().changes, vectors)?;
+    if staged.changes.is_empty() {
+        return Ok((Saved::Overtaken, 0));
+    }
+    staged.commit(Bookkeeping)?;
+    Ok((Saved::Yes, done))
+}
+
+impl EngineJob for IndexBuild {
+    fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
+        let open = step.store;
+        let work = &self.work;
+        let (view, catalog) = open.newest()?;
+        let vectors = ordered(&open.live).live(work.vector);
+        let base = view.commit();
+        let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
+        let scoped = open
+            .quota
+            .lease(STACK, "background work")
+            .and_then(|_stack| {
+                system::prepare_index(STACK as usize, || {
+                    open.signal.notice.enter(true);
+                    prepare()
+                })
+            });
+        // Give back the second stack before trying the same step on the run's own stack.
+        let prepared = match scoped {
+            Err(Error::MemoryLimitExceeded { .. } | Error::MaintenanceFailed { .. }) => prepare(),
+            prepared => prepared,
+        };
+        drop((view, catalog));
+        let save = match prepared {
+            Ok(Some(step)) => save_step(step, open),
+            Ok(None) => return Ok(JobState::Done),
+            Err(error) => Err(error),
+        };
+        match save {
+            Ok((saved, n)) => {
+                open.store.remember(|space| {
+                    space
+                        .full
+                        .retain(|&(id, part, ..)| (id, part) != (work.vector, work.number))
+                });
+                Ok(step.go_on(saved, n))
+            }
+            Err(
+                e @ Error::MemoryLimitExceeded {
+                    requested_bytes, ..
+                },
+            ) => {
+                let mut staged = open.turn_for_job()?.begin()?;
+                let s = staged.work();
+                vector::stage_refusal(work, requested_bytes, s.changes, s.catalog, step.memory)?;
+                staged.commit(Bookkeeping)?;
+                Err(e)
+            }
+            Err(e @ (Error::DiskLimitExceeded { .. } | Error::DiskFull { .. })) => {
+                record_disk_wait(open, work, base, step.memory, &e)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn record_disk_wait(
+    open: &OpenStore,
+    work: &vector::Work,
+    base: crate::TxId,
+    held: &mut crate::memory::Lease,
+    e: &Error,
+) -> Result<()> {
+    let (view, catalog) = open.newest()?;
+    if view.commit() == base
+        && let Some(at) = vector::stamp(
+            &view,
+            &catalog,
+            (work.vector, work.number, Some(&work.tuple)),
+            held,
+        )?
+    {
+        open.store.remember(|space| {
+            space
+                .full
+                .retain(|&(id, n, ..)| (id, n) != (work.vector, work.number));
+            space.full.push((
+                work.vector,
+                work.number,
+                at,
+                matches!(e, Error::DiskFull { .. }),
+            ));
+        });
+    }
+    Ok(())
+}

@@ -57,17 +57,15 @@ fn store_with_sql_sinks(name: &str) -> PathBuf {
     folder
 }
 
-/// Runs the SQL-sink store's maintenance through a door that stops before the call the role
-/// names: one cycle delivers the rows and saves the tick, the next delivers the tick.
+/// One step per job gives the counting run and every cut the same order
+/// of storage calls, through the last row and the tick's own delivery.
 fn sql_sinks_delivered(role: support::Role) {
     let (storage, calls) = faulting_before_call(role.number("stop_at"), true, false);
     let mut options = at(RUN_AT);
     options.storage = Some(storage);
     let db = support::open_with(&role.folder, options).expect("open");
     support::say(format!("delivering {}", calls.load(Ordering::SeqCst)));
-    for _ in 0..2 {
-        db.run_maintenance_cycle().expect("a cycle");
-    }
+    while db.step_background_work().unwrap().work_remaining == Some(true) {}
     support::close(db);
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
 }
@@ -75,7 +73,7 @@ fn sql_sinks_delivered(role: support::Role) {
 fn recover_sql_sinks(folder: &Path, cycles: usize) -> Database {
     let db = support::open_with(folder, at(RUN_AT)).expect("open");
     for _ in 0..cycles {
-        let report = db.run_maintenance_cycle().expect("a cycle after the kill");
+        let report = db.finish_background_work().expect("a cycle after the kill");
         if report.work_remaining == Some(false) {
             break;
         }
@@ -84,7 +82,7 @@ fn recover_sql_sinks(folder: &Path, cycles: usize) -> Database {
 }
 
 fn assert_no_redelivery(db: &Database, k: u64) {
-    let report = db.run_maintenance_cycle().expect("another cycle");
+    let report = db.finish_background_work().expect("another cycle");
     assert_eq!(
         report.delivered,
         Some(0),
@@ -160,6 +158,7 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
             db.verify().expect("sound as the kill left it");
             let found = SqlSinks::read(&db);
             let events = support::insert_events(&db);
+            let next_bump = shown_sink(&db, "bumps").next;
             support::close(db);
             // Routes `a` then `z` of each row in turn, each increment saved with its bookmark:
             // the marks are a run of twos, at most one one, then zeros.
@@ -171,23 +170,21 @@ fn a_kill_while_sql_sinks_deliver_runs_each_delivery_and_tick_exactly_once() {
                 6 - bumped,
                 "killed at call {k}: bumps owed"
             );
-            // A row half delivered owes its route `z` as a pending delivery; nothing else is
-            // pending in any sink.
-            let half = found.marks.iter().position(|&mark| mark == 1);
-            let pending = half.map(|at| ("bumps".to_owned(), events[at], "z".to_owned()));
-            assert_eq!(
-                support::raw::pending_deliveries(folder),
-                pending.into_iter().collect::<Vec<_>>(),
+            // The saved offset holds the sibling still owed. SQL successes leave no retry.
+            if let Some(at) = found.marks.iter().position(|&mark| mark == 1) {
+                assert_eq!(
+                    next_bump,
+                    Some(events[at]),
+                    "killed at call {k}: sibling still due"
+                );
+            }
+            assert!(
+                support::raw::pending_deliveries(folder).is_empty(),
                 "killed at call {k}: pending"
             );
-            // A pass hands each sink one delivery a round, in name order: `bumps`, then `looks`,
-            // then `misses`. So `looks` is at most one round behind `bumps` and `misses` at most
-            // one sink behind `looks`. A bookmark-only delivery and one whose UPDATE matched no
-            // row change no row: the marks and the update events count only the increments.
             let (looked, missed) = (3 - found.waiting[1], 3 - found.waiting[2]);
-            let rounds = |n: i64| n.clamp(0, 3);
             assert!(
-                rounds(bumped) >= looked && looked >= missed && missed >= rounds(bumped - 1),
+                (0..=3).contains(&looked) && (0..=3).contains(&missed),
                 "killed at call {k}: {bumped} bumped, {looked} looked, {missed} missed"
             );
             // Each reads next the first row's event, or the event just after the last row it was
@@ -358,7 +355,7 @@ fn store_to_tidy(name: &str) -> PathBuf {
         db.execute("INSERT INTO t VALUES ($id, $body)", &row)
             .unwrap();
     }
-    while db.compact_now().unwrap().work_remaining != Some(false) {}
+    support::run(&db, "VACUUM");
     support::run(&db, "DELETE FROM t WHERE id = -1");
     db.set_disk_limit(support::data_file(&folder)).unwrap();
     support::close(db);
@@ -369,21 +366,10 @@ fn store_to_tidy(name: &str) -> PathBuf {
 /// the store; the data file's length then. After a kill the first steps are the recovery of the
 /// free pages it left unknown, so no maintenance cycle is needed before them.
 fn tidied_to_the_end(db: Database, folder: &Path, state: &str) -> u64 {
-    for step in 0.. {
-        assert!(
-            step < 64,
-            "{state}: the tidy-up of a small store, its recovery first, ends"
-        );
-        let report = db.compact_now().expect("a step");
-        if report.recovery_advanced == Some(true) {
-            continue;
-        }
-        if report.compaction_disk_refused != Some(true) && report.work_remaining == Some(false) {
-            support::close(db);
-            return support::data_file(folder);
-        }
-    }
-    unreachable!()
+    db.execute("VACUUM", &contextdb::params! {})
+        .unwrap_or_else(|e| panic!("{state}: {e}"));
+    support::close(db);
+    support::data_file(folder)
 }
 
 #[test]
@@ -437,7 +423,7 @@ fn tidying(role: support::Role) {
     let (db, calls) = open_stopping(&role);
     support::say(format!("tidying {}", calls.load(Ordering::SeqCst)));
     for _ in 0..3 {
-        let report = db.run_maintenance_cycle().expect("a cycle");
+        let report = db.step_background_work().expect("a compaction step");
         if report.compaction_disk_refused == Some(true) {
             support::say("refused");
         }

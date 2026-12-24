@@ -30,6 +30,7 @@ fn store_with_vectors(name: &str, sealed: i64, pending: std::ops::RangeInclusive
             assert_eq!(support::seal_all(&db), sealed as u64);
         }
     }
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
     folder
 }
@@ -98,16 +99,15 @@ fn a_kill_at_any_storage_call_of_a_seal_leaves_every_vector_found() {
                 searches_agree(&db, &state) == rows,
                 "{state}: the rows of docs"
             );
-            // The next cycles finish the sealing: all 60 vectors when the killed commit is not
-            // there, none when it is. A cycle that had returned is there.
+            // Each partition seals in its own save. A completed run saved both.
             let sealed = support::seal_all(&db);
             db.verify().expect("every vector record has its row");
             assert!(
-                sealed == 0 || sealed == 60 && !returned,
+                sealed == 0 || matches!(sealed, 30 | 60) && !returned,
                 "{state}: the next cycles sealed {sealed} vectors; the killed cycle had {}returned",
                 if returned { "" } else { "not " }
             );
-            let report = db.run_maintenance_cycle().expect("one more cycle").vector;
+            let report = db.step_background_work().expect("one more cycle").vector;
             assert_eq!(
                 (
                     count(report.maintenance_vectors_done),
@@ -130,7 +130,10 @@ fn a_kill_at_any_storage_call_of_a_seal_leaves_every_vector_found() {
 fn one_seal(role: support::Role) {
     let (db, calls) = open_stopping(&role);
     support::say(format!("sealing {}", calls.load(Ordering::SeqCst)));
-    let report = db.run_maintenance_cycle().expect("a cycle").vector;
+    let report = db
+        .finish_background_work()
+        .expect("seal both partitions")
+        .vector;
     support::say(format!(
         "sealed {} {}",
         count(report.maintenance_vectors_done),
@@ -146,7 +149,7 @@ fn a_kill_inside_a_commit_of_vectors_keeps_rows_and_vectors_together() {
         if role.name == "expiry" {
             let (db, calls) = open_stopping(&role);
             support::say(format!("committing {}", calls.load(Ordering::SeqCst)));
-            assert_eq!(db.run_maintenance_cycle().unwrap().expired_rows, Some(20));
+            assert_eq!(db.step_background_work().unwrap().expired_rows, Some(20));
             support::say("committed");
             support::close(db);
             return support::say(format!("calls {}", calls.load(Ordering::SeqCst)));

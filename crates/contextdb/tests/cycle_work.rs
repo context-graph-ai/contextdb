@@ -7,10 +7,10 @@ use support::count;
 use contextdb::Database;
 
 /// Runs one cycle and gives the rows it read, by the store's totals, and its report.
-fn one_cycle(db: &Database) -> (u64, contextdb::VectorMaintenanceReport) {
+fn one_cycle(db: &Database) -> (u64, contextdb::VectorCounts) {
     let read = || db.work_done().expect("a writer is answered").rows_read;
     let before = read();
-    let report = db.run_maintenance_cycle().expect("a maintenance cycle");
+    let report = db.step_background_work().expect("a maintenance cycle");
     (read() - before, report.vector)
 }
 
@@ -21,6 +21,7 @@ fn a_cycle_reads_no_row_to_seal_or_pack() {
     support::declare_docs(&db, 768, "INDEXING_THRESHOLD 300");
     // Fewer vectors than a block holds: their commit seals none, and one cycle seals them all.
     support::load_docs(&db, 1..=100, "a", |n| support::gathered(n, 768));
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     let (read, report) = one_cycle(&db);
     assert_eq!(
         (read, count(report.maintenance_vectors_done)),

@@ -54,7 +54,7 @@ use crate::schema::Catalog;
 use crate::sql::{Plan, not_supported};
 use crate::store::{Read, View, Working};
 use crate::system::{self, Clock};
-use crate::types::{ColumnType, Error, Maintenance, MemoryLimit, Result, Value, VerifyReport};
+use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
 use plan::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -460,10 +460,10 @@ pub(crate) fn run(
     read: &dyn Read,
     reader: &Reader,
     quota: &Quota,
-    (now, work, figures, (parsing, parse_bytes)): (
+    (now, work, settings, (parsing, parse_bytes)): (
         i64,
         Option<&Work<'_>>,
-        Option<&Figures<'_>>,
+        Option<Settings<'_>>,
         (u64, u64),
     ),
 ) -> Result<QueryResult> {
@@ -479,7 +479,7 @@ pub(crate) fn run(
         plan,
         catalog,
         read,
-        (quota, work, figures, parsing),
+        (quota, work, settings, parsing),
         work.and_then(|work| work.limits.tables.as_ref()),
         (
             work.map(|work| work.verify),
@@ -594,12 +594,8 @@ pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {
     statement.map_or(Ok(()), |statement| Err(Error::AdminRequired { statement }))
 }
 
-/// What a writing handle tells a `SHOW` of itself: its settings as they stand, read only when
-/// a `SHOW` of a setting asks, and who drives its maintenance.
-pub(crate) struct Figures<'a> {
-    pub settings: &'a dyn Fn() -> Result<(View, crate::types::Ceiling)>,
-    pub maintenance: Maintenance,
-}
+/// The settings of a writing handle as they stand, read only when a `SHOW` of a setting asks.
+pub(crate) type Settings<'a> = &'a dyn Fn() -> Result<(View, crate::types::Ceiling)>;
 
 /// The whole-store check `SHOW CONTENT_SIZE` reports from.
 pub(crate) type Verify = fn(&View, &Catalog, &Quota) -> Result<Owned<VerifyReport>>;

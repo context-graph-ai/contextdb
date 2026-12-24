@@ -17,21 +17,21 @@ fn sql_sink_upsert_operation_matrix() {
         "CREATE ROUTE to_out EVENT made TO out",
         "INSERT INTO jobs VALUES (1)",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     db.run_all(&[
         "CREATE OR REPLACE FUNCTION upsert AS \
             'INSERT INTO stock VALUES (4, ''new''), (3, ''changed'') \
              ON CONFLICT (id) DO UPDATE SET label = ''changed'''",
         "INSERT INTO jobs VALUES (2)",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     db.run_all(&[
         "CREATE OR REPLACE FUNCTION upsert AS \
             'INSERT INTO stock VALUES (5, ''first''), (5, ''second'') \
              ON CONFLICT (id) DO UPDATE SET label = ''final'''",
         "INSERT INTO jobs VALUES (3)",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
 
     assert_eq!(
         rows(
@@ -67,7 +67,7 @@ fn sql_backpressure_pauses_a_chain_without_spending_attempts() {
         "CREATE EVENT TYPE prepared WHEN INSERT ON ready",
         "CREATE EVENT TYPE completed WHEN INSERT ON finished",
         "CREATE SINK first FUNCTION prepare_job",
-        "CREATE SINK second FUNCTION finish_job MAX_ATTEMPTS 1",
+        "CREATE SINK second FUNCTION finish_job SUSPEND_AFTER_FAILURES 1",
         "CREATE SINK terminal",
         "CREATE ROUTE to_first EVENT submitted TO first",
         "CREATE ROUTE to_second EVENT prepared TO second",
@@ -82,10 +82,16 @@ fn sql_backpressure_pauses_a_chain_without_spending_attempts() {
         ),
     );
     run(&db, "INSERT INTO jobs VALUES (1)");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     for _ in 0..2 {
-        let report = db.run_maintenance_cycle().unwrap();
-        assert_eq!((report.delivered, report.deferred), (Some(0), Some(2)));
+        let report = db.finish_background_work().unwrap();
+        assert_eq!(
+            (report.delivered, report.deferred_deliveries),
+            (Some(0), Some(1))
+        );
+        assert!(
+            matches!(sink_state(&db,"second"),contextdb::JobState::Waits(w) if w==[contextdb::WaitsFor::RoomInSink {sink:"terminal".into()}])
+        );
         let blocked = sink_row(&db, "second");
         assert_eq!(blocked["waiting"], Value::Int64(1));
         assert_eq!(blocked["attempts"], Value::Int64(0));
@@ -99,10 +105,7 @@ fn sql_backpressure_pauses_a_chain_without_spending_attempts() {
     }
 
     let terminal = connect(&db, "terminal");
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(row_ids(&terminal.events), [0]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(3));
     assert_eq!(row_ids(&terminal.events), [0, 1]);
     assert_eq!(db.sink_metrics("second").unwrap().retried, 0);
     db.verify().unwrap();
@@ -126,7 +129,7 @@ fn sql_function_binds_added_event_exclusions_and_vectors_to_defaults() {
         "INSERT INTO jobs VALUES (2, 'current', [3.0, 4.0])",
         "CREATE OR REPLACE FUNCTION copy_job AS 'INSERT INTO copied VALUES ($jobs.id, $jobs.secret, $jobs.v)'",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(2));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     let row = |id| {
         vec![
             Value::Int64(id),
@@ -142,13 +145,14 @@ fn sql_function_binds_added_event_exclusions_and_vectors_to_defaults() {
 
 #[test]
 fn an_old_purge_event_refuses_to_bind_a_missing_column() {
-    let db = open(&folder("sql-sink-old-purge"));
+    let (now, opts) = sink_clock();
+    let db = open_with(&folder("sql-sink-old-purge"), opts).unwrap();
     db.run_all(&[
         "CREATE TABLE jobs (id INTEGER PRIMARY KEY, secret TEXT NOT IN EVENTS)",
         "CREATE TABLE copied (id INTEGER PRIMARY KEY, secret TEXT)",
         "CREATE FUNCTION copy_job AS 'SELECT $jobs.id'",
         "CREATE EVENT TYPE changed WHEN PURGE ON jobs",
-        "CREATE SINK out FUNCTION copy_job MAX_ATTEMPTS 2",
+        "CREATE SINK out FUNCTION copy_job SUSPEND_AFTER_FAILURES 2",
         "CREATE ROUTE to_out EVENT changed TO out",
         "INSERT INTO jobs VALUES (1, 'erased')",
         "PURGE FROM jobs WHERE id = 1",
@@ -158,7 +162,7 @@ fn an_old_purge_event_refuses_to_bind_a_missing_column() {
         "CREATE ROUTE made_to_out EVENT made TO out",
         "INSERT INTO jobs VALUES (1, 'reused')",
     ]);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
     let blocked = sink_row(&db, "out");
     assert_eq!(blocked["waiting"], Value::Int64(2));
     assert_eq!(blocked["attempts"], Value::Int64(1));
@@ -166,7 +170,17 @@ fn an_old_purge_event_refuses_to_bind_a_missing_column() {
     assert_eq!(db.sink_metrics("out").unwrap().retried, 0);
     assert_eq!(int(&db, "SELECT COUNT(*) FROM copied"), 0);
 
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
+    next_poll(&now);
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    let stopped = sink_row(&db, "out");
+    assert_eq!(stopped["state"], text("suspended"));
+    assert_eq!(stopped["waiting"], Value::Int64(2));
+    let Value::Text(at) = &stopped["blocked_on_event"] else {
+        panic!("no blocked event")
+    };
+    run(&db, &format!("ALTER SINK out SKIP EVENT '{at}'"));
+    run(&db, "ALTER SINK out RESUME");
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let settled = sink_row(&db, "out");
     assert_eq!(settled["waiting"], Value::Int64(0));
     assert_eq!(settled["missed_deliveries"], Value::Int64(1));
@@ -178,7 +192,7 @@ fn an_old_purge_event_refuses_to_bind_a_missing_column() {
 }
 
 #[test]
-fn a_sql_function_replaced_after_selection_waits_for_the_next_pass() {
+fn a_sql_delivery_uses_the_function_current_at_its_turn() {
     let clock = Arc::new(Hooked::default());
     let db = Arc::new(
         open_with(
@@ -204,15 +218,12 @@ fn a_sql_function_replaced_after_selection_waits_for_the_next_pass() {
             "CREATE OR REPLACE FUNCTION record_job AS 'INSERT INTO runs VALUES ($jobs.id + 100)'",
         );
     }));
-    // The delivery reads the clock after choosing the event and before taking the writer's turn.
     clock.arm();
-    let report = db.run_maintenance_cycle().unwrap();
-    assert_eq!(report.delivered, Some(0));
-    assert_eq!(report.work_remaining, Some(true));
-    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(1));
+    let report = db.finish_background_work().unwrap();
+    assert_eq!(report.delivered, Some(1));
+    assert_eq!(report.work_remaining, Some(false));
+    assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
     assert_eq!(sink_row(&db, "out")["last_failure"], Value::Null);
-    assert_eq!(int(db.as_ref(), "SELECT COUNT(*) FROM runs"), 0);
-    assert_eq!(db.run_maintenance_cycle().unwrap().delivered, Some(1));
     assert_eq!(
         rows(db.as_ref(), "SELECT id FROM runs"),
         [[Value::Int64(101)]]
@@ -252,7 +263,7 @@ fn a_sql_delivery_erased_after_selection_does_not_spend_the_call_budget() {
         run(&*db, "DROP TABLE discarded");
     }));
     clock.arm();
-    let report = db.run_maintenance_cycle().unwrap();
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.delivered, Some(256));
     assert_eq!(sink_row(&db, "out")["waiting"], Value::Int64(0));
     assert_eq!(sink_row(&db, "out")["attempts"], Value::Int64(0));
@@ -281,15 +292,20 @@ fn sql_delivery_rechecks_its_event_after_retention_cleanup() {
         "INSERT INTO jobs VALUES (1)",
     ]);
     now.fetch_add(2 * 24 * 60 * 60, SeqCst);
-    let report = db.run_maintenance_cycle().unwrap();
-    // The pass selects the event before the function's write retires it on age.
-    assert_eq!(db.sink_metrics("out").unwrap().entries_examined, 1);
-    assert_eq!(report.delivered, Some(0));
+    let report = db.finish_background_work().unwrap();
+    // Expiry and delivery are independent. The first save settles the only event.
+    let delivered = whole(&sink_row(&db, "out"), "waiting");
+    assert_eq!(delivered, 0);
+    let written = int(&db, "SELECT COUNT(*) FROM runs");
+    assert!((0..=1).contains(&written));
+    assert_eq!(report.delivered, Some(written as u64));
+    assert_eq!(
+        db.sink_metrics("out").unwrap().entries_examined,
+        written as u64
+    );
     assert_eq!(report.work_remaining, Some(false));
-    assert_eq!(int(&db, "SELECT COUNT(*) FROM runs"), 0);
     let position = sink_row(&db, "out");
-    assert_eq!(position["waiting"], Value::Int64(0));
-    assert_eq!(position["missed_deliveries"], Value::Int64(1));
+    assert_eq!(position["missed_deliveries"], Value::Int64(1 - written));
     assert_eq!(position["attempts"], Value::Int64(0));
     assert_eq!(position["last_failure"], Value::Null);
 }

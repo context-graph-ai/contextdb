@@ -9,11 +9,12 @@ mod notes;
 mod rows;
 mod select;
 mod summary;
-pub(crate) use delivery::{ConnectedSink, Deliveries, Resume, SinkMovement, Stop};
+pub use delivery::SinkResponse;
+pub(crate) use delivery::{CallOut, Calls, ConnectedSink, Deliveries, SinkAnswer, SinkMovement};
 pub(crate) use denied::AccessDenials;
 pub(crate) use erase::{erase_gone, erase_table, erase_taken};
 pub(crate) use notes::{RanDeclaration, save_statements, save_summary};
-pub(crate) use rows::{primary_key, save_purges, save_rows, save_schedule_due};
+pub(crate) use rows::{primary_key, save_job_event, save_purges, save_rows};
 pub(crate) use select::triggers_on;
 pub use summary::CommitEvent;
 pub(crate) use summary::summary;
@@ -36,7 +37,6 @@ pub struct SinkMetrics {
     pub blocked_on_event: Option<crate::types::event::EventId>,
     pub retried: u64,
     pub uncertain: u64,
-    pub permanent_failures: u64,
     /// Matching log entries visited by this sink's scans during the current writer session.
     /// Each scan counts an entry once. Retrying a pending route adds nothing.
     /// Like [`crate::QueryResult::rows_examined`], this counts work in memory. It resets when
@@ -108,7 +108,12 @@ impl EventBusStatus {
                         "row".len() + table.len() + operation.as_str().len()
                     }
                     Purge { table } => "purge".len() + table.len(),
-                    Schedule { schedule } => "schedule".len() + schedule.len(),
+                    Schedule { schedule }
+                    | crate::types::EventSource::ScheduleSuspended { schedule }
+                    | crate::types::EventSource::ScheduleMissed { schedule } => {
+                        "schedule".len() + schedule.len()
+                    }
+                    crate::types::EventSource::SinkSuspended { sink } => "sink".len() + sink.len(),
                 }
         });
         let sinks = (self.sinks.iter()).map(|s| s.name.len() + s.sink_type.len());

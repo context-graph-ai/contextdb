@@ -245,25 +245,16 @@ pub fn batches(
     db: &Database,
     armed: &AtomicBool,
     most: usize,
-) -> Vec<(contextdb::MaintenanceReport, contextdb::VerifyReport)> {
+) -> Vec<(contextdb::WorkCounts, contextdb::VerifyReport)> {
     let mut batches = Vec::new();
     while batches.len() < most {
         armed.store(true, SeqCst);
-        let outcome = db.run_maintenance_cycle();
+        let outcome = db.step_background_work();
         if armed.swap(false, SeqCst) {
             outcome.expect("a cycle that committed nothing");
             return batches;
         }
-        let Err(Error::QueryCanceled {
-            statement_timeout: false,
-        }) = outcome
-        else {
-            panic!("a cycle cancelled at its commit returned {outcome:?}, not the interruption");
-        };
-        let report = db
-            .last_maintenance_cycle()
-            .unwrap()
-            .expect("the cycle's report");
+        let report = outcome.expect("one step per job");
         let verified = db.verify().expect("verify is clean after every batch");
         batches.push((report, (*verified).clone()));
     }

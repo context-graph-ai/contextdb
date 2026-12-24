@@ -1,4 +1,4 @@
-use contextdb::{Database, DatabaseOpenOptions, Error, Maintenance, ReadLimits, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, Error, ReadLimits, Value, params};
 use contextdb::{StorageBackend, WrapStorage};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -165,14 +165,12 @@ fn store(name: &str, door: WrapStorage) -> Store {
     }
     db.close().unwrap();
     let mut options = DatabaseOpenOptions::default();
-    (options.maintenance, options.storage) = (Maintenance::Caller, Some(door));
+    options.hold_background_work().storage = Some(door);
     let writer = Database::open_with_options(&path, options).unwrap();
     let reader = Arc::new(writer.read_session(ReadLimits::default()).unwrap());
-    let mode = Maintenance::Caller;
     Store {
         reader,
         writer: Some(writer),
-        mode,
     }
 }
 
@@ -196,7 +194,11 @@ fn a_final_sync_the_drive_refuses_is_the_runs_failure() {
     let store = store("final-sync", door);
     sql(&store, "INSERT INTO t (id, v) VALUES (300, 'y')");
     armed.store(true, SeqCst);
-    let finished = crate::finish(store, true, OUTPUT);
+    let finished = store
+        .writer
+        .unwrap()
+        .close()
+        .map_err(contextdb::CloseError::into_error);
     assert!(
         matches!(&finished, Err(Error::StoreIo { reason, .. }) if reason.contains("final sync")),
         "finish returns the refused final sync, on which main exits 1: {finished:?}"

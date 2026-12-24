@@ -26,10 +26,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contextdb::{
-    Clock, ContextId, Database, DatabaseOpenOptions, Error, EventId, Maintenance, Principal,
-    QueryResult, ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions,
-    ScopeLabel, ScopedDatabase, SinkEvent, StorageBackend, Transaction, Uuid, Value, WrapStorage,
-    params,
+    Clock, ContextId, Database, DatabaseOpenOptions, Error, EventId, Principal, QueryResult,
+    ReadLimits, ReadProgress, ReadProgressObserver, ReadSession, ReadSessionOptions, ScopeLabel,
+    ScopedDatabase, SinkEvent, StorageBackend, Transaction, Uuid, Value, WrapStorage, params,
 };
 
 include!("camera.rs");
@@ -93,7 +92,7 @@ pub fn open(folder: &Path) -> Database {
 /// Opens a store for writing. Every test opens its stores here, so that an option every test
 /// needs is set in this one place: maintenance runs only in the cycles a test calls.
 pub fn open_with(folder: &Path, mut options: DatabaseOpenOptions) -> contextdb::Result<Database> {
-    options.maintenance = contextdb::Maintenance::Caller;
+    options.hold_background_work();
     Database::open_with_options(folder, options)
 }
 

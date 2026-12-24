@@ -14,7 +14,6 @@ use super::train::{
     DRAWN, Mean, ROUNDS, Round, SAMPLE_TO_A_CENTROID, first_centroids, groups_for, nearest_among,
     sampled,
 };
-use super::unindexed::Totals;
 use super::{pack, seal};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
@@ -400,7 +399,7 @@ pub(crate) struct Work {
 
 /// What one step read and worked out, to be staged under the commit lock.
 pub(crate) struct Step {
-    pub(super) work: Work,
+    pub(crate) work: Work,
     /// The column as it was declared when the step was worked out: what the step that begins
     /// a build asks [`due`] of again under the lock.
     pub(super) column: VectorColumn,
@@ -449,7 +448,7 @@ pub(super) struct Ground<'a> {
 /// IVF of one group, holds that many slots, and a build now would give it more than one
 /// group, the square root of its slots rounding to two or more, so that a partition whose
 /// IVF already has the groups a new build would give it is never due on its size alone;
-/// or it has an IVF and the vectors outside it (in tail blocks and pending) together with
+/// or it has an IVF and the vectors outside it (in tail blocks only) together with
 /// the slots left behind come to `CHANGE_PERCENT` of the IVF's slots, or the slots left behind
 /// alone to `TOMBSTONE_PERCENT`. In any other column only the
 /// slots left behind count, against every slot the partition has: the build then has one
@@ -464,7 +463,8 @@ pub(super) fn due(
 ) -> bool {
     let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
     let slots = grouped + partition.slots;
-    let out = partition.slots + pending;
+    // Only the sealed tail can move into the new IVF.
+    let out = partition.slots;
     let stale = (slots + pending).saturating_sub(partition.live);
     let behind = left_behind(partition, pending, column, vectors);
     if !sized(column, vectors) {
@@ -575,36 +575,31 @@ fn repair(
     }
 }
 
-/// The cycle's one work list: builds, due partitions, damaged IVFs and pending tails.
+/// Partitions of a column with a build, a due or damaged index, or waiting vectors.
 pub(crate) fn unindexed_work(
     read: &dyn Read,
-    catalog: &Catalog,
+    column: &VectorColumn,
     held: &mut Lease,
-    totals: &Totals,
+    vectors: u64,
 ) -> Result<Vec<Work>> {
     let mut found = Vec::new();
-    for table in catalog.tables() {
-        for column in &table.vectors {
-            let vectors = totals.live(column.id);
-            entries(read, column, None, &mut |tuple, partition| {
-                if partition.building.is_some()
-                    || partition.unindexed > 0
-                    || due(&partition, u64::from(partition.unindexed), column, vectors)
-                    || repair(read, column.id, &partition, held)?
-                {
-                    held.room(&mut found, usize::MAX)?;
-                    held.grow(tuple.as_bytes().len() as u64)?;
-                    found.push((
-                        partition.ivf.is_some(),
-                        column.id,
-                        partition.number,
-                        tuple.clone(),
-                    ));
-                }
-                Ok(true)
-            })?;
+    entries(read, column, None, &mut |tuple, partition| {
+        if partition.building.is_some()
+            || partition.unindexed > 0
+            || due(&partition, u64::from(partition.unindexed), column, vectors)
+            || repair(read, column.id, &partition, held)?
+        {
+            held.room(&mut found, usize::MAX)?;
+            held.grow(tuple.as_bytes().len() as u64)?;
+            found.push((
+                partition.ivf.is_some(),
+                column.id,
+                partition.number,
+                tuple.clone(),
+            ));
         }
-    }
+        Ok(true)
+    })?;
     found.sort();
     held.grow((found.len() * size_of::<Work>()) as u64)?;
     Ok(found
@@ -635,6 +630,9 @@ pub(crate) fn prepare(
     let Some(partition) = directory::partition(read, column, &work.tuple)? else {
         return Ok(None);
     };
+    if partition.number != work.number {
+        return Ok(None);
+    }
     let dimension = table.dimension(column);
     let mut step = Step {
         work: work.clone(),
@@ -654,7 +652,7 @@ pub(crate) fn prepare(
     };
     let dimension = dimension.get();
     let found = Build::read(read, vector, partition.number, dimension, &mut step.held);
-    // A build record that does not decode is damage the cycles rebuild, as a damaged IVF is.
+    // A build record that does not decode is damage the index job repairs, as a damaged IVF is.
     let Some(build) = (match found {
         Err(crate::types::Error::StoreCorrupted { .. }) => return Ok(Some(step)),
         found => found?,
@@ -929,6 +927,7 @@ pub(crate) fn stage_refusal(
 ) -> Result<()> {
     if let Some((t, c)) = catalog.vector(work.vector)
         && let Some(p) = directory::partition(&*changes, c, &work.tuple)?
+        && p.number == work.number
         && let Some(mut b) =
             Build::read(&*changes, work.vector, p.number, t.dimension(c).get(), held)?
         && b.needing != needed
@@ -939,7 +938,7 @@ pub(crate) fn stage_refusal(
     Ok(())
 }
 
-/// Work left for one member of the cycle's gathered list, from its kept records.
+/// Work left for one partition, from its kept records.
 pub(crate) fn progress(
     work: &Work,
     read: &dyn Read,
@@ -953,13 +952,17 @@ pub(crate) fn progress(
     let Some(partition) = directory::partition(read, column, &work.tuple)? else {
         return Ok((0, 0, 0));
     };
-    match Build::read(
+    let build = match Build::read(
         read,
         work.vector,
         partition.number,
         table.dimension(column).get(),
         held,
-    )? {
+    ) {
+        Err(crate::types::Error::StoreCorrupted { .. }) => return Ok((0, 1, 0)),
+        other => other?,
+    };
+    match build {
         Some(build) if build.needing > 0 => Ok((0, 1, 1)),
         Some(build) => Ok((build.unpacked(), 1, 0)),
         None if due(&partition, u64::from(partition.unindexed), column, vectors)

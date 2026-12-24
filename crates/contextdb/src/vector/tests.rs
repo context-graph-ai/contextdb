@@ -20,7 +20,7 @@ use super::ivf::{
     Ivf, LEVELS, MARGIN, MARGIN_FROM, Place, centroids, centroids_per_record, mean,
     nearest as nearest_groups, put_centroids, put_mean,
 };
-use super::seal::seal;
+
 use super::slot::{Reduced, Screen, distance, slot_len, write_slot};
 use super::train::{Mean, Round, first_centroids, groups_for, nearest, product, sampled};
 use super::unindexed::track_unindexed;
@@ -28,7 +28,7 @@ use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::store::{Cell, ChangeSet, Key, Read, Store, VectorId, VectorRecord, View};
 use crate::types::{Ceiling, Error, Value};
-use crate::{Database, DatabaseOpenOptions, Maintenance, StorageBackend, WrapStorage};
+use crate::{Database, DatabaseOpenOptions, StorageBackend, WrapStorage};
 
 #[path = "tests/records_and_arithmetic/tests.rs"]
 mod records_and_arithmetic;
@@ -73,11 +73,13 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
             .expect("insert");
     }
     tx.commit().expect("commit");
-    while db.run_maintenance_cycle().unwrap().work_remaining == Some(true) {}
+    db.execute("SET UNINDEXED_VECTOR_LIMIT 1", &HashMap::new())
+        .unwrap();
+    while db.step_background_work().unwrap().work_remaining == Some(true) {}
     // Row 7 again under its key, its first vector still in the IVF and its second in the tail.
     run(&db, "DELETE FROM docs WHERE id = $id", 7, 0);
     run(&db, "INSERT INTO docs (id, v) VALUES ($id, $v)", 7, 9_999);
-    db.run_maintenance_cycle().expect("seal row 7 again");
+    db.step_background_work().expect("seal row 7 again");
     let (store, quota, column, entry) = beneath(&folder, db);
     let g = entry.ivf.expect("an IVF");
     assert!(
@@ -137,8 +139,9 @@ fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
          PARTITION_KEY (c) INDEXING_THRESHOLD 4, state TEXT DEFAULT 'open') \
          STATE MACHINE (state: open -> archived) PROPAGATE ON STATE archived EXCLUDE VECTOR",
     );
+    run("SET UNINDEXED_VECTOR_LIMIT 1");
     run("INSERT INTO d (id,c,v) VALUES (1,1,$v),(2,1,$v),(3,2,$v),(4,2,$v)");
-    while db.run_maintenance_cycle().unwrap().work_remaining == Some(true) {}
+    while db.step_background_work().unwrap().work_remaining == Some(true) {}
     run("INSERT INTO d (id,c,v) VALUES (5,1,$v),(6,2,$v),(7,4,$v)");
     let s = crate::store::ReadStore::open(&f, &b, None, None).unwrap();
     let catalog = Catalog::load(&s.view().unwrap(), &b).unwrap();
@@ -153,7 +156,7 @@ fn the_work_list_puts_a_partition_never_built_before_those_with_an_ivf() {
     run("UPDATE d SET state = 'archived' WHERE id = 1");
     assert_eq!(kept(), before, "a state-only update keeps the vector slice");
     let (v, h) = (s.view().unwrap(), &mut b.lease(0, "q").unwrap());
-    let w = unindexed_work(&v, &catalog, h, &Default::default()).unwrap();
+    let w = unindexed_work(&v, &catalog.table("d").unwrap().vectors[0], h, 6).unwrap();
     let got: Vec<_> = w.iter().map(|w| &w.tuple).collect();
     assert_eq!(got, [&key(4), &key(1), &key(2)]);
 }
@@ -565,7 +568,7 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
     for last in [2000, 2400] {
         insert_gathered(&db, 2001..=last);
         for _ in 0..20 {
-            db.run_maintenance_cycle().expect("finish the build");
+            db.step_background_work().expect("finish the build");
         }
         let (store, quota, column, entry) = beneath(&folder, db);
         let view = store.view().expect("a view");
@@ -622,8 +625,8 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             .expect("change a vector");
         // A cycle advances builds before it seals what commits left: the first seals the
         // new rows, the second begins the regrouping it made due.
-        db.run_maintenance_cycle().expect("a maintenance cycle");
-        db.run_maintenance_cycle().expect("a maintenance cycle");
+        db.step_background_work().expect("a maintenance cycle");
+        db.step_background_work().expect("a maintenance cycle");
         if later {
             db = advance_to(&folder, db, |_, p| {
                 matches!(p, Some(Phase::Train { round: 1 }))
@@ -754,7 +757,7 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     let auto = ten(&db, "AUTO").expect("AUTO answers over a damaged IVF");
     assert!(auto == exact, "AUTO {auto:?}, EXACT {exact:?}");
     for ran in 1..=100 {
-        let cycle = db.run_maintenance_cycle().expect("a cycle").vector;
+        let cycle = db.step_background_work().expect("a cycle").vector;
         assert!(count(cycle.stalled_partitions) == 0, "cycle {ran} stalled");
         if count(cycle.maintenance_vectors_remaining) + count(cycle.remaining_partitions) == 0 {
             break;
@@ -790,7 +793,8 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     let options = || fault.options(Default::default());
     let db = Database::open_with_options(&folder, options()).unwrap();
     fault.clear();
-    db.run_maintenance_cycle().unwrap();
+    db.step_background_work().unwrap();
+    db.step_background_work().unwrap();
     fault.identify(&centroids);
     drop(db);
     for io_failure in [false, true] {
@@ -805,6 +809,7 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
         }
         let mut db = Database::open_with_options(&folder, options()).unwrap();
         let answer = ten(&db, "EXACT").unwrap();
+        db.step_background_work().unwrap();
         if io_failure {
             db = fault.refuse_cycle(db, || {
                 Database::open_with_options(&folder, options()).unwrap()
@@ -812,9 +817,9 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
             let sql = "SHOW VECTOR_PARTITIONS";
             let shown = db.execute(sql, &HashMap::new()).unwrap();
             assert_eq!(shown.rows()[0][10], Value::Text("pending".into()));
-            db.run_maintenance_cycle().unwrap();
+            db.step_background_work().unwrap();
         } else {
-            db.run_maintenance_cycle().unwrap();
+            db.step_background_work().unwrap();
             let (store, quota, column, entry) = beneath(&folder, db);
             let held = &mut quota.lease(0, "query").expect("a lease");
             let build = build_under_way(&store, column, &entry, held);
@@ -823,7 +828,7 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
             db = opened(&folder);
         }
         assert_eq!(ten(&db, "EXACT").unwrap(), answer);
-        db.run_maintenance_cycle().unwrap();
+        db.step_background_work().unwrap();
         db.close().unwrap();
     }
     std::fs::remove_dir_all(&folder).expect("remove the test's folder");

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound::Included;
 
-use super::select::{ListeningRoute, row_routes, schedule_routes};
+use super::select::{ListeningRoute, job_routes, row_routes};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, RowRead, Table};
 use crate::store::{
@@ -127,27 +127,34 @@ pub(crate) fn save_rows(
         let event = changes.put_row_event(commit, &row, &chosen, &always, inline)?;
         count_routes(&mut waiting, &chosen, event, &mut held)?;
     }
-    save_waiting(changes, catalog, waiting)
+    save_waiting(changes, catalog, waiting, false)
 }
 
 /// Saves one tick and counts every selected route at its destination.
 /// Returns whether any route selected the tick.
-pub(crate) fn save_schedule_due(
+pub(crate) fn save_job_event(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
     catalog: &Catalog,
-    schedule: &str,
+    kind: crate::types::event::EventType,
+    name: &str,
+    count: u64,
     quota: &Quota,
 ) -> Result<bool> {
     let mut held = quota.lease(0, "routed tick")?;
     let mut chosen = Vec::new();
-    for listening in schedule_routes(catalog, schedule) {
+    for listening in job_routes(catalog, kind, name) {
         choose(&mut chosen, listening, &mut held)?;
     }
-    let event = changes.put_schedule_due(commit, schedule, &chosen)?;
+    let event = changes.put_job_event(commit, kind, name, count, &chosen)?;
     let mut waiting = BTreeMap::new();
     count_routes(&mut waiting, &chosen, event, &mut held)?;
-    save_waiting(changes, catalog, waiting)
+    save_waiting(
+        changes,
+        catalog,
+        waiting,
+        kind != crate::types::event::EventType::ScheduleDue,
+    )
 }
 
 /// First event, number of deliveries and bytes billed, counted once per route.
@@ -173,13 +180,22 @@ fn count_routes<'a>(
 /// Adds the deliveries owed to each sink and enforces its byte limit. A sink can drop its
 /// oldest deliveries on any commit. It cannot refuse a PURGE after readers have been cut off.
 /// Returns whether any route selected an event.
-fn save_waiting(changes: &mut ChangeSet, catalog: &Catalog, waiting: Waiting<'_>) -> Result<bool> {
+fn save_waiting(
+    changes: &mut ChangeSet,
+    catalog: &Catalog,
+    waiting: Waiting<'_>,
+    audit: bool,
+) -> Result<bool> {
     let routed = !waiting.is_empty();
     for (sink, (first, count, bytes)) in waiting {
         let (_, declared) = catalog
             .sink(sink)
             .ok_or_else(|| changes.damaged("a selected route has no sink"))?;
         changes.add_waiting(sink, first, count, bytes)?;
+        changes.routed.insert(sink.to_owned());
+        if audit {
+            continue;
+        }
         let Some(limit) = declared.max_waiting_bytes else {
             continue;
         };
@@ -357,7 +373,7 @@ pub(crate) fn save_purges(
             }
         }
     }
-    save_waiting(changes, catalog, waiting)
+    save_waiting(changes, catalog, waiting, false)
 }
 
 /// Decodes only declared primary-key columns for a purge or a row leaving a sink's view.

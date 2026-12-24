@@ -348,7 +348,7 @@ fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     make(1000);
     let old = || support::int(db, "SELECT COUNT(*) FROM big WHERE tag < 1000");
     assert_eq!(old(), 0, "the name is free at once, with no old row");
-    let owed = |b: &[(contextdb::MaintenanceReport, _)]| b.last().map(|b| b.0.owed);
+    let owed = |b: &[(contextdb::WorkCounts, _)]| b.last().map(|b| b.0.dropped_records_remain);
     let first = support::batches(db, &armed, 1);
     let left = owed(&first);
     assert_eq!(left, Some(Some(true)), "a cancel leaves the rest owed");
@@ -358,7 +358,7 @@ fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     let copy = support::open(&folder.join("export"));
     copy.verify().expect("verifies half done");
     support::maintenance(&copy);
-    let done = copy.run_maintenance_cycle().unwrap().owed;
+    let done = copy.step_background_work().unwrap().dropped_records_remain;
     assert_eq!(done, Some(false), "the copy's cycles finished the removal");
     support::close(copy);
     let rest = support::batches(db, &armed, usize::MAX);

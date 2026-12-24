@@ -17,8 +17,7 @@ use crate::sql::ast::{Report, Show};
 use crate::sql::{Expr, Plan, not_supported};
 use crate::store::{Key, Read, VectorNumber};
 use crate::types::{
-    ColumnType, Error, Maintenance, Result, SinkOverflowPolicy, Value, VectorIndexRef,
-    VectorSearchMode,
+    ColumnType, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
 };
 use crate::vector::{self, Inspected, Nearest, Route, State};
 
@@ -134,7 +133,6 @@ pub(crate) struct Source<'a> {
     allowed: Option<&'a BTreeSet<String>>,
     quota: &'a Quota,
     held: &'a mut Lease,
-    wait: &'a str,
     limits: Option<&'a super::ReadLimits>,
     verify: Option<super::Verify>,
     connected: Option<super::Connected<'a>>,
@@ -155,6 +153,17 @@ const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str
         Report::Events => (&crate::sql::plan::EVENT_FIELDS, events),
         Report::Sinks => (&crate::sql::plan::SINK_FIELDS, sinks),
         Report::Functions => (&crate::sql::plan::FUNCTION_FIELDS, declarations),
+        Report::MaintenanceJobs => (
+            &[
+                "job",
+                "state",
+                "waits_for",
+                "overtaken",
+                "last_failure",
+                "finished",
+            ],
+            jobs,
+        ),
         Report::Schedules => (&crate::sql::plan::SCHEDULE_FIELDS, declarations),
         Report::StoreId => (&["store_id"], store_id),
     }
@@ -164,10 +173,10 @@ pub(super) fn show(
     plan: &Plan,
     catalog: &Catalog,
     read: &dyn Read,
-    (quota, work, figures, parsing): (
+    (quota, work, settings, parsing): (
         &Quota,
         Option<&super::Work<'_>>,
-        Option<&super::Figures<'_>>,
+        Option<super::Settings<'_>>,
         u64,
     ),
     allowed: Option<&BTreeSet<String>>,
@@ -197,7 +206,7 @@ pub(super) fn show(
     };
     let fields = match plan {
         Plan::ShowSetting(selected) => {
-            let current = figures.map(|figures| (figures.settings)()).transpose()?;
+            let current = settings.map(|settings| settings()).transpose()?;
             let (read, figures) = match current.as_ref() {
                 Some((view, figures)) => (view as &dyn Read, Some(*figures)),
                 None => (read, None),
@@ -284,11 +293,6 @@ pub(super) fn show(
                 verify,
                 connected,
                 status_mode,
-                wait: match figures.map(|figures| figures.maintenance) {
-                    Some(Maintenance::Engine) => "wait for the engine's cycle",
-                    Some(_) => "run a maintenance cycle",
-                    None => "wait for the engine's cycle, or run one if you drive them",
-                },
             };
             let (fields, fill) = report_fill(show.report);
             fill(show, from, &mut push)?;
@@ -306,18 +310,61 @@ pub(super) fn show(
     Ok(Some(result))
 }
 
+fn jobs(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
+    for crate::store::JobRow {
+        name,
+        state,
+        waits,
+        overtaken,
+        failure,
+        finished,
+    } in from.read.committed().jobs(from.held)?
+    {
+        push(
+            vec![
+                Value::Text(name),
+                Value::Text(state),
+                waits.map_or(Value::Null, Value::Text),
+                whole(overtaken.into()),
+                failure.map_or(Value::Null, Value::Text),
+                whole(finished),
+            ],
+            None,
+        )?;
+    }
+    Ok(())
+}
+impl Source<'_> {
+    fn offline(&mut self) -> Vec<crate::store::JobRow> {
+        if matches!(self.status_mode, crate::types::StatusMode::Offline) {
+            return self.read.committed().jobs(self.held).unwrap_or_default();
+        }
+        vec![]
+    }
+}
+fn standing(rows: &[crate::store::JobRow], name: &str) -> &'static str {
+    match rows.iter().find(|r| r.name == name) {
+        Some(r) if r.waits.as_deref() == Some("code") => "waiting_for_code",
+        Some(_) => "running",
+        None => "unknown",
+    }
+}
 /// One row for each declared sink, by name: whether its code is connected, where it is in the
 /// saved events, and what it is owed. A function sink reads as not connected.
 fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
+    let rows = from.offline();
     for (declared, _) in from.catalog.named_values() {
         let crate::sql::ast::NamedDeclaration::Sink(sink) = declared else {
             continue;
         };
         let position = view.sink_position(&sink.name, &mut held)?;
         let (mut attempts, mut blocked) = (None, None);
-        view.pending_deliveries(&sink.name, None, &mut |id, pending| {
+        view.pending_deliveries(&sink.name, &mut |id, pending| {
+            if pending.state == crate::store::PendingState::Skipped {
+                return Ok(true);
+            }
             attempts.get_or_insert(pending.attempts);
             if pending.failed() {
                 blocked = Some(id.event);
@@ -327,11 +374,20 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
         let connected = from.connected.map(|connected| connected(sink));
+        let state = if position.is_some_and(|p| p.suspended) {
+            "suspended"
+        } else {
+            match connected {
+                Some(false) if sink.sink_type.function().is_none() => "waiting_for_code",
+                Some(_) => "running",
+                None => standing(&rows, &format!("sink {}", sink.name)),
+            }
+        };
         let row = vec![
             text(&sink.name),
             text(sink.sink_type.as_str()),
             connected.map_or(Value::Null, Value::Bool),
-            position.map_or(Value::Null, |position| id(position.next)),
+            position.map_or(Value::Null, |position| id(position.next())),
             whole(position.map_or(0, |position| position.waiting)),
             (position.and_then(|position| position.last_delivered_at_ms))
                 .map_or(Value::Null, Value::Timestamp),
@@ -342,13 +398,20 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
             blocked.map_or(Value::Null, id),
             whole(position.map_or(0, |position| position.waiting_bytes)),
             sink.max_waiting_bytes.map_or(Value::Null, whole),
-            sink.max_attempts
+            sink.suspend_after_failures
                 .map_or(Value::Null, |n| whole(u64::from(n.get()))),
             text(match sink.overflow_policy {
                 SinkOverflowPolicy::DropOldest => "drop-oldest",
                 SinkOverflowPolicy::RefuseWrites => "refuse-writes",
             }),
             whole(position.map_or(0, |position| position.missed_deliveries)),
+            text(state),
+            whole(position.map_or(0, |p| p.failures_in_a_row.into())),
+            whole(position.map_or(0, |p| p.skipped)),
+            position
+                .as_ref()
+                .and_then(|p| p.reason())
+                .map_or(Value::Null, text),
         ];
         push(row, None)?;
     }
@@ -363,10 +426,36 @@ fn store_id(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
 /// A schedule's name and state, or a function's name and text, charged before copying either.
 fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     use crate::sql::ast::NamedDeclaration::{Function, Schedule};
+    let rows = if show.report == Report::Schedules {
+        from.offline()
+    } else {
+        vec![]
+    };
     for (declared, _) in from.catalog.named_values() {
         let (name, detail) = match (show.report, declared) {
             (Report::Schedules, Schedule(s)) => {
-                (&s.name, from.status_mode.schedule_state(&s.kind).as_str())
+                let Some(due) = from.catalog.schedules.get(&s.name) else {
+                    continue;
+                };
+                let state = match from.status_mode.schedule_state(&s.kind, due.suspended) {
+                    crate::types::ScheduleState::Unknown => {
+                        standing(&rows, &format!("schedule {}", s.name))
+                    }
+                    state => state.as_str(),
+                };
+                push(
+                    vec![
+                        text(&s.name),
+                        text(state),
+                        whole(due.at_ms),
+                        s.suspend_after_failures
+                            .map_or(Value::Null, |n| whole(n.get().into())),
+                        whole(due.failures_in_a_row.into()),
+                        due.last_failure.map_or(Value::Null, text),
+                    ],
+                    None,
+                )?;
+                continue;
             }
             (Report::Functions, Function(f)) => (&f.name, f.text.as_str()),
             _ => continue,
@@ -415,7 +504,7 @@ fn indexes(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     for (table, column) in columns(from.catalog, None, from.allowed)? {
         let parts = vector::partitions(read, column, table.dimension(column).get(), 0, None, held)?;
-        let row = index_row(table, column, &parts, from.wait);
+        let row = index_row(table, column, &parts);
         let row = row.ok_or_else(|| read.damaged("vector index totals overflow"))?;
         push(row, None)?;
     }
@@ -431,7 +520,7 @@ fn parts(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
         skip = skip.saturating_sub(has.max(u64::from(column.partition_key.is_empty())));
         left = left.map(|left| left - parts.len() as u64);
         for part in &parts {
-            push(partition_row(table, column, part, from.wait), None)?;
+            push(partition_row(table, column, part), None)?;
         }
     }
     Ok(())
@@ -552,10 +641,9 @@ fn state_name(state: State) -> &'static str {
 }
 
 /// What brings a partition, or a column, out of this state.
-fn recovery(state: State, wait: &str) -> &str {
+fn recovery(state: State) -> &'static str {
     match state {
-        State::Idle => "none",
-        State::Pending | State::Building => wait,
+        State::Idle | State::Pending | State::Building => "none",
         State::Stalled => "raise the memory limit",
         State::Full(false) => "raise the disk limit or free space",
         State::Full(true) => "free space on this disk",
@@ -580,12 +668,7 @@ fn key_object(column: &VectorColumn, tuple: &Key) -> String {
 }
 
 /// The row of `SHOW VECTOR_INDEXES` for one column, from all its partitions.
-fn index_row(
-    table: &Table,
-    column: &VectorColumn,
-    parts: &[Inspected],
-    wait: &str,
-) -> Option<Vec<Value>> {
+fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Option<Vec<Value>> {
     let sum = |of: fn(&Inspected) -> u64| parts.iter().map(of).try_fold(0_u64, u64::checked_add);
     let count = |of: fn(&Inspected) -> bool| parts.iter().filter(|part| of(part)).count() as u64;
     let optional = |number: Option<u64>| number.map_or(Value::Null, whole);
@@ -636,12 +719,12 @@ fn index_row(
         whole(unavailable),
         whole(count(|part| part.state >= State::Stalled)),
         text("fan_out"),
-        text(recovery(state, wait)),
+        text(recovery(state)),
     ])
 }
 
 /// The row of `SHOW VECTOR_PARTITIONS` for one partition of a column.
-fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected, wait: &str) -> Vec<Value> {
+fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<Value> {
     // Why the IVF is due or being built: the slots rows have left behind, when they
     // alone are enough; else what has changed since.
     let reason = match part.state {
@@ -676,7 +759,7 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected, wait: &
         whole(part.total - part.done),
         ivf(part.groups),
         ivf(part.probes),
-        text(recovery(part.state, wait)),
+        text(recovery(part.state)),
     ]
 }
 

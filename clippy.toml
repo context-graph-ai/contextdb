@@ -1,6 +1,8 @@
 # The one lint list of this workspace: calls the library never makes, and the clock read that
 # only its `system` module makes.
 disallowed-methods = [
+    { path = "contextdb::events::delivery::ConnectedSink::call", reason = "only maintenance/event_delivery.rs calls a program sink" },
+    { path = "contextdb::commit::triggers::Triggers::schedule_callback", reason = "only maintenance/schedules.rs takes a schedule's code" },
     { path = "std::thread::sleep", reason = "wait on something a process announces; the worker waits on its condition variable" },
     { path = "libc::poll", reason = "wait on OS descriptors only through system::poll_fds; a timed poll is allowed only when the OS offers no wakeup event" },
     { path = "std::thread::spawn", reason = "only system::launch starts maintenance and request-listener threads" },

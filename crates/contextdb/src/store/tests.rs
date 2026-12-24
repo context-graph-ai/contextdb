@@ -658,10 +658,8 @@ fn the_records_of_an_ivf_keep_their_keys_apart() {
 #[test]
 fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     let events = fresh_folder("event-boundaries");
-    let options = DatabaseOpenOptions {
-        maintenance: crate::Maintenance::Caller,
-        ..Default::default()
-    };
+    let mut options = DatabaseOpenOptions::default();
+    options.hold_background_work();
     let open = || crate::Database::open_with_options(&events, options.clone());
     let db = open().unwrap();
     for sql in [
@@ -672,6 +670,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
         "INSERT INTO t (a) VALUES (1)",
         "CREATE TABLE v (id INT PRIMARY KEY, x VECTOR(2) INDEXING_THRESHOLD 1)",
         "INSERT INTO v VALUES (1, [1.0, 0.0])",
+        "SET UNINDEXED_VECTOR_LIMIT 1",
     ] {
         db.execute(sql, &Default::default()).unwrap();
     }
@@ -751,7 +750,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
         tamper(&events, NUMBERS, |t| drop(t.remove(slot).unwrap()));
     }
     let db = open().unwrap();
-    db.run_maintenance_cycle().unwrap();
+    db.step_background_work().unwrap();
     db.close().unwrap();
     let pending = super::disk::vector_number_at(super::VectorNumber::Pending);
     tamper(&events, NUMBERS, |t| {
@@ -759,7 +758,7 @@ fn numbers_and_events_past_their_bounds_are_refused_or_damage() {
     });
     let db = open().unwrap();
     assert!(
-        matches!(db.run_maintenance_cycle(), Err(Error::StoreCorrupted { reason, .. })
+        matches!(db.step_background_work(), Err(Error::StoreCorrupted { reason, .. })
         if reason == "maintenance vectors remaining exceed their largest count")
     );
     db.close().unwrap();
@@ -911,7 +910,7 @@ fn each_pinned_commit_is_charged_its_roots_and_given_back_when_pruned() {
     };
     put(0);
     {
-        let read = store.data.begin_read().unwrap();
+        let read = store.data().begin_read().unwrap();
         let stats = read.open_table(ROWS).unwrap().stats().unwrap();
         assert_eq!(stats.tree_height(), 1, "one root page");
     }

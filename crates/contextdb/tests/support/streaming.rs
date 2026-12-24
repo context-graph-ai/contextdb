@@ -69,6 +69,11 @@ fn sql(db: &Database, text: &str, n: i64) {
 }
 fn seed(folder: &Path, case: usize, n: i64) {
     let db = support::open(folder);
+    let insert_large = || {
+        let large = params! {"large"=>"x".repeat(17 << 20)};
+        db.execute("INSERT INTO t VALUES(-1,$large,0)", &large)
+            .unwrap();
+    };
     support::declare(&db);
     if matches!(CASES[case].0, "queue" | "delivery") {
         sql(
@@ -76,11 +81,9 @@ fn seed(folder: &Path, case: usize, n: i64) {
             "CREATE EVENT TYPE added WHEN INSERT ON t INCLUDE (name); CREATE SINK outgoing TYPE callback; CREATE ROUTE notify EVENT added TO outgoing",
             n,
         );
-        db.execute(
-            "INSERT INTO t VALUES(-1,$large,0)",
-            &params! {"large"=>"x".repeat(17 << 20)},
-        )
-        .unwrap();
+    }
+    if CASES[case].0 == "queue" {
+        insert_large();
     }
     let tx = db.transaction().unwrap();
     for id in 0..=n {
@@ -93,6 +96,10 @@ fn seed(folder: &Path, case: usize, n: i64) {
         .unwrap();
     }
     tx.commit().unwrap();
+    // No later event passes one that has no room in memory, so the delivery's stands last.
+    if CASES[case].0 == "delivery" {
+        insert_large();
+    }
     sql(&db, CASES[case].1, n);
     if CASES[case].0 == "vectors" {
         let tx = db.transaction().unwrap();
@@ -105,7 +112,7 @@ fn seed(folder: &Path, case: usize, n: i64) {
         }
         tx.commit().unwrap();
         for _ in 0..3 {
-            db.run_maintenance_cycle().unwrap();
+            db.finish_background_work().unwrap();
         }
         sql(
             &db,
@@ -219,7 +226,7 @@ fn worker(role: support::Role) {
         let _connected = db
             .connect_sink("outgoing", None, {
                 let delivered = delivered.clone();
-                move |event| {
+                move |_, event, answer| {
                     assert!(
                         delivered
                             .lock()
@@ -227,7 +234,7 @@ fn worker(role: support::Role) {
                             .insert((event.event_id, event.route.clone())),
                         "event delivered twice"
                     );
-                    Ok(())
+                    answer.success()
                 }
             })
             .unwrap();
@@ -251,7 +258,7 @@ fn worker(role: support::Role) {
     let success = std::cell::Cell::new(false);
     let refused = measured("", || {
         let answer = if CASES[case].0 == "delivery" {
-            db.run_maintenance_cycle().map(|_| ())
+            db.finish_background_work().map(|_| ())
         } else {
             match db.execute(CASES[case].2, &params! {}) {
                 Err(Error::ForeignKeyViolation { .. }) if CASES[case].0 == "delete-parent" => {
@@ -260,7 +267,15 @@ fn worker(role: support::Role) {
                 answer => answer.map(|_| ()),
             }
         };
-        success.set(answer.is_ok());
+        let waits_for_memory = || {
+            db.maintenance_jobs().unwrap().iter().any(|job| {
+                matches!(&job.job, contextdb::JobName::Sink { sink } if sink == "outgoing")
+                    && matches!(&job.state, contextdb::JobState::Waits(what)
+                        if what.iter().any(|w| matches!(w, contextdb::WaitsFor::Memory { .. })))
+            })
+        };
+        // The delivery has done its work once only the event past the memory limit is owed.
+        success.set(answer.is_ok() && (CASES[case].0 != "delivery" || waits_for_memory()));
         match answer {
             Err(Error::DiskLimitExceeded { .. }) if mode == 3 => {
                 support::say("diskrefused 1");
@@ -276,8 +291,16 @@ fn worker(role: support::Role) {
     if CASES[case].0 == "delivery" {
         let delivered = delivered.lock().unwrap().len() as u64;
         assert!(delivered <= role.number("rows") + 1);
+        assert!(
+            success.get() || mode != 0 && (stop > 0 || mode == 3),
+            "with no fault the sink's job ends waiting for memory, for its last event"
+        );
         if success.get() {
-            assert_eq!(delivered, role.number("rows") + 1);
+            assert_eq!(
+                delivered,
+                role.number("rows") + 1,
+                "every event before the one past the memory limit is delivered, once"
+            );
         }
     }
     support::say(format!("calls {}", calls.load(Ordering::SeqCst)));
@@ -489,9 +512,9 @@ fn a_bulk_update_is_written_through_as_it_matches() {
     let connect = |db: &Database| {
         let heard = sent.clone();
         let _connected = db
-            .connect_sink("outgoing", None, move |event| {
+            .connect_sink("outgoing", None, move |_, event, answer| {
                 heard.lock().unwrap().push(pick(event.values()));
-                Ok(())
+                answer.success()
             })
             .unwrap();
     };
@@ -507,7 +530,7 @@ fn a_bulk_update_is_written_through_as_it_matches() {
         let (count, mut seen) = (|| sent.lock().unwrap().len(), usize::MAX);
         while seen != count() {
             seen = count();
-            db.run_maintenance_cycle().unwrap();
+            db.finish_background_work().unwrap();
         }
         let handed = [&sent, &felt].map(|h| std::mem::take(&mut *h.lock().unwrap()));
         let by_id = handed.map(|rows| {

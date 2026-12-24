@@ -71,7 +71,8 @@ fn release(
     (commit, erasing): (u64, bool),
     cover: &mut PeakLease,
     write: &redb::WriteTransaction,
-) -> Stored<()> {
+) -> Stored<bool> {
+    let mut owed = false;
     use redb::ReadableTableMetadata as _;
     let (mut held, mut gone) = (after.to_vec(), before.besides().collect::<Vec<_>>());
     if !versions.is_empty()? {
@@ -88,6 +89,7 @@ fn release(
             }
         } else if let Some((_, newest)) = versions.range(range)?.next_back().transpose()? {
             held.extend(record::decode_record(newest.value(), cover)?.besides());
+            owed = true;
             let mark = drop::mark(drop::VERSIONS, key);
             marks.insert_discard(mark.as_slice(), &commit.to_le_bytes()[..])?;
         }
@@ -95,7 +97,7 @@ fn release(
     for kept in unheld(&gone, &held) {
         remove_slices(beside, kept, write)?;
     }
-    Ok(())
+    Ok(owed)
 }
 
 /// The large values `held` holds that `next`, its next holder, does not: they go with it.
@@ -187,7 +189,8 @@ pub(super) fn write(
             if flag.value() == [super::through::ERASED] {
                 let tables = (&mut versions, &mut beside, &mut marks);
                 let gone = (Row::default(), &[][..]);
-                release(tables, &key.value()[2..], gone, erasing, &mut cover, &write)?;
+                changes.versions_owed |=
+                    release(tables, &key.value()[2..], gone, erasing, &mut cover, &write)?;
             }
         }
     }
@@ -304,7 +307,8 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
                         };
                         let tables = (&mut versions, &mut beside, &mut vectors);
                         let erasing = (commit, changes.erasing);
-                        release(tables, &key, (before, &after), erasing, &mut cover, write)?;
+                        changes.versions_owed |=
+                            release(tables, &key, (before, &after), erasing, &mut cover, write)?;
                     }
                     _ => {}
                 }

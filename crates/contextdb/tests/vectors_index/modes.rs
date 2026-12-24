@@ -139,7 +139,7 @@ fn a_column_below_its_size_pays_nothing_and_is_searched_whole() {
         support::run(&db, "DELETE FROM docs WHERE tag < 10").rows_affected(),
         400
     );
-    support::maintenance(&db);
+    support::index_all(&db);
     let partition = support::the_partition(&db);
     assert_eq!(support::whole(&partition, "tombstones"), 0);
     assert_eq!(lists(&partition), Value::Int64(1));
@@ -166,7 +166,7 @@ fn indexed_is_served_at_every_size() {
         let state = format!("{upto} rows and no cycle");
         support::assert_nearest(&db, &sql, &query, &wanted, &state);
     }
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(lists(&support::the_partition(&db)), Value::Int64(45));
     let stored = support::stored(&db, support::DOCS);
     let result = support::answer(&db, &sql, &query);
@@ -213,7 +213,7 @@ fn refused_whole_while_one_partition_is_behind(name: &str, clauses: &str, indexe
         );
     }
 
-    support::maintenance(&db);
+    support::index_all(&db);
     let result = support::answer(&db, &both, &query);
     support::assert_sound(&result, &stored, all, &query, 10, "after the cycles");
 }
@@ -258,7 +258,7 @@ fn auto_uses_ivfs_from_indexing_threshold_on() {
     let clauses = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 2000";
     let (_, db) = support::built("auto-threshold", DIMENSION, clauses, 1200);
     support::load_docs(&db, 1201..=2400, "b", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     assert_eq!(grouped(&db), [Value::Int64(35), Value::Int64(35)]);
     let stored = support::stored(&db, support::DOCS);
     let query = question(2);
@@ -283,7 +283,7 @@ fn auto_uses_ivfs_from_indexing_threshold_on() {
     let (_, db) = support::built("auto-below-declared", DIMENSION, clauses, 400);
     support::load_docs(&db, 401..=1000, "b", gathered);
     for _ in 0..3 {
-        support::maintenance(&db);
+        support::index_all(&db);
     }
     assert_eq!(grouped(&db), [Value::Null, Value::Null]);
     assert_eq!(index_bytes(&db), 0);
@@ -366,7 +366,7 @@ fn auto_searches_each_partition_by_what_its_ivf_saves() {
     support::run(&db, "DROP TABLE docs");
     support::declare_docs(&db, 4, "PARTITION_KEY (ctx) INDEXING_THRESHOLD 4");
     support::load_docs(&db, 1..=20, "a", |n| support::vector(n, 4));
-    support::maintenance(&db);
+    support::index_all(&db);
     support::load_docs(&db, 21..=25, "b", |n| support::vector(n, 4));
     support::run(&db, "UPDATE docs SET tag = 99 WHERE id >= 24");
     support::cycle(&db);
@@ -411,7 +411,7 @@ fn two_partitions_give_the_same_rows_and_work_in_either_order() {
     support::declare_docs(&db, DIMENSION, &clauses);
     support::run(&db, "CREATE INDEX docs_tag ON docs (tag)");
     support::load_docs(&db, 1..=2000, "a", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     let query = question(3);
     let ask =
         |mode: &str, f: &str| support::answer(&db, &support::by_mode(Some(f), mode, 10), &query);
@@ -558,7 +558,9 @@ fn writes_after_a_ivf_are_found_at_once() {
         );
     };
     check(&db, "before any cycle");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 2);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
     check(&db, "after sealing");
     let later = support::vector(70_003, DIMENSION);
     support::insert_doc(&db, 3002, "a", Some(later.clone())).unwrap();
@@ -586,7 +588,7 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
         let db = support::open(&folder);
         support::declare_docs(&db, WIDE, "INDEXING_THRESHOLD 128");
         support::load_docs(&db, 1..=ROWS, "a", |n| support::ringed(n, ROWS, WIDE));
-        support::maintenance(&db);
+        support::index_all(&db);
         assert_eq!(lists(&support::the_partition(&db)), Value::Int64(11));
         support::close(db);
 
@@ -665,7 +667,7 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
             support::found(&result, "bounded AUTO recovery"),
             support::found(&exact, "EXACT")
         );
-        support::maintenance(&db);
+        support::index_all(&db);
         assert!(support::word(&support::the_partition(&db), "maintenance_state") == "idle");
         support::answer(&db, &support::by_mode(filter, "INDEXED", 5), &query);
         support::close(db);
@@ -675,7 +677,7 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
         let c = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 128";
         let (f, db) = support::built("beside", SMALL, c, ROWS);
         support::load_docs(&db, 201..=200 + ROWS, "b", |n| support::gathered(n, SMALL));
-        support::maintenance(&db);
+        support::index_all(&db);
         support::close(db);
         support::raw::damage_binary_block(&f, 0);
         let q = support::ringed(64, ROWS, SMALL);
@@ -685,10 +687,10 @@ fn a_damaged_ivf_costs_a_find_only_the_work_already_spent() {
         let parts = support::shown(&db, "SHOW VECTOR_PARTITIONS");
         let down: Vec<_> = parts.iter().filter(|p| !up(p)).collect();
         assert_eq!(down.len(), 1);
-        assert!(support::word(down[0], "recovery_action") == "run a maintenance cycle");
+        assert!(support::word(down[0], "recovery_action") == "none");
         let ask = |c| support::search(&db, &support::by_mode(Some(c), "INDEXED", 5), q).is_ok();
         assert!(ask("ctx = 'a'") ^ ask("ctx = 'b'"));
-        support::maintenance(&db);
+        support::index_all(&db);
         assert!(support::shown(&db, "SHOW VECTOR_PARTITIONS").iter().all(up));
         assert!(ask("ctx = 'a'") && ask("ctx = 'b'"));
     }

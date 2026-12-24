@@ -361,13 +361,16 @@ fn memory_in_use_goes_back_when_a_result_is_dropped() {
     )
     .unwrap();
     let before_expiry = support::used(&db);
-    assert_eq!(db.run_maintenance_cycle().unwrap().expired_rows, Some(1000));
+    assert_eq!(
+        db.finish_background_work().unwrap().expired_rows,
+        Some(1000)
+    );
     assert_eq!(
         support::used(&db),
         before_expiry,
         "expiry releases its charge exactly once"
     );
-    assert_eq!(db.run_maintenance_cycle().unwrap().expired_rows, Some(0));
+    assert_eq!(db.finish_background_work().unwrap().expired_rows, Some(0));
     assert_eq!(
         support::used(&db),
         before_expiry,
@@ -846,10 +849,20 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
             support::data_file(&folder),
             support::watermark(&db),
         );
-        let refusal = db
-            .run_maintenance_cycle()
-            .expect_err("the step needs its page list");
-        requested.push(over_the_limit(refusal, limit).0);
+        let report = db.finish_background_work().unwrap();
+        assert_eq!(report.memory_refused, Some(true));
+        let jobs = db.maintenance_jobs().unwrap();
+        let job = jobs
+            .iter()
+            .find(|j| matches!(j.job, contextdb::JobName::Compaction))
+            .unwrap();
+        let contextdb::JobState::Waits(waits) = &job.state else {
+            panic!("{job:?}")
+        };
+        let [contextdb::WaitsFor::Memory { bytes }] = waits.as_slice() else {
+            panic!("{job:?}")
+        };
+        requested.push(*bytes as usize);
         let after = (
             reads.load(Ordering::SeqCst),
             support::data_file(&folder),
@@ -863,7 +876,7 @@ fn a_compaction_step_with_too_little_memory_is_refused_before_it_reads_a_page() 
         // With the memory the pass goes on a step a cycle, and a step moves a page.
         let db = opened(MemoryLimit::Default);
         let moved = (0..16).any(|_| {
-            let report = db.run_maintenance_cycle().expect("a cycle with memory");
+            let report = db.finish_background_work().expect("a cycle with memory");
             support::count(report.compacted_pages) > 0
         });
         assert!(moved, "the refused step was due: with memory it moves");

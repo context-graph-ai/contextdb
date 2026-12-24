@@ -34,7 +34,7 @@ fn two_columns(name: &str) -> (std::path::PathBuf, contextdb::Database) {
         "CREATE TABLE plain (id INTEGER PRIMARY KEY, e VECTOR(4))",
     );
     support::load_docs(&db, 1..=600, "a", |n| support::vector(n, 8));
-    assert_eq!(support::maintenance(&db), (1, 600));
+    assert_eq!(support::index_all(&db), (1, 600));
     support::load_docs(&db, 601..=1000, "b", |n| support::vector(n, 8));
     (folder, db)
 }
@@ -127,15 +127,12 @@ fn show_vector_indexes_describes_every_vector_column() {
             contextdb::serde_json::json!([])
         );
     };
-    // A handle whose cycles the caller drives says to run one; a read session cannot tell.
-    let driven = "run a maintenance cycle";
-    through(&db, "the writer", driven);
+    through(&db, "the writer", "none");
     let tx = db.transaction().expect("begin");
-    through(&tx, "a transaction", driven);
+    through(&tx, "a transaction", "none");
     tx.rollback();
     let reader = support::open_reader(&folder, None);
-    let unsure = "wait for the engine's cycle, or run one if you drive them";
-    through(&reader, "a read session", unsure);
+    through(&reader, "a read session", "none");
 }
 
 #[test]
@@ -147,7 +144,7 @@ fn show_vector_partitions_at_a_held_snapshot_lists_the_partition_a_later_delete_
         .into_one_moment()
         .unwrap();
     support::run(&db, "DELETE FROM docs WHERE ctx = 'a'");
-    support::maintenance(&db);
+    support::index_all(&db);
     let show = "SHOW VECTOR_PARTITIONS FOR docs.v";
     let keys = |rows: contextdb::QueryResult| rows.rows().len();
     assert_eq!(
@@ -224,7 +221,7 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
             ("maintenance_vectors_remaining", int(600)),
             ("lists", Value::Null),
             ("probes", Value::Null),
-            ("recovery_action", text("run a maintenance cycle")),
+            ("recovery_action", text("none")),
         ],
         "the sealed partition",
     );

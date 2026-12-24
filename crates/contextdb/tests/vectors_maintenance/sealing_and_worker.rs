@@ -29,22 +29,18 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         DIMENSION,
         "PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000000000",
     );
-    // 4,196 vectors leave 100 pending after the bounded 4,096-vector cycle.
+    // 4,196 vectors fit in the pending blocks of two partitions.
     let tx = db.transaction().expect("begin");
     support::insert_docs(&tx, 1..=4196, DIMENSION, |n| {
         String::from(if n <= 3000 { "a" } else { "b" })
     });
     tx.commit().expect("commit");
-    assert_eq!(
-        db.last_maintenance_cycle().unwrap(),
-        None,
-        "no cycle started by itself"
-    );
+    let before = support::watermark(&db);
     let db = support::reopen(db, &folder);
     assert_eq!(
-        db.last_maintenance_cycle().unwrap(),
-        None,
-        "nor does a reopen"
+        support::watermark(&db),
+        before,
+        "a held worker saves nothing on reopen"
     );
     let queries = [
         support::vector(94_001, DIMENSION),
@@ -82,16 +78,18 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     let reader = support::open_reader(&folder, None);
     assert_eq!(examined(&reader, "nothing sealed, a reader"), pending);
 
-    // The first cycle seals 4,096 vectors in one commit: the first in the order of partition
-    // and row key, so all of a and the first 1,096 of b. 100 of b stay pending.
+    // Neither a step nor a poll seals a partial block. Lowering the limit makes
+    // both partitions due. A step seals one partition.
+    assert_eq!(cycle(&db), (0, 4196));
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     let unsealed = support::watermark(&db);
-    let first = db.run_maintenance_cycle().unwrap();
+    let first = db.step_background_work().unwrap();
     assert_eq!(
         first.work_remaining,
         Some(true),
-        "100 vectors wait, so work remains"
+        "1196 vectors wait, so work remains"
     );
-    assert_eq!(vecmaint::done_left(&first.vector), (4096, 100));
+    assert_eq!(vecmaint::done_left(&first.vector), (3000, 1196));
     let after_first = support::watermark(&db);
     assert!(after_first > unsealed, "a cycle that sealed made no commit");
     let partly = examined(&db, "after the first cycle");
@@ -99,7 +97,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
 
     // The second seals the rest; later physical maintenance leaves the logical position alone.
     support::run(&db, "CREATE TABLE side (id INTEGER PRIMARY KEY)"); // a write between two cycles
-    assert_eq!(cycle(&db), (100, 0));
+    assert_eq!(cycle(&db), (1196, 0));
     let after_second = support::watermark(&db);
     assert!(
         after_second > after_first,
@@ -115,7 +113,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     let copy = support::folder("sealing-copy").join("snapshot");
     db.export_snapshot(&copy).expect("export");
     let waiting = support::open(&copy)
-        .run_maintenance_cycle()
+        .step_background_work()
         .unwrap()
         .compaction_waiting_on;
     assert_eq!(waiting, None, "a copy has no reader to wait on");
@@ -137,6 +135,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         );
     }
 
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
     // A cycle reports exactly the vectors that came to wait since the one before.
     // Ten new rows.
     support::insert_docs(&db, 4197..=4206, DIMENSION, |_| "a".to_owned());
@@ -145,7 +144,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         "INSERT INTO other VALUES (1, [1, 0, 0, 0, 0, 0, 0, 0])",
         "DROP TABLE other",
     ]);
-    assert_eq!(cycle(&db), (10, 0));
+    assert_eq!(support::seal_all(&db), 10);
     // A sealed row whose vector changes, twice, waits once.
     for fresh in [94_101, 94_102] {
         db.execute(
@@ -154,12 +153,12 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         )
         .expect("change a vector");
     }
-    assert_eq!(cycle(&db), (1, 0));
+    assert_eq!(support::seal_all(&db), 1);
     // Five new rows, of which two are deleted and one loses its vector before the cycle.
     support::insert_docs(&db, 4207..=4211, DIMENSION, |_| "b".to_owned());
     support::run(&db, "DELETE FROM docs WHERE id IN (4207, 4208)");
     support::run(&db, "UPDATE docs SET v = NULL WHERE id = 4209");
-    assert_eq!(cycle(&db), (2, 0));
+    assert_eq!(support::seal_all(&db), 2);
     // A row with no vector, and a sealed row that is deleted, leave nothing to seal.
     support::insert_doc(&db, 4212, "a", None).expect("a row with no vector");
     support::run(&db, "DELETE FROM docs WHERE id = 2");
@@ -172,7 +171,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     assert_eq!(support::watermark(&db), before);
     // A sealed row that moves to the other partition waits there.
     support::run(&db, "UPDATE docs SET ctx = 'b' WHERE id = 3");
-    assert_eq!(cycle(&db), (1, 0));
+    assert_eq!(support::seal_all(&db), 1);
     examined(&db, "at the end");
 
     // An empty store seals nothing; its internal metadata can still compact.
@@ -180,14 +179,14 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     let db = support::open(&folder);
     let before = support::watermark(&db);
     let report = db
-        .run_maintenance_cycle()
+        .step_background_work()
         .expect("a cycle of an empty store");
     let vector = report.vector;
     assert_eq!(
         [
             report.delivered,
             report.expired_rows,
-            report.deferred,
+            report.deferred_rows,
             vector.maintenance_vectors_done,
             vector.maintenance_vectors_remaining,
             vector.remaining_partitions,
@@ -236,6 +235,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     }
     assert_eq!(seals, 1, "64 one-row commits completed one block");
 
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     // A declared count seals its reaching commit. Once cycles finish their work,
     // a further idle cycle writes and syncs nothing.
     support::maintenance(&db);
@@ -256,7 +256,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     // Two cycles relocate metadata then retire and trim its pages; the third is idle.
     for step in 0..2 {
         let before = support::data_file(&folder);
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.step_background_work().unwrap();
         assert_eq!(vecmaint::done_left(&report.vector), (0, 0));
         assert!(
             support::data_file(&folder) <= before,
@@ -349,15 +349,15 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     support::declare_docs(&db, 768, "INDEXING_THRESHOLD 300");
     support::load_docs(&db, 1..=336, "a", |n| support::gathered(n, 768));
     until_rested(&db, &syncs, grouped);
-    // What the worker leaves is under one block; a caller seals it.
+    // No poll or step seals the four left in the partial block.
     let report = support::cycle(&db);
     assert_eq!(
         (
             count(report.maintenance_vectors_remaining),
             count(report.remaining_partitions)
         ),
-        (0, 0),
-        "a caller's cycle after the worker came to rest"
+        (4, 0),
+        "partial block after the worker came to rest"
     );
     // `close` stops the worker and joins it, so once it returns nothing holds the store, and
     // the door with the worker's end of the channel is let go.
@@ -379,7 +379,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
     support::declare_docs(&db, 16, "PARTITION_KEY (ctx) INDEXING_THRESHOLD 100");
     support::load_docs(&db, 1..=99, "a", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     assert!(!grouped(&db), "a column below its threshold groups nothing");
     support::load_docs(&db, 100..=100, "b", gathered);
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 120 SECONDS");
@@ -393,6 +393,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     let pending = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR docs.v").remove(1);
     assert_eq!(support::whole(&pending, "pending_tuples"), 1);
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 30 SECONDS");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
     let (db, syncs) = open_with_worker(&folder, true, None);
     until_rested(&db, &syncs, |db| {
@@ -440,10 +441,10 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     support::run(&db, "CREATE TABLE marks (id INT PRIMARY KEY)");
     support::declare_docs(&db, 16, "PARTITION_KEY(ctx) INDEXING_THRESHOLD 2000");
     support::load_docs(&db, 1..=10, "a", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     support::run(&db, "DELETE FROM docs WHERE id <= 2");
     support::load_docs(&db, 1001..=3000, "b", gathered);
-    support::maintenance(&db);
+    support::index_all(&db);
     support::close(db);
     let (db, syncs) = open_with_worker(&folder, true, None);
     support::run(&db, "DELETE FROM docs WHERE id BETWEEN 1001 AND 1010");
@@ -457,7 +458,12 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     support::run(&db, "DELETE FROM docs WHERE id > 1010");
     support::run(&db, "DELETE FROM marks");
     until_rested(&db, &syncs, |db| {
-        support::data_file(&folder) < before && db.last_maintenance_cycle().unwrap().is_some()
+        support::data_file(&folder) < before
+            && db
+                .maintenance_jobs()
+                .unwrap()
+                .iter()
+                .any(|j| j.job == contextdb::JobName::Compaction && j.finished > 0)
     });
     db.verify().unwrap();
     support::close(db);
@@ -526,7 +532,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         shift.fetch_add(60, Ordering::SeqCst);
         let before = io.load(Ordering::SeqCst);
         let length = support::data_file(&folder);
-        let report = db.run_maintenance_cycle().unwrap();
+        let report = db.step_background_work().unwrap();
         assert!(support::data_file(&folder) <= length);
         if io.load(Ordering::SeqCst) != before {
             quiet = 0;
@@ -548,9 +554,9 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     shift.fetch_add(60, Ordering::SeqCst);
     calls.store(0, Ordering::SeqCst);
     let before = io.load(Ordering::SeqCst);
-    assert_eq!(db.run_maintenance_cycle().unwrap().compacted_pages, Some(0));
+    assert_eq!(db.step_background_work().unwrap().compacted_pages, Some(0));
     assert_eq!(io.load(Ordering::SeqCst), before);
-    let cycle_calls = calls.load(Ordering::SeqCst);
+    assert!(calls.load(Ordering::SeqCst) > 0);
     let position = support::watermark(&db);
     support::close(db);
     for round in 0..2 {
@@ -581,16 +587,13 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         }));
         let db = Database::open_with_options(&folder, options).unwrap();
         at_open.recv().unwrap();
-        support::maintenance(&db);
         proceed.send(()).unwrap();
         entered.recv().unwrap();
         assert_eq!(support::watermark(&db), position);
         release.send(()).unwrap();
+        db.finish_background_work().unwrap();
+        assert_eq!(support::watermark(&db), position);
         support::close(db);
-        assert!(
-            calls.load(Ordering::SeqCst) <= cycle_calls + 3,
-            "no second cycle before the next poll interval"
-        );
         assert_eq!(
             io.load(Ordering::SeqCst),
             0,
@@ -625,9 +628,7 @@ impl contextdb::Clock for Faulty {
                 back.send(db).unwrap();
             }
             let mut watched = self.watched.lock().unwrap();
-            let reported = watched
-                .as_ref()
-                .is_some_and(|db| matches!(db.last_maintenance_cycle(), Ok(Some(_))));
+            let reported = watched.as_ref().is_some_and(|db| failure(db).is_some());
             let mut calls = self.calls.lock().unwrap();
             calls.0 += 1;
             let (n, fault) = (calls.0, (self.fault)(calls.0, reported));
@@ -687,9 +688,11 @@ impl contextdb::DatabasePlugin for Failing {
 
 /// The last cycle's failure once a cycle has reported, `Some(None)` after one that finished.
 fn failure(db: &Database) -> Option<Option<String>> {
-    db.last_maintenance_cycle()
-        .unwrap()
-        .map(|report| report.failure)
+    let jobs = db.maintenance_jobs().ok()?;
+    let job = jobs
+        .iter()
+        .find(|j| matches!(j.state, contextdb::JobState::Failed(_)));
+    (!jobs.is_empty()).then(|| job.and_then(|j| j.last_failure.clone()))
 }
 
 /// Creates the table `kept` of rows retained one second, with `rows` rows.
@@ -732,17 +735,18 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     kept(&db, 3000);
     now.fetch_add(10, Ordering::SeqCst);
     plugin.0.store(2, Ordering::SeqCst);
-    let error = db
-        .run_maintenance_cycle()
-        .expect_err("the second batch panics");
+    let report = db.finish_background_work().unwrap();
     assert!(
-        matches!(&error, contextdb::Error::MaintenanceFailed { reason } if reason == "panic: a maintenance commit fails")
+        report
+            .failure
+            .as_ref()
+            .is_some_and(|s| s.contains("panic: a maintenance commit fails")),
+        "{report:?}"
     );
-    let report = db.last_maintenance_cycle().unwrap().unwrap();
-    assert_eq!(report.failure, Some(error.to_string()));
     let first = count(report.expired_rows);
     assert!(first > 0 && support::int(&db, "SELECT COUNT(*) FROM kept") == 3000 - first as i64);
-    let report = db.run_maintenance_cycle().unwrap();
+    now.fetch_add(60, Ordering::SeqCst);
+    let report = db.finish_background_work().unwrap();
     assert_eq!(report.failure, None);
     assert_eq!(
         support::int(&db, "SELECT COUNT(*) FROM kept"),
@@ -751,21 +755,16 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     );
     support::close(db);
 
-    // A clock that fails at every call: the first read and one wake each give one attempt, and
-    // close interrupts the retry's wait.
+    // Worker and jobs read the clock independently. A failure belongs to the job.
     let folder = support::folder("failing-worker-clock");
     let (_clock, calls, options) = faulty(|_, _| true, 0);
     let db = Database::open_with_options(&folder, options).unwrap();
     assert_eq!(calls.recv().unwrap(), (1, true));
     db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
-    assert_eq!(calls.recv().unwrap(), (2, true));
-    assert!(clock_fails(failure(&db)));
+    while !clock_fails(failure(&db)) {
+        assert!(calls.recv().unwrap().1);
+    }
     support::close(db);
-    assert_eq!(
-        calls.try_recv().ok(),
-        None,
-        "one attempt followed the one wake"
-    );
 
     // A writer at the disk limit with every free page pinned waits in its admission, and is
     // woken by the failure of the attempt its own wake admits: no attempt reaches a cycle, so
@@ -783,7 +782,9 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
         matches!(&refused, Err(contextdb::Error::DiskLimitExceeded { operation: "write", hint, .. }) if *hint == reader),
         "{refused:?}"
     );
-    assert!(clock_fails(failure(&db)));
+    while !clock_fails(failure(&db)) {
+        assert!(calls.recv().unwrap().1);
+    }
     drop(held);
     support::close(db);
 
@@ -793,11 +794,12 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     let db = support::open(&folder);
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 1 SECONDS");
     support::close(db);
-    let (_clock, calls, options) = faulty(|n, _| n == 3, 0);
+    let (clock, calls, options) = faulty(|n, _| n == 3, 0);
     let db = Database::open_with_options(&folder, options).unwrap();
     let first: Vec<_> = (0..4).map(|_| calls.recv().unwrap()).collect();
     assert_eq!(first, [(1, false), (2, false), (3, true), (4, false)]);
     while failure(&db) != Some(None) {
+        clock.at.fetch_add(1, Ordering::SeqCst);
         calls.recv().unwrap();
     }
     support::close(db);
@@ -824,10 +826,14 @@ fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
     options.plugin = Some(plugin.clone());
     let db = Database::open_with_options(&folder, options).unwrap();
     kept(&db, 10);
-    clock.at.fetch_add(10, Ordering::SeqCst);
     plugin.0.store(1, Ordering::SeqCst);
+    clock.at.fetch_add(10, Ordering::SeqCst);
     db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
     failed.recv().unwrap();
+    while failure(&db) == Some(None) {
+        calls.recv().unwrap();
+    }
+    clock.at.fetch_add(1, Ordering::SeqCst);
     while failure(&db) != Some(None) || support::int(&db, "SELECT COUNT(*) FROM kept") > 0 {
         calls.recv().unwrap();
     }
@@ -951,12 +957,14 @@ fn a_reader_in_another_process_searches_while_the_writer_seals() {
     // a write changes the rows or the vectors waiting to be sealed, and a seal leaves fewer
     // vectors waiting and changes no row a search returns.
     let (seal, write) = (true, false);
-    let steps: [(bool, &dyn Fn()); 7] = [
-        (seal, &|| assert_eq!(cycle(&db), (4096, 1904))),
+    let steps: [(bool, &dyn Fn()); 10] = [
+        (seal, &|| assert_eq!(cycle(&db), (3000, 3000))),
         (write, &|| insert(6001..6501)),
-        (seal, &|| assert_eq!(cycle(&db), (2404, 0))),
+        (seal, &|| assert_eq!(cycle(&db), (250, 3250))),
+        (seal, &|| assert_eq!(cycle(&db), (3250, 0))),
         (write, &|| insert(6501..7001)),
-        (seal, &|| assert_eq!(cycle(&db), (500, 0))),
+        (seal, &|| assert_eq!(cycle(&db), (250, 250))),
+        (seal, &|| assert_eq!(cycle(&db), (250, 0))),
         (write, &|| {
             let tx = db.transaction().expect("begin");
             for id in 1..=300_i64 {
@@ -968,9 +976,18 @@ fn a_reader_in_another_process_searches_while_the_writer_seals() {
             }
             tx.commit().expect("commit");
         }),
-        (seal, &|| assert_eq!(cycle(&db), (300, 0))),
+        (seal, &|| assert_eq!(cycle(&db), (150, 150))),
+        (seal, &|| assert_eq!(cycle(&db), (150, 0))),
     ];
     for (sealed, step) in steps {
+        support::run(
+            &db,
+            if sealed {
+                "SET UNINDEXED_VECTOR_LIMIT 1"
+            } else {
+                "SET UNINDEXED_VECTOR_LIMIT DEFAULT"
+            },
+        );
         step();
         let line = newest();
         let was = commits.last().expect("a commit");

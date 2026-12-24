@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use contextdb::{Database, DatabaseOpenOptions, QueryResult, Value, WaitingOn, params};
+use contextdb::{Database, DatabaseOpenOptions, QueryResult, Value, WaitsFor, params};
 
 use support::{Child, Run, count};
 

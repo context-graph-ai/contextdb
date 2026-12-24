@@ -468,7 +468,7 @@ fn trigger(pair: Pair<'_>) -> Result<crate::types::TriggerDecl> {
 }
 
 /// `EVERY <n> SECONDS` or `EVERY '<n> <unit>'`: a positive interval in milliseconds. A schedule
-/// with no TX saves ticks in whole seconds only.
+/// with no callback saves ticks in whole seconds only.
 fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
     use crate::settings::interval_ms;
     let (every_ms, text) = match child(pair.clone(), Rule::schedule_seconds) {
@@ -487,7 +487,7 @@ fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
     let text = crate::types::excerpt(&text);
     match every_ms.filter(|ms| *ms > 0) {
         Some(ms) if saves_ticks && ms % 1000 != 0 => Err(Error::PlanError(format!(
-            "a schedule with no TX runs in whole seconds: {text}"
+            "a schedule without a callback runs in whole seconds: {text}"
         ))),
         Some(ms) => Ok(ms),
         None => Err(Error::PlanError(format!(
@@ -496,18 +496,18 @@ fn schedule_interval(pair: &Pair<'_>, saves_ticks: bool) -> Result<u64> {
     }
 }
 
-/// `TX (code) [MISSED_TICK_POLICY '<policy>' [WITHIN <n> SECONDS]]`: the Rust code a schedule runs
+/// `EXECUTE CALLBACK code [MISSED_TICK_POLICY '<policy>' [WITHIN <n> SECONDS]]`: the Rust code a schedule runs
 /// and what it does with ticks it missed.
 fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<ScheduleKind> {
     let policy = child(pair.clone(), Rule::missed_tick_clause);
     let missed_tick_policy = policy
         .clone()
         .map(|p| string(&first(p)).trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "skip-and-audit".into());
+        .unwrap_or_else(|| "skip".into());
     let missed_tick_policy = match missed_tick_policy.as_str() {
-        "skip-and-audit" => MissedTickPolicy::SkipAndAudit,
+        "skip" => MissedTickPolicy::Skip,
         "catch-up" => MissedTickPolicy::CatchUp,
-        "fail-loud" => MissedTickPolicy::FailLoud,
+        "fail-and-audit" => MissedTickPolicy::FailAndAudit,
         _ => {
             let policy = crate::types::excerpt(&missed_tick_policy);
             return Err(Error::PlanError(format!(
@@ -530,7 +530,8 @@ fn callback_schedule(pair: &Pair<'_>, code: String) -> Result<ScheduleKind> {
 fn sink(pair: Pair<'_>, name: String) -> Result<crate::types::SinkDecl> {
     use crate::types::{SinkDecl, SinkOverflowPolicy, SinkType};
     let mut sink_type = SinkType::Callback;
-    let (mut max_waiting_bytes, mut overflow_policy, mut max_attempts) = (None, None, None);
+    let (mut max_waiting_bytes, mut overflow_policy, mut suspend_after_failures) =
+        (None, None, None);
     for clause in pair.into_inner() {
         match clause.as_rule() {
             Rule::sink_function => {
@@ -557,9 +558,9 @@ fn sink(pair: Pair<'_>, name: String) -> Result<crate::types::SinkDecl> {
                         }
                     });
             }
-            Rule::max_attempts => {
-                once(max_attempts.is_some(), "MAX_ATTEMPTS")?;
-                max_attempts = Some(number(&first(clause), "MAX_ATTEMPTS")?);
+            Rule::suspend_after_failures => {
+                once(suspend_after_failures.is_some(), "SUSPEND_AFTER_FAILURES")?;
+                suspend_after_failures = Some(number(&first(clause), "SUSPEND_AFTER_FAILURES")?);
             }
             _ => {}
         }
@@ -569,7 +570,7 @@ fn sink(pair: Pair<'_>, name: String) -> Result<crate::types::SinkDecl> {
         sink_type,
         max_waiting_bytes,
         overflow_policy: overflow_policy.unwrap_or_default(),
-        max_attempts,
+        suspend_after_failures,
     })
 }
 
@@ -600,6 +601,20 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
         Rule::create_event_type_stmt => EventType(EventTypeDecl {
             name,
             source: match child(pair.clone(), Rule::schedule_source) {
+                Some(p) if has(&p, Rule::missed) => EventSource::ScheduleMissed {
+                    schedule: first_ident(p),
+                },
+                Some(p) if has(&p, Rule::suspended) => {
+                    if p.as_str()[..4].eq_ignore_ascii_case("sink") {
+                        EventSource::SinkSuspended {
+                            sink: first_ident(p),
+                        }
+                    } else {
+                        EventSource::ScheduleSuspended {
+                            schedule: first_ident(p),
+                        }
+                    }
+                }
                 Some(schedule) => EventSource::Schedule {
                     schedule: first_ident(schedule),
                 },
@@ -635,6 +650,9 @@ pub(super) fn named_declaration(pair: Pair<'_>) -> Result<Statement> {
             Schedule(ScheduleDecl {
                 name,
                 every_ms,
+                suspend_after_failures: child(pair.clone(), Rule::suspend_after_failures)
+                    .map(|p| number(&first(p), "SUSPEND_AFTER_FAILURES"))
+                    .transpose()?,
                 kind,
             })
         }
