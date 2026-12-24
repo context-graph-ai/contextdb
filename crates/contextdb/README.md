@@ -2202,7 +2202,7 @@ options, the exit statuses and the JSON forms.
 [Performance](../../docs/performance/README.md) lists each speed or size promise, its counted
 guard and the last measured result. Each result names its machine, measurement date and source
 commit. A new figure is measured at landing; the earlier results remain dated historical evidence.
-`./numbers.sh` prints descriptive figures when run on a machine with the stated fixtures.
+`./scripts/numbers.sh` prints descriptive figures when run on a machine with the stated fixtures.
 
 ## Questions
 

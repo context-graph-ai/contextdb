@@ -47,7 +47,7 @@ jobs:
         run: |
           cargo install --git https://github.com/context-graph-ai/cargo-strata --branch main --locked --root "$RUNNER_TEMP/strata" cargo-strata
           grep -oE 'cargo-strata [^ ]+ \(git\+[^)]+\)' "$RUNNER_TEMP/strata/.crates2.json"
-          PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --config strata.toml
+          PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --config .config/strata.toml
       - name: Shipped lines are at most the stated number and within 500 of it
         run: |
           lines=$(find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)')
@@ -56,7 +56,7 @@ jobs:
           test "$lines" -le "$SHIPPED_LINES"
           test "$lines" -gt "$((SHIPPED_LINES - 500))"
       - name: Every public item the storage library adds has a caller in the store module
-        run: ./fork-entry-points.sh
+        run: ./scripts/fork-entry-points.sh
       - name: No shipped file is longer than 1,500 lines
         run: test -z "$(find crates/contextdb/src crates/contextdb-cli/src -name '*.rs' ! -name tests.rs -exec wc -l {} + | awk '$2 != "total" && $1 > 1500')"
       - name: No test-only name in shipped code

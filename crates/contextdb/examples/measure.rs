@@ -47,7 +47,7 @@
 //! its folder after it was closed.
 //!
 //! This program measures. Only `measure bound` passes or fails, on its bar; no test reads what
-//! it prints, and `numbers.sh` is what runs it.
+//! it prints, and `scripts/numbers.sh` is what runs it.
 
 #[path = "../tests/support/sightings.rs"]
 mod sightings;

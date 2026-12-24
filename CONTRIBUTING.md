@@ -19,7 +19,8 @@ cargo +1.90 check --workspace --locked
 
 The [workspace README](README.md#hosted-checks) describes the full CI checks,
 including release tests and the instruction-cost comparison. The
-[performance guide](docs/performance/README.md) records the measurement procedures.
+[performance guide](docs/performance/README.md) records the measurement procedures,
+and the [scripts index](scripts/README.md) lists the local CI, audit, and measurement scripts.
 
 ## Pull requests
 

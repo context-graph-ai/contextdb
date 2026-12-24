@@ -36,7 +36,7 @@
 //!
 //! "Held" is the bytes of the values put in: a UUID 16, a number or TXID 8, a flag 1, a text or
 //! JSON its bytes, a vector four a number. The folder must be missing or empty. This program
-//! measures. It never passes or fails, no test reads what it prints, and `numbers.sh` is what
+//! measures. It never passes or fails, no test reads what it prints, and `scripts/numbers.sh` is what
 //! runs it.
 
 // Public, so that what this program does not use of what the three programs share is not

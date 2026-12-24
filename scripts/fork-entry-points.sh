@@ -2,7 +2,7 @@
 # Lists the public items contextdb-redb adds over the published redb it is built on, and fails
 # for each one that nothing in the library's store module calls:
 #
-#     ./fork-entry-points.sh
+#     ./scripts/fork-entry-points.sh
 #
 # Cargo fetches redb 5.0.0 as published and the contextdb-redb commit this workspace names. An
 # item counts as public when it is a `pub` method or associated constant, or a top-level `pub`
@@ -10,7 +10,8 @@
 # script, one per line with the reason after the name, are skipped; the check fails when that file
 # names an item the fork no longer adds.
 set -u
-cd "$(dirname "$0")" || exit 1
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+cd "$script_dir/.." || exit 1
 scratch=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$scratch"' EXIT
 store=crates/contextdb/src/store
@@ -34,7 +35,7 @@ added=$({ items "$base" | sed 's/^/base /'; items "$fork" | sed 's/^/head /'; } 
     awk '$1 == "base" { seen[substr($0, 6)] = 1; next } !(substr($0, 6) in seen) { print substr($0, 6) }' | while read -r file name where; do
     if [ "$where" = indented ] || printf '%s\n' "$exports" | grep -qw "$name"; then echo "$name $file"; fi
 done | sort -u -k1,1)
-allowed=$(cut -d' ' -f1 fork-entry-points.allow) || exit 1
+allowed=$(cut -d' ' -f1 "$script_dir/fork-entry-points.allow") || exit 1
 stale=$(for name in $allowed; do printf '%s\n' "$added" | grep -q "^$name " || printf '%s ' "$name"; done)
 [ -z "$stale" ] || { echo "fork-entry-points.allow names items the fork no longer adds: $stale"; exit 1; }
 checked=$(printf '%s\n' "$added" | awk -v allowed=" ${allowed//$'\n'/ } " 'index(allowed, " " $1 " ") == 0')

@@ -38,7 +38,7 @@ beyond the nine `AGENTS.md` names. `AGENTS.md` says how a change is made so that
 The lint job also runs:
 
 ```sh
-./fork-entry-points.sh
+./scripts/fork-entry-points.sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
 ```
 
@@ -101,7 +101,7 @@ UPDATE_EXPECTED=1 cargo test -p contextdb --test sql
 
 ## Measurements
 
-`./numbers.sh` prints the numbers in the library's README for the commit it is run at. It only
+`./scripts/numbers.sh` prints the numbers in the library's README for the commit it is run at. It only
 measures: it never passes or fails, and the check does not run it.
 
 The lines about vector search are taken by the programs in `crates/contextdb/examples/`, the generated

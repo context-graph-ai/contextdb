@@ -295,3 +295,5 @@ cargo nextest run -p contextdb a_fresh_store_is_one_folder_and_works_with_no_con
 
 SQL_SCRIPT=keys.sql cargo test -p contextdb --test sql
 ```
+
+The scripts of this workspace are listed in [`scripts/README.md`](scripts/README.md).

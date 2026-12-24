@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# box.sh ordinary|home <example> <arguments ...>
+# ./scripts/box.sh ordinary|home <example> <arguments ...>
 #
 # Runs one example of the contextdb crate in one of the two machines the engine's bars are
 # stated for, and prints that machine after every line the example prints:
@@ -26,7 +26,7 @@ shift 2
 program=$(cargo build --quiet --release --locked -p contextdb \
   --example "$example" --message-format=json | grep -o "\"executable\":\"[^\"]*/$example\"" \
   | tail -n 1 | cut -d '"' -f 4)
-[ -n "$program" ] || { echo "box.sh: no example $example" >&2; exit 2; }
+[ -n "$program" ] || { echo "scripts/box.sh: no example $example" >&2; exit 2; }
 first=${cpus%%[-,]*}
 khz=$(cat "/sys/devices/system/cpu/cpu$first/cpufreq/cpuinfo_max_freq")
 export BOX_HOST_KHZ=$khz

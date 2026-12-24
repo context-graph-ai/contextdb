@@ -2,7 +2,7 @@
 # Prints the numbers this workspace is held to, one per line as `name value unit`, for the
 # commit it is run at:
 #
-#     ./numbers.sh
+#     ./scripts/numbers.sh
 #
 # Run it on a machine that is doing nothing else. It measures and never passes or fails, and
 # nothing in the check runs it. A number it could not take is printed as `unavailable`. It
@@ -35,7 +35,7 @@
 # and the most the process held), and IMPORT_OLD_WALL=<seconds> is the wall time of the same
 # import on the old engine at contextdb 56dccfdc, printed beside it.
 set -u
-cd "$(dirname "$0")" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 scratch=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$scratch"' EXIT
 

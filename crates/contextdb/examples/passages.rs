@@ -66,7 +66,7 @@
 //! passage's five other columns and 3,072 for its vector.
 //!
 //! This program measures. It never passes or fails, no test reads what it prints, and
-//! `numbers.sh` is what runs it. It prints nothing of a passage but counts, sizes and times.
+//! `scripts/numbers.sh` is what runs it. It prints nothing of a passage but counts, sizes and times.
 
 mod support;
 
