@@ -14,7 +14,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 pest = "=2.9.6"
 pest_derive = "=2.9.6"
 # contextdb-redb 1.0.0+redb.5.0.0
-redb = { package = "contextdb-redb", git = "https://github.com/context-graph-ai/redb", rev = "2d0cda11f7fa60d08b676389a8ffa49440513ed5", version = "=1.0.0", features = ["cache_metrics"] }
+redb = { package = "contextdb-redb", git = "https://github.com/context-graph-ai/redb", rev = "c3d1a22697034561afeb789e6e20206df9f10937", version = "=1.0.0", features = ["cache_metrics"] }
 serde = { version = "1", features = ["derive"] }
 # Numbers in a stored JSON value are read back exactly as they were written.
 serde_json = { version = "1", features = ["float_roundtrip"] }

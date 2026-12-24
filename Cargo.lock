@@ -189,7 +189,7 @@ dependencies = [
 [[package]]
 name = "contextdb-redb"
 version = "1.0.0+redb.5.0.0"
-source = "git+https://github.com/context-graph-ai/redb?rev=2d0cda11f7fa60d08b676389a8ffa49440513ed5#2d0cda11f7fa60d08b676389a8ffa49440513ed5"
+source = "git+https://github.com/context-graph-ai/redb?rev=c3d1a22697034561afeb789e6e20206df9f10937#c3d1a22697034561afeb789e6e20206df9f10937"
 dependencies = [
  "libc",
 ]
