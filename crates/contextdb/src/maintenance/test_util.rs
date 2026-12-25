@@ -182,6 +182,7 @@ impl super::jobs::Jobs {
                 && !super::jobs::jobs_with_work(
                     self,
                     super::jobs::Now(crate::system::now_millis(&*open.clock)),
+                    self.active.load(SeqCst) == 0,
                 )
                 .is_empty(),
         );
@@ -249,7 +250,7 @@ impl super::State {
 #[derive(Default)]
 pub(super) struct Steps(#[cfg(any(test, feature = "test-util"))] Option<Vec<Job>>);
 impl Steps {
-    pub(super) fn select(&mut self, _jobs: &Jobs, _ready: &mut Vec<Job>) {
+    pub(super) fn select(&mut self, _jobs: &Jobs, _ready: &mut Vec<Job>, _alone: bool) {
         #[cfg(any(test, feature = "test-util"))]
         {
             if _jobs.control.held && _jobs.state.vacuum_requested() {
@@ -260,7 +261,7 @@ impl Steps {
             }
             let first = self.0.get_or_insert_with(|| _ready.clone());
             _ready.retain(|job| first.contains(job));
-            if _jobs.active.load(SeqCst) != 0 {
+            if !_alone {
                 _ready.clear();
             } else {
                 _ready.truncate(1);
@@ -275,7 +276,6 @@ impl Steps {
         #[cfg(any(test, feature = "test-util"))]
         if _jobs.control.requested()
             && _idle
-            && _jobs.active.load(SeqCst) == 0
             && (_jobs.control.single() || _jobs.state.counts.calling.load(SeqCst) == 0)
             && _jobs.signal.changes() == _seen
         {

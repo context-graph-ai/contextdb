@@ -76,20 +76,23 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         };
         let interval = open.interval.load(SeqCst);
         let now = system::sample(&*open.clock).unwrap_or_default();
-        let mut ready = jobs_with_work(jobs, Now(now));
+        // Read once for the whole look: were a run to end between two reads, a job that gave up
+        // its place would start again past those refused memory.
+        let mut alone = jobs.active.load(SeqCst) == 0;
+        let mut ready = jobs_with_work(jobs, Now(now), alone);
         if !started.load(SeqCst) {
             // Opening with a lower limit may itself have to wait for disk space.
             ready.retain(|j| j.priority() <= super::jobs::Priority::FreesDisk);
         }
-        steps.select(jobs, &mut ready);
-        let idle = ready.is_empty();
+        steps.select(jobs, &mut ready, alone);
+        let idle = alone && ready.is_empty();
         let mut first = None;
         for job in ready {
             let priority = job.priority();
             if signal.stopped() || first.is_some_and(|p| p < priority) {
                 break;
             }
-            if jobs.start(job, &open) {
+            if jobs.start(job, &open, std::mem::take(&mut alone)) {
                 first = Some(priority);
             }
         }

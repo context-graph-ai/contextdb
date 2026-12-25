@@ -685,7 +685,7 @@ impl Failure {
 }
 
 pub(crate) struct Now(pub(crate) i64);
-pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now) -> Vec<Job> {
+pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, alone: bool) -> Vec<Job> {
     let Some(open) = jobs.store.upgrade() else {
         return vec![];
     };
@@ -705,7 +705,6 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now) -> Vec<Job> {
     open.quota
         .wake_on_return(list.iter().any(Standing::memory_wait));
     let free = open.quota.free_for_runs();
-    let alone = jobs.active.load(SeqCst) == 0;
     let mut found: Vec<_> = list
         .iter()
         .filter(|s| s.ready(now.0, free, recovered, alone))
@@ -740,12 +739,8 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now) -> Vec<Job> {
 pub(super) const STACK: u64 = 2 << 20;
 impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
-    pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore) -> bool {
-        let stack = if self.active.load(SeqCst) == 0 {
-            0
-        } else {
-            STACK
-        };
+    pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> bool {
+        let stack = if alone { 0 } else { STACK };
         let memory = open.quota.lease(stack, "background work");
         let mut list = ordered(&self.list);
         let entry = list.iter_mut().find(|s| s.job == job).unwrap();
