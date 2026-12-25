@@ -108,8 +108,8 @@ impl Drop for Held<'_> {
 }
 
 /// Work staged under the turn it holds, to be committed by that turn alone. It lends out its
-/// parts, never the work as a whole.
-pub(crate) struct Stage<'a>(pub(super) Held<'a>, pub(super) Staged);
+/// parts, never the work as a whole. The work comes first: its snapshot is let go before the turn.
+pub(crate) struct Stage<'a>(pub(super) Staged, pub(super) Held<'a>);
 
 /// The work of a transaction. A program's own handle counts it until commit or drop.
 pub(crate) struct Draft {
@@ -150,7 +150,7 @@ impl Draft {
         } else {
             open.writing_turn_after_deleting_old_events(&|| open.schema_still_valid(&staged))?
         };
-        Stage(held, staged).commit(CommitKind::User)
+        Stage(staged, held).commit(CommitKind::User)
     }
 
     /// The parts a statement changes.
@@ -179,12 +179,12 @@ type Params = HashMap<String, Value>;
 impl<'a> Held<'a> {
     pub(crate) fn save_schedule(self, schedule: &str, draft: Draft) -> Result<()> {
         let next = draft.next.unwrap();
-        Stage(self, draft.staged).commit(CommitKind::Run { schedule, next })
+        Stage(draft.staged, self).commit(CommitKind::Run { schedule, next })
     }
     /// Work begun under the turn, numbered at its commit.
     pub(crate) fn begin(self) -> Result<Stage<'a>> {
         let staged = self.0.begin()?;
-        Ok(Stage(self, staged))
+        Ok(Stage(staged, self))
     }
 
     /// Begins a planned statement, keeping INSERT's row changes in memory for upserts
@@ -197,7 +197,7 @@ impl<'a> Held<'a> {
     /// and written through when `through` says so.
     pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
         let mut stage = self.begin()?;
-        let (open, staged) = (stage.0.0, &mut stage.1);
+        let (open, staged) = (stage.1.0, &mut stage.0);
         staged.number = open.execution_number(staged.changes.base())?;
         staged.reader = reader.clone();
         staged.changes.set_number(staged.number);
@@ -211,12 +211,12 @@ impl<'a> Held<'a> {
 impl Stage<'_> {
     /// Marks the work as a statement run alone with delivery held.
     pub(crate) fn alone(&mut self, alone: bool) {
-        self.1.alone = alone;
+        self.0.alone = alone;
     }
 
     /// The parts a statement or a maintenance step changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
-        self.1.work()
+        self.0.work()
     }
 
     /// Runs one planned statement through the store whose turn this is.
@@ -227,9 +227,9 @@ impl Stage<'_> {
         params: &Params,
         generation: u64,
     ) -> Result<QueryResult> {
-        let reader = self.1.reader.clone();
-        let open = self.0.0;
-        open.run(plan, text, params, &mut self.1, &reader, generation)
+        let reader = self.0.reader.clone();
+        let open = self.1.0;
+        open.run(plan, text, params, &mut self.0, &reader, generation)
     }
 
     /// Commits the work through the one commit function of the store whose turn it holds.
@@ -241,7 +241,7 @@ impl Stage<'_> {
     /// Commits the work as [`Self::commit`] does, answering a refusal with the write's own error
     /// kept apart from any error of cleaning up after it.
     pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
-        let Stage(held, staged) = self;
+        let Stage(staged, held) = self;
         let open = held.0;
         open.commit_as(held, staged, OpenStore::commit_to_store, kind)
             .map(drop)
@@ -253,7 +253,7 @@ impl Stage<'_> {
         kind: CommitKind<'_>,
         publish: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
-        let Stage(held, staged) = self;
+        let Stage(staged, held) = self;
         let open = held.0;
         let (staged, written) = open
             .write_settled(&held, staged, OpenStore::commit_to_store, kind)
@@ -272,7 +272,7 @@ impl Stage<'_> {
     /// and counts from nothing. The code comes back beside the result, for the statement to let
     /// go once it holds no lock.
     pub(crate) fn commit_dropping_sink(self, dropping: &str) -> (Result<()>, Detached) {
-        let Stage(held, staged) = self;
+        let Stage(staged, held) = self;
         let open = held.0;
         let kind = CommitKind::User;
         let (staged, written) =
@@ -290,7 +290,7 @@ impl Stage<'_> {
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
-        let Stage(held, staged) = self;
+        let Stage(staged, held) = self;
         held.0
             .commit_as(
                 held,
@@ -314,7 +314,7 @@ impl Stage<'_> {
             Err(error) if self.changes.missing_pages.is_none() => return Err(error.into()),
             Err(error) => error,
         };
-        let Stage(held, staged) = self;
+        let Stage(staged, held) = self;
         Err(held
             .0
             .delete_old_events_after_refusal(&held, staged.release(), error))
@@ -364,7 +364,7 @@ impl Refusal {
 impl std::ops::Deref for Stage<'_> {
     type Target = Staged;
     fn deref(&self) -> &Staged {
-        &self.1
+        &self.0
     }
 }
 
@@ -976,10 +976,9 @@ impl OpenStore {
     /// Finishes a commit once it is written to `data`:
     ///
     /// 1. A `PURGE` publishes the moment it erased to.
-    /// 2. The turn is let go.
-    /// 3. The plug-in and subscribers hear of the commit, and maintenance or delivery is woken
-    ///    when there is work for it.
-    /// 4. The commit's own memory is given back.
+    /// 2. Maintenance or delivery is woken when there is work for it.
+    /// 3. The commit's own memory and snapshot are given back, or after step 4 with a plug-in.
+    /// 4. The turn is let go, and the plug-in and subscribers hear of the commit.
     /// 5. Old events the first batch left are deleted, each batch under a turn of its own.
     fn after_commit(
         &self,
@@ -997,11 +996,12 @@ impl OpenStore {
         if wake != 0 {
             self.signal.name(wake);
         }
+        let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
+        // Past the turn only the plug-in reads the write's snapshot, and counts as a reader.
+        let read = self.plugin.is_some().then_some(staged);
         drop(held);
-        let changes = &staged.changes;
-        let (commit, left) = (event.commit, changes.more_retention.unwrap_or(0));
-        self.confirmed(changes, staged.source, event);
-        drop(staged);
+        self.confirmed(read.as_ref(), event);
+        drop(read);
         // The write is saved, so a failure here is not its own. The job deletes what is left.
         let _ = self.delete_for_write(commit, left);
         published.map(|()| disk)

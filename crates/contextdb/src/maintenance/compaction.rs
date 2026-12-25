@@ -192,6 +192,8 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             }
         }
     }
+    // Asked before the turn is given back: the next write's own snapshot is no reader.
+    let readers = open.store.readers_hold()?;
     drop(held);
     open.store
         .remember(|space| space.retry = Default::default());
@@ -200,7 +202,6 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     }
     let more = step.go_on(Saved::Yes, packed.moved);
     state.count(|c| *c.compacted_pages.get_or_insert(0) += packed.moved);
-    let readers = open.store.readers_hold()?;
     if ended {
         (*window, _) = (Some(now), open.store.surplus());
     }

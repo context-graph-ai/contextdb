@@ -72,9 +72,9 @@ impl OpenStore {
         }));
         result
     }
-    pub(crate) fn confirmed(&self, changes: &ChangeSet, source: CommitSource, event: CommitEvent) {
+    pub(super) fn confirmed(&self, read: Option<&Staged>, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.host(|plugin| plugin.after_commit(changes, source))
+            read.map(|s| self.host(|plugin| plugin.after_commit(&s.changes, s.source)))
         }));
         let (subscribers, sent, dropped) = &mut *ordered(&self.subscribers);
         fn keep<T>(

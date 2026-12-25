@@ -121,9 +121,9 @@ impl OpenStore {
     /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
     pub(super) fn define(&self, turn: Held<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
         let mut stage = turn.stage(true, &Reader::admin())?;
-        let result = self.stage_definitions(&definitions, &mut stage.1, false);
+        let result = self.stage_definitions(&definitions, &mut stage.0, false);
         let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
-        stage.1.definitions_approved = true;
+        stage.0.definitions_approved = true;
         stage.commit(CommitKind::User)
     }
 
