@@ -604,95 +604,51 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     }
 }
 
-/// A host clock for the worker's failure rows. Each call off the test's thread is numbered and
-/// sent with whether it panics, which `fault` decides from the number and from whether the
-/// handle `watched` holds can read a cycle's report; `step` seconds pass at each. A handle in
-/// `closing` is closed by the next such call, and the refused handle is sent back.
-struct Faulty {
-    test: std::thread::ThreadId,
-    at: AtomicU64,
-    step: u64,
-    fault: fn(u64, bool) -> bool,
-    calls: Mutex<(u64, mpsc::Sender<(u64, bool)>)>,
-    watched: Mutex<Option<Database>>,
-    closing: Mutex<Option<(Database, mpsc::Sender<Database>)>>,
-}
-impl contextdb::Clock for Faulty {
+/// A clock whose second is what `F` answers. `F` runs on the thread that asks for the time.
+struct Asked<F>(F);
+impl<F: Fn() -> u64 + Send + Sync + 'static> contextdb::Clock for Asked<F> {
     fn now(&self) -> std::time::SystemTime {
-        let mut at = self.at.load(Ordering::SeqCst);
-        if std::thread::current().id() != self.test {
-            if let Some((db, back)) = self.closing.lock().unwrap().take() {
-                let Err(contextdb::CloseError::StillHeld(db)) = db.close() else {
-                    panic!("the worker's own thread closed the store it runs");
-                };
-                back.send(db).unwrap();
-            }
-            let mut watched = self.watched.lock().unwrap();
-            let reported = watched.as_ref().is_some_and(|db| failure(db).is_some());
-            let mut calls = self.calls.lock().unwrap();
-            calls.0 += 1;
-            let (n, fault) = (calls.0, (self.fault)(calls.0, reported));
-            let _ = calls.1.send((n, fault));
-            at = self.at.fetch_add(self.step, Ordering::SeqCst);
-            if fault {
-                let held = watched.take();
-                drop((calls, watched, held));
-                panic!("the clock fails at call {n}");
-            }
-        }
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs((self.0)())
     }
 }
 
-/// A clock whose calls `fault` makes panic, the receiver of its calls, and options that open
-/// with it and the engine's worker.
-fn faulty(
-    fault: fn(u64, bool) -> bool,
-    step: u64,
-) -> (
-    Arc<Faulty>,
-    mpsc::Receiver<(u64, bool)>,
-    DatabaseOpenOptions,
-) {
-    let (told, calls) = mpsc::channel();
-    let clock = Arc::new(Faulty {
-        test: std::thread::current().id(),
-        at: AtomicU64::new(1_700_000_000),
-        step,
-        fault,
-        calls: Mutex::new((0, told)),
-        watched: Mutex::new(None),
-        closing: Mutex::new(None),
+/// Options whose clock stands at second 10, before the first poll interval is over, and panics
+/// on every thread but the test's while `broken` holds.
+fn breaking_clock(broken: &Arc<AtomicBool>) -> DatabaseOpenOptions {
+    let (test, broken) = (std::thread::current().id(), broken.clone());
+    support::clock_options(Arc::new(Asked(move || {
+        let fails = std::thread::current().id() != test && broken.load(Ordering::SeqCst);
+        assert!(!fails, "the clock fails");
+        10
+    })))
+}
+
+/// Calls `code` in `before_commit` of each commit a job makes, and in none of the test's own.
+fn at_job_commits(options: &mut DatabaseOpenOptions, code: impl Fn() + Send + Sync + 'static) {
+    struct AtCommit<F>(std::thread::ThreadId, F);
+    impl<F: Fn() + Send + Sync> contextdb::DatabasePlugin for AtCommit<F> {
+        fn before_commit(
+            &self,
+            _: &contextdb::ChangeSet,
+            _: contextdb::CommitSource,
+        ) -> contextdb::Result<()> {
+            if std::thread::current().id() != self.0 {
+                (self.1)();
+            }
+            Ok(())
+        }
+    }
+    options.plugin = Some(Arc::new(AtCommit(std::thread::current().id(), code)));
+}
+
+/// Makes every commit of a job panic while the answer holds, as it does at first.
+fn failing_job_commits(options: &mut DatabaseOpenOptions) -> Arc<AtomicBool> {
+    let broken = Arc::new(AtomicBool::new(true));
+    let fails = broken.clone();
+    at_job_commits(options, move || {
+        assert!(!fails.load(Ordering::SeqCst), "a maintenance commit fails");
     });
-    let options = support::clock_options(clock.clone());
-    (clock, calls, options)
-}
-
-/// A host plug-in whose `before_commit` panics at the commit that brings `0` from 1 to 0, counting
-/// none on the thread `skip`, and tells `fired` first.
-struct Failing(AtomicU64, Option<std::thread::ThreadId>, mpsc::Sender<()>);
-impl contextdb::DatabasePlugin for Failing {
-    fn before_commit(
-        &self,
-        _: &contextdb::ChangeSet,
-        _: contextdb::CommitSource,
-    ) -> contextdb::Result<()> {
-        if self.1 != Some(std::thread::current().id()) && self.0.fetch_sub(1, Ordering::SeqCst) == 1
-        {
-            let _ = self.2.send(());
-            panic!("a maintenance commit fails");
-        }
-        Ok(())
-    }
-}
-
-/// The last cycle's failure once a cycle has reported, `Some(None)` after one that finished.
-fn failure(db: &Database) -> Option<Option<String>> {
-    let jobs = db.maintenance_jobs().ok()?;
-    let job = jobs
-        .iter()
-        .find(|j| matches!(j.state, contextdb::JobState::Failed(_)));
-    (!jobs.is_empty()).then(|| job.and_then(|j| j.last_failure.clone()))
+    broken
 }
 
 /// Creates the table `kept` of rows retained one second, with `rows` rows.
@@ -708,147 +664,262 @@ fn kept(db: &Database, rows: i64) {
     );
 }
 
-#[test]
-fn a_failed_maintenance_turn_is_published_and_retried_from_committed_work() {
-    if let Some(role) = support::role() {
-        let mut options = DatabaseOpenOptions::default();
-        options.deadline = Some(std::time::UNIX_EPOCH);
-        support::close(support::open_with(&role.folder, options).expect("the store is free"));
-        return support::say("opened");
+/// The job that removes the expired rows of `kept`.
+fn expiry_of_kept() -> JobName {
+    JobName::ExpiredRows {
+        table: "kept".into(),
     }
-    let test = "a_failed_maintenance_turn_is_published_and_retried_from_committed_work";
-    let clock_fails = |failure: Option<Option<String>>| {
-        failure
-            .flatten()
-            .is_some_and(|f| f.contains("the clock fails at call"))
-    };
+}
 
-    // Caller-driven: the second batch of an expiry panics in its commit. The cycle returns the
-    // failure and reports it beside the first batch's rows; the next cycle goes on from the
-    // committed batch, so the failed batch's rows go then. No worker runs, so close is ok.
+/// What `maintenance_jobs` says of one job.
+fn job(db: &Database, name: &JobName) -> contextdb::MaintenanceJob {
+    let jobs = db.maintenance_jobs().expect("a handle that sees every job");
+    let found = jobs.iter().find(|job| job.job == *name).cloned();
+    found.unwrap_or_else(|| panic!("{name:?} is among the jobs"))
+}
+
+/// Asserts that the last failure of `job` names `cause`. It stays when the job runs again.
+fn assert_told(job: &contextdb::MaintenanceJob, cause: &str) {
+    let told = job.last_failure.as_deref().unwrap_or_default();
+    assert!(
+        told.contains(cause),
+        "the job says why it failed ({cause}): {job:?}"
+    );
+}
+
+/// Asserts that `job`, which nothing can start now, stands failed for `cause`.
+fn assert_failed(job: &contextdb::MaintenanceJob, cause: &str) {
+    assert!(
+        matches!(job.state, JobState::Failed(_)),
+        "the failure is the state of the job: {job:?}"
+    );
+    assert_told(job, cause);
+}
+
+#[test]
+fn a_failed_second_batch_of_expiry_is_reported_keeps_the_first_and_a_later_run_finishes() {
     let now = Arc::new(AtomicU64::new(1_700_000_000));
     let mut options = at_clock(&now);
-    let (fired, _) = mpsc::channel();
-    let plugin = Arc::new(Failing(AtomicU64::new(u64::MAX), None, fired));
-    options.plugin = Some(plugin.clone());
+    // Every batch after the first fails, however often it is tried, until more are allowed.
+    let allowed = Arc::new(AtomicU64::new(1));
+    let left = allowed.clone();
+    at_job_commits(&mut options, move || {
+        let one = left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        assert!(one.is_ok(), "a maintenance commit fails");
+    });
     let db = support::open_with(&support::folder("failed-expiry-batch"), options).unwrap();
     kept(&db, 3000);
     now.fetch_add(10, Ordering::SeqCst);
-    plugin.0.store(2, Ordering::SeqCst);
     let report = db.finish_background_work().unwrap();
+    let failure = report.failure.as_deref().unwrap_or_default();
     assert!(
-        report
-            .failure
-            .as_ref()
-            .is_some_and(|s| s.contains("panic: a maintenance commit fails")),
-        "{report:?}"
+        failure.contains("panic: a maintenance commit fails"),
+        "the failed batch is reported: {report:?}"
     );
     let first = count(report.expired_rows);
-    assert!(first > 0 && support::int(&db, "SELECT COUNT(*) FROM kept") == 3000 - first as i64);
+    assert!(
+        (1..3000).contains(&first),
+        "the report counts the batch before the failed one: {report:?}"
+    );
+    assert_eq!(
+        support::int(&db, "SELECT COUNT(*) FROM kept"),
+        3000 - first as i64,
+        "the first batch stays removed and the failed one removed nothing"
+    );
+
+    allowed.store(u64::MAX, Ordering::SeqCst);
     now.fetch_add(60, Ordering::SeqCst);
     let report = db.finish_background_work().unwrap();
-    assert_eq!(report.failure, None);
+    assert_eq!(report.failure, None, "the later run does not fail");
+    assert_eq!(
+        count(report.expired_rows),
+        3000 - first,
+        "the later run goes on after the first batch"
+    );
     assert_eq!(
         support::int(&db, "SELECT COUNT(*) FROM kept"),
         0,
-        "{report:?}"
+        "the later run finishes: {report:?}"
     );
     support::close(db);
+}
 
-    // Worker and jobs read the clock independently. A failure belongs to the job.
-    let folder = support::folder("failing-worker-clock");
-    let (_clock, calls, options) = faulty(|_, _| true, 0);
-    let db = Database::open_with_options(&folder, options).unwrap();
-    assert_eq!(calls.recv().unwrap(), (1, true));
-    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
-    while !clock_fails(failure(&db)) {
-        assert!(calls.recv().unwrap().1);
-    }
+#[test]
+fn a_failure_of_the_clock_on_the_worker_is_published() {
+    // The worker's own look at the clock fails as well, and must not end it.
+    let options = breaking_clock(&Arc::new(AtomicBool::new(true)));
+    let db = support::open_with(&support::folder("failing-worker-clock"), options).unwrap();
+    db.finish_background_work().unwrap();
+    assert_failed(&job(&db, &JobName::Compaction), "the clock fails");
     support::close(db);
+}
 
-    // A writer at the disk limit with every free page pinned waits in its admission, and is
-    // woken by the failure of the attempt its own wake admits: no attempt reaches a cycle, so
-    // only a published failure wakes it, and it is refused for the pinned pages.
-    let (_clock, calls, options) = faulty(|_, _| true, 0);
-    let pinned = support::folder("failing-worker-at-the-limit");
-    let db = Database::open_with_options(&pinned, options).unwrap();
-    assert_eq!(calls.recv().unwrap(), (1, true));
-    let held = support::pinned_at_the_limit(&db, &pinned);
+#[test]
+fn a_writer_at_the_disk_limit_behind_a_reader_is_refused_while_the_jobs_fail() {
+    let folder = support::folder("failing-worker-at-the-limit");
+    // The jobs start by themselves, so the writer waits for them; compaction only ever fails.
+    let options = breaking_clock(&Arc::new(AtomicBool::new(true)));
+    let db = Database::open_with_options(&folder, options).unwrap();
+    let held = support::pinned_at_the_limit(&db, &folder);
     let body = params! {"body" => support::letters(1, 3000)};
     let refused = db.execute("INSERT INTO t VALUES (1, $body)", &body);
     let reader = "a reader on an older commit holds the freed space; end that reader or raise the \
                   disk limit";
     assert!(
         matches!(&refused, Err(contextdb::Error::DiskLimitExceeded { operation: "write", hint, .. }) if *hint == reader),
-        "{refused:?}"
+        "a failed job frees nothing, so the writer is told what holds the room: {refused:?}"
     );
-    while !clock_fails(failure(&db)) {
-        assert!(calls.recv().unwrap().1);
-    }
+    assert_told(&job(&db, &JobName::Compaction), "the clock fails");
     drop(held);
     support::close(db);
+}
 
-    // One failure of a turn's clock read with no later wake: the interval alone admits the next
-    // attempt, whose cycle clears the failure.
+#[test]
+fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
+    // The first thread other than the test's to ask for the time is the worker, which asks once
+    // at each look for jobs. It tells the second it was given.
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let (looked, looks) = mpsc::channel();
+    let (test, worker) = (std::thread::current().id(), std::sync::OnceLock::new());
+    let second = now.clone();
+    let mut options = support::clock_options(Arc::new(Asked(move || {
+        let (asks, now) = (std::thread::current().id(), second.load(Ordering::SeqCst));
+        if asks != test && asks == *worker.get_or_init(|| asks) {
+            looked.send(now).ok();
+        }
+        now
+    })));
+    let broken = failing_job_commits(&mut options);
     let folder = support::folder("worker-retry-interval");
-    let db = support::open(&folder);
+    let db = Database::open_with_options(&folder, options).unwrap();
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 1 SECONDS");
-    support::close(db);
-    let (clock, calls, options) = faulty(|n, _| n == 3, 0);
-    let db = Database::open_with_options(&folder, options).unwrap();
-    let first: Vec<_> = (0..4).map(|_| calls.recv().unwrap()).collect();
-    assert_eq!(first, [(1, false), (2, false), (3, true), (4, false)]);
-    while failure(&db) != Some(None) {
-        clock.at.fetch_add(1, Ordering::SeqCst);
-        calls.recv().unwrap();
-    }
-    support::close(db);
-
-    // The sole handle, moved into the clock, is refused on the worker's thread and given back;
-    // closed from the test's thread, the store is free for another process.
-    let (clock, _calls, options) = faulty(|_, _| false, 0);
-    let db = Database::open_with_options(&folder, options).unwrap();
-    let (back, given) = mpsc::channel();
-    *clock.closing.lock().unwrap() = Some((db, back));
-    support::close(given.recv().unwrap());
-    let lines = Child::start(test, "opener", &folder).end();
-    assert_eq!(lines, ["opened"]);
-
-    // A batch's commit panics on the worker: the cycle publishes it, and the retry an interval
-    // later expires the rows.
-    let (clock, calls, mut options) = faulty(|_, _| false, 0);
-    let (fired, failed) = mpsc::channel();
-    let plugin = Arc::new(Failing(
-        AtomicU64::new(u64::MAX),
-        Some(std::thread::current().id()),
-        fired,
-    ));
-    options.plugin = Some(plugin.clone());
-    let db = Database::open_with_options(&folder, options).unwrap();
     kept(&db, 10);
-    plugin.0.store(1, Ordering::SeqCst);
-    clock.at.fetch_add(10, Ordering::SeqCst);
-    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
-    failed.recv().unwrap();
-    while failure(&db) == Some(None) {
-        calls.recv().unwrap();
-    }
-    clock.at.fetch_add(1, Ordering::SeqCst);
-    while failure(&db) != Some(None) || support::int(&db, "SELECT COUNT(*) FROM kept") > 0 {
-        calls.recv().unwrap();
-    }
-    support::close(db);
+    now.fetch_add(10, Ordering::SeqCst);
+    db.finish_background_work().unwrap();
+    assert_told(&job(&db, &expiry_of_kept()), "a maintenance commit fails");
 
-    // The clock read after a sealing cycle fails: it is told after the cycle's own report, and
-    // a wake retries it.
-    let (clock, calls, options) = faulty(|_, reported| reported, 60);
-    let db = Database::open_with_options(support::folder("worker-sealing-clock"), options).unwrap();
-    *clock.watched.lock().unwrap() = Some(db.clone());
-    while !calls.recv().unwrap().1 {}
-    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
-    while failure(&db) != Some(None) {
-        calls.recv().unwrap();
+    broken.store(false, Ordering::SeqCst);
+    let due = now.fetch_add(1, Ordering::SeqCst) + 1;
+    // The first look at the new second starts the job; by the second look that start is over.
+    let seen = looks.iter().filter(|second| *second == due).take(2);
+    assert_eq!(seen.count(), 2, "the worker looks for jobs by itself");
+    let expiry = job(&db, &expiry_of_kept());
+    assert!(
+        !matches!(expiry.state, JobState::Failed(_)),
+        "a second is the poll interval, so the job runs again and its failure is cleared: \
+         {expiry:?}"
+    );
+    support::close(db);
+}
+
+#[test]
+fn a_last_handle_closed_on_the_worker_is_given_back_and_another_process_can_open() {
+    if let Some(role) = support::role() {
+        let mut options = DatabaseOpenOptions::default();
+        options.deadline = Some(std::time::UNIX_EPOCH);
+        support::close(support::open_with(&role.folder, options).expect("the store is free"));
+        return support::say("opened");
     }
+    let test = "a_last_handle_closed_on_the_worker_is_given_back_and_another_process_can_open";
+    let (give, given) = mpsc::channel::<Database>();
+    let (back, closed) = mpsc::channel();
+    // The first thread other than the test's to ask for the time is the worker, at its first
+    // look for jobs. It waits there for the handle.
+    let (main, given) = (std::thread::current().id(), Mutex::new(Some(given)));
+    let options = support::clock_options(Arc::new(Asked(move || {
+        if std::thread::current().id() != main {
+            let first = given.lock().unwrap().take();
+            if let Some(db) = first.and_then(|given| given.recv().ok()) {
+                back.send(db.close()).ok();
+            }
+        }
+        1_700_000_000
+    })));
+    let folder = support::folder("closed-on-the-worker");
+    give.send(Database::open_with_options(&folder, options).unwrap())
+        .unwrap();
+    let closed = closed.recv().expect("the worker closes the handle");
+    let Err(contextdb::CloseError::StillHeld(db)) = closed else {
+        panic!("the worker cannot end the store it runs: {closed:?}");
+    };
+    support::close(db);
+    let lines = Child::start(test, "opener", &folder).end();
+    assert_eq!(lines, ["opened"], "the close by the test let the store go");
+}
+
+#[test]
+fn a_batch_that_panics_is_published_and_its_rows_expire_when_it_runs_again() {
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let mut options = at_clock(&now);
+    let broken = failing_job_commits(&mut options);
+    let db = support::open_with(&support::folder("panicking-batch"), options).unwrap();
+    kept(&db, 10);
+    now.fetch_add(10, Ordering::SeqCst);
+    db.finish_background_work().unwrap();
+    let expiry = job(&db, &expiry_of_kept());
+    assert_failed(&expiry, "panic: a maintenance commit fails");
+    assert_eq!(
+        support::int(&db, "SELECT COUNT(*) FROM kept"),
+        10,
+        "a batch that panics removes nothing"
+    );
+
+    broken.store(false, Ordering::SeqCst);
+    now.fetch_add(60, Ordering::SeqCst);
+    db.finish_background_work().unwrap();
+    let again = job(&db, &expiry_of_kept());
+    assert!(
+        !matches!(again.state, JobState::Failed(_)),
+        "the run that succeeds ends the failure: {again:?}"
+    );
+    assert_eq!(
+        again.last_failure, expiry.last_failure,
+        "the latest failure of this open can still be read"
+    );
+    assert_eq!(
+        support::int(&db, "SELECT COUNT(*) FROM kept"),
+        0,
+        "the rows expire when the batch runs again"
+    );
+    support::close(db);
+}
+
+#[test]
+fn a_failure_of_the_clock_after_a_sealing_run_is_told_and_a_wake_runs_it_again() {
+    let broken = Arc::new(AtomicBool::new(false));
+    let mut options = breaking_clock(&broken);
+    // A commit reads the clock after its plug-in: the first partition's commit is whole, and
+    // the clock fails in the second's.
+    let (commits, breaks) = (AtomicU64::new(0), broken.clone());
+    at_job_commits(&mut options, move || {
+        let second = commits.fetch_add(1, Ordering::SeqCst) == 1;
+        breaks.fetch_or(second, Ordering::SeqCst);
+    });
+    let db = support::open_with(&support::folder("worker-sealing-clock"), options).unwrap();
+    support::declare_docs(&db, 16, "PARTITION_KEY (ctx)");
+    support::load_docs(&db, 1..=3, "a", gathered);
+    support::load_docs(&db, 4..=5, "b", gathered);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    db.finish_background_work().unwrap();
+    let sealing = JobName::WaitingVectors {
+        table: "docs".into(),
+        column: "v".into(),
+    };
+    let failed = job(&db, &sealing);
+    assert_failed(&failed, "the clock fails");
+    assert_eq!(failed.finished, 3, "what was sealed before stays reported");
+
+    // The clock still stands before the poll interval's end, so only the wake of the setting
+    // can run the job again.
+    broken.store(false, Ordering::SeqCst);
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
+    db.finish_background_work().unwrap();
+    let again = job(&db, &sealing);
+    assert!(
+        !matches!(again.state, JobState::Failed(_)),
+        "the woken run ends the failure: {again:?}"
+    );
+    assert_eq!(again.finished, 5, "the woken run seals the rest");
     support::close(db);
 }
 

@@ -28,8 +28,8 @@ env:
   # only by the maintainer, never inside a fix (AGENTS.md). Neither size ever passes 150,000
   # lines or 1,000 tests.
   SHIPPED_LINES: 50500
-  TESTS: 870
-  TEST_LINES: 64000
+  TESTS: 880
+  TEST_LINES: 64500
 
 jobs:
   lint:

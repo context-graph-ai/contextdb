@@ -8,10 +8,12 @@ mod support;
 mod vecmaint;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use contextdb::{Database, DatabaseOpenOptions, QueryResult, Value, WaitsFor, params};
+use contextdb::{
+    Database, DatabaseOpenOptions, JobName, JobState, QueryResult, Value, WaitsFor, params,
+};
 
 use support::{Child, Run, count};
 
