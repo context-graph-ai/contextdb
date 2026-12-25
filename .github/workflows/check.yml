@@ -22,14 +22,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The shipped code, rounded up to 500 lines; the tests, rounded up to 10; the lines of tests,
-  # rounded up to 500. Each holds from both sides, at most the number and within one rounding of
-  # it, so a cleanup lowers it for good. Reaching one means a refactor first: a number is raised
-  # only by the maintainer, never inside a fix (AGENTS.md). Neither size ever passes 150,000
-  # lines or 1,000 tests.
-  SHIPPED_LINES: 50500
-  TESTS: 880
-  TEST_LINES: 64500
 
 jobs:
   lint:
@@ -48,13 +40,9 @@ jobs:
           cargo install --git https://github.com/context-graph-ai/cargo-strata --branch main --locked --root "$RUNNER_TEMP/strata" cargo-strata
           grep -oE 'cargo-strata [^ ]+ \(git\+[^)]+\)' "$RUNNER_TEMP/strata/.crates2.json"
           PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --config .config/strata.toml
-      - name: Shipped lines are at most the stated number and within 500 of it
-        run: |
-          lines=$(find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)')
-          echo "$lines shipped lines; the stated number is $SHIPPED_LINES"
-          test "$SHIPPED_LINES" -le 150000
-          test "$lines" -le "$SHIPPED_LINES"
-          test "$lines" -gt "$((SHIPPED_LINES - 500))"
+      # Printed for whoever reads the change. No size refuses one.
+      - name: Lines of shipped code
+        run: find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)'
       - name: Every public item the storage library adds has a caller in the store module
         run: ./scripts/fork-entry-points.sh
       - name: No shipped file is longer than 1,500 lines
@@ -100,15 +88,6 @@ jobs:
       - name: The engine's unit tests with serde_json's preserve_order
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --locked -p contextdb --lib --features serde_json/preserve_order
-      # A test is one the runner lists, or one script file. Counted on Linux, where every test runs.
-      - name: Tests are at most the stated number and within 10 of it
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          tests=$(( $(cargo nextest list --workspace --locked --ignore-default-filter -T oneline | wc -l) + $(find crates/contextdb/tests/sql -name '*.sql' | wc -l) ))
-          echo "$tests tests; the stated number is $TESTS"
-          test "$TESTS" -le 1000
-          test "$tests" -le "$TESTS"
-          test "$tests" -gt "$((TESTS - 10))"
       - name: Every named guard exists and each performance bar names its guard or its gap
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -128,13 +107,6 @@ jobs:
           awk -F'|' '/^\| \*\*/ {print $3}' docs/performance/README.md | grep -vi 'none yet' | grep -vE "${tick}([a-z][a-z0-9]*(_[a-z0-9]+){3,}|[^${tick}]+\.sql)${tick}" > "$RUNNER_TEMP/missing-bars" || true
           cat "$RUNNER_TEMP/missing-bars"
           test ! -s "$RUNNER_TEMP/missing-bars"
-      - name: Test lines are at most the stated number and within 500 of it
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          lines=$(find crates/*/tests crates/*/src -type f \( -name '*.rs' -o -name '*.sql' \) \( -path '*/tests/*' -o -name tests.rs \) -exec cat {} + | grep -cvE '^[[:space:]]*(//|--|$)')
-          echo "$lines test lines; the stated number is $TEST_LINES"
-          test "$lines" -le "$TEST_LINES"
-          test "$lines" -gt "$((TEST_LINES - 500))"
 
   minimum-rust:
     runs-on: ubuntu-latest

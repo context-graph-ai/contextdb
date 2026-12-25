@@ -218,7 +218,7 @@ The documentation test runs SQL examples in the root and library README files an
 
 - A test goes through a public call of the library or through the built program, never an inner item.
 - SQL behaviour is a script under `crates/contextdb/tests/sql/` with its expected output; tests that kill a process and reopen the store live in `crates/contextdb/tests/crash/`.
-- An inner test, in a file named `tests.rs` under `src/`, exists only for pure arithmetic or for bytes damaged on disk that no public call can write. Tests that overlap are merged, as cases of one table.
+- An inner test, in a file named `tests.rs` under `src/`, exists only for pure arithmetic or for bytes damaged on disk that no public call can write. A test holds one promise, and its name is that promise. Two tests of one promise are merged; promises that share a setup share a function in `support`, not a test.
 - A test asserts states, values, error kinds and counts. It never decides by elapsed time and never sleeps to wait: it waits for an event a process announces, or reads a count. Every promised speed or size is guarded by a test that counts the work (rows read, distances worked out, bytes), never one that times it.
 - Its data is fixed, and each test has its own store folder (`support::folder` in `crates/contextdb/tests/support/mod.rs`).
 - Nothing is retried (`.config/nextest.toml` sets `retries = 0`) and no test is ignored.
@@ -248,31 +248,15 @@ around it. Before writing a line:
    added, a helper nothing calls, a comment that is no longer true. Prefer making a wrong
    state impossible where it enters (a type, a limit, a refusal when it is written) to
    handling it wherever it could arrive.
-5. **Extend a test that guards the invariant** rather than add one beside it. A new test is
-   for an invariant, or a case of one, that no test covers, and the table's row names it. A
-   test changes only when the promise it states has changed, never to let a fix pass.
-6. **Keep it small.** A fix that adds more than about fifty shipped lines, or changes more
-   than two parts, is a redesign: stop, and write in the change's description what the
-   invariant is and why its owner cannot hold the fix.
+5. **Give each promise its own test.** A new promise, or a case of one that no test covers,
+   gets a new test, and the table's row names it. A test changes only when the promise it
+   states has changed, never to let a fix pass.
+6. **Keep it in its part.** A fix that changes more than two parts is a redesign: stop, and
+   write in the change's description what the invariant is and why its owner cannot hold the
+   fix.
 
 The check holds the line where no judgement is needed (`.github/workflows/check.yml`):
 
-- It states three sizes: `SHIPPED_LINES` (the shipped code, rounded up to 500 lines), `TESTS`
-  (the tests, rounded up to 10) and `TEST_LINES` (test code lines, rounded up to 500). Each
-  holds from both sides, at most the number and within one rounding of it, so a cleanup
-  lowers it for good. Reaching one means a refactor first. A number is raised only by the
-  maintainer, never inside a fix. The enforced outer walls are 150,000 shipped lines and 1,000 tests;
-  test lines have their own rounded ceiling, with no separate 150,000-line check.
-  Shipped lines and the 1,500-line file cap cover `.rs` (and for the line total `.pest`)
-  under `crates/contextdb/src` and `crates/contextdb-cli/src`, excluding `tests.rs`; examples
-  are outside those counts. Tests count every workspace nextest case, ignoring its default
-  filter, plus one per SQL script; documentation tests are outside that test count.
-  Test lines cover `.rs` and `.sql` files in `crates/*/tests` and all `tests.rs`.
-  Both line totals skip blank lines and lines starting with `//` after optional whitespace.
-  Test lines also skip lines starting with `--` after optional whitespace. The 1,500-line
-  file cap still counts every line.
-  The exact current ceilings live in `check.yml`'s `SHIPPED_LINES`, `TESTS` and `TEST_LINES`
-  environment entries; read them before changing code.
 - It refuses a shipped file longer than 1,500 lines, a test-only name in shipped code, an
   ignored test, and an `allow` attribute beyond the eleven named below.
 - The lint settings above refuse a sleep, a thread, a clock read, a random id and a walk

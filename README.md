@@ -26,12 +26,9 @@ cargo +1.90 check --workspace --locked
 ```
 
 The last line checks the oldest Rust the packages declare (`rustup toolchain install 1.90`
-first). The workflow also states three sizes: the library and the program in lines rounded up to 500
-(`SHIPPED_LINES`), the tests in number rounded up to 10 (`TESTS`) and the lines of tests rounded
-up to 500 (`TEST_LINES`). It fails when one is passed or is no longer within that distance, and
-`AGENTS.md` says when a number may be moved. It also refuses a shipped file longer
+first). The workflow prints the lines of shipped code. It refuses a shipped file longer
 than 1,500 lines, a test-only name in shipped code, an ignored test and an `allow` attribute
-beyond the nine `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
+beyond the eleven `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
 
 ## Hosted checks
 
@@ -42,14 +39,9 @@ The lint job also runs:
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
 ```
 
-The workflow checks shipped lines, test cases, test lines, file lengths, test-only names,
-ignored tests, allow attributes and named documentation guards. Exact ceilings are its
-`SHIPPED_LINES`, `TESTS` and `TEST_LINES` environment entries. Shipped lines and the
-1,500-line file limit cover the two workspace members' source trees, excluding `tests.rs`;
-examples are excluded. The test-case count adds all nextest cases (including
-those outside the default filter) and one per SQL script, excluding doc tests.
-Test lines count the `.rs` and `.sql` files under `crates/*/tests` and every `tests.rs`, skipping
-blank lines and lines that begin with `//` or `--`.
+The workflow also checks file lengths, test-only names, ignored tests, allow attributes and
+named documentation guards. The 1,500-line file limit covers the two workspace members' source
+trees, excluding `tests.rs`.
 
 The default nextest filter in `.config/nextest.toml` leaves out 17 terms: the million-row
 load and the million-row append, the 100,000- and million-sighting scale tests, the whole
