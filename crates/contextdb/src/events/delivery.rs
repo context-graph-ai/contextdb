@@ -21,6 +21,8 @@ mod tests;
 pub(crate) struct CallOut {
     number: u64,
     purges: usize,
+    /// The event a sink's code was given. A schedule's call has none.
+    pub(crate) event: Option<EventId>,
 }
 pub(crate) enum SinkAnswer {
     Success,
@@ -50,11 +52,15 @@ impl<A> Calls<A> {
         }
     }
 
-    pub(crate) fn hand_out(&self, job: &str) -> CallOut {
+    pub(crate) fn hand_out(&self, job: &str, event: Option<EventId>) -> CallOut {
         let number = self.next.fetch_add(1, Relaxed);
         ordered(&self.of).insert(job.into(), (number, Call::Unanswered));
         let purges = self.signal.purges.load(Relaxed);
-        CallOut { number, purges }
+        CallOut {
+            number,
+            purges,
+            event,
+        }
     }
     pub(crate) fn purged(&self, call: &CallOut) -> bool {
         self.signal.purges.load(Relaxed) != call.purges

@@ -174,6 +174,7 @@ struct NextDelivery {
 }
 
 struct Launch {
+    event: EventId,
     start: std::sync::mpsc::Sender<CallOut>,
     retry: bool,
     previous: PendingState,
@@ -213,7 +214,12 @@ impl ProgramSink {
         let snapshot = ChangeSet::new(view, &open.quota)?;
         let mut after = position;
         let reply = if let Some((call, answer)) = answer {
-            let first = choose::head(&snapshot, name, &position)?.filter(Delivery::in_flight);
+            // The sink was owed nothing before the event that went out, so look from there on.
+            let mut place = position;
+            if let Some(event) = call.event.filter(|event| *event > place.next()) {
+                place.seek(event);
+            }
+            let first = choose::head(&snapshot, name, &place)?.filter(Delivery::in_flight);
             let Some(delivery) = first else {
                 // Overflow or retention took the delivery. Its code still had to finish.
                 let _turn = open.turn_for_job()?;
@@ -372,6 +378,7 @@ impl ProgramSink {
                     mark.state = PendingState::InFlight;
                     changes.put_pending(next.id.borrowed(), mark)?;
                     launch = Some(Launch {
+                        event: id,
                         start,
                         retry,
                         previous,
@@ -436,8 +443,8 @@ impl ProgramSink {
                             matches!(previous, PendingState::InFlight | PendingState::Uncertain);
                     }
                 });
-                if let Some(Launch { start, .. }) = launch {
-                    Some((start, calls.hand_out(name)))
+                if let Some(Launch { start, event, .. }) = launch {
+                    Some((start, calls.hand_out(name, Some(event))))
                 } else {
                     calls.make_void(name);
                     None

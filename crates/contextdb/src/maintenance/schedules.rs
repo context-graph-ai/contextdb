@@ -152,7 +152,7 @@ impl CallbackJob for ScheduleCallback {
                 }
             }
         })?;
-        step.counts.start = Some((start, open.schedule_calls.hand_out(name)));
+        step.counts.start = Some((start, open.schedule_calls.hand_out(name, None)));
         Ok(JobState::Waits(vec![WaitsFor::EndOfCode]))
     }
     fn answered(&self, store: &OpenStore) -> Option<(CallOut, Self::Answer)> {
