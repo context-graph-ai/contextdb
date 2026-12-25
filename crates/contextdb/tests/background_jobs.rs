@@ -1477,6 +1477,46 @@ fn a_write_waits_for_one_background_save() {
     );
 }
 
+/// A large write saves its rows and then deletes old events in two more saves. An insert that
+/// stands in line behind the first deletion is saved before the second.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_is_saved_between_two_batches_of_old_events_another_write_deletes() {
+    let (save, options) = stopping(|call| matches!(call, support::Call::Sync));
+    let (_, db) = held("old-events-between-batches", options);
+    feed(&db, &["out"]);
+    let large = |from: i64| {
+        let rows: Vec<_> = (from..from + 1500).map(|id| format!("({id})")).collect();
+        run(&db, &format!("INSERT INTO fed VALUES {}", rows.join(", ")));
+    };
+    large(0);
+    run(&db, "SET EVENT_RETENTION_SIZE 4K");
+
+    save.syncs.lock().unwrap().clear();
+    save.armed.store(true, SeqCst);
+    let writers = std::thread::scope(|scope| {
+        let write = scope.spawn(|| large(2000));
+        save.reached.recv().unwrap(); // the large write is at the save of its rows
+        save.armed.store(true, SeqCst);
+        save.go.send(()).unwrap();
+        save.reached.recv().unwrap(); // it is at its first deletion
+        let behind = scope.spawn(|| insert_row(&db, "fed", 1999));
+        all_others_wait(); // the insert stands in line
+        save.go.send(()).unwrap();
+        let writers = [write.thread().id(), behind.thread().id()];
+        write.join().unwrap();
+        behind.join().unwrap();
+        writers
+    });
+    let syncs = save.syncs.lock().unwrap().clone();
+    let [last_batch, insert] =
+        writers.map(|writer| syncs.iter().rposition(|&thread| thread == writer));
+    assert!(
+        insert.is_some() && insert < last_batch,
+        "the insert's last sync is {insert:?}, the large write's {last_batch:?}"
+    );
+}
+
 /// The first events are too large for the memory left, and the last is not. It waits behind
 /// them: a sink's events come in the order they were saved.
 #[test]

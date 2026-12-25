@@ -14,7 +14,8 @@
 //! 4. Stage the commit's summary and events, then the deletion of one batch of the oldest saved
 //!    events past the log's retention limits.
 //! 5. Write it all to `data` in one storage commit and publish the new moment. Then let go of
-//!    the turn, and only after that tell the plug-in and subscribers.
+//!    the turn, and only after that tell the plug-in and subscribers and delete the rest of the
+//!    old events the write gives way to.
 //!
 //! When any step is refused, the write's storage transaction is ended first, since it holds the
 //! pages that deleting the oldest saved events would free; then those events are deleted when
@@ -612,14 +613,6 @@ impl OpenStore {
             self.sink_calls.make_void(name);
         }
         let stored = self.adopt(commit, staged.catalog.clone(), vectors.totals);
-        if let Some(left @ 1..) = staged.changes.more_retention
-            && self
-                .delete_for_write(commit, left, &mut saved.retention)
-                .is_err()
-        {
-            // The write is saved. Let the job start at the oldest event still there.
-            saved.retention = Retention::default();
-        }
         *locked(&self.retention) = saved.retention;
         // Registration checks the published catalog while holding the callback lock. Any
         // callback registered against the old one is now ours to release after the turn.
@@ -987,6 +980,7 @@ impl OpenStore {
     /// 3. The plug-in and subscribers hear of the commit, and maintenance or delivery is woken
     ///    when there is work for it.
     /// 4. The commit's own memory is given back.
+    /// 5. Old events the first batch left are deleted, each batch under a turn of its own.
     fn after_commit(
         &self,
         held: Held<'_>,
@@ -1005,8 +999,11 @@ impl OpenStore {
         }
         drop(held);
         let changes = &staged.changes;
+        let (commit, left) = (event.commit, changes.more_retention.unwrap_or(0));
         self.confirmed(changes, staged.source, event);
         drop(staged);
+        // The write is saved, so a failure here is not its own. The job deletes what is left.
+        let _ = self.delete_for_write(commit, left);
         published.map(|()| disk)
     }
 

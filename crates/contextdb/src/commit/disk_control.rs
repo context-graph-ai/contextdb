@@ -37,7 +37,8 @@
 //!
 //! # Event retention
 //!
-//! A write deletes old events over the size limit at its end. The job deletes any excess
+//! A write deletes old events over the size limit: a first batch in its own commit and the rest
+//! after it lets the turn go, taking the turn again for each batch. The job deletes any excess
 //! left, events past their age and those past a newly declared limit. A sink is owed an
 //! event while its scan of the log has not yet passed the event, or while a delivery of the
 //! event to it is still pending. Retention never deletes an event owed to a sink that declares
@@ -355,21 +356,27 @@ impl OpenStore {
         }
     }
 
-    /// In the same turn, retire up to the number of events the write added, counting
-    /// those it already deleted. Its own events stay even if they alone exceed the limit.
-    pub(super) fn delete_for_write(
-        &self,
-        commit: TxId,
-        mut left: u64,
-        scan: &mut Retention,
-    ) -> Result<()> {
-        let keep = retention_size_ceiling(&self.newest()?.0)?;
+    /// Once the write `commit` has let the turn go, retires up to `left` more events, as many as
+    /// it added less those it already deleted. Each batch takes the turn behind whoever waits.
+    /// The write's own events stay even if they alone exceed the limit.
+    pub(super) fn delete_for_write(&self, commit: TxId, mut left: u64) -> Result<()> {
         let holds = SinkDecl::holds_events_past_retention;
         let last = Some(TxId(commit.0 - 1));
-        while left > 0 && scan.more() {
-            // Each batch needs a sync, and the write holds its turn until the last one.
+        while left > 0 {
+            // A writer's turn, which waits behind at most one job.
+            let _held = self.turn()?;
+            let keep = retention_size_ceiling(&self.newest()?.0)?;
+            // A failed batch leaves the cache empty, so the job starts at the oldest event.
+            let mut scan = std::mem::take(&mut *locked(&self.retention));
+            // Each batch needs a sync.
             let keys = left.min(1_024);
-            left -= self.commit_oldest_events_batch(keep, last, None, keys, holds, scan)?;
+            let deleted =
+                self.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
+            *locked(&self.retention) = scan;
+            if deleted == 0 {
+                break;
+            }
+            left -= deleted;
         }
         Ok(())
     }
