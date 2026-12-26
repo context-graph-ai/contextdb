@@ -132,7 +132,9 @@ pub(crate) fn check_rows_against_others(
             return Err(rules.violation(&rules.table.key, row));
         }
         let was = there.as_ref().filter(|_| named);
-        check_references(rules, children, changes, row, was)?;
+        // The large values a reference reads stay taken until the row is checked in full.
+        let mut loaded = quota.lease(0, "query")?;
+        check_references(rules, children, changes, row, was, &mut loaded)?;
         let (Some(_), Some((row, _))) = (before, row) else {
             return Ok(());
         };
@@ -160,6 +162,7 @@ fn check_references(
     changes: &ChangeSet,
     row: Option<StagedValues<'_>>,
     was: Option<&Row>,
+    loaded: &mut Lease,
 ) -> Result<()> {
     let (table, given) = (rules.table, rules.given);
     // The values this row was named by until now: when it no longer holds them, no row
@@ -200,10 +203,9 @@ fn check_references(
     let Some((row, left)) = row else {
         return Ok(());
     };
-    let mut loaded = given.quota.lease(0, "query")?;
     for reference in &table.rules.references {
         let value = |&at: &usize| match left.iter().find(|(slot, _)| *slot == at) {
-            Some((_, beside)) => changes.load(beside, &mut loaded),
+            Some((_, beside)) => changes.load(beside, loaded),
             None => Ok(row[at].clone()),
         };
         let values: Vec<Value> = reference.columns.iter().map(value).collect::<Result<_>>()?;

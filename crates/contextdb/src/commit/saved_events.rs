@@ -10,8 +10,8 @@ use crate::types::event::{Commit, CommitCause};
 
 impl OpenStore {
     /// Stages the commit's statements, selected row or purge events, schedule tick and summary.
-    /// A dropped table's saved row events go. The summary is the subscriber notice, and selected routes wake delivery. Bookkeeping
-    /// saves a summary only when a route selects its rows.
+    /// A dropped table's saved row events go. The summary is the subscriber notice, and selected
+    /// routes wake delivery. Bookkeeping saves a summary only when a route selects its rows.
     pub(super) fn stage_events_of_commit(
         &self,
         staged: &mut Staged,
