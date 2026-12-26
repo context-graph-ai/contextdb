@@ -102,6 +102,7 @@ impl Lock {
             ends_reads: !job,
             waits_until: Default::default(),
             events_deleted: Default::default(),
+            ran: Default::default(),
             _place: place,
         })
     }
@@ -119,11 +120,16 @@ pub(crate) struct Guard<'a> {
     pub(super) waits_until: std::cell::OnceCell<std::time::SystemTime>,
     /// Whether old events were deleted for the room of this work.
     pub(super) events_deleted: std::cell::Cell<bool>,
+    /// The statement that ran under this lock, for the record of statements.
+    pub(super) ran: std::cell::Cell<Option<super::statement::Ran>>,
     _place: crate::memory::Place<1>,
 }
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        if let Some(ran) = self.ran.take() {
+            self.open.recorded(((), ran));
+        }
         locked(&self.open.commit_lock.0).leave(self.number);
         self.open.commit_lock.1.notify_all();
     }

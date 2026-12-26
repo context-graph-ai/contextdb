@@ -8,6 +8,10 @@ use super::*;
 /// A statement's text, the memory its parsing holds, and its normal form.
 pub(crate) type Text<'t> = (&'t str, Lease, Option<Arc<str>>);
 
+/// A run for the record of statements: the form, what it cost, and the rows it changed.
+#[derive(Default)]
+pub(crate) struct Ran(Option<Arc<str>>, query::Measurements, u64);
+
 pub(crate) type Params = HashMap<String, Value>;
 
 // ==== BEGIN .. COMMIT
@@ -51,7 +55,7 @@ pub(crate) fn execute_in_own_transaction(
     mut erase: impl FnMut(
         &mut StagedUnderLock<'_>,
         &Plan,
-        (&mut Lease, Option<&str>),
+        (&mut Lease, Option<Arc<str>>),
     ) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
     change_admin: impl FnOnce(&Plan) -> Result<QueryResult>,
@@ -67,13 +71,14 @@ pub(crate) fn execute_in_own_transaction(
                 // The answer is checked against the view the statement read.
                 seen = Some(staged.changes.base().clone());
                 let text = (sql, parsing, form);
-                open.run_without_undo(&plan, text, params, &mut staged, (reader, generation))
+                let by = (reader, generation);
+                open.recorded(open.run_without_undo(&plan, text, params, &mut staged, by))
             }
             // A commit of its own, in settings.rs.
             Effect::Sets(at, n) => {
                 let quota = open.quota.for_statement();
                 let counted = (reader, &quota);
-                open.with_work_recorded(form.as_deref(), generation, counted, |work| {
+                open.recorded(open.with_work_counted(form, generation, counted, |work| {
                     let result = (|| {
                         parsing.grow(sql::planning(sql))?;
                         open.check_may_run_on_its_own(&plan, work)?;
@@ -82,7 +87,7 @@ pub(crate) fn execute_in_own_transaction(
                         settings::run_set_statement(open, at, n, &quota)
                     })();
                     (result, 0)
-                })
+                }))
             }
             // VACUUM, or an administrator's change of a sink, a schedule or the store's id.
             Effect::Bookkeeps => change_admin(&plan),
@@ -94,7 +99,7 @@ pub(crate) fn execute_in_own_transaction(
                     let planned = parsing.bytes();
                     let stage = |staged: &mut StagedUnderLock<'_>| {
                         parsing.shrink(parsing.bytes() - planned);
-                        erase(staged, &plan, (&mut parsing, form.as_deref()))
+                        erase(staged, &plan, (&mut parsing, form.clone()))
                     };
                     run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
                 } else {
@@ -181,7 +186,18 @@ impl StagedUnderLock<'_> {
     ) -> Result<QueryResult> {
         let (open, staged) = (self.guard.open, &mut self.staged);
         let reader = staged.reader.clone();
-        open.run_without_undo(plan, text, params, staged, (&reader, generation))
+        let ran = open.run_without_undo(plan, text, params, staged, (&reader, generation));
+        self.recorded_once(ran)
+    }
+
+    /// Keeps the statement's record until the commit lock is let go. Of one that runs again only
+    /// the last run is kept.
+    pub(crate) fn recorded_once(
+        &self,
+        (result, ran): (Result<QueryResult>, Ran),
+    ) -> Result<QueryResult> {
+        self.guard.ran.set(Some(ran));
+        result
     }
 }
 
@@ -199,7 +215,7 @@ impl OpenStore {
         by: (&query::Reader, u64),
     ) -> Result<QueryResult> {
         let mark = staged.changes.mark();
-        let result = self.run_without_undo(plan, text, params, staged, by);
+        let result = self.recorded(self.run_without_undo(plan, text, params, staged, by));
         if result.is_err() {
             staged.changes.rewind(mark);
             staged.partitions.undo_statement();
@@ -216,12 +232,12 @@ impl OpenStore {
         params: &Params,
         staged: &mut Staged,
         (reader, generation): (&query::Reader, u64),
-    ) -> Result<QueryResult> {
+    ) -> (Result<QueryResult>, Ran) {
         let quota = match plan.effect() {
             Effect::Reads => self.quota.for_statement(),
             _ => staged.quota.clone(),
         };
-        self.with_work_recorded(form.as_deref(), generation, (reader, &quota), |work| {
+        self.with_work_counted(form, generation, (reader, &quota), |work| {
             let before = staged.changes.rows_read.get();
             let result = self.run_checked(plan, (text, parsing), params, staged, &quota, work);
             staged.changes.end_statement();
@@ -319,25 +335,32 @@ impl OpenStore {
         }
     }
 
-    /// Runs a statement of the writer under no read limit, its peak that of `quota`, and adds
-    /// its run and what it cost to the record.
-    pub(crate) fn with_work_recorded(
+    /// Runs a statement of the writer under no read limit, its peak that of `quota`, and answers
+    /// what the record of statements is to say of it.
+    pub(crate) fn with_work_counted(
         &self,
-        form: Option<&str>,
+        form: Option<Arc<str>>,
         generation: u64,
         (reader, quota): (&query::Reader, &Quota),
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
-    ) -> Result<QueryResult> {
+    ) -> (Result<QueryResult>, Ran) {
         let work = query::Work::unlimited(reader, self.stop(generation));
-        work.breaker.check_not_canceled()?;
+        if let Err(canceled) = work.breaker.check_not_canceled() {
+            return (Err(canceled), Ran::default());
+        }
         let (result, rows_read) = run(&work);
         let (result, cost) = work.finish(result, quota);
         let [.., compared] = cost.counts();
         let affected = result.as_ref().map_or(0, QueryResult::rows_affected);
-        self.statements.ran(form, cost, affected);
         let mut done = ordered(&self.work_done);
         done.rows_read += rows_read;
         done.vectors_compared += compared;
+        (result, Ran(form, cost, affected))
+    }
+
+    /// Adds a statement's run to the record of statements.
+    pub(super) fn recorded<T>(&self, (result, Ran(form, cost, affected)): (T, Ran)) -> T {
+        self.statements.ran(form.as_deref(), cost, affected);
         result
     }
 

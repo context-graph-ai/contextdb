@@ -209,7 +209,8 @@ impl OpenStore {
                 }
                 let parsing = sql::charge(text, &staged.quota)?;
                 let (text, none) = ((text, parsing, None), HashMap::new());
-                self.run_without_undo(&plan, text, &none, staged, (&reader, generation))
+                let by = (&reader, generation);
+                self.run_without_undo(&plan, text, &none, staged, by).0
             };
             let result = match rehearsal {
                 false => run(),

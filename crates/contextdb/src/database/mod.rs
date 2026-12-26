@@ -614,7 +614,7 @@ impl<A> Database<A> {
         let erase =
             |staged: &mut StagedUnderLock<'_>,
              plan: &Plan,
-             (parsing, form): (&mut crate::memory::Lease, Option<&str>)| {
+             (parsing, form): (&mut crate::memory::Lease, Option<Arc<str>>)| {
                 let (selections, mode) = match plan {
                     Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
                     Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
@@ -624,7 +624,7 @@ impl<A> Database<A> {
                 parsing.grow(sql::planning(sql))?;
                 quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                 let now = system::now_millis(&*open.clock);
-                open.with_work_recorded(form, by.1, (by.0, &quota), |work| {
+                let ran = open.with_work_counted(form, by.1, (by.0, &quota), |work| {
                     let catalog = staged.catalog.clone();
                     let gateway = work.gateway(&catalog);
                     let work = staged.work();
@@ -634,7 +634,8 @@ impl<A> Database<A> {
                     let read = staged.changes.rows_read.get();
                     *staged.work().counted = read;
                     (result, read)
-                })
+                });
+                staged.recorded_once(ran)
             };
         let after_purge = || open.jobs().purge(&open);
         // Each in a commit of its own.
