@@ -1,7 +1,7 @@
 //! Dropping: what a transaction stages to remove whole, and how what nothing can read any more
-//! leaves. A dropped table, index, kept count or VECTOR column, the versions a table no longer
-//! keeps and the rest of a large value a batch had no room for are dropped ranges: a mark in the
-//! vector part's table names each, and a batch of the removal loop inspects records before
+//! leaves. A dropped table, index, maintained count or VECTOR column, the versions a table no
+//! longer keeps and the rest of a large value a batch had no room for are dropped ranges: a mark in
+//! the vector part's table names each, and a batch of the removal loop inspects records before
 //! deleting them. A drop that fits one batch leaves nothing behind. One cell goes
 //! from every row of a table, or comes to each, one row in memory at a time.
 
@@ -27,7 +27,7 @@ pub(crate) enum Dropped {
     Rows(TableId),
     /// Every entry of an index.
     Index(IndexId),
-    /// Every record of a kept count.
+    /// Every record of a maintained count.
     MaintainedCount(CountId),
     /// The cell at this position of every row of a table, with the large value it keeps. A row
     /// that has no cell there stays as it is.
@@ -50,7 +50,7 @@ pub(crate) enum Dropped {
 }
 
 /// What a dropped range holds, the byte after [`DROPPED_RANGE`] in its mark, before the number it
-/// names: a VECTOR column's records, an index's entries, a kept count's records, a table's
+/// names: a VECTOR column's records, an index's entries, a maintained count's records, a table's
 /// versions and then its rows, versions up to the commit the mark holds (of a table, or of one
 /// row's stored key), and the slices of a large value from a place to the end the mark holds.
 pub(crate) const VECTOR: u8 = 0;
@@ -114,7 +114,7 @@ pub(crate) struct Reclaim {
     pub(crate) versions: u64,
 }
 
-/// The six byte tables in the order the record walk takes them: rows, index entries, kept
+/// The six byte tables in the order the record walk takes them: rows, index entries, maintained
 /// counts, blocks, the vector part's other records and versions.
 pub(super) type Tables<'a, 't> = [&'a mut ByteTable<'t>; 6];
 type Slices<'t> = Table<'t, u64, &'static [u8]>;
