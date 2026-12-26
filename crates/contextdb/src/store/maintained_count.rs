@@ -37,7 +37,7 @@ pub(super) fn with_staged<'a>(
     count: CountId,
     span: &Span,
 ) -> Result<KeptIter<'a>> {
-    let stored = changes.base.tables.kept(count.0, span)?;
+    let stored = changes.base.tables.maintained_count_groups(count.0, span)?;
     let staged = staged_in(&changes.kept, count.0, span.clone(), false);
     let laid = |before: Option<u64>, change: &i64| {
         Ok(Some(before.unwrap_or(0).saturating_add_signed(*change)).filter(|&count| count != 0))

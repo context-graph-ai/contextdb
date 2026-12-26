@@ -366,7 +366,7 @@ impl CommittedTables {
     }
 
     /// The records of a kept count inside a span. One that is not eight bytes is damage.
-    pub(super) fn kept(
+    pub(super) fn maintained_count_groups(
         &self,
         count: u32,
         span: &Span,
@@ -497,7 +497,9 @@ impl Read for View {
         from: Bound<&Key>,
         to: Bound<&Key>,
     ) -> Result<KeptIter<'_>> {
-        let kept = self.tables.kept(count.0, &keys::span(from, to))?;
+        let kept = self
+            .tables
+            .maintained_count_groups(count.0, &keys::span(from, to))?;
         Ok(Box::new(kept))
     }
 
