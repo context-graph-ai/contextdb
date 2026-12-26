@@ -97,7 +97,8 @@ mod index_builds {
                 };
                 let before = records(&db, "before");
                 let build = before.iter().find(|(key, _)| key[0] == 5);
-                let phase = build.map(|(_, record)| record[65]);
+                // Seven numbers of 8 bytes and the flags come before the phase in a build's record.
+                let phase = build.map(|(_, record)| record[7 * 8 + 1]);
                 let mut gone = vec![1, 2, 3, 4, 5, 7, 303, 304];
                 let centroids =
                     |ivf: &[u8]| before.keys().any(|k| k[0] == 4 && under(k) == under(ivf));
