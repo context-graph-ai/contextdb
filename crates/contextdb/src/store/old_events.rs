@@ -797,6 +797,12 @@ impl SinkChanges {
 // A write refused for room: what the saved events can do for it.
 
 impl ChangeSet {
+    /// Lets go what a refused write, none of whose parts was written, noted on the way.
+    pub(super) fn forget_refused_write(&mut self) {
+        self.unwritten = 0;
+        self.tally.values_mut().for_each(|table| table.0 = 0);
+    }
+
     /// Records how far a write refused for room fell short, and adds to the refusal what the
     /// saved events can do about it. A reader holding freed pages takes precedence. If the
     /// unwritten value needs more pages than the whole log holds, the disk limit must rise.

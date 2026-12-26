@@ -432,11 +432,8 @@ impl Read for View {
             // A writer's own view, or the store's lock held shared: nothing a purge revokes.
             return Ok(());
         };
-        match hold.valid() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::AuthoritativeErasure),
-            Err(error) => Err(failed(self.folder(), "read", error)),
-        }
+        hold.valid()
+            .map_err(|error| failed(self.folder(), "read", error))
     }
     fn commit(&self) -> TxId {
         self.tables.commit
@@ -630,7 +627,7 @@ impl View {
         self.told(store_id(&self.tables.numbers))
     }
 
-    /// `Hold::stamp` on a cursor's own reader file.
+    /// `Hold::stamp` on a reader's own file.
     pub(crate) fn stamp(&self, stamp: super::Stamp) -> Result<bool> {
         let Some(hold) = &self.hold else {
             return Ok(true);

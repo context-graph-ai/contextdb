@@ -1,7 +1,8 @@
 //! A view of one commit keeps the pages of that commit from being used again. In a reading process it
 //! does so with a file in `readers/`, locked for as long as the view lives and removed with it. The
 //! file holds the commit's number, and a cursor's deadline. Emptied: a `PURGE` cut the view off, and
-//! its next read is refused. `!`: the writer let an idle cursor go.
+//! its next read is refused. `!`: the writer let an idle cursor go. Padded to [`ENDED`] bytes: a
+//! write needed the pages, and its next read is refused.
 //!
 //! The `readers/` folder itself is the short lock: a reader holds it, shared, for the moment it
 //! takes to find the newest commit and leave a file naming it; the writer holds it, alone, while
@@ -23,6 +24,7 @@ use super::unfinished_files::RemovedUnlessKept;
 use super::{HeldRead, Read as _, View};
 use crate::system::{self, Opening};
 use crate::types::{Error, Result};
+use crate::user_texts::HeldByRead;
 
 /// What a reading store keeps the commit of a view with: the `readers/` folder, open to be locked
 /// for a short time, and the file its newest view left there. Where it may leave no file, it holds
@@ -48,9 +50,7 @@ impl ReadersFolder {
         let read = data.begin_read()?;
         let gate = Locked::shared(&self.gate)?;
         let held_read = (|| {
-            if !pinned.valid()? {
-                return Err(Error::AuthoritativeErasure.into());
-            }
+            pinned.valid()?;
             Self::hold_commit(&mut self.hold, &gate, read, alone)
         })();
         gate.release()?;
@@ -104,9 +104,25 @@ pub(crate) enum Stamp {
     WriteDeadline(u64),
 }
 
+/// How long the file of a reader is that a write has ended: longer than a commit and a deadline.
+const ENDED: usize = 48;
+
 impl Hold {
-    pub(super) fn valid(&self) -> io::Result<bool> {
-        Ok(self.locked.metadata()?.len() > 0)
+    /// Refused once a purge or a write has ended this reader.
+    pub(super) fn valid(&self) -> Stored<()> {
+        Self::sound(self.locked.metadata()?.len())
+    }
+
+    fn sound(len: u64) -> Stored<()> {
+        const ENDED: u64 = self::ENDED as u64;
+        match len {
+            0 => Err(Error::AuthoritativeErasure.into()),
+            ENDED => Err(Error::ReadEndedForWrite {
+                held: HeldByRead::OldRows,
+            }
+            .into()),
+            _ => Ok(()),
+        }
     }
 
     /// Leaves a file naming `commit` under a name no other file has, an earlier process's
@@ -137,13 +153,13 @@ impl Hold {
     }
 
     /// Reads the body under the readers gate by this file's own descriptor and rewrites it as
-    /// `stamp` says. False when the writer let it go; `AuthoritativeErasure` when a purge did.
+    /// `stamp` says. False when the writer let it go past its deadline; refused as `valid` is.
     pub(super) fn stamp(&self, stamp: Stamp) -> Stored<bool> {
         let _gate = Locked::shared(self.path.folder())?;
-        let (file, mut body, commit) = (&*self.locked, [0; 48], self.commit);
+        let (file, mut body, commit) = (&*self.locked, [0; ENDED], self.commit);
         let len = file.read_at(&mut body, 0)?;
+        Self::sound(len as u64)?;
         let new = match (&body[..len], stamp) {
-            ([], _) => return Err(Error::AuthoritativeErasure.into()),
             (b"!", _) => return Ok(false),
             (_, Stamp::Inspect) => return Ok(true),
             (_, Stamp::WriteNoDeadline) => commit.to_string(),
@@ -241,11 +257,41 @@ pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> 
     Ok(())
 }
 
+/// Ends every reader of a commit before `before` whose pages a write needs: its next read is
+/// refused. One between two reads needs no page kept, so its file goes, and with it its pages. One
+/// at work keeps them until it lets go: with `at_work` it is told, and its file is among the
+/// answered ones, to be waited for. Also answers whether a file went.
+pub(super) fn end_older(
+    readers: &File,
+    own: bool,
+    before: u64,
+    at_work: bool,
+) -> io::Result<(bool, Vec<File>)> {
+    let (mut gone, mut told) = (false, Vec::new());
+    while each_reader_file(readers, own, |file, remove| {
+        let (text, commit, deadline) = read_file(file)?;
+        let holds = commit != 0 && commit < before && text != "!" && text.len() != ENDED;
+        if !holds || deadline.is_none() && !at_work {
+            return Ok(());
+        }
+        file.write_all_at(format!("{commit:>ENDED$}").as_bytes(), 0)?;
+        match deadline {
+            Some(_) => {
+                gone = true;
+                remove();
+            }
+            None => told.push(file.try_clone()?),
+        }
+        Ok(())
+    })? {}
+    Ok((gone, told))
+}
+
 impl View {
     /// Another view of this view's moment with a file of its own, so that letting either go
     /// never lets the other's pages be reused. It never reads a later commit: the second file
     /// names the same physical commit, left under the readers gate once the original is seen
-    /// still sound (an emptied one is `AuthoritativeErasure`, and no file is left). A view the
+    /// still sound (one that was ended is refused, and no file is left). A view the
     /// store's lock held shared protects needs nothing more.
     pub(crate) fn held_again(&self, store: &ReadStore) -> Result<View> {
         if self.hold.is_none() {

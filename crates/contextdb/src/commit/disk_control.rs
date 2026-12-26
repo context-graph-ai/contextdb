@@ -7,7 +7,11 @@
 //! commit and its event. If an earlier write was refused for room, the target
 //! also covers the pages it missed.
 //!
-//! When too few pages are free, we delete the oldest events in batches. Each
+//! When too few pages are free, the reads give way first: temporary files of a sort, then read
+//! sessions and cursors that keep old rows, see `policy::READS_GIVE`. The space is asked for again
+//! after each. What can be read again gives way to saved events, which cannot be made again.
+//!
+//! When still too few pages are free, we delete the oldest events in batches. Each
 //! batch deletes the events that fill the pages needed. We check the free
 //! space after each batch, and stop when the space is there or no event is
 //! eligible to delete.
@@ -21,7 +25,9 @@
 //!
 //! The pages that deleted events free cannot be reused while a reader that
 //! started before the deletion is still open, because that reader may still
-//! read them. The write's own transaction is such a reader. So an open reader
+//! read them. A read session or a cursor is ended for the write, unless it is at work and does not
+//! let go in time. The write's own transaction, and what runs on the writing handle, are such
+//! readers too, and are not ended. So a reader that stays
 //! stops the deletion at two points only. Before the first batch, deleting
 //! would free nothing the write could use yet. Once the events deleted fill
 //! the pages needed, the pages exist, and the write's retry can use them once
@@ -29,11 +35,14 @@
 //!
 //! # After a refusal
 //!
-//! A write can run out of space after it starts. The store then refuses it
+//! A write can run out of space after it starts. The store then ends the reads that hold any and
+//! writes it once more. If that gives no room, the store refuses the write
 //! and names the pages it missed. We delete, in one batch, the oldest events
 //! that fill those pages and the eight kept for any write, and keep them as
-//! the target until they are free. If any event was deleted, the refusal tells the
-//! caller to run the write again. We never retry the write ourselves.
+//! the target until they are free. When the machine's own disk is full below the limit, the events
+//! stay. If a read was ended or an event deleted, a statement in its own transaction runs again by
+//! itself, unless code of the program ran in its commit: a trigger's or a plug-in's. That one, and
+//! a transaction, is refused, and the refusal tells the caller to run it again.
 //!
 //! # Event retention
 //!
@@ -100,6 +109,7 @@ struct DeletedForRoom {
 
 enum RoomStep {
     Deleted(u64),
+    ReadersEnded,
     WaitForReaders,
     Done,
 }
@@ -199,7 +209,8 @@ impl OpenStore {
     ///
     /// - the pages are free;
     /// - no eligible event is left to delete;
-    /// - an open reader still uses the pages deletion would free, and no event is deleted yet.
+    /// - an open reader that was not ended still uses the pages deletion would free, and no event
+    ///   is deleted yet.
     ///   A batch now would free pages the write cannot use until that reader ends;
     /// - an open reader still uses the freed pages, and the deleted bytes already fill the pages
     ///   needed. The pages exist; they become reusable when the reader, often the write's own
@@ -219,16 +230,23 @@ impl OpenStore {
         loop {
             let room = self.store.measure_write_room(need)?;
             // Only check for open readers before the first batch, or once the events deleted
-            // fill the pages needed.
+            // fill the pages needed. Those at work are waited for when the write cannot go on.
+            let full = room.wait_usage.is_some();
             let step = match deleted_bytes {
                 _ if !room.below_target => RoomStep::Done,
-                0 if self.store.readers_hold()? => RoomStep::WaitForReaders,
-                bytes if bytes >= filling && self.store.readers_hold()? => RoomStep::Done,
+                bytes if (bytes == 0 || bytes >= filling) && self.store.readers_hold()? => {
+                    match self.store.end_readers_of_old_rows(full)? {
+                        true => RoomStep::ReadersEnded,
+                        false if bytes == 0 => RoomStep::WaitForReaders,
+                        false => RoomStep::Done,
+                    }
+                }
                 _ => RoomStep::Deleted(self.delete_oldest_events(guard, filling, &mut scan)?),
             };
             match step {
                 RoomStep::Deleted(0) | RoomStep::Done => self.free_pages_target.store(0, Relaxed),
                 RoomStep::WaitForReaders => {}
+                RoomStep::ReadersEnded => continue,
                 RoomStep::Deleted(bytes) => {
                     deleted_bytes += bytes;
                     continue;

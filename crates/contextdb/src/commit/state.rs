@@ -39,6 +39,15 @@ impl KeptCommittedState {
         })
     }
 
+    /// The same state, with a view that holds its commit on its own.
+    pub(crate) fn held_again(&self, store: &crate::store::ReadStore) -> Result<Self> {
+        let view = self.view.as_ref().map(|view| view.held_again(store));
+        Ok(Self {
+            view: view.transpose()?,
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn newest(
         &mut self,
         store: &impl crate::store::Viewing,

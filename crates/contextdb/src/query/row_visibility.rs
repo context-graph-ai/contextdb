@@ -144,6 +144,7 @@ impl<'a> Gateway<'a> {
         // A cancel is observed on the next row. Progress is reported every 1024.
         if total / 1024 != before / 1024 {
             self.breaker.report_progress(self.measurements);
+            self.breaker.look()?;
         }
         self.breaker.check_not_canceled()
     }

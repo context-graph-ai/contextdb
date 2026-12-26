@@ -1,5 +1,6 @@
 //! Cursor lifetime and admission, sharing the session's query sources and work record.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicU64;
@@ -51,13 +52,15 @@ impl Cursor {
         sql: &str,
         params: &HashMap<String, Value>,
     ) -> Result<Self> {
+        let seen = OnceCell::new();
         let work = query::Work::new(
             &session.reader,
             &session.limits,
             &*session.clock,
             query::Stop::from_now(&session.stop),
             session.observer.as_deref(),
-        );
+        )
+        .of(&seen);
         let sinks = WriterSinks::new(session.live.as_ref());
         let connected = sinks.connected();
         let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
@@ -75,14 +78,7 @@ impl Cursor {
             // A frozen session's moment, protected again for this cursor alone; otherwise the
             // newest commit, with a file of the cursor's own.
             let CommittedState { view, catalog } = match &session.pinned {
-                Some(moment) => {
-                    let CommittedState { view, catalog } =
-                        moment.clone().newest(&**store, quota)?;
-                    CommittedState {
-                        view: view.held_again(store)?,
-                        catalog,
-                    }
-                }
+                Some(moment) => moment.held_again(store)?.newest(&**store, quota)?,
                 None => KeptCommittedState::load(
                     store.view_on(quota, true)?,
                     &mut locked(&session.catalog),
@@ -92,6 +88,7 @@ impl Cursor {
             };
             writer.map_or(Ok(()), Health::valid)?;
             check_purge_finished(store, &view)?;
+            let _ = seen.set(view.clone());
             session.admit(&plan, Some(&catalog))?;
             query::CursorRows::open(
                 (plan, parsing),
@@ -157,6 +154,7 @@ impl Cursor {
         let rows = rows.map_or(page, |rows| rows.get() as u64);
         query::check_read_limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
         let now = system::monotonic_millis(&*self.clock);
+        let seen = OnceCell::from(at.view.clone());
         let work = query::Work::new(
             &self.reader,
             &self.limits,
@@ -164,7 +162,8 @@ impl Cursor {
             query::Stop::from_now(&self.stop),
             self.observer.as_deref(),
         )
-        .paged(store.page_cache_counts());
+        .paged(store.page_cache_counts())
+        .of(&seen);
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
         let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));

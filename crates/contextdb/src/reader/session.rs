@@ -1,5 +1,6 @@
 //! A read session: its options, how it opens, and every read a caller makes through it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,7 @@ use crate::schema::Catalog;
 use crate::settings::StatementStatisticsLimit;
 use crate::sql::plan::KeptPlans;
 use crate::sql::{Effect, Plan};
-use crate::store::{Health, Read, ReadStore, View, Viewing, WrapStorage};
+use crate::store::{Health, Read, ReadStore, Stamp, View, Viewing, WrapStorage};
 use crate::system::{self, Clock, locked};
 use crate::types::{
     ContextId, Error, Principal, Result, ScopeLabel, StatusMode, TableMeta, TxId, Value, excerpt,
@@ -85,7 +86,8 @@ pub struct ReadSession {
     pub(super) limits: ReadLimits,
     pub(super) observer: Option<Arc<dyn ReadProgressObserver>>,
     pub(super) stop: Arc<AtomicU64>,
-    /// The one moment every read answers from, once `into_one_moment` has taken it.
+    /// The one moment every read answers from, once `into_one_moment` has taken it. Its file in
+    /// `readers/` says that nobody is reading: each read holds the moment with a file of its own.
     pub(super) pinned: Option<KeptCommittedState>,
 }
 /// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
@@ -222,9 +224,17 @@ impl ReadSession {
     /// This session, answering every later row, declaration and version read from the newest
     /// commit now, or from the moment an earlier call took; `export_snapshot` still takes its
     /// own.
+    ///
+    /// The moment keeps the old versions of rows that were changed since. When a write finds no
+    /// room on the disk, or under `DISK_LIMIT`, the moment is given up for it, and every later
+    /// read of this session is refused with `ReadEndedForWrite`.
     pub fn into_one_moment(mut self) -> Result<Self> {
         if self.pinned.is_none() {
-            self.pinned = Some(self.committed_state()?);
+            let state = self.committed_state()?.held_again(&self.store)?;
+            if let Some(view) = &state.view {
+                view.stamp(Stamp::WriteDeadline(u64::MAX))?;
+            }
+            self.pinned = Some(state);
         }
         Ok(self)
     }
@@ -238,6 +248,7 @@ impl ReadSession {
     /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
     /// `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
+        let seen = OnceCell::new();
         let work = query::Work::new(
             &self.reader,
             &self.limits,
@@ -245,7 +256,8 @@ impl ReadSession {
             query::Stop::from_now(&self.stop),
             self.observer.as_deref(),
         )
-        .paged(self.store.page_cache_counts());
+        .paged(self.store.page_cache_counts())
+        .of(&seen);
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
         let reports = query::Reports {
@@ -254,7 +266,7 @@ impl ReadSession {
             ..sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>))
         };
         let quota = self.quota.for_statement();
-        let (mut seen, mut form) = (None, None);
+        let mut form = None;
         let result = (|| {
             work.breaker.check_not_canceled()?;
             let (plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
@@ -264,7 +276,7 @@ impl ReadSession {
             self.admit(&plan, None)?;
             let mut core = self.committed_state()?;
             let CommittedState { view, catalog } = core.newest(&*self.store, &self.quota)?;
-            let view = &*seen.insert(view);
+            let view = seen.get_or_init(|| view);
             self.admit(&plan, Some(&catalog))?;
             let now = system::now_millis(&*self.clock);
             query::run(
@@ -281,7 +293,7 @@ impl ReadSession {
         let (result, cost) = work.finish(result, &quota);
         self.statements.ran(form.as_deref(), cost, 0);
         // The rows are read. A `PURGE` or a failed writer meanwhile: that error, and not the answer.
-        if let Some(view) = &seen {
+        if let Some(view) = seen.get() {
             check_still_readable((&self.store, self.writer.as_ref()), view)?;
         }
         result
@@ -481,7 +493,7 @@ impl ReadSession {
     fn committed_state(&self) -> Result<KeptCommittedState> {
         self.writer.as_ref().map_or(Ok(()), Health::valid)?;
         if let Some(core) = &self.pinned {
-            return Ok(core.clone());
+            return core.held_again(&self.store);
         }
         let view = self.store.view_on(self.quota.standing(), false)?;
         if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {

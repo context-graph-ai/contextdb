@@ -43,9 +43,12 @@ impl OpenStore {
             None => (base.folder_bytes()?, None),
         };
         let free = base.free_bytes()?;
-        let mut written = self.commit_to_store(changes)?;
+        let written = self.commit_to_store(changes);
         let used_bytes = self.store.used_bytes_counted().unwrap_or(before);
         drop(gate);
+        // Counting made the write take nothing from reads.
+        self.store.take_from_reads(Some(self.callback_wait));
+        let mut written = written?;
         let free_bytes = free.saturating_sub(used_bytes.saturating_sub(before));
         written.disk = Some(DiskMeasurement {
             used_bytes,

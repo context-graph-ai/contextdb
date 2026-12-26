@@ -91,7 +91,7 @@ use crate::system::{Opening::Folder, locked};
 use crate::types::{
     Damage, Error, Result, RowOperation, SortDirection, StoreId, TxId, Value, heap_bytes,
 };
-use crate::user_texts::MemoryHelp;
+use crate::user_texts::{HeldByRead, MemoryHelp};
 pub use changes::ChangeSet;
 pub(crate) use changes::ChangedTable;
 pub(crate) use changes::RowGuard;
@@ -921,34 +921,94 @@ impl Store {
                 self.0.store(true, AtomicOrdering::Release);
             }
         }
-        self.refresh_data_size_limit();
-        let unfinished = Unfinished(&self.held.state.2.broken);
-        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
-        std::mem::forget(unfinished);
-        match written {
-            Ok(commit) => Ok(TxId(commit)),
-            Err(error) => {
-                let error = failure::failed(&self.held.folder, "commit", error);
-                let mut error = changes
-                    .borrow_mut()
-                    .record_write_shortfall(self.data(), error);
-                if let Error::DiskLimitExceeded {
-                    current_bytes,
-                    limit_bytes,
-                    ..
-                } = &mut error
-                    && let Some((used, limit)) = self
-                        .disk_usage
-                        .get()
-                        .map(disk_usage::SharedDiskUsage::numbers)
-                {
-                    *current_bytes = used;
-                    if let crate::types::Ceiling::Bytes(limit) = limit {
-                        *limit_bytes = limit;
-                    }
-                }
-                Err(error)
+        let changes = changes.borrow_mut();
+        // Parts that are written cannot be written again.
+        let whole = changes.write.is_none();
+        let mut reads = crate::policy::READS_GIVE.into_iter().filter(|_| whole);
+        let refused = loop {
+            self.make_room_for(changes.room_to_write());
+            let unfinished = Unfinished(&self.held.state.2.broken);
+            let written = write::write(self.data(), changes, &self.surplus);
+            std::mem::forget(unfinished);
+            let error = match written {
+                Ok(commit) => return Ok(TxId(commit)),
+                Err(error) => failure::failed(&self.held.folder, "commit", error),
+            };
+            if !self.reads_gave_way(&error, &mut reads) {
+                break error;
+            }
+            changes.forget_refused_write();
+        };
+        let mut error = changes.record_write_shortfall(self.data(), refused);
+        if let Error::DiskLimitExceeded {
+            current_bytes,
+            limit_bytes,
+            ..
+        } = &mut error
+            && let Some((used, limit)) = self
+                .disk_usage
+                .get()
+                .map(disk_usage::SharedDiskUsage::numbers)
+        {
+            *current_bytes = used;
+            if let crate::types::Ceiling::Bytes(limit) = limit {
+                *limit_bytes = limit;
             }
         }
+        Err(error)
+    }
+
+    /// Whether a write refused with `error` for want of disk can be tried again: whether a read
+    /// gave up what the next of `reads` says. A failure to end one leaves the refusal as it is.
+    pub(crate) fn reads_gave_way(
+        &self,
+        error: &Error,
+        reads: &mut impl Iterator<Item = HeldByRead>,
+    ) -> bool {
+        matches!(
+            error,
+            Error::DiskLimitExceeded { .. } | Error::DiskFull { .. }
+        ) && reads.any(|held| match held {
+            HeldByRead::TemporaryFiles => {
+                (self.disk_usage.get()).is_some_and(|usage| usage.end_reads().unwrap_or(false))
+            }
+            HeldByRead::OldRows => self.end_readers_of_old_rows(true).unwrap_or(false),
+        })
+    }
+
+    /// Ends the read sessions and cursors, of any program, that alone keep freed pages from the
+    /// write under way, when that write takes disk from reads, and says whether pages came free.
+    /// Those between two reads end at once. With `at_work` the others are told too, and waited
+    /// for: they look every 64 KiB they read. What runs on this writer itself is not ended.
+    pub(crate) fn end_readers_of_old_rows(&self, at_work: bool) -> Result<bool> {
+        let Some(wait) = self
+            .disk_usage
+            .get()
+            .and_then(|usage| usage.takes_from_reads())
+        else {
+            return Ok(false);
+        };
+        let failed = |e: failure::Failed| failure::failed(&self.held.folder, "write", e);
+        (|| -> failure::Stored<bool> {
+            // A page freed after the oldest moment this writer still reads stays all the same.
+            let mut before = redb::ReadableDatabase::begin_read(&**self.data())?.commit_id();
+            let pinned = locked(&self.pins);
+            let oldest = pinned.iter().find(|(_, pin)| pin.strong_count() > 0);
+            before = oldest.map_or(before, |(&at, _)| at.min(before));
+            drop(pinned);
+            let gate = Locked::exclusive(self.dir.open("readers".as_ref(), Folder)?)?;
+            let (mut gone, told) = readers::end_older(&gate, self.dir.1, before, at_work)?;
+            gate.release()?;
+            let clock = crate::system::machine_clock();
+            let options = WriteOpenOptions {
+                deadline: clock.now().checked_add(wait),
+                ..Default::default()
+            };
+            for file in told {
+                gone |= Locked::exclusive_within(file, &options, &*clock)?.is_ok();
+            }
+            Ok(gone)
+        })()
+        .map_err(failed)
     }
 }
