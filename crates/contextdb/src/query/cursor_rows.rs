@@ -1,9 +1,18 @@
 //! Paging owns a continuation through the same sources that answer an ordinary query.
+use super::expression::{EvalContext, Kept};
+use super::result::{columns_bytes, row_overhead};
+use super::select::Given;
 use super::spill::Rows;
-use super::*;
+use super::{Gateway, QueryResult, Reports, Work, limit, select, show, show_events};
+use crate::memory::{Lease, Quota};
+use crate::schema::Catalog;
 use crate::settings::MemoryLimit;
-use crate::store::View;
+use crate::sql::Plan;
+use crate::store::{Read, View};
+use crate::types::{Error, Result, Value};
 use crate::user_texts::OpenOption;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) struct CursorRows {
