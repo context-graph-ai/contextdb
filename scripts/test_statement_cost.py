@@ -50,7 +50,8 @@ valgrind() {
 
 class StatementCost(unittest.TestCase):
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
+        named = ("-c", "user.name=Test", "-c", "user.email=test@example.org")
+        return subprocess.check_output(["git", *named, *args], cwd=self.repo, text=True).strip()
 
     def commit(self, message):
         self.git("commit", "-qm", message, "--allow-empty")
@@ -66,8 +67,6 @@ class StatementCost(unittest.TestCase):
         gh.chmod(0o755)
         self.git("init", "-q", "-b", "dev")
         self.git("config", "core.hooksPath", "/dev/null")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.org")
         (self.repo / MEASURE).parent.mkdir(parents=True)
         shutil.copy(ROOT / MEASURE, self.repo / MEASURE)
         self.git("add", MEASURE)
