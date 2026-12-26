@@ -555,7 +555,7 @@ fn fired<'c>(
 /// Changes the firing marker under the commit lock. The first callback wakes indefinite
 /// waiters so they can apply the rules for waiting behind a callback.
 fn set_firing(open: &OpenStore, name: Option<String>) {
-    let _turn = locked(&open.commit_lock.0);
+    let _queue = locked(&open.commit_lock.0);
     let on = std::thread::current().id();
     let mut firing = locked(&open.triggers.firing);
     let starting = firing.is_none() && name.is_some();
