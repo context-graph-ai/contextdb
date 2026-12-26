@@ -675,7 +675,7 @@ fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
     own.count() + inner.map(|select| reads(select, 0, name)).sum::<usize>()
 }
 
-/// The names FROM gives the relations of a SELECT.
+/// The names FROM gives the relations of a SELECT that is no UNION.
 fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
     let items = select.from.iter();
     let items = items.chain(select.joins.iter().map(|join| &join.item));
@@ -685,13 +685,22 @@ fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
     })
 }
 
+/// The SELECTs of a UNION, or a SELECT that is none.
+fn arms(select: &SelectPlan) -> impl Iterator<Item = &SelectPlan> {
+    let alone = select.union.is_empty().then_some(select);
+    alone
+        .into_iter()
+        .chain(select.union.iter().map(|(_, arm)| arm))
+}
+
 /// The refusal of a subquery `inner` of a statement whose relations are `outer`: a column it
 /// could not find under a name that only the statement around it gives a relation is a read of
 /// the outer row, which no version does, and is refused by that name.
 fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
     match &refused {
         Error::ColumnNotFound { table, .. }
-            if outer.contains(&table) && !relations(inner).any(|name| name == table) =>
+            if outer.contains(&table)
+                && !arms(inner).any(|arm| relations(arm).any(|name| name == table)) =>
         {
             Error::CorrelatedSubqueryNotSupported
         }

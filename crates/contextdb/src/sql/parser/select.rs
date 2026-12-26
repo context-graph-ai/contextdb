@@ -32,10 +32,18 @@ pub(super) fn select(pair: Pair<'_>) -> Result<Select> {
             Rule::all => all = true,
             Rule::select_core => {
                 let read = core(part)?;
-                match &mut whole {
-                    Some(first) => first.union.push((all, read)),
-                    None => whole = Some(read),
+                let Some(over) = &mut whole else {
+                    whole = Some(read);
+                    continue;
+                };
+                // The first SELECT moves beside the others; `over` keeps what is over them all.
+                if over.union.is_empty() {
+                    let mut first = std::mem::take(over);
+                    with.append(&mut first.with);
+                    first.at.0 = at;
+                    over.union.push((true, first));
                 }
+                over.union.push((all, read));
             }
             _ => clause(part, whole.as_mut().expect("a SELECT before its clauses"))?,
         }

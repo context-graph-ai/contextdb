@@ -92,7 +92,8 @@ pub struct Select {
     pub filter: Option<Expr>,
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
-    /// The SELECTs after this one, in written order; true for UNION ALL.
+    /// The SELECTs of a UNION, all of them, in written order; false for one that a UNION without
+    /// ALL puts after those before it. What a SELECT itself says is empty beside them.
     pub union: Vec<(bool, Select)>,
     /// A bare name the select list gives an item stands here as that item's expression.
     pub order_by: Vec<OrderByItem>,
@@ -191,10 +192,13 @@ impl SelectColumn {
                 name.to_lowercase()
             }
             (None, Expr::RowNumber { .. }) => "row_number".to_owned(),
-            (None, Expr::Subquery(query)) => match query.columns.as_slice() {
-                [item] if !["*", "?column?"].contains(&item.name().as_str()) => item.name(),
-                _ => unnamed,
-            },
+            (None, Expr::Subquery(query)) => {
+                let first = query.union.first().map_or(&**query, |(_, first)| first);
+                match first.columns.as_slice() {
+                    [item] if !["*", "?column?"].contains(&item.name().as_str()) => item.name(),
+                    _ => unnamed,
+                }
+            }
             _ => unnamed,
         }
     }

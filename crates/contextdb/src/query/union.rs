@@ -49,10 +49,6 @@ pub(super) fn after<R>(
         let expr = list.get(at).map(|column| &column.expr);
         matches!(expr, Some(Expr::Literal(Value::Null)))
     };
-    let mut first = select.clone();
-    (first.with, first.union, first.order_by) = (Vec::new(), Vec::new(), Vec::new());
-    (first.limit, first.offset, first.limit_name) = (None, None, None);
-    first.offset_name = None;
     let (mut columns, mut typed, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     let membership = given.ctx.membership.filter(|(at, _)| *at == select.at.0);
     let distinct = select.union.iter().rposition(|(all, _)| !all);
@@ -62,8 +58,7 @@ pub(super) fn after<R>(
     let mut keys = (None, pass.lease.split(0));
     let complete = |keys: &Agreement| keys.0.iter().flatten().all(Option::is_some);
     let mut distinct_disk = None;
-    let arms = select.union.iter().map(|(_, arm)| arm);
-    for (at, arm) in std::iter::once(&first).chain(arms).enumerate() {
+    for (at, (_, arm)) in select.union.iter().enumerate() {
         let arm = Whole {
             select: arm,
             given,
@@ -85,7 +80,7 @@ pub(super) fn after<R>(
                     meet(column.column_type, next.column_type).ok_or(Error::UnionColumnsDiffer)?;
             }
         }
-        if distinct.is_some_and(|last| last + 1 == at) {
+        if distinct == Some(at) {
             distinct_disk = disk.filter(|_| complete(&keys));
         }
         sources.push(Box::new(arm) as Box<dyn Source>);
@@ -94,7 +89,7 @@ pub(super) fn after<R>(
         one.set(Some(complete(&keys)));
     }
     if let Some(last) = distinct {
-        let rest = sources.split_off(last + 2);
+        let rest = sources.split_off(last + 1);
         let input = Box::new(Parts(std::mem::replace(&mut sources, rest), &columns));
         let disk = distinct_disk;
         sources.insert(0, Box::new(Distinct { input, disk }));
