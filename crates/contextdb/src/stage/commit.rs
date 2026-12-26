@@ -123,80 +123,23 @@ pub(crate) fn check_rows_against_others(
         let Some((rules, children)) = &of else {
             return Ok(());
         };
-        let table = rules.table;
         let named = !new_key && !children.is_empty();
         let there = match before.is_some() || named {
             true => base.row(id, key, &mut cover)?,
             false => None,
         };
         if let (Some(_), true, Some((row, _)), Some(_)) = (before, new_key, row, &there) {
-            return Err(rules.violation(&table.key, row));
+            return Err(rules.violation(&rules.table.key, row));
         }
-        // The values this row was named by until now: when it no longer holds them, no row
-        // may name them, unless another row of the table holds them now.
-        if let (true, Some(was)) = (named, &there) {
-            let mut loaded = quota.lease(0, "query_decode")?;
-            for &(child, reference) in children {
-                let at = reference.parent_columns.iter();
-                let at: Vec<usize> = at.map(|name| table.column(name)).collect::<Result<_>>()?;
-                let old = at.iter().map(|&at| held(table, was, at, base, &mut loaded));
-                let old: Vec<Value> = old.collect::<Result<_>>()?;
-                let whole = !old.contains(&Value::Null);
-                if whole
-                    && !row.is_some_and(|(row, _)| pick(&at, row) == old)
-                    && holds(
-                        child,
-                        reference.index,
-                        &reference.columns,
-                        &old,
-                        changes,
-                        &given,
-                    )?
-                    && !parent(table, &reference.parent_columns, &old, changes, &given)?
-                {
-                    return Err(Error::RowStillReferenced {
-                        table: excerpt(&child.name),
-                        columns: column_names(child, reference),
-                        parent: excerpt(&reference.parent),
-                        key: shown(&old),
-                    });
-                }
-            }
-        }
-        // A large value the row left where it is reads as NULL here, which takes the row out
-        // of a unique rule over it: the statement that staged the row changed no entry of that
-        // rule, so the row holds what it held. A reference reads it, as a row written through
-        // keeps every large value beside it.
-        let Some((row, left)) = row else {
+        let was = there.as_ref().filter(|_| named);
+        check_references(rules, children, changes, row, was)?;
+        let (Some(_), Some((row, _))) = (before, row) else {
             return Ok(());
         };
-        let mut loaded = quota.lease(0, "query")?;
-        for reference in &table.rules.references {
-            let value = |&at: &usize| match left.iter().find(|(slot, _)| *slot == at) {
-                Some((_, beside)) => changes.load(beside, &mut loaded),
-                None => Ok(row[at].clone()),
-            };
-            let values: Vec<Value> = reference.columns.iter().map(value).collect::<Result<_>>()?;
-            if values.contains(&Value::Null) {
-                continue;
-            }
-            let found = match catalog.table(&reference.parent) {
-                Some(to) => parent(to, &reference.parent_columns, &values, changes, &given)?,
-                None => false,
-            };
-            if !found {
-                return Err(Error::ParentRowMissing {
-                    table: excerpt(&table.name),
-                    columns: column_names(table, reference),
-                    parent: excerpt(&reference.parent),
-                    key: shown(&values),
-                });
-            }
-        }
-        if before.is_none() {
-            return Ok(());
-        }
         rules.acyclic(changes, rules.edge(None, row)?)?;
+        // A large value the row left where it is reads as NULL here, which takes the row out
+        // of a unique rule over it: the statement that staged the row changed no entry of that
+        // rule, so the row holds what it held.
         for index in &rules.indexes {
             if index.rule(row)
                 && let Some(entry) = index.entry(row)?
@@ -207,6 +150,80 @@ pub(crate) fn check_rows_against_others(
         }
         Ok(())
     })
+}
+
+/// The references of one row, both ways: no row may name it by the values it no longer holds,
+/// and every parent it names must be there. `was` is the row before, if a table names it.
+fn check_references(
+    rules: &Rules<'_>,
+    children: &[(&Table, &Reference)],
+    changes: &ChangeSet,
+    row: Option<StagedValues<'_>>,
+    was: Option<&Row>,
+) -> Result<()> {
+    let (table, given) = (rules.table, rules.given);
+    // The values this row was named by until now: when it no longer holds them, no row
+    // may name them, unless another row of the table holds them now.
+    if let Some(was) = was {
+        let mut loaded = given.quota.lease(0, "query_decode")?;
+        for &(child, reference) in children {
+            let at = reference.parent_columns.iter();
+            let at: Vec<usize> = at.map(|name| table.column(name)).collect::<Result<_>>()?;
+            let old = at
+                .iter()
+                .map(|&at| held(table, was, at, changes.first(), &mut loaded));
+            let old: Vec<Value> = old.collect::<Result<_>>()?;
+            let whole = !old.contains(&Value::Null);
+            if whole
+                && !row.is_some_and(|(row, _)| pick(&at, row) == old)
+                && holds(
+                    child,
+                    reference.index,
+                    &reference.columns,
+                    &old,
+                    changes,
+                    given,
+                )?
+                && !parent(table, &reference.parent_columns, &old, changes, given)?
+            {
+                return Err(Error::RowStillReferenced {
+                    table: excerpt(&child.name),
+                    columns: column_names(child, reference),
+                    parent: excerpt(&reference.parent),
+                    key: shown(&old),
+                });
+            }
+        }
+    }
+    // A large value the row left where it is is read, as a row written through keeps every
+    // large value beside it.
+    let Some((row, left)) = row else {
+        return Ok(());
+    };
+    let mut loaded = given.quota.lease(0, "query")?;
+    for reference in &table.rules.references {
+        let value = |&at: &usize| match left.iter().find(|(slot, _)| *slot == at) {
+            Some((_, beside)) => changes.load(beside, &mut loaded),
+            None => Ok(row[at].clone()),
+        };
+        let values: Vec<Value> = reference.columns.iter().map(value).collect::<Result<_>>()?;
+        if values.contains(&Value::Null) {
+            continue;
+        }
+        let found = match given.gateway.policy().table(&reference.parent) {
+            Some(to) => parent(to, &reference.parent_columns, &values, changes, given)?,
+            None => false,
+        };
+        if !found {
+            return Err(Error::ParentRowMissing {
+                table: excerpt(&table.name),
+                columns: column_names(table, reference),
+                parent: excerpt(&reference.parent),
+                key: shown(&values),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Hands `each` every row a change set written through has written, as `check_rows_against_others`
