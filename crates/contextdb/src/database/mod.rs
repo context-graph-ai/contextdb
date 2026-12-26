@@ -232,7 +232,7 @@ impl RequestConnection {
     pub fn disconnect(self) {
         let requests = self.requests.upgrade();
         if let Some(draining) = requests.and_then(|r| r.retire(Some(self.generation))) {
-            draining.finish();
+            draining.end_requests();
         }
     }
 }
@@ -295,7 +295,7 @@ impl Drop for Writer {
     fn drop(&mut self) {
         let retirements = &self.requests.retirements;
         if let Some(draining) = self.requests.retire(None) {
-            draining.finish();
+            draining.end_requests();
         }
         let worker = self.worker.take();
         if listening_here(retirements) || retiring_here(retirements) {
@@ -427,7 +427,7 @@ impl Database {
             Err(Unstarted { draining, error }) => {
                 drop(slot);
                 if let Some(draining) = draining {
-                    draining.finish();
+                    draining.end_requests();
                 }
                 Err(error)
             }

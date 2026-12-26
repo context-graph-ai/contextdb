@@ -312,7 +312,7 @@ impl Drop for Held {
 }
 
 /// Owns the endpoint and its listeners. It is let go only by [`Channel::unlink`], under the
-/// writer's slot lock, then [`Draining::finish`], with no lock held.
+/// writer's slot lock, then [`Draining::end_requests`], with no lock held.
 pub(crate) struct Channel {
     listener: UnixListener,
     endpoint: Endpoint,
@@ -436,7 +436,7 @@ impl Draining {
     /// Cancels the dispatched requests, joins every listener but this thread, which it leaves
     /// to finish its request, and answers the backlog. Its retirement ends when this returns,
     /// or, on a listener that drains its own channel, when that listener exits.
-    pub(crate) fn finish(self) {
+    pub(crate) fn end_requests(self) {
         let Draining {
             listener,
             pool,
