@@ -18,6 +18,7 @@ mod data;
 mod disk;
 mod events;
 mod export;
+mod file_lock;
 mod layers;
 mod old_events;
 mod sinks;
