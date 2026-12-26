@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use super::ReadSession;
 use super::session::{WriterSinks, check_purge_finished, check_still_readable};
-use crate::commit::{CommittedState, KeptCommittedState};
+use crate::commit::CommittedState;
 use crate::memory::Quota;
 use crate::query::{self, QueryResult, ReadLimits, ReadProgressObserver, Statements};
 use crate::store::{Health, ReadStore, Stamp, Viewing};
-use crate::system::{self, Clock, locked};
+use crate::system::{self, Clock};
 use crate::types::{Error, Result, Value};
 use crate::user_texts::OpenOption;
 
@@ -86,12 +86,9 @@ impl Cursor {
                         catalog,
                     }
                 }
-                None => KeptCommittedState::load(
-                    store.view_on(quota, true)?,
-                    &mut locked(&session.catalog),
-                    quota,
-                )?
-                .newest(&**store, quota)?,
+                None => session
+                    .state_of(store.view_on(quota, true)?)?
+                    .newest(&**store, quota)?,
             };
             writer.map_or(Ok(()), Health::valid)?;
             check_purge_finished(store, &view)?;
