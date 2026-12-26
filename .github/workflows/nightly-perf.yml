@@ -61,14 +61,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mutants"
           ls -d crates/contextdb/src crates/contextdb-cli/src
           git fetch origin "$BASE"
-          git diff FETCH_HEAD...HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/pushed.diff"
+          git diff FETCH_HEAD HEAD -- crates/contextdb/src crates/contextdb-cli/src > "$RUNNER_TEMP/pushed.diff"
           code=0
           if test -s "$RUNNER_TEMP/pushed.diff"; then
             cargo mutants --in-place --test-tool nextest --in-diff "$RUNNER_TEMP/pushed.diff" --shard ${{ matrix.shard }}/16 --output "$RUNNER_TEMP/mutants" || code=$?
           else
             echo "No source lines changed; nothing to mutate."
           fi
-          touch "$RUNNER_TEMP/mutants/finished"
+          test "$code" -eq 0 || ls "$RUNNER_TEMP/mutants/mutants.out/missed.txt" "$RUNNER_TEMP/mutants/mutants.out/timeout.txt"
+          case "$code" in 0 | 2 | 3) touch "$RUNNER_TEMP/mutants/finished" ;; esac
           # cargo mutants ends with 3 when time ran out for a mistake, also when no test noticed another.
           test "$code" -eq 0 || test "$code" -eq 3
           test ! -s "$RUNNER_TEMP/mutants/mutants.out/missed.txt"
@@ -79,7 +80,7 @@ jobs:
           for outcome in missed timeout; do
             if test -s "mutants.out/$outcome.txt"; then printf '\n%s:\n\n' "$outcome"; sed 's/^/- /' "mutants.out/$outcome.txt"; fi
           done >> "$GITHUB_STEP_SUMMARY"
-          test -e finished || printf '\nThis part was stopped before its end; what it had not tried yet is not listed.\n' >> "$GITHUB_STEP_SUMMARY"
+          test -e finished || { printf '\nThis part was stopped before its end; what it had not tried yet is not listed.\n' >> "$GITHUB_STEP_SUMMARY"; exit 1; }
       - name: Keep caught, missed and timed-out outcomes separately
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
