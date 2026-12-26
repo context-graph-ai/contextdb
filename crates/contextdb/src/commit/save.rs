@@ -1,6 +1,6 @@
 //! Writes a commit to the disk.
 
-use super::settings::Raised;
+use super::settings::RaisedDiskLimit;
 use super::*;
 use crate::store::DiskMeasurement;
 use crate::user_texts::DiskHelp;
@@ -24,7 +24,9 @@ impl OpenStore {
             .changed_setting(DiskLimit as usize)
             .map(crate::settings::disk_ceiling);
         let statistics_limit = changes.changed_setting(StatementStatisticsLimit as usize);
-        let raised = staged.raise.map(|next| Raised::new(&self.store, next));
+        let raised = staged
+            .raised_disk_limit
+            .map(|next| RaisedDiskLimit::new(&self.store, next));
         let _lowering = staged
             .memory_limit
             .map(|next| self.quota.lowering(next))

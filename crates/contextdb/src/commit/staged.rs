@@ -28,7 +28,7 @@ pub(crate) struct Staged {
     /// The memory limit a `SET MEMORY_LIMIT` resolved and checked, put in force once committed.
     pub(crate) memory_limit: Option<Ceiling>,
     /// The higher disk limit a `SET DISK_LIMIT` raises to, in force for its own commit.
-    pub(crate) raise: Option<Ceiling>,
+    pub(crate) raised_disk_limit: Option<Ceiling>,
     /// Set only for a statement run alone with delivery held, the one place a statement that
     /// [`crate::sql::Plan::runs_alone`] names may run.
     pub(crate) alone: bool,
@@ -210,7 +210,7 @@ impl OpenStore {
             counted: 0,
             reader: query::Reader::admin(),
             memory_limit: None,
-            raise: None,
+            raised_disk_limit: None,
             alone: false,
         })
     }

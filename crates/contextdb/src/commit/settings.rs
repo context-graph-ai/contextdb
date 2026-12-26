@@ -67,7 +67,7 @@ impl OpenStore {
         let mut staged = guard.begin()?;
         staged.staged.memory_limit = memory_limit;
         staged.staged.changes.put_setting(at as usize, n)?;
-        staged.staged.raise = raise;
+        staged.staged.raised_disk_limit = raise;
         let reply = if at == DiskLimit && answers {
             staged.commit_measured()?
         } else {
@@ -137,16 +137,16 @@ impl OpenStore {
 /// A disk limit raised for this writer alone, under the commit lock, while the commit that saves
 /// the raise runs. When it is dropped, the raise is taken away, whether the commit went in or
 /// not.
-pub(super) struct Raised<'s>(&'s Store);
+pub(super) struct RaisedDiskLimit<'s>(&'s Store);
 
-impl<'s> Raised<'s> {
+impl<'s> RaisedDiskLimit<'s> {
     pub(super) fn new(store: &'s Store, next: Ceiling) -> Self {
         store.raise_disk_ceiling_for_commit(Some(next));
-        Raised(store)
+        RaisedDiskLimit(store)
     }
 }
 
-impl Drop for Raised<'_> {
+impl Drop for RaisedDiskLimit<'_> {
     fn drop(&mut self) {
         self.0.raise_disk_ceiling_for_commit(None);
     }
