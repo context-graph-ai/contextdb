@@ -51,7 +51,7 @@ fn a_small_fixed_store_stays_within_its_recorded_size() {
     // the rest.
     support::seal_all(&db);
     let partitions = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR notes.embedding");
-    let left = support::whole(&partitions[0], "pending_tuples");
+    let left = support::whole(&partitions[0], "unindexed_vectors");
     assert_eq!(left, 0, "vectors left unsealed");
     db.run_all(&[
         "ALTER TABLE notes SET RETAIN 1 DAYS",

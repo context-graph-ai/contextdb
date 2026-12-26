@@ -225,7 +225,7 @@ fn vectors_sealed_while_a_first_build_starts_are_found_after_the_switch() {
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 0);
     assert_eq!(state(&db).0, "building");
     support::load_docs(&db, 2001..=5500, "a", wide);
-    let left = support::whole(&support::the_partition(&db), "pending_tuples");
+    let left = support::whole(&support::the_partition(&db), "unindexed_vectors");
     assert!(0 < left && left < 3500, "the commit sealed a block");
     support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(

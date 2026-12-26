@@ -72,7 +72,7 @@ fn show_vector_indexes_describes_every_vector_column() {
                 ("effective_compaction_mode", text("PERCENT")),
                 ("effective_compaction_change_percent", int(50)),
                 ("effective_compaction_tombstone_percent", int(10)),
-                ("pending_tuples", int(400)),
+                ("unindexed_vectors", int(400)),
                 ("tombstones", int(0)),
                 ("durable_vector_bytes", int(600 * 16)),
                 ("durable_index_bytes", int(0)),
@@ -113,7 +113,7 @@ fn show_vector_indexes_describes_every_vector_column() {
                 ("effective_compaction_mode", text("PERCENT")),
                 ("effective_compaction_change_percent", int(20)),
                 ("effective_compaction_tombstone_percent", int(10)),
-                ("pending_tuples", int(0)),
+                ("unindexed_vectors", int(0)),
                 ("indexed_available", Value::Bool(true)),
                 ("maintenance_state", text("idle")),
                 ("maintenance_vectors_total", int(0)),
@@ -208,14 +208,14 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
         &rows[0],
         &[
             ("live_rows", int(600)),
-            ("pending_tuples", int(0)),
+            ("unindexed_vectors", int(0)),
             ("tombstones", int(0)),
             ("durable_vector_bytes", int(600 * 16)),
             ("durable_index_bytes", int(0)),
             ("indexed_available", Value::Bool(true)),
             ("availability_reason", text("none")),
             ("maintenance_state", text("pending")),
-            ("maintenance_reason", text("unindexed")),
+            ("maintenance_reason", text("not_built")),
             ("maintenance_vectors_total", int(600)),
             ("maintenance_vectors_done", int(0)),
             ("maintenance_vectors_remaining", int(600)),
@@ -239,7 +239,7 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
         &rows[1],
         &[
             ("live_rows", int(400)),
-            ("pending_tuples", int(400)),
+            ("unindexed_vectors", int(400)),
             ("durable_vector_bytes", int(0)),
             ("lists", Value::Null),
         ],
@@ -250,7 +250,7 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
         &rows[2],
         &[
             ("live_rows", int(0)),
-            ("pending_tuples", int(0)),
+            ("unindexed_vectors", int(0)),
             ("tombstones", int(0)),
             ("durable_vector_bytes", int(0)),
             ("durable_index_bytes", int(0)),
@@ -403,7 +403,7 @@ fn explain_names_how_each_partition_is_searched() {
     assert!(lines[at + 3].starts_with("probes: "), "{explained}");
     assert_eq!(
         lines[at + 4..at + 6],
-        ["live_rows: 2000", "unindexed_rows: 0"]
+        ["live_rows: 2000", "vectors_since_build: 0"]
     );
     assert!(explained.contains("\n  route: indexed\n"), "{explained}");
     assert!(lines.contains(&"partitions: 1") && lines.contains(&"refusal: none"));
@@ -417,7 +417,10 @@ fn explain_names_how_each_partition_is_searched() {
         lines_of(&explained).ends_with(&[refusal.as_str(), help.as_str()]),
         "{explained}"
     );
-    assert!(explained.contains("unindexed_rows: 2000"), "{explained}");
+    assert!(
+        explained.contains("vectors_since_build: 2000"),
+        "{explained}"
+    );
     let column = &support::shown(&db, "SHOW VECTOR_INDEXES")[0];
     assert_eq!(support::whole(column, "unavailable_partitions"), 1);
     assert!(support::field(column, "indexed_available") == &Value::Bool(false));

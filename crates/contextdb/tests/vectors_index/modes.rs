@@ -565,7 +565,7 @@ fn writes_after_a_ivf_are_found_at_once() {
     let later = support::vector(70_003, DIMENSION);
     support::insert_doc(&db, 3002, "a", Some(later.clone())).unwrap();
     let db = support::reopen(db, &folder);
-    assert!(support::whole(&support::the_partition(&db), "pending_tuples") == 1);
+    assert!(support::whole(&support::the_partition(&db), "unindexed_vectors") == 1);
     check(&db, "after the restart");
     let result = support::answer(&db, &support::by_mode(None, "INDEXED", 1), &later);
     assert!(support::found(&result, "INDEXED")[0].key == Value::Int64(3002));

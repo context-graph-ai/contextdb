@@ -103,7 +103,11 @@ fn a_reduced_value_that_would_expand_past_the_limit_is_refused_by_name() {
                 support::run(&db, "UPDATE docs SET ctx = 'b' WHERE id = 1");
             }
             let part = support::the_partition(&db);
-            assert_eq!(support::whole(&part, "pending_tuples"), pending, "{step}");
+            assert_eq!(
+                support::whole(&part, "unindexed_vectors"),
+                pending,
+                "{step}"
+            );
         }
         let nearest = db.execute(query, &q).unwrap();
         assert_eq!(nearest.rows(), &[[Value::Int64(1)]]);

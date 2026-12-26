@@ -63,7 +63,7 @@ fn vector_search_ends_complete_or_refused() {
     assert_eq!((searches[0].1.len(), searches[1].1.len()), (1800, 2000));
     let every = stored.nearest(|_| true, &query, 5000);
     assert_eq!(every.len(), 3600);
-    let pending = |db: &Database| support::whole(&support::the_partition(db), "pending_tuples");
+    let pending = |db: &Database| support::whole(&support::the_partition(db), "unindexed_vectors");
     let unindexed = pending(&db);
     assert!(
         0 < unindexed && unindexed <= 600,
@@ -236,7 +236,7 @@ fn a_find_keeps_one_batch_of_slots_whatever_the_coded_tail_it_walks() {
         support::index_all(&db);
         let partition = support::the_partition(&db);
         let groups = support::whole(&partition, "lists") as u64;
-        let sealed = support::whole(&partition, "pending_tuples") == 0;
+        let sealed = support::whole(&partition, "unindexed_vectors") == 0;
         assert!(groups > 1 && sealed, "{tail}: {partition:?}");
         let stored = support::stored(&db, support::DOCS);
         let wanted = stored.nearest(|row| row[2] == Value::Int64(99), &query, 10);
@@ -283,7 +283,7 @@ fn memory_stays_bounded_as_data_grows_vector() {
     // Each commit seals its whole blocks, and the cycles what the commits left (K1).
     support::seal_all(&db);
     let partitions = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR docs.v");
-    let left = |row: &support::Shown| support::whole(row, "pending_tuples");
+    let left = |row: &support::Shown| support::whole(row, "unindexed_vectors");
     assert!(
         partitions.iter().all(|row| left(row) == 0),
         "vectors left unsealed"

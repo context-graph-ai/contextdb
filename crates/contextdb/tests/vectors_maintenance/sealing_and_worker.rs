@@ -217,7 +217,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     let (mut left, mut seals) = (0, 0);
     for n in 1..=64_i64 {
         support::insert_doc(&db, n, "a", Some(support::vector(n, WIDE))).expect("a one-row commit");
-        let now = support::whole(&support::the_partition(&db), "pending_tuples");
+        let now = support::whole(&support::the_partition(&db), "unindexed_vectors");
         assert!(
             now < 64,
             "the one-row commit of row {n} left {now} vectors unindexed"
@@ -243,7 +243,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     for (id, pending) in [(65, 1), (66, 0)] {
         support::insert_doc(&db, id, "a", Some(support::vector(id, WIDE))).unwrap();
         assert_eq!(
-            support::whole(&support::the_partition(&db), "pending_tuples"),
+            support::whole(&support::the_partition(&db), "unindexed_vectors"),
             pending
         );
     }
@@ -395,7 +395,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     release.send(()).unwrap();
     let db = support::reopen(db, &folder);
     let pending = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR docs.v").remove(1);
-    assert_eq!(support::whole(&pending, "pending_tuples"), 1);
+    assert_eq!(support::whole(&pending, "unindexed_vectors"), 1);
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 30 SECONDS");
     support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
@@ -404,7 +404,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         grouped(db)
             && support::shown(db, "SHOW VECTOR_PARTITIONS FOR docs.v")
                 .iter()
-                .all(|p| support::whole(p, "pending_tuples") == 0)
+                .all(|p| support::whole(p, "unindexed_vectors") == 0)
     });
     support::close(db);
 
@@ -966,7 +966,7 @@ fn search_of_ten() -> String {
 /// `SHOW VECTOR_INDEXES` gives them, the rows a search read, then each key with the bits of its
 /// distance. Two readings of one commit give the same line.
 fn told(progress: &support::Shown, result: &QueryResult) -> String {
-    let pending = support::whole(progress, "pending_tuples");
+    let pending = support::whole(progress, "unindexed_vectors");
     let rows: Vec<String> = support::found(result, "the search of ten")
         .iter()
         .map(|near| format!("{:?}:{:016x}", near.key, near.distance.to_bits()))

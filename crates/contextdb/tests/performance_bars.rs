@@ -99,7 +99,7 @@ fn imports_and_one_row_commits_keep_their_counted_write_bounds() {
             "SHOW VECTOR_PARTITIONS FOR event_search_passages.vector_text",
         ) {
             assert!(
-                support::whole(&part, "pending_tuples") <= 328,
+                support::whole(&part, "unindexed_vectors") <= 328,
                 "a commit left more than one block of unindexed vectors: 328 for a UUID key and 768 dimensions"
             );
         }
@@ -137,7 +137,7 @@ fn imports_and_one_row_commits_keep_their_counted_write_bounds() {
         )
         .unwrap();
         for part in support::shown(&db, "SHOW VECTOR_PARTITIONS") {
-            let pending = support::whole(&part, "pending_tuples");
+            let pending = support::whole(&part, "unindexed_vectors");
             assert!(pending <= 328, "after commit {n}: {pending} unindexed");
         }
     }
