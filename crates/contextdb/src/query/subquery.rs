@@ -9,9 +9,7 @@ use super::expression::Scope;
 use super::expression_check::{bind, kind};
 use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
-use super::{
-    Subquery, SubqueryResult, Values, Visible, aggregate, join, subquery_values::List, union,
-};
+use super::{Visible, aggregate, join, subquery_values::List, union};
 use crate::memory::Lease;
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};
@@ -20,6 +18,26 @@ use crate::sql::{
     Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, inside,
 };
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, heap_bytes};
+
+/// A prepared subquery's values or a refusal deferred until it is reached.
+pub(crate) enum SubqueryResult {
+    /// The completed scalar or membership values.
+    Values(List),
+    /// A user refusal held until the outer expression reaches this result.
+    Raised {
+        /// The shared decoded message, allocated during parsing and planning.
+        message: std::sync::Arc<str>,
+    },
+}
+
+/// A subquery keyed by its starting position, with the type known before its rows are read.
+pub(crate) struct Subquery {
+    pub(super) at: usize,
+    pub(super) column_type: Option<ColumnType>,
+    pub(super) result: SubqueryResult,
+}
+
+pub(crate) type Values = Vec<Subquery>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Purpose {

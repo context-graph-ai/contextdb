@@ -8,81 +8,57 @@
 
 mod aggregate;
 mod cursor_rows;
-mod expression_check;
-mod maintained_count;
-pub(crate) use cursor_rows::CursorRows;
 mod explain;
 mod expression;
+mod expression_check;
 mod filter;
 mod graph;
-mod rows_for_write;
-mod show;
-pub(crate) use show::Push;
 mod join;
+mod maintained_count;
 mod rank;
 mod read_limits;
 mod result;
+mod row_visibility;
+mod rows_for_write;
 mod select;
+mod show;
 mod show_events;
 mod sort;
 mod spill;
 mod statement_statistics;
-mod subquery_values;
-mod vector_search;
-pub(crate) use statement_statistics::Statements;
-mod row_visibility;
 mod subquery;
+mod subquery_values;
 mod table;
 mod union;
+mod vector_search;
 mod window;
 
-use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
-use std::fmt;
-use std::path::Path;
-use std::time::Duration;
-
+pub(crate) use cursor_rows::CursorRows;
+pub(crate) use explain::{check_function, explain};
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
+pub(crate) use read_limits::{
+    Breaker, Connected, Measurements, Reports, Stop, Verify, Work, limit,
+};
+pub use read_limits::{ReadLimits, ReadPhase, ReadProgress, ReadProgressObserver};
+pub use result::QueryResult;
+pub(crate) use result::{handed, result_row, row_overhead};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible};
 pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
-pub(crate) use explain::{check_function, explain};
-pub(crate) use show::{MEMORY_FIELDS, disk_row};
-pub(crate) use subquery::tables_read;
-pub(crate) use table::equal;
-pub(crate) use table::{Place, index_place, resumed};
+pub(crate) use select::run;
+pub(crate) use show::{MEMORY_FIELDS, Push, disk_row};
+pub(crate) use statement_statistics::Statements;
+pub(crate) use subquery::{Subquery, SubqueryResult, Values, tables_read};
+pub(crate) use table::{Place, equal, index_place, resumed};
 
-use crate::memory::Owned;
+use std::collections::HashMap;
+
 use crate::memory::{Lease, Quota};
-use crate::schema::Catalog;
 use crate::sql::Plan;
-use crate::store::{Read, View, Working};
-use crate::system::{Clock, MachineClock, Signal};
-use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
-use crate::user_texts::{OpenOption, WhyUnused};
+use crate::store::{Read, Working};
+use crate::types::{Error, Result, Value};
 use select::Given;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// A prepared subquery's values or a refusal deferred until it is reached.
-pub(crate) enum SubqueryResult {
-    /// The completed scalar or membership values.
-    Values(subquery_values::List),
-    /// A user refusal held until the outer expression reaches this result.
-    Raised {
-        /// The shared decoded message, allocated during parsing and planning.
-        message: std::sync::Arc<str>,
-    },
-}
-
-/// A subquery keyed by its starting position, with the type known before its rows are read.
-pub(crate) struct Subquery {
-    at: usize,
-    column_type: Option<ColumnType>,
-    result: SubqueryResult,
-}
-
-pub(crate) type Values = Vec<Subquery>;
 
 /// Refuses `statement`, by its name, to a handle that declared a narrowing.
 pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {
@@ -123,4 +99,3 @@ pub(crate) fn written(
     };
     subquery::written(plan, &given, held)
 }
-
