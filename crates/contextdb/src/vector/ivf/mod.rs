@@ -8,6 +8,7 @@
 
 pub(super) mod build;
 pub(super) mod grouped_blocks;
+mod train;
 
 use std::cmp::Ordering;
 
