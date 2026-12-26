@@ -66,7 +66,7 @@ impl Output {
                 writeln!(stdout())?;
             }
             for (name, value) in result.columns().iter().zip(row) {
-                writeln!(stdout(), "{name}: {}", text(value))?;
+                writeln!(stdout(), "{name}: {}", to_text(value))?;
             }
         }
         Ok(())
@@ -437,7 +437,7 @@ fn to_json(value: &Value) -> Json {
 }
 
 /// One value as a person reads it in a table.
-fn text(value: &Value) -> String {
+fn to_text(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_owned(),
         Value::Bool(value) => value.to_string(),
@@ -463,7 +463,7 @@ pub fn table(columns: &[String], rows: &[Vec<Value>]) -> String {
     }
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| row.iter().map(text).collect())
+        .map(|row| row.iter().map(to_text).collect())
         .collect();
     let mut widths: Vec<usize> = columns.iter().map(|name| name.chars().count()).collect();
     for row in &rows {
