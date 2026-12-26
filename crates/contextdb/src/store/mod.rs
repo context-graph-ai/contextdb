@@ -39,6 +39,8 @@ mod keys;
 mod open_for_reading;
 mod record;
 mod recovery;
+mod unfinished_files;
+mod writer_lock;
 pub(crate) use recovery::{DiskMeasurement, DiskUsage};
 mod jobs_file;
 pub(crate) use jobs_file::{JobRow, ReportedJobs};
@@ -661,7 +663,7 @@ pub(crate) struct Store {
     pins: Pins,
     _locks: [Locked; 2],
     /// After the locks, so this process's entry goes only once they are let go.
-    here: folder::Here,
+    here: writer_lock::Here,
     created: bool,
     dir: crate::system::Folder,
     marks: Marks,
