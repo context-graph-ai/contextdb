@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 
-use super::unfinished_files::Removed;
+use super::unfinished_files::RemovedUnlessKept;
 use super::{Store, VectorId, locked};
 use crate::system::{self, Folder, Opening};
 
@@ -126,7 +126,7 @@ impl RefusedMaintenance {
         let temp = "refused_maintenance.tmp".as_ref();
         let copy = dir.0.try_clone()?;
         let mut file = dir.open(temp, Opening::Replaced)?;
-        let removed = Removed::within(copy, temp, false);
+        let removed = RemovedUnlessKept::within(copy, temp, false);
         file.write_all(&self.encode())?;
         file.sync_all()?;
         system::rename_in(&dir.0, temp, "refused_maintenance".as_ref())?;

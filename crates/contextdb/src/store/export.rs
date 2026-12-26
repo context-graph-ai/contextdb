@@ -13,7 +13,7 @@ use super::disk::{
 };
 use super::file_lock::Locked;
 use super::open_for_writing::{WriteOpenOptions, writing_in};
-use super::unfinished_files::Removed;
+use super::unfinished_files::RemovedUnlessKept;
 use super::{
     ChangeSet, CountId, IndexId, Key, Read, Store, TableId, VectorId, View, counts, drop, failure,
     keys, record,
@@ -254,7 +254,7 @@ impl View {
 pub(super) struct Export {
     beside: File,
     made: Folder,
-    temp: Removed,
+    temp: RemovedUnlessKept,
     to: std::ffi::OsString,
     path: PathBuf,
 }
@@ -285,7 +285,7 @@ impl Export {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 made => made?,
             }
-            let removed = Removed::within(copy, temp.as_ref(), true);
+            let removed = RemovedUnlessKept::within(copy, temp.as_ref(), true);
             return Ok(Export {
                 made: Folder(
                     system::open_in(&beside, temp.as_ref(), Opening::Folder, true)?,

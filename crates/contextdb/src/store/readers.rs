@@ -19,7 +19,7 @@ use redb::ReadableDatabase;
 use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::open_for_reading::ReadStore;
-use super::unfinished_files::Removed;
+use super::unfinished_files::RemovedUnlessKept;
 use super::{HeldRead, Read as _, View};
 use crate::system::{self, Opening};
 use crate::types::{Error, Result};
@@ -92,7 +92,7 @@ impl ReadersFolder {
 /// The file is removed before it is let go and closed.
 pub(super) struct Hold {
     pub(super) commit: u64,
-    path: Removed,
+    path: RemovedUnlessKept,
     locked: Locked,
 }
 
@@ -122,7 +122,7 @@ impl Hold {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!("{}-{n}", std::process::id());
             match system::open_in(readers, name.as_ref(), Opening::New, true) {
-                Ok(file) => break (Removed::within(copy, name.as_ref(), false), file),
+                Ok(file) => break (RemovedUnlessKept::within(copy, name.as_ref(), false), file),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }

@@ -11,13 +11,13 @@ use crate::system::{self, Folder, Opening};
 
 /// A file removed when this is dropped, unless it was kept: by its path, or by its name in an
 /// open folder, wherever that folder has since moved, as a folder with all it holds or as a file.
-pub(super) struct Removed(Option<PathBuf>, Option<(File, bool)>);
+pub(super) struct RemovedUnlessKept(Option<PathBuf>, Option<(File, bool)>);
 
-impl Removed {
+impl RemovedUnlessKept {
     /// `name` in the open folder `dir`, a folder when `folder` says so. `dir` is a copy taken
     /// before `name` was made, so nothing made is left behind by a failure to take one.
-    pub(super) fn within(dir: File, name: &OsStr, folder: bool) -> Removed {
-        Removed(Some(name.into()), Some((dir, folder)))
+    pub(super) fn within(dir: File, name: &OsStr, folder: bool) -> RemovedUnlessKept {
+        RemovedUnlessKept(Some(name.into()), Some((dir, folder)))
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -34,7 +34,7 @@ impl Removed {
     }
 }
 
-impl Drop for Removed {
+impl Drop for RemovedUnlessKept {
     fn drop(&mut self) {
         let _ = match (self.0.take(), &self.1) {
             (Some(name), Some((dir, true))) => system::remove_dir_all_in(dir, name.as_os_str()),
@@ -52,8 +52,8 @@ pub(super) const DISK_USAGE_CREATING: &str = "disk_usage.creating";
 
 /// The files of a store an open creates, under their temporary names, removed if dropped.
 pub(super) struct Creating {
-    data: Removed,
-    usage: Removed,
+    data: RemovedUnlessKept,
+    usage: RemovedUnlessKept,
 }
 
 /// Whether the open creates the store, and when there is no `data` to keep, the `CREATING` it
@@ -70,8 +70,8 @@ pub(super) fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Op
     if found.is_some() && create != Create::Fresh {
         return Ok((found == Some(0), None));
     }
-    let data = Removed::within(dir.0.try_clone()?, CREATING.as_ref(), false);
-    let usage = Removed::within(dir.0.try_clone()?, DISK_USAGE_CREATING.as_ref(), false);
+    let data = RemovedUnlessKept::within(dir.0.try_clone()?, CREATING.as_ref(), false);
+    let usage = RemovedUnlessKept::within(dir.0.try_clone()?, DISK_USAGE_CREATING.as_ref(), false);
     Ok((true, Some(Creating { data, usage })))
 }
 

@@ -22,7 +22,7 @@ use super::data::{DataFile, Plain};
 use super::disk_usage::SharedDiskUsage;
 use super::failure::Failed;
 use super::record::spill_row as row;
-use super::unfinished_files::Removed;
+use super::unfinished_files::RemovedUnlessKept;
 use super::*;
 use crate::system::{self, Opening};
 use crate::types::Damage;
@@ -187,7 +187,7 @@ impl Store {
             let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let name = format!("{}-{}-{n}", view.tables.physical, std::process::id());
             system::create_dir_in(&work, name.as_ref(), 0o700)?;
-            let removed = Removed::within(work.try_clone()?, name.as_ref(), true);
+            let removed = RemovedUnlessKept::within(work.try_clone()?, name.as_ref(), true);
             let made = at(&work, &name, Folder)?;
             let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
