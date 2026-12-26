@@ -7,7 +7,7 @@ use super::expression::{EvalContext, Scalar, Scope, eval, most_bytes, scalar, so
 use super::row_overhead;
 use super::select::{Each, Source};
 use super::spill::Sorted;
-use super::{aggregate::Function, bind};
+use super::{aggregate::Function, expression_check};
 use crate::memory::Lease;
 use crate::sql::ast::SortDirection;
 use crate::sql::plan::SortKey;
@@ -45,7 +45,10 @@ pub(super) fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<Co
     if matches!(expr, Expr::Subquery(_)) {
         return None;
     }
-    match bind::kind(expr, scope, ctx.into()).ok().flatten() {
+    match expression_check::kind(expr, scope, ctx.into())
+        .ok()
+        .flatten()
+    {
         Some(ColumnType::Integer) => Some(ColumnType::Real),
         Some(ColumnType::Vector(_)) if !matches!(expr, Expr::Column(_)) => None,
         of => of,

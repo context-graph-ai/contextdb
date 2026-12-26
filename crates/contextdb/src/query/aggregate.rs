@@ -5,10 +5,10 @@
 use std::cmp::Ordering;
 use std::ops::Bound;
 
-use super::bind::{bind, kind};
 use super::expression::{
     Arithmetic, EvalContext, Scope, arithmetic, compare, eval, mark, most_bytes, real,
 };
+use super::expression_check::{bind, kind};
 use super::filter::{self, Columns};
 use super::maintained_count::{given_values, names, say_unused, undeclared, used};
 use super::row_overhead;

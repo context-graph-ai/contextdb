@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Number, Value as Json};
 
-use super::bind::bind;
+use super::expression_check::bind;
 use crate::memory::{Lease, PeakLease, node};
 use crate::schema::Table;
 use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
@@ -401,7 +401,8 @@ fn worked<'a>(
                 for arg in args {
                     let first = value(arg)?;
                     if let Value::Int64(whole) = *first
-                        && super::bind::kind(expr, scope, ctx.into())? == Some(ColumnType::Real)
+                        && super::expression_check::kind(expr, scope, ctx.into())?
+                            == Some(ColumnType::Real)
                     {
                         return Ok(Cow::Owned(Value::Float64(whole as f64)));
                     }

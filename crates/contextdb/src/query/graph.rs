@@ -11,8 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use super::bind::bind;
 use super::expression::{EvalContext, Kept, Scope, eval, mark, reads};
+use super::expression_check::bind;
 use super::filter::{Columns, Fact, read};
 use super::row_overhead;
 use super::row_visibility::Visible;

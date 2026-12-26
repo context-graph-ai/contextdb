@@ -7,8 +7,8 @@
 //! It never changes anything.
 
 mod aggregate;
-mod bind;
 mod cursor;
+mod expression_check;
 mod maintained_count;
 pub(crate) use cursor::CursorRows;
 mod expression;

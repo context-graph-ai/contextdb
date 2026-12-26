@@ -120,7 +120,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
     let mut filtered = vec![false; scope.columns().count()];
     let wanted = wanted(select, &scope);
     if let Some(filter) = &select.filter {
-        super::bind::bind(filter, &scope, (&given.ctx).into())?;
+        super::expression_check::bind(filter, &scope, (&given.ctx).into())?;
         joined(filter, BinOp::And, &mut parts);
         let stored = relations.iter().all(|r| matches!(r.of, Of::Table(_)));
         let safe = |part: &&Expr| {

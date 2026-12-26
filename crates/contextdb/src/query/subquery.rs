@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
-use super::bind::{bind, kind};
 use super::expression::Scope;
+use super::expression_check::{bind, kind};
 use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
 use super::{Subquery, SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
