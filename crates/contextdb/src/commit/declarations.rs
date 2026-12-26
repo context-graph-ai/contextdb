@@ -64,21 +64,21 @@ impl OpenStore {
             schema::check_declared(&declaration.plan, catalog)?;
         }
         for declaration in declared {
-            self.check_sink_kind(view, stored, &declaration.plan, Some(catalog))?;
+            self.check_sink_kind_may_change(view, stored, &declaration.plan, Some(catalog))?;
         }
         Ok(())
     }
 
     /// Refuses a sink switched between a callback and a SQL function while deliveries wait for
     /// it: waiting work keeps the kind it was routed to.
-    pub(super) fn check_sink_kind(
+    pub(super) fn check_sink_kind_may_change(
         &self,
         view: &View,
         stored: &Catalog,
         plan: &Plan,
         catalog: Option<&Catalog>,
     ) -> Result<()> {
-        if let Some(sink) = changed_sink(stored, plan, catalog)
+        if let Some(sink) = sink_with_changed_kind(stored, plan, catalog)
             && view
                 .sink_position(&sink.name, &mut self.quota.lease(0, "sink position")?)?
                 .is_some_and(|position| position.waiting > 0)
@@ -93,7 +93,7 @@ impl OpenStore {
 
 /// The new sink when this write changes its delivery kind. Use the final declaration of
 /// the whole write, or the replacement itself when admitting a single statement.
-pub(super) fn changed_sink<'a>(
+pub(super) fn sink_with_changed_kind<'a>(
     stored: &Catalog,
     plan: &'a Plan,
     catalog: Option<&'a Catalog>,
@@ -155,7 +155,9 @@ impl OpenStore {
                     _ => {}
                 }
             }
-            if let Some(sink) = changed_sink(before, &declaration.plan, Some(&staged.catalog)) {
+            if let Some(sink) =
+                sink_with_changed_kind(before, &declaration.plan, Some(&staged.catalog))
+            {
                 self.sink_calls.make_void(&sink.name);
                 if sink.sink_type.function().is_some() {
                     declaration.detached = self.deliveries.forget(&sink.name);
@@ -188,7 +190,7 @@ impl OpenStore {
         // The commit that asks for them has begun: no cancel is looked at.
         let work = query::Work::engine(query::Stop::Never);
         for (plan, now, effect) in declared {
-            let declared = Self::declare(plan, &catalog, changes, (quota, now, &work))?;
+            let declared = Self::stage_declaration(plan, &catalog, changes, (quota, now, &work))?;
             if let Some(effect) = effect {
                 *effect = declared.effect;
             }
@@ -200,7 +202,7 @@ impl OpenStore {
     /// Stages one declaration, with the entries of each index and the records of each kept
     /// count it makes for the rows already there. Returns the tables as they will be, the names
     /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and what it did to the catalog.
-    pub(super) fn declare(
+    pub(super) fn stage_declaration(
         plan: &Plan,
         catalog: &Catalog,
         changes: &mut ChangeSet,

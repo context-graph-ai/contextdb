@@ -239,7 +239,7 @@ impl OpenStore {
                 }
                 let mut plan = plan.clone();
                 schema::fill_in_table_of_drop_index(&mut plan, &staged.catalog)?;
-                let declared = Self::declare(
+                let declared = Self::stage_declaration(
                     &plan,
                     &staged.catalog,
                     &mut staged.changes,
@@ -354,7 +354,7 @@ impl OpenStore {
         let CommittedState { view, catalog } = &self.last_committed_state()?;
         query::check_write_grant_table(plan, catalog, work.reader)?;
         schema::check_statement_dependencies(plan, catalog, &self.quota)?;
-        self.check_sink_kind(view, catalog, plan, None)?;
+        self.check_sink_kind_may_change(view, catalog, plan, None)?;
         if plan.effect() == Effect::Declares {
             self.rehearse_declaration(plan, (catalog, view), work)?;
         }

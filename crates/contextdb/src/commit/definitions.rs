@@ -226,7 +226,7 @@ impl OpenStore {
             let stmt = &statements[at];
             let catalog = &staged.catalog;
             schema::check_declared(&stmt.statement.plan, catalog).map_err(|e| stmt.refused(e))?;
-            self.check_sink_kind(
+            self.check_sink_kind_may_change(
                 staged.changes.base(),
                 &stored,
                 &stmt.statement.plan,
