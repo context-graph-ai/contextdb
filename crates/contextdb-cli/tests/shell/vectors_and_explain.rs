@@ -176,14 +176,14 @@ max_partitions live_partitions search_mode declared_indexing_threshold \
 effective_indexing_threshold declared_probes declared_compaction_mode \
 declared_compaction_change_percent declared_compaction_tombstone_percent \
 effective_compaction_mode effective_compaction_change_percent \
-effective_compaction_tombstone_percent pending_tuples tombstones \
+effective_compaction_tombstone_percent unindexed_vectors tombstones \
 durable_vector_bytes durable_index_bytes indexed_available maintenance_state \
 maintenance_vectors_total maintenance_vectors_done maintenance_vectors_remaining \
 unavailable_partitions stalled_partitions broad_route recovery_action";
 
 /// The fields of `SHOW VECTOR_PARTITIONS`, in the order they are printed.
 const PARTITION_FIELDS: &str = "\
-table column partition_key live_rows pending_tuples tombstones durable_vector_bytes \
+table column partition_key live_rows unindexed_vectors tombstones durable_vector_bytes \
 durable_index_bytes indexed_available availability_reason maintenance_state \
 maintenance_reason maintenance_vectors_total maintenance_vectors_done \
 maintenance_vectors_remaining lists probes recovery_action";
@@ -274,13 +274,13 @@ fn explain_prints_how_each_partition_is_searched() {
         "  lists: *",
         "  probes: *",
         "  live_rows: 2",
-        "  unindexed_rows: 2",
+        "  vectors_since_build: 2",
         r#"partition: {"kind":"b"}"#,
         "  route: exact",
         "  lists: *",
         "  probes: *",
         "  live_rows: 2",
-        "  unindexed_rows: 2",
+        "  vectors_since_build: 2",
         "refusal: none",
     ];
     let same = |printed: &[&str]| {

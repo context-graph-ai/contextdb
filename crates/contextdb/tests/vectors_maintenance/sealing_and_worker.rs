@@ -217,7 +217,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     let (mut left, mut seals) = (0, 0);
     for n in 1..=64_i64 {
         support::insert_doc(&db, n, "a", Some(support::vector(n, WIDE))).expect("a one-row commit");
-        let now = support::whole(&support::the_partition(&db), "pending_tuples");
+        let now = support::whole(&support::the_partition(&db), "unindexed_vectors");
         assert!(
             now < 64,
             "the one-row commit of row {n} left {now} vectors unindexed"
@@ -243,7 +243,7 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     for (id, pending) in [(65, 1), (66, 0)] {
         support::insert_doc(&db, id, "a", Some(support::vector(id, WIDE))).unwrap();
         assert_eq!(
-            support::whole(&support::the_partition(&db), "pending_tuples"),
+            support::whole(&support::the_partition(&db), "unindexed_vectors"),
             pending
         );
     }
@@ -274,6 +274,45 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
         0,
         "writes or syncs by a cycle of a store with nothing left to do"
     );
+}
+
+/// The vectors of the one partition of `docs` that are in no block yet.
+fn waiting(db: &Database) -> i64 {
+    support::whole(&support::the_partition(db), "unindexed_vectors")
+}
+
+#[test]
+fn a_limit_above_one_block_is_the_number_that_waits() {
+    const WIDE: usize = 512;
+    let db = support::open(&support::folder("limit-above-a-block"));
+    support::declare_docs(&db, WIDE, "");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 600");
+    let insert = |n| {
+        support::insert_doc(&db, n, "a", Some(support::vector(n, WIDE))).expect("a one-row commit");
+        waiting(&db)
+    };
+    for n in 1..=599_i64 {
+        assert_eq!(
+            insert(n),
+            n,
+            "the user set 600, so {n} vectors wait, though one block has no room for more than 491"
+        );
+    }
+    // A block of 262,144 bytes keeps, after a count of 4, a slot of 520 bytes, 4 for where its key
+    // ends and a key of 9 for each vector of 512 numbers: 491 of them.
+    assert_eq!(
+        insert(600),
+        600 - (262_144 - 4) / (520 + 4 + 9),
+        "the 600th vector sends one block of them"
+    );
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+    let left = insert(601);
+    assert!(
+        left < 100,
+        "after an insert fewer vectors wait than the user's limit of 100: {left}"
+    );
+    each_found_first(&db, (1..=601).step_by(60), |n| support::vector(n, WIDE));
+    db.verify().unwrap();
 }
 
 /// The worker's test opens its stores with the engine's worker, the default, here and not
@@ -348,20 +387,19 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     };
     let (db, syncs) = open_with_worker(&support::folder("the-worker"), false, None);
     support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
-    // 336 wide vectors fill one block and leave fewer than 20% pending. Their commit makes
-    // the first IVF due and wakes the worker; the test calls no cycle.
+    // 336 wide vectors fill one block and leave a few waiting. Their commit makes the first IVF
+    // due and wakes the worker; the test calls no cycle.
     support::declare_docs(&db, 768, "INDEXING_THRESHOLD 300");
     support::load_docs(&db, 1..=336, "a", |n| support::gathered(n, 768));
     until_rested(&db, &syncs, grouped);
-    // No poll or step seals the four left in the partial block.
     let report = support::cycle(&db);
     assert_eq!(
         (
             count(report.maintenance_vectors_remaining),
             count(report.remaining_partitions)
         ),
-        (4, 0),
-        "partial block after the worker came to rest"
+        (0, 0),
+        "the build took the vectors that waited beside the full block too"
     );
     // `close` stops the worker and joins it, so once it returns nothing holds the store, and
     // the door with the worker's end of the channel is let go.
@@ -395,7 +433,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
     release.send(()).unwrap();
     let db = support::reopen(db, &folder);
     let pending = support::shown(&db, "SHOW VECTOR_PARTITIONS FOR docs.v").remove(1);
-    assert_eq!(support::whole(&pending, "pending_tuples"), 1);
+    assert_eq!(support::whole(&pending, "unindexed_vectors"), 1);
     support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 30 SECONDS");
     support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     support::close(db);
@@ -404,7 +442,7 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         grouped(db)
             && support::shown(db, "SHOW VECTOR_PARTITIONS FOR docs.v")
                 .iter()
-                .all(|p| support::whole(p, "pending_tuples") == 0)
+                .all(|p| support::whole(p, "unindexed_vectors") == 0)
     });
     support::close(db);
 
@@ -786,37 +824,46 @@ fn a_writer_at_the_disk_limit_behind_a_reader_is_refused_while_the_jobs_fail() {
     support::close(db);
 }
 
-#[test]
-fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
-    // Each look reads both clocks. Announce just the worker's elapsed reading.
-    struct Poll {
-        clock: support::At,
-        test: std::thread::ThreadId,
-        worker: std::sync::OnceLock<std::thread::ThreadId>,
-        looked: mpsc::Sender<u64>,
+/// A clock at the second the test sets, which announces each look the worker takes for jobs, with
+/// the second of that look.
+struct Poll {
+    clock: support::At,
+    test: std::thread::ThreadId,
+    worker: std::sync::OnceLock<std::thread::ThreadId>,
+    looked: mpsc::Sender<u64>,
+}
+impl contextdb::Clock for Poll {
+    fn now(&self) -> std::time::SystemTime {
+        self.clock.now()
     }
-    impl contextdb::Clock for Poll {
-        fn now(&self) -> std::time::SystemTime {
-            self.clock.now()
-        }
 
-        fn monotonic(&self) -> std::time::Duration {
-            let elapsed = self.clock.monotonic();
-            let asks = std::thread::current().id();
-            if asks != self.test && asks == *self.worker.get_or_init(|| asks) {
-                self.looked.send(elapsed.as_secs()).ok();
-            }
-            elapsed
+    // Each look reads both clocks. Announce just the worker's elapsed reading.
+    fn monotonic(&self) -> std::time::Duration {
+        let elapsed = self.clock.monotonic();
+        let asks = std::thread::current().id();
+        if asks != self.test && asks == *self.worker.get_or_init(|| asks) {
+            self.looked.send(elapsed.as_secs()).ok();
         }
+        elapsed
     }
-    let now = Arc::new(AtomicU64::new(1_700_000_000));
+}
+
+/// Options whose clock reads the second held in `now`, and the seconds of the worker's looks.
+fn announced_looks(now: &Arc<AtomicU64>) -> (DatabaseOpenOptions, mpsc::Receiver<u64>) {
     let (looked, looks) = mpsc::channel();
-    let mut options = support::clock_options(Arc::new(Poll {
+    let options = support::clock_options(Arc::new(Poll {
         clock: support::At(now.clone()),
         test: std::thread::current().id(),
         worker: std::sync::OnceLock::new(),
         looked,
     }));
+    (options, looks)
+}
+
+#[test]
+fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let (mut options, looks) = announced_looks(&now);
     let broken = failing_job_commits(&mut options);
     let folder = support::folder("worker-retry-interval");
     let db = Database::open_with_options(&folder, options).unwrap();
@@ -966,7 +1013,7 @@ fn search_of_ten() -> String {
 /// `SHOW VECTOR_INDEXES` gives them, the rows a search read, then each key with the bits of its
 /// distance. Two readings of one commit give the same line.
 fn told(progress: &support::Shown, result: &QueryResult) -> String {
-    let pending = support::whole(progress, "pending_tuples");
+    let pending = support::whole(progress, "unindexed_vectors");
     let rows: Vec<String> = support::found(result, "the search of ten")
         .iter()
         .map(|near| format!("{:?}:{:016x}", near.key, near.distance.to_bits()))
@@ -1168,4 +1215,82 @@ fn stopped(role: &support::Role) {
     let sealing = seal_progress(&reader);
     let next = support::search(&reader, &sql, &query).expect("the reader's next search");
     support::say(told(&sealing, &next));
+}
+
+#[test]
+fn vectors_below_the_limit_wait_through_poll_intervals_until_the_limit_is_lowered_to_their_number()
+{
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let (mut options, looks) = announced_looks(&now);
+    let (told, syncs) = mpsc::channel();
+    let test = std::thread::current().id();
+    options.storage = Some(support::storage(move |call| {
+        if matches!(call, support::Call::Sync) && std::thread::current().id() != test {
+            told.send(()).ok();
+        }
+    }));
+    let db = Database::open_with_options(support::folder("forty-wait"), options).unwrap();
+    support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
+    support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 1 SECONDS");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+    support::declare_docs(&db, GROUPED, AT_1000);
+    support::load_docs(&db, 1..=40, "a", gathered);
+    for poll in 1..=3 {
+        let due = now.fetch_add(60, Ordering::SeqCst) + 60;
+        // The first look at the new second starts what a poll starts; by the second that is over.
+        let seen = looks.iter().filter(|second| *second == due).take(2);
+        assert_eq!(seen.count(), 2, "the worker looks for work by itself");
+        for _ in 0..3 {
+            db.finish_background_work().unwrap();
+        }
+        assert_eq!(
+            waiting(&db),
+            40,
+            "time alone puts no vector into a block: after {poll} polls and every step there is, \
+             40 vectors under a limit of 100 still wait"
+        );
+    }
+    // A vector that waits is found like any other.
+    each_found_first(&db, 1..=40, gathered);
+
+    while syncs.try_recv().is_ok() {}
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 40");
+    // The clock stands still from here, so only the SET itself can have woken the worker.
+    until_rested(&db, &syncs, |db| waiting(db) == 0);
+    each_found_first(&db, 1..=40, gathered);
+    db.verify().unwrap();
+    support::close(db);
+}
+
+#[test]
+fn the_write_that_reaches_the_limit_writes_one_block_whatever_the_length_of_the_keys() {
+    let folder = support::folder("one-block-of-long-keys");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE docs (id TEXT PRIMARY KEY, v VECTOR(16))");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 600");
+    // The 200 keys that come first in the order of the store are the long ones.
+    for n in 1..=600 {
+        let id = if n <= 200 {
+            format!("a{n:06}{}", "x".repeat(2200))
+        } else {
+            format!("z{n:06}")
+        };
+        let row = params! { "id" => id, "v" => gathered(n) };
+        db.execute("INSERT INTO docs VALUES ($id, $v)", &row).unwrap();
+        if n < 600 {
+            assert_eq!(waiting(&db), n, "fewer than 600 wait");
+        }
+    }
+    // Of 262,140 bytes a slot takes 24, the place where its key ends 4 and a key 2,207 at least.
+    let most = 262_140 / (24 + 4 + 2207);
+    let written = 600 - waiting(&db);
+    assert!(
+        (1..=most).contains(&written),
+        "a write that reaches the limit writes one block, of {most} vectors at most: {written}"
+    );
+    db.verify().unwrap();
+    support::close(db);
+    let records = support::raw::vector_records(&folder);
+    let blocks = records.keys().filter(|key| key[0] == 0).count();
+    assert_eq!(blocks, 1, "one block for one write");
 }

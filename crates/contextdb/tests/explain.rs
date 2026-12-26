@@ -563,7 +563,8 @@ fn an_indexed_search_in_a_filter_reports_its_runtime_refusal() {
         [
             "search: docs.v",
             "requested_mode: INDEXED",
-            "route: indexed",
+            // The partition has no index, so a search of it compares every vector.
+            "route: exact",
             &format!("refusal: {}", error.message()),
             "help: try again when it is built, or use EXACT or AUTO"
         ]
@@ -598,8 +599,9 @@ fn each_search_names_its_table_and_column_before_its_mode() {
         blocks[1].starts_with(&["search: notes.embedding", "requested_mode: INDEXED"]),
         "{text}"
     );
-    let (message, advice) = support::INDEXED_REFUSED.split_once("; ").unwrap();
-    let refusal = format!("refusal: notes.embedding{message}");
+    // Two vectors and no cycle: the index of `notes.embedding` is not built yet.
+    let [message, advice] = support::indexed_refused("notes.embedding", support::NOT_BUILT);
+    let refusal = format!("refusal: {message}");
     let help = format!("help: {advice}");
     assert!(blocks[1].ends_with(&[&refusal, &help]), "{text}");
 }

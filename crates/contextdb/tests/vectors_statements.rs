@@ -64,7 +64,7 @@ fn search_sql(table: &str, filter: Option<&str>, clause: &str, k: usize) -> Stri
 /// Asserts that a search was refused because it asked for an index, naming this column.
 fn refused_as_indexed(outcome: contextdb::Result<contextdb::QueryResult>, table: &str, sql: &str) {
     match outcome {
-        Err(Error::VectorIndexedRouteUnavailable { index }) => {
+        Err(Error::VectorIndexedRouteUnavailable { index, .. }) => {
             assert_eq!(index, column(table, "v"), "the column named for {sql}");
         }
         other => panic!("{sql}\nasked for an index and got {other:?}"),

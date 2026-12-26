@@ -414,21 +414,74 @@ pub fn assert_sound(
     answer
 }
 
-/// How the refusal of an INDEXED search over an index behind its writes goes on after the
-/// column's name: a maintenance cycle cures it.
-pub const INDEXED_REFUSED: &str = " cannot be searched INDEXED for this statement now: its index \
-    is behind its writes; try again when it is built, or use EXACT or AUTO";
+/// What a refused INDEXED search says of an index that no build has made yet.
+pub const NOT_BUILT: &str = "is not built yet";
 
-/// Asserts that a search of `docs.v` was refused as one whose index is behind its writes.
-pub fn assert_indexed_refused(outcome: contextdb::Result<QueryResult>, what: &str) {
+/// What it says of an index with more vectors outside it than a search may compare.
+pub const BEHIND_WRITES: &str = "is behind its writes";
+
+/// The two sentences that refuse an INDEXED search of this column: what is wrong with its index,
+/// which `reason` says, and what helps.
+pub fn indexed_refused(column: &str, reason: &str) -> [String; 2] {
+    let refusal = "cannot be searched INDEXED for this statement now";
+    [
+        format!("{column} {refusal}: its index {reason}"),
+        "try again when it is built, or use EXACT or AUTO".to_owned(),
+    ]
+}
+
+/// Asserts that a search of `docs.v` was refused, and that it says `reason` of the index.
+pub fn assert_indexed_refused(
+    outcome: contextdb::Result<QueryResult>,
+    reason: &str,
+    what: &str,
+) {
     match outcome {
         Err(error @ Error::VectorIndexedRouteUnavailable { .. }) => {
             assert_eq!(
                 error.to_string(),
-                format!("docs.v{INDEXED_REFUSED}"),
+                indexed_refused("docs.v", reason).join("; "),
                 "{what}"
             );
         }
         other => panic!("{what}: asked for the index and got {other:?}"),
     }
+}
+
+/// The phases of building an index, by the number that the build's record has for each.
+pub const PHASES: [&str; 7] = [
+    "train",
+    "assign",
+    "write groups",
+    "measure gap",
+    "measure width",
+    "put in force",
+    "remove departed",
+];
+
+/// A closed store of 599 vectors of 512 numbers in two blocks, that was building its first index
+/// and had come to `phase` when the build's record went, though the partition names the build.
+/// Row 8 is deleted, so the build has a stale slot to leave.
+pub fn build_without_record(name: &str, phase: u8) -> PathBuf {
+    let folder = folder(&format!("{name}-{phase}"));
+    let db = open(&folder);
+    declare_docs(&db, 512, "INDEXING_THRESHOLD 500");
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    load_docs(&db, 1..=600, "a", |n| gathered(n, 512));
+    run(&db, "DELETE FROM docs WHERE id = 8");
+    for step in 0..60 {
+        cycle(&db);
+        let copy = folder.join(format!("step-{step}"));
+        db.export_snapshot(&copy).unwrap();
+        let mut records = raw::vector_records(&copy).into_iter();
+        let Some((key, build)) = records.find(|(key, _)| key[0] == 5) else {
+            continue;
+        };
+        // Seven numbers of 8 bytes and the flags come before the phase in a build's record.
+        if build[7 * 8 + 1] == phase {
+            raw::remove_record(&copy, &key);
+            return copy;
+        }
+    }
+    panic!("no step left the build at {}", PHASES[usize::from(phase)]);
 }

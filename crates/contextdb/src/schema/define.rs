@@ -25,7 +25,7 @@ impl Table {
             let clauses = t.vectors.iter().cloned();
             clauses.map(|v| VectorColumn {
                 id: VectorId(0),
-                max_partitions: v.limit(),
+                max_partitions: v.effective_max_partitions(),
                 ..v
             })
         }

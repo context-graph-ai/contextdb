@@ -18,9 +18,9 @@ pub(crate) struct RefusedMaintenance {
     /// The release mark the retry was chosen under, the next candidate's ordinal, and whether
     /// the refused attempt had chosen nothing, so no smaller move is to be tried.
     pub retry: ((u64, u64), u32, bool),
-    /// Partitions whose seal or build step was refused for room, by column and number, with the
-    /// stamp of the partition's committed state then, and whether the disk was full rather than
-    /// at its limit; never a partition's key values.
+    /// Partitions whose step into blocks or build step was refused for room, by column and number,
+    /// with the stamp of the partition's committed state then, and whether the disk was full
+    /// rather than at its limit; never a partition's key values.
     pub full: Vec<(VectorId, u32, u64, bool)>,
 }
 

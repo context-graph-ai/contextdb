@@ -250,7 +250,9 @@ impl Source for Search<'_> {
 
         let scope = Scope::new(table, self.qualifier, vector, given);
         let owned = asked.screen_owned(scope.context_leads());
-        let mode = select.use_vector.unwrap_or_else(|| vector.mode());
+        let mode = select
+            .use_vector
+            .unwrap_or_else(|| vector.effective_search_mode());
         check_reader_sees_partitions(mode, owned, table.vector_ref(vector))?;
         let count = |amount| given.gateway.compared(amount);
         let (Some(keys), on_rows) = scope.keys(filter)? else {
@@ -280,7 +282,7 @@ impl Source for Search<'_> {
         }
         let on = (table, &scope.key[..], filter.filter(|_| on_rows));
         let how = (mode, want, rank.is_some());
-        let mut decided = decide(&asked, on, &planned, how)?;
+        let mut decided = decide(&asked, path, on, &planned, how)?;
         if let Some(refused) = refusal(mode, &planned, &decided, table.vector_ref(vector)) {
             return Err(refused);
         }
@@ -389,7 +391,13 @@ impl Source for Search<'_> {
                 paths.clear();
                 searching.shrink(searching.bytes());
                 planned = vector::plan(&nearest, read, &mut searching)?;
-                decided = decide(&asked, on, &planned, (VectorSearchMode::Exact, want, how.2))?;
+                decided = decide(
+                    &asked,
+                    path,
+                    on,
+                    &planned,
+                    (VectorSearchMode::Exact, want, how.2),
+                )?;
             }
         }
         let statement = Some(path).filter(|_| !walks);
@@ -423,7 +431,7 @@ impl Source for Search<'_> {
 }
 
 /// Whether the rows are read by the keys that the filter names, however many: under AUTO and EXACT.
-pub(super) fn reads_named_keys(path: &table::Path, mode: VectorSearchMode) -> bool {
+fn reads_named_keys(path: &table::Path, mode: VectorSearchMode) -> bool {
     matches!(path.reach, table::Reach::Keys(_)) && mode != VectorSearchMode::Indexed
 }
 
@@ -445,9 +453,11 @@ pub(super) struct Decided {
 /// partition's tuple met last as equalities on the key columns at `key`. With no filter on
 /// rows a partition is walked and decides nothing. A countable filter is direct while its path
 /// reaches no more than the crossing; under EXACT with a rank at every size; under INDEXED
-/// never.
+/// never. Rows named by their keys, by which `whole`, the path of the whole filter, reads them,
+/// are read directly whatever the partition's own path costs.
 pub(super) fn decide(
     asked: &table::Source,
+    whole: &table::Path,
     (table, key, rest): (&Table, &[usize], Option<&Expr>),
     planned: &[Planned],
     (mode, k, ranked): (VectorSearchMode, usize, bool),
@@ -457,6 +467,7 @@ pub(super) fn decide(
         op: BinOp::And,
         right: Box::new(right),
     };
+    let named = reads_named_keys(whole, mode);
     let decided = |p: &Planned| {
         let (k, groups) = (k as u64, u64::from(p.groups));
         let compared = match p.route {
@@ -469,7 +480,7 @@ pub(super) fn decide(
         let fixed = compared / 16;
         let crossing = crossing(fixed, p.live, k);
         let Some(rest) = rest else {
-            let (path, m, walk, direct) = (None, 0, 0, false);
+            let (path, m, walk, direct) = (None, 0, 0, named);
             return Ok(Decided {
                 served: true,
                 path,
@@ -506,12 +517,13 @@ pub(super) fn decide(
             None => 0,
         };
         let walk = fixed.saturating_add(per(3 * u128::from(k), p.live, m.max(1)));
-        let direct = path.is_some()
-            && match mode {
-                VectorSearchMode::Indexed => false,
-                VectorSearchMode::Exact if ranked => true,
-                _ => m <= crossing,
-            };
+        let direct = named
+            || path.is_some()
+                && match mode {
+                    VectorSearchMode::Indexed => false,
+                    VectorSearchMode::Exact if ranked => true,
+                    _ => m <= crossing,
+                };
         Ok(Decided {
             served,
             path,
@@ -560,7 +572,7 @@ pub(super) fn check_reader_sees_partitions(
 }
 
 /// Whether a find under INDEXED is refused before anything is read, and by which kind: a
-/// selected partition behind its writes, or one whose filter on rows nothing serves.
+/// selected partition whose index cannot answer now, or one whose filter on rows nothing serves.
 pub(super) fn refusal(
     mode: VectorSearchMode,
     planned: &[Planned],
@@ -568,8 +580,9 @@ pub(super) fn refusal(
     index: VectorIndexRef,
 ) -> Option<Error> {
     let indexed = mode == VectorSearchMode::Indexed;
-    if indexed && planned.iter().any(|planned| !planned.usable) {
-        return Some(Error::VectorIndexedRouteUnavailable { index });
+    let mut reasons = planned.iter().map(|planned| planned.availability_reason);
+    if let Some(reason) = reasons.find_map(|reason| reason).filter(|_| indexed) {
+        return Some(Error::VectorIndexedRouteUnavailable { index, reason });
     }
     let unserved = indexed && decided.iter().any(|decided| !decided.served);
     unserved.then_some(Error::VectorIndexedFilterUnserved { index })

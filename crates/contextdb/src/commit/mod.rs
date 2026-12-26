@@ -52,7 +52,7 @@ use crate::store::{ChangeSet, Create, Read, Store, Unnamed, View, WrapStorage};
 use crate::system::{self, Clock, Ordered, locked, ordered};
 pub use crate::types::CommitSource;
 use crate::types::{Ceiling, Definition, Error, Result, TriggerContext, TxId, Value};
-use crate::vector::{self, Tally};
+use crate::vector::{self, PartitionLimit};
 pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
 /// Work a committed change may have left.
@@ -239,7 +239,7 @@ impl<'a> From<&'a DatabaseOpenOptions> for crate::store::WriteOpenOptions<'a> {
 /// Work performed since this store was opened; available only to the full handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkDone {
-    /// Rows read, including maintenance's sealed or packed vectors.
+    /// Rows read, including the vectors maintenance wrote into blocks.
     pub rows_read: u64,
     /// Full-precision vector distance evaluations, and maintenance's slot-to-centroid ones.
     pub vectors_compared: u64,

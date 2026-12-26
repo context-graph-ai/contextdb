@@ -121,18 +121,18 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         let report = cycle.vector;
         let commits = support::watermark(&db).get() - before - 1;
         // The vectors the cycle reports done and left, the partitions left, and its commits:
-        // the first seals, the second discovers the build, the third begins, ten
-        // find centroids, one gives every slot its group, one packs, two measure, one switches,
-        // and the nineteenth has nothing to do. The late row sealed in its own commit.
+        // the first writes what waits into blocks and finds that a build is due, the second
+        // begins it, ten find centroids, one gives every slot its group, one writes the groups,
+        // two measure and one switches: 17. The last two have nothing to do. The late row went
+        // into a block in its own commit.
         // Physical compaction can advance on any cycle; it never adds a logical commit to the
         // build and expiry counts below.
         let wanted = match number {
             1 => (2000, 2000, 1, 1),
-            2 => (0, 2000, 1, 0),
-            15 => (2000, 0, 1, 1),
-            16 | 17 => (0, 0, 1, 1),
-            18 => (0, 0, 0, 1),
-            19 => (0, 0, 0, 0),
+            14 => (2000, 0, 1, 1),
+            15 | 16 => (0, 0, 1, 1),
+            17 => (0, 0, 0, 1),
+            18 | 19 => (0, 0, 0, 0),
             _ => (0, 2000, 1, 1),
         };
         assert_eq!(
@@ -147,11 +147,11 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         );
         let partition = support::the_partition(&db);
         let probes = support::field(&partition, "probes").clone();
-        if number < 18 {
-            let state = if number <= 2 { "pending" } else { "building" };
+        if number < 17 {
+            let state = if number == 1 { "pending" } else { "building" };
             assert_eq!(state_of(&partition).0, state, "after cycle {number}");
             assert_eq!((lists_of(&partition), probes), (None, Value::Null));
-            let packed = if number < 15 { 0 } else { 2000 };
+            let packed = if number < 14 { 0 } else { 2000 };
             assert_eq!(progress(&partition), [2000, packed, 2000 - packed]);
             // Until the switch every mode returns what EXACT returns.
             every_mode_answers(&db, &query, &format!("after cycle {number}"));
@@ -179,14 +179,14 @@ fn a_ivf_keeps_a_code_of_every_slot_and_measures_its_width() {
     assert_eq!(lists_of(&partition), Some(45));
     // 2,000 slots of 24 bytes with keys of 9 are one block. The index is 45 centroids of 16
     // numbers, the record of 45 groups, the block's 2,000 binary codes of 4 bytes behind their
-    // count, and the mean.
+    // count, and the mean: a count of 8 bytes and the sum of each of the 16 numbers in 8.
     assert_eq!(
         support::whole(&partition, "durable_vector_bytes"),
         2000 * 24
     );
     assert_eq!(
         index_bytes(&db),
-        45 * 4 * 16 + (12 + 8 * 46 + 4 * 16) + (4 + 2000 * 4) + 4 * 16
+        45 * 4 * 16 + (12 + 8 * 46 + 4 * 16) + (4 + 2000 * 4) + 8 + 8 * 16
     );
 }
 
@@ -225,7 +225,7 @@ fn vectors_sealed_while_a_first_build_starts_are_found_after_the_switch() {
     assert_eq!(count(support::cycle(&db).maintenance_vectors_done), 0);
     assert_eq!(state(&db).0, "building");
     support::load_docs(&db, 2001..=5500, "a", wide);
-    let left = support::whole(&support::the_partition(&db), "pending_tuples");
+    let left = support::whole(&support::the_partition(&db), "unindexed_vectors");
     assert!(0 < left && left < 3500, "the commit sealed a block");
     support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
     assert_eq!(
@@ -295,12 +295,17 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
         }
         assert!(ran < 100, "regrouping must drain");
     }
-    // Metadata counts the partition, IVF (with its reach of 16 levels) and mean, and
+    // Metadata counts the partition's record of 113 bytes, the IVF's (12 bytes, 8 for each place
+    // a group begins or the last ends, and its reach of 16 levels) and the mean's (a count and 16
+    // sums of 8 bytes), each under a key of 9, and
     // each of the 1,850 rows left its one slot: 12 bytes under its key of 18. Codes and
     // centroids are block bytes.
     let expected: u64 = support::shown(&db, "SHOW VECTOR_PARTITIONS")
         .iter()
-        .map(|p| 288 + 4 * 16 + 8 * lists_of(p).unwrap() as u64)
+        .map(|p| {
+            let places = lists_of(p).unwrap() as u64 + 1;
+            (9 + 113) + (9 + 12 + 8 * places + 4 * 16) + (9 + 8 + 8 * 16)
+        })
         .sum::<u64>()
         + 1850 * 30;
     assert_eq!(
@@ -321,11 +326,14 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
 
 #[test]
 fn a_build_packs_each_slot_live_at_its_source_once_whatever_departs_after() {
-    // Cases (row 1 leaves grouped slot S1 for S2 before the build's source, S2 is sealed before
-    // the build begins, vectors done): row 1 is deleted while the build runs. 17 grouped slots
-    // are live at the source, with S2 when sealed before the build and S1 when row 1 moved
-    // after the source; the case that moves it after also seals S2, one more vector done.
-    let cases = [(true, true, 18), (true, false, 17), (false, false, 19)];
+    // Cases (row 1 leaves grouped slot S1 for S2 before the build begins, S2 is in a block well
+    // before it begins, vectors done). A build takes every vector its rows have when it begins,
+    // those that wait among them: the 17 rows never moved, the new slots of rows 2 and 3, and one
+    // slot of row 1, which is S2 whether it waited or not, or S1 while row 1 has not moved. That
+    // is one slot for each of the 20 rows. Row 1 is deleted while the build runs, which takes
+    // nothing away. The case that moves row 1 after the build began writes S2 into a block beside
+    // the build, one more vector done.
+    let cases = [(true, true, 20), (true, false, 20), (false, false, 21)];
     for (n, (before, early, done)) in cases.into_iter().enumerate() {
         let name = format!("departed-in-build-{n}");
         let (_, db) = support::built(&name, GROUPED, "INDEXING_THRESHOLD 20", 20);
@@ -343,11 +351,9 @@ fn a_build_packs_each_slot_live_at_its_source_once_whatever_departs_after() {
         }
         [2, 3].into_iter().for_each(move_to);
         support::cycle(&db); // discover the build
-        support::cycle(&db); // start from the sealed slots
-        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
-        support::cycle(&db);
-        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
+        support::cycle(&db); // begin it with what waits
         assert_eq!(state(&db), "building", "case {n}");
+        assert_eq!(waiting(&db), 0, "case {n}: the build took what waited");
         let mut packed = 0;
         if !before {
             move_to(1);
@@ -543,4 +549,436 @@ fn a_cycle_under_a_tight_limit_records_the_stall_and_the_old_ivf_serves() {
     assert_eq!(state_of(&partition), ("idle".to_owned(), "none".to_owned()));
     assert_eq!(lists_of(&partition), Some(20), "kept centroids");
     assert_eq!(count(support::cycle(&db).stalled_partitions), 0);
+}
+
+#[test]
+fn vectors_an_index_is_due_with_go_into_blocks_below_the_limit() {
+    // 200 more beside an index of 1,000 are the 20% that make the next one due, once they are in
+    // blocks. No block is full and the limit is far off.
+    let since_build = |db: &Database| -> String {
+        let explained = db.explain(&support::by_mode(None, "INDEXED", 10)).unwrap();
+        let mut lines = explained.lines().map(str::trim);
+        let line = lines.find_map(|line| line.strip_prefix("vectors_since_build: "));
+        line.expect("a partition is told").to_owned()
+    };
+    let at_rest = |db: &Database, what: &str| {
+        let partition = support::the_partition(db);
+        assert_eq!(
+            state_of(&partition),
+            ("idle".to_owned(), "none".to_owned()),
+            "{what}: the store comes to rest"
+        );
+        assert_eq!(waiting(db), 0, "{what}: an index is due with what waits");
+        assert_eq!(since_build(db), "0", "{what}: the index is built with them");
+        assert_eq!(support::whole(&partition, "tombstones"), 0, "{what}");
+    };
+    let (folder, db) = support::built("due-with-waiting", GROUPED, AT_1000, 1000);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(&db, 1001..=1200, "a", gathered);
+    assert_eq!(waiting(&db), 200, "the limit is 5,000");
+    support::maintenance(&db);
+    at_rest(&db, "200 vectors beside 1,000");
+
+    // One statement gives every row another vector: 1,200 wait and no slot is live.
+    let vector = params! { "v" => gathered(70_000) };
+    db.execute("UPDATE docs SET v = $v", &vector).unwrap();
+    assert_eq!(waiting(&db), 1200, "every row waits again");
+    support::maintenance(&db);
+    at_rest(&db, "every row changed");
+    db.verify().unwrap();
+
+    // The commit that makes an index due with what waits wakes the worker; no clock does.
+    support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
+    support::close(db);
+    let (db, syncs) = open_with_worker(&folder, false, None);
+    support::load_docs(&db, 1201..=1440, "a", gathered);
+    until_rested(&db, &syncs, |db| {
+        waiting(db) == 0 && state(db).0 == "idle" && since_build(db) == "0"
+    });
+    at_rest(&db, "240 vectors beside 1,200, by the worker");
+    support::close(db);
+}
+
+#[test]
+fn vectors_written_beside_a_build_wait_until_the_limit() {
+    for (limit, left) in [(100, 40), (40, 0)] {
+        let db = support::open(&support::folder(&format!("beside-a-build-{limit}")));
+        support::declare_docs(&db, GROUPED, AT_1000);
+        support::load_docs(&db, 1..=1000, "a", gathered);
+        while state(&db).0 == "pending" {
+            support::cycle(&db);
+        }
+        assert_eq!((state(&db).0.as_str(), waiting(&db)), ("building", 0));
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+        support::load_docs(&db, 1001..=1040, "a", gathered);
+        assert_eq!(waiting(&db), 40, "40 written beside a build are under 100");
+        support::run(&db, &format!("SET UNINDEXED_VECTOR_LIMIT {limit}"));
+        let mut beside = 0;
+        while state(&db).0 != "idle" {
+            support::cycle(&db);
+            assert_eq!(
+                waiting(&db),
+                left,
+                "a build under way takes no more vectors, so only a limit of {limit} decides"
+            );
+            beside += u32::from(state(&db).0 == "building");
+            assert!(beside < 100, "the build ends");
+        }
+        assert!(beside > 0, "the build was still under way after a cycle");
+        let groups = Some(32);
+        assert_eq!(lists(&db), groups, "the square root of the 1,000 it began with");
+        each_found_first(&db, 1001..=1040, gathered);
+        db.verify().unwrap();
+    }
+}
+
+#[test]
+fn an_index_of_one_group_under_compaction_none_answers_indexed_with_the_rows_of_exact() {
+    let db = support::open(&support::folder("one-group-kept-for-good"));
+    support::declare_docs(&db, GROUPED, "INDEXING_THRESHOLD 1 COMPACTION NONE");
+    support::load_docs(&db, 1..=1, "a", gathered);
+    support::index_all(&db);
+    assert_eq!(lists(&db), Some(1), "an index of one vector has one group");
+    let same = |what: &str| {
+        for query in [gathered(60_001), gathered(60_002)] {
+            let rows = |mode: &str| {
+                let sql = support::by_mode(None, mode, 10);
+                support::answer(&db, &sql, &query).rows().to_vec()
+            };
+            assert_eq!(
+                rows("INDEXED"),
+                rows("EXACT"),
+                "{what}: an index of one group is no index to choose from, so every vector is \
+                 compared"
+            );
+        }
+        let available = support::the_partition(&db)["indexed_available"].clone();
+        assert_eq!(available, Value::Bool(true), "{what}: SHOW says the same");
+    };
+    support::load_docs(&db, 2..=11, "a", gathered);
+    same("ten vectors wait beside it");
+    support::cycle(&db);
+    support::cycle(&db);
+    same("after two cycles");
+    support::load_docs(&db, 12..=3000, "a", gathered);
+    support::index_all(&db);
+    assert_eq!(lists(&db), Some(1), "COMPACTION NONE keeps the first index");
+    same("3,000 times its vectors came since");
+}
+
+#[test]
+fn a_build_refused_memory_for_its_first_step_says_stalled_until_the_limit_has_room() {
+    // 80 vectors in blocks beside an index of 400 make the next one due. Its first step begins the
+    // build, so there is no build yet for a report to find when that step is refused.
+    const WIDE: usize = 512;
+    let (folder, db) = support::built("no-first-step", WIDE, "INDEXING_THRESHOLD 200", 400);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 80");
+    support::load_docs(&db, 401..=480, "a", |n| support::gathered(n, WIDE));
+    assert_eq!((state(&db).0.as_str(), waiting(&db)), ("pending", 0));
+    support::close(db);
+    let floor = support::opening::open_floor() + support::limit_commit_bytes();
+    let told = |folder: &Path, limit: usize| {
+        let db = support::open_limited(folder, limit);
+        // The first cycle finds the build that is due and the second takes its step.
+        support::cycle(&db);
+        support::cycle(&db);
+        support::close(db);
+        let partition = support::the_partition(&support::open(folder));
+        let (state, reason) = state_of(&partition);
+        let help = support::word(&partition, "recovery_action");
+        [state, reason, help]
+    };
+    let stalled = ["stalled", "memory_limit", "raise the memory limit"];
+    let building = ["building", "changes", "none"];
+    let mut refused = Vec::new();
+    // Each limit meets a store of its own, 8 KiB more each time until the first step fits.
+    for room in (0..).step_by(8 << 10) {
+        assert!(room < 64 << 20, "no limit had room for the first step");
+        let copy = support::folder(&format!("no-first-step-{room}"));
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
+        let shown = told(&copy, floor + room);
+        if shown == building {
+            break;
+        }
+        assert_eq!(
+            shown, stalled,
+            "{room} bytes over the floor: a build is either under way or says what holds it"
+        );
+        refused.push(copy);
+    }
+    let first = refused.first().expect("the floor has no room for a step");
+    assert_eq!(
+        told(first, 64 << 20),
+        building,
+        "the same store goes on once the limit has room"
+    );
+}
+
+/// A vector of which a block has room for 491.
+const WIDE: usize = 512;
+
+fn wide(n: i64) -> Vec<f32> {
+    support::gathered(n, WIDE)
+}
+
+#[test]
+fn a_build_takes_every_vector_that_waited_when_it_began() {
+    // 1,100 vectors wait, more than two blocks of them, and make the first index due. Under
+    // COMPACTION NONE it is the only one there will ever be, so what it leaves waits for good.
+    let db = support::open(&support::folder("taken-over-several-blocks"));
+    support::declare_docs(&db, WIDE, "INDEXING_THRESHOLD 1100 COMPACTION NONE");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(&db, 1..=1100, "a", wide);
+    assert_eq!(waiting(&db), 1100, "the limit is 5,000");
+    support::maintenance(&db);
+    assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()));
+    assert_eq!(waiting(&db), 0, "the build takes all that waits, over several blocks too");
+    assert_eq!(lists(&db), Some(33), "the square root of all 1,100");
+    each_found_first(&db, (1..=1100).step_by(100), wide);
+    db.verify().unwrap();
+}
+
+/// One test for each of the phases of building an index, which gives `$check` its number.
+macro_rules! in_phases {
+    ($check:ident: $($name:ident $phase:literal,)*) => {$(
+        #[test]
+        fn $name() { $check($phase); }
+    )*};
+}
+in_phases! {
+    lost_build_is_made_again:
+    a_build_whose_record_is_missing_when_training_is_damaged_and_made_again 0,
+    a_build_whose_record_is_missing_when_assigning_is_damaged_and_made_again 1,
+    a_build_whose_record_is_missing_when_writing_groups_is_damaged_and_made_again 2,
+    a_build_whose_record_is_missing_when_measuring_the_gap_is_damaged_and_made_again 3,
+    a_build_whose_record_is_missing_when_measuring_the_width_is_damaged_and_made_again 4,
+    a_build_whose_record_is_missing_when_put_in_force_is_damaged_and_made_again 5,
+    a_build_whose_record_is_missing_when_removing_departed_rows_is_damaged_and_made_again 6,
+}
+in_phases! {
+    lost_build_is_deleted:
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_training 0,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_assigning 1,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_writing_groups 2,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_measuring_the_gap 3,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_measuring_the_width 4,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_put_in_force 5,
+    a_delete_of_every_row_leaves_nothing_of_a_build_lost_when_removing_departed_rows 6,
+}
+
+fn lost_build_is_made_again(phase: u8) {
+    let db = support::open(&support::build_without_record("missing-build-shown", phase));
+    assert_eq!(
+        state(&db),
+        ("pending".to_owned(), "damaged".to_owned()),
+        "the partition names a build of which there is no record"
+    );
+    support::maintenance(&db);
+    assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()));
+    assert_eq!(lists(&db), Some(24), "the index is built again");
+    each_found_first(&db, (1..=600).step_by(100), wide);
+    db.verify().expect("no block of the lost build is left");
+}
+
+fn lost_build_is_deleted(phase: u8) {
+    let folder = support::build_without_record("missing-build-deleted", phase);
+    let db = support::open(&folder);
+    support::run(&db, "DELETE FROM docs");
+    support::close(db);
+    let left: Vec<_> = support::raw::vector_records(&folder).into_keys().collect();
+    assert!(
+        left.is_empty(),
+        "a partition with no row keeps no record, nor does its lost build: {left:?}"
+    );
+    let db = support::open(&folder);
+    db.verify().expect("an emptied store is sound");
+}
+
+/// `docs` with `rows` waiting vectors of `dimension` numbers, whose first index has just become
+/// due. Under COMPACTION NONE it is the only one there will ever be.
+fn due(db: &Database, dimension: usize, rows: i64) {
+    let clauses = format!("INDEXING_THRESHOLD {rows} COMPACTION NONE");
+    support::declare_docs(db, dimension, &clauses);
+    support::run(db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(db, 1..=rows, "a", |n| support::gathered(n, dimension));
+    assert_eq!(waiting(db), rows, "the limit is 5,000");
+}
+
+/// Code of the host that, once armed, stops the background work after each of its commits, where
+/// other writers can proceed, until the test lets it go on.
+struct StoppedCommits {
+    armed: AtomicBool,
+    told: mpsc::Sender<()>,
+    go: Mutex<mpsc::Receiver<()>>,
+    /// The commits of this thread go on.
+    test: std::thread::ThreadId,
+}
+
+impl contextdb::DatabasePlugin for StoppedCommits {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        let jobs = std::thread::current().id();
+        if self.armed.load(Ordering::SeqCst) && self.test != jobs {
+            self.told.send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+        }
+    }
+}
+
+/// A store where 800 vectors, more than a block of them, wait for a due index, and the background
+/// work ran to its end with `act` done between the commit of the first block and the next commit.
+fn acted_on(name: &str, act: fn(&Database)) -> Database {
+    let ((told, committed), (let_go, go)) = (mpsc::channel(), mpsc::channel());
+    let commits = Arc::new(StoppedCommits {
+        armed: AtomicBool::new(false),
+        told,
+        go: Mutex::new(go),
+        test: std::thread::current().id(),
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(commits.clone());
+    let db = support::open_with(&support::folder(name), options).unwrap();
+    due(&db, WIDE, 800);
+    commits.armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| db.finish_background_work());
+        loop {
+            committed.recv().unwrap();
+            let first = waiting(&db) < 800;
+            if first {
+                commits.armed.store(false, Ordering::SeqCst);
+                act(&db);
+            }
+            let_go.send(()).unwrap();
+            if first {
+                break;
+            }
+        }
+        work.join().unwrap().unwrap();
+    });
+    db
+}
+
+/// The vectors of 512 numbers that a block takes: each has 8 bytes beside its numbers, a key of 9
+/// and the 4 that say where the key ends, and the block has 4 for their count.
+const IN_A_BLOCK: i64 = (262_144 - 4) / (WIDE as i64 + 8 + 9 + 4);
+
+#[test]
+fn an_index_build_begins_beside_a_writer_and_leaves_none_waiting_when_it_rests() {
+    // 800 vectors wait, two blocks of them. After each step every vector is updated and 10 more
+    // rows come.
+    let db = support::open(&support::folder("due-under-steady-writes"));
+    support::declare_docs(&db, WIDE, "INDEXING_THRESHOLD 800");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(&db, 1..=800, "a", wide);
+    let blocks = (800 - 1) / IN_A_BLOCK + 1;
+    let (mut rows, mut begun) = (800, false);
+    for step in 1..=blocks + 1 {
+        support::cycle(&db);
+        begun |= state(&db).0 == "building";
+        let write = db.transaction().unwrap();
+        for id in 1..=rows {
+            let new = params! { "id" => id, "v" => wide(id + step * 1000) };
+            let update = "UPDATE docs SET v = $v WHERE id = $id";
+            write.execute(update, &new).unwrap();
+        }
+        write.commit().unwrap();
+        support::load_docs(&db, rows + 1..=rows + 10, "a", |n| wide(n + step * 1000));
+        rows += 10;
+        if begun {
+            break;
+        }
+    }
+    assert!(
+        begun,
+        "a build begins after as many steps as there were blocks waiting, {blocks}, and one"
+    );
+    support::maintenance(&db);
+    assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()));
+    assert_eq!(waiting(&db), 0, "the writer rests, and every vector is in a block");
+    support::assert_nearest(
+        &db,
+        &support::by_mode(None, "INDEXED", 10),
+        &wide(60_001),
+        &support::stored(&db, support::DOCS).nearest(|_| true, &wide(60_001), 10),
+        "after the writer came to rest",
+    );
+    db.verify().unwrap();
+}
+
+#[test]
+fn an_alter_made_while_waiting_vectors_are_written_holds_for_the_build_that_follows() {
+    let db = acted_on("altered-before-the-build", |db| {
+        let raise = "ALTER TABLE docs ALTER COLUMN v SET INDEXING_THRESHOLD 900";
+        support::run(db, raise);
+    });
+    assert_eq!(
+        lists(&db),
+        None,
+        "800 rows are under the threshold of 900 that was committed before the build began"
+    );
+    assert_eq!(state(&db).0, "idle", "no build is due or under way");
+    db.verify().unwrap();
+}
+
+#[test]
+fn a_cancel_while_waiting_vectors_are_written_stops_after_the_commit_under_way() {
+    let db = acted_on("cancelled-before-the-build", |db| db.cancel());
+    assert_eq!(
+        (state(&db).0.as_str(), waiting(&db)),
+        ("pending", 800 - IN_A_BLOCK),
+        "one block was committed when cancel() came, and nothing after it"
+    );
+    db.verify().unwrap();
+    db.finish_background_work().unwrap();
+    assert_eq!((state(&db).0.as_str(), waiting(&db)), ("idle", 0));
+    assert_eq!(lists(&db), Some(28), "the square root of all 800");
+}
+
+#[test]
+fn a_disk_refusal_while_waiting_vectors_are_written_is_shown_and_the_build_goes_on_with_room() {
+    // 1,800 vectors of 1,024 numbers are eight blocks, and there is room for a few of them.
+    let folder = support::folder("refused-before-the-build");
+    let db = support::open(&folder);
+    due(&db, 1024, 1800);
+    // A reader keeps every page that is freed, so each block takes new room and nothing else
+    // that works beside the build makes any.
+    let reader = db.read_session(Default::default()).unwrap();
+    let reader = reader.into_one_moment().unwrap();
+    db.set_disk_limit(support::data_file(&folder) + (1 << 20))
+        .unwrap();
+    let refused = || {
+        db.maintenance_jobs().unwrap().iter().any(|job| {
+            matches!(job.job, JobName::Index { .. })
+                && matches!(&job.state, JobState::Waits(on) if on.contains(&WaitsFor::DiskLimit))
+        })
+    };
+    let mut steps = 0;
+    while !refused() {
+        db.step_background_work().unwrap();
+        steps += 1;
+        assert!(steps <= 9, "eight blocks do not fit into 1 MiB");
+    }
+    let left = waiting(&db);
+    assert!(
+        left > 0 && left < 1800,
+        "some blocks fit under the limit, and not all: {left} wait"
+    );
+    let told = support::the_partition(&db);
+    let words = ["maintenance_state", "maintenance_reason", "recovery_action"];
+    assert_eq!(
+        words.map(|name| support::word(&told, name)),
+        ["stalled", "disk_limit", "raise the disk limit or free space"],
+        "SHOW VECTOR_PARTITIONS says why the {left} still wait"
+    );
+    drop(reader);
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
+    let mut steps = 0;
+    while state(&db).0 != "building" {
+        db.step_background_work().unwrap();
+        steps += 1;
+        assert!(steps <= 9, "with room the build begins after eight blocks at most");
+    }
+    assert_eq!(waiting(&db), 0, "with room the rest went into blocks");
+    db.verify().unwrap();
 }

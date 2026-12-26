@@ -4,7 +4,8 @@ use super::event::EventId;
 use super::store_format::{RELEASE, StoreFormat};
 use super::*;
 use crate::user_texts::{
-    Diagnostic, DiskHelp, MemoryHelp, NotASearch, OpenOption, SqlStatement, Takes, qualified,
+    AvailabilityReason, Diagnostic, DiskHelp, MemoryHelp, NotASearch, OpenOption, SqlStatement,
+    Takes, qualified,
 };
 use std::fmt::Display;
 

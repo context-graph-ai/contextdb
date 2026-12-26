@@ -667,7 +667,7 @@ fn a_statement_commits_while_a_cycle_works_out_a_step() {
     let report = support::cycle(&db);
     let partition = support::the_partition(&db);
     assert_eq!(
-        support::whole(&partition, "pending_tuples"),
+        support::whole(&partition, "unindexed_vectors"),
         0,
         "all sealed"
     );

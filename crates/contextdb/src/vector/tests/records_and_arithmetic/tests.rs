@@ -54,8 +54,8 @@ pub(super) fn the_range_holds(stored: &[f32], query: &[f32], what: &str) {
         written_out(stored, query).to_bits(),
         "{what}: the distance {found:e}"
     );
-    let mut slot = vec![0_u8; slot_len(stored.len())];
-    write_slot(stored, &mut slot);
+    let mut slot = vec![0_u8; quantized_len(stored.len())];
+    write_quantized(stored, &mut slot);
     let (low, high, _) = Screen::new(query).range(&slot);
     let similarity = 1.0 - found;
     assert!(
@@ -118,8 +118,8 @@ pub(super) fn unit(vector: &[f32]) -> Vec<f32> {
 }
 
 pub(super) fn slot_of(vector: &[f32]) -> Vec<u8> {
-    let mut slot = vec![0_u8; slot_len(vector.len())];
-    write_slot(vector, &mut slot);
+    let mut slot = vec![0_u8; quantized_len(vector.len())];
+    write_quantized(vector, &mut slot);
     slot
 }
 
@@ -156,14 +156,14 @@ pub(super) fn a_partition() -> Partition {
     Partition {
         number: 7,
         live: 300,
-        unindexed: 0,
+        pending: 0,
         pending_bytes: 0,
-        tail_room: 0,
-        blocks: 6,
-        first: 2,
+        ungrouped_room: 0,
+        ungrouped_end: 6,
+        ungrouped_start: 2,
         closed: 4,
-        slots: 500,
-        sealed: 9000,
+        ungrouped_slots: 500,
+        slots_written: 9000,
         ivf: Some(Grouped {
             number: 9,
             blocks: 3,
@@ -173,6 +173,7 @@ pub(super) fn a_partition() -> Partition {
         }),
         building: Some((11, 0)),
         assigned: 23,
+        needing: 0,
     }
 }
 
@@ -207,7 +208,7 @@ pub(super) fn a_build(phase: Phase) -> Build {
         number: 12,
         steps: 5,
         from: None,
-        tail: (0, 1),
+        ungrouped: (0, 1),
         slots: 2000,
         upto: 2000,
         stale: false,
@@ -220,7 +221,6 @@ pub(super) fn a_build(phase: Phase) -> Build {
         starts: Vec::new(),
         tens: Vec::new(),
         reach: [0; LEVELS],
-        needing: 0,
     }
 }
 

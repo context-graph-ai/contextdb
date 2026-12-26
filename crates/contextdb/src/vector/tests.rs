@@ -12,18 +12,22 @@ use report::count;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
-use super::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
-use super::build::{Build, Phase, unindexed_work};
-use super::directory::{self, Grouped, Partition, partition};
+use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
+use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
+use super::ivf::build::{Build, Phase, unindexed_work};
 use super::ivf::{
     Ivf, LEVELS, MARGIN, MARGIN_FROM, Place, centroids, centroids_per_record, mean,
     nearest as nearest_groups, put_centroids, put_mean,
 };
+use super::partition::{self, Grouped, Partition};
 
-use super::slot::{Reduced, Screen, distance, slot_len, write_slot};
-use super::train::{Mean, Round, first_centroids, groups_for, nearest, product, sampled};
-use super::unindexed::track_unindexed;
+use super::calculation::centroids::{
+    Mean, Round, first_centroids, groups_for, nearest, product, sampled,
+};
+use super::calculation::quantized_vector::{
+    Reduced, Screen, distance, quantized_len, write_quantized,
+};
+use super::write::stage_records;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::store::{Cell, ChangeSet, Key, Read, Store, VectorId, VectorRecord, View};
@@ -41,8 +45,8 @@ use records_and_arithmetic::{
 mod damaged_stores;
 use damaged_stores::{
     BUILT, Damage, IN_FORCE, Kind, a_store_with_vectors, advance_to, beneath, build_under_way,
-    damage_stores, damaged, first_record, gathered, insert_gathered, met, opened, records_from,
-    ten,
+    damage_stores, damaged, first_record, gathered, insert_gathered, loose, maintenance_shown, met,
+    opened, records_from, ten, vectors_for_damage,
 };
 
 thread_local! {
@@ -83,7 +87,7 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
     let (store, quota, column, entry) = beneath(&folder, db);
     let g = entry.ivf.expect("an IVF");
     assert!(
-        g.groups > 1 && g.blocks >= 7 && entry.blocks > entry.first,
+        g.groups > 1 && g.blocks >= 7 && entry.ungrouped_end > entry.ungrouped_start,
         "{entry:?}"
     );
     drop(store);
@@ -108,7 +112,7 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
         for slot in (0..block.len()).filter(|s| !block.key(*s).as_bytes().is_empty()) {
             let erased = [7, 100].map(|n| Key::from_values(&[Value::Int64(n)], &[]).unwrap());
             assert!(!erased.contains(&block.key(slot)), "an erased key kept");
-            sum.take(block.slot(slot));
+            sum.take(block.quantized(slot));
             count += 1;
         }
     }
@@ -240,16 +244,16 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
         let reader = BlockReader::new(block, DIMENSION);
         assert_eq!(reader.len(), pushed.len());
         for (at, (key, vector)) in pushed.iter().enumerate() {
-            let mut slot = vec![0_u8; slot_len(DIMENSION)];
-            write_slot(vector, &mut slot);
-            assert_eq!(reader.slot(at), slot.as_slice(), "slot {at}");
+            let mut slot = vec![0_u8; quantized_len(DIMENSION)];
+            write_quantized(vector, &mut slot);
+            assert_eq!(reader.quantized(at), slot.as_slice(), "slot {at}");
             assert_eq!(reader.key(at), *key, "key {at}");
         }
     };
 
     // Slots are pushed for as many keys as the writer says its block takes, of more keys than
     // a block has room for.
-    let offered: Vec<Key> = (0..(BLOCK_BYTES / slot_len(DIMENSION)) as i64)
+    let offered: Vec<Key> = (0..(BLOCK_BYTES / quantized_len(DIMENSION)) as i64)
         .map(key)
         .collect();
     let (mut writer, taken) = BlockWriter::new(DIMENSION, None, &offered);
@@ -269,12 +273,12 @@ fn a_block_reads_back_every_slot_and_key_and_stays_within_its_bytes() {
     let keys: usize = pushed.iter().map(|(key, _)| key.as_bytes().len()).sum();
     assert_eq!(
         block.len(),
-        4 + pushed.len() * (slot_len(DIMENSION) + 4) + keys
+        4 + pushed.len() * (quantized_len(DIMENSION) + 4) + keys
     );
     assert_eq!(block[..4], (pushed.len() as u32).to_le_bytes());
     // It is within the most a block may be, and the slot that was refused would have passed it.
     assert!(block.len() <= BLOCK_BYTES);
-    assert!(block.len() + slot_len(DIMENSION) + 4 + refused.as_bytes().len() > BLOCK_BYTES);
+    assert!(block.len() + quantized_len(DIMENSION) + 4 + refused.as_bytes().len() > BLOCK_BYTES);
     reads_back(&block, &pushed);
 
     // A writer that starts from a block goes on where the block ends.
@@ -583,7 +587,7 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
         let mut average = |from, to| {
             let mut sum = Mean::new(BUILT, held).expect("a sum");
             for n in from..to {
-                sum.take(block.slot(n));
+                sum.take(block.quantized(n));
             }
             sum.finish()
         };
@@ -612,6 +616,32 @@ fn every_build_renews_the_mean_and_each_centroid_from_its_members() {
     }
 }
 
+/// How many records of each kind a vector column may keep `docs.v` keeps, in a closed store.
+fn vector_records(folder: &Path) -> [usize; 11] {
+    let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
+    let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
+        .and_then(Store::publish_new_file)
+        .expect("open the store");
+    let view = store.view().expect("the newest commit");
+    let catalog = Catalog::load(&view, &quota).expect("the tables");
+    let column = catalog.table("docs").expect("the table").vectors[0].id;
+    let none = Key::from_values(&[], &[]).unwrap();
+    [
+        VectorRecord::Partition(column, &none),
+        VectorRecord::Pending(column, 0, &none),
+        VectorRecord::Block(column, 0, 0),
+        VectorRecord::Ivf(column, 0),
+        VectorRecord::Centroids(column, 0, 0),
+        VectorRecord::Build(column, 0),
+        VectorRecord::Assigned(column, 0, 0),
+        VectorRecord::Binary(column, 0, 0),
+        VectorRecord::Mean(column, 0),
+        VectorRecord::Departed(column, 0, &none),
+        VectorRecord::SlotPlaces(column, 0, &none),
+    ]
+    .map(|from| records_from(&view, from))
+}
+
 #[test]
 fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
     for later in [false, true] {
@@ -634,32 +664,8 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             db.execute("DELETE FROM docs WHERE id = 5", &HashMap::new())
                 .unwrap();
         }
-        // Every kind of record the column may keep, and how many of each it keeps at a moment.
-        let counts = |folder: &Path| -> Vec<usize> {
-            let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
-            let store = Store::open_for_writing(folder, &quota, &DatabaseOpenOptions::default())
-                .and_then(Store::publish_new_file)
-                .expect("open the store");
-            let view = store.view().expect("the newest commit");
-            let catalog = Catalog::load(&view, &quota).expect("the tables");
-            let column = catalog.table("docs").expect("the table").vectors[0].id;
-            let none = Key::from_values(&[], &[]).unwrap();
-            let kinds = [
-                VectorRecord::Partition(column, &none),
-                VectorRecord::Pending(column, 0, &none),
-                VectorRecord::Block(column, 0, 0),
-                VectorRecord::Ivf(column, 0),
-                VectorRecord::Centroids(column, 0, 0),
-                VectorRecord::Build(column, 0),
-                VectorRecord::Assigned(column, 0, 0),
-                VectorRecord::Binary(column, 0, 0),
-                VectorRecord::Mean(column, 0),
-                VectorRecord::Left(column, 0, &none),
-            ];
-            kinds.map(|from| records_from(&view, from)).to_vec()
-        };
         db.close().expect("close");
-        let before = counts(&folder);
+        let before = vector_records(&folder);
         let empty: Vec<_> = before[..6].iter().map(|count| *count == 0).collect();
         assert_eq!(
             empty,
@@ -667,7 +673,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
             "{before:?}"
         );
         assert!(
-            before[7] > 0 && before[8] == 1 && before[9] == 1,
+            before[7] > 0 && before[8] == 1 && before[9] == 1 && before[10] > 0,
             "{before:?}"
         );
 
@@ -675,8 +681,170 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
         db.execute("DELETE FROM docs WHERE id > 0", &HashMap::new())
             .expect("delete every row");
         db.close().expect("close");
-        let after = counts(&folder);
-        assert_eq!(after, [0; 10], "records left by the emptied partition");
+        let after = vector_records(&folder);
+        assert_eq!(after, [0; 11], "records left by the emptied partition");
+        std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+}
+
+/// Copies of one store at each phase of a build whose record then loses its last byte: of the
+/// first build of a partition, and of a later one beside the IVF in force. Row 5, and in
+/// the later build row 6, changed its vector after the build began, so a slot of it is stale.
+fn stores_with_a_damaged_build(test: &str) -> Vec<(String, PathBuf)> {
+    let (mut stores, mut every) = (Vec::new(), Vec::new());
+    for later in [false, true] {
+        let (source, mut db) = vectors_for_damage(&format!("{test}-source-{later}"), 300);
+        // Enough that the column keeps its size when three of its rows are erased.
+        insert_gathered(&db, 301..=320);
+        if later {
+            db = advance_to(&source, db, IN_FORCE);
+            // A build that reads a stale slot has departed rows to remove at its end.
+            db.execute("DELETE FROM docs WHERE id = 8", &HashMap::new())
+                .expect("leave a stale slot");
+            insert_gathered(&db, 321..=640);
+        }
+        let mut met = Vec::new();
+        for _ in 0..40 {
+            db = advance_to(&source, db, |_, _| true);
+            let (store, quota, column, entry) = beneath(&source, db);
+            let held = &mut quota.lease(0, "query").expect("a lease");
+            let view = store.view().expect("the newest commit");
+            let build = Build::read(&view, column, entry.number, BUILT, held).expect("the build");
+            drop((view, store));
+            db = opened(&source);
+            let Some(build) = build else { continue };
+            let phase = std::mem::discriminant(&build.phase);
+            if met.contains(&phase) {
+                continue;
+            }
+            met.push(phase);
+            every.push(phase);
+            let state = format!("{:?}, a later build: {later}", build.phase);
+            if met.len() == 1 {
+                let changed = crate::params! { "id" => 5 + i64::from(later), "v" => gathered(50_000 + u64::from(later)) };
+                db.execute("UPDATE docs SET v = $v WHERE id = $id", &changed)
+                    .expect("change a vector the build reads");
+            }
+            db.verify().expect("the store is sound before the damage");
+            db.close().expect("close");
+            let folder = fresh(&format!("{test}-{}-{later}", met.len()));
+            std::fs::create_dir(&folder).expect("a copy's folder");
+            std::fs::copy(source.join("data"), folder.join("data")).expect("copy the store");
+            let (store, quota, column, entry) = beneath(&folder, opened(&folder));
+            let mut cut = build.encode();
+            cut.pop();
+            put(
+                &store,
+                &quota,
+                VectorRecord::Build(column, entry.number),
+                cut,
+            );
+            stores.push((state, folder));
+            db = opened(&source);
+        }
+        db.close().expect("close");
+        std::fs::remove_dir_all(&source).expect("remove the source");
+    }
+    let phases: std::collections::HashSet<_> = every.into_iter().collect();
+    let states: Vec<_> = stores.iter().map(|(state, _)| state).collect();
+    assert_eq!(phases.len(), 7, "a build is met in each phase: {states:?}");
+    stores
+}
+
+#[test]
+fn a_purge_beside_a_damaged_build_erases_its_rows_and_the_build_is_made_again() {
+    for (state, folder) in stores_with_a_damaged_build("purge-damaged-build") {
+        let db = opened(&folder);
+        assert_eq!(
+            maintenance_shown(&db, &state),
+            ["pending", "damaged"].map(|word| Value::Text(word.into())),
+            "{state}: SHOW says that the index is to be built again and that its build is damaged"
+        );
+        // The numbers of an erased vector as its row has them and as a block has them.
+        let erased = [5, 6, 7, 50_000, 50_001].map(gathered);
+        let kept = |folder: &Path| -> Vec<bool> {
+            let file = std::fs::read(folder.join("data")).expect("read the store");
+            let find = |part: &[u8]| file.windows(part.len()).any(|bytes| bytes == part);
+            let forms = erased.iter().flat_map(|numbers| {
+                let mut quantized = vec![0; quantized_len(BUILT)];
+                write_quantized(numbers, &mut quantized);
+                let row: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+                [quantized[8..].to_vec(), row]
+            });
+            forms.map(|form| find(&form)).collect()
+        };
+        assert!(
+            kept(&folder).contains(&true),
+            "{state}: the search finds them before"
+        );
+        let purged = db
+            .execute("PURGE FROM docs WHERE id IN (5, 6, 7)", &HashMap::new())
+            .unwrap_or_else(|told| {
+                panic!("{state}: a PURGE works beside a damaged build: {told:?}")
+            });
+        assert_eq!(purged.rows_affected(), 3, "{state}: the rows it erased");
+        let after = folder.join("after");
+        db.export_snapshot(&after).expect("export");
+        assert_eq!(
+            kept(&after),
+            [false; 10],
+            "{state}: once a PURGE has answered, no record of the store has an erased vector"
+        );
+        db.verify()
+            .unwrap_or_else(|told| panic!("{state}: the PURGE leaves a sound store: {told:?}"));
+        for _ in 0..60 {
+            db.step_background_work().expect("a maintenance cycle");
+        }
+        assert_eq!(
+            maintenance_shown(&db, &state),
+            ["idle", "none"].map(|word| Value::Text(word.into())),
+            "{state}: the index is built again without the erased rows"
+        );
+        let exact = ten(&db, "EXACT").expect("EXACT answers");
+        assert_eq!(
+            ten(&db, "INDEXED").expect("INDEXED answers"),
+            exact,
+            "{state}"
+        );
+        db.verify().expect("the rebuilt store is sound");
+        assert_eq!(
+            loose(&folder, db),
+            (0, 0),
+            "{state}: at rest no note names a block that is gone, and no departed row is kept"
+        );
+        std::fs::remove_dir_all(&folder).expect("remove the test's folder");
+    }
+}
+
+#[test]
+fn a_delete_of_every_row_beside_a_damaged_build_empties_the_partition() {
+    for (state, folder) in stores_with_a_damaged_build("delete-damaged-build") {
+        let db = opened(&folder);
+        db.execute("DELETE FROM docs", &HashMap::new())
+            .unwrap_or_else(|told| {
+                panic!("{state}: a DELETE works beside a damaged build: {told:?}")
+            });
+        assert_eq!(
+            maintenance_shown(&db, &state),
+            ["idle", "none"].map(|word| Value::Text(word.into())),
+            "{state}: a partition with no vector has no index to build"
+        );
+        db.verify().expect("the emptied store is sound");
+        db.close().expect("close");
+        assert_eq!(
+            vector_records(&folder),
+            [0; 11],
+            "{state}: records left by the emptied partition, by kind"
+        );
+        let db = opened(&folder);
+        insert_gathered(&db, 1..=20);
+        assert_eq!(
+            ten(&db, "EXACT").expect("a search").len(),
+            10,
+            "{state}: the partition is made anew by the rows that come"
+        );
+        db.verify().expect("the store is sound");
+        drop(db);
         std::fs::remove_dir_all(&folder).expect("remove the test's folder");
     }
 }
@@ -781,10 +949,10 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     let held = &mut quota.lease(0, "query").expect("a lease");
     Ivf::read(&store.view().unwrap(), column, ivf, held).unwrap();
     assert_eq!(
-        ivf.slots + entry.slots + u64::from(entry.unindexed),
+        ivf.slots + entry.ungrouped_slots + u64::from(entry.pending),
         entry.live
     );
-    assert!(entry.assigned + entry.slots < u64::from(ivf.groups).pow(2));
+    assert!(entry.assigned + entry.ungrouped_slots < u64::from(ivf.groups).pow(2));
     let from = VectorRecord::Centroids(column, ivf.number, 0);
     let (record, centroids) = first_record(&store.view().unwrap(), from);
     drop(store);
@@ -853,7 +1021,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     let (entry, ivf) = (|b| Alone(Kind::Partition, b), |b| Alone(Kind::Ivf, b));
     let (means, builds) = (|b| Alone(Kind::Mean, b), |b| Alone(Kind::Build, b));
     let assign = a_build(Phase::Assign { next: 5 }).encode();
-    let mut pack = a_build(Phase::Pack { group: 46 });
+    let mut pack = a_build(Phase::WriteGroups { group: 46 });
     pack.counts = given().0;
     let train = a_build(Phase::Train { round: 3 }).encode();
     let binary = |column| VectorRecord::Binary(column, 0, 0);
@@ -919,7 +1087,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
         groups: 65_536,
         slots: 65_536,
         upto: 65_536,
-        tail: (0, 8),
+        ungrouped: (0, 8),
         counts: vec![0; 65_536],
         ..a_build(Phase::Train { round: 0 })
     };
@@ -960,7 +1128,11 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
         ("IVF, ends past blocks", ivf(with(&g, 36, 5))),
         (
             "IVF, start past a block's capacity",
-            ivf(with(&g, 24, super::block::MAX_SLOTS as u32 + 1)),
+            ivf(with(
+                &g,
+                24,
+                super::calculation::block::MAX_SLOTS as u32 + 1,
+            )),
         ),
         (
             "IVF, reach past groups",
@@ -1065,7 +1237,17 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
             given.push(("the whole-store check", check.map(drop)));
         }
         for (path, given) in given {
-            if !matches!(&given, Err(Error::StoreCorrupted { path, .. }) if *path == folder) {
+            // An index whose own record cannot be read is not searched: INDEXED is refused with
+            // the reason that SHOW gives. Every other damage is met while records are read.
+            let refused = (what, path) == ("a built IVF too wide", "a search USE VECTOR INDEXED");
+            let told = match &given {
+                Err(Error::VectorIndexedRouteUnavailable { reason, .. }) => {
+                    refused && *reason == crate::user_texts::AvailabilityReason::Damaged
+                }
+                Err(Error::StoreCorrupted { path, .. }) => !refused && *path == folder,
+                _ => false,
+            };
+            if !told {
                 failures.push(format!("{what}, met by {path}: {given:?}"));
             }
         }

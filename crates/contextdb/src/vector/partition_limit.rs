@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use super::directory;
+use super::partition;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, Key, Read, Row, StagedValues, VectorId, VectorNumber};
@@ -17,9 +17,9 @@ use crate::types::{Damage, Error, Result, Value};
 ///
 /// It is kept in step with the staged rows, row by row, and is exact for the moment the
 /// transaction began at together with what the transaction has staged. A partition that
-/// another transaction commits meanwhile is not seen here: [`super::track_unindexed`] counts again
+/// another transaction commits meanwhile is not seen here: [`super::stage_records`] counts again
 /// inside the commit function, over the newest moment.
-pub(crate) struct Tally {
+pub(crate) struct PartitionLimit {
     /// Vectors under each key tuple a statement has touched: what the committed moment has
     /// there, changed by what the transaction has staged.
     live: BTreeMap<(VectorId, Key), u64>,
@@ -52,10 +52,10 @@ fn shift(live: &mut u64, partitions: &mut u64, arrives: bool) -> Option<bool> {
     Some(arrives && boundary)
 }
 
-impl Tally {
-    /// The tally of a transaction that has staged nothing.
-    pub(crate) fn new(quota: &Quota) -> Result<Tally> {
-        Ok(Tally {
+impl PartitionLimit {
+    /// The count of a transaction that has staged nothing.
+    pub(crate) fn new(quota: &Quota) -> Result<PartitionLimit> {
+        Ok(PartitionLimit {
             live: BTreeMap::new(),
             partitions: BTreeMap::new(),
             noted: Vec::new(),
@@ -123,7 +123,7 @@ impl Tally {
                 counted.into_mut()
             }
             Entry::Vacant(first) => {
-                let partition = directory::partition(read, col, tuple)?;
+                let partition = partition::find(read, col, tuple)?;
                 first.insert(partition.map_or(0, |partition| partition.live))
             }
         };
@@ -146,11 +146,11 @@ impl Tally {
     /// that had none and the column, found in `catalog`, would then have more partitions than
     /// its limit; what the statement noted is then forgotten by `database`, as for any
     /// refusal. Otherwise keeps it.
-    pub(crate) fn settle(&mut self, catalog: &Catalog) -> Result<()> {
+    pub(crate) fn finish_statement(&mut self, catalog: &Catalog) -> Result<()> {
         let began = self.noted.iter().filter(|note| note.began);
         for (table, column) in began.filter_map(|note| catalog.vector(note.place.0)) {
             let partitions = self.partitions.get(&column.id).copied().unwrap_or(0);
-            if let Some(limit) = column.limit()
+            if let Some(limit) = column.effective_max_partitions()
                 && partitions > u64::from(limit)
             {
                 return Err(Error::VectorPartitionLimitExceeded {
@@ -166,7 +166,7 @@ impl Tally {
 
     /// Undoes what the running statement has noted. `database` calls this beside the rewind
     /// of the change set when a statement is refused, whatever refused it.
-    pub(crate) fn forget(&mut self) {
+    pub(crate) fn undo_statement(&mut self) {
         while let Some(note) = self.noted.pop() {
             if let Some(live) = self.live.get_mut(&note.place)
                 && let Some(partitions) = self.partitions.get_mut(&note.place.0)

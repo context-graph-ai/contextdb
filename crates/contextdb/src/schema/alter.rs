@@ -425,7 +425,10 @@ fn altered(
             let table = clause(column, &|v| v.max_partitions = Some(max_partitions.clone()))?;
             // The limit is never set below the partitions the column has.
             let has = changes.vector_number(VectorNumber::Partitions(vector.id))?;
-            match table.vector(column).and_then(VectorColumn::limit) {
+            match table
+                .vector(column)
+                .and_then(VectorColumn::effective_max_partitions)
+            {
                 Some(limit) if has > u64::from(limit) => Err(Error::VectorPartitionLimitExceeded {
                     index: old.vector_ref(vector),
                     max_partitions: limit,

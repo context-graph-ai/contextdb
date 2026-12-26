@@ -230,9 +230,9 @@ fn the_index_clauses_of_a_vector_column_give_the_numbers_in_force() {
         .iter()
         .map(|vector| {
             (
-                vector.index_at(),
+                vector.effective_indexing_threshold(),
                 vector.grouped_from(),
-                vector.compaction(),
+                vector.effective_compaction(),
             )
         })
         .collect();
@@ -278,8 +278,8 @@ fn dropping_a_vector_column_leaves_no_record_of_any_kind_for_it() {
         Assigned(id, 2, 0),
         Binary(id, 1, 0),
         Mean(id, 1),
-        Left(id, 1, &row),
-        Slot(id, 1, &row),
+        Departed(id, 1, &row),
+        SlotPlaces(id, 1, &row),
     ];
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");
     {

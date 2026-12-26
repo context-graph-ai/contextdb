@@ -1,11 +1,11 @@
 //! One vector as a binary code keeps it, and the range a search gets from a binary code.
 //!
-//! A binary code is one bit for each number of the vector, then two bytes. The vector is the one its
-//! slot keeps (the slot's codes times its scale), less a reference: the centroid of its group for
-//! a slot of an IVF, the partition's mean for a slot of a tail block. Bit `i` is set when
-//! number `i` of that difference is zero or more. The two bytes are a factor, low byte first:
-//! the squared length of the difference over the sum of the sizes of its numbers, times 32,768
-//! and rounded, held to 65,535; zero for a difference of all zeros.
+//! A binary code is one bit for each number of the vector, then two bytes. The vector is the one
+//! its slot keeps (the slot's codes times its scale), less a reference: the centroid of its group
+//! for a slot of an IVF, the partition's mean for a slot of an ungrouped block. Bit `i` is set
+//! when number `i` of that difference is zero or more. The two bytes are a factor, low byte first:
+//! the squared length of the difference over the sum of the sizes of its numbers, times 32,768 and
+//! rounded, held to 65,535; zero for a difference of all zeros.
 //!
 //! The product of the slot's vector with the unit vector `w` of a search is estimated as the
 //! product of the reference with `w`, plus the factor times the sum of `w`'s numbers, each
@@ -14,27 +14,31 @@
 //! every slot whose estimate, widened by it, can still reach the answer.
 
 use super::block::BlockReader;
-use super::slot::{SLOT_HEADER, length, scale};
+use super::quantized_vector::{QUANTIZED_HEADER, length, scale};
 
 /// Bytes of a binary code after its bits.
-pub(super) const BINARY_TAIL: usize = 2;
+pub(in crate::vector) const BINARY_TAIL: usize = 2;
 
 /// Bytes the binary code of a vector of this dimension takes.
-pub(super) fn code_len(dimension: usize) -> usize {
+pub(in crate::vector) fn code_len(dimension: usize) -> usize {
     dimension.div_ceil(8) + BINARY_TAIL
 }
 
 /// The widest a binary code's estimate is ever taken to be, in quarters of its factor.
-pub(super) const WIDEST: u8 = 16;
+pub(in crate::vector) const WIDEST: u8 = 16;
 
 /// Writes the binary code of the vector a slot keeps, less `reference`, into `out`, which is
 /// `code_len` bytes long. `reference` is of the slot's dimension.
-pub(super) fn write_code(slot: &[u8], reference: &[f32], out: &mut [u8]) {
-    let scale = scale(slot);
+pub(in crate::vector) fn write_code(quantized: &[u8], reference: &[f32], out: &mut [u8]) {
+    let scale = scale(quantized);
     let (bits, factor) = out.split_at_mut(reference.len().div_ceil(8));
     bits.fill(0);
     let (mut squares, mut sizes) = (0.0_f64, 0.0_f64);
-    for (at, (code, from)) in slot[SLOT_HEADER..].iter().zip(reference).enumerate() {
+    for (at, (code, from)) in quantized[QUANTIZED_HEADER..]
+        .iter()
+        .zip(reference)
+        .enumerate()
+    {
         let off = scale * f32::from(code.cast_signed()) - from;
         bits[at / 8] |= u8::from(off >= 0.0) << (at % 8);
         squares += f64::from(off) * f64::from(off);
@@ -50,7 +54,7 @@ pub(super) fn write_code(slot: &[u8], reference: &[f32], out: &mut [u8]) {
 /// first, then one binary code for each of its slots in their order. `reference` answers the
 /// reference of the slot at a place of the block. The caller has reserved the record's bytes,
 /// four and `code_len` a slot, before it calls.
-pub(super) fn codes_of<'a>(
+pub(in crate::vector) fn codes_of<'a>(
     block: &BlockReader<'_>,
     dimension: usize,
     reference: &mut dyn FnMut(usize) -> &'a [f32],
@@ -60,31 +64,31 @@ pub(super) fn codes_of<'a>(
     count.copy_from_slice(&(block.len() as u32).to_le_bytes());
     let codes = codes.chunks_exact_mut(code_len(dimension));
     for (place, code) in codes.enumerate() {
-        write_code(block.slot(place), reference(place), code);
+        write_code(block.quantized(place), reference(place), code);
     }
     record
 }
 
 /// The binary code at a place of a record of binary codes. A record whose length is not four bytes and
 /// `count` binary codes of this dimension is not whole: the store is told so by the caller.
-pub(super) struct Codes<'a> {
+pub(in crate::vector) struct Codes<'a> {
     bytes: &'a [u8],
     dimension: usize,
 }
 
 impl<'a> Codes<'a> {
-    pub(super) fn new(bytes: &'a [u8], dimension: usize) -> Codes<'a> {
+    pub(in crate::vector) fn new(bytes: &'a [u8], dimension: usize) -> Codes<'a> {
         Codes { bytes, dimension }
     }
 
     /// True when the record holds `count` binary codes and nothing else.
-    pub(super) fn is_whole(&self, count: usize) -> bool {
+    pub(in crate::vector) fn is_whole(&self, count: usize) -> bool {
         self.bytes.len() == 4 + count * code_len(self.dimension)
             && self.bytes[..4] == (count as u32).to_le_bytes()
     }
 
     /// The binary code at this place, counted from zero.
-    pub(super) fn at(&self, place: usize) -> &'a [u8] {
+    pub(in crate::vector) fn at(&self, place: usize) -> &'a [u8] {
         let len = code_len(self.dimension);
         &self.bytes[4 + place * len..][..len]
     }
@@ -93,7 +97,7 @@ impl<'a> Codes<'a> {
 /// What a search works out once from its vector and then uses for every binary code it estimates:
 /// the vector at length one with each number brought to one of sixteen whole steps from -8 to
 /// 7, as four planes of bits, the size of a step, and the sum of the numbers.
-pub(super) struct Estimate {
+pub(in crate::vector) struct Estimate {
     /// The four planes of each 64 numbers, one group of four after another.
     planes: Vec<u64>,
     step: f32,
@@ -104,7 +108,7 @@ impl Estimate {
     /// `query` is of the column's dimension and every number of it is finite.
     /// The caller has reserved the planes, 32 bytes for every 64 numbers begun, before it
     /// calls.
-    pub(super) fn new(query: &[f32]) -> Estimate {
+    pub(in crate::vector) fn new(query: &[f32]) -> Estimate {
         let length = length(query);
         // A vector of zeros has no direction: its numbers at length one are zeros too.
         let unit = |x: &f32| {
@@ -148,7 +152,7 @@ impl Estimate {
     /// its calls of `libc` and the mapping of the store folder's shared page. Both arms give the same ranges to the bit, and nothing outside this function knows
     /// which ran. `out` never grows past the slots of one block: the search has reserved eight
     /// bytes for each slot of the largest block before its first binary code.
-    pub(super) fn ranges(
+    pub(in crate::vector) fn ranges(
         &self,
         codes: &Codes<'_>,
         places: std::ops::Range<usize>,

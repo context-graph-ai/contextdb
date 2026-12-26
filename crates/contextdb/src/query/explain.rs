@@ -203,14 +203,17 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let k = search.most.saturating_add(further);
     let (mode, reader) = (&select.use_vector, given.gateway.identity());
     let (bound, filter) = vector_search::bound(select, &given.ctx);
-    let mode = mode.unwrap_or_else(|| vector.mode());
+    let mode = mode.unwrap_or_else(|| vector.effective_search_mode());
     let scope = Scope::new(table, search.qualifier, vector, given);
     // A narrowed handle is told nothing the state of the index decides: no partition is planned.
     let narrowed = !reader.is_admin();
     let mut lines = vec![
         format!("search: {}", table.vector_ref(vector)),
         format!("requested_mode: {}", mode_name(mode)),
-        format!("effective_indexing_threshold: {}", vector.index_at()),
+        format!(
+            "effective_indexing_threshold: {}",
+            vector.effective_indexing_threshold()
+        ),
         format!("partition_key_columns: {}", key_columns(vector)),
     ];
     if let Some(n) = vector.probes {
@@ -257,7 +260,9 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let allowed: u64 = planned.iter().map(|partition| partition.live).sum();
     // AUTO over fewer vectors than the column's size is EXACT, as the search settles it.
     let resolved = match mode {
-        VectorSearchMode::Auto if allowed < vector.index_at() => VectorSearchMode::Exact,
+        VectorSearchMode::Auto if allowed < vector.effective_indexing_threshold() => {
+            VectorSearchMode::Exact
+        }
         mode => mode,
     };
     // A narrowed handle is told no count of vectors or partitions.
@@ -277,14 +282,16 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
-    let named = rest.is_some() && vector_search::reads_named_keys(&source.choose(&[], &[])?, mode);
     let how = (mode, k, search.target.rank.is_some());
-    let decided = vector_search::decide(&source, (table, &scope.key, rest), &planned, how)?;
+    let whole = source.choose(&[], &[])?;
+    let on = (table, &scope.key[..], rest);
+    let decided = vector_search::decide(&source, &whole, on, &planned, how)?;
     let refused = vector_search::refusal(mode, &planned, &decided, table.vector_ref(vector));
     for (partition, decided) in planned.iter().zip(&decided) {
+        // A direct read goes past the index.
         let route = match partition.route {
-            Route::Exact => "exact",
-            Route::Indexed => "indexed",
+            Route::Indexed if partition.groups > 1 && !decided.direct => "indexed",
+            _ => "exact",
         };
         let ivf = |number: u32| match partition.groups {
             0 => "none".to_owned(),
@@ -297,17 +304,16 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             format!("  lists: {}", ivf(partition.groups)),
             format!("  probes: {}", ivf(partition.probes)),
             format!("  live_rows: {}", partition.live),
-            format!("  unindexed_rows: {}", partition.tail + partition.pending),
+            format!(
+                "  vectors_since_build: {}",
+                partition.ungrouped + partition.pending
+            ),
         ]);
         // A refusal made when planning has no walk and no cost to print.
         if rest.is_none() || refused.is_some() {
             continue;
         }
-        let way = if named || decided.direct {
-            "direct"
-        } else {
-            "walk"
-        };
+        let way = if decided.direct { "direct" } else { "walk" };
         lines.push(format!("  filter_route: {way}"));
         if decided.path.is_some() {
             let (m, crossing) = (decided.m, decided.crossing);

@@ -26,6 +26,7 @@ pub(crate) mod render;
 mod rules;
 #[cfg(test)]
 mod tests;
+mod vector_column;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -42,6 +43,7 @@ pub(crate) use self::dependencies::{
 };
 pub(crate) use self::function::{Function, RowRead, param_name};
 pub(crate) use self::rules::{Reference, Rules};
+pub(crate) use self::vector_column::{Compaction, VectorColumn};
 use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::ast::{NamedDeclaration, OnConflict};
 use crate::sql::plan::{CreateTablePlan, InsertPlan};
@@ -53,7 +55,7 @@ use crate::store::{
 pub(crate) use crate::types::Quantization;
 use crate::types::{
     ColumnType, Damage, Error, IndexDecl, Kind, Result, ScheduleKind, SortDirection, TableMeta,
-    Value, VectorIndexRef, VectorSearchMode,
+    Value, VectorIndexRef,
 };
 use crate::types::{excerpt, listed};
 
@@ -102,98 +104,6 @@ pub(crate) struct Table {
     pub rules: Rules,
     /// How the entries of each index are made, in the order of `meta.indexes`.
     shapes: Arc<[IndexShape]>,
-}
-
-/// How many partitions a VECTOR column with a PARTITION_KEY may have when its declaration
-/// names no MAX_PARTITIONS.
-const DEFAULT_MAX_PARTITIONS: u32 = 256;
-
-/// What a table keeps about one of its VECTOR columns: its number in the store and the clauses
-/// it was declared with. The column's dimension is in its type.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VectorColumn {
-    pub id: VectorId,
-    /// The column's name.
-    pub column: String,
-    /// The columns of PARTITION_KEY, in declared order; empty when none was declared.
-    pub partition_key: Vec<String>,
-    /// MAX_PARTITIONS as declared; `None` when the declaration names none.
-    pub max_partitions: Option<u32>,
-    /// SEARCH_MODE as declared; `None` when the declaration names none.
-    pub search_mode: Option<VectorSearchMode>,
-    /// INDEXING_THRESHOLD as declared; `None` when the declaration names none.
-    pub indexing_threshold: Option<u64>,
-    /// PROBES as declared: how many groups a search scans; `None` lets it measure.
-    pub probes: Option<u32>,
-    /// COMPACTION as declared; `None` when the declaration names none.
-    pub compaction: Option<Compaction>,
-    /// How the column keeps a vector: what `WITH (quantization = ...)` declared.
-    pub quantization: Quantization,
-}
-
-/// What `COMPACTION` declares: when the vectors written since a partition was grouped, and
-/// the slots its rows have left behind, call for IVF it again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Compaction {
-    /// `COMPACTION NONE`: never for those reasons.
-    None,
-    /// `COMPACTION (CHANGE_PERCENT = n, TOMBSTONE_PERCENT = n)`; a member that was not
-    /// written is `None` and takes its default.
-    Percent {
-        change: Option<u8>,
-        tombstone: Option<u8>,
-    },
-}
-
-/// INDEXING_THRESHOLD of a column that declares none: a comparison of every vector of this many
-/// takes about a hundredth of a second on one core, and past it the IVFs are worth using.
-const DEFAULT_INDEX_AT: u64 = 100_000;
-/// A partition is given its first IVF when it holds this share of INDEXING_THRESHOLD: one in
-/// a hundred, so that the IVFs of a store spread over many partitions are in place before
-/// AUTO begins to use them.
-const GROUPED_SHARE: u64 = 100;
-/// CHANGE_PERCENT and TOMBSTONE_PERCENT of a column that declares none.
-const DEFAULT_COMPACTION: (u8, u8) = (20, 10);
-
-impl VectorColumn {
-    /// The most partitions the column may have: what was declared, 256 when a PARTITION_KEY
-    /// was declared with no MAX_PARTITIONS, and `None` for a column with no PARTITION_KEY,
-    /// which has its one partition and no limit to meet.
-    pub(crate) fn limit(&self) -> Option<u32> {
-        let partitioned = !self.partition_key.is_empty();
-        partitioned.then(|| self.max_partitions.unwrap_or(DEFAULT_MAX_PARTITIONS))
-    }
-
-    /// The mode a search of the column runs in when its statement has no USE VECTOR.
-    pub(crate) fn mode(&self) -> VectorSearchMode {
-        self.search_mode.unwrap_or_default()
-    }
-
-    /// INDEXING_THRESHOLD in force: what was declared, else 100,000. The count of vectors in the
-    /// selected partitions together from which AUTO uses their IVFs.
-    pub(crate) fn index_at(&self) -> u64 {
-        self.indexing_threshold.unwrap_or(DEFAULT_INDEX_AT)
-    }
-
-    /// How many slots a partition's tail holds when its first IVF is due: a hundredth of
-    /// INDEXING_THRESHOLD in force and one at least, so 1,000 where nothing is declared.
-    pub(crate) fn grouped_from(&self) -> u64 {
-        (self.index_at() / GROUPED_SHARE).max(1)
-    }
-
-    /// CHANGE_PERCENT and TOMBSTONE_PERCENT in force, 20 and 10 where none was declared;
-    /// `None` under `COMPACTION NONE`.
-    pub(crate) fn compaction(&self) -> Option<(u8, u8)> {
-        let (change, tombstone) = DEFAULT_COMPACTION;
-        match self.compaction {
-            None => Some((change, tombstone)),
-            Some(Compaction::None) => None,
-            Some(Compaction::Percent {
-                change: c,
-                tombstone: t,
-            }) => Some((c.unwrap_or(change), t.unwrap_or(tombstone))),
-        }
-    }
 }
 
 impl Table {

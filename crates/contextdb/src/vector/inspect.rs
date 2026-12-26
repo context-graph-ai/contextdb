@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::build::{self, Build, Phase};
-use super::directory::Partition;
-use super::ivf::{Ivf, LEVELS};
+use super::ivf::build::{self, Build, Phase};
+use super::ivf::{Condition, Ivf, record_bytes};
+use super::partition::{self, Partition};
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, set_ivf_being_read};
-use crate::types::{Damage, Error, Result, Value};
+use crate::types::{Damage, Result, Value};
+use crate::user_texts::AvailabilityReason;
 
 /// What a partition is doing about its IVF, in the order a column's state is taken: the
 /// last of these that any of its partitions is in.
@@ -22,12 +23,13 @@ pub(crate) enum State {
     Pending,
     /// A build is under way.
     Building,
-    /// A build is under way and its last step was refused for memory.
-    Stalled,
-    /// Its last seal or build step was refused for disk room, as the store folder's
-    /// `refused_maintenance` file says while the partition stays as it was then: true when the
-    /// disk was full, false when the folder was at its limit.
-    Full(bool),
+    /// The last step of a build, the one that begins it included, was refused for memory.
+    MemoryLimit,
+    /// Its last step was refused because the store's folder was at its declared limit, as the
+    /// folder's `refused_maintenance` file says while the partition stays as it was then.
+    DiskLimit,
+    /// The same, because the disk itself was full.
+    DiskFull,
 }
 
 /// One partition as its records describe it.
@@ -42,9 +44,9 @@ pub(crate) struct Inspected {
     /// Slots in its blocks that rows have left behind, and whether they alone are enough for
     /// an IVF to be due.
     pub stale: u64,
-    pub left_behind: bool,
-    /// Slots in tail blocks: sealed, and in no IVF yet.
-    pub tail: u64,
+    pub enough_tombstones: bool,
+    /// Slots in ungrouped blocks: in no IVF yet.
+    pub ungrouped: u64,
     /// The bytes of its slots; and of its IVF's centroids and record, its binary codes and its
     /// mean.
     pub slot_bytes: u64,
@@ -53,16 +55,17 @@ pub(crate) struct Inspected {
     /// questions its build asked; zero and zero when there is none.
     pub groups: u32,
     pub probes: u32,
-    /// Whether a search of the nearest groups may be given this partition.
-    pub usable: bool,
+    /// Why a search of the nearest groups may not be given this partition; `None` when it may.
+    pub availability_reason: Option<AvailabilityReason>,
     pub state: State,
-    /// Of a build under way: the slots it reads and those it has packed; of an IVF that
+    /// Of a build under way: the slots it reads and those it has grouped; of an IVF that
     /// is due and not begun: the partition's slots and zero.
     pub total: u64,
     pub done: u64,
-    /// The bytes a refused step needed; zero unless `state` is `Stalled`.
+    /// The bytes a refused step needed; zero unless `state` is `MemoryLimit`.
     pub needing: u64,
-    /// True when the IVF in force cannot be read, or the writer's process met damage in it.
+    /// True when the IVF in force or the record of the build cannot be read, or the writer's
+    /// process met damage in the IVF.
     pub damage: bool,
 }
 
@@ -83,7 +86,7 @@ pub(crate) fn partitions(
     // Whether an IVF is due depends on the rows with a vector in the whole column.
     let mut vectors = Some(0_u64);
     let mut entries = Vec::new();
-    build::entries(read, column, None, &mut |tuple, partition| {
+    partition::for_each(read, column, None, &mut |tuple, partition| {
         held.room(&mut entries, usize::MAX)?;
         held.grow(tuple.as_bytes().len() as u64)?;
         vectors = vectors.and_then(|sum| sum.checked_add(partition.live));
@@ -120,49 +123,55 @@ fn inspected(
     held: &mut Held,
     full: &[(crate::store::VectorId, u32, u64, bool)],
 ) -> Result<Inspected> {
-    let pending = u64::from(p.unindexed);
+    let pending = u64::from(p.pending);
     let grouped = p.ivf.map_or(0, |ivf| ivf.slots);
-    let slots = grouped + p.slots;
-    let blocks = u64::from(p.blocks - p.first) + p.ivf.map_or(0, |g| u64::from(g.blocks));
-    if slots * (n + 12) > blocks * super::block::BLOCK_BYTES as u64 {
+    let slots = grouped + p.ungrouped_slots;
+    let blocks =
+        u64::from(p.ungrouped_end - p.ungrouped_start) + p.ivf.map_or(0, |g| u64::from(g.blocks));
+    if slots * (n + 12) > blocks * super::calculation::block::BLOCK_BYTES as u64 {
         return Err(read.damaged(Damage::BlockSlots));
     }
     let mut index_bytes = 0;
     let (mut groups, mut probes, mut damage) = (0, 0, false);
     if let Some(ivf) = p.ivf {
-        (groups, damage) = (ivf.groups, read.committed().marked(column.id, ivf.number));
-        let (g, tail) = (u64::from(groups), p.blocks - p.first);
-        index_bytes += 12 + 8 * (g + 1) + 4 * LEVELS as u64;
+        groups = ivf.groups;
+        index_bytes = record_bytes(groups, n as usize);
         if groups > 1 {
-            let codes = slots * (n.div_ceil(8) + 2) + 4 * (u64::from(ivf.blocks) + u64::from(tail));
-            index_bytes += 4 * n * (g + 1) + codes;
-        }
-        match Ivf::read(read, column.id, ivf, held) {
-            Ok(ivf) => probes = ivf.probes,
-            Err(Error::StoreCorrupted { .. }) => damage = true,
-            Err(other) => return Err(other),
+            index_bytes += slots * (n.div_ceil(8) + 2) + 4 * blocks;
         }
     }
-    let build = Build::read(read, column.id, p.number, n as usize, held)?;
+    match Ivf::of(read, column.id, p, held)? {
+        Condition::None => (),
+        Condition::Sound(ivf) => probes = ivf.probes,
+        Condition::Damaged => damage = true,
+    }
+    let (build, damaged_build) = match Build::of(read, column.id, p, n as usize, held)? {
+        Condition::Sound(build) => (Some(build), false),
+        build => (None, matches!(build, Condition::Damaged)),
+    };
     let refused = if full.is_empty() {
         None
     } else {
-        let key = (p.number, stamped(p, build.as_ref()));
+        let key = (p.number, state_hash(p, build.as_ref()));
         let at = full.partition_point(|f| (f.1, f.2) < key);
         full.get(at).filter(|f| (f.1, f.2) == key)
     };
+    let due = damage || damaged_build || build::due(p, column, vectors);
+    let of = |build: &Build| {
+        (
+            build.slots,
+            build.slots.saturating_sub(build.left_to_group()),
+        )
+    };
+    let (total, done) = build.as_ref().map_or((slots, 0), of);
     let (state, total, done, needing) = match build {
-        _ if refused.is_some() => (State::Full(refused.is_some_and(|f| f.3)), slots, 0, 0),
-        Some(build) => {
-            let state = if build.needing > 0 {
-                State::Stalled
-            } else {
-                State::Building
-            };
-            let done = build.slots.saturating_sub(build.unpacked());
-            (state, build.slots, done, build.needing)
+        _ if refused.is_some_and(|f| f.3) => (State::DiskFull, slots, 0, 0),
+        _ if refused.is_some() => (State::DiskLimit, slots, 0, 0),
+        _ if p.needing > 0 && (build.is_some() || due) => {
+            (State::MemoryLimit, total, done, p.needing)
         }
-        None if damage || build::due(p, pending, column, vectors) => (State::Pending, slots, 0, 0),
+        Some(_) => (State::Building, total, done, 0),
+        None if due => (State::Pending, slots, 0, 0),
         None => (State::Idle, 0, 0, 0),
     };
     Ok(Inspected {
@@ -170,31 +179,31 @@ fn inspected(
         live: p.live,
         pending,
         stale: (slots + pending).saturating_sub(p.live),
-        left_behind: build::left_behind(p, pending, column, vectors),
-        tail: p.slots,
+        enough_tombstones: build::enough_tombstones(p, pending, column, vectors),
+        ungrouped: p.ungrouped_slots,
         slot_bytes: slots * (8 + n),
         index_bytes,
         groups,
         probes,
-        usable: !damage && build::usable(read, p, pending, column),
+        availability_reason: build::availability_reason(p, damage, pending, column),
         state,
         total,
         done,
         needing,
-        damage,
+        damage: damage || damaged_build,
     })
 }
 
-/// The stamp of a partition's committed state: its record and its build's count of steps.
-fn stamped(p: &Partition, build: Option<&Build>) -> u64 {
+/// The hash of a partition's committed state: its record and its build's count of steps.
+fn state_hash(p: &Partition, build: Option<&Build>) -> u64 {
     let steps = build.map_or(u64::MAX, |build| build.steps);
     crate::store::fnv(&[p.encode(), steps.to_le_bytes().to_vec()].concat())
 }
 
-/// The stamp of the committed state of the partition of `vector` numbered `number`, found
+/// The hash of the committed state of the partition of `vector` numbered `number`, found
 /// under `tuple` when it is given and else among the column's partitions; `None` when the
 /// column or the partition is gone.
-pub(crate) fn stamp(
+pub(crate) fn partition_state_hash(
     read: &dyn Read,
     catalog: &crate::schema::Catalog,
     (vector, number, tuple): (crate::store::VectorId, u32, Option<&Key>),
@@ -205,8 +214,8 @@ pub(crate) fn stamp(
     };
     let mut found = None;
     match tuple {
-        Some(tuple) => found = super::directory::partition(read, column, tuple)?,
-        None => build::entries(read, column, None, &mut |_, p| {
+        Some(tuple) => found = partition::find(read, column, tuple)?,
+        None => partition::for_each(read, column, None, &mut |_, p| {
             found = (p.number == number).then_some(p);
             Ok(found.is_none())
         })?,
@@ -214,8 +223,12 @@ pub(crate) fn stamp(
     let Some(p) = found.filter(|p| p.number == number) else {
         return Ok(None);
     };
-    let build = Build::read(read, vector, p.number, table.dimension(column).get(), held)?;
-    Ok(Some(stamped(&p, build.as_ref())))
+    let n = table.dimension(column).get();
+    let build = match Build::of(read, vector, &p, n, held)? {
+        Condition::Sound(build) => Some(build),
+        _ => None,
+    };
+    Ok(Some(state_hash(&p, build.as_ref())))
 }
 
 /// Numbers owned by a column, resolved once before inspecting its records.
@@ -232,9 +245,12 @@ fn owned(
     p.ivf
         .into_iter()
         .chain(from)
-        .flat_map(move |g| super::pack::records_of(id, g, n))
+        .flat_map(move |g| super::ivf::grouped_blocks::records_of(id, g, n))
         .chain(written)
-        .chain((p.first..p.blocks).map(move |at| VectorRecord::Block(id, p.number, at)))
+        .chain(
+            (p.ungrouped_start..p.ungrouped_end)
+                .map(move |at| VectorRecord::Block(id, p.number, at)),
+        )
 }
 
 pub(crate) fn owners(
@@ -243,10 +259,10 @@ pub(crate) fn owners(
     n: usize,
     held: &mut Held,
 ) -> Result<Owners> {
-    use super::{directory, ivf};
+    use super::ivf;
     let id = column.id;
     let mut owners = Owners(Default::default());
-    for (_, p) in directory::selected(read, column, &[], held)? {
+    for (_, p) in partition::selected(read, column, &[], held)? {
         set_ivf_being_read(p.ivf.map(|grouped| (id, grouped.number)));
         let before = held.bytes();
         let b = Build::read(read, id, p.number, n, held)?;
@@ -269,11 +285,14 @@ pub(crate) fn owners(
         }
         for record in owned(id, p, b.as_ref(), n) {
             match record {
-                VectorRecord::Block(..) => {
-                    super::pack::companions(read, record, n, (&p, b.as_ref()), None, &mut |_| {
-                        Ok(())
-                    })?
-                }
+                VectorRecord::Block(..) => super::ivf::grouped_blocks::with_verified_block(
+                    read,
+                    record,
+                    n,
+                    (&p, b.as_ref()),
+                    None,
+                    &mut |_| Ok(()),
+                )?,
                 VectorRecord::Mean(_, number) => {
                     ivf::mean(read, id, number, n, held)?;
                 }
@@ -306,7 +325,8 @@ pub(crate) fn verify_record(
     bytes: &[u8],
     cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
-    use super::{directory, directory::kept, pack};
+    use super::ivf::grouped_blocks;
+    use super::partition::kept;
     use VectorRecord::*;
     let damage = || read.damaged(Damage::VectorOwner);
     let owner = |n| {
@@ -324,12 +344,12 @@ pub(crate) fn verify_record(
             owner(number)?;
             let at = table.column(&column.column)?;
             let row = read.row(table.id, key, cover)?;
-            super::slot::valid_slot(bytes, n)
+            super::calculation::quantized_vector::valid_quantized(bytes, n)
                 && row.is_some_and(|r| !matches!(&*table.cell(&r, at), Cell::Here(Value::Null)))
         }
         Block(_, number, block) | Binary(_, number, block) => {
             let (p, b) = owner(number)?;
-            let mut rows = |data: &super::block::BlockReader<'_>| {
+            let mut rows = |data: &super::calculation::block::BlockReader<'_>| {
                 let len = if matches!(record, Block(..)) {
                     data.len()
                 } else {
@@ -337,18 +357,18 @@ pub(crate) fn verify_record(
                 };
                 for at in 0..len {
                     let key = data.key(at);
-                    // Every slot a row holds is noted in the row's `Slot` record.
+                    // Every slot a row holds is noted in the row's `SlotPlaces` record.
                     let here = [number, block, at as u32];
-                    let noted = |v: &[u8]| directory::slots(v).any(|slot| slot == here);
+                    let noted = |v: &[u8]| partition::slot_places(v).any(|slot| slot == here);
                     if !key.as_bytes().is_empty()
-                        && kept(read, Slot(id, p.number, &key), noted)? != Some(true)
+                        && kept(read, SlotPlaces(id, p.number, &key), noted)? != Some(true)
                     {
                         return Err(damage());
                     }
-                    let at_left = |v: &[u8]| build::left_at(read, p, v);
+                    let at_left = |v: &[u8]| build::decode_departed(read, p, v);
                     if !key.as_bytes().is_empty()
                         && !read.contains(table.id, &key)?
-                        && kept(read, Left(id, p.number, &key), at_left)?
+                        && kept(read, Departed(id, p.number, &key), at_left)?
                             .transpose()?
                             .is_none()
                     {
@@ -357,7 +377,14 @@ pub(crate) fn verify_record(
                 }
                 Ok(())
             };
-            return pack::companions(read, record, n, (p, b.as_ref()), Some(bytes), &mut rows);
+            return grouped_blocks::with_verified_block(
+                read,
+                record,
+                n,
+                (p, b.as_ref()),
+                Some(bytes),
+                &mut rows,
+            );
         }
         Assigned(_, number, place) => {
             let (p, build) = owner(number)?;
@@ -365,7 +392,7 @@ pub(crate) fn verify_record(
             if b.number != number || place >= b.blocks() {
                 return Err(damage());
             }
-            pack::with_block(read, b.block(id, p.number, place), n, &mut |block| {
+            grouped_blocks::with_block(read, b.block(id, p.number, place), n, &mut |block| {
                 Ok(bytes.len() == 2 * block.len()
                     && bytes.as_chunks::<2>().0.iter().all(|pair| {
                         let group = u16::from_le_bytes(*pair);
@@ -373,8 +400,10 @@ pub(crate) fn verify_record(
                     }))
             })?
         }
-        Left(_, number, _) => return build::left_at(read, &owner(number)?.0, bytes).map(drop),
-        Slot(_, number, _) => {
+        Departed(_, number, _) => {
+            return build::decode_departed(read, &owner(number)?.0, bytes).map(drop);
+        }
+        SlotPlaces(_, number, _) => {
             owner(number)?;
             !bytes.is_empty() && bytes.len().is_multiple_of(12)
         }

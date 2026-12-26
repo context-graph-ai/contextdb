@@ -83,7 +83,8 @@ fn a_snapshot_searches_the_vectors_of_its_own_moment() {
     assert_eq!(auto.distance_evaluations(), exact.distance_evaluations());
     support::assert_indexed_refused(
         at("INDEXED").0,
-        "a snapshot taken while the index was behind",
+        support::NOT_BUILT,
+        "a snapshot taken before the index was first built",
     );
     support::search(&db, &support::by_mode(None, "INDEXED", 5), &query).expect("rebuilt");
 }

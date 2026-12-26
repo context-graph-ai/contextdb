@@ -93,12 +93,12 @@ impl WorkCounts {
     }
 }
 
-/// Vectors sealed or packed and partitions with work still due.
+/// Vectors written into blocks and partitions with work still due.
 #[derive(Debug, Clone, Default)]
 pub struct VectorCounts {
-    /// Vectors sealed or packed.
+    /// Vectors written into blocks.
     pub maintenance_vectors_done: Option<u64>,
-    /// Vectors left to seal or pack.
+    /// Vectors left to write into blocks.
     #[cfg(any(test, feature = "test-util"))]
     pub maintenance_vectors_remaining: Option<u64>,
     /// Partitions needing a build.

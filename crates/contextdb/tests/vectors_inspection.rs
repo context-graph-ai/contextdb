@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef};
+use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef, params};
 
 use support::{Run, Shown};
 
@@ -72,7 +72,7 @@ fn show_vector_indexes_describes_every_vector_column() {
                 ("effective_compaction_mode", text("PERCENT")),
                 ("effective_compaction_change_percent", int(50)),
                 ("effective_compaction_tombstone_percent", int(10)),
-                ("pending_tuples", int(400)),
+                ("unindexed_vectors", int(400)),
                 ("tombstones", int(0)),
                 ("durable_vector_bytes", int(600 * 16)),
                 ("durable_index_bytes", int(0)),
@@ -113,7 +113,7 @@ fn show_vector_indexes_describes_every_vector_column() {
                 ("effective_compaction_mode", text("PERCENT")),
                 ("effective_compaction_change_percent", int(20)),
                 ("effective_compaction_tombstone_percent", int(10)),
-                ("pending_tuples", int(0)),
+                ("unindexed_vectors", int(0)),
                 ("indexed_available", Value::Bool(true)),
                 ("maintenance_state", text("idle")),
                 ("maintenance_vectors_total", int(0)),
@@ -208,14 +208,14 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
         &rows[0],
         &[
             ("live_rows", int(600)),
-            ("pending_tuples", int(0)),
+            ("unindexed_vectors", int(0)),
             ("tombstones", int(0)),
             ("durable_vector_bytes", int(600 * 16)),
             ("durable_index_bytes", int(0)),
             ("indexed_available", Value::Bool(true)),
             ("availability_reason", text("none")),
             ("maintenance_state", text("pending")),
-            ("maintenance_reason", text("unindexed")),
+            ("maintenance_reason", text("not_built")),
             ("maintenance_vectors_total", int(600)),
             ("maintenance_vectors_done", int(0)),
             ("maintenance_vectors_remaining", int(600)),
@@ -239,7 +239,7 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
         &rows[1],
         &[
             ("live_rows", int(400)),
-            ("pending_tuples", int(400)),
+            ("unindexed_vectors", int(400)),
             ("durable_vector_bytes", int(0)),
             ("lists", Value::Null),
         ],
@@ -250,7 +250,7 @@ fn show_vector_partitions_lists_partitions_by_key_with_limit_and_offset() {
         &rows[2],
         &[
             ("live_rows", int(0)),
-            ("pending_tuples", int(0)),
+            ("unindexed_vectors", int(0)),
             ("tombstones", int(0)),
             ("durable_vector_bytes", int(0)),
             ("durable_index_bytes", int(0)),
@@ -403,25 +403,32 @@ fn explain_names_how_each_partition_is_searched() {
     assert!(lines[at + 3].starts_with("probes: "), "{explained}");
     assert_eq!(
         lines[at + 4..at + 6],
-        ["live_rows: 2000", "unindexed_rows: 0"]
+        ["live_rows: 2000", "vectors_since_build: 0"]
     );
     assert!(explained.contains("\n  route: indexed\n"), "{explained}");
     assert!(lines.contains(&"partitions: 1") && lines.contains(&"refusal: none"));
 
-    // Both under INDEXED: the partition that is behind refuses the search, in its sentence.
+    // Both under INDEXED: the partition with no index refuses the search, in its sentence.
     let explained = explain(&searched(None, "INDEXED"));
-    let (message, advice) = support::INDEXED_REFUSED.split_once("; ").unwrap();
-    let refusal = format!("refusal: docs.v{message}");
+    let [message, advice] = support::indexed_refused("docs.v", support::NOT_BUILT);
+    let refusal = format!("refusal: {message}");
     let help = format!("help: {advice}");
     assert!(
         lines_of(&explained).ends_with(&[refusal.as_str(), help.as_str()]),
         "{explained}"
     );
-    assert!(explained.contains("unindexed_rows: 2000"), "{explained}");
+    assert!(
+        explained.contains("vectors_since_build: 2000"),
+        "{explained}"
+    );
     let column = &support::shown(&db, "SHOW VECTOR_INDEXES")[0];
     assert_eq!(support::whole(column, "unavailable_partitions"), 1);
     assert!(support::field(column, "indexed_available") == &Value::Bool(false));
-    assert!(parts[1]["availability_reason"] == support::text("behind_writes"));
+    assert_eq!(
+        parts[1]["availability_reason"],
+        support::text("not_built"),
+        "SHOW gives the reason the refusal gives"
+    );
 
     // Under AUTO each partition goes its own way and nothing is refused.
     let explained = explain(&searched(None, "AUTO"));
@@ -583,5 +590,197 @@ fn the_size_statement_holds_one_centroid_not_all_of_them() {
     assert!(
         peak < record,
         "SHOW CONTENT_SIZE reads each centre in place: its peak {peak} must stay below the {record} bytes of one record's 7 centres"
+    );
+}
+
+#[test]
+fn a_refused_indexed_search_and_show_give_the_same_reason() {
+    // Under a: an index, one of whose blocks of codes is then damaged. Under b: an index of 1,000
+    // and 400 vectors since, twice the 20% that make the next one due. Under c: 2,000 vectors,
+    // twice the declared size, and no index.
+    let clauses = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000";
+    let (folder, db) = support::built("reasons", 16, clauses, 1000);
+    let vector = |n| support::gathered(n, 16);
+    support::load_docs(&db, 1001..=2000, "b", vector);
+    support::index_all(&db);
+    support::load_docs(&db, 2001..=2400, "b", vector);
+    support::load_docs(&db, 3001..=5000, "c", vector);
+    support::close(db);
+    support::raw::damage_binary_block(&folder, 0);
+    let db = support::open(&folder);
+    assert!(matches!(db.verify(), Err(Error::StoreCorrupted { .. })));
+    let parts = support::shown(&db, "SHOW VECTOR_PARTITIONS");
+    let reasons = [
+        ("a", "damaged", "is damaged"),
+        ("b", "behind_writes", "is behind its writes"),
+        ("c", "not_built", "is not built yet"),
+    ];
+    for ((ctx, shown, told), part) in reasons.into_iter().zip(&parts) {
+        assert_eq!(
+            support::json(part, "partition_key"),
+            contextdb::serde_json::json!({ "ctx": ctx })
+        );
+        assert_fields(
+            part,
+            &[
+                ("availability_reason", support::text(shown)),
+                ("indexed_available", Value::Bool(false)),
+            ],
+            ctx,
+        );
+        let sql = searched(Some(&format!("ctx = '{ctx}'")), "INDEXED");
+        let refused = support::search(&db, &sql, &vector(60_001));
+        support::assert_indexed_refused(refused, told, ctx);
+    }
+}
+
+#[test]
+fn explain_says_exact_where_no_index_chooses_among_the_vectors() {
+    let (_, db) = support::built("explain-exact", 16, "INDEXING_THRESHOLD 1000", 0);
+    let expect = |route: &str, lists: &str, modes: &[&str]| {
+        for mode in modes {
+            let explained = db.explain(&searched(None, mode)).expect("explain");
+            assert_lines(
+                &explained,
+                &[&format!("route: {route}"), &format!("lists: {lists}")],
+            );
+        }
+    };
+    let every = ["INDEXED", "AUTO", "EXACT"];
+    support::load_docs(&db, 1..=10, "a", |n| support::gathered(n, 16));
+    // With no index a search compares every vector, whatever mode was asked for.
+    expect("exact", "none", &every);
+    // Two vectors make one group: every vector is still compared.
+    support::run(&db, "DELETE FROM docs WHERE id > 2");
+    support::run(
+        &db,
+        "ALTER TABLE docs ALTER COLUMN v SET INDEXING_THRESHOLD 1",
+    );
+    support::index_all(&db);
+    expect("exact", "1", &every);
+    // 100 vectors make ten groups, of which a search reads the nearest.
+    support::load_docs(&db, 11..=108, "a", |n| support::gathered(n, 16));
+    support::index_all(&db);
+    expect("indexed", "10", &["INDEXED", "AUTO"]);
+    expect("exact", "10", &["EXACT"]);
+}
+
+#[test]
+fn durable_index_bytes_is_the_length_of_every_record_of_an_index() {
+    // The kinds of record an index has, by the first byte of their key: where its groups begin,
+    // its centroids, the binary codes of its blocks and of those written since, and its mean.
+    const INDEX: [u8; 4] = [3, 4, 7, 8];
+    // An index of one group, then one of 45 with 300 vectors in blocks since.
+    for (rows, since, lists, kinds) in [(2, 0, 1, &[3][..]), (2000, 300, 45, &INDEX)] {
+        let name = format!("index-bytes-{lists}");
+        let clauses = format!("INDEXING_THRESHOLD {rows}");
+        let (folder, db) = support::built(&name, 16, &clauses, rows);
+        support::load_docs(&db, rows + 1..=rows + since, "a", |n| {
+            support::gathered(n, 16)
+        });
+        support::seal_all(&db);
+        let partition = support::the_partition(&db);
+        assert_fields(&partition, &[("lists", int(lists))], &name);
+        let shown = support::whole(&partition, "durable_index_bytes");
+        support::close(db);
+        let records = support::raw::vector_records(&folder);
+        let of_index = || records.iter().filter(|(key, _)| INDEX.contains(&key[0]));
+        let found: BTreeSet<u8> = of_index().map(|(key, _)| key[0]).collect();
+        assert!(
+            found.iter().eq(kinds),
+            "{name} has records of kinds {found:?}"
+        );
+        let bytes: usize = of_index().map(|(_, value)| value.len()).sum();
+        assert_eq!(
+            shown, bytes as i64,
+            "{name}: durable_index_bytes counts every byte of the index's records and no other"
+        );
+    }
+}
+
+#[test]
+fn an_index_whose_record_cannot_be_read_is_refused_as_damaged_before_and_after_verify() {
+    let wide = |n| support::gathered(n, 512);
+    // 600 vectors of 512 numbers in 24 groups, over two blocks.
+    let (folder, db) = support::built("unreadable-index", 512, "INDEXING_THRESHOLD 500", 600);
+    support::close(db);
+    let mut records = support::raw::vector_records(&folder).into_iter();
+    let (key, record) = records.find(|(key, _)| key[0] == 3).expect("an index");
+    support::raw::insert_record(&folder, &key, &record[..record.len() - 1]);
+    let db = support::open(&folder);
+    let query = wide(60_001);
+    for when in ["before verify", "after verify"] {
+        let wanted = [
+            ("availability_reason", support::text("damaged")),
+            ("indexed_available", Value::Bool(false)),
+        ];
+        assert_fields(&support::the_partition(&db), &wanted, when);
+        let refused = support::search(&db, &searched(None, "INDEXED"), &query);
+        support::assert_indexed_refused(refused, "is damaged", when);
+        let rows = |mode: &str| {
+            let result = support::answer(&db, &searched(None, mode), &query);
+            result.rows().to_vec()
+        };
+        assert_eq!(
+            rows("AUTO"),
+            rows("EXACT"),
+            "{when}: AUTO compares every vector when the index is damaged"
+        );
+        assert!(matches!(db.verify(), Err(Error::StoreCorrupted { .. })));
+    }
+}
+
+#[test]
+fn explain_says_exact_when_the_rows_are_read_directly_past_an_index() {
+    let (_, db) = support::built("explain-direct", 512, "INDEXING_THRESHOLD 500", 600);
+    // 500 rows named by key, more than a block of this index has.
+    let keys: Vec<String> = (1..=500).map(|id: i64| id.to_string()).collect();
+    let named = searched(Some(&format!("id IN ({})", keys.join(", "))), "AUTO");
+    let answer = support::answer(&db, &named, &support::gathered(60_001, 512));
+    assert_eq!(
+        answer.distance_evaluations(),
+        500,
+        "each named row is compared, and no other"
+    );
+    let explained = db.explain(&named).expect("explain");
+    assert_lines(
+        &explained,
+        &["filter_route: direct", "route: exact", "lists: 24"],
+    );
+    let explained = db.explain(&searched(None, "AUTO")).expect("explain");
+    assert_lines(&explained, &["route: indexed", "lists: 24"]);
+}
+
+#[test]
+fn explain_says_exact_for_a_row_named_by_a_key_that_is_the_partition_key_too() {
+    let db = support::open(&support::folder("explain-key-is-partition"));
+    support::run(
+        &db,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY,
+         v VECTOR(16) PARTITION_KEY (id) INDEXING_THRESHOLD 1 COMPACTION NONE)",
+    );
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    // One row, written four times, so its partition's blocks have four slots.
+    let row = |n| params! { "v" => support::gathered(n, 16) };
+    db.execute("INSERT INTO docs VALUES (1, $v)", &row(1))
+        .unwrap();
+    for n in 2..=4 {
+        db.execute("UPDATE docs SET v = $v WHERE id = 1", &row(n))
+            .unwrap();
+    }
+    support::index_all(&db);
+    let partition = support::the_partition(&db);
+    assert_eq!(
+        support::whole(&partition, "lists"),
+        2,
+        "the index has groups"
+    );
+    let named = support::by_mode(Some("id = 1"), "AUTO", 1);
+    assert_lines(&db.explain(&named).expect("explain"), &["route: exact"]);
+    let result = support::answer(&db, &named, &support::gathered(4, 16));
+    assert_eq!(
+        result.distance_evaluations(),
+        1,
+        "the named row is compared, and no group"
     );
 }

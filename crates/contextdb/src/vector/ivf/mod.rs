@@ -1,59 +1,77 @@
-//! The IVF of a partition: its slots sorted by the centroid each is nearest, packed into full
+//! The IVF of a partition: its slots sorted by the centroid each is nearest, written into full
 //! blocks, with the centroids, the place where each group's slots begin, and a binary code of every
 //! slot taken from its group's centroid.
 //!
 //! An IVF is written once, by the build that made it, and never changed: the partition's
 //! record names the IVF in force, and one commit replaces that name. The IVF owns
-//! its packed members' mean, which supplies the reference for the partition's tail codes.
+//! its grouped members' mean, which supplies the reference for the partition's ungrouped codes.
+
+mod assign;
+pub(super) mod build;
+pub(super) mod grouped_blocks;
+mod measure_search;
+mod train;
 
 use std::cmp::Ordering;
 
-use super::block::BLOCK_BYTES;
-use super::directory::{Grouped, kept};
-use super::slot::summed;
+use super::calculation::block::BLOCK_BYTES;
+use super::calculation::quantized_vector::summed;
+use super::partition::{Grouped, Partition, kept};
 use crate::memory::Lease;
 use crate::store::{ChangeSet, Read, VectorId, VectorRecord};
-use crate::types::{Damage, Result};
+use crate::types::{Damage, Error, Result};
+
+/// How the IVF of a partition, or its build under way, stands. Whatever has to know asks [`Ivf::of`] and
+/// `Build::of`: SHOW, PURGE, DELETE, a search, and the maintenance that mends it.
+pub(in crate::vector) enum Condition<T> {
+    /// The partition names none, and there is no record of one.
+    None,
+    Sound(T),
+    /// The partition names one whose record is missing, cannot be read or is of another, or one
+    /// that damage was met in.
+    Damaged,
+}
 
 /// A slot of an IVF: the block it is in and its place in that block, both from zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub(super) struct Place {
+pub(in crate::vector) struct Place {
     pub block: u32,
     pub slot: u32,
 }
 
 impl Place {
-    pub(super) fn blocks(self) -> u32 {
+    pub(in crate::vector) fn blocks(self) -> u32 {
         self.block + u32::from(self.slot > 0)
     }
 
-    pub(super) fn fits(&self) -> bool {
-        u64::from(self.slot) <= super::block::MAX_SLOTS && (self.slot == 0 || self.block < u32::MAX)
+    pub(in crate::vector) fn fits(&self) -> bool {
+        u64::from(self.slot) <= super::calculation::block::MAX_SLOTS
+            && (self.slot == 0 || self.block < u32::MAX)
     }
 }
 
 /// How many likeness levels the build measures a reach for: 0.20 to 0.95 by 0.05.
-pub(super) const LEVELS: usize = 16;
+pub(in crate::vector) const LEVELS: usize = 16;
 
 /// Likeness level `at`, from 2,000 ten-thousandths by 500: the build and the walk compare
 /// against this one number.
-pub(super) fn level(at: usize) -> f64 {
+pub(in crate::vector) fn level(at: usize) -> f64 {
     (2000 + 500 * at) as f64 / 10_000.0
 }
 
 /// How many levels lower than its cutoff's a walk reads the reach at, where the cutoff's level
 /// is `MARGIN_FROM` (0.75) or above: the build's questions are not every question.
-pub(super) const MARGIN: usize = 1;
-pub(super) const MARGIN_FROM: usize = 11;
+pub(in crate::vector) const MARGIN: usize = 1;
+pub(in crate::vector) const MARGIN_FROM: usize = 11;
 
 /// Whether a reach is one a build can measure: no level above a lower one, none past `groups`.
-pub(super) fn reach_holds(reach: &[u32; LEVELS], groups: u32) -> bool {
+pub(in crate::vector) fn reach_holds(reach: &[u32; LEVELS], groups: u32) -> bool {
     reach.is_sorted_by(|lower, higher| lower >= higher) && reach[0] <= groups
 }
 
 /// What a search of the nearest groups reads of an IVF.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Ivf {
+pub(in crate::vector) struct Ivf {
     /// How far a search scans, in ten-thousandths of a product, from 0 to 20,000: every group
     /// whose centroid's product with the vector of the search is within this of the best
     /// centroid's. The most any of the questions the build asked needed for its ten nearest.
@@ -76,7 +94,7 @@ pub(super) struct Ivf {
 }
 
 impl Ivf {
-    pub(super) fn nonempty(&self, group: u32) -> bool {
+    pub(in crate::vector) fn nonempty(&self, group: u32) -> bool {
         let group = group as usize;
         self.starts[group] != self.starts[group + 1]
     }
@@ -84,7 +102,7 @@ impl Ivf {
     /// How many groups a walk whose cutoff is `c` takes by the build's evidence: the reach of
     /// the greatest level at or below `c`, lowered by the margin; `None` where no question
     /// reached that level, or `c` is below every level.
-    pub(super) fn reach_at(&self, c: f64) -> Option<usize> {
+    pub(in crate::vector) fn reach_at(&self, c: f64) -> Option<usize> {
         let at = (0..LEVELS).rev().find(|at| level(*at) <= c)?;
         let groups = self.reach[if at >= MARGIN_FROM { at - MARGIN } else { at }];
         (groups > 0).then_some(groups as usize)
@@ -92,7 +110,7 @@ impl Ivf {
 
     /// The record of the IVF: `gap`, `width` and `probes` as four bytes each, then every place
     /// as two numbers of four bytes, then `reach`, all low byte first.
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub(in crate::vector) fn encode(&self) -> Vec<u8> {
         let head = [self.gap, u32::from(self.width), self.probes];
         let places = self.starts.iter();
         let places = places.flat_map(|place| [place.block, place.slot]);
@@ -106,7 +124,7 @@ impl Ivf {
     /// `width` of 1 or above 16, with a first place other than the first slot, with a place
     /// before the one ahead of it or a last place whose block count differs from `grouped.blocks`,
     /// or with a reach past `grouped.groups` or above the reach of a lower level, is damage.
-    pub(super) fn read(
+    pub(in crate::vector) fn read(
         read: &dyn Read,
         vector: VectorId,
         grouped: Grouped,
@@ -151,6 +169,23 @@ impl Ivf {
         let damage = Damage::Ivf;
         found.flatten().ok_or_else(|| read.damaged(damage))
     }
+
+    /// The IVF in force of a partition of `vector`.
+    pub(in crate::vector) fn of(
+        read: &dyn Read,
+        vector: VectorId,
+        partition: &Partition,
+        held: &mut Lease,
+    ) -> Result<Condition<Ivf>> {
+        let Some(grouped) = partition.ivf else {
+            return Ok(Condition::None);
+        };
+        match Ivf::read(read, vector, grouped, held) {
+            Err(Error::StoreCorrupted { .. }) => Ok(Condition::Damaged),
+            Ok(_) if read.committed().marked(vector, grouped.number) => Ok(Condition::Damaged),
+            ivf => ivf.map(Condition::Sound),
+        }
+    }
 }
 
 /// The numbers of four bytes, low byte first, that these bytes hold.
@@ -160,13 +195,13 @@ fn numbers(bytes: &[u8]) -> impl Iterator<Item = f32> {
 }
 
 /// How many centroids of this dimension one record holds: as many as fit the bytes of a block.
-pub(super) fn centroids_per_record(dimension: usize) -> usize {
+pub(in crate::vector) fn centroids_per_record(dimension: usize) -> usize {
     (BLOCK_BYTES / (4 * dimension)).max(1)
 }
 
 /// Stages the centroids of an IVF, `centroids_per_record` to a record, in the order of the
 /// groups. Each centroid is `dimension` numbers of four bytes, low byte first, of length one.
-pub(super) fn put_centroids(
+pub(in crate::vector) fn put_centroids(
     changes: &mut ChangeSet,
     vector: VectorId,
     number: u32,
@@ -180,7 +215,7 @@ pub(super) fn put_centroids(
     Ok(())
 }
 
-pub(super) fn put_centroids_at(
+pub(in crate::vector) fn put_centroids_at(
     changes: &mut ChangeSet,
     (vector, number, place): (VectorId, u32, u32),
     centroids: &[f32],
@@ -235,7 +270,7 @@ fn each_centroid(
 /// The centroids of an IVF, one after another, read into memory that `held` is grown by
 /// first: four bytes a number. Records that do not hold `groups` centroids of this dimension, or
 /// a number that is not finite, are damage.
-pub(super) fn centroids(
+pub(in crate::vector) fn centroids(
     read: &dyn Read,
     vector: VectorId,
     number: u32,
@@ -246,7 +281,7 @@ pub(super) fn centroids(
     centroid_range(read, (vector, number, groups, dimension), 0..groups, held)
 }
 
-pub(super) fn centroid_range(
+pub(in crate::vector) fn centroid_range(
     read: &dyn Read,
     ivf: (VectorId, u32, u32, usize),
     range: std::ops::Range<u32>,
@@ -267,7 +302,10 @@ pub(super) fn centroid_range(
 }
 
 /// Checks the centroids of an IVF record by record, keeping none: the same damage as `centroids`.
-pub(super) fn check_centroids(read: &dyn Read, ivf: (VectorId, u32, u32, usize)) -> Result<()> {
+pub(in crate::vector) fn check_centroids(
+    read: &dyn Read,
+    ivf: (VectorId, u32, u32, usize),
+) -> Result<()> {
     each_centroid(read, ivf, 0..ivf.2, &mut |centroid| {
         let finite = numbers(centroid).all(f32::is_finite);
         let damage = Damage::CentroidNotFinite;
@@ -280,7 +318,7 @@ pub(super) fn check_centroids(read: &dyn Read, ivf: (VectorId, u32, u32, usize))
 /// in place; `held` is grown by eight bytes a group for the list. An IVF of one group has
 /// no centroid: its group is answered with a product of zero and nothing is read. A product
 /// that is not finite is damage.
-pub(super) fn nearest(
+pub(in crate::vector) fn nearest(
     read: &dyn Read,
     vector: VectorId,
     grouped: Grouped,
@@ -314,12 +352,21 @@ pub(super) fn nearest(
     Ok(found)
 }
 
-/// The running total of an IVF's packed members: how many, and the sum of their vectors.
-pub(super) type Total = (u64, Vec<f64>);
+/// The bytes that the records of an IVF take beside its blocks and their binary codes: its places
+/// and reach, and of more than one group its centroids and the total of its grouped members.
+pub(in crate::vector) fn record_bytes(groups: u32, dimension: usize) -> u64 {
+    let (groups, dimension) = (u64::from(groups), dimension as u64);
+    let places = 12 + 8 * (groups + 1) + 4 * LEVELS as u64;
+    let centroids = 4 * dimension * groups + 8 + 8 * dimension;
+    places + if groups > 1 { centroids } else { 0 }
+}
 
-/// Stages the total of an IVF's packed members: the count, then `dimension` numbers of eight
+/// The running total of an IVF's grouped members: how many, and the sum of their vectors.
+pub(in crate::vector) type Total = (u64, Vec<f64>);
+
+/// Stages the total of an IVF's grouped members: the count, then `dimension` numbers of eight
 /// bytes, low byte first. An erasure takes its slots away from it, never summing the rest.
-pub(super) fn put_mean(
+pub(in crate::vector) fn put_mean(
     changes: &mut ChangeSet,
     vector: VectorId,
     ivf: u32,
@@ -330,10 +377,10 @@ pub(super) fn put_mean(
     changes.put_vector(VectorRecord::Mean(vector, ivf), value.collect())
 }
 
-/// The total of an IVF's packed members, read into memory that `held` is grown by first. A
+/// The total of an IVF's grouped members, read into memory that `held` is grown by first. A
 /// record that is missing for a partition whose entry says it has one, of another length, or
 /// with a number that is not finite, is damage.
-pub(super) fn total(
+pub(in crate::vector) fn total(
     read: &dyn Read,
     vector: VectorId,
     ivf: u32,
@@ -354,8 +401,8 @@ pub(super) fn total(
     found.ok_or_else(|| read.damaged(Damage::PartitionMean))
 }
 
-/// The mean of an IVF's packed members, held as four bytes a number.
-pub(super) fn mean(
+/// The mean of an IVF's grouped members, held as four bytes a number.
+pub(in crate::vector) fn mean(
     read: &dyn Read,
     vector: VectorId,
     ivf: u32,
@@ -364,5 +411,5 @@ pub(super) fn mean(
 ) -> Result<Vec<f32>> {
     let (count, sum) = total(read, vector, ivf, dimension, held)?;
     held.shrink(4 * dimension as u64);
-    Ok(super::train::mean(&sum, count))
+    Ok(super::calculation::centroids::mean(&sum, count))
 }

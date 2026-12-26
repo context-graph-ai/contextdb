@@ -1,25 +1,39 @@
-//! The one search: score the rows that are in no block exactly, screen the slots of the
-//! selected partitions (every slot of a partition searched whole; of one searched by its
-//! nearest groups, the slots its binary codes keep), ask for the true distance of the rows whose
-//! range can reach the answer, and prove the answer before returning it.
+//! The one search, over the partitions that `query/vector_search.rs` selects.
+//!
+//! That file calls twice. [`plan`] says how each partition is searched, from small records alone.
+//! [`search`] does that and nothing else, and asks back, row by row, through `distance_of`:
+//! `query` reads the row, decides whether it may be in the answer, keeps it, and gives its
+//! distance.
+//!
+//! The rows of the transaction that no commit has yet come first, each by its distance. Then
+//! [`Found::search_partition`], once for each partition: the vectors that wait in it, then either
+//! every slot (`Exact`, and `Indexed` where there is no more than one group), or the ungrouped
+//! blocks and the groups nearest first, by their codes, until the groups left out are past what
+//! the build measured, or past PROBES.
+//! Endings, one of these: every partition was walked; the caller's work is spent; a record is
+//! damaged, and under AUTO `query` runs the search again as EXACT.
+//!
+//! At the end of the file, what a build measures with the same code: [`gap_needed`] and
+//! [`kept_by_width`].
 
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap};
 use std::ops::Range;
 
-use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
-use super::block::{BLOCK_BYTES, BlockReader};
-use super::build::usable;
-use super::directory::{self, Grouped, Partition};
-use super::ivf::{self, Ivf, LEVELS, Place, level};
-use super::pack;
-use super::slot::{Screen, slot_len, summed};
-use super::train;
+use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
+use super::calculation::block::{BLOCK_BYTES, BlockReader};
+use super::calculation::centroids;
+use super::calculation::quantized_vector::{Screen, quantized_len, summed, valid_quantized};
+use super::ivf::build::availability_reason;
+use super::ivf::grouped_blocks;
+use super::ivf::{self, Condition, Ivf, LEVELS, Place, level};
+use super::partition::{self, Grouped, Partition};
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, set_ivf_being_read};
-use crate::types::{Damage, Error, Result, VectorSearchMode};
+use crate::types::{Damage, Result, VectorSearchMode};
+use crate::user_texts::AvailabilityReason;
 
 /// What a search is asked for.
 pub(crate) struct Nearest<'a> {
@@ -52,29 +66,13 @@ pub(crate) struct Nearest<'a> {
     pub filtered: bool,
 }
 
-/// One row of an answer.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Hit {
-    pub key: Key,
-    /// The row's distance, as `distance_of` gave it.
-    pub distance: f64,
-}
-
-/// What a search gives.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Outcome {
-    /// The rows, nearest first.
-    pub hits: Vec<Hit>,
-    pub stopped: bool,
-}
-
 /// How one partition of a search is searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
     /// Every slot of it.
     Exact,
-    /// The binary codes of its nearest groups and of its tail, and the slots of those whose
-    /// estimate can still reach the answer.
+    /// The binary codes of its nearest groups and of its ungrouped blocks, and the slots of those
+    /// whose estimate can still reach the answer.
     Indexed,
 }
 
@@ -86,16 +84,16 @@ pub(crate) struct Planned {
     /// Rows with a vector in it, and those of them that are pending.
     pub live: u64,
     pub pending: u64,
-    /// Slots in its tail blocks, outside its IVF.
-    pub tail: u64,
+    /// Slots in its ungrouped blocks, outside its IVF.
+    pub ungrouped: u64,
     /// The groups of its IVF and the most of them a search scanned for its build's own
     /// questions; zero and zero when it has none.
     pub groups: u32,
     pub probes: u32,
     pub route: Route,
-    /// Whether INDEXED may be given this partition. A search under INDEXED with a partition
-    /// that is not usable is refused whole.
-    pub usable: bool,
+    /// Why INDEXED may not be given this partition, `None` when it may. A search under INDEXED
+    /// with such a partition is refused whole.
+    pub availability_reason: Option<AvailabilityReason>,
     partition: Partition,
     /// The record of its IVF, read when its nearest groups are searched and it has more
     /// than one group.
@@ -108,7 +106,7 @@ impl Planned {
     fn codes(&self) -> u64 {
         let grouped = self.partition.ivf.map_or(0, |grouped| grouped.slots);
         match &self.ivf {
-            Some(ivf) if ivf.width != 0 => self.partition.slots + grouped,
+            Some(ivf) if ivf.width != 0 => self.partition.ungrouped_slots + grouped,
             _ => 0,
         }
     }
@@ -120,42 +118,45 @@ impl Planned {
 /// IVF or an IVF of one group is every slot, through the slot screen alone. AUTO
 /// searches every slot of every one while the rows with a vector in all of them together are
 /// fewer than the column's `INDEXING_THRESHOLD`, and from there on the nearest groups of each
-/// partition that has an IVF and is usable, and every slot of the others. A filter on
+/// partition that has an IVF and is available, and every slot of the others. A filter on
 /// rows changes no route: it is asked of each row as the search visits it.
 ///
 /// Only partition, pending and IVF records are read; EXACT reads no IVF record and
 /// answers no `probes`. What the list takes is taken from `lease` first and stays taken
-/// until the caller lets it go: [`directory::HELD`], its key tuple and the bytes of a `Planned`
+/// until the caller lets it go: [`partition::HELD`], its key tuple and the bytes of a `Planned`
 /// for each.
 pub(crate) fn plan(
     nearest: &Nearest<'_>,
     read: &dyn Read,
     lease: &mut Lease,
 ) -> Result<Vec<Planned>> {
-    let mut partitions = directory::selected(read, nearest.column, nearest.scope, lease)?;
+    let mut partitions = partition::selected(read, nearest.column, nearest.scope, lease)?;
     partitions.retain(|(tuple, _)| nearest.matching.is_none_or(|can| can(tuple)));
     lease.grow((partitions.len() * size_of::<Planned>()) as u64)?;
     let live = partitions
         .iter()
-        .try_fold(0, |sum, (_, p)| super::unindexed::plus(read, sum, p.live))?;
+        .try_fold(0, |sum, (_, p)| super::write::plus(read, sum, p.live))?;
     let mode = match nearest.mode {
-        VectorSearchMode::Auto if live < nearest.column.index_at() => VectorSearchMode::Exact,
+        VectorSearchMode::Auto if live < nearest.column.effective_indexing_threshold() => {
+            VectorSearchMode::Exact
+        }
         mode => mode,
     };
     let mut targets = Vec::with_capacity(partitions.len());
-    // The places of an IVF's record, eight bytes a group and one more, are taken first.
-    let mut record_of = |grouped: Grouped| Ivf::read(read, nearest.vector, grouped, lease);
     for (tuple, partition) in partitions {
-        let pending = u64::from(partition.unindexed);
-        let usable = usable(read, &partition, pending, nearest.column);
-        let grouped = partition.ivf.filter(|grouped| grouped.groups > 1);
-        // AUTO searches a partition whose IVF record is damaged exactly.
-        let ivf = match (mode, grouped) {
-            (VectorSearchMode::Indexed, Some(grouped)) => Some(record_of(grouped)?),
-            (VectorSearchMode::Auto, Some(grouped)) if usable => match record_of(grouped) {
-                Err(Error::StoreCorrupted { .. }) => None,
-                found => Some(found?),
-            },
+        let pending = u64::from(partition.pending);
+        let found = match mode {
+            VectorSearchMode::Exact => Condition::None,
+            _ => Ivf::of(read, nearest.vector, &partition, lease)?,
+        };
+        let damaged = matches!(found, Condition::Damaged);
+        let availability_reason = availability_reason(&partition, damaged, pending, nearest.column);
+        // AUTO searches a partition that is not available exactly.
+        let searched = mode == VectorSearchMode::Indexed || availability_reason.is_none();
+        let ivf = match found {
+            Condition::Sound(ivf) if searched && partition.ivf.is_some_and(|g| g.groups > 1) => {
+                Some(ivf)
+            }
             _ => None,
         };
         let indexed = mode == VectorSearchMode::Indexed || ivf.is_some();
@@ -168,13 +169,13 @@ pub(crate) fn plan(
             tuple,
             live: partition.live,
             pending,
-            tail: partition.slots,
+            ungrouped: partition.ungrouped_slots,
             groups: partition.ivf.map_or(0, |grouped| grouped.groups),
             probes: ivf
                 .as_ref()
                 .map_or(0, |ivf| nearest.column.probes.unwrap_or(ivf.probes)),
             route,
-            usable,
+            availability_reason,
             partition,
             ivf,
         });
@@ -206,7 +207,7 @@ fn codes(
         if record != VectorRecord::Binary(asked.vector, number, at) {
             return Err(asked.read.damaged(Damage::BlockCodes));
         }
-        let (codes, count) = pack::codes(asked.read, bytes, asked.dimension)?;
+        let (codes, count) = grouped_blocks::codes(asked.read, bytes, asked.dimension)?;
         more = each(at, &codes, count)?;
         at += 1;
         Ok(more)
@@ -261,7 +262,7 @@ impl Wide {
     /// Takes the planes of the vector, 32 bytes for every 64 numbers begun, and eight bytes
     /// for each slot the largest block can have, before either is made.
     fn new(query: &[f32], lease: &mut Lease) -> Result<Wide> {
-        let slots = (BLOCK_BYTES / slot_len(query.len())).max(1);
+        let slots = (BLOCK_BYTES / quantized_len(query.len())).max(1);
         lease.grow((32 * query.len().div_ceil(64) + 8 * slots) as u64)?;
         Ok(Wide {
             estimate: Estimate::new(query),
@@ -303,183 +304,6 @@ impl Wide {
     }
 }
 
-/// How far from its nearest group an IVF has to be scanned for the ten slots nearest
-/// `query`, and where those slots are. Nearest is by the product of the vector a slot keeps,
-/// its codes times its scale, with `query` at length one, and equal products go by place: no
-/// row is read. Every group is scanned. The gap is the best centroid's product with `query`
-/// less the least such product among the groups those slots are in, in ten-thousandths,
-/// rounded up and held to 20,000; zero for an IVF of no slot, which has no place to give.
-/// In the same pass one histogram counts the slots by their group and the highest level their
-/// high end reaches. Then, nearest group first, each level of `reach` is raised to the rank,
-/// from one, that holds 999 in 1,000 of the slots at least that alike, and to the rank of each
-/// such slot of the ten; and no level is left below a higher one.
-pub(super) fn gap_needed(
-    read: &dyn Read,
-    vector: VectorId,
-    grouped: Grouped,
-    ivf: &Ivf,
-    query: &[f32],
-    lease: &mut Lease,
-    reach: &mut [u32; LEVELS],
-) -> Result<(u32, Vec<Place>)> {
-    let before = lease.bytes();
-    lease.grow((4 * query.len() + 8 * (LEVELS + 1) * grouped.groups as usize) as u64)?;
-    let screen = Screen::new(query);
-    // Each group's row counts its slots by the highest level they reach, none at the row's start.
-    let mut counts = vec![0_u64; (LEVELS + 1) * grouped.groups as usize];
-    let mut ten: Vec<(f32, Place, usize, usize)> = Vec::with_capacity(11);
-    let (mut all, mut seen) = ([0_u64; LEVELS], [0_u64; LEVELS]);
-    for block in 0..grouped.blocks {
-        let record = VectorRecord::Block(vector, grouped.number, block);
-        pack::with_block(read, record, query.len(), &mut |slots| {
-            let last = Place {
-                block,
-                slot: slots.len() as u32 - 1,
-            };
-            if ivf.starts.last().is_none_or(|end| last >= *end) {
-                return Err(read.damaged(Damage::Block));
-            }
-            for slot in 0..slots.len() {
-                let (_, high, near) = screen.range(slots.slot(slot));
-                let slot = slot as u32;
-                let place = Place { block, slot };
-                let group = ivf.starts.partition_point(|start| *start <= place) - 1;
-                let high = f64::from(high);
-                let levels = (0..LEVELS).take_while(|at| level(*at) <= high).count();
-                counts[(LEVELS + 1) * group + levels] += 1;
-                all[..levels].iter_mut().for_each(|count| *count += 1);
-                if ten.len() < 10 || near > ten[9].0 {
-                    ten.push((near, place, group, levels));
-                    // The sort keeps slots of one product in the order of their places.
-                    ten.sort_by(|one, other| other.0.total_cmp(&one.0));
-                    ten.truncate(10);
-                }
-            }
-            Ok(())
-        })?;
-    }
-    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), lease, None)?;
-    ranked.retain(|(group, _)| ivf.nonempty(*group));
-    for (rank, (group, _)) in (1..).zip(&ranked) {
-        let (row, mut above) = (&counts[(LEVELS + 1) * *group as usize..], 0);
-        for at in (0..LEVELS).rev() {
-            above += row[at + 1];
-            let of_ten = ten.iter().any(|one| one.2 == *group as usize && at < one.3);
-            if 1000 * seen[at] < 999 * all[at] || of_ten {
-                reach[at] = reach[at].max(rank);
-            }
-            seen[at] += above;
-        }
-    }
-    for at in (1..LEVELS).rev() {
-        reach[at - 1] = reach[at - 1].max(reach[at]);
-    }
-    let nearest = ranked[0].1;
-    let of = |place: &Place| {
-        let group = ivf.starts.partition_point(|start| start <= place) - 1;
-        let found = ranked.iter().find(|(number, _)| *number as usize == group);
-        found.map_or(nearest, |(_, product)| *product)
-    };
-    let least = ten.iter().map(|(_, place, ..)| of(place));
-    let least = least.fold(nearest, f32::min);
-    lease.shrink(lease.bytes() - before);
-    let places = ten.into_iter().map(|(_, place, ..)| place);
-    Ok((apart(nearest, least).ceil() as u32, places.collect()))
-}
-
-/// For each width from 2 to 16 quarters, how many of `wanted` (slots of the IVF's blocks,
-/// the places [`gap_needed`] gave) a search keeps by its binary codes, wherever the slot is kept:
-/// the binary codes of the groups inside `IVF.gap` are estimated, and a slot is kept at a
-/// width when the range of its binary code at that width reaches the tenth best low end of those
-/// ranges at that width, and so does the range of the binary code a tail block would keep of it,
-/// which is made here from the slot's vector and `mean`, the partition's. A search estimates
-/// a tail's binary codes after the groups', against that same low end. With the counts, how many
-/// groups were inside the gap: one at least, the nearest.
-pub(super) fn kept_by_width(
-    read: &dyn Read,
-    vector: VectorId,
-    grouped: Grouped,
-    ivf: &Ivf,
-    (query, mean): (&[f32], &[f32]),
-    wanted: &[Place],
-    lease: &mut Lease,
-) -> Result<([u32; 15], u32)> {
-    let before = lease.bytes();
-    let dimension = query.len();
-    let found = wanted.len() * size_of::<(Place, f32, f32)>();
-    lease.grow((4 * dimension + found + 4 + code_len(dimension)) as u64)?;
-    let screen = Screen::new(query);
-    let asked = Asked {
-        count: None,
-        read,
-        vector,
-        dimension: query.len(),
-        screen: &screen,
-    };
-    let mut wide = Wide::new(query, lease)?;
-    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), lease, None)?;
-    ranked.retain(|(group, _)| ivf.nonempty(*group));
-    let inside = within(&ranked, f64::from(ivf.gap));
-    ranked.truncate(inside);
-    ranked.sort_unstable_by_key(|(group, _)| *group);
-    // Each binary code is estimated once, at the widest: its middle and a quarter of its factor
-    // give its range at every width. The ten best low ends at each width, the least first.
-    let mut lows = [[f32::NEG_INFINITY; 10]; 15];
-    let halves =
-        |(low, high): (f32, f32)| ((low + high) / 2.0, (high - low) / f32::from(2 * WIDEST));
-    let mut found: Vec<(Place, f32, f32)> = Vec::with_capacity(wanted.len());
-    let each = &mut |place, low: f32, high: f32| {
-        let (middle, quarter) = halves((low, high));
-        if wanted.contains(&place) {
-            found.push((place, middle, quarter));
-        }
-        for (width, lows) in (2..=WIDEST).zip(&mut lows) {
-            let low = middle - f32::from(width) * quarter;
-            if low > lows[0] {
-                lows[0] = low;
-                lows.sort_unstable_by(f32::total_cmp);
-            }
-        }
-        Ok(())
-    };
-    for (group, base) in &ranked {
-        let places = ivf.starts[*group as usize]..ivf.starts[*group as usize + 1];
-        wide.span(&asked, grouped.number, places, (*base, WIDEST), each, None)?;
-    }
-    // The slots found, block by block: each one's binary code from the mean, and whether both of
-    // its binary codes reach the low end at each width.
-    let base = summed(mean, screen.unit(), |number| number);
-    let mut code = vec![0; 4 + code_len(dimension)];
-    let mut kept = [0; 15];
-    for places in found.chunk_by(|one, next| one.0.block == next.0.block) {
-        let record = VectorRecord::Block(vector, grouped.number, places[0].0.block);
-        pack::with_block(read, record, dimension, &mut |block| {
-            if places.iter().any(|slot| slot.0.slot >= block.len() as u32) {
-                return Err(read.damaged(Damage::BlockSlots));
-            }
-            for (place, middle, quarter) in places {
-                let slot = block.slot(place.slot as usize);
-                let own = train::product(screen.unit(), slot);
-                write_code(slot, mean, &mut code[4..]);
-                wide.ranges.clear();
-                let one = Codes::new(&code, dimension);
-                wide.estimate
-                    .ranges(&one, 0..1, base, WIDEST, &mut wide.ranges);
-                let from_mean = halves(wide.ranges[0]);
-                for (width, (kept, lows)) in (2..=WIDEST).zip(kept.iter_mut().zip(&lows)) {
-                    let reaches = |(middle, quarter): (f32, f32)| {
-                        middle + f32::from(width) * quarter >= lows[0].max(own)
-                    };
-                    *kept += u32::from(reaches((*middle, *quarter)) && reaches(from_mean));
-                }
-            }
-            Ok(())
-        })?;
-    }
-    lease.shrink(lease.bytes() - before);
-    Ok((kept, inside as u32))
-}
-
 /// Bytes reserved for a row of the answer besides its key.
 const PAIR: u64 = 96;
 const _: () = assert!(size_of::<(Order, Key)>() <= 32);
@@ -512,14 +336,13 @@ const HELD: usize = 1_024;
 ///
 /// Over partitions searched whole the answer is exactly the `k` least of `(distance, key)` over
 /// the rows `distance_of` gives a distance for. A partition searched by its nearest groups is
-/// walked outward from its centroids, ranked once: its pending slots, its tail and its nearest
-/// group first, then one group at a time, each group's kept slots asked for before the next is
-/// taken. The walk takes the groups inside the IVF's gap, or the declared `PROBES`, and goes on
-/// past them only while the answer is short of `k` rows and its bound cut nothing; it ends at
-/// the last group. Blocks and binary codes are read in place from the page cache; everything
-/// that grows is taken from `lease` first. When the answer is returned, `lease`
-/// holds 32 bytes and the key's for each of its rows and nothing else of the search but what
-/// [`plan`] took. `targets` are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`,
+/// walked outward from its centroids, ranked once: its pending slots, its ungrouped blocks and its
+/// nearest group first, then one group at a time, each group's kept slots asked for before the
+/// next is taken. The walk takes the groups inside the IVF's gap, or the declared `PROBES`, and
+/// goes on past them only while the answer is short of `k` rows and its bound cut nothing; it ends
+/// at the last group. Blocks and binary codes are read in place from the page cache; everything
+/// that grows is taken from `lease` first and given back at the end: `lease` then holds what it
+/// held before. `targets` are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`,
 /// the search ends before its next distance.
 ///
 /// The caller may retry index damage as EXACT with its candidate set restored.
@@ -530,7 +353,7 @@ pub(crate) fn search(
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     stop: &Cell<bool>,
-) -> Result<Outcome> {
+) -> Result<()> {
     answer(nearest, read, lease, targets, distance_of, stop)
         .inspect_err(|_| set_ivf_being_read(None))
 }
@@ -543,12 +366,9 @@ fn answer(
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     stop: &Cell<bool>,
-) -> Result<Outcome> {
+) -> Result<()> {
     if nearest.k == 0 {
-        return Ok(Outcome {
-            hits: Vec::new(),
-            stopped: false,
-        });
+        return Ok(());
     }
     let before = lease.bytes();
     // The vector at length one that the screen keeps: four bytes a number.
@@ -588,21 +408,112 @@ fn answer(
         if stop.get() {
             break;
         }
-        found.walk(&asked, target, &mut wide, &mut held)?;
+        found.search_partition(&asked, target, &mut wide, &mut held)?;
     }
     set_ivf_being_read(None);
-    drop(held);
+    drop((held, found));
+    lease.shrink(lease.bytes() - before);
+    Ok(())
+}
 
-    let pairs = found.answer.iter();
-    let pairs = pairs.map(|(_, key)| PAIR + key.as_bytes().len() as u64);
-    let held = before + pairs.sum::<u64>();
-    found.lease.shrink(found.lease.bytes() - held);
-    let hits = found.answer.into_iter();
-    let hits = hits.map(|(Order(distance), key)| Hit { key, distance });
-    Ok(Outcome {
-        hits: hits.collect(),
-        stopped: stop.get(),
-    })
+impl Found<'_> {
+    /// Walks one partition: its pending slots, then every slot of a partition searched whole,
+    /// or, outward from its nearest centroid, its ungrouped blocks and its groups.
+    fn search_partition(
+        &mut self,
+        asked: &Asked<'_>,
+        target: &Planned,
+        wide: &mut Option<Wide>,
+        held: &mut Vec<(f32, Place)>,
+    ) -> Result<()> {
+        let p = &target.partition;
+        set_ivf_being_read(p.ivf.map(|grouped| (asked.vector, grouped.number)));
+        self.every = (self.ranked && target.route == Route::Exact)
+            || (p.ivf.is_none() && target.live <= self.k as u64);
+        let (first, run) = (Key::from_values(&[], &[])?, (asked.vector, p.number));
+        let from = VectorRecord::Pending(run.0, run.1, &first);
+        asked
+            .read
+            .vectors(from, &mut |record, quantized| match record {
+                VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
+                    if !valid_quantized(quantized, asked.dimension) {
+                        return Err(asked.read.damaged(Damage::PendingSlot));
+                    }
+                    self.screen_slot(asked, quantized, key).map(|()| true)
+                }
+                _ => Ok(false),
+            })?;
+        // Every slot of the partition, by its one-byte copy.
+        let ungrouped = first_of(p.ungrouped_start)..first_of(p.ungrouped_end);
+        let (Some(ivf), Some(grouped)) = (&target.ivf, p.ivf) else {
+            if let Some(grouped) = p.ivf {
+                self.screen_slots(
+                    asked,
+                    grouped.number,
+                    Place::default()..first_of(grouped.blocks),
+                )?;
+            }
+            self.screen_slots(asked, p.number, ungrouped)?;
+            return self.ask_kept();
+        };
+        // Or the ungrouped blocks and the groups, nearest first, by their binary codes.
+        if self.stop.get() {
+            return Ok(());
+        }
+        let (unit, n) = (asked.screen.unit(), asked.dimension);
+        let mut ranked = ivf::nearest(
+            asked.read,
+            asked.vector,
+            grouped,
+            unit,
+            self.lease,
+            asked.count,
+        )?;
+        ranked.retain(|(group, _)| ivf.nonempty(*group));
+        let width = if wide.is_some() { ivf.width } else { 0 };
+        let mean = if width == 0 {
+            0.0
+        } else {
+            let mean = ivf::mean(asked.read, asked.vector, grouped.number, n, self.lease)?;
+            asked.count.map(|c| c(1)).transpose()?;
+            self.lease.shrink(4 * n as u64);
+            summed(&mean, unit, |number| number)
+        };
+        // The ungrouped blocks' binary codes are held against the mean, as the build measured them.
+        self.screen_by_code(asked, (p, p.number), ungrouped, (mean, width), (wide, held))?;
+        let cover = self
+            .declared
+            .map_or_else(|| within(&ranked, f64::from(ivf.gap)), |n| n as usize);
+        let nearest = ranked.first().map_or(0.0, |(_, product)| *product);
+        for (at, (group, base)) in ranked.iter().enumerate() {
+            // The proof: the answer is full, or short with a bound that cut, and no group left
+            // out lies within the gap widened by the fall; a declared PROBES is not widened.
+            let last = self.last().or(Some(self.bound).filter(|_| self.cut));
+            let past = |last| apart(nearest, *base) - f64::from(ivf.gap) > self.fall(last) * 1e4;
+            let proven = last.is_some_and(|last| self.declared.is_some() || past(last));
+            // Or, short of the cover, by the build's reach at the cutoff's level; never under a
+            // bound that has cut nothing.
+            let open = self.reaching && at < cover && (self.cut || self.bound == f64::NEG_INFINITY);
+            let reach = last.filter(|_| open).and_then(|last| ivf.reach_at(last));
+            if self.stop.get() || at >= cover && proven || reach.is_some_and(|r| at >= r) {
+                break;
+            }
+            let group = *group as usize;
+            let places = ivf.starts[group]..ivf.starts[group + 1];
+            self.screen_by_code(
+                asked,
+                (p, grouped.number),
+                places,
+                (*base, width),
+                (wide, held),
+            )?;
+            // The best `k` set the answer's last row for the next group's proof and reach; the
+            // rest wait, so a row a nearer group would push out is not read now.
+            self.ask(self.k)?;
+        }
+        self.lease.shrink(8 * u64::from(grouped.groups));
+        self.ask_kept()
+    }
 }
 
 /// A distance or a similarity where numbers are put in order. None is NaN: a distance is
@@ -744,7 +655,7 @@ impl Found<'_> {
 
     /// Screens one slot, of a block or of a pending record, and keeps it with a copy of its
     /// key unless its `high` is below the floor.
-    fn look(&mut self, asked: &Asked<'_>, slot: &[u8], key: &Key) -> Result<()> {
+    fn screen_slot(&mut self, asked: &Asked<'_>, quantized: &[u8], key: &Key) -> Result<()> {
         if key.as_bytes().is_empty() {
             return Ok(());
         }
@@ -755,21 +666,21 @@ impl Found<'_> {
             return Ok(());
         }
         asked.count.map(|c| c(1)).transpose()?;
-        let (low, high, _) = asked.screen.range(slot);
+        let (low, high, _) = asked.screen.range(quantized);
         if self.below(high) {
             return Ok(());
         }
         self.low(0, f64::from(low))?;
         // The list never holds more than one batch: a full one is asked for first.
         if self.kept.slots.len() == HELD {
-            self.verify()?;
+            self.ask_kept()?;
         }
         self.kept.keep(high, key, self.lease)
     }
 
     /// Asks for the rows of the kept slots, best `high` first, while a `high` reaches the
     /// floor, and empties the list.
-    fn verify(&mut self) -> Result<()> {
+    fn ask_kept(&mut self) -> Result<()> {
         self.ask(usize::MAX)
     }
 
@@ -803,7 +714,7 @@ impl Found<'_> {
 
     /// Screens every slot from one place up to another of the blocks kept under `number`, and
     /// asks for the rows of each block's kept slots.
-    fn between(&mut self, asked: &Asked<'_>, number: u32, places: Range<Place>) -> Result<()> {
+    fn screen_slots(&mut self, asked: &Asked<'_>, number: u32, places: Range<Place>) -> Result<()> {
         if places.start >= places.end {
             return Ok(());
         }
@@ -814,14 +725,14 @@ impl Found<'_> {
                 .saturating_add(u32::from(places.end.slot > 0));
         for at in span {
             let record = VectorRecord::Block(asked.vector, number, at);
-            pack::with_block(asked.read, record, asked.dimension, &mut |block| {
+            grouped_blocks::with_block(asked.read, record, asked.dimension, &mut |block| {
                 for slot in part(&places, at, block.len()) {
-                    self.look(asked, block.slot(slot), &block.key(slot))?;
+                    self.screen_slot(asked, block.quantized(slot), &block.key(slot))?;
                 }
                 Ok(())
             })?;
             // A block's kept slots are asked for before the next block is read.
-            self.verify()?;
+            self.ask_kept()?;
             if self.stop.get() {
                 break;
             }
@@ -831,7 +742,7 @@ impl Found<'_> {
 
     /// Holds a binary code unless its high end is below the floor; a full list is screened
     /// first.
-    fn code(
+    fn hold_code(
         &mut self,
         asked: &Asked<'_>,
         at: (&Partition, u32),
@@ -870,11 +781,11 @@ impl Found<'_> {
             let mut look = |b: &BlockReader<'_>| {
                 let mut each = |(_, at): &(f32, Place)| {
                     let slot = at.slot as usize;
-                    self.look(asked, b.slot(slot), &b.key(slot))
+                    self.screen_slot(asked, b.quantized(slot), &b.key(slot))
                 };
                 places.iter().try_for_each(&mut each)
             };
-            pack::companions(
+            grouped_blocks::with_verified_block(
                 asked.read,
                 record,
                 asked.dimension,
@@ -889,7 +800,7 @@ impl Found<'_> {
 
     /// The slots between two places of the blocks under `number`: screened by their binary
     /// codes around `base` where the IVF has a width, else each one.
-    fn span(
+    fn screen_by_code(
         &mut self,
         asked: &Asked<'_>,
         (p, number): (&Partition, u32),
@@ -898,106 +809,13 @@ impl Found<'_> {
         (wide, held): (&mut Option<Wide>, &mut Vec<(f32, Place)>),
     ) -> Result<()> {
         let Some(wide) = wide.as_mut().filter(|_| width != 0) else {
-            return self.between(asked, number, places);
+            return self.screen_slots(asked, number, places);
         };
         let stop = self.stop;
-        let each = &mut |place, low, high| self.code(asked, (p, number), held, place, (low, high));
+        let each =
+            &mut |place, low, high| self.hold_code(asked, (p, number), held, place, (low, high));
         wide.span(asked, number, places, (base, width), each, Some(stop))?;
         self.screen_held(asked, (p, number), held)
-    }
-
-    /// Walks one partition: its pending slots, then every slot of a partition searched whole,
-    /// or, outward from its nearest centroid, its tail and its groups.
-    fn walk(
-        &mut self,
-        asked: &Asked<'_>,
-        target: &Planned,
-        wide: &mut Option<Wide>,
-        held: &mut Vec<(f32, Place)>,
-    ) -> Result<()> {
-        let p = &target.partition;
-        set_ivf_being_read(p.ivf.map(|grouped| (asked.vector, grouped.number)));
-        self.every = (self.ranked && target.route == Route::Exact)
-            || (p.ivf.is_none() && target.live <= self.k as u64);
-        let (first, run) = (Key::from_values(&[], &[])?, (asked.vector, p.number));
-        let from = VectorRecord::Pending(run.0, run.1, &first);
-        asked.read.vectors(from, &mut |record, slot| match record {
-            VectorRecord::Pending(vector, number, key) if (vector, number) == run => {
-                if !super::slot::valid_slot(slot, asked.dimension) {
-                    return Err(asked.read.damaged(Damage::PendingSlot));
-                }
-                self.look(asked, slot, key).map(|()| true)
-            }
-            _ => Ok(false),
-        })?;
-        let tail = first_of(p.first)..first_of(p.blocks);
-        let (Some(ivf), Some(grouped)) = (&target.ivf, p.ivf) else {
-            if let Some(grouped) = p.ivf {
-                self.between(
-                    asked,
-                    grouped.number,
-                    Place::default()..first_of(grouped.blocks),
-                )?;
-            }
-            self.between(asked, p.number, tail)?;
-            return self.verify();
-        };
-        if self.stop.get() {
-            return Ok(());
-        }
-        let (unit, n) = (asked.screen.unit(), asked.dimension);
-        let mut ranked = ivf::nearest(
-            asked.read,
-            asked.vector,
-            grouped,
-            unit,
-            self.lease,
-            asked.count,
-        )?;
-        ranked.retain(|(group, _)| ivf.nonempty(*group));
-        let width = if wide.is_some() { ivf.width } else { 0 };
-        let mean = if width == 0 {
-            0.0
-        } else {
-            let mean = ivf::mean(asked.read, asked.vector, grouped.number, n, self.lease)?;
-            asked.count.map(|c| c(1)).transpose()?;
-            self.lease.shrink(4 * n as u64);
-            summed(&mean, unit, |number| number)
-        };
-        // The tail's binary codes are held against the mean, as the build measured them.
-        self.span(asked, (p, p.number), tail, (mean, width), (wide, held))?;
-        let cover = self
-            .declared
-            .map_or_else(|| within(&ranked, f64::from(ivf.gap)), |n| n as usize);
-        let nearest = ranked.first().map_or(0.0, |(_, product)| *product);
-        for (at, (group, base)) in ranked.iter().enumerate() {
-            // The proof: the answer is full, or short with a bound that cut, and no group left
-            // out lies within the gap widened by the fall; a declared PROBES is not widened.
-            let last = self.last().or(Some(self.bound).filter(|_| self.cut));
-            let past = |last| apart(nearest, *base) - f64::from(ivf.gap) > self.fall(last) * 1e4;
-            let proven = last.is_some_and(|last| self.declared.is_some() || past(last));
-            // Or, short of the cover, by the build's reach at the cutoff's level; never under a
-            // bound that has cut nothing.
-            let open = self.reaching && at < cover && (self.cut || self.bound == f64::NEG_INFINITY);
-            let reach = last.filter(|_| open).and_then(|last| ivf.reach_at(last));
-            if self.stop.get() || at >= cover && proven || reach.is_some_and(|r| at >= r) {
-                break;
-            }
-            let group = *group as usize;
-            let places = ivf.starts[group]..ivf.starts[group + 1];
-            self.span(
-                asked,
-                (p, grouped.number),
-                places,
-                (*base, width),
-                (wide, held),
-            )?;
-            // The best `k` set the answer's last row for the next group's proof and reach; the
-            // rest wait, so a row a nearer group would push out is not read now.
-            self.ask(self.k)?;
-        }
-        self.lease.shrink(8 * u64::from(grouped.groups));
-        self.verify()
     }
 }
 
@@ -1055,4 +873,183 @@ impl Kept {
         self.slots.push(Slot { high, len, start });
         Ok(())
     }
+}
+
+// What a build measures of the searches to come, with the code of a search.
+
+/// How far from its nearest group an IVF has to be scanned for the ten slots nearest
+/// `query`, and where those slots are. Nearest is by the product of the vector a slot keeps,
+/// its codes times its scale, with `query` at length one, and equal products go by place: no
+/// row is read. Every group is scanned. The gap is the best centroid's product with `query`
+/// less the least such product among the groups those slots are in, in ten-thousandths,
+/// rounded up and held to 20,000; zero for an IVF of no slot, which has no place to give.
+/// In the same pass one histogram counts the slots by their group and the highest level their
+/// high end reaches. Then, nearest group first, each level of `reach` is raised to the rank,
+/// from one, that holds 999 in 1,000 of the slots at least that alike, and to the rank of each
+/// such slot of the ten; and no level is left below a higher one.
+pub(super) fn gap_needed(
+    read: &dyn Read,
+    vector: VectorId,
+    grouped: Grouped,
+    ivf: &Ivf,
+    query: &[f32],
+    lease: &mut Lease,
+    reach: &mut [u32; LEVELS],
+) -> Result<(u32, Vec<Place>)> {
+    let before = lease.bytes();
+    lease.grow((4 * query.len() + 8 * (LEVELS + 1) * grouped.groups as usize) as u64)?;
+    let screen = Screen::new(query);
+    // Each group's row counts its slots by the highest level they reach, none at the row's start.
+    let mut counts = vec![0_u64; (LEVELS + 1) * grouped.groups as usize];
+    let mut ten: Vec<(f32, Place, usize, usize)> = Vec::with_capacity(11);
+    let (mut all, mut seen) = ([0_u64; LEVELS], [0_u64; LEVELS]);
+    for block in 0..grouped.blocks {
+        let record = VectorRecord::Block(vector, grouped.number, block);
+        grouped_blocks::with_block(read, record, query.len(), &mut |slots| {
+            let last = Place {
+                block,
+                slot: slots.len() as u32 - 1,
+            };
+            if ivf.starts.last().is_none_or(|end| last >= *end) {
+                return Err(read.damaged(Damage::Block));
+            }
+            for slot in 0..slots.len() {
+                let (_, high, near) = screen.range(slots.quantized(slot));
+                let slot = slot as u32;
+                let place = Place { block, slot };
+                let group = ivf.starts.partition_point(|start| *start <= place) - 1;
+                let high = f64::from(high);
+                let levels = (0..LEVELS).take_while(|at| level(*at) <= high).count();
+                counts[(LEVELS + 1) * group + levels] += 1;
+                all[..levels].iter_mut().for_each(|count| *count += 1);
+                if ten.len() < 10 || near > ten[9].0 {
+                    ten.push((near, place, group, levels));
+                    // The sort keeps slots of one product in the order of their places.
+                    ten.sort_by(|one, other| other.0.total_cmp(&one.0));
+                    ten.truncate(10);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), lease, None)?;
+    ranked.retain(|(group, _)| ivf.nonempty(*group));
+    for (rank, (group, _)) in (1..).zip(&ranked) {
+        let (row, mut above) = (&counts[(LEVELS + 1) * *group as usize..], 0);
+        for at in (0..LEVELS).rev() {
+            above += row[at + 1];
+            let of_ten = ten.iter().any(|one| one.2 == *group as usize && at < one.3);
+            if 1000 * seen[at] < 999 * all[at] || of_ten {
+                reach[at] = reach[at].max(rank);
+            }
+            seen[at] += above;
+        }
+    }
+    for at in (1..LEVELS).rev() {
+        reach[at - 1] = reach[at - 1].max(reach[at]);
+    }
+    let nearest = ranked[0].1;
+    let of = |place: &Place| {
+        let group = ivf.starts.partition_point(|start| start <= place) - 1;
+        let found = ranked.iter().find(|(number, _)| *number as usize == group);
+        found.map_or(nearest, |(_, product)| *product)
+    };
+    let least = ten.iter().map(|(_, place, ..)| of(place));
+    let least = least.fold(nearest, f32::min);
+    lease.shrink(lease.bytes() - before);
+    let places = ten.into_iter().map(|(_, place, ..)| place);
+    Ok((apart(nearest, least).ceil() as u32, places.collect()))
+}
+
+/// For each width from 2 to 16 quarters, how many of `wanted` (slots of the IVF's blocks, the
+/// places [`gap_needed`] gave) a search keeps by its binary codes, wherever the slot is kept: the
+/// binary codes of the groups inside `IVF.gap` are estimated, and a slot is kept at a width when
+/// the range of its binary code at that width reaches the tenth best low end of those ranges at
+/// that width, and so does the range of the binary code an ungrouped block would keep of it, which
+/// is made here from the slot's vector and `mean`, the partition's. A search estimates the
+/// ungrouped blocks' binary codes after the groups', against that same low end. With the counts,
+/// how many groups were inside the gap: one at least, the nearest.
+pub(super) fn kept_by_width(
+    read: &dyn Read,
+    vector: VectorId,
+    grouped: Grouped,
+    ivf: &Ivf,
+    (query, mean): (&[f32], &[f32]),
+    wanted: &[Place],
+    lease: &mut Lease,
+) -> Result<([u32; 15], u32)> {
+    let before = lease.bytes();
+    let dimension = query.len();
+    let found = wanted.len() * size_of::<(Place, f32, f32)>();
+    lease.grow((4 * dimension + found + 4 + code_len(dimension)) as u64)?;
+    let screen = Screen::new(query);
+    let asked = Asked {
+        count: None,
+        read,
+        vector,
+        dimension: query.len(),
+        screen: &screen,
+    };
+    let mut wide = Wide::new(query, lease)?;
+    let mut ranked = ivf::nearest(read, vector, grouped, screen.unit(), lease, None)?;
+    ranked.retain(|(group, _)| ivf.nonempty(*group));
+    let inside = within(&ranked, f64::from(ivf.gap));
+    ranked.truncate(inside);
+    ranked.sort_unstable_by_key(|(group, _)| *group);
+    // Each binary code is estimated once, at the widest: its middle and a quarter of its factor
+    // give its range at every width. The ten best low ends at each width, the least first.
+    let mut lows = [[f32::NEG_INFINITY; 10]; 15];
+    let halves =
+        |(low, high): (f32, f32)| ((low + high) / 2.0, (high - low) / f32::from(2 * WIDEST));
+    let mut found: Vec<(Place, f32, f32)> = Vec::with_capacity(wanted.len());
+    let each = &mut |place, low: f32, high: f32| {
+        let (middle, quarter) = halves((low, high));
+        if wanted.contains(&place) {
+            found.push((place, middle, quarter));
+        }
+        for (width, lows) in (2..=WIDEST).zip(&mut lows) {
+            let low = middle - f32::from(width) * quarter;
+            if low > lows[0] {
+                lows[0] = low;
+                lows.sort_unstable_by(f32::total_cmp);
+            }
+        }
+        Ok(())
+    };
+    for (group, base) in &ranked {
+        let places = ivf.starts[*group as usize]..ivf.starts[*group as usize + 1];
+        wide.span(&asked, grouped.number, places, (*base, WIDEST), each, None)?;
+    }
+    // The slots found, block by block: each one's binary code from the mean, and whether both of
+    // its binary codes reach the low end at each width.
+    let base = summed(mean, screen.unit(), |number| number);
+    let mut code = vec![0; 4 + code_len(dimension)];
+    let mut kept = [0; 15];
+    for places in found.chunk_by(|one, next| one.0.block == next.0.block) {
+        let record = VectorRecord::Block(vector, grouped.number, places[0].0.block);
+        grouped_blocks::with_block(read, record, dimension, &mut |block| {
+            if places.iter().any(|slot| slot.0.slot >= block.len() as u32) {
+                return Err(read.damaged(Damage::BlockSlots));
+            }
+            for (place, middle, quarter) in places {
+                let slot = block.quantized(place.slot as usize);
+                let own = centroids::product(screen.unit(), slot);
+                write_code(slot, mean, &mut code[4..]);
+                wide.ranges.clear();
+                let one = Codes::new(&code, dimension);
+                wide.estimate
+                    .ranges(&one, 0..1, base, WIDEST, &mut wide.ranges);
+                let from_mean = halves(wide.ranges[0]);
+                for (width, (kept, lows)) in (2..=WIDEST).zip(kept.iter_mut().zip(&lows)) {
+                    let reaches = |(middle, quarter): (f32, f32)| {
+                        middle + f32::from(width) * quarter >= lows[0].max(own)
+                    };
+                    *kept += u32::from(reaches((*middle, *quarter)) && reaches(from_mean));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    lease.shrink(lease.bytes() - before);
+    Ok((kept, inside as u32))
 }

@@ -1,7 +1,7 @@
 //! One dispatcher for declared settings and table-driven reports.
 
 use crate::settings::{DiskLimit, MemoryLimit, UnindexedVectorLimit};
-use crate::user_texts::{Quantity, Recovery};
+use crate::user_texts::{AvailabilityReason, Quantity, Recovery};
 use std::collections::HashMap;
 
 use serde_json::json;
@@ -39,7 +39,7 @@ const INDEX_FIELDS: [&str; 32] = [
     "effective_compaction_mode",
     "effective_compaction_change_percent",
     "effective_compaction_tombstone_percent",
-    "pending_tuples",
+    "unindexed_vectors",
     "tombstones",
     "durable_vector_bytes",
     "durable_index_bytes",
@@ -59,7 +59,7 @@ const PART_FIELDS: [&str; 18] = [
     "column",
     "partition_key",
     "live_rows",
-    "pending_tuples",
+    "unindexed_vectors",
     "tombstones",
     "durable_vector_bytes",
     "durable_index_bytes",
@@ -582,7 +582,7 @@ fn state_name(state: State) -> &'static str {
         State::Idle => "idle",
         State::Pending => "pending",
         State::Building => "building",
-        State::Stalled | State::Full(_) => "stalled",
+        State::MemoryLimit | State::DiskLimit | State::DiskFull => "stalled",
     }
 }
 
@@ -590,9 +590,9 @@ fn state_name(state: State) -> &'static str {
 fn recovery(state: State) -> Recovery {
     match state {
         State::Idle | State::Pending | State::Building => Recovery::Nothing,
-        State::Stalled => Recovery::RaiseMemoryLimit,
-        State::Full(false) => Recovery::RaiseDiskLimit,
-        State::Full(true) => Recovery::FreeDisk,
+        State::MemoryLimit => Recovery::RaiseMemoryLimit,
+        State::DiskLimit => Recovery::RaiseDiskLimit,
+        State::DiskFull => Recovery::FreeDisk,
     }
 }
 
@@ -624,12 +624,12 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         Some(Compaction::None) => (text("NONE"), None, None),
         Some(Compaction::Percent { change, tombstone }) => (text("PERCENT"), change, tombstone),
     };
-    let in_force = column.compaction();
+    let in_force = column.effective_compaction();
     let state = parts.iter().map(|part| part.state).max();
     let state = state.unwrap_or(State::Idle);
     let (slot_bytes, index_bytes) = (sum(|part| part.slot_bytes)?, sum(|part| part.index_bytes)?);
     let (total, done) = (sum(|part| part.total)?, sum(|part| part.done)?);
-    let unavailable = count(|part| !part.usable);
+    let unavailable = count(|part| part.availability_reason.is_some());
     Some(vec![
         text(&table.name),
         text(&column.column),
@@ -641,11 +641,11 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         whole(sum(|part| part.live)?),
         whole(slot_bytes.checked_add(index_bytes)?),
         text(&key_columns(column)),
-        optional(column.limit().map(u64::from)),
+        optional(column.effective_max_partitions().map(u64::from)),
         whole(count(|part| part.live > 0)),
-        text(mode_name(column.mode())),
+        text(mode_name(column.effective_search_mode())),
         optional(column.indexing_threshold),
-        whole(column.index_at()),
+        whole(column.effective_indexing_threshold()),
         optional(column.probes.map(u64::from)),
         declared,
         percent(change),
@@ -663,7 +663,8 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         whole(done),
         whole(total - done),
         whole(unavailable),
-        whole(count(|part| part.state >= State::Stalled)),
+        // The three that a report calls stalled.
+        whole(count(|part| part.state >= State::MemoryLimit)),
         text("fan_out"),
         text(&recovery(state).to_string()),
     ])
@@ -676,11 +677,11 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
     let reason = match part.state {
         _ if part.damage => "damaged",
         State::Idle => "none",
-        State::Stalled => "memory_limit",
-        State::Full(false) => "disk_limit",
-        State::Full(true) => "disk_full",
-        _ if part.groups == 0 => "unindexed",
-        _ if part.left_behind => "tombstones",
+        State::MemoryLimit => "memory_limit",
+        State::DiskLimit => "disk_limit",
+        State::DiskFull => "disk_full",
+        _ if part.groups == 0 => "not_built",
+        _ if part.enough_tombstones => "tombstones",
         _ => "changes",
     };
     let ivf = |number: u32| match part.groups {
@@ -696,8 +697,13 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
         whole(part.stale),
         whole(part.slot_bytes),
         whole(part.index_bytes),
-        Value::Bool(part.usable),
-        text(if part.usable { "none" } else { "behind_writes" }),
+        Value::Bool(part.availability_reason.is_none()),
+        text(match part.availability_reason {
+            None => "none",
+            Some(AvailabilityReason::NotBuilt) => "not_built",
+            Some(AvailabilityReason::BehindWrites) => "behind_writes",
+            Some(AvailabilityReason::Damaged) => "damaged",
+        }),
         text(state_name(part.state)),
         text(reason),
         whole(part.total),

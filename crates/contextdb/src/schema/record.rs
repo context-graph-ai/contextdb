@@ -12,8 +12,8 @@
 
 use std::{io::Write, num::NonZeroU32};
 
-use super::check::MAX_VECTOR_DIMENSIONS;
 use super::rules::{Count, RankPolicy, Reference};
+use super::vector_column::MAX_VECTOR_DIMENSIONS;
 use super::{Compaction, Kind, Quantization, Rules, Table, VectorColumn};
 use crate::byte_reader;
 use crate::memory::{Lease, PeakLease};

@@ -29,8 +29,13 @@ pub fn id_of(key: &[u8]) -> i64 {
 }
 
 pub fn slots(block: &[u8]) -> Vec<(&[u8], &[u8])> {
+    slots_of(block, DIM)
+}
+
+/// The key and the slot of each vector of `dimension` numbers in a block.
+pub fn slots_of(block: &[u8], dimension: usize) -> Vec<(&[u8], &[u8])> {
     let count = number(block, 0);
-    let ends = 4 + count * (8 + DIM);
+    let ends = 4 + count * (8 + dimension);
     let keys = ends + count * 4;
     (0..count)
         .map(|at| {
@@ -40,7 +45,7 @@ pub fn slots(block: &[u8]) -> Vec<(&[u8], &[u8])> {
             let end = number(block, ends + 4 * at);
             (
                 &block[keys + start..keys + end],
-                &block[4 + at * (8 + DIM)..][..8 + DIM],
+                &block[4 + at * (8 + dimension)..][..8 + dimension],
             )
         })
         .collect()

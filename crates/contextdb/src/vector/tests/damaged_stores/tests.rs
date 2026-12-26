@@ -52,7 +52,7 @@ pub(super) fn a_store_with_vectors(test: &str, reached: Reached) -> (PathBuf, Da
     (folder, db)
 }
 
-fn vectors_for_damage(test: &str, count: u64) -> (PathBuf, Database) {
+pub(super) fn vectors_for_damage(test: &str, count: u64) -> (PathBuf, Database) {
     let folder = fresh(test);
     let db = opened(&folder);
     let threshold = if count == 0 {
@@ -158,7 +158,7 @@ pub(super) fn beneath(folder: &Path, db: Database) -> (Store, Quota, VectorId, P
     let declared = &catalog.table("docs").expect("the table").vectors[0];
     let column = declared.id;
     let none = Key::from_values(&[], &[]).expect("the key of no values");
-    let entry = partition(&view, declared, &none).expect("read the partition");
+    let entry = partition::find(&view, declared, &none).expect("read the partition");
     drop(view);
     (store, quota, column, entry.expect("the one partition"))
 }
@@ -187,8 +187,8 @@ pub(super) fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
         | VectorRecord::Assigned(column, ..)
         | VectorRecord::Binary(column, ..)
         | VectorRecord::Mean(column, _)
-        | VectorRecord::Left(column, ..)
-        | VectorRecord::Slot(column, ..) => column,
+        | VectorRecord::Departed(column, ..)
+        | VectorRecord::SlotPlaces(column, ..) => column,
     };
     let mut count = 0;
     view.vectors(from, &mut |record, _| {
@@ -201,24 +201,37 @@ pub(super) fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
     count
 }
 
-/// Closes the store: how many slots its `Slot` records note in blocks the partition keeps
-/// no more, and how many `Left` records the column keeps.
-fn loose(folder: &Path, db: Database) -> (usize, usize) {
+/// The one partition of `docs.v` as SHOW gives it: its maintenance state and the reason.
+pub(super) fn maintenance_shown(db: &Database, state: &str) -> [Value; 2] {
+    let shown = db
+        .execute("SHOW VECTOR_PARTITIONS FOR docs.v", &HashMap::new())
+        .unwrap_or_else(|told| panic!("{state}: SHOW answers beside a damaged build: {told:?}"));
+    ["maintenance_state", "maintenance_reason"].map(|field| {
+        let at = shown.columns().iter().position(|column| column == field);
+        shown.rows()[0][at.expect("a field of SHOW")].clone()
+    })
+}
+
+/// Closes the store: how many slots its `SlotPlaces` records note in blocks the partition keeps
+/// no more, and how many `Departed` records the column keeps.
+pub(super) fn loose(folder: &Path, db: Database) -> (usize, usize) {
     let (store, _, column, p) = beneath(folder, db);
     let (view, none, mut loose) = (store.view().unwrap(), Key::from_bytes(&[]), 0);
     let live = |&[under, block, _]: &[u32; 3]| {
-        (under == p.number && block >= p.first) || p.ivf.is_some_and(|g| g.number == under)
+        (under == p.number && block >= p.ungrouped_start)
+            || p.ivf.is_some_and(|g| g.number == under)
     };
-    let slots = VectorRecord::Slot(column, p.number, &none);
-    let ours = |r: &VectorRecord| matches!(r, VectorRecord::Slot(c, n, _) if (*c, *n) == (column, p.number));
+    let slots = VectorRecord::SlotPlaces(column, p.number, &none);
+    let ours = |r: &VectorRecord| matches!(r, VectorRecord::SlotPlaces(c, n, _) if (*c, *n) == (column, p.number));
     view.vectors(slots, &mut |record, value| {
-        loose += usize::from(ours(&record)) * directory::slots(value).filter(|s| !live(s)).count();
+        loose +=
+            usize::from(ours(&record)) * partition::slot_places(value).filter(|s| !live(s)).count();
         Ok(ours(&record))
     })
     .unwrap();
     (
         loose,
-        records_from(&view, VectorRecord::Left(column, 0, &none)),
+        records_from(&view, VectorRecord::Departed(column, 0, &none)),
     )
 }
 
@@ -282,12 +295,12 @@ pub(super) fn damage_stores() -> HashMap<&'static str, Vec<u8>> {
                         |_, p| matches!(p, Some(Phase::Assign { next: 0 }))
                     }
                     "training" => |_, p| matches!(p, Some(Phase::Train { round: 1 })),
-                    "assigned" => |_, p| matches!(p, Some(Phase::Pack { group: 0 })),
-                    "packed" => |_, p| matches!(p, Some(Phase::Measure { done: 0, .. })),
-                    "width" => |_, p| matches!(p, Some(Phase::Width { .. })),
-                    "switch" => |_, p| matches!(p, Some(Phase::Switch { .. })),
+                    "assigned" => |_, p| matches!(p, Some(Phase::WriteGroups { group: 0 })),
+                    "packed" => |_, p| matches!(p, Some(Phase::MeasureGap { done: 0, .. })),
+                    "width" => |_, p| matches!(p, Some(Phase::MeasureWidth { .. })),
+                    "switch" => |_, p| matches!(p, Some(Phase::PutInForce { .. })),
                     "left-sweeping" | "sparse-sweeping" => {
-                        |_, p| matches!(p, Some(Phase::Sweep { .. }))
+                        |_, p| matches!(p, Some(Phase::RemoveDeparted { .. }))
                     }
                     _ => IN_FORCE,
                 };
@@ -375,13 +388,13 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         let pending = changes.vector_number(crate::store::VectorNumber::Pending)?;
         let dimension = catalog.table("docs").unwrap().dimension(c).get();
         let mut first = None;
-        crate::vector::build::entries(&*changes, c, None, &mut |tuple, p| {
+        crate::vector::partition::for_each(&*changes, c, None, &mut |tuple, p| {
             first = Some((tuple.clone(), p));
             Ok(false)
         })?;
         if let Some((tuple, p)) = first {
             let of = (c, dimension);
-            crate::vector::seal::seal_partition(
+            crate::vector::ungrouped_blocks::write_pending(
                 changes,
                 of,
                 (&tuple, p),
@@ -396,7 +409,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         Damage::Tuple | Damage::Live => {
             let declared = &catalog.table("docs").unwrap().vectors[0];
             let empty = Key::from_values(&[], &[]).unwrap();
-            let mut p = partition(&view, declared, &empty).unwrap().unwrap();
+            let mut p = partition::find(&view, declared, &empty).unwrap().unwrap();
             let tuple = if matches!(damage, Damage::Live) {
                 p.live = u64::MAX;
                 empty
@@ -437,7 +450,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 quantization: Default::default(),
             };
             let read = match kind {
-                Kind::Partition => partition(&view, &declared, &tuple).map(drop),
+                Kind::Partition => partition::find(&view, &declared, &tuple).map(drop),
                 Kind::Ivf => Ivf::read(&view, COLUMN, GROUPED, held).map(drop),
                 Kind::Centroids(groups) => {
                     centroids(&view, COLUMN, number, groups, 16, held).map(drop)
@@ -474,14 +487,14 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         Damage::Header(sealed, at, number) => {
             let declared = &catalog.table("docs").unwrap().vectors[0];
             let tuple = Key::from_values(&[], &[]).unwrap();
-            let p = partition(&view, declared, &tuple).unwrap().unwrap();
+            let p = partition::find(&view, declared, &tuple).unwrap().unwrap();
             let key = key(1);
             let record = if sealed {
                 VectorRecord::Block(declared.id, p.ivf.unwrap().number, 0)
             } else {
                 VectorRecord::Pending(declared.id, p.number, &key)
             };
-            let mut bytes = directory::kept(&view, record, <[u8]>::to_vec)
+            let mut bytes = partition::kept(&view, record, <[u8]>::to_vec)
                 .unwrap()
                 .unwrap();
             bytes[at..at + 4].copy_from_slice(&number.to_le_bytes());
@@ -521,7 +534,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 let cells = [id, n, Value::Vector(gathered(2))].map(Cell::Here).to_vec();
                 changes.put_row(table, key, cells, Vec::new(), true, true)?;
                 let totals = super::super::Totals::load(changes.base(), catalog)?;
-                track_unindexed(changes, catalog, quota, &totals).map(drop)
+                stage_records(changes, catalog, quota, &totals).map(drop)
             };
             vec![
                 ("a write", staged(&store, &quota, write)),
@@ -532,7 +545,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
             let declared = &catalog.table("docs").expect("docs").vectors[0];
             let column = declared.id;
             let none = Key::from_values(&[], &[]).expect("the partition key");
-            let entry = partition(&view, declared, &none)
+            let entry = partition::find(&view, declared, &none)
                 .expect("read the partition")
                 .expect("one partition");
             let left = matches!(damage, Damage::Left(..));
@@ -584,7 +597,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 }
                 Damage::Left(_, bytes) => {
                     let key = Key::from_values(&[Value::Int64(1)], &[]).expect("the stale row");
-                    let record = VectorRecord::Left(column, entry.number, &key);
+                    let record = VectorRecord::Departed(column, entry.number, &key);
                     put(&store, &quota, record, vec![0; bytes]);
                 }
                 _ => unreachable!(),
@@ -602,9 +615,12 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 db = opened(&folder);
                 ("a search USE VECTOR INDEXED", ten(&db, "INDEXED").map(drop))
             } else if building {
-                // A build's damage is told by its reads, and the cycles build it again.
-                let read = db.execute("SHOW VECTOR_PARTITIONS FOR docs.v", &HashMap::new());
-                assert!(matches!(read, Err(Error::StoreCorrupted { .. })));
+                // SHOW answers and names the damage, and the cycles build the index again.
+                assert_eq!(
+                    maintenance_shown(&db, "a changed build record"),
+                    ["pending", "damaged"].map(|word| Value::Text(word.into())),
+                    "SHOW says that the build is damaged and is to be made again"
+                );
                 let check = db.verify().map(drop);
                 for _ in 0..99 {
                     db.step_background_work().unwrap();

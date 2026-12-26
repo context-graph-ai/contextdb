@@ -1,19 +1,15 @@
 //! Checking a declaration: what CREATE TABLE and CREATE INDEX may say, and the table each gives.
 
-use super::{Catalog, Compaction, Quantization, RESERVED_PREFIXES, Table, VectorColumn, rules};
+use super::vector_column::vector_column;
+use super::{Catalog, RESERVED_PREFIXES, Table, rules};
 use crate::memory::Quota;
-use crate::sql::ast::{self, CompactionClause, Expr};
+use crate::sql::ast::{self, Expr};
 use crate::sql::plan::{CreateIndexPlan, CreateTablePlan};
-use crate::store::{IndexId, TableId, VectorId};
+use crate::store::{IndexId, TableId};
 use crate::types::{
     ColumnDef, ColumnDefault, ColumnType, Error, IndexDecl, Result, SortDirection, TableMeta, Uuid,
-    Value, VectorIndexRef, excerpt,
+    Value, excerpt,
 };
-use crate::user_texts::{Quantity, Takes};
-
-pub(super) const MAX_VECTOR_DIMENSIONS: usize = 65_536;
-/// The largest of the numbers that are kept in four bytes.
-const MOST: u64 = u32::MAX as u64;
 
 pub(super) fn allocate_id(next: &mut u32) -> Result<u32> {
     let following = next.checked_add(1).ok_or(Error::SchemaNumbersUsedUp)?;
@@ -134,119 +130,6 @@ pub(super) fn engine_index(
     };
     check_columns(table, meta, &index, rule)?;
     meta.indexes.push(index);
-    Ok(())
-}
-
-/// What the table keeps about the VECTOR column `declared`, or the refusal of a clause of it
-/// that cannot stand. `columns` is every column of the table.
-fn vector_column(
-    table: &str,
-    declared: &ast::ColumnDef,
-    columns: &[ColumnDef],
-) -> Result<VectorColumn> {
-    let index = VectorIndexRef {
-        table: table.to_owned(),
-        column: declared.name.clone(),
-    };
-    let refused = |option, value: &dyn std::fmt::Display, takes| Error::InvalidVectorOption {
-        index: Box::new(index.clone()),
-        option,
-        value: excerpt(value),
-        takes,
-    };
-    // A number of 1 or more, and what else may stand in its place.
-    let number = |option, written: &str, most, instead: Option<Takes>| -> Result<u64> {
-        let quantity = Quantity::Count { least: 1, most };
-        let number = written.parse().ok().filter(|n| quantity.holds(*n));
-        number.ok_or_else(|| {
-            let takes = Some(Takes::Quantity { quantity }).into_iter();
-            refused(option, &written, takes.chain(instead).collect())
-        })
-    };
-    if let ColumnType::Vector(dimensions) = declared.data_type {
-        let most = MAX_VECTOR_DIMENSIONS as u64;
-        let quantity = Quantity::Count { least: 1, most };
-        if !quantity.holds(dimensions as u64) {
-            let takes = vec![Takes::Quantity { quantity }];
-            return Err(refused("VECTOR dimensions", &dimensions, takes));
-        }
-    }
-    partition_key(&index, declared, columns)?;
-    let max_partitions = match &declared.vector.max_partitions {
-        Some(_) if declared.vector.partition_key.is_empty() => {
-            return Err(Error::MaxPartitionsWithoutKey { index });
-        }
-        Some(written) => Some(number("MAX_PARTITIONS", written, MOST, None)? as u32),
-        None => None,
-    };
-    let written = declared.vector.quantization.as_deref();
-    let quantization = match written.map(str::to_ascii_uppercase).as_deref() {
-        None | Some("F32") => Quantization::F32,
-        Some("SQ8") => Quantization::Sq8,
-        Some("SQ4") => return Err(Error::Sq4NotSupported),
-        Some(_) => {
-            let takes = ["'F32'", "'SQ8'"].map(|word| Takes::Word { word });
-            let written = written.unwrap_or_default();
-            return Err(refused("quantization", &written, takes.to_vec()));
-        }
-    };
-    let default = Some(Takes::NoClause);
-    let threshold = declared.vector.indexing_threshold.as_ref();
-    let threshold = threshold.map(|n| number("INDEXING_THRESHOLD", n, u64::MAX, default));
-    let probes = declared.vector.probes.as_ref();
-    let probes = probes.map(|n| number("PROBES", n, MOST, default));
-    let percent = |option, written: &Option<String>| {
-        let percent = written.as_ref().map(|n| number(option, n, 100, None));
-        Ok::<_, Error>(percent.transpose()?.map(|percent| percent as u8))
-    };
-    let compaction = match &declared.vector.compaction {
-        None => None,
-        Some(CompactionClause::None) => Some(Compaction::None),
-        Some(CompactionClause::Percent { change, tombstone }) => Some(Compaction::Percent {
-            change: percent("CHANGE_PERCENT", change)?,
-            tombstone: percent("TOMBSTONE_PERCENT", tombstone)?,
-        }),
-    };
-    Ok(VectorColumn {
-        id: VectorId(0),
-        column: declared.name.clone(),
-        partition_key: declared.vector.partition_key.clone(),
-        max_partitions,
-        search_mode: declared.vector.search_mode,
-        indexing_threshold: threshold.transpose()?,
-        probes: probes.transpose()?.map(|probes| probes as u32),
-        compaction,
-        quantization,
-    })
-}
-
-/// Checks the PARTITION_KEY of the VECTOR column `declared`.
-fn partition_key(
-    index: &VectorIndexRef,
-    declared: &ast::ColumnDef,
-    columns: &[ColumnDef],
-) -> Result<()> {
-    let key = &declared.vector.partition_key;
-    for (at, name) in key.iter().enumerate() {
-        let column = columns.iter().find(|column| column.name == *name);
-        let index = || index.clone();
-        return Err(match column {
-            _ if key[..at].contains(name) => Error::PartitionColumnTwice { index: index() },
-            _ if *name == declared.name => Error::PartitionByItself { index: index() },
-            None => Error::PartitionColumnNotFound { index: index() },
-            // Two values of a key column are one partition or they are not: a REAL has two
-            // zeros and a NaN, and JSON and VECTOR values have no order to be keyed by.
-            Some(ColumnDef {
-                column_type: ColumnType::Real | ColumnType::Json | ColumnType::Vector(_),
-                ..
-            }) => Error::PartitionColumnType { index: index() },
-            // The primary key column holds no NULL, written NOT NULL or not.
-            Some(column) if column.nullable && !column.primary_key => {
-                Error::PartitionColumnNullable { index: index() }
-            }
-            Some(_) => continue,
-        });
-    }
     Ok(())
 }
 

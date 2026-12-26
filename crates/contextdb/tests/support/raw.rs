@@ -311,3 +311,16 @@ pub fn copy_sink_place(folder: &Path, (from, to): (&str, &str), change: impl FnO
     }
     write.commit().unwrap();
 }
+
+/// Removes one record of a closed store's vectors, as no statement can.
+pub fn remove_record(folder: &Path, key: &[u8]) {
+    let file = redb::Database::open(folder.join("data")).unwrap();
+    let write = file.begin_write().unwrap();
+    let vectors = TableDefinition::<&[u8], &[u8]>::new("vectors");
+    {
+        let mut vectors = write.open_table(vectors).unwrap();
+        let removed = vectors.remove(key).unwrap();
+        assert!(removed.is_some(), "the store has the record to remove");
+    }
+    write.commit().unwrap();
+}

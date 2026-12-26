@@ -20,7 +20,7 @@ use crate::schema::Table;
 use crate::sql::ast::{EdgePropagation, Propagation};
 use crate::store::{Beside, ChangeSet, Key, Read, put_value, read_value};
 use crate::types::{Error, Result, Value, excerpt, heap_bytes};
-use crate::vector::Tally;
+use crate::vector::PartitionLimit;
 
 /// How many edges from a changed row a rule reaches when it names no `MAX DEPTH`.
 const DEFAULT_MAX_DEPTH: u32 = 10;
@@ -104,7 +104,7 @@ struct Walk<'a> {
 pub(super) fn run_queued(
     rules: &Rules,
     changes: &mut ChangeSet,
-    partitions: &mut Tally,
+    partitions: &mut PartitionLimit,
 ) -> Result<()> {
     if changes.queued == rules.from {
         return Ok(());
@@ -164,7 +164,7 @@ impl Walk<'_> {
         edge: &EdgePropagation,
         id: &Value,
         changes: &mut ChangeSet,
-        partitions: &mut Tally,
+        partitions: &mut PartitionLimit,
     ) -> Result<()> {
         if !self.reaches(&edge.rule) {
             return Ok(());
@@ -211,7 +211,7 @@ impl Walk<'_> {
         values: &[Value],
         rule: &Propagation,
         changes: &mut ChangeSet,
-        partitions: &mut Tally,
+        partitions: &mut PartitionLimit,
     ) -> Result<()> {
         if !self.reaches(rule) || values.contains(&Value::Null) {
             return Ok(());

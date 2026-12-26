@@ -6,7 +6,7 @@ use super::*;
 pub(crate) struct Staged {
     pub(crate) kind: Staging,
     pub(crate) erasing: Erasure,
-    pub(crate) passes: Option<vector::Committed>,
+    pub(crate) passes: Option<vector::StagedTotals>,
     pub(crate) quota: Quota,
     pub(crate) reader: query::Reader,
     pub(crate) changes: ChangeSet,
@@ -17,7 +17,7 @@ pub(crate) struct Staged {
     pub(crate) declared: Vec<Declaration>,
     /// The vector partitions its statements have made and emptied, for the limit a statement
     /// is refused by. The commit function does not read it: it counts again.
-    pub(crate) partitions: Tally,
+    pub(crate) partitions: PartitionLimit,
     /// The transaction's number; zero for one that runs no statement of a host.
     pub(crate) number: TxId,
     pub(crate) source: CommitSource,
@@ -181,7 +181,7 @@ impl Staged {
             changes: ChangeSet::new(view, &quota)?,
             catalog,
             declared: Vec::new(),
-            partitions: Tally::new(&quota)?,
+            partitions: PartitionLimit::new(&quota)?,
             quota,
             number: TxId(0),
             source: CommitSource::AutoCommit,
@@ -257,8 +257,8 @@ pub(super) fn roll_back(staged: Staged) -> Option<std::num::NonZeroU64> {
 pub(crate) struct Work<'a> {
     pub(crate) changes: &'a mut ChangeSet,
     pub(crate) catalog: &'a mut Arc<Catalog>,
-    pub(crate) passes: &'a mut Option<vector::Committed>,
-    pub(crate) partitions: &'a mut Tally,
+    pub(crate) passes: &'a mut Option<vector::StagedTotals>,
+    pub(crate) partitions: &'a mut PartitionLimit,
     pub(crate) erasing: &'a mut Erasure,
     pub(crate) counted: &'a mut u64,
     pub(crate) quota: &'a Quota,

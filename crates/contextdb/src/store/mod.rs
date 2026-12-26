@@ -243,7 +243,7 @@ pub(crate) enum VectorRecord<'a> {
     /// value is empty.
     Pending(VectorId, u32, &'a Key),
     /// One block: the number its blocks are kept under, then the block's own. A partition's
-    /// tail blocks are kept under the partition's number and the blocks of an IVF under
+    /// ungrouped blocks are kept under the partition's number and the blocks of an IVF under
     /// the IVF's; both come from the column's one run of numbers, so they never meet.
     Block(VectorId, u32, u32),
     /// An IVF of a partition's blocks, under the IVF's number: how far from its
@@ -261,17 +261,17 @@ pub(crate) enum VectorRecord<'a> {
     /// The binary codes of one block, one for each of its slots in their order: the two numbers
     /// of the block. Kept with the blocks, an eighth of a block each.
     Binary(VectorId, u32, u32),
-    /// The mean the binary codes of a partition's tail blocks are taken from, under the
+    /// The mean the binary codes of a partition's ungrouped blocks are taken from, under the
     /// partition's number.
     Mean(VectorId, u32),
-    /// A row that had a sealed slot in a partition has left it: the partition's number and the
-    /// row's key. The value is how many slots had been sealed into the partition's tail by
-    /// then, so every slot of that key sealed earlier is stale.
-    Left(VectorId, u32, &'a Key),
+    /// A row that had a slot in a block of a partition has left it: the partition's number and the
+    /// row's key. The value is how many slots had been written to the partition's ungrouped blocks
+    /// by then, so every slot of that key written earlier is stale.
+    Departed(VectorId, u32, &'a Key),
     /// The slots a row's key holds in a partition: the partition's number and the row's key. The
     /// value is the number each slot's block is kept under, the block's and the slot's, four
     /// bytes each, low byte first, so an erasure reaches exactly the blocks that hold the key.
-    Slot(VectorId, u32, &'a Key),
+    SlotPlaces(VectorId, u32, &'a Key),
 }
 
 /// A number the store keeps for the vector part.

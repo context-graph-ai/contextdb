@@ -195,7 +195,7 @@ impl OpenStore {
         let result = self.run_without_undo(plan, text, params, staged, by);
         if result.is_err() {
             staged.changes.rewind(mark);
-            staged.partitions.forget();
+            staged.partitions.undo_statement();
         }
         result
     }

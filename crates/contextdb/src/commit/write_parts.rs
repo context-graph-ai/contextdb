@@ -12,7 +12,7 @@ impl OpenStore {
         changes: &mut ChangeSet,
         catalog: &Catalog,
         quota: &Quota,
-        passes: &mut Option<vector::Committed>,
+        passes: &mut Option<vector::StagedTotals>,
     ) -> Result<()> {
         if !changes.streaming() || changes.rows_changed().next().is_none() {
             return Ok(());
@@ -26,7 +26,7 @@ impl OpenStore {
     pub(super) fn stage_records_for_changed_rows(
         &self,
         staged: &mut Staged,
-    ) -> Result<vector::Committed> {
+    ) -> Result<vector::StagedTotals> {
         let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
         changes.set_number(staged.number);
         self.passes(changes, catalog, quota, &mut staged.passes)?;
@@ -45,7 +45,7 @@ impl OpenStore {
         changes: &mut ChangeSet,
         catalog: &Catalog,
         quota: &Quota,
-        state: &mut Option<vector::Committed>,
+        state: &mut Option<vector::StagedTotals>,
     ) -> Result<()> {
         stage::put_expiry_entries(changes, catalog, self.now_seconds(), quota)?;
         let live = ordered(&self.vector_totals);
@@ -56,7 +56,7 @@ impl OpenStore {
             (Some(totals), v.wake)
         });
         let mut vectors =
-            vector::track_unindexed(changes, catalog, quota, earlier.as_ref().unwrap_or(&live))?;
+            vector::stage_records(changes, catalog, quota, earlier.as_ref().unwrap_or(&live))?;
         if let Some(mut earlier) = earlier {
             earlier.merge(std::mem::take(&mut vectors.totals), None);
             vectors.totals = earlier;

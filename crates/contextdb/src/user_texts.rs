@@ -361,13 +361,13 @@ macro_rules! user_texts {
             of the partition key")]
     VectorPartitionLimitExceeded { index: VectorIndexRef, max_partitions: u32 },
     /// A search asked for `INDEXED`, with `USE VECTOR INDEXED` or through the column's
-    /// `SEARCH_MODE INDEXED`, and a partition it selects is behind its writes. Such a search is
-    /// never answered with an exact scan under the indexed name; `EXACT` and `AUTO` answer,
-    /// and a background job brings the index up to its writes.
-    #[error("{index} cannot be searched INDEXED for this statement now: its index is behind its \
-             writes")]
+    /// `SEARCH_MODE INDEXED`, and a partition it selects has no index that can answer now, for
+    /// this `reason`. Such a search is never answered with an exact scan under the indexed name;
+    /// `EXACT` and `AUTO` answer, and a background job builds the index or brings it up to its
+    /// writes.
+    #[error("{index} cannot be searched INDEXED for this statement now: its index {reason}")]
     #[help("try again when it is built, or use EXACT or AUTO")]
-    VectorIndexedRouteUnavailable { index: VectorIndexRef },
+    VectorIndexedRouteUnavailable { index: VectorIndexRef, reason: AvailabilityReason },
     /// A search asked for `INDEXED` with a filter on rows that no index or key serves for some
     /// partition it selects. Only the schema or the statement cures it.
     #[error("{index} cannot be searched INDEXED with this filter: no index or key gives the rows \
@@ -1249,7 +1249,7 @@ io {
     VectorColumn = "a VECTOR column or its PARTITION_KEY names no column";
     PendingVector = "a pending record of the vector part is of no row with a vector";
     PendingSlot = "a pending record is not a slot";
-    PartitionLength = "a partition record of the vector part is not 105 bytes";
+    PartitionLength = "a partition record of the vector part is not 113 bytes";
     Partition = "a partition record of the vector part disagrees with itself";
     PartitionTuple = "a vector partition tuple differs from its declared arity";
     PartitionMean = "the mean of a partition is not what its entry says";
@@ -2264,6 +2264,20 @@ pub(crate) enum Recovery {
     RaiseMemoryLimit = "raise the memory limit";
     RaiseDiskLimit = "raise the disk limit or free space";
     FreeDisk = "free space on this disk";
+}
+}
+
+user_texts! {
+/// Why the index of a partition cannot answer a search under `INDEXED` now.
+#[derive(Copy, Eq)]
+#[non_exhaustive]
+pub enum AvailabilityReason {
+    /// Its vectors have no index yet, and are too many to compare them all under this name.
+    NotBuilt = "is not built yet";
+    /// Too many vectors were written since it was built.
+    BehindWrites = "is behind its writes";
+    /// It cannot be read.
+    Damaged = "is damaged";
 }
 }
 

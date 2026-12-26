@@ -102,6 +102,8 @@ pub(crate) struct StepCounts {
     pub(crate) due_at: Option<i64>,
     /// When a failed step is tried again, on the monotonic clock.
     pub(crate) retry_at: Option<Duration>,
+    /// How many of the vectors that waited when an index was found due are still to be written.
+    pub(crate) waited: u64,
     needed: u64,
     /// Memory was refused at the half that runs share.
     beside: bool,
@@ -297,7 +299,7 @@ impl Job {
             }
             Job::IndexBuild(i) => {
                 let (_, declared) = catalog.vector(i.work.vector)?;
-                if let Ok(part) = vector::partition(view, declared, &i.work.tuple)
+                if let Ok(part) = vector::partition::find(view, declared, &i.work.tuple)
                     && part.is_none_or(|part| part.number != i.work.number)
                 {
                     return None;
@@ -979,11 +981,11 @@ fn steps(
     jobs: &Jobs,
     one: impl Fn(&mut StepContext<'_>) -> Result<JobState>,
 ) -> JobState {
-    let (mut memory, mut again) = {
+    let (mut memory, mut again, mut waited) = {
         let mut list = ordered(&jobs.list);
         let entry = list.iter_mut().find(|s| s.job == *key).unwrap();
         let again = entry.counts.needed > 0 && !entry.counts.beside;
-        (entry.memory.take().unwrap(), again)
+        (entry.memory.take().unwrap(), again, entry.counts.waited)
     };
     let (stack, priority) = (memory.bytes(), key.priority());
     let mut generation = None;
@@ -1006,7 +1008,10 @@ fn steps(
         }
         let purges = jobs.signal.purges.load(SeqCst);
         let free = open.quota.share(true).saturating_sub(open.quota.used());
-        let mut counts = StepCounts::default();
+        let mut counts = StepCounts {
+            waited,
+            ..StepCounts::default()
+        };
         let mut step = StepContext {
             store: &open,
             memory: &mut memory,
@@ -1043,6 +1048,8 @@ fn steps(
             jobs.dirty.store(true, SeqCst);
         }
         saved.finished += counts.finished;
+        waited = counts.waited;
+        saved.waited = waited;
         if counts.finished > 0 || counts.overtaken > 0 {
             saved.overtaken = if counts.overtaken > 0 {
                 saved.overtaken.saturating_add(counts.overtaken)

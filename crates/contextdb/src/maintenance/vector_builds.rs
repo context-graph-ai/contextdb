@@ -62,7 +62,7 @@ impl EngineJob for WaitingVectors {
         drop(view);
         let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let s = staged.work();
-        let n = vector::seal(s.changes, s.catalog, s.quota, &work)?;
+        let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work)?;
         if n == 0 {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }
@@ -76,18 +76,20 @@ impl EngineJob for WaitingVectors {
         Ok(step.go_on(Saved::Yes, n))
     }
 }
-fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
+fn save_step(step: vector::Step, store: &OpenStore, waited: &mut u64) -> Result<(Saved, u64)> {
     let mut staged = store.acquire_commit_lock_for_job()?.begin()?;
     ordered(&store.work_done).vectors_compared += step.compared;
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
     }
     let vectors = ordered(&store.vector_totals).live(step.work.vector);
-    let done = vector::stage_step(step, staged.work().changes, vectors)?;
+    let mut left = *waited;
+    let done = vector::stage_step(step, staged.work().changes, vectors, &mut left)?;
     if staged.changes.is_empty() {
         return Ok((Saved::Overtaken, 0));
     }
     staged.commit(Bookkeeping)?;
+    *waited = left;
     Ok((Saved::Yes, done))
 }
 
@@ -99,7 +101,7 @@ impl EngineJob for IndexBuild {
         let view = view.until(&open.maintenance_signal);
         let vectors = ordered(&open.vector_totals).live(work.vector);
         let base = view.commit();
-        let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
+        let prepare = || vector::prepare_step(work, &view, &catalog, &open.quota, vectors);
         let scoped = || {
             let _stack = open.quota.lease(STACK, "background work")?;
             system::run_at_low_priority(STACK as usize, || {
@@ -119,8 +121,13 @@ impl EngineJob for IndexBuild {
         };
         drop((view, catalog));
         let save = match prepared {
-            Ok(Some(step)) => save_step(step, open),
-            Ok(None) => return Ok(JobState::Done),
+            Ok(Some(prepared)) => save_step(prepared, open, &mut step.counts.waited),
+            Ok(None) => {
+                step.counts.waited = 0;
+                // What waited beside the build may be due for blocks now.
+                open.maintenance_signal.name(commit::VECTORS);
+                return Ok(JobState::Done);
+            }
             Err(error) => Err(error),
         };
         match save {
@@ -139,7 +146,7 @@ impl EngineJob for IndexBuild {
             ) => {
                 let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
                 let s = staged.work();
-                vector::stage_refusal(work, requested_bytes, s.changes, s.catalog, step.memory)?;
+                vector::stage_memory_refusal(work, requested_bytes, s.changes, s.catalog)?;
                 staged.commit(Bookkeeping)?;
                 Err(e)
             }
@@ -161,7 +168,7 @@ fn record_disk_wait(
 ) -> Result<()> {
     let CommittedState { view, catalog } = open.last_committed_state()?;
     if view.commit() == base
-        && let Some(at) = vector::stamp(
+        && let Some(at) = vector::partition_state_hash(
             &view,
             &catalog,
             (work.vector, work.number, Some(&work.tuple)),

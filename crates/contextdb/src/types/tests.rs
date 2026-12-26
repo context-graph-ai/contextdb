@@ -168,6 +168,9 @@ mod examples {
     sample!(crate::user_texts::NotASearch, |_at, _field| {
         crate::user_texts::NotASearch::Join
     });
+    sample!(crate::AvailabilityReason, |_at, _field| {
+        crate::AvailabilityReason::Damaged
+    });
     sample!(Damage, |_at, _field| Damage::Record);
     sample!(Vec<Takes>, |_at, _field| vec![Takes::Word {
         word: "Tulip"
@@ -314,7 +317,7 @@ mod examples {
                 VectorIndexDimensionMismatch { index, expected, actual },
                 UnknownVectorIndex { index },
                 VectorPartitionLimitExceeded { index, max_partitions },
-                VectorIndexedRouteUnavailable { index },
+                VectorIndexedRouteUnavailable { index, reason },
                 VectorIndexedFilterUnserved { index },
                 VectorIndexedNarrowed { index },
                 UseVectorRequiresVectorOrder,
