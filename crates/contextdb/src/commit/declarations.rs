@@ -216,7 +216,7 @@ impl OpenStore {
         Ok(())
     }
 
-    /// Stages one declaration, with the entries of each index and the records of each kept
+    /// Stages one declaration, with the entries of each index and the records of each maintained
     /// count it makes for the rows already there. Returns the tables as they will be, the names
     /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and what it did to the catalog.
     fn stage_declaration(
