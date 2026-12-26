@@ -158,7 +158,7 @@ pub(super) fn beneath(folder: &Path, db: Database) -> (Store, Quota, VectorId, P
     let declared = &catalog.table("docs").expect("the table").vectors[0];
     let column = declared.id;
     let none = Key::from_values(&[], &[]).expect("the key of no values");
-    let entry = partition(&view, declared, &none).expect("read the partition");
+    let entry = partition::find(&view, declared, &none).expect("read the partition");
     drop(view);
     (store, quota, column, entry.expect("the one partition"))
 }
@@ -396,7 +396,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         Damage::Tuple | Damage::Live => {
             let declared = &catalog.table("docs").unwrap().vectors[0];
             let empty = Key::from_values(&[], &[]).unwrap();
-            let mut p = partition(&view, declared, &empty).unwrap().unwrap();
+            let mut p = partition::find(&view, declared, &empty).unwrap().unwrap();
             let tuple = if matches!(damage, Damage::Live) {
                 p.live = u64::MAX;
                 empty
@@ -437,7 +437,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 quantization: Default::default(),
             };
             let read = match kind {
-                Kind::Partition => partition(&view, &declared, &tuple).map(drop),
+                Kind::Partition => partition::find(&view, &declared, &tuple).map(drop),
                 Kind::Ivf => Ivf::read(&view, COLUMN, GROUPED, held).map(drop),
                 Kind::Centroids(groups) => {
                     centroids(&view, COLUMN, number, groups, 16, held).map(drop)
@@ -474,7 +474,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         Damage::Header(sealed, at, number) => {
             let declared = &catalog.table("docs").unwrap().vectors[0];
             let tuple = Key::from_values(&[], &[]).unwrap();
-            let p = partition(&view, declared, &tuple).unwrap().unwrap();
+            let p = partition::find(&view, declared, &tuple).unwrap().unwrap();
             let key = key(1);
             let record = if sealed {
                 VectorRecord::Block(declared.id, p.ivf.unwrap().number, 0)
@@ -532,7 +532,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
             let declared = &catalog.table("docs").expect("docs").vectors[0];
             let column = declared.id;
             let none = Key::from_values(&[], &[]).expect("the partition key");
-            let entry = partition(&view, declared, &none)
+            let entry = partition::find(&view, declared, &none)
                 .expect("read the partition")
                 .expect("one partition");
             let left = matches!(damage, Damage::Left(..));

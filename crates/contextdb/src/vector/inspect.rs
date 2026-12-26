@@ -205,7 +205,7 @@ pub(crate) fn stamp(
     };
     let mut found = None;
     match tuple {
-        Some(tuple) => found = partition::partition(read, column, tuple)?,
+        Some(tuple) => found = partition::find(read, column, tuple)?,
         None => partition::for_each(read, column, None, &mut |_, p| {
             found = (p.number == number).then_some(p);
             Ok(found.is_none())

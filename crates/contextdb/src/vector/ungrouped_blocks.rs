@@ -46,7 +46,7 @@ pub(crate) fn seal(
     let Some((table, column)) = catalog.vector(work.vector) else {
         return Ok(0);
     };
-    let Some(p) = partition::partition(&*changes, column, &work.tuple)? else {
+    let Some(p) = partition::find(&*changes, column, &work.tuple)? else {
         return Ok(0);
     };
     let limit = changes
@@ -159,7 +159,7 @@ pub(super) fn seal_partition(
         }
         writer.push_slot(key, slot);
         let at = [number, block, writer.len() as u32 - 1];
-        partition::hold(changes, (vector, &partition), key, Some(at), held)?;
+        partition::update_slot_places(changes, (vector, &partition), key, Some(at), held)?;
         left -= 1;
         changes.delete_vector(VectorRecord::Pending(vector, number, key))?;
     }

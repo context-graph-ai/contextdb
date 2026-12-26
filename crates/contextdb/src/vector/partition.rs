@@ -181,7 +181,7 @@ const ENTRY: usize = 105;
 
 /// The partition a column has under a key tuple at the committed moment, `None` when it has
 /// none.
-pub(crate) fn partition(
+pub(crate) fn find(
     read: &dyn Read,
     column: &VectorColumn,
     tuple: &Key,
@@ -271,7 +271,7 @@ pub(super) fn selected(
 /// block of `p` any more are let go: only its tail from `first`, its IVF and the IVF being
 /// built hold blocks. A key left with no slot has no record. The copy is allocated at its exact
 /// length, charged to `held` before it is made and given back once it is staged.
-pub(super) fn hold(
+pub(super) fn update_slot_places(
     changes: &mut ChangeSet,
     (vector, p): (VectorId, &Partition),
     key: &Key,

@@ -307,8 +307,7 @@ fn apply_moves<S: AsRef<[u8]>>(
                     entered.unindexed as usize,
                     *pending,
                 )?;
-                *entered =
-                    partition::partition(&*changes, column, tuple)?.expect("a sealed partition");
+                *entered = partition::find(&*changes, column, tuple)?.expect("a sealed partition");
                 Ok(())
             };
         if entered.unindexed > 0 && entered.pending_bytes + more > room {
@@ -543,7 +542,7 @@ fn touch<'a>(
             known
         }
         Entry::Vacant(first) => {
-            let was = partition::partition(read, column, tuple)?;
+            let was = partition::find(read, column, tuple)?;
             let now = was.unwrap_or_default();
             first.insert(Touched { was, now })
         }

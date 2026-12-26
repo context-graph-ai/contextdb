@@ -297,7 +297,7 @@ impl Job {
             }
             Job::IndexBuild(i) => {
                 let (_, declared) = catalog.vector(i.work.vector)?;
-                if let Ok(part) = vector::partition(view, declared, &i.work.tuple)
+                if let Ok(part) = vector::partition::find(view, declared, &i.work.tuple)
                     && part.is_none_or(|part| part.number != i.work.number)
                 {
                     return None;

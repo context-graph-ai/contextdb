@@ -31,7 +31,7 @@ mod calculation {
 }
 mod inspect;
 mod ivf;
-mod partition;
+pub(crate) mod partition;
 mod partition_limit;
 mod purge;
 mod search;
@@ -45,7 +45,6 @@ pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, ve
 pub(crate) use ivf::build::{
     Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
 };
-pub(crate) use partition::partition;
 pub(crate) use partition_limit::Tally;
 pub(crate) use purge::{erase, left_behind};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};

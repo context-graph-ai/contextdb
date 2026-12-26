@@ -123,7 +123,7 @@ impl Tally {
                 counted.into_mut()
             }
             Entry::Vacant(first) => {
-                let partition = partition::partition(read, col, tuple)?;
+                let partition = partition::find(read, col, tuple)?;
                 first.insert(partition.map_or(0, |partition| partition.live))
             }
         };
