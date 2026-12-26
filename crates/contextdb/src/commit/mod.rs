@@ -1,7 +1,7 @@
 //! commit: one store held for writing, what a transaction stages on it, and the one commit
 //! function every write goes through, with the triggers it fires on the way.
 
-mod define;
+mod definitions;
 mod disk_control;
 /// Work a committed change may have left.
 pub(crate) const FREED: u32 = 1;
