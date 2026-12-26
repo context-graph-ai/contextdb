@@ -103,7 +103,7 @@ impl OpenStore {
         };
         self.with_work_recorded(form.as_deref(), generation, (reader, &quota), |work| {
             let before = staged.changes.rows_read.get();
-            let result = self.statement(plan, (text, parsing), params, staged, &quota, work);
+            let result = self.run_checked(plan, (text, parsing), params, staged, &quota, work);
             staged.changes.end_statement();
             let delta = staged.changes.rows_read.get() - before;
             staged.counted += delta;
@@ -111,7 +111,7 @@ impl OpenStore {
         })
     }
 
-    pub(super) fn statement(
+    fn run_checked(
         &self,
         plan: &Plan,
         parsed: (&str, Lease),
