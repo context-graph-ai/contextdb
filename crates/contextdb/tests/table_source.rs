@@ -275,3 +275,41 @@ fn a_join_by_a_cast_reads_the_other_table_by_its_key() {
         );
     }
 }
+
+#[test]
+fn a_join_by_key_casts_nothing_of_a_left_row_that_an_earlier_condition_excludes() {
+    let folder = support::folder("table-source-join-cast-excluded");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE l (k INTEGER PRIMARY KEY, doc JSON)");
+    support::run(&db, "CREATE TABLE r (u UUID PRIMARY KEY)");
+    let case = case_id(1);
+    let doc = contextdb::serde_json::json!({
+        "case": case.to_string(),
+        "pad": "x".repeat(1_200_000),
+    });
+    db.execute(
+        "INSERT INTO l (k, doc) VALUES (1, $doc)",
+        &params! { "doc" => doc },
+    )
+    .expect("insert a large document");
+    db.execute("INSERT INTO r (u) VALUES ($u)", &params! { "u" => case })
+        .expect("insert its case");
+    // Room for the row, and not for reading a field of its document.
+    let limits = contextdb::ReadLimits {
+        memory: contextdb::MemoryLimit::Bytes(24 << 20),
+        ..Default::default()
+    };
+    let session = support::read_session(&db, &folder, false, limits).expect("a read session");
+    let join = |on: &str| {
+        let sql = format!("SELECT l.k FROM l JOIN r ON {on}(l.doc->>'case')::uuid = r.u");
+        session.execute(&sql, &params! {})
+    };
+    let cast = join("").expect_err("the cast of this document does not fit the limit");
+    assert!(
+        matches!(cast, Error::MemoryLimitExceeded { .. }),
+        "the row is large enough to tell whether its cast is worked out: {cast:?}"
+    );
+    let excluded = join("l.k = 2 AND ")
+        .expect("a left row that the condition before the cast excludes is not cast");
+    assert!(excluded.rows().is_empty(), "row 1 is not row 2");
+}
