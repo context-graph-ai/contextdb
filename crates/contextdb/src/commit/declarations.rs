@@ -78,11 +78,6 @@ impl OpenStore {
     pub(crate) fn closing(&self) -> query::Stop<'_> {
         query::Stop::Closing(&self.signal, self.path())
     }
-    /// A view of the newest commit and the tables declared as of it.
-    pub(crate) fn newest(&self) -> Result<(View, Arc<Catalog>)> {
-        self.store.valid()?;
-        ordered(&self.newest).newest(&self.store, &self.quota)
-    }
 
     /// An empty transaction over the newest commit.
     pub(crate) fn begin(&self) -> Result<Staged> {
@@ -122,15 +117,6 @@ impl OpenStore {
             transaction: count.then(|| self.transactions.clone()),
             next: None,
         })
-    }
-
-    pub(super) fn execution_number(&self, view: &View) -> Result<TxId> {
-        let mut last = ordered(&self.numbered);
-        if *last >= u64::MAX - 1 {
-            return Err(view.damaged(Damage::TransactionNumbers));
-        }
-        *last += 1;
-        Ok(TxId(*last))
     }
 
     /// Runs one planned statement inside a transaction. A refusal may leave part of the
@@ -614,11 +600,6 @@ impl OpenStore {
             }
             None => QueryResult::affected(0),
         })
-    }
-
-    pub(crate) fn settings(&self) -> Result<(View, Ceiling)> {
-        let view = self.newest()?.0;
-        Ok((view, *locked(&self.disk)))
     }
 
     /// Every setter validates, stages and commits its row; a value takes effect once committed.

@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod state;
 mod lock;
 pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
@@ -436,54 +437,6 @@ pub(crate) enum CatalogEffect {
     Changed,
     /// It took the place of a declaration of its kind and name.
     Replaced,
-}
-
-/// A matching committed view and catalog. Writers publish it under their commit lock;
-/// file readers acquire their view independently and reuse catalogs by schema commit.
-#[derive(Clone)]
-pub(crate) struct Core {
-    pub(crate) commit: TxId,
-    pub(crate) catalog: Arc<Catalog>,
-    pub(crate) view: Option<View>,
-}
-impl Core {
-    pub(crate) fn load(
-        view: View,
-        kept: &mut Option<(TxId, Arc<Catalog>)>,
-        quota: &Quota,
-    ) -> Result<Self> {
-        let declared = view.schema_commit()?;
-        let catalog = match kept {
-            Some((at, catalog)) if *at == declared => catalog.clone(),
-            _ => Arc::new(Catalog::load(&view, quota)?),
-        };
-        *kept = Some((declared, catalog.clone()));
-        Ok(Self {
-            commit: view.commit(),
-            catalog,
-            view: Some(view),
-        })
-    }
-    pub(crate) fn newest(
-        &mut self,
-        store: &impl crate::store::Viewing,
-        quota: &Quota,
-    ) -> Result<(View, Arc<Catalog>)> {
-        if self.view.is_none() {
-            self.view = Some(store.view_on(quota.standing(), false)?);
-        }
-        Ok((
-            self.view.as_ref().expect("loaded view").clone(),
-            self.catalog.clone(),
-        ))
-    }
-    pub(crate) fn declaration(
-        &self,
-        table: &str,
-        quota: &Quota,
-    ) -> Result<crate::memory::Owned<String>> {
-        self.catalog.declaration(table, quota)
-    }
 }
 
 /// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a

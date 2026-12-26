@@ -343,27 +343,6 @@ impl std::ops::Deref for Draft {
 }
 
 impl OpenStore {
-    /// Makes a commit the newest, returning the previous catalog. A commit with a catalog of
-    /// its own also drops the totals of the columns it dropped.
-    pub(crate) fn adopt(
-        &self,
-        commit: TxId,
-        catalog: Arc<Catalog>,
-        totals: vector::Totals,
-    ) -> Arc<Catalog> {
-        let mut last = ordered(&self.numbered);
-        *last = (*last).max(commit.0);
-        drop(last);
-        let declared = !Arc::ptr_eq(&ordered(&self.newest).catalog, &catalog);
-        ordered(&self.live).merge(totals, declared.then_some(&*catalog));
-        let next = Core {
-            commit,
-            catalog,
-            view: None,
-        };
-        std::mem::replace(&mut *ordered(&self.newest), next).catalog
-    }
-
     /// Finishes a `PURGE` that is not finished yet. A `PURGE` commit leaves a mark that readers
     /// of older states must still be cut off. This cuts off every reader still on a state from
     /// before the purge, so none can read the rows it erased, then writes an empty commit that
