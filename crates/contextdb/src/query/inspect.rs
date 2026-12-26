@@ -981,8 +981,10 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let decided = search::decide(&source, (table, &scope.key, rest), &planned, how)?;
     let refused = search::refusal(mode, &planned, &decided, table.vector_ref(vector));
     for (partition, decided) in planned.iter().zip(&decided) {
+        // A direct read goes past the index.
+        let direct = named || decided.direct;
         let route = match partition.route {
-            Route::Indexed if partition.groups > 1 => "indexed",
+            Route::Indexed if partition.groups > 1 && !direct => "indexed",
             _ => "exact",
         };
         let ivf = |number: u32| match partition.groups {
@@ -1005,11 +1007,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         if rest.is_none() || refused.is_some() {
             continue;
         }
-        let way = if named || decided.direct {
-            "direct"
-        } else {
-            "walk"
-        };
+        let way = if direct { "direct" } else { "walk" };
         lines.push(format!("  filter_route: {way}"));
         if decided.path.is_some() {
             let (m, crossing) = (decided.m, decided.crossing);
