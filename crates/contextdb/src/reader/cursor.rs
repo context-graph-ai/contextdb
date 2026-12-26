@@ -60,7 +60,10 @@ impl Cursor {
         );
         let sinks = WriterSinks::new(session.live.as_ref());
         let connected = sinks.connected();
-        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
+        let reports = sinks.reports(
+            (&session.statements, &session.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let now = system::now_millis(&*session.clock);
         let opened = system::monotonic_millis(&*session.clock);
         let mut form = None;
@@ -166,7 +169,10 @@ impl Cursor {
         .paged(store.page_cache_counts());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
+        let reports = sinks.reports(
+            (&self.counted.0, &self.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let result = (|| {
             check_still_readable((store, writer), &at.view)?;
             query::check_read_limit(

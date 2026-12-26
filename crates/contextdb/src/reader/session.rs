@@ -105,19 +105,20 @@ impl WriterSinks {
         Some(move |sink: &crate::types::SinkDecl| deliveries.connected(sink))
     }
 
-    /// What a `SHOW` is answered from: the status mode is the writer's while it is open, and
-    /// offline otherwise.
+    /// What a `SHOW` is answered from: the statistics and the limits of the session, and the
+    /// status mode, which is the writer's while it is open and offline otherwise.
     pub(super) fn reports<'a>(
         &self,
+        (statements, limits): (&'a Statements, &'a ReadLimits),
         connected: Option<query::Connected<'a>>,
     ) -> query::Reports<'a> {
         query::Reports {
-            statements: None,
+            statements: Some(statements),
             verify: crate::maintenance::verify,
             connected,
             status_mode: (self.0.as_ref()).map_or(StatusMode::Offline, |(_, mode)| *mode),
             settings: None,
-            limits: None,
+            limits: Some(limits),
         }
     }
 }
@@ -248,11 +249,10 @@ impl ReadSession {
         .paged(self.store.page_cache_counts());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        let reports = query::Reports {
-            statements: Some(&self.statements),
-            limits: Some(&self.limits),
-            ..sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>))
-        };
+        let reports = sinks.reports(
+            (&self.statements, &self.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let quota = self.quota.for_statement();
         let (mut seen, mut form) = (None, None);
         let result = (|| {
