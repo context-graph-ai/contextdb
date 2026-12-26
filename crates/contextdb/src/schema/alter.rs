@@ -2,8 +2,8 @@
 //!
 //! An altered table is declared again from its own printed declaration with the change made
 //! to it, so that an ALTER is refused whatever a CREATE TABLE is refused. The table keeps its
-//! number, and every index, kept count and VECTOR column that is still declared keeps its own.
-//! What is no longer declared is staged to leave the store in the same commit.
+//! number, and every index, maintained count and VECTOR column that is still declared keeps its
+//! own. What is no longer declared is staged to leave the store in the same commit.
 
 use super::rules::{self, Count, RankPolicy};
 use super::{Catalog, Kind, RESERVED_PREFIXES, Table, VectorColumn, check, record, render};
@@ -24,7 +24,7 @@ pub(crate) struct Declared {
     pub catalog: Catalog,
     /// The indexes the declaration made on its table, which hold no entry yet.
     pub indexes: Vec<IndexId>,
-    /// The kept counts the declaration made on its table, which hold no record yet.
+    /// The maintained counts the declaration made on its table, which hold no record yet.
     pub counts: Vec<CountId>,
     /// The names of the indexes a `DROP COLUMN ... CASCADE` dropped, in the order they were
     /// made.
@@ -497,7 +497,7 @@ fn again(
     quota: &Quota,
     edit: impl FnOnce(&mut CreateTablePlan, &mut Vec<(IndexDecl, IndexId)>),
 ) -> Result<Table> {
-    // A kept count may be led by an index of CREATE INDEX, so the counts are settled after
+    // A maintained count may be led by an index of CREATE INDEX, so the counts are settled after
     // those indexes are back.
     let mut bare = old.clone();
     bare.meta.kept_counts = None;
