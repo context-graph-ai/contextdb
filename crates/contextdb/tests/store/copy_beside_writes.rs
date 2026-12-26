@@ -136,23 +136,27 @@ fn a_purge_while_a_copy_is_filled_does_not_wait_and_the_copy_starts_over() {
     copy_with_two_purges("purge-beside-copy", being_filled);
 }
 
-/// The writing program of the two tests below. It stops as it saves its PURGE of the rows 1 and 2,
-/// before that is on the disk, and again once other programs see it, where it has told no reader.
+/// The writing program of the tests below. It stops as it saves its PURGE of the rows 1 and 2,
+/// before that is on the disk, again once it is, and again once other programs see it, where it has
+/// told no reader that it was saved.
 fn purges_when_told(folder: &Path) {
     let purging = Arc::new(AtomicBool::new(false));
     let (armed, data) = (purging.clone(), folder.join("data"));
+    let file = move || File::options().write(true).open(&data).unwrap();
     let synced = AtomicBool::new(false);
     let mut options = contextdb::DatabaseOpenOptions::default();
     options.storage = Some(support::storage(move |call| match call {
         Call::Sync if armed.swap(false, SeqCst) => {
             support::say("saving");
             support::hear();
+            file().sync_all().unwrap();
+            support::say("durable");
+            support::hear();
             synced.store(true, SeqCst);
         }
         // The header shows other programs a commit once it is on the disk.
         Call::Write(at @ ..4096, header) if synced.swap(false, SeqCst) => {
-            let file = File::options().write(true).open(&data).unwrap();
-            file.write_all_at(header, at).unwrap();
+            file().write_all_at(header, at).unwrap();
             support::say("saved");
             support::hear();
         }
@@ -186,7 +190,8 @@ fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over
             }
             let mut writer = writer.lock().unwrap();
             writer.ask("purge", "saving");
-            writer.ask("save", "saved");
+            writer.ask("save", "durable");
+            writer.ask("show", "saved");
             writer.kill();
         }
     });
@@ -202,6 +207,56 @@ fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over
     support::close(copy);
     assert_eq!(report.started_over, 1, "once for the PURGE");
     assert_eq!(*restarts.heard.lock().unwrap(), [1]);
+}
+
+#[test]
+fn a_purge_whose_writer_died_as_soon_as_it_was_on_the_disk_is_not_undone_for_a_session_or_a_copy() {
+    const TEST: &str = "copy_beside_writes::a_purge_whose_writer_died_as_soon_as_it_was_on_the_disk_is_not_undone_for_a_session_or_a_copy";
+    if let Some(role) = support::role() {
+        return purges_when_told(&role.folder);
+    }
+    let around = support::folder("purge-on-the-disk");
+    let (folder, dest) = (around.join("store"), around.join("copy"));
+    support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
+    let held = support::open_reader(&folder, None);
+    let held = held.into_one_moment().unwrap();
+    let mut writer = Child::start(TEST, "writer", &folder);
+    writer.expect("open");
+    let writer = Mutex::new(writer);
+    let (watched, first) = (around.clone(), AtomicBool::new(true));
+    let (session, _restarts) = copying(
+        &folder,
+        move || being_filled(&watched),
+        move || {
+            if first.swap(false, SeqCst) {
+                let mut writer = writer.lock().unwrap();
+                writer.ask("purge", "saving");
+                writer.ask("save", "durable");
+                writer.kill();
+            }
+        },
+    );
+    let copied = session.export_snapshot(&dest).map(drop);
+    let read = held.execute("SELECT id FROM t", &params! {});
+    assert!(
+        matches!(read, Err(Error::AuthoritativeErasure)),
+        "a session of a living program does not answer with purged rows: {read:?}"
+    );
+    // The next writer finds the PURGE there, so a copy published after it must not undo it.
+    let db = support::open(&folder);
+    assert_eq!(support::ids(&db, "SELECT id FROM t"), [3]);
+    support::close(db);
+    if dest.exists() {
+        let copy = support::open(&dest);
+        assert_eq!(
+            support::ids(&copy, "SELECT id FROM t"),
+            [3],
+            "the PURGE was on the disk before the copy was published ({copied:?})"
+        );
+        support::close(copy);
+    } else {
+        copied.expect_err("a copy that is not there is not reported as made");
+    }
 }
 
 #[test]
@@ -248,7 +303,8 @@ fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
             }
             std::thread::yield_now();
         };
-        writer.ask("save", "saved");
+        writer.ask("save", "durable");
+        writer.ask("show", "saved");
         writer.kill();
         // One that waited stops as it is published after all.
         go.send(()).unwrap();
