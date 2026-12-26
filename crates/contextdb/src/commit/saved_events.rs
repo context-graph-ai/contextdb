@@ -12,7 +12,7 @@ impl OpenStore {
     /// Stages the commit's statements, selected row or purge events, schedule tick and summary.
     /// The summary is the subscriber notice, and selected routes wake delivery. Bookkeeping
     /// saves a summary only when a route selects its rows.
-    pub(super) fn stage_events(
+    pub(super) fn stage_events_of_commit(
         &self,
         staged: &mut Staged,
         kind: CommitKind<'_>,
@@ -87,7 +87,7 @@ impl OpenStore {
 
     /// The first batch of events over the size limit goes with the write. A change of
     /// retention or disk limits leaves all the work to the job.
-    pub(super) fn stage_old_events_deletion(
+    pub(super) fn stage_deletion_of_old_events_past_retention(
         &self,
         staged: &mut Staged,
         retention: &mut Retention,

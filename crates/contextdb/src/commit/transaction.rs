@@ -278,9 +278,9 @@ impl OpenStore {
         self.stamp_declared_retention(staged)?;
         let vectors = self.stage_records_for_changed_rows(staged)?;
         self.stage_erasure(staged)?;
-        let mut saved = self.stage_events(staged, kind, cause)?;
+        let mut saved = self.stage_events_of_commit(staged, kind, cause)?;
         if saved.summary_saved {
-            self.stage_old_events_deletion(staged, &mut saved.retention)?;
+            self.stage_deletion_of_old_events_past_retention(staged, &mut saved.retention)?;
         }
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
         for name in &staged.changes.void_sinks {
