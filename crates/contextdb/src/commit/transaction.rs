@@ -340,7 +340,7 @@ impl OpenStore {
             let stored = Arc::clone(&ordered(&self.last_committed_state).catalog);
             self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
-        if !staged.definitions_approved {
+        if !staged.plug_in_approved {
             self.call_plug_in(|plugin| plugin.before_commit(changes, staged.source))?;
         }
         staged.check_rows(overtaken)

@@ -124,7 +124,7 @@ impl OpenStore {
         let mut stage = guard.stage(true, &Reader::admin())?;
         let result = self.stage_definitions(&definitions, &mut stage.staged, false);
         let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
-        stage.staged.definitions_approved = true;
+        stage.staged.plug_in_approved = true;
         stage.commit(CommitKind::User)
     }
 
