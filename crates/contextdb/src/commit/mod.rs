@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod save;
 mod saved_events;
 mod purge;
 mod write_parts;
