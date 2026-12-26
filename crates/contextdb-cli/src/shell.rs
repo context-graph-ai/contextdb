@@ -62,43 +62,7 @@ pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, 
         s.run_at_terminal();
         return (succeeded(true, s.refused, s.failed), false);
     }
-    let (lines, input) = std::sync::mpsc::channel();
-    let (end, reading) = (Err(io::ErrorKind::UnexpectedEof.into()), lines.clone());
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "input read beside the statements, so an interrupt wakes a waiting run"
-    )]
-    std::thread::spawn(move || {
-        io::stdin()
-            .lines()
-            .chain([end])
-            .try_for_each(|l| reading.send(l))
-    });
-    let ok = interrupt::with_target(interrupt::Target::Input(lines), || {
-        for line in input {
-            match line {
-                Ok(line) => {
-                    if s.accept_line(&line).is_break() {
-                        return succeeded(false, s.refused, s.failed);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    s.interrupted = true;
-                    return false;
-                }
-                Err(e) => {
-                    let (line, reason) = (s.line_number + 1, e.to_string());
-                    s.output
-                        .error(&Refusal::InputNotText { line, reason }, None);
-                    return false;
-                }
-            }
-        }
-        let rest = std::mem::take(&mut s.pending);
-        let _ = s.run_statement(&rest);
-        succeeded(false, s.refused, s.failed)
-    });
+    let ok = s.run_from_pipe();
     (ok, s.interrupted)
 }
 impl<'a> Shell<'a> {
@@ -145,6 +109,45 @@ impl<'a> Shell<'a> {
         if !self.pending.is_empty() {
             self.output.notice(&Notice::StatementNotEnded);
         }
+    }
+    fn run_from_pipe(&mut self) -> bool {
+        let (lines, input) = std::sync::mpsc::channel();
+        let (end, reading) = (Err(io::ErrorKind::UnexpectedEof.into()), lines.clone());
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "input read beside the statements, so an interrupt wakes a waiting run"
+        )]
+        std::thread::spawn(move || {
+            io::stdin()
+                .lines()
+                .chain([end])
+                .try_for_each(|l| reading.send(l))
+        });
+        interrupt::with_target(interrupt::Target::Input(lines), || {
+            for line in input {
+                match line {
+                    Ok(line) => {
+                        if self.accept_line(&line).is_break() {
+                            return succeeded(false, self.refused, self.failed);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.interrupted = true;
+                        return false;
+                    }
+                    Err(e) => {
+                        let (line, reason) = (self.line_number + 1, e.to_string());
+                        self.output
+                            .error(&Refusal::InputNotText { line, reason }, None);
+                        return false;
+                    }
+                }
+            }
+            let rest = std::mem::take(&mut self.pending);
+            let _ = self.run_statement(&rest);
+            succeeded(false, self.refused, self.failed)
+        })
     }
     /// Ends the run as failed: the terminal, or where the answers go, does not work.
     fn fail(&mut self, error: &impl ToString) {
