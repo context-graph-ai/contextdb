@@ -171,7 +171,7 @@ pub struct InSave<'s> {
     gate: &'s super::Gate,
     /// The count of cancels when the save that fires the code began; `None` for a schedule.
     begun: Option<u64>,
-    pub(super) staged: &'s RefCell<Staged>,
+    pub(super) staged: &'s RefCell<&'s mut Staged>,
     pub(super) reader: &'s Reader,
     _here: PhantomData<*const ()>,
 }
@@ -190,7 +190,7 @@ impl super::OpenTransaction {
     ) -> ScheduleAnswer {
         let mut rows = self.staged;
         rows.kind = super::Staging::Rows;
-        let staged = RefCell::new(rows);
+        let staged = RefCell::new(&mut rows);
         let save = InSave {
             gate: &gate,
             begun: None,
@@ -200,7 +200,7 @@ impl super::OpenTransaction {
         };
         match catch_unwind(AssertUnwindSafe(|| code(&save))) {
             Ok(Ok(())) => ScheduleAnswer::Wrote(Box::new(super::OpenTransaction {
-                staged: staged.into_inner(),
+                staged: rows,
                 _counted: None,
                 next: Some(next),
             })),
@@ -343,17 +343,10 @@ struct Dispatch<'c> {
     through: Option<RowOperation>,
 }
 
-/// A write after host code ran on it. The write comes back even when the code failed, so that
-/// the caller can undo it and let go of its storage transaction.
-pub(crate) struct HostRun {
-    pub(crate) write: Staged,
-    pub(crate) result: Result<()>,
-}
-
 /// Fires every trigger that listens to what `staged` changed.
 ///
 /// When no changed table has a trigger for the kinds of statement that wrote it, the write
-/// comes back at once: no row is read and no memory is taken.
+/// is left as it is: no row is read and no memory is taken.
 ///
 /// A trigger fires once for each table and key, however often the row was staged. A row written
 /// by a trigger's code is looked at after that code returns, one level deeper. A firing beyond
@@ -370,7 +363,7 @@ pub(crate) struct HostRun {
 /// let go when it returns. The statement's answer is thrown away. Its refusal refuses the write
 /// with `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it
 /// is. The rows it wrote fire triggers one level deeper.
-pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
+pub(crate) fn fire(open: &OpenStore, staged: &mut Staged) -> Result<()> {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |op| {
         changes.changed_tables().any(|table| {
@@ -379,10 +372,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
     };
     use RowOperation::{Delete, Insert, Update};
     if staged.erasing == super::Erasure::Purge || ![Insert, Update, Delete].into_iter().any(fires) {
-        return HostRun {
-            write: staged,
-            result: Ok(()),
-        };
+        return Ok(());
     }
     let quota = staged.quota.clone();
     let begun = open.trigger_cancels.load(Relaxed);
@@ -577,10 +567,10 @@ fn set_firing(open: &OpenStore, name: Option<String>) {
 /// Lends the write to `run`, host code, and takes it back when the code returns or panics.
 fn run_callback(
     open: &OpenStore,
-    mut staged: Staged,
+    staged: &mut Staged,
     begun: u64,
     run: impl FnOnce(&InSave<'_>) -> Result<()>,
-) -> HostRun {
+) -> Result<()> {
     // To its callbacks, what was staged before they run is rows, as a statement's rows are.
     if staged.kind == super::Staging::Empty && !staged.changes.is_empty() {
         staged.kind = super::Staging::Rows;
@@ -590,17 +580,13 @@ fn run_callback(
     let reader = staged.reader.clone();
     let staged = RefCell::new(staged);
     let _firing = Firing(open);
-    let result = run(&InSave {
+    run(&InSave {
         gate: &open.gate,
         begun: Some(begun),
         staged: &staged,
         reader: &reader,
         _here: PhantomData,
-    });
-    HostRun {
-        write: staged.into_inner(),
-        result,
-    }
+    })
 }
 
 impl<'c> Dispatch<'c> {

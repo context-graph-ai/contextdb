@@ -56,7 +56,7 @@ impl InSave<'_> {
     ) -> Result<QueryResult> {
         let open = &held.open;
         open.run_with_query_hooks(sql, || {
-            let staged = &mut *self.staged.borrow_mut();
+            let staged = &mut **self.staged.borrow_mut();
             let mark = staged.changes.mark();
             let generation = held.generation;
             let text = (sql, parsing, form);

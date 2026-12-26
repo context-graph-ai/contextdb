@@ -227,10 +227,9 @@ impl OpenStore {
             Ok(overtaken) => overtaken,
             Err(error) => return Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
         };
-        let mut fired = fire(self, staged);
-        match fired.result.and_then(|()| part(&mut fired.write)) {
-            Ok(()) => Ok((fired.write, overtaken)),
-            Err(error) => Err(self.refuse_write_and_delete_old_events(guard, fired.write, error)),
+        match fire(self, &mut staged).and_then(|()| part(&mut staged)) {
+            Ok(()) => Ok((staged, overtaken)),
+            Err(error) => Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
         }
     }
 
