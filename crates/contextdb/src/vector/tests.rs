@@ -1237,7 +1237,17 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
             given.push(("the whole-store check", check.map(drop)));
         }
         for (path, given) in given {
-            if !matches!(&given, Err(Error::StoreCorrupted { path, .. }) if *path == folder) {
+            // An index whose own record cannot be read is not searched: INDEXED is refused with
+            // the reason that SHOW gives. Every other damage is met while records are read.
+            let refused = (what, path) == ("a built IVF too wide", "a search USE VECTOR INDEXED");
+            let told = match &given {
+                Err(Error::VectorIndexedRouteUnavailable { reason, .. }) => {
+                    refused && *reason == crate::user_texts::AvailabilityReason::Damaged
+                }
+                Err(Error::StoreCorrupted { path, .. }) => !refused && *path == folder,
+                _ => false,
+            };
+            if !told {
                 failures.push(format!("{what}, met by {path}: {given:?}"));
             }
         }
