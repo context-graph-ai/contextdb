@@ -121,18 +121,18 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         let report = cycle.vector;
         let commits = support::watermark(&db).get() - before - 1;
         // The vectors the cycle reports done and left, the partitions left, and its commits:
-        // the first seals, the second discovers the build, the third begins, ten
-        // find centroids, one gives every slot its group, one packs, two measure, one switches,
-        // and the nineteenth has nothing to do. The late row sealed in its own commit.
+        // the first writes what waits into blocks and finds that a build is due, the second
+        // begins it, ten find centroids, one gives every slot its group, one writes the groups,
+        // two measure and one switches: 17. The last two have nothing to do. The late row went
+        // into a block in its own commit.
         // Physical compaction can advance on any cycle; it never adds a logical commit to the
         // build and expiry counts below.
         let wanted = match number {
             1 => (2000, 2000, 1, 1),
-            2 => (0, 2000, 1, 0),
-            15 => (2000, 0, 1, 1),
-            16 | 17 => (0, 0, 1, 1),
-            18 => (0, 0, 0, 1),
-            19 => (0, 0, 0, 0),
+            14 => (2000, 0, 1, 1),
+            15 | 16 => (0, 0, 1, 1),
+            17 => (0, 0, 0, 1),
+            18 | 19 => (0, 0, 0, 0),
             _ => (0, 2000, 1, 1),
         };
         assert_eq!(
@@ -147,11 +147,11 @@ fn a_ivf_is_built_in_bounded_cycles_and_switched_in_one() {
         );
         let partition = support::the_partition(&db);
         let probes = support::field(&partition, "probes").clone();
-        if number < 18 {
-            let state = if number <= 2 { "pending" } else { "building" };
+        if number < 17 {
+            let state = if number == 1 { "pending" } else { "building" };
             assert_eq!(state_of(&partition).0, state, "after cycle {number}");
             assert_eq!((lists_of(&partition), probes), (None, Value::Null));
-            let packed = if number < 15 { 0 } else { 2000 };
+            let packed = if number < 14 { 0 } else { 2000 };
             assert_eq!(progress(&partition), [2000, packed, 2000 - packed]);
             // Until the switch every mode returns what EXACT returns.
             every_mode_answers(&db, &query, &format!("after cycle {number}"));
@@ -326,11 +326,14 @@ fn a_ivf_holds_every_live_vector_once_and_no_stale_slot() {
 
 #[test]
 fn a_build_packs_each_slot_live_at_its_source_once_whatever_departs_after() {
-    // Cases (row 1 leaves grouped slot S1 for S2 before the build's source, S2 is sealed before
-    // the build begins, vectors done): row 1 is deleted while the build runs. 17 grouped slots
-    // are live at the source, with S2 when sealed before the build and S1 when row 1 moved
-    // after the source; the case that moves it after also seals S2, one more vector done.
-    let cases = [(true, true, 18), (true, false, 17), (false, false, 19)];
+    // Cases (row 1 leaves grouped slot S1 for S2 before the build begins, S2 is in a block well
+    // before it begins, vectors done). A build takes every vector its rows have when it begins,
+    // those that wait among them: the 17 rows never moved, the new slots of rows 2 and 3, and one
+    // slot of row 1, which is S2 whether it waited or not, or S1 while row 1 has not moved. That
+    // is one slot for each of the 20 rows. Row 1 is deleted while the build runs, which takes
+    // nothing away. The case that moves row 1 after the build began writes S2 into a block beside
+    // the build, one more vector done.
+    let cases = [(true, true, 20), (true, false, 20), (false, false, 21)];
     for (n, (before, early, done)) in cases.into_iter().enumerate() {
         let name = format!("departed-in-build-{n}");
         let (_, db) = support::built(&name, GROUPED, "INDEXING_THRESHOLD 20", 20);
@@ -348,11 +351,9 @@ fn a_build_packs_each_slot_live_at_its_source_once_whatever_departs_after() {
         }
         [2, 3].into_iter().for_each(move_to);
         support::cycle(&db); // discover the build
-        support::cycle(&db); // start from the sealed slots
-        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
-        support::cycle(&db);
-        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT DEFAULT");
+        support::cycle(&db); // begin it with what waits
         assert_eq!(state(&db), "building", "case {n}");
+        assert_eq!(waiting(&db), 0, "case {n}: the build took what waited");
         let mut packed = 0;
         if !before {
             move_to(1);
@@ -600,37 +601,32 @@ fn vectors_an_index_is_due_with_go_into_blocks_below_the_limit() {
 
 #[test]
 fn vectors_written_beside_a_build_wait_until_the_limit() {
-    // 1,000 vectors in blocks make the first index due without the 40 written after them.
-    for limit in [100, 40] {
-        let folder = support::folder(&format!("beside-a-build-{limit}"));
-        let db = support::open(&folder);
+    for (limit, left) in [(100, 40), (40, 0)] {
+        let db = support::open(&support::folder(&format!("beside-a-build-{limit}")));
         support::declare_docs(&db, GROUPED, AT_1000);
-        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
         support::load_docs(&db, 1..=1000, "a", gathered);
-        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
-        assert_eq!((state(&db).0.as_str(), waiting(&db)), ("pending", 0));
-        support::load_docs(&db, 1001..=1040, "a", gathered);
-        let mut built = 0;
-        while state(&db).0 != "idle" {
-            let (now, left) = (state(&db).0, waiting(&db));
-            if limit == 100 || now == "pending" {
-                assert_eq!(left, 40, "{now}: the index is due without what waits");
-            }
-            if now == "building" {
-                built += 1;
-                // From here on 40 are as many as may wait.
-                support::run(&db, &format!("SET UNINDEXED_VECTOR_LIMIT {limit}"));
-                support::cycle(&db);
-                assert!(built > 1 || state(&db).0 == "building", "a build takes steps");
-                let wanted = if limit == 100 { 40 } else { 0 };
-                assert_eq!(waiting(&db), wanted, "beside a build, under a limit of {limit}");
-            } else {
-                support::cycle(&db);
-            }
-            assert!(built < 100, "the build ends");
+        while state(&db).0 == "pending" {
+            support::cycle(&db);
         }
-        assert!(built > 1, "a build was under way while 40 vectors waited");
-        assert_eq!(lists(&db), Some(32), "the square root of the 1,000 it was due with");
+        assert_eq!((state(&db).0.as_str(), waiting(&db)), ("building", 0));
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+        support::load_docs(&db, 1001..=1040, "a", gathered);
+        assert_eq!(waiting(&db), 40, "40 written beside a build are under 100");
+        support::run(&db, &format!("SET UNINDEXED_VECTOR_LIMIT {limit}"));
+        let mut beside = 0;
+        while state(&db).0 != "idle" {
+            support::cycle(&db);
+            assert_eq!(
+                waiting(&db),
+                left,
+                "a build under way takes no more vectors, so only a limit of {limit} decides"
+            );
+            beside += u32::from(state(&db).0 == "building");
+            assert!(beside < 100, "the build ends");
+        }
+        assert!(beside > 0, "the build was still under way after a cycle");
+        let groups = Some(32);
+        assert_eq!(lists(&db), groups, "the square root of the 1,000 it began with");
         each_found_first(&db, 1001..=1040, gathered);
         db.verify().unwrap();
     }
