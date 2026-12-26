@@ -227,15 +227,11 @@ pub(super) fn admit_session(folder: &Path, dir: &File, mark: File) -> Stored<Opt
         return Err(Error::DatabaseOpenInThisProcess { path }.into());
     }
     loop {
-        // The lock on the file `writer`: let go on every return but the one that hands it on
+        // The lock on the file `writer`: let go on every return but the one that hands it on.
         let held = Locked::exclusive(mark.try_clone()?)?;
-        match lock.try_lock_shared() {
-            Ok(()) => {
-                lock.unlock()?;
-                return Ok(Some(held));
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(error)) => return Err(error.into()),
+        if let Ok(free) = Locked::try_shared(&lock)? {
+            free.release()?;
+            return Ok(Some(held));
         }
         let running = writer_running(dir)?;
         held.release()?;
