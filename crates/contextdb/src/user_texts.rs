@@ -198,9 +198,6 @@ macro_rules! user_texts {
     ExplainNotSupported,
     #[error("this statement gives no rows to read")]
     StatementGivesNoRows,
-    #[error("a sort, a group or a set that does not fit in memory cannot have values of two types \
-             in one place of its key, or a VECTOR with NaN, in this version of the library")]
-    MixedKeyNotSupported,
     #[error("a VECTOR column has used up its 4,294,967,296 partition numbers")]
     PartitionNumbersUsedUp,
     // A statement that reads as SQL and cannot run as written.
