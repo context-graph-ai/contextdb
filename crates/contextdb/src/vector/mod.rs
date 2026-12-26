@@ -55,7 +55,7 @@ pub(crate) use inspect::{
 };
 pub(crate) use ivf::build::{
     Step, Work, pending_count, prepare_step, progress, stage_memory_refusal, stage_step,
-    unindexed_work, write_waited,
+    unindexed_work,
 };
 pub(crate) use partition_limit::PartitionLimit;
 pub(crate) use purge::{erase, for_each_departed_key};
