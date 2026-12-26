@@ -7,6 +7,7 @@
 //! its packed members' mean, which supplies the reference for the partition's tail codes.
 
 pub(super) mod build;
+pub(super) mod grouped_blocks;
 
 use std::cmp::Ordering;
 

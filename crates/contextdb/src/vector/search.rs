@@ -13,8 +13,8 @@ use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::calculation::centroids;
 use super::calculation::quantized_vector::{Screen, slot_len, summed};
 use super::ivf::build::usable;
+use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, LEVELS, Place, level};
-use super::pack;
 use super::partition::{self, Grouped, Partition};
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
@@ -206,7 +206,7 @@ fn codes(
         if record != VectorRecord::Binary(asked.vector, number, at) {
             return Err(asked.read.damaged(Damage::BlockCodes));
         }
-        let (codes, count) = pack::codes(asked.read, bytes, asked.dimension)?;
+        let (codes, count) = grouped_blocks::codes(asked.read, bytes, asked.dimension)?;
         more = each(at, &codes, count)?;
         at += 1;
         Ok(more)
@@ -331,7 +331,7 @@ pub(super) fn gap_needed(
     let (mut all, mut seen) = ([0_u64; LEVELS], [0_u64; LEVELS]);
     for block in 0..grouped.blocks {
         let record = VectorRecord::Block(vector, grouped.number, block);
-        pack::with_block(read, record, query.len(), &mut |slots| {
+        grouped_blocks::with_block(read, record, query.len(), &mut |slots| {
             let last = Place {
                 block,
                 slot: slots.len() as u32 - 1,
@@ -453,7 +453,7 @@ pub(super) fn kept_by_width(
     let mut kept = [0; 15];
     for places in found.chunk_by(|one, next| one.0.block == next.0.block) {
         let record = VectorRecord::Block(vector, grouped.number, places[0].0.block);
-        pack::with_block(read, record, dimension, &mut |block| {
+        grouped_blocks::with_block(read, record, dimension, &mut |block| {
             if places.iter().any(|slot| slot.0.slot >= block.len() as u32) {
                 return Err(read.damaged(Damage::BlockSlots));
             }
@@ -813,7 +813,7 @@ impl Found<'_> {
                 .saturating_add(u32::from(places.end.slot > 0));
         for at in span {
             let record = VectorRecord::Block(asked.vector, number, at);
-            pack::with_block(asked.read, record, asked.dimension, &mut |block| {
+            grouped_blocks::with_block(asked.read, record, asked.dimension, &mut |block| {
                 for slot in part(&places, at, block.len()) {
                     self.look(asked, block.slot(slot), &block.key(slot))?;
                 }
@@ -873,7 +873,7 @@ impl Found<'_> {
                 };
                 places.iter().try_for_each(&mut each)
             };
-            pack::companions(
+            grouped_blocks::companions(
                 asked.read,
                 record,
                 asked.dimension,

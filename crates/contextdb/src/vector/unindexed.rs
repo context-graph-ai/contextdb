@@ -8,7 +8,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use super::calculation::quantized_vector::{slot_len, write_slot};
 use super::ivf::build::{self, Build};
-use super::pack;
+use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
 use super::partition_limit::{position, tuples};
 use super::ungrouped_blocks;
@@ -426,7 +426,7 @@ fn empty(
     let (table, column) = catalog.vector(vector).expect("a staged row's column");
     let dimension = table.dimension(column).get();
     if let Some(grouped) = emptied.ivf {
-        for record in pack::records_of(vector, grouped, dimension) {
+        for record in grouped_blocks::records_of(vector, grouped, dimension) {
             changes.delete_vector(record)?;
         }
     }
@@ -769,7 +769,7 @@ fn repair(
             continue;
         }
         let record = VectorRecord::Block(id, under, block);
-        let writer = pack::with_block(&*changes, record, dim, &mut |reader| {
+        let writer = grouped_blocks::with_block(&*changes, record, dim, &mut |reader| {
             room.grow(3 * BLOCK_BYTES as u64)?;
             let (mut writer, _) = BlockWriter::new(dim, None, &[]);
             let blank = vec![0; super::calculation::quantized_vector::slot_len(dim)];
@@ -874,7 +874,7 @@ fn regroup(
         for block in from.block..end.block + u32::from(end.slot > 0) {
             spanned.insert(block);
             let record = VectorRecord::Block(id, g.number, block);
-            pack::with_block(&*changes, record, dim, &mut |owned| {
+            grouped_blocks::with_block(&*changes, record, dim, &mut |owned| {
                 let (lo, len) = (from.max(Place { block, slot: 0 }).slot, owned.len() as u32);
                 let hi = end.min(Place { block, slot: len }).slot;
                 if (from.block == block && from.slot > len)
@@ -928,7 +928,7 @@ fn regroup(
     let starts = &ivf.starts;
     for block in spanned {
         let record = VectorRecord::Block(id, g.number, block);
-        let codes = pack::with_block(&*changes, record, dim, &mut |slots| {
+        let codes = grouped_blocks::with_block(&*changes, record, dim, &mut |slots| {
             room.grow((4 + slots.len() * code_len(dim)) as u64)?;
             let mut codes = vec![0; 4 + slots.len() * code_len(dim)];
             codes[..4].copy_from_slice(&(slots.len() as u32).to_le_bytes());

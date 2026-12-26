@@ -2,20 +2,20 @@
 //! IVF with a binary code of each, measuring how far a search scans and how wide it
 //! takes a binary code's estimate to be, and putting the IVF in force.
 
-use super::calculation::binary_code::{Codes, WIDEST, code_len};
-use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
-use super::calculation::centroids;
-use super::calculation::quantized_vector::slot_len;
-use super::ivf::build::{
+use super::build::{
     Build, Ground, MEASURED, Phase, STEP_COMPARISONS, STEP_SLOTS, Step, left_at, moved,
 };
-use super::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
-use super::partition::{Grouped, Partition, kept};
-use super::search::{gap_needed, kept_by_width};
-use super::ungrouped_blocks::put_block;
 use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};
+use crate::vector::calculation::binary_code::{Codes, WIDEST, code_len};
+use crate::vector::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
+use crate::vector::calculation::centroids;
+use crate::vector::calculation::quantized_vector::slot_len;
+use crate::vector::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
+use crate::vector::partition::{Grouped, Partition, kept};
+use crate::vector::search::{gap_needed, kept_by_width};
+use crate::vector::ungrouped_blocks::put_block;
 
 /// More bytes than the fields of a build's record take besides its lists.
 const FIELDS: u64 = 256;
@@ -58,15 +58,23 @@ fn ivf_of(build: &Build, step: &mut Step, (gap, probes, width): (u32, u32, u8)) 
 }
 
 /// Validates a borrowed block and returns its reader.
-pub(super) fn block<'a>(read: &dyn Read, v: &'a [u8], dim: usize) -> Result<BlockReader<'a>> {
+pub(in crate::vector) fn block<'a>(
+    read: &dyn Read,
+    v: &'a [u8],
+    dim: usize,
+) -> Result<BlockReader<'a>> {
     #[cfg(test)]
-    super::tests::BLOCKS_READ.with(|read| read.set(read.get() + 1));
+    crate::vector::tests::BLOCKS_READ.with(|read| read.set(read.get() + 1));
     let (r, err) = (BlockReader::new(v, dim), || read.damaged(Damage::Block));
     r.is_whole().then_some(r).ok_or_else(err)
 }
 
 /// Validates a borrowed binary-code record and returns it with its slot count.
-pub(super) fn codes<'a>(read: &dyn Read, v: &'a [u8], dim: usize) -> Result<(Codes<'a>, usize)> {
+pub(in crate::vector) fn codes<'a>(
+    read: &dyn Read,
+    v: &'a [u8],
+    dim: usize,
+) -> Result<(Codes<'a>, usize)> {
     let (n, c) = (
         v.len().saturating_sub(4) / code_len(dim),
         Codes::new(v, dim),
@@ -76,7 +84,7 @@ pub(super) fn codes<'a>(read: &dyn Read, v: &'a [u8], dim: usize) -> Result<(Cod
 }
 
 /// Hands `each` the block kept under `record`, read in place.
-pub(super) fn with_block<T>(
+pub(in crate::vector) fn with_block<T>(
     read: &dyn Read,
     record: VectorRecord<'_>,
     dim: usize,
@@ -87,7 +95,7 @@ pub(super) fn with_block<T>(
 }
 
 /// Validates a block and its companion codes against their partition or build owner.
-pub(super) fn companions<T>(
+pub(in crate::vector) fn companions<T>(
     read: &dyn Read,
     record: VectorRecord<'_>,
     dim: usize,
@@ -141,7 +149,7 @@ pub(super) fn companions<T>(
 /// the entries of the list the slots are sorted in and of the two that list is parted into;
 /// the lists of the block being written, and every block and record of binary codes the step
 /// puts.
-pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<()> {
+pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<()> {
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let number = ground.partition.number;
     let mut build = copy(ground, step)?;
@@ -271,7 +279,7 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
             if writer.len() > 0 {
                 put(step, &build, place.block, writer)?;
             }
-            place.block = super::calculation::block::next(place.block)
+            place.block = crate::vector::calculation::block::next(place.block)
                 .ok_or_else(|| read.damaged(Damage::Block))?;
             place.slot = 0;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
@@ -364,7 +372,7 @@ fn question(
 /// keeps the largest gap any of them needed for its ten nearest: how far the centroid of the
 /// furthest group holding one of them falls short of the best centroid's product; and, in the
 /// same pass, at each likeness level the most groups any of them needed (`Build::reach`).
-pub(super) fn measure(
+pub(in crate::vector) fn measure(
     ground: &Ground<'_>,
     step: &mut Step,
     [mut done, mut most]: [u32; 2],
@@ -411,7 +419,11 @@ pub(super) fn measure(
 /// and the one a tail block would keep of it, from the partition's mean, so that the one
 /// width serves a search of the IVF and of its tail. When the last is asked, the width
 /// is the least that kept 99 in 100 of all the neighbours asked for, and 0 when none did.
-pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 15])) -> Result<()> {
+pub(in crate::vector) fn width(
+    ground: &Ground<'_>,
+    step: &mut Step,
+    at: ([u32; 4], [u32; 15]),
+) -> Result<()> {
     let ([gap, mut probes, mut done, mut asked], mut keeps) = at;
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let build = copy(ground, step)?;
@@ -479,7 +491,7 @@ pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 1
 /// removes what it replaces: the IVF the build read, the tail blocks it read with their
 /// binary codes, and the records of the build: all of them, or all but its own when some slot
 /// it read was stale, and its own, which stays for [`sweep`].
-pub(super) fn switch(
+pub(in crate::vector) fn switch(
     ground: &Ground<'_>,
     step: &mut Step,
     (gap, probes, width): (u32, u32, u8),
@@ -551,7 +563,7 @@ fn release(
 
 /// After the switch, removes up to 4,096 deletions through the source commit, inclusive.
 /// Newer deletions stay for the next build. When none is left, removes the build record.
-pub(super) fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
+pub(in crate::vector) fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
     let (vector, number) = (step.work.vector, ground.partition.number);
     let cutoff = ground.partition.building.map_or(0, |(_, source)| source);
     let first = Key::from_values(&[], &[])?;
@@ -591,7 +603,7 @@ pub(super) fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Res
 }
 
 /// Every record owned by an IVF.
-pub(super) fn records_of(
+pub(in crate::vector) fn records_of(
     vector: VectorId,
     grouped: Grouped,
     dimension: usize,

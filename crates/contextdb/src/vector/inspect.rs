@@ -232,7 +232,7 @@ fn owned(
     p.ivf
         .into_iter()
         .chain(from)
-        .flat_map(move |g| super::pack::records_of(id, g, n))
+        .flat_map(move |g| super::ivf::grouped_blocks::records_of(id, g, n))
         .chain(written)
         .chain((p.first..p.blocks).map(move |at| VectorRecord::Block(id, p.number, at)))
 }
@@ -270,11 +270,14 @@ pub(crate) fn owners(
         }
         for record in owned(id, p, b.as_ref(), n) {
             match record {
-                VectorRecord::Block(..) => {
-                    super::pack::companions(read, record, n, (&p, b.as_ref()), None, &mut |_| {
-                        Ok(())
-                    })?
-                }
+                VectorRecord::Block(..) => super::ivf::grouped_blocks::companions(
+                    read,
+                    record,
+                    n,
+                    (&p, b.as_ref()),
+                    None,
+                    &mut |_| Ok(()),
+                )?,
                 VectorRecord::Mean(_, number) => {
                     ivf::mean(read, id, number, n, held)?;
                 }
@@ -307,7 +310,7 @@ pub(crate) fn verify_record(
     bytes: &[u8],
     cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
-    use super::pack;
+    use super::ivf::grouped_blocks;
     use super::partition::{self, kept};
     use VectorRecord::*;
     let damage = || read.damaged(Damage::VectorOwner);
@@ -359,7 +362,14 @@ pub(crate) fn verify_record(
                 }
                 Ok(())
             };
-            return pack::companions(read, record, n, (p, b.as_ref()), Some(bytes), &mut rows);
+            return grouped_blocks::companions(
+                read,
+                record,
+                n,
+                (p, b.as_ref()),
+                Some(bytes),
+                &mut rows,
+            );
         }
         Assigned(_, number, place) => {
             let (p, build) = owner(number)?;
@@ -367,7 +377,7 @@ pub(crate) fn verify_record(
             if b.number != number || place >= b.blocks() {
                 return Err(damage());
             }
-            pack::with_block(read, b.block(id, p.number, place), n, &mut |block| {
+            grouped_blocks::with_block(read, b.block(id, p.number, place), n, &mut |block| {
                 Ok(bytes.len() == 2 * block.len()
                     && bytes.as_chunks::<2>().0.iter().all(|pair| {
                         let group = u16::from_le_bytes(*pair);

@@ -31,7 +31,6 @@ mod calculation {
 }
 mod inspect;
 mod ivf;
-mod pack;
 mod partition;
 mod partition_limit;
 mod search;

@@ -7,6 +7,7 @@
 //! one commit. A step is worked out from one committed moment with no lock held, and staged
 //! under the commit lock only if the build has not moved since.
 
+use super::grouped_blocks;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -17,7 +18,6 @@ use crate::vector::calculation::centroids::{
     sampled,
 };
 use crate::vector::ivf::{self, LEVELS, Place, centroids_per_record};
-use crate::vector::pack;
 use crate::vector::partition::{self, Grouped, Partition, kept};
 use crate::vector::ungrouped_blocks;
 
@@ -678,19 +678,19 @@ pub(crate) fn prepare(
     match ground.build.phase {
         Phase::Train { round } => train(&ground, &mut step, round)?,
         Phase::Assign { next } => assign(&ground, &mut step, next)?,
-        Phase::Pack { group } => pack::pack(&ground, &mut step, group)?,
-        Phase::Measure { done, most } => pack::measure(&ground, &mut step, [done, most])?,
+        Phase::Pack { group } => grouped_blocks::pack(&ground, &mut step, group)?,
+        Phase::Measure { done, most } => grouped_blocks::measure(&ground, &mut step, [done, most])?,
         Phase::Width {
             gap,
             probes,
             done,
             asked,
             kept,
-        } => pack::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
+        } => grouped_blocks::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
         Phase::Switch { gap, probes, width } => {
-            pack::switch(&ground, &mut step, (gap, probes, width))?
+            grouped_blocks::switch(&ground, &mut step, (gap, probes, width))?
         }
-        Phase::Sweep { block } => pack::sweep(&ground, &mut step, block)?,
+        Phase::Sweep { block } => grouped_blocks::sweep(&ground, &mut step, block)?,
     }
     Ok(Some(step))
 }
@@ -986,7 +986,7 @@ fn input<T>(
     each: &mut dyn FnMut(&BlockReader<'_>) -> Result<T>,
 ) -> Result<T> {
     let record = (ground.build).block(ground.column.id, ground.partition.number, place);
-    pack::with_block(ground.read, record, ground.dimension, each)
+    grouped_blocks::with_block(ground.read, record, ground.dimension, each)
 }
 
 /// Whether a slot was already departed at the build's source fence.

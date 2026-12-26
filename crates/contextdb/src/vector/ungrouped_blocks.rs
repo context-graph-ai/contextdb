@@ -5,7 +5,7 @@ use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::quantized_vector::slot_len;
 use super::ivf;
 use super::ivf::build::Work;
-use super::pack;
+use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
@@ -139,7 +139,8 @@ pub(super) fn seal_partition(
         None => 0,
     };
     let begun = |b: &[u8]| {
-        pack::block(&*changes, b, dimension).map(|_| BlockWriter::new(dimension, Some(b), &keys))
+        grouped_blocks::block(&*changes, b, dimension)
+            .map(|_| BlockWriter::new(dimension, Some(b), &keys))
     };
     let (mut writer, mut left) = if open {
         let last = VectorRecord::Block(vector, number, block);
@@ -197,7 +198,7 @@ pub(super) fn recode(
         return changes.delete_vector(code);
     };
     let block = VectorRecord::Block(vector, under, at);
-    let codes = pack::with_block(&*changes, block, dimension, &mut |slots| {
+    let codes = grouped_blocks::with_block(&*changes, block, dimension, &mut |slots| {
         held.grow((4 + slots.len() * code_len(dimension)) as u64)?;
         Ok(codes_of(slots, dimension, &mut |_| mean))
     })?;
