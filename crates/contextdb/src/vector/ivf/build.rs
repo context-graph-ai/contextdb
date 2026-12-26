@@ -32,7 +32,7 @@
 use super::{assign, grouped_blocks, measure_search, train};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
-use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
+use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord, View};
 use crate::types::{Damage, Result, VectorSearchMode};
 use crate::user_texts::AvailabilityReason;
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
@@ -114,6 +114,8 @@ pub(crate) struct Step {
     /// The partition's number when the step was worked out, and the build's number and count
     /// of steps then; `None` for the step that begins a build.
     pub(in crate::vector) at: (u32, Option<(u32, u64)>),
+    /// What [`write_waited`] has still to write of what waited when it was first called.
+    pub(in crate::vector) waited: Option<Waited>,
     /// The records the step writes and removes. A build's records hold no key, so they
     /// outlive what they were read from.
     pub(in crate::vector) puts: Vec<(VectorRecord<'static>, Vec<u8>)>,
@@ -137,6 +139,12 @@ pub(crate) struct Step {
     pub(in crate::vector) held: Lease,
 }
 
+/// The vectors of a partition that waited at a moment, from a key on.
+pub(in crate::vector) struct Waited {
+    pub moment: View,
+    pub from: Key,
+}
+
 /// What a build is given to work on: one partition at one committed moment.
 pub(in crate::vector) struct Ground<'a> {
     pub read: &'a dyn Read,
@@ -150,8 +158,8 @@ pub(in crate::vector) struct Ground<'a> {
 /// rows have a vector in the column, every partition together; the column is at its size when
 /// that is its `effective_indexing_threshold` or more, or when it declares `SEARCH_MODE INDEXED`.
 ///
-/// The vectors outside its IVF are those in ungrouped blocks and those that wait: the step that
-/// begins a build writes the waiting ones into blocks first, so the build takes them all.
+/// The vectors outside its IVF are those in ungrouped blocks and those that wait: a build takes
+/// the waiting ones too, which [`write_waited`] writes into blocks before it begins.
 ///
 /// In a column at its size: the partition has no IVF and at least the column's `grouped_from`
 /// vectors outside it (a hundredth of `effective_indexing_threshold`, and one at least); or it has
@@ -333,6 +341,7 @@ pub(crate) fn prepare_step(
         column: column.clone(),
         dimension,
         at: (partition.number, None),
+        waited: None,
         puts: Vec::new(),
         removes: Vec::new(),
         departed: Vec::new(),
@@ -383,15 +392,49 @@ pub(crate) fn prepare_step(
     Ok(Some(step))
 }
 
+/// Stages, for the step that begins a build, one block of the vectors that wait, and answers how
+/// many, and whether another call in a commit after this one has more to write; for any other step
+/// nothing. A build takes in what waited at the first call. Its keys are passed once, in their
+/// order, so the calls come to an end however many vectors come meanwhile: a key among them whose
+/// vector changes is taken as it is when it is passed, and one that comes later waits on.
+pub(crate) fn write_waited(
+    step: &mut Step,
+    changes: &mut ChangeSet,
+    vectors: u64,
+) -> Result<(u64, bool)> {
+    let (column, tuple, held) = (&step.column, &step.work.tuple, &mut step.held);
+    let found = partition::find(&*changes, column, tuple)?;
+    let Some(mut partition) = found.filter(|partition| partition.number == step.at.0) else {
+        return Ok((0, false));
+    };
+    if step.at.1.is_some()
+        || step.waited.is_none()
+            && !due(&partition, column, vectors)
+            && !ivf_is_damaged(&*changes, column.id, &partition, held)?
+    {
+        return Ok((0, false));
+    }
+    let waited = step.waited.take().unwrap_or_else(|| Waited {
+        moment: changes.base().clone(),
+        from: Key::from_bytes(&[]),
+    });
+    let at = (column, step.dimension.get());
+    let to = (tuple, &mut partition);
+    let (done, left) =
+        ungrouped_blocks::write_block(changes, at, to, held, STEP_SLOTS as usize, Some(&waited))?;
+    step.waited = left.map(|from| Waited { from, ..waited });
+    Ok((done, step.waited.is_some()))
+}
+
 /// Stages a step, under the commit lock, over the newest moment. Stages nothing and answers
 /// zero when the partition is gone or has another number, or is not building the IVF,
 /// at the count of steps, the step was worked out for: the one place that is checked. A step
 /// that begins a build stages nothing either when no IVF is due any more. Otherwise
 /// answers how many vectors the step finished.
 ///
-/// The step that begins a build writes a block of the vectors that wait, and goes no further while
-/// more of them do. With the last of them it takes the build's number from the column's run of partition
-/// numbers, writes the build's record, and closes the partition's ungrouped blocks. Any other
+/// The step that begins a build comes after [`write_waited`]. It takes the build's number from the
+/// column's run of partition numbers, writes the build's record, and closes the partition's
+/// ungrouped blocks. Any other
 /// stages its records, and writes the partition's record again, from what it says now, when
 /// it stages the mean, puts an IVF in force or removes the build's record.
 pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> Result<u64> {
@@ -420,22 +463,13 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         {
             return Ok(0);
         }
-        partition.needing = 0;
-        // What waits goes into blocks first, one in each commit, and the build begins in the commit
-        // of the last.
-        let at = (&step.column, dimension);
-        let to = (tuple, &mut partition);
-        let done = ungrouped_blocks::write_block(changes, at, to, &mut held, STEP_SLOTS as usize)?;
-        if partition.pending > 0 {
-            return Ok(done);
-        }
         let next = VectorNumber::NextPartition(vector);
         let number = changes.vector_number(next)?;
         let number =
             u32::try_from(number).map_err(|_| crate::types::Error::PartitionNumbersUsedUp)?;
         changes.put_vector_number(next, u64::from(number) + 1)?;
         let slots = partition.ivf.map_or(0, |ivf| ivf.slots) + partition.ungrouped_slots;
-        let stale = slots > partition.live;
+        let stale = slots + u64::from(partition.pending) > partition.live;
         let grouped = sized(&step.column, vectors) && slots >= step.column.grouped_from();
         let mut groups = if grouped { groups_for(slots) } else { 1 };
         let mut reusing = false;
@@ -489,9 +523,10 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         };
         changes.put_vector(own, build.encode())?;
         partition.building = Some((number, changes.base().commit().0));
+        partition.needing = 0;
         partition.closed = partition.ungrouped_end;
         changes.put_vector(entry, partition.encode())?;
-        return Ok(done);
+        return Ok(0);
     };
     // The step goes on with the build it was worked out for.
     let Some(build) = build.filter(|build| (build.number, build.steps) == (number, steps)) else {

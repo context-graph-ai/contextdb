@@ -5,7 +5,7 @@ use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::quantized_vector::{quantized_len, valid_quantized};
 use super::ivf;
-use super::ivf::build::{STEP_SLOTS, Work};
+use super::ivf::build::{STEP_SLOTS, Waited, Work};
 use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
 use crate::memory::{Lease, Quota};
@@ -70,26 +70,37 @@ pub(crate) fn write_waiting(
         (&work.tuple, &mut p),
         &mut held,
         STEP_SLOTS as usize,
+        None,
     )
+    .map(|(moved, _)| moved)
 }
 
 /// Stages one block of the vectors that wait in `partition`, filed under `tuple`: `most` at most.
-/// Writes the partition's record with it, and answers how many went in.
+/// Writes the partition's record with it, and answers how many went in and the key of the first
+/// left. With `waited`, only those that waited then, from its key on, as they are now.
 pub(super) fn write_block(
     changes: &mut ChangeSet,
     (column, dimension): (&VectorColumn, usize),
     (tuple, partition): (&Key, &mut Partition),
     held: &mut Lease,
     most: usize,
-) -> Result<u64> {
+    waited: Option<&Waited>,
+) -> Result<(u64, Option<Key>)> {
     if partition.pending == 0 {
-        return Ok(0);
+        return Ok((0, None));
     }
     let before = held.bytes();
     held.grow(BLOCK_BYTES as u64)?;
     let pending = changes.vector_number(VectorNumber::Pending)?;
     let at = (column, dimension);
-    let moved = write_pending(changes, at, (tuple, *partition), held, most, pending)?;
+    let moved = write_pending(
+        changes,
+        at,
+        (tuple, *partition),
+        held,
+        (most, waited),
+        pending,
+    )?;
     held.shrink(held.bytes() - before);
     *partition = partition::find(&*changes, column, tuple)?.expect("a partition with blocks");
     Ok(moved)
@@ -102,48 +113,55 @@ pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
 
 /// Stages the move into one block of the waiting vectors of `column`'s `partition`, which is filed
 /// under `tuple`: the first ones in the order they are read, as many as the block takes, and at
-/// most `most`. `remaining` wait over every column. Answers how many it moved.
+/// most `most`, of all or of those `waited`. `remaining` wait over every column. Answers how many
+/// it moved, and the key of the first it left.
 pub(super) fn write_pending(
     changes: &mut ChangeSet,
     (column, dimension): (&VectorColumn, usize),
     (tuple, mut partition): (&Key, Partition),
     held: &mut Lease,
-    most: usize,
+    (most, waited): (usize, Option<&Waited>),
     remaining: u64,
-) -> Result<u64> {
+) -> Result<(u64, Option<Key>)> {
     let (vector, number) = (column.id, partition.number);
-    let first = Key::from_values(&[], &[])?;
+    let first = Key::from_bytes(&[]);
+    let (from, first): (&dyn Read, _) = match waited {
+        Some(waited) => (&waited.moment, &waited.from),
+        None => (&*changes, &first),
+    };
     let (mut keys, mut slots): (Vec<Key>, Vec<u8>) = (Vec::new(), Vec::new());
-    let (mut room, mut moved_bytes) = (0, 0);
-    changes.vectors(
-        VectorRecord::Pending(vector, number, &first),
-        &mut |record, quantized| {
-            let VectorRecord::Pending(id, part, key) = record else {
-                return Ok(false);
-            };
-            if (id, part) != (vector, number) {
-                return Ok(false);
+    let (mut room, mut moved_bytes, mut next) = (0, 0, None);
+    let mut take = |key: &Key, quantized: &[u8]| {
+        if !valid_quantized(quantized, dimension) {
+            return Err(changes.damaged(Damage::PendingVector));
+        }
+        let more = bytes(dimension, key);
+        if keys.is_empty() {
+            room = partition.room(more);
+        }
+        if keys.len() == most || moved_bytes + more > room {
+            next = Some(key.clone());
+            return Ok(false);
+        }
+        moved_bytes += more;
+        held.room(&mut keys, most)?;
+        held.grow((key.as_bytes().len() + quantized.len()) as u64)?;
+        keys.push(key.clone());
+        slots.extend_from_slice(quantized);
+        Ok(true)
+    };
+    let from_first = VectorRecord::Pending(vector, number, first);
+    from.vectors(from_first, &mut |record, quantized| match record {
+        VectorRecord::Pending(id, part, key) if (id, part) == (vector, number) => match waited {
+            None => take(key, quantized),
+            Some(_) => {
+                partition::kept(&*changes, record, |now| take(key, now))?.unwrap_or(Ok(true))
             }
-            if !valid_quantized(quantized, dimension) {
-                return Err(changes.damaged(Damage::PendingVector));
-            }
-            let more = bytes(dimension, key);
-            if keys.is_empty() {
-                room = partition.room(more);
-            }
-            if moved_bytes + more > room {
-                return Ok(false);
-            }
-            moved_bytes += more;
-            held.room(&mut keys, most)?;
-            held.grow((key.as_bytes().len() + quantized.len()) as u64)?;
-            keys.push(key.clone());
-            slots.extend_from_slice(quantized);
-            Ok(keys.len() < most)
         },
-    )?;
+        _ => Ok(false),
+    })?;
     if keys.is_empty() {
-        return Ok(0);
+        return Ok((0, next));
     }
     let len = quantized_len(dimension);
 
@@ -202,7 +220,7 @@ pub(super) fn write_pending(
     let left = remaining.checked_sub(moved);
     let left = left.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     changes.put_vector_number(VectorNumber::Pending, left)?;
-    Ok(moved)
+    Ok((moved, next))
 }
 
 /// Stages again the binary codes of a block of `under` from `mean`, or, with none, removes them.

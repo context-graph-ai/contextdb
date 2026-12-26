@@ -310,7 +310,9 @@ fn apply_moves<S: AsRef<[u8]>>(
                 let mut held = quota.lease(0, "maintenance")?;
                 let at = (column, table.dimension(column).get());
                 let to = (tuple, entered);
-                *pending -= ungrouped_blocks::write_block(changes, at, to, &mut held, usize::MAX)?;
+                let most = usize::MAX;
+                *pending -=
+                    ungrouped_blocks::write_block(changes, at, to, &mut held, most, None)?.0;
                 Ok(())
             };
         // No UNINDEXED_VECTOR_LIMIT is set, and with it what waits is more than the block has room
