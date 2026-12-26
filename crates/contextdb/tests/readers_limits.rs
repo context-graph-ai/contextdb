@@ -32,7 +32,11 @@ fn each_read_limit_refuses_by_name() {
     assert_eq!(defaults.result_bytes, Some(4 << 20));
     assert_eq!(defaults.work, None, "no default work ceiling");
     assert_eq!(defaults.statement_timeout, Some(Duration::from_secs(5)));
-    assert_eq!(defaults.memory, MemoryLimit::from_mib(16));
+    assert_eq!(
+        defaults.memory,
+        MemoryLimit::Default,
+        "the size follows the limit of the program that opens the session"
+    );
     assert_eq!(defaults.cursor_page_rows, 100);
     assert_eq!(defaults.cursor_page_bytes, 1 << 20);
     assert_eq!(defaults.cursor_idle, Some(Duration::from_secs(300)));
@@ -342,6 +346,44 @@ fn a_reader_given_the_default_memory_has_sixteen_mebibytes() {
         db.read_session(max),
         Err(Error::InvalidValue { .. })
     ));
+}
+
+#[test]
+fn a_session_of_a_program_with_a_small_limit_has_a_quarter_of_it_and_at_least_four_mebibytes() {
+    // The program's limit and what a session gets, in MiB: past 64 it has the 16 of any reader.
+    for (limit, share) in [(12, 4), (16, 4), (32, 8), (48, 12), (64, 16), (128, 16)] {
+        let folder = support::folder(&format!("session-share-{limit}"));
+        let db = support::open_limited(&folder, limit << 20);
+        support::declare(&db);
+        support::insert(&db, 1..=300);
+        let session = db.read_session(ReadLimits::default()).unwrap();
+        assert_eq!(
+            support::memory_shown(&session, "limit"),
+            Value::Int64(share << 20),
+            "under a limit of {limit} MiB"
+        );
+        let mut sorted = support::ids(&session, "SELECT id FROM t ORDER BY name DESC");
+        sorted.reverse();
+        let every: Vec<i64> = (1..=300).collect();
+        assert_eq!(sorted, every, "a sort of 300 rows has room in {share} MiB");
+        drop(session);
+        support::close(db);
+    }
+}
+
+#[test]
+fn a_session_that_declares_its_memory_has_that_much_under_a_small_limit_of_the_program() {
+    let db = support::open_limited(&support::folder("session-declared-memory"), 32 << 20);
+    let declared = ReadLimits {
+        memory: MemoryLimit::Bytes(12 << 20),
+        ..ReadLimits::default()
+    };
+    let session = db.read_session(declared).unwrap();
+    assert_eq!(
+        support::memory_shown(&session, "limit"),
+        Value::Int64(12 << 20),
+        "what the program asks for is not changed to a quarter, which is 8 MiB"
+    );
 }
 
 #[test]

@@ -377,7 +377,10 @@ fn pages_a_stopped_reader_retains_count_against_the_disk_limit_until_it_ends() {
     }
     let test = "pages_a_stopped_reader_retains_count_against_the_disk_limit_until_it_ends";
     let folder = support::folder("reader-retains-pages");
-    let db = support::open(&folder);
+    // A write waits for a reader at work no longer than for a trigger's code: here not at all.
+    let mut options = DatabaseOpenOptions::default();
+    options.callback_wait = Some(Duration::ZERO);
+    let db = support::open_with(&folder, options).unwrap();
     support::declare_current_only(&db);
     support::insert_together(&db, 1..=ROWS);
     let flip = |n: u32| format!("UPDATE t SET tag = tag {} 1", ["+", "-"][(n % 2) as usize]);
@@ -386,12 +389,16 @@ fn pages_a_stopped_reader_retains_count_against_the_disk_limit_until_it_ends() {
     (0..8).for_each(|n| drop(support::run(&db, &flip(n))));
     let mut reader = scanner_stopped_inside_its_scan(test, &folder, ROWS);
     let refused = (0..8).find_map(|n| db.execute(&flip(n), &params! {}).err());
+    let names_the_reader = "a reader on an older commit holds the freed space; end that reader or \
+                            raise the disk limit";
     assert!(
-        matches!(refused, Some(Error::DiskLimitExceeded { .. })),
-        "pages the stopped reader retains are not free: {refused:?}"
+        matches!(&refused, Some(Error::DiskLimitExceeded { help, .. }) if help.to_string() == names_the_reader),
+        "a reader that stands still keeps its pages, so the write is refused and names it: \
+         {refused:?}"
     );
+    // The reader was told while it stood still: it gives no rows, and says why.
     reader.tell("go");
-    reader.expect(&format!("scanned {ROWS}"));
+    reader.expect("ended for a write");
     reader.end();
     support::cycle(&db);
     support::run(&db, &flip(0));
@@ -757,8 +764,15 @@ fn scanner(role: &support::Role) {
     let rows = role.number("rows") as i64;
     let (reader, scanning, reads) = support::reader_pausing(role);
     scanning.store(true, Ordering::SeqCst);
-    let seen = support::rows(&reader, support::SCAN);
+    let seen = reader.execute(support::SCAN, &params! {});
     scanning.store(false, Ordering::SeqCst);
+    if let Err(Error::ReadEndedForWrite {
+        held: contextdb::HeldByRead::OldRows,
+    }) = seen
+    {
+        return support::say("ended for a write");
+    }
+    let seen = seen.unwrap().rows().to_vec();
     let wanted: Vec<Vec<Value>> = (1..=rows).map(support::row).collect();
     support::assert_same_rows(&seen, &wanted, "the rows of the moment the scan began at");
 

@@ -1,6 +1,8 @@
 //! A store is one folder: made with no configuration, the same after close and reopen, and held
 //! for writing by one process at a time, for as long as that process has it open and no longer.
 
+#[path = "store/copy_beside_writes.rs"]
+mod copy_beside_writes;
 mod support;
 
 use contextdb::{Database, DatabaseOpenOptions, Error, ReadSession, StoreId, Value, params};

@@ -336,6 +336,14 @@ pub fn data_file(folder: &Path) -> u64 {
         .len()
 }
 
+/// The bytes that `SHOW DISK_LIMIT` says the store takes, temporary files included.
+pub fn used_bytes(on: &impl Run) -> u64 {
+    match rows(on, "SHOW DISK_LIMIT")[0][1] {
+        Value::Int64(used) => used as u64,
+        ref other => panic!("SHOW DISK_LIMIT used {other:?}"),
+    }
+}
+
 /// The id of the event at `index` in commit `commit`.
 pub fn event_id(commit: u64, index: u64) -> EventId {
     format!("{commit}.{index}").parse().expect("an event id")
@@ -473,14 +481,17 @@ pub fn assert_format_refusal(error: &Error, says: &[&str]) {
     assert!(!damage, "a format refusal never reads as damage: {text}");
 }
 
-/// Brings an empty store to its disk limit with every free page held: 400 rows deleted under
-/// a reader on the commit before, then a row that takes the free pages left but those the
-/// commit of the limit takes for its setting and its two events, and the file's length as the
-/// limit. While the returned reader lives, a writer starts at zero free pages,
-/// so its admission itself waits for maintenance, and a cycle can give back nothing.
-pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
+/// The history of a table that keeps no old version of a row.
+pub const NO_VERSIONS: &str = "HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST";
+
+/// Declares `t` with 400 rows, a page each. `history` says whether it keeps old versions too:
+/// with [`NO_VERSIONS`] only a read keeps the pages of its deleted rows from use.
+pub fn fill_pages(db: &Database, history: &str) {
     run(db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
-    run(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    run(
+        db,
+        &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT) {history}"),
+    );
     let tx = db.transaction().unwrap();
     for id in 1..=400 {
         let row = params! { "id" => id, "body" => letters(id, 3000) };
@@ -488,14 +499,82 @@ pub fn pinned_at_the_limit(db: &Database, folder: &Path) -> ReadSession {
             .unwrap();
     }
     tx.commit().unwrap();
-    let held = db.read_session(Default::default()).unwrap();
-    let held = held.into_one_moment().unwrap();
+}
+
+/// Deletes the rows of [`fill_pages`] and brings the store to its disk limit. One more row takes
+/// the free pages left but those the commit of the limit takes for its setting and its two events.
+/// The limit is the file's length and `spare_pages` more.
+pub fn delete_to_the_limit(db: &Database, folder: &Path, spare_pages: u64) {
     run(db, "DELETE FROM t");
     let row = params! { "id" => 2, "body" => letters(2, 750) };
     db.execute("INSERT INTO t VALUES ($id, $body)", &row)
         .expect("the free pages left hold one row");
-    db.set_disk_limit(data_file(folder)).unwrap();
+    db.set_disk_limit(data_file(folder) + spare_pages * 4096)
+        .unwrap();
+}
+
+/// Brings a store to its disk limit while what `hold` returns keeps the old rows of `t`: it is a
+/// read that began before they were deleted.
+pub fn full_beside<T>(
+    db: &Database,
+    folder: &Path,
+    spare_pages: u64,
+    history: &str,
+    hold: impl FnOnce() -> T,
+) -> T {
+    fill_pages(db, history);
+    let held = hold();
+    delete_to_the_limit(db, folder, spare_pages);
     held
+}
+
+/// [`full_beside`] a transaction, with no page to spare. While the transaction is open, a writer
+/// starts at zero free pages, so its admission itself waits for maintenance, and a cycle can give
+/// back nothing. A read of a session would be ended for the writer; a transaction of the writing
+/// handle never is.
+pub fn pinned_at_the_limit<'a>(db: &'a Database, folder: &Path) -> Transaction<'a> {
+    full_beside(db, folder, 0, "", || db.transaction().unwrap())
+}
+
+/// A session held at one moment by [`full_beside`], in which it still reads the 400 rows.
+pub fn full_beside_a_session(db: &Database, folder: &Path, spare_pages: u64) -> ReadSession {
+    let session = full_beside(db, folder, spare_pages, NO_VERSIONS, || {
+        let session = db.read_session(ReadLimits::default()).unwrap();
+        session.into_one_moment().unwrap()
+    });
+    assert_eq!(
+        int(&session, "SELECT COUNT(*) FROM t"),
+        400,
+        "the session keeps the rows deleted since its moment"
+    );
+    session
+}
+
+/// Asserts that a read was refused because a write took the space of the old rows it kept.
+pub fn assert_ended_for_old_rows<T: fmt::Debug>(read: contextdb::Result<T>) {
+    assert!(
+        matches!(
+            read,
+            Err(Error::ReadEndedForWrite {
+                held: contextdb::HeldByRead::OldRows
+            })
+        ),
+        "the read says what took its rows, and gives no answer with rows missing: {read:?}"
+    );
+}
+
+/// A store's storage door that refuses every growth of its file while the switch is on, as a disk
+/// with no room left does.
+pub fn full_disk(folder: &Path) -> (WrapStorage, Arc<AtomicBool>) {
+    let (full, file) = (Arc::new(AtomicBool::new(false)), folder.join("data"));
+    let armed = full.clone();
+    let door = failing_storage(move |call| match call {
+        Call::Resize(len) if armed.load(SeqCst) && len > fs::metadata(&file)?.len() => {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        _ => Ok(()),
+    });
+    (door, full)
 }
 
 /// The keys of a search's answer, in its order; each must be an INTEGER.

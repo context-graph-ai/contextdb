@@ -131,7 +131,8 @@ fn a_cursor_page_reads_its_own_rows() {
             // DISTINCT's entries and the answer are both on disk in one store of the statement,
             // the one folder in this store's `spill/`.
             // The open cursor's answer counts against the disk limit: under a limit 8 MiB above
-            // `data`, a write of 2 MiB is refused while it is open and fits once it ends.
+            // `data`, a write of 2 MiB has no room beside it, so it takes the answer's, and the
+            // cursor's next page says so. Once the cursor has ended the write fits.
             let data = support::data_file(&folder);
             assert!(used(&db) > data, "an open cursor's answer is not counted");
             // A purge cuts the open cursor's answer to no bytes without waiting for it, and its
@@ -151,7 +152,22 @@ fn a_cursor_page_reads_its_own_rows() {
             let write =
                 |db: &contextdb::Database| db.execute("UPDATE t SET name = $b WHERE id = 1", &body);
             if end == "drop" {
-                assert!(matches!(write(&db), Err(Error::DiskLimitExceeded { .. })));
+                write(&db).expect("the answer of a read gives way to a write");
+                assert_eq!(
+                    used(&db),
+                    support::data_file(&folder),
+                    "the answer still counts after a write took its room"
+                );
+                let ended = cursor.fetch(None).unwrap_err();
+                assert!(
+                    matches!(
+                        ended,
+                        Error::ReadEndedForWrite {
+                            held: contextdb::HeldByRead::TemporaryFiles
+                        }
+                    ),
+                    "the next page says what became of the answer: {ended:?}"
+                );
             }
             while end == "last page" && cursor.has_more() {
                 read.extend(cursor.fetch(None).unwrap().rows().iter().cloned());
