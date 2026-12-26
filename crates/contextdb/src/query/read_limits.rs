@@ -17,7 +17,7 @@ use crate::types::{Error, MemoryLimit, Result, VerifyReport};
 use crate::user_texts::{OpenOption, WhyUnused};
 
 /// The limits of one reading session; reaching a limit exactly is allowed. Result, work,
-/// active-time, memory, cursor and table limits are enforced. `None` is no limit; `memory` says it with
+/// time, memory, cursor and table limits are enforced. `None` is no limit; `memory` says it with
 /// `MemoryLimit::Unlimited`.
 #[derive(Clone, Debug)]
 pub struct ReadLimits {
@@ -30,8 +30,9 @@ pub struct ReadLimits {
     /// Most [`QueryResult::rows_examined`] plus [`QueryResult::distance_evaluations`] of one
     /// statement; none unless declared.
     pub work: Option<u64>,
-    /// Most active time per statement; default 5 seconds.
-    pub active: Option<Duration>,
+    /// Most active time per statement; default 5 seconds. For a request sent to the process that
+    /// writes, the most time its answer is waited for.
+    pub statement_timeout: Option<Duration>,
     /// Session memory; default 16 MiB, which `MemoryLimit::Default` also means.
     /// A finite limit sizes caches from the limit. The floor is the sum of four terms: the
     /// allowance, the page cache counted with its bookkeeping, the plan cache and the room of one
@@ -57,7 +58,7 @@ impl Default for ReadLimits {
             result_bytes: Some(4 << 20),
             caller_checks_metadata: false,
             work: None,
-            active: Some(Duration::from_secs(5)),
+            statement_timeout: Some(Duration::from_secs(5)),
             memory: MemoryLimit::Bytes(crate::memory::READER_DEFAULT_MEMORY),
             cache_share: None,
             cursor_page_rows: 100,
@@ -74,7 +75,7 @@ static UNLIMITED: ReadLimits = ReadLimits {
     result_bytes: None,
     caller_checks_metadata: false,
     work: None,
-    active: None,
+    statement_timeout: None,
     memory: MemoryLimit::Unlimited,
     cache_share: None,
     cursor_page_rows: u64::MAX,
@@ -188,7 +189,7 @@ impl<'a> Work<'a> {
         observer: Option<&'a dyn ReadProgressObserver>,
     ) -> Self {
         // A read with no time limit and no observer asks the clock nothing.
-        let started = match (limits.active, observer) {
+        let started = match (limits.statement_timeout, observer) {
             (None, None) => Duration::ZERO,
             _ => clock.monotonic(),
         };
@@ -309,7 +310,7 @@ impl Breaker<'_> {
         }
         if self
             .limits
-            .active
+            .statement_timeout
             .is_some_and(|limit| self.active() > limit)
         {
             return Err(Error::StatementTimeout);

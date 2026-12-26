@@ -31,7 +31,7 @@ fn each_read_limit_refuses_by_name() {
     assert_eq!(defaults.result_rows, Some(500));
     assert_eq!(defaults.result_bytes, Some(4 << 20));
     assert_eq!(defaults.work, None, "no default work ceiling");
-    assert_eq!(defaults.active, Some(Duration::from_secs(5)));
+    assert_eq!(defaults.statement_timeout, Some(Duration::from_secs(5)));
     assert_eq!(defaults.memory, MemoryLimit::from_mib(16));
     assert_eq!(defaults.cursor_page_rows, 100);
     assert_eq!(defaults.cursor_page_bytes, 1 << 20);

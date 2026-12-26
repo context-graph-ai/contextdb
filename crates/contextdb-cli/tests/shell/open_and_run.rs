@@ -114,7 +114,7 @@ fn reading_a_missing_store_is_refused_and_creates_nothing() {
         ("store --write --read-result-rows 0", 2),
         ("store --write --read-result-bytes 0", 2),
         ("store --write --read-work 0", 2),
-        ("store --write --read-active-ms 0", 2),
+        ("store --write --read-statement-timeout-ms 0", 2),
         ("store --write --read-memory 0", 2),
         ("store --write --read-cursor-page-rows 0", 2),
         ("store --write --read-cursor-page-bytes 0", 2),

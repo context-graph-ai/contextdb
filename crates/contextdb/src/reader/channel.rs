@@ -670,7 +670,7 @@ fn exchange(
     stream.set_nonblocking(true).map_err(disconnected)?;
     let clock = system::machine_clock();
     let wait = limits
-        .active
+        .statement_timeout
         .and_then(|allowance| clock.monotonic().checked_add(allowance))
         .map(|at| (at, &*clock));
     // A writer can refuse before reading our frames. A failed write must still read

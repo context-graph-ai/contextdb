@@ -44,7 +44,7 @@ pub fn reader_options(limit: Option<usize>) -> ReadSessionOptions {
     options.limits.result_rows = None;
     options.limits.result_bytes = None;
     options.limits.work = None;
-    options.limits.active = None;
+    options.limits.statement_timeout = None;
     options.limits.memory = contextdb::MemoryLimit::Bytes(limit.unwrap_or(512 << 20) as u64);
     options
 }

@@ -1429,10 +1429,10 @@ io {
     #[does("Ends a read that has read more rows and compared more vectors than this, both counted together.")]
     #[note("no limit without it")]
     ReadWork = "--read-work",
-    #[usage("--read-active-ms n")]
+    #[usage("--read-statement-timeout-ms n")]
     #[does("Ends a read that takes longer than this many milliseconds.")]
     #[note("5000 without it")]
-    ReadActiveMs = "--read-active-ms",
+    ReadStatementTimeoutMs = "--read-statement-timeout-ms",
     #[usage("--read-memory size | unlimited | default")]
     #[does("Limits the memory of the reads of this run; what needs more goes to disk or is refused.")]
     #[note("16M without it; with --write it comes on top of --memory-limit")]
@@ -1732,7 +1732,7 @@ OpenOption {
     ResultRows = "ReadLimits::result_rows", "--read-result-rows";
     ResultBytes = "ReadLimits::result_bytes", "--read-result-bytes";
     Work = "ReadLimits::work", "--read-work";
-    StatementTimeout = "ReadLimits::active", "--read-active-ms";
+    StatementTimeout = "ReadLimits::statement_timeout", "--read-statement-timeout-ms";
     Memory = "ReadLimits::memory", "--read-memory (and --memory-limit, if you gave it)";
     CursorPageRows = "ReadLimits::cursor_page_rows", "--read-cursor-page-rows";
     CursorPageBytes = "ReadLimits::cursor_page_bytes", "--read-cursor-page-bytes";

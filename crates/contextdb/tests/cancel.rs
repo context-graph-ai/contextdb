@@ -161,7 +161,7 @@ fn a_session_is_stopped_early(
         let now = Arc::new(AtomicU64::new(1));
         let mut options = support::reader_options(None);
         narrow(&mut options);
-        options.limits.active = Some(Duration::from_secs(1));
+        options.limits.statement_timeout = Some(Duration::from_secs(1));
         options.clock = Some(Arc::new(support::Millis(now.clone())));
         options.storage = Some(storage);
         let session = Arc::new(ReadSession::open_with_options(folder, options).unwrap());

@@ -137,7 +137,7 @@ fn reader_under(folder: &std::path::Path, limit: u64) -> crate::Result<crate::Re
         result_rows: None,
         result_bytes: None,
         work: None,
-        active: None,
+        statement_timeout: None,
         ..options.limits
     };
     crate::ReadSession::open_with_options(folder, options)

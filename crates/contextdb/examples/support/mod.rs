@@ -256,7 +256,7 @@ pub fn session(store: &Path, limit: usize) -> Fallible<ReadSession> {
         memory: contextdb::MemoryLimit::Bytes(limit as u64),
         result_rows: None,
         result_bytes: None,
-        active: None,
+        statement_timeout: None,
         ..Default::default()
     };
     Ok(ReadSession::open(store, limits)?)

@@ -56,7 +56,10 @@ fn a_size_is_read_alike_by_both_limits_and_parse_size() {
 fn a_timeout_is_distinct_from_a_cancellation() {
     assert_eq!(Error::StatementTimeout.name(), "StatementTimeout");
     assert_eq!(Error::QueryCanceled.name(), "QueryCanceled");
-    assert_eq!(Error::StatementTimeout.help(), ["raise ReadLimits::active"]);
+    assert_eq!(
+        Error::StatementTimeout.help(),
+        ["raise ReadLimits::statement_timeout"]
+    );
     assert!(Error::QueryCanceled.help().is_empty());
 }
 

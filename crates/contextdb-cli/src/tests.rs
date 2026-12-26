@@ -570,7 +570,7 @@ fn every_rust_option_names_the_call_or_field_that_sets_it() {
             ResultRows => field!(ReadLimits, result_rows),
             ResultBytes => field!(ReadLimits, result_bytes),
             Work => field!(ReadLimits, work),
-            StatementTimeout => field!(ReadLimits, active),
+            StatementTimeout => field!(ReadLimits, statement_timeout),
             Memory => field!(ReadLimits, memory),
             CursorPageRows => field!(ReadLimits, cursor_page_rows),
             CursorPageBytes => field!(ReadLimits, cursor_page_bytes),

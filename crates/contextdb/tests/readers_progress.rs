@@ -25,7 +25,7 @@ fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
         let observer = Observer::new(now.clone(), advance, cancel);
         let limits = ReadLimits {
             result_rows: Some(10_000),
-            active: Some(Duration::from_millis(7)),
+            statement_timeout: Some(Duration::from_millis(7)),
             ..ReadLimits::default()
         };
         let read = db.read_session_with_progress(limits, observer.clone());
@@ -51,7 +51,7 @@ fn progress_reports_the_read_and_time_or_cancel_ends_only_its_statement() {
             };
             assert!(text.contains(reason), "{text}");
             if !cancel {
-                assert!(text.contains("ReadLimits::active"), "{text}");
+                assert!(text.contains("ReadLimits::statement_timeout"), "{text}");
             }
         } else {
             assert_eq!(result.unwrap().rows().len(), rows);

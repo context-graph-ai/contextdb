@@ -332,7 +332,7 @@ fn each_way_a_request_fails_has_its_kind() {
             }
             "deadline" => {
                 let limits = ReadLimits {
-                    active: Some(Duration::from_millis(10)),
+                    statement_timeout: Some(Duration::from_millis(10)),
                     ..ReadLimits::default()
                 };
                 let answer = request_owner(&role.folder, NAMESPACE, b"hold", &limits);
@@ -368,7 +368,7 @@ fn each_way_a_request_fails_has_its_kind() {
     writer.expect("serving");
     let small_answer = ReadLimits {
         result_bytes: Some(8),
-        active: None,
+        statement_timeout: None,
         ..ReadLimits::default()
     };
     let small_request = ReadLimits {
@@ -413,7 +413,7 @@ fn each_way_a_request_fails_has_its_kind() {
     );
     // A deadline that has passed before the owner could serve the request is a timeout, not a hang.
     let expired = ReadLimits {
-        active: Some(Duration::ZERO),
+        statement_timeout: Some(Duration::ZERO),
         ..ReadLimits::default()
     };
     let late = request_owner(&folder, NAMESPACE, b"answer", &expired);

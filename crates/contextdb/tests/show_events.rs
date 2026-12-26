@@ -198,7 +198,7 @@ fn traversing_erased_events_counts_as_read_work_and_checks_cancellation() {
 
     let limits = ReadLimits {
         work: Some(3),
-        active: None,
+        statement_timeout: None,
         ..ReadLimits::default()
     };
     let session = db.read_session(limits).unwrap();
@@ -217,7 +217,7 @@ fn traversing_erased_events_counts_as_read_work_and_checks_cancellation() {
     assert_eq!((first.rows().len(), first.rows_examined()), (2, 3));
     let observer = support::Observer::new(Arc::new(AtomicU64::new(0)), 0, false);
     let limits = ReadLimits {
-        active: None,
+        statement_timeout: None,
         ..ReadLimits::default()
     };
     let session = Arc::new(

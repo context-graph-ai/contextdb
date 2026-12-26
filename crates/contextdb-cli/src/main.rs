@@ -54,7 +54,7 @@ struct Args {
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
     read_work: Option<u64>,
     #[arg(long, value_parser=clap::value_parser!(u64).range(1..))]
-    read_active_ms: Option<u64>,
+    read_statement_timeout_ms: Option<u64>,
     #[arg(long, default_value = "default", value_parser = memory_limit)]
     read_memory: MemoryLimit,
     #[arg(long, value_parser=clap::value_parser!(u64).range(0..=100))]
@@ -127,7 +127,10 @@ impl Args {
         l.result_bytes = self.read_result_bytes;
         l.caller_checks_metadata = true;
         l.work = self.read_work.or(l.work);
-        l.active = self.read_active_ms.map(Duration::from_millis).or(l.active);
+        l.statement_timeout = self
+            .read_statement_timeout_ms
+            .map(Duration::from_millis)
+            .or(l.statement_timeout);
         let read = [self.read_memory, self.memory_limit]
             .into_iter()
             .find(|m| !m.is_default())

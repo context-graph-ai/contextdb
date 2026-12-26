@@ -117,7 +117,11 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
         // The store's clock commits the purge inside the live cursor's first fetch, after its
         // page is built and before it is handed over; the session sets no time limit.
         let mut limits = contextdb::ReadLimits::default();
-        (limits.active, limits.cursor_idle, limits.cursor_lifetime) = (None, None, None);
+        (
+            limits.statement_timeout,
+            limits.cursor_idle,
+            limits.cursor_lifetime,
+        ) = (None, None, None);
         let r = db
             .read_session_with_progress(limits, purging.clone())
             .unwrap();

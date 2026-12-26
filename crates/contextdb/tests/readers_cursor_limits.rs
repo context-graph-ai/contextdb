@@ -35,7 +35,7 @@ fn a_cursor_holds_one_reader_file_until_it_ends() {
             let seven = Some(Duration::from_millis(7));
             for (field, mut limits) in cases! { base;
                 result_bytes: Some(charge - over), cursor_page_bytes: charge - over,
-                work: Some(2 - over), active: seven, cursor_idle: seven, cursor_lifetime: seven
+                work: Some(2 - over), statement_timeout: seven, cursor_idle: seven, cursor_lifetime: seven
             }
             .into_iter()
             .chain([("cancel", base)])
@@ -70,7 +70,7 @@ fn a_cursor_holds_one_reader_file_until_it_ends() {
                 assert_eq!(support::listing(&folder.join("readers")).len(), 1);
                 // The first page is the first fetch; the limits below are met by the second.
                 drop(cursor.fetch(None).unwrap());
-                let ticking = field == "active" && (!file || over == 1);
+                let ticking = field == "statement_timeout" && (!file || over == 1);
                 observer
                     .advance
                     .store(if ticking { 7 + over } else { 0 }, SeqCst);
@@ -84,12 +84,12 @@ fn a_cursor_holds_one_reader_file_until_it_ends() {
                 observer.cancel.store(false, SeqCst);
                 observer.advance.store(0, SeqCst);
                 if over == 1 {
-                    let canceled = field == "active" || field == "cancel";
+                    let canceled = field == "statement_timeout" || field == "cancel";
                     match page.unwrap_err() {
                         Error::ReadLimitExceeded { option, .. } if !canceled => {
                             assert_eq!(option.rust_name(), format!("ReadLimits::{field}"))
                         }
-                        Error::StatementTimeout if canceled && field == "active" => {}
+                        Error::StatementTimeout if canceled && field == "statement_timeout" => {}
                         Error::QueryCanceled if canceled && field == "cancel" => {}
                         other => panic!("{field}: {other}"),
                     }

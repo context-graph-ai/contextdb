@@ -246,7 +246,7 @@ fn a_bad_size_says_which_sizes_work() {
 #[test]
 fn raise_keeps_the_users_own_words() {
     let dir = folder("raise-words");
-    let words = "open a read session and ReadLimits::active";
+    let words = "open a read session and ReadLimits::statement_timeout";
     let error = one_refusal(
         shell(
             &dir,
