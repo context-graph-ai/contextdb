@@ -77,12 +77,14 @@ pub(crate) fn sample<T>(clock: &dyn Clock, read: fn(&dyn Clock) -> T) -> std::th
 }
 
 /// Makes a store's id.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "store ids are generated only here"
-)]
 pub(crate) fn new_store_id() -> StoreId {
-    StoreId(Uuid::new_v4())
+    StoreId(random_uuid())
+}
+
+/// Random bytes of the operating system, which a forked process does not share.
+#[allow(clippy::disallowed_methods, reason = "random ids are made only here")]
+fn random_uuid() -> Uuid {
+    Uuid::new_v4()
 }
 
 /// Makes the id of a row at `now`, the time of its statement in milliseconds, as a UUID of
@@ -106,12 +108,8 @@ pub(crate) fn new_row_id(now: i64) -> Uuid {
 pub struct RowIds(Uuid);
 
 impl RowIds {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a fork shares the seeds of the standard library's hashers, not these"
-    )]
     pub(crate) fn new() -> Self {
-        Self(Uuid::new_v4())
+        Self(random_uuid())
     }
 
     /// The UUID of version 7 of the row stored under `row`, in a column added at `now`.
