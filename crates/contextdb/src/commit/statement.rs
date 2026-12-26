@@ -91,7 +91,9 @@ pub(crate) fn execute_in_own_transaction(
                 if matches!(plan, Plan::Delete(_) | Plan::Purge(_)) {
                     // Lent, so what a trigger runs counts beside this text until the commit is
                     // over.
+                    let planned = parsing.bytes();
                     let stage = |staged: &mut StagedUnderLock<'_>| {
+                        parsing.shrink(parsing.bytes() - planned);
                         erase(staged, &plan, (&mut parsing, form.as_deref()))
                     };
                     run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
