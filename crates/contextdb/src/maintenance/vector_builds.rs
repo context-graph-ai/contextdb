@@ -29,7 +29,7 @@ impl EngineJob for DueIndexes {
         let open = step.store;
         let CommittedState { view, catalog } = open.last_committed_state()?;
         if let Some((_, column)) = catalog.vector(self.column) {
-            let vectors = ordered(&open.live).live(self.column);
+            let vectors = ordered(&open.vector_totals).live(self.column);
             let mut held = step.memory.split(0);
             let mut due = vector::unindexed_work(&view, column, &mut held, vectors)?;
             let mut i = 0;
@@ -82,7 +82,7 @@ fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
     }
-    let vectors = ordered(&store.live).live(step.work.vector);
+    let vectors = ordered(&store.vector_totals).live(step.work.vector);
     let done = vector::stage_step(step, staged.work().changes, vectors)?;
     if staged.changes.is_empty() {
         return Ok((Saved::Overtaken, 0));
@@ -97,7 +97,7 @@ impl EngineJob for IndexBuild {
         let work = &self.work;
         let CommittedState { view, catalog } = open.last_committed_state()?;
         let view = view.until(&open.maintenance_signal);
-        let vectors = ordered(&open.live).live(work.vector);
+        let vectors = ordered(&open.vector_totals).live(work.vector);
         let base = view.commit();
         let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
         let scoped = || {

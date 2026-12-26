@@ -81,7 +81,7 @@ impl OpenStore {
         *last = (*last).max(commit.0);
         drop(last);
         let declared = !Arc::ptr_eq(&ordered(&self.last_committed_state).catalog, &catalog);
-        ordered(&self.live).merge(totals, declared.then_some(&*catalog));
+        ordered(&self.vector_totals).merge(totals, declared.then_some(&*catalog));
         let next = KeptCommittedState {
             commit,
             catalog,

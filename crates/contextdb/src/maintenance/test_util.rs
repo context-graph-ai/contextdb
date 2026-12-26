@@ -169,7 +169,7 @@ impl super::jobs::Jobs {
         for table in catalog.tables() {
             for column in &table.vectors {
                 let mut memory = open.quota.lease(0, "maintenance")?;
-                let n = ordered(&open.live).live(column.id);
+                let n = ordered(&open.vector_totals).live(column.id);
                 for w in crate::vector::unindexed_work(&view, column, &mut memory, n)? {
                     let (left, building, blocked) =
                         crate::vector::progress(&w, &view, &catalog, &mut memory, n)?;

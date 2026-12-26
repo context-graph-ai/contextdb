@@ -48,7 +48,7 @@ impl OpenStore {
         state: &mut Option<vector::Committed>,
     ) -> Result<()> {
         stage::put_expiry_entries(changes, catalog, self.now_seconds(), quota)?;
-        let live = ordered(&self.live);
+        let live = ordered(&self.vector_totals);
         // A later part of the transaction counts on from the totals of its earlier parts.
         let (earlier, wake) = state.take().map_or((None, false), |v| {
             let mut totals = live.clone();
