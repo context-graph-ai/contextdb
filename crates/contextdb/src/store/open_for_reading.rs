@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use super::data::DataFile;
 use super::failure::{self, Stored};
-use super::folder::{self, DataFile, Hold, Locked, admit};
+use super::file_lock::Locked;
 use super::format::{self, Lines};
+use super::readers::Fixing;
+use super::writer_lock::{self, admit};
 use super::{
-    CACHE_NEEDED, Fixed, Held, Pages, Read, View, Viewing, WrapStorage, reader_commit_check_bytes,
+    CACHE_NEEDED, Held, Pages, View, Viewing, WrapStorage, reader_commit_check_bytes,
     reader_page_cache_bytes,
 };
 use crate::memory::Quota;
@@ -27,65 +29,8 @@ use redb::ReadableDatabase;
 pub(crate) struct ReadStore {
     lines: Lines,
     data: Arc<redb::ReadOnlyDatabase>,
-    fixing: Mutex<Fixing>,
-    held: Held,
-}
-
-/// What a reading store fixes a view with: the `readers/` folder, open as the short lock, the
-/// file its newest view left there, or the store's lock held shared when it may leave none.
-struct Fixing {
-    gate: File,
-    hold: Weak<Hold>,
-    shared: Option<Locked>,
-}
-
-impl Fixing {
-    /// Pins every commit while verifying outside the short lock, then fixes the chosen view.
-    fn fixed(&mut self, data: &redb::ReadOnlyDatabase, alone: bool) -> Stored<Fixed> {
-        if self.shared.is_some() {
-            return Ok((data.begin_read()?, None, None));
-        }
-        let pinned = self.pin()?;
-        let read = data.begin_read()?;
-        let gate = Locked::shared(&self.gate)?;
-        let fixed = (|| {
-            if !pinned.valid()? {
-                return Err(Error::AuthoritativeErasure.into());
-            }
-            Self::fix(&mut self.hold, &gate, read, alone)
-        })();
-        gate.release()?;
-        fixed
-    }
-
-    /// Leaves a file holding every commit, under the short lock, before a commit is checked.
-    fn pin(&self) -> Stored<Hold> {
-        let gate = Locked::shared(&self.gate)?;
-        let pinned = Hold::leave(&gate, 0);
-        gate.release()?;
-        Ok(pinned?)
-    }
-
-    /// Makes sure a file names the verified commit.
-    fn fix(
-        held: &mut Weak<Hold>,
-        readers: &Locked<&File>,
-        read: redb::ReadTransaction,
-        alone: bool,
-    ) -> Stored<Fixed> {
-        let commit = read.commit_id();
-        let hold = match held.upgrade() {
-            Some(hold) if hold.commit == commit && !alone => hold,
-            _ => {
-                let hold = Arc::new(Hold::leave(readers, commit)?);
-                if !alone {
-                    *held = Arc::downgrade(&hold);
-                }
-                hold
-            }
-        };
-        Ok((read, Some(hold), None))
-    }
+    pub(super) fixing: Mutex<Fixing>,
+    pub(super) held: Held,
 }
 
 /// A reading store's parts as its open leaves them.
@@ -192,7 +137,7 @@ impl ReadStore {
     }
 
     pub(crate) fn writer_running(&self) -> Result<bool> {
-        let running = folder::writer_running(&self.held.dir);
+        let running = writer_lock::writer_running(&self.held.dir);
         running.map_err(|e| failure::failed(&self.held.folder, "writer status", e))
     }
 
@@ -256,31 +201,5 @@ impl ReadStore {
         let data = format::opened(&lines.0, folder).and(data.map_err(Into::into))?;
         drop((pinned, alone));
         Ok(Some((lines, Arc::new(data), Mutex::new(fixing))))
-    }
-}
-
-impl View {
-    /// Another view of this view's moment with a file of its own, so that letting either go
-    /// never lets the other's pages be reused. It never reads a later commit: the second file
-    /// names the same physical commit, left under the readers gate once the original is seen
-    /// still sound (an emptied one is `AuthoritativeErasure`, and no file is left). A view the
-    /// store's lock held shared protects needs nothing more.
-    pub(crate) fn held_again(&self, store: &ReadStore) -> Result<View> {
-        if self.hold.is_none() {
-            return Ok(self.clone());
-        }
-        let fixing = store.fixing.lock().unwrap_or_else(PoisonError::into_inner);
-        let left = (|| -> Stored<Hold> {
-            let gate = Locked::shared(&fixing.gate)?;
-            let left: Stored<Hold> = (self.valid().map_err(Into::into))
-                .and_then(|()| Ok(Hold::leave(&gate, self.tables.physical)?));
-            gate.release()?;
-            left
-        })();
-        let hold = left.map_err(|e| failure::failed(&store.held.folder, "read", e))?;
-        Ok(View {
-            hold: Some(Arc::new(hold)),
-            ..self.clone()
-        })
     }
 }

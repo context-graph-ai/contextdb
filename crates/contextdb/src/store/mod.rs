@@ -37,6 +37,8 @@ mod folder;
 mod format;
 mod keys;
 mod open_for_reading;
+mod open_for_writing;
+mod readers;
 mod record;
 mod recovery;
 mod unfinished_files;
@@ -112,6 +114,10 @@ use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
 pub(crate) use open_for_reading::ReadStore;
+pub use open_for_writing::Create;
+pub(crate) use open_for_writing::WriteOpenOptions;
+use readers::Hold;
+pub(crate) use readers::Stamp;
 pub(crate) use record::{
     join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
 };
@@ -894,7 +900,7 @@ impl Store {
         let failed = |e| failure::failed(&self.held.folder, "purge", e);
         let readers = self.dir.open("readers".as_ref(), Folder);
         let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
-        let result = folder::cut_off(&gate, self.dir.1, before);
+        let result = readers::cut_off(&gate, self.dir.1, before);
         let room = self.room.get();
         let result =
             result.and_then(|()| spill::sweep(&self.dir.0, room, spill::Sweep::Before(before)));
