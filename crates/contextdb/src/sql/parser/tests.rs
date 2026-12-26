@@ -343,7 +343,7 @@ fn every_word_of_a_statement_stands_in_an_entry() {
     }
     // Expression words, types and alternative spellings, units and forms read only to refuse them.
     for word in [
-        "AND BETWEEN COALESCE FALSE IS LIKE TRUE",
+        "AND BETWEEN CAST COALESCE FALSE IS LIKE TRUE",
         "BOOL BOOLEAN FLOAT INT INTEGER JSON REAL STATE_MACHINE TEXT TXID UUID",
         "E G K M DAY HOUR MINUTE SECOND",
         "BEGIN COMMIT DECLARE EXCEPT FULL ILIKE INTERSECT IVF LATERAL PARTITION PROCEDURE RECURSIVE RIGHT ROLLBACK SEARCH TENANT",
