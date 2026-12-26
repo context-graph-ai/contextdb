@@ -55,16 +55,14 @@ impl EngineJob for WaitingVectors {
         let Some((_, column)) = catalog.vector(self.column) else {
             return Ok(JobState::Done);
         };
-        let vectors = ordered(&open.live).live(self.column);
-        let Some(work) = vector::waiting_partition(&view, column, vectors)? else {
+        let Some(work) = vector::waiting_partition(&view, column)? else {
             return Ok(JobState::Done);
         };
         let base = view.commit();
         drop(view);
         let mut staged = open.turn_for_job()?.begin()?;
         let s = staged.work();
-        let vectors = ordered(&open.live).live(self.column);
-        let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work, vectors)?;
+        let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work)?;
         if n == 0 {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }

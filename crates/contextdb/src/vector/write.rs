@@ -307,19 +307,10 @@ fn apply_moves<S: AsRef<[u8]>>(
                 let record = VectorRecord::Partition(moved.vector, tuple);
                 changes.put_vector(record, entered.encode())?;
                 changes.put_vector_number(VectorNumber::Pending, *pending)?;
-                let mut held =
-                    quota.lease(super::calculation::block::BLOCK_BYTES as u64, "maintenance")?;
-                let dimension = table.dimension(column).get();
-                *pending -= ungrouped_blocks::write_pending(
-                    changes,
-                    (column, dimension),
-                    (tuple, *entered),
-                    &mut held,
-                    usize::MAX,
-                    *pending,
-                )?;
-                *entered =
-                    partition::find(&*changes, column, tuple)?.expect("a partition with blocks");
+                let mut held = quota.lease(0, "maintenance")?;
+                let at = (column, table.dimension(column).get());
+                let to = (tuple, entered);
+                *pending -= ungrouped_blocks::write_block(changes, at, to, &mut held, usize::MAX)?;
                 Ok(())
             };
         // No UNINDEXED_VECTOR_LIMIT is set, and with it what waits is more than the block has room
@@ -415,8 +406,8 @@ fn apply_moves<S: AsRef<[u8]>>(
         result.wake |= (old_total < column.effective_indexing_threshold())
             != (total < column.effective_indexing_threshold());
         result.wake |= partition.now.building.is_none()
-            && build::due_with_waiting(&partition.now, column, total)
-            && !build::due_with_waiting(&was, column, old_total);
+            && build::due(&partition.now, column, total)
+            && !build::due(&was, column, old_total);
     }
     Ok(result)
 }

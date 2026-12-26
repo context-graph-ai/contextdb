@@ -156,7 +156,7 @@ fn inspected(
         let at = full.partition_point(|f| (f.1, f.2) < key);
         full.get(at).filter(|f| (f.1, f.2) == key)
     };
-    let due = damage || damaged_build || build::due(p, pending, column, vectors);
+    let due = damage || damaged_build || build::due(p, column, vectors);
     let of = |build: &Build| {
         (
             build.slots,

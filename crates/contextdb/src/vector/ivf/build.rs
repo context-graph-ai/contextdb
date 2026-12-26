@@ -150,57 +150,38 @@ pub(in crate::vector) struct Ground<'a> {
 /// rows have a vector in the column, every partition together; the column is at its size when
 /// that is its `effective_indexing_threshold` or more, or when it declares `SEARCH_MODE INDEXED`.
 ///
-/// In a column at its size: the partition has no IVF and its ungrouped blocks hold at least the
-/// column's `grouped_from` slots (a hundredth of `effective_indexing_threshold`, and one at least); or it has a
-/// IVF of one group, holds that many slots, and a build now would give it more than one
+/// The vectors outside its IVF are those in ungrouped blocks and those that wait: the step that
+/// begins a build writes the waiting ones into blocks first, so the build takes them all.
+///
+/// In a column at its size: the partition has no IVF and at least the column's `grouped_from`
+/// vectors outside it (a hundredth of `effective_indexing_threshold`, and one at least); or it has
+/// an IVF of one group, holds that many slots, and a build now would give it more than one
 /// group, the square root of its slots rounding to two or more, so that a partition whose
 /// IVF already has the groups a new build would give it is never due on its size alone;
-/// or it has an IVF and the vectors outside it (in ungrouped blocks only) together with
+/// or it has an IVF and the vectors outside it together with
 /// the slots left behind come to `CHANGE_PERCENT` of the IVF's slots, or the slots left behind
 /// alone to `TOMBSTONE_PERCENT`. In any other column only the
 /// slots left behind count, against every slot the partition has: the build then has one
 /// group and writes no centroid and no binary code. Under `COMPACTION NONE` only a first IVF
 /// of a column at its size is ever due. The slots left behind are the slots of the IVF
 /// and the ungrouped blocks less the rows with a vector that are not pending.
-pub(in crate::vector) fn due(
-    partition: &Partition,
-    pending: u64,
-    column: &VectorColumn,
-    vectors: u64,
-) -> bool {
-    let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
-    let slots = grouped + partition.ungrouped_slots;
-    // Only the ungrouped blocks can move into the new IVF.
-    let out = partition.ungrouped_slots;
-    let stale = (slots + pending).saturating_sub(partition.live);
+pub(in crate::vector) fn due(partition: &Partition, column: &VectorColumn, vectors: u64) -> bool {
+    let pending = u64::from(partition.pending);
+    let out = partition.ungrouped_slots + pending;
     let behind = enough_tombstones(partition, pending, column, vectors);
     if !sized(column, vectors) {
         return behind;
     }
     let Some(ivf) = partition.ivf else {
-        return partition.ungrouped_slots >= column.grouped_from();
+        return out >= column.grouped_from();
     };
+    let slots = ivf.slots + out;
+    let stale = slots.saturating_sub(partition.live);
     let grows = ivf.groups == 1 && slots >= column.grouped_from() && groups_for(slots) > 1;
     let reached = |(change, _): (u8, u8)| {
-        grows || behind || (out + stale) * 100 >= u64::from(change) * grouped
+        grows || behind || (out + stale) * 100 >= u64::from(change) * ivf.slots
     };
-    // A partition with no slot has nothing to group: its pending rows go into blocks first.
-    slots > 0 && pending < partition.live && column.effective_compaction().is_some_and(reached)
-}
-
-/// True when an IVF is [`due`] for a partition, or is once every vector that waits there is in a
-/// block.
-pub(in crate::vector) fn due_with_waiting(
-    partition: &Partition,
-    column: &VectorColumn,
-    vectors: u64,
-) -> bool {
-    let pending = u64::from(partition.pending);
-    let in_blocks = Partition {
-        ungrouped_slots: partition.ungrouped_slots + pending,
-        ..*partition
-    };
-    due(partition, pending, column, vectors) || due(&in_blocks, 0, column, vectors)
+    column.effective_compaction().is_some_and(reached)
 }
 
 /// True when the slots rows have left behind are alone enough for an IVF to be due: they
@@ -299,7 +280,7 @@ pub(crate) fn unindexed_work(
     partition::for_each(read, column, None, &mut |tuple, partition| {
         if partition.building.is_some()
             || partition.pending > 0
-            || due(&partition, u64::from(partition.pending), column, vectors)
+            || due(&partition, column, vectors)
             || ivf_is_damaged(read, column.id, &partition, held)?
         {
             held.room(&mut found, usize::MAX)?;
@@ -369,8 +350,7 @@ pub(crate) fn prepare_step(
         // The step that begins a build throws the damaged one away.
         Condition::Damaged => return Ok(Some(step)),
         Condition::None => {
-            let pending = u64::from(partition.pending);
-            let due = due(&partition, pending, column, vectors)
+            let due = due(&partition, column, vectors)
                 || ivf_is_damaged(read, vector, &partition, &mut step.held)?;
             return Ok(due.then_some(step));
         }
@@ -409,7 +389,8 @@ pub(crate) fn prepare_step(
 /// that begins a build stages nothing either when no IVF is due any more. Otherwise
 /// answers how many vectors the step finished.
 ///
-/// The step that begins a build takes the build's number from the column's run of partition
+/// The step that begins a build writes a block of the vectors that wait, and goes no further while
+/// more of them do. With the last of them it takes the build's number from the column's run of partition
 /// numbers, writes the build's record, and closes the partition's ungrouped blocks. Any other
 /// stages its records, and writes the partition's record again, from what it says now, when
 /// it stages the mean, puts an IVF in force or removes the build's record.
@@ -433,12 +414,20 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     };
     // The step begins a build.
     let Some((number, steps)) = step.at.1 else {
-        let pending = u64::from(partition.pending);
         if build.is_some()
-            || !(due(&partition, pending, &step.column, vectors)
+            || !(due(&partition, &step.column, vectors)
                 || ivf_is_damaged(&*changes, vector, &partition, &mut held)?)
         {
             return Ok(0);
+        }
+        partition.needing = 0;
+        // What waits goes into blocks first, one in each commit, and the build begins in the commit
+        // of the last.
+        let at = (&step.column, dimension);
+        let to = (tuple, &mut partition);
+        let done = ungrouped_blocks::write_block(changes, at, to, &mut held, STEP_SLOTS as usize)?;
+        if partition.pending > 0 {
+            return Ok(done);
         }
         let next = VectorNumber::NextPartition(vector);
         let number = changes.vector_number(next)?;
@@ -446,7 +435,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             u32::try_from(number).map_err(|_| crate::types::Error::PartitionNumbersUsedUp)?;
         changes.put_vector_number(next, u64::from(number) + 1)?;
         let slots = partition.ivf.map_or(0, |ivf| ivf.slots) + partition.ungrouped_slots;
-        let stale = slots + pending > partition.live;
+        let stale = slots > partition.live;
         let grouped = sized(&step.column, vectors) && slots >= step.column.grouped_from();
         let mut groups = if grouped { groups_for(slots) } else { 1 };
         let mut reusing = false;
@@ -500,10 +489,9 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         };
         changes.put_vector(own, build.encode())?;
         partition.building = Some((number, changes.base().commit().0));
-        partition.needing = 0;
         partition.closed = partition.ungrouped_end;
         changes.put_vector(entry, partition.encode())?;
-        return Ok(0);
+        return Ok(done);
     };
     // The step goes on with the build it was worked out for.
     let Some(build) = build.filter(|build| (build.number, build.steps) == (number, steps)) else {
@@ -672,7 +660,7 @@ pub(crate) fn progress(
         Condition::Sound(_) if partition.needing > 0 => Ok((0, 1, 1)),
         Condition::Sound(build) => Ok((build.left_to_group(), 1, 0)),
         Condition::None
-            if !due(&partition, u64::from(partition.pending), column, vectors)
+            if !due(&partition, column, vectors)
                 && !ivf_is_damaged(read, work.vector, &partition, held)? =>
         {
             Ok((0, 0, 0))
