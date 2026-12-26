@@ -23,8 +23,8 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
         return Ok(None);
     };
     partition::for_each(read, column, None, &mut |tuple, p| {
-        if p.unindexed > 0
-            && u64::from(p.unindexed) >= limit
+        if p.pending > 0
+            && u64::from(p.pending) >= limit
             && due.as_ref().is_none_or(|w: &Work| p.number < w.number)
         {
             due = Some(Work {
@@ -52,15 +52,12 @@ pub(crate) fn seal(
     let limit = changes
         .setting(crate::settings::UnindexedVectorLimit as usize)?
         .number();
-    if p.number != work.number
-        || p.unindexed == 0
-        || limit.is_none_or(|n| u64::from(p.unindexed) < n)
-    {
+    if p.number != work.number || p.pending == 0 || limit.is_none_or(|n| u64::from(p.pending) < n) {
         return Ok(0);
     }
     let mut held = quota.lease(BLOCK_BYTES as u64, "maintenance")?;
     let pending = changes.vector_number(VectorNumber::Pending)?;
-    let most = (p.unindexed as usize).min(4096);
+    let most = (p.pending as usize).min(4096);
     let dimension = table.dimension(column).get();
     seal_partition(
         changes,
@@ -174,8 +171,8 @@ pub(super) fn seal_partition(
         .pending_bytes
         .checked_sub(moved_bytes)
         .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
-    partition.unindexed = partition
-        .unindexed
+    partition.pending = partition
+        .pending
         .checked_sub(keys.len() as u32)
         .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     changes.put_vector(VectorRecord::Partition(vector, tuple), partition.encode())?;

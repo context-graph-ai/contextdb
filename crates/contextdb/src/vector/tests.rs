@@ -783,7 +783,7 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     let held = &mut quota.lease(0, "query").expect("a lease");
     Ivf::read(&store.view().unwrap(), column, ivf, held).unwrap();
     assert_eq!(
-        ivf.slots + entry.slots + u64::from(entry.unindexed),
+        ivf.slots + entry.slots + u64::from(entry.pending),
         entry.live
     );
     assert!(entry.assigned + entry.slots < u64::from(ivf.groups).pow(2));

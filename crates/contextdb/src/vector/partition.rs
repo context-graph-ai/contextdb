@@ -19,8 +19,8 @@ pub(crate) struct Partition {
     /// How many rows have a vector in the partition, pending or in a block.
     pub live: u64,
     /// Rows not yet sealed into a block.
-    pub unindexed: u32,
-    /// Encoded slots, key ends and keys unindexed until sealed.
+    pub pending: u32,
+    /// Encoded slots, key ends and keys of those rows.
     pub pending_bytes: u64,
     /// Bytes still available in the last tail block, while it is open.
     pub tail_room: u32,
@@ -103,7 +103,7 @@ impl Partition {
         record.extend(ivf.upto.to_le_bytes());
         let (building, source) = self.building.unwrap_or_default();
         record.extend(building.to_le_bytes());
-        record.extend(self.unindexed.to_le_bytes());
+        record.extend(self.pending.to_le_bytes());
         record.extend(self.pending_bytes.to_le_bytes());
         record.extend(self.tail_room.to_le_bytes());
         record.extend(self.assigned.to_le_bytes());
@@ -133,7 +133,7 @@ impl Partition {
         let partition = Partition {
             number: short(0),
             live: long(4),
-            unindexed: short(73),
+            pending: short(73),
             pending_bytes: long(77),
             tail_room: short(85),
             blocks: short(12),
@@ -151,7 +151,7 @@ impl Partition {
             building: (flags & 2 != 0).then(|| (short(69), long(97))),
             assigned: long(89),
         };
-        let pending = u64::from(partition.unindexed);
+        let pending = u64::from(partition.pending);
         let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
         if flags > 3
             || partition.first > partition.closed

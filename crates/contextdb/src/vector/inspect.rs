@@ -121,7 +121,7 @@ fn inspected(
     held: &mut Held,
     full: &[(crate::store::VectorId, u32, u64, bool)],
 ) -> Result<Inspected> {
-    let pending = u64::from(p.unindexed);
+    let pending = u64::from(p.pending);
     let grouped = p.ivf.map_or(0, |ivf| ivf.slots);
     let slots = grouped + p.slots;
     let blocks = u64::from(p.blocks - p.first) + p.ivf.map_or(0, |g| u64::from(g.blocks));

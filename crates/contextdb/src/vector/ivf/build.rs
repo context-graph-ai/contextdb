@@ -219,7 +219,7 @@ pub(in crate::vector) fn usable(
 pub(crate) fn pending_count(read: &dyn Read, column: &VectorColumn) -> Result<u64> {
     let mut pending = 0;
     partition::for_each(read, column, None, &mut |_, partition| {
-        pending = crate::vector::write::plus(read, pending, u64::from(partition.unindexed))?;
+        pending = crate::vector::write::plus(read, pending, u64::from(partition.pending))?;
         Ok(true)
     })?;
     Ok(pending)
@@ -254,8 +254,8 @@ pub(crate) fn unindexed_work(
     let mut found = Vec::new();
     partition::for_each(read, column, None, &mut |tuple, partition| {
         if partition.building.is_some()
-            || partition.unindexed > 0
-            || due(&partition, u64::from(partition.unindexed), column, vectors)
+            || partition.pending > 0
+            || due(&partition, u64::from(partition.pending), column, vectors)
             || ivf_is_damaged(read, column.id, &partition, held)?
         {
             held.room(&mut found, usize::MAX)?;
@@ -326,7 +326,7 @@ pub(crate) fn prepare_step(
         Err(crate::types::Error::StoreCorrupted { .. }) => return Ok(Some(step)),
         found => found?,
     }) else {
-        let pending = u64::from(partition.unindexed);
+        let pending = u64::from(partition.pending);
         let due = due(&partition, pending, column, vectors)
             || ivf_is_damaged(read, vector, &partition, &mut step.held)?;
         return Ok(due.then_some(step));
@@ -387,7 +387,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         build => build?,
     };
     let Some((number, steps)) = step.at.1 else {
-        let pending = u64::from(partition.unindexed);
+        let pending = u64::from(partition.pending);
         if build.is_some()
             || !(due(&partition, pending, &step.column, vectors)
                 || ivf_is_damaged(&*changes, vector, &partition, &mut held)?)
@@ -635,7 +635,7 @@ pub(crate) fn progress(
     match build {
         Some(build) if build.needing > 0 => Ok((0, 1, 1)),
         Some(build) => Ok((build.unpacked(), 1, 0)),
-        None if due(&partition, u64::from(partition.unindexed), column, vectors)
+        None if due(&partition, u64::from(partition.pending), column, vectors)
             || ivf_is_damaged(read, work.vector, &partition, held)? =>
         {
             Ok((partition.slots + partition.ivf.map_or(0, |g| g.slots), 1, 0))

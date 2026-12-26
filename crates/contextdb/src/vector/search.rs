@@ -146,7 +146,7 @@ pub(crate) fn plan(
     // The places of an IVF's record, eight bytes a group and one more, are taken first.
     let mut record_of = |grouped: Grouped| Ivf::read(read, nearest.vector, grouped, lease);
     for (tuple, partition) in partitions {
-        let pending = u64::from(partition.unindexed);
+        let pending = u64::from(partition.pending);
         let usable = usable(read, &partition, pending, nearest.column);
         let grouped = partition.ivf.filter(|grouped| grouped.groups > 1);
         // AUTO searches a partition whose IVF record is damaged exactly.

@@ -234,9 +234,9 @@ fn apply_moves<S: AsRef<[u8]>>(
         let left = &mut touch(&mut touched, &*changes, column, tuple, &mut held)?.now;
         let fewer = left.live.checked_sub(1);
         left.live = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
-        let unindexed = VectorRecord::Pending(moved.vector, left.number, &moved.row);
-        if partition::kept(&*changes, unindexed, |_| ())?.is_some() {
-            changes.delete_vector(unindexed)?;
+        let waiting = VectorRecord::Pending(moved.vector, left.number, &moved.row);
+        if partition::kept(&*changes, waiting, |_| ())?.is_some() {
+            changes.delete_vector(waiting)?;
             left.pending_bytes = left
                 .pending_bytes
                 .checked_sub(ungrouped_blocks::bytes(
@@ -244,8 +244,8 @@ fn apply_moves<S: AsRef<[u8]>>(
                     &moved.row,
                 ))
                 .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
-            left.unindexed = left
-                .unindexed
+            left.pending = left
+                .pending
                 .checked_sub(1)
                 .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
             let fewer = pending.checked_sub(1);
@@ -304,28 +304,28 @@ fn apply_moves<S: AsRef<[u8]>>(
                     (column, dimension),
                     (tuple, *entered),
                     &mut sealing,
-                    entered.unindexed as usize,
+                    entered.pending as usize,
                     *pending,
                 )?;
                 *entered = partition::find(&*changes, column, tuple)?.expect("a sealed partition");
                 Ok(())
             };
-        if entered.unindexed > 0 && entered.pending_bytes + more > room {
+        if entered.pending > 0 && entered.pending_bytes + more > room {
             seal(changes, entered, &mut pending)?;
         }
         entered.live += 1;
         entered.pending_bytes += more;
-        entered.unindexed = entered
-            .unindexed
+        entered.pending = entered
+            .pending
             .checked_add(1)
             .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
-        let unindexed = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
-        changes.put_vector(unindexed, moved.slot.as_ref().to_vec())?;
+        let waiting = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
+        changes.put_vector(waiting, moved.slot.as_ref().to_vec())?;
         pending = plus(changes, pending, 1)?;
         if changes
             .setting(UnindexedVectorLimit as usize)?
             .number()
-            .is_some_and(|n| u64::from(entered.unindexed) >= n)
+            .is_some_and(|n| u64::from(entered.pending) >= n)
         {
             seal(changes, entered, &mut pending)?;
         }
@@ -400,11 +400,11 @@ fn apply_moves<S: AsRef<[u8]>>(
         result.wake |= partition.now.building.is_none()
             && build::due(
                 &partition.now,
-                u64::from(partition.now.unindexed),
+                u64::from(partition.now.pending),
                 column,
                 total,
             )
-            && !build::due(&was, u64::from(was.unindexed), column, old_total);
+            && !build::due(&was, u64::from(was.pending), column, old_total);
     }
     Ok(result)
 }

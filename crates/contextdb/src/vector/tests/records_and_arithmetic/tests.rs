@@ -156,7 +156,7 @@ pub(super) fn a_partition() -> Partition {
     Partition {
         number: 7,
         live: 300,
-        unindexed: 0,
+        pending: 0,
         pending_bytes: 0,
         tail_room: 0,
         blocks: 6,
