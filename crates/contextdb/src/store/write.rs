@@ -358,7 +358,7 @@ pub(super) fn put(write: &redb::WriteTransaction, changes: &mut ChangeSet) -> St
             }
         }
 
-        for (table, change) in &changes.counts {
+        for (table, change) in &changes.row_counts {
             let count = number(&numbers, row_count_key(*table))?.saturating_add_signed(*change);
             numbers.insert_discard(row_count_key(*table), count)?;
             checkpoint(write)?;

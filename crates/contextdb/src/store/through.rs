@@ -110,7 +110,7 @@ impl ChangeSet {
         if rows {
             self.rows.clear();
             self.index.clear();
-            self.counts.clear();
+            self.row_counts.clear();
             self.maintained_counts.clear();
             self.schema.clear();
             self.dropped_before.append(&mut self.dropped);
@@ -425,7 +425,7 @@ impl Read for ChangeSet {
     }
 
     fn row_count(&self, table: TableId) -> Result<u64> {
-        let change = self.counts.get(&table.0).copied().unwrap_or(0);
+        let change = self.row_counts.get(&table.0).copied().unwrap_or(0);
         Ok(self.base.row_count(table)?.saturating_add_signed(change))
     }
 

@@ -30,7 +30,7 @@ pub struct ChangeSet {
     /// the entry and where its first cut value's kept bytes end, or `None` for a removal.
     pub(super) index: Staged<Option<Joined>>,
     /// The change to each table's kept row count.
-    pub(super) counts: BTreeMap<u32, i64>,
+    pub(super) row_counts: BTreeMap<u32, i64>,
     /// The change to each record of a kept count, by count and key.
     pub(super) maintained_counts: Staged<i64>,
     /// Staged schema records by name: the record, or `None` for a removal.
@@ -245,7 +245,7 @@ impl ChangeSet {
             queued: 0,
             rows: BTreeMap::new(),
             index: BTreeMap::new(),
-            counts: BTreeMap::new(),
+            row_counts: BTreeMap::new(),
             maintained_counts: BTreeMap::new(),
             schema: BTreeMap::new(),
             dropped: Vec::new(),
@@ -339,7 +339,7 @@ impl ChangeSet {
                 Undo::Entry(index, joined, before) => {
                     put_back(self.index.entry(index).or_default(), joined, before);
                 }
-                Undo::Count(table, before) => put_back(&mut self.counts, table, before),
+                Undo::Count(table, before) => put_back(&mut self.row_counts, table, before),
                 Undo::MaintainedCount(count, key, before) => {
                     put_back(
                         self.maintained_counts.entry(count).or_default(),
@@ -502,8 +502,8 @@ impl ChangeSet {
     /// Stages a change to a table's kept row count.
     pub(crate) fn add_to_row_count(&mut self, table: TableId, delta: i64) -> Result<()> {
         self.write_room(STAGED_BYTES)?;
-        let before = self.counts.get(&table.0).copied();
-        *self.counts.entry(table.0).or_default() += delta;
+        let before = self.row_counts.get(&table.0).copied();
+        *self.row_counts.entry(table.0).or_default() += delta;
         self.remember((Undo::Count(table.0, before), STAGED_BYTES))?;
         Ok(())
     }
