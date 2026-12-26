@@ -485,7 +485,7 @@ impl ReadSession {
         } else {
             bytes as u64
         };
-        query::limit(OpenOption::ResultBytes, bytes, self.limits.result_bytes)
+        query::check_read_limit(OpenOption::ResultBytes, bytes, self.limits.result_bytes)
     }
     /// The newest stored table metadata, including typed scope rules, within table admission.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {

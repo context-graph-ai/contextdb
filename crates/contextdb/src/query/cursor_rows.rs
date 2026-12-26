@@ -3,7 +3,7 @@ use super::expression::{EvalContext, Kept};
 use super::result::{columns_bytes, row_overhead};
 use super::select::Given;
 use super::spill::Rows;
-use super::{Gateway, QueryResult, Reports, Work, limit, select, show, show_events};
+use super::{Gateway, QueryResult, Reports, Work, check_read_limit, select, show, show_events};
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::settings::MemoryLimit;
@@ -137,7 +137,7 @@ impl CursorRows {
                 if rows == 0 || !page.is_empty() && published + charge > full {
                     return Ok((false, false));
                 }
-                limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
+                check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
                 gateway.result_row(charge)?;
                 published += charge;
                 held.room(&mut page, usize::MAX)?;
@@ -145,7 +145,7 @@ impl CursorRows {
                 Ok((true, (page.len() as u64) < rows))
             })?;
             if rows == 0 && *next < answer.len() {
-                limit(OpenOption::CursorPageRows, 1, Some(rows))?;
+                check_read_limit(OpenOption::CursorPageRows, 1, Some(rows))?;
             }
             *next += page.len();
             return Ok(QueryResult::answer(columns.clone(), page, held));
@@ -199,8 +199,8 @@ impl CursorRows {
                 self.pending = Some((row, charge));
                 return Ok(false);
             }
-            limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
-            limit(
+            check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
+            check_read_limit(
                 OpenOption::CursorPageRows,
                 page.len() as u64 + 1,
                 Some(rows),
@@ -245,13 +245,13 @@ impl QueryResult {
             if count > 0 && published + charge > full {
                 break;
             }
-            limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
+            check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
             gateway.result_row(charge)?;
             published += charge;
             count += 1;
         }
         if rows == 0 && !self.rows.is_empty() {
-            limit(OpenOption::CursorPageRows, 1, Some(rows))?;
+            check_read_limit(OpenOption::CursorPageRows, 1, Some(rows))?;
         }
         let copied = columns_bytes(self.columns.len(), self.columns.iter().map(String::len))
             + (count * size_of::<Vec<Value>>()) as u64;

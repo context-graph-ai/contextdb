@@ -138,7 +138,7 @@ impl Cursor {
         let most = self.limits.result_rows.map_or(u64::MAX, |most| most.max(1));
         let page = self.limits.cursor_page_rows.min(most);
         let rows = rows.map_or(page, |rows| rows.get() as u64);
-        query::limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
+        query::check_read_limit(OpenOption::ResultRows, rows, self.limits.result_rows)?;
         let now = system::monotonic_millis(&*self.clock);
         let work = query::Work::new(
             &self.reader,
@@ -153,12 +153,12 @@ impl Cursor {
         let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
         let result = (|| {
             published((store, writer), &at.view)?;
-            query::limit(
+            query::check_read_limit(
                 OpenOption::CursorIdle,
                 now.saturating_sub(self.touched),
                 self.limits.cursor_idle.map(millis),
             )?;
-            query::limit(
+            query::check_read_limit(
                 OpenOption::CursorLifetime,
                 now.saturating_sub(self.opened),
                 self.limits.cursor_lifetime.map(millis),

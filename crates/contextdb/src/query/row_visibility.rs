@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::expression::{EvalContext, reads};
 use super::table::Source;
-use super::{Breaker, Measurements, Work, limit};
+use super::{Breaker, Measurements, Work, check_read_limit};
 use crate::memory::{Lease, PeakLease};
 use crate::schema::{Catalog, Table};
 use crate::sql::Expr;
@@ -140,7 +140,7 @@ impl<'a> Gateway<'a> {
         let before = self.measurements.work();
         counter.set(counter.get().saturating_add(amount));
         let total = before.saturating_add(amount);
-        limit(OpenOption::Work, total, self.breaker.limits.work)?;
+        check_read_limit(OpenOption::Work, total, self.breaker.limits.work)?;
         // A cancel is observed on the next row. Progress is reported every 1024.
         let reported = total / 1024 != before / 1024;
         self.breaker.look(reported.then_some(self.measurements))
@@ -160,8 +160,8 @@ impl<'a> Gateway<'a> {
         let (given, limits) = (self.measurements, self.breaker.limits);
         let rows = given.rows.get().saturating_add(1);
         let bytes = given.bytes.get().saturating_add(bytes);
-        limit(OpenOption::ResultRows, rows, limits.result_rows)?;
-        limit(OpenOption::ResultBytes, bytes, limits.result_bytes)?;
+        check_read_limit(OpenOption::ResultRows, rows, limits.result_rows)?;
+        check_read_limit(OpenOption::ResultBytes, bytes, limits.result_bytes)?;
         given.rows.set(rows);
         given.bytes.set(bytes);
         match rows.is_multiple_of(1024) {

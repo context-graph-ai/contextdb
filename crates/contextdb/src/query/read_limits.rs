@@ -329,7 +329,7 @@ impl Breaker<'_> {
         }
     }
 }
-pub(crate) fn limit(option: OpenOption, actual: u64, limit: Option<u64>) -> Result<()> {
+pub(crate) fn check_read_limit(option: OpenOption, actual: u64, limit: Option<u64>) -> Result<()> {
     match limit.filter(|limit| actual > *limit) {
         Some(value) => Err(Error::ReadLimitExceeded { option, value }),
         None => Ok(()),
