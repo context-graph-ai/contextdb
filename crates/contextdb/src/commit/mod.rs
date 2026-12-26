@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod lock;
 pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, active};
