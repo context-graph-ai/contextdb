@@ -8,7 +8,10 @@ use crate::{
     commit::{self, CommitKind, CommittedState, OpenStore, ScheduleAnswer},
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
-    policy::Priority,
+    policy::{
+        Priority,
+        background::{SINK_RUNS, only_alone},
+    },
     schema::Catalog,
     sql::ast::NamedDeclaration,
     store::{JobRow, View},
@@ -771,14 +774,13 @@ impl Now {
         }
     }
 }
-/// The job that gets on only if it runs alone: it needs more than runs may take side by side, or
-/// all that run go before it in the order and would always take the room first.
+/// The first job refused memory beside others that gets on only if it runs alone.
 fn next_alone<'a>(list: &'a [Standing], quota: &crate::memory::Quota) -> Option<&'a Standing> {
     let share = quota.share(true).saturating_sub(quota.share(false));
     let last = list.iter().filter(|s| s.running).map(|s| s.job.priority());
     let last = last.max();
     list.iter().find(|s| {
-        let stuck = s.asks(false) > share || last < Some(s.job.priority());
+        let stuck = only_alone(s.asks(false), share, last < Some(s.job.priority()));
         s.memory_wait() && s.counts.beside && stuck
     })
 }
@@ -844,9 +846,6 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, running: usize) -> Vec<Job> 
 
 /// Stacks are leased before launch. The final share remains available to statements.
 pub(super) const STACK: u64 = 2 << 20;
-/// The most runs of sinks at one time. Each reads one moment of the store, whose pages no write
-/// uses again until the run lets it go, and only one of them can save at a time.
-const SINK_RUNS: usize = 2;
 impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
     pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> bool {

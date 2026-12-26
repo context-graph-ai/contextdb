@@ -16,6 +16,35 @@ pub(crate) enum Priority {
     Speeds,
 }
 
+/// What a background job may take while it runs.
+pub(crate) mod background {
+    /// Of `room`, the memory the limit leaves above the opening, what runs may fill: half, so
+    /// that the program keeps the other. A step too large for that goes further, `alone`, so that
+    /// a small limit does not stop its work.
+    pub(crate) fn may_fill(room: u64, alone: bool) -> u64 {
+        room - if alone {
+            (room / 16).min(1 << 20)
+        } else {
+            room / 2
+        }
+    }
+
+    /// Whether a job that asks for `asks` bytes gets on only if it runs alone: it needs more than
+    /// the program's share, `share`, or every run goes before it (`last`) and would always take
+    /// the room first.
+    pub(crate) const fn only_alone(asks: u64, share: u64, last: bool) -> bool {
+        asks > share || last
+    }
+
+    /// The most runs of sinks at one time. Each reads one moment of the store, whose pages no
+    /// write uses again until the run lets it go, and only one of them can save at a time.
+    pub(crate) const SINK_RUNS: usize = 2;
+
+    /// The walks that give nothing back after which a compaction ends. A walk may free pages only
+    /// later walks can use, and under continuous writes there is always one more.
+    pub(crate) const WALKS_WITHOUT_SHRINKING: u32 = 32;
+}
+
 /// Whether a sink declares how much may wait for it (`MAX_WAITING_BYTES`).
 #[derive(Clone, Copy)]
 pub(crate) enum WaitingLimit {
