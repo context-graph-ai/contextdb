@@ -122,30 +122,6 @@ impl StagedUnderLock<'_> {
         Ok(Some(answer))
     }
 
-    /// Commits a user's DROP SINK of `dropping` as [`Self::commit`] does. Once the drop is
-    /// written, still under the commit lock, the sink's code connected to the dropped declaration
-    /// and its counters are taken away, so a sink declared again under the name starts
-    /// disconnected and counts from nothing. The code comes back beside the result, for the
-    /// statement to let go once it holds no lock.
-    pub(crate) fn commit_dropping_sink(self, dropping: &str) -> (Result<()>, Detached) {
-        let StagedUnderLock { staged, guard } = self;
-        let open = guard.open;
-        let kind = CommitKind::User;
-        let (staged, written) =
-            match open.write_settled(&guard, staged, OpenStore::commit_to_store, kind) {
-                Ok(settled) => settled,
-                Err(refusal) => return (Err(refusal.into_error()), None),
-            };
-        let detached = written.as_ref().and_then(|_| {
-            open.sink_calls.make_void(dropping);
-            open.deliveries.forget(dropping)
-        });
-        (
-            open.after_commit(guard, staged, written).map(drop),
-            detached,
-        )
-    }
-
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
@@ -324,6 +300,16 @@ impl OpenStore {
                     Plan::DeclareNamed(crate::sql::ast::NamedDeclaration::Schedule(d), _) => {
                         self.schedule_calls.make_void(&d.name)
                     }
+                    // The sink's code goes too, so a sink declared again under the name starts
+                    // disconnected and counts from nothing.
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Sink,
+                        name,
+                        ..
+                    } => {
+                        self.sink_calls.make_void(name);
+                        declaration.detached = self.deliveries.forget(name);
+                    }
                     Plan::DeclareNamed(Sink(d), _) => {
                         locked(&self.routed).changed.insert(d.name.clone());
                     }
@@ -437,7 +423,7 @@ impl OpenStore {
     fn after_commit(
         &self,
         guard: Guard<'_>,
-        staged: Staged,
+        mut staged: Staged,
         written: Option<Written>,
     ) -> Result<Option<DiskMeasurement>> {
         let Some(Written { event, wake, disk }) = written else {
@@ -451,6 +437,10 @@ impl OpenStore {
             self.maintenance_signal.name(wake);
         }
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
+        // What the disconnected code of a sink holds may run code that needs a lock.
+        let _detached: Vec<Detached> = (staged.declared.iter_mut())
+            .map(|declaration| declaration.detached.take())
+            .collect();
         // With the commit lock let go, only the plug-in reads the write's snapshot, and counts as
         // a reader.
         let read = self.plugin.is_some().then_some(staged);

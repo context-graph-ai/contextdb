@@ -789,8 +789,6 @@ impl<A> Database<A> {
         let generation = open.generation();
         let (mut seen, mut writes) = (None, false);
         let reader = &self.inner.reader;
-        // The code a DROP SINK disconnects, let go once no lock is held.
-        let mut released = None;
         let attempt = || {
             let (plan, mut parse, form) = open.plans().planned(sql, &open.quota)?;
             let effect = plan.effect();
@@ -929,16 +927,7 @@ impl<A> Database<A> {
                 };
                 let (staged, result) =
                     staged.finish_staging(staging).map_err(|r| r.into_error())?;
-                let (committed, detached) = match &plan {
-                    Plan::DropNamed {
-                        kind: crate::types::Kind::Sink,
-                        name,
-                        ..
-                    } => staged.commit_dropping_sink(name),
-                    _ => (staged.commit(CommitKind::User), None),
-                };
-                released = detached;
-                committed?;
+                staged.commit(CommitKind::User)?;
                 if matches!(plan, Plan::Purge(_)) {
                     open.jobs().purge(&open)?;
                 }
@@ -952,7 +941,6 @@ impl<A> Database<A> {
             }
         };
         let result = open.run_with_query_hooks(sql, attempt);
-        drop(released);
         query::handed(result, seen.as_ref()).inspect_err(|error| {
             if writes {
                 self.inner.note_denial(&open, error);
