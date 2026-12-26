@@ -271,7 +271,7 @@ impl<'a> Shell<'a> {
         let reader = &self.store.reader;
         let cursor = interrupt::reading(reader, || reader.open_cursor(query, &HashMap::new()))?;
         self.state = State::Cursor {
-            name: identifier(&name).to_owned(),
+            name: without_quotes(&name).to_owned(),
             cursor: Box::new(cursor),
         };
         Ok(self.output.tag("DECLARE CURSOR"))
@@ -284,7 +284,7 @@ impl<'a> Shell<'a> {
         let rows = rows.map_err(|_| Refusal::FetchCount)?;
         let reader = &self.store.reader;
         match &mut self.state {
-            State::Cursor { name, cursor } if name == identifier(&wanted) => {
+            State::Cursor { name, cursor } if name == without_quotes(&wanted) => {
                 let page = interrupt::reading(reader, || cursor.fetch(Some(rows)))?;
                 Ok(self.output.cursor(&page, cursor.has_more()))
             }
@@ -297,7 +297,7 @@ impl<'a> Shell<'a> {
             return Err(wrong(ShellCommand::Close, line));
         };
         match &self.state {
-            State::Cursor { name, .. } if wanted == "all" || name == identifier(wanted) => {
+            State::Cursor { name, .. } if wanted == "all" || name == without_quotes(wanted) => {
                 self.state = State::Idle;
             }
             _ if wanted == "all" => {}
@@ -450,7 +450,7 @@ fn wrong(command: ShellCommand, line: &str) -> Refusal {
 }
 fn missing(wanted: &str) -> Refusal {
     Refusal::CursorNotFound {
-        name: identifier(wanted).to_owned(),
+        name: without_quotes(wanted).to_owned(),
     }
 }
 /// The shell's own statement that a text begins with, and what stands behind its first word.
@@ -482,7 +482,7 @@ pub fn cursor_of_fetch(sql: &str) -> Option<String> {
         return None;
     };
     let (_, name) = read_fetch(rest).ok()??;
-    let bare = identifier(&name);
+    let bare = without_quotes(&name);
     Some(match bare == name {
         true => name,
         false => format!("\"{}\"", bare.replace('"', "\"\"")),
@@ -542,7 +542,7 @@ impl Iterator for Words<'_> {
     }
 }
 /// The name a word gives: a quoted identifier without its quotes.
-fn identifier(word: &str) -> &str {
+fn without_quotes(word: &str) -> &str {
     let quoted = word.strip_prefix('"').and_then(|w| w.strip_suffix('"'));
     quoted.unwrap_or(word)
 }
