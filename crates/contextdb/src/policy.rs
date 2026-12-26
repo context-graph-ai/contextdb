@@ -17,6 +17,103 @@ pub(crate) enum Priority {
     Speeds,
 }
 
+/// The kinds of work that ask for disk and time.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// A statement of the program that changes something.
+    Write,
+    /// A SELECT, a cursor or a session held at one moment.
+    Read,
+    /// `EXPORT` and a snapshot.
+    Copy,
+    Background(Priority),
+}
+
+/// What is lost when a kind of work is stopped.
+pub(crate) enum IfStopped {
+    /// What a user changed, and with it his work.
+    ChangeLost,
+    /// Nothing: it can be done again. What becomes of it then, for each [`When`].
+    CanBeDoneAgain {
+        disk_short: Then,
+        line_for_saving: Then,
+        erased: Then,
+    },
+}
+
+/// What becomes of work that gives way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Then {
+    GoesOn,
+    Waits,
+    Ends,
+    StartsOver,
+}
+
+/// Who gives way to whom. A new kind of work does not compile before it has its line. Saved data
+/// gives way to nothing but the oldest saved events, last of all: see [`keeps_events`].
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn if_stopped(kind: Kind) -> IfStopped {
+    use {IfStopped::*, Kind::*, Priority::*, Then::*};
+    match kind {
+        Write => ChangeLost,
+        Read => CanBeDoneAgain {
+            disk_short: Ends,
+            line_for_saving: GoesOn,
+            erased: Ends,
+        },
+        // On a full disk it does not start over: it would only take the same space again.
+        Copy => CanBeDoneAgain {
+            disk_short: Ends,
+            line_for_saving: GoesOn,
+            erased: StartsOver,
+        },
+        Background(AfterCrash | FreesDisk) => CanBeDoneAgain {
+            disk_short: GoesOn,
+            line_for_saving: Waits,
+            erased: StartsOver,
+        },
+        Background(UserWork | Speeds) => CanBeDoneAgain {
+            disk_short: Waits,
+            line_for_saving: Waits,
+            erased: StartsOver,
+        },
+    }
+}
+
+/// When work has to give way.
+#[derive(Clone, Copy)]
+pub(crate) enum When {
+    /// A write is short of disk.
+    DiskShort,
+    /// A write stands in the line for saving.
+    LineForSaving,
+    /// A `PURGE` erases rows that it read.
+    Erased,
+}
+
+/// What becomes of work of this kind then; `None` for work that never gives way.
+pub(crate) const fn gives_way(kind: Kind, when: When) -> Option<Then> {
+    match (if_stopped(kind), when) {
+        (IfStopped::ChangeLost, _) => None,
+        (IfStopped::CanBeDoneAgain { disk_short, .. }, When::DiskShort) => Some(disk_short),
+        (
+            IfStopped::CanBeDoneAgain {
+                line_for_saving, ..
+            },
+            When::LineForSaving,
+        ) => Some(line_for_saving),
+        (IfStopped::CanBeDoneAgain { erased, .. }, When::Erased) => Some(erased),
+    }
+}
+
+/// What a write short of disk takes from the reads, in this order, before a saved event goes.
+pub(crate) const READS_GIVE: [HeldByRead; 2] = [HeldByRead::TemporaryFiles, HeldByRead::OldRows];
+
+/// How often a statement that found no room runs again by itself: once for each thing that can
+/// give way, the reads' two and the oldest saved events.
+pub(crate) const RUNS_AGAIN: usize = READS_GIVE.len() + 1;
+
 /// What a background job may take while it runs.
 pub(crate) mod background {
     /// Of `room`, the memory the limit leaves above the opening, what runs may fill: half, so

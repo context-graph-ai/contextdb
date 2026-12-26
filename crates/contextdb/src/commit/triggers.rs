@@ -48,6 +48,10 @@ pub(crate) struct Triggers {
 }
 
 impl Triggers {
+    /// Whether the program gave code for a trigger.
+    pub(super) fn have_code(&self) -> bool {
+        !self.code.triggers.is_empty()
+    }
     /// The code given at open, charged before any definitions are staged.
     pub(super) fn new(quota: &Quota, code: Code) -> Result<Self> {
         let triggers = code

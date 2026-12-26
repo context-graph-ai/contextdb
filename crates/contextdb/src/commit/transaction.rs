@@ -10,6 +10,7 @@ use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
 use super::statement::{Params, Text};
 use super::*;
+use crate::policy::{READS_GIVE, RUNS_AGAIN};
 use crate::store::DiskMeasurement;
 use crate::types::event::{CommitCause, PrincipalRef};
 use crate::types::{Kind, Principal};
@@ -64,14 +65,15 @@ impl Guard<'_> {
 // ==== One statement, in its own transaction
 
 /// Checks the statement, takes the commit lock before the statement reads anything, so that no
-/// other commit gets in between, and commits what `stage` staged, or rolls it back. The code of a
-/// sink that a `DROP SINK` disconnected goes to `dropped_sink_code`.
+/// other commit gets in between, and commits what `stage` staged, or rolls it back. A statement that
+/// found no room on the disk runs again once something gave way for it. The code of a sink that a
+/// `DROP SINK` disconnected goes to `dropped_sink_code`.
 pub(super) fn run_in_own_transaction(
     open: &OpenStore,
     plan: &Plan,
     sql: &str,
     (reader, generation): (&query::Reader, u64),
-    stage: impl FnOnce(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
+    mut stage: impl FnMut(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
     dropped_sink_code: &mut Detached,
 ) -> Result<QueryResult> {
@@ -85,14 +87,22 @@ pub(super) fn run_in_own_transaction(
     if let Some(statement) = plan.runs_alone() {
         open.deliveries.check_not_in_sink_call(statement)?;
     }
-    let guard =
-        open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
-    let mut staged = begin_statement(guard, plan, reader)?;
-    let staging_result = stage(&mut staged);
-    let quota = staged.quota.clone();
-    let saved =
-        staged.save_or_roll_back(staging_result, CommitKind::User, OpenStore::commit_to_store);
-    let (result, mut saved) = saved.map_err(Refusal::into_error)?;
+    let mut runs_again = 0..RUNS_AGAIN;
+    let (quota, (result, mut saved)) = loop {
+        let guard =
+            open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
+        let mut staged = begin_statement(guard, plan, reader)?;
+        let staging_result = stage(&mut staged);
+        // The program's own code runs in the commit. What it did once is not done twice.
+        let no_code_ran =
+            staging_result.is_err() || open.plugin.is_none() && !open.triggers.have_code();
+        let quota = staged.quota.clone();
+        let to_store = OpenStore::commit_to_store;
+        match staged.save_or_roll_back(staging_result, CommitKind::User, to_store) {
+            Err(refusal) if refusal.made_room && no_code_ran && runs_again.next().is_some() => {}
+            saved => break (quota, saved.map_err(Refusal::into_error)?),
+        }
+    };
     if let Plan::DropNamed {
         kind: Kind::Sink, ..
     } = plan
@@ -202,13 +212,21 @@ impl<'a> StagedUnderLock<'a> {
         if value.is_some() {
             open.tell_plug_in_commit_failed(&staged, &error);
         }
-        // First the rollback: its storage transaction holds the pages that old events would free.
+        // What was written in parts is staged again; the rest was tried again as it was saved.
+        let in_parts = staged.changes.streaming();
+        // First the rollback: its storage transaction holds the pages that reads and old events
+        // would free.
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
-        let deleted = missing_pages.map(|pages| open.delete_old_events_for_room(&guard, pages));
+        let mut reads = READS_GIVE.into_iter().filter(|_| in_parts);
+        let read_ended = open.store.reads_gave_way(&error, &mut reads);
+        let deleted = match (read_ended, missing_pages) {
+            (false, Some(pages)) => Some(open.delete_old_events_for_room(&guard, pages)),
+            _ => None,
+        };
         // After the rollback, and before the commit lock: the next writer must find its memory free.
         drop(overtaken);
-        Err(Refusal::new(error, deleted))
+        Err(Refusal::new(error, read_ended, deleted))
     }
 }
 
@@ -396,6 +414,8 @@ impl<'a> CommitKind<'a> {
 pub(crate) struct Refusal {
     /// What refused the write.
     pub(crate) error: Error,
+    /// A read was ended or old events were deleted for the room it missed: a second try can work.
+    made_room: bool,
     /// Deleting old events for the room the write missed failed with this.
     pub(crate) deleting_old_events: Option<Box<Error>>,
 }
@@ -404,19 +424,28 @@ impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         Self {
             error,
+            made_room: false,
             deleting_old_events: None,
         }
     }
 }
 
 impl Refusal {
-    /// `deleted` says whether old events were deleted for room, so that a second try can work.
-    fn new(mut error: Error, deleted: Option<Result<bool>>) -> Self {
-        if let (Some(Ok(true)), Error::DiskLimitExceeded { help, .. }) = (&deleted, &mut error) {
-            *help = DiskHelp::RunAgain;
+    /// `read_ended` and `deleted` say whether a read was ended or old events were deleted for
+    /// room.
+    fn new(mut error: Error, read_ended: bool, deleted: Option<Result<bool>>) -> Self {
+        let made_room = read_ended || matches!(deleted, Some(Ok(true)));
+        if let Error::DiskLimitExceeded { help, .. } = &mut error
+            && made_room
+        {
+            *help = match read_ended {
+                true => DiskHelp::ReadEnded,
+                false => DiskHelp::RunAgain,
+            };
         }
         Refusal {
             error,
+            made_room,
             deleting_old_events: deleted.and_then(Result::err).map(Box::new),
         }
     }

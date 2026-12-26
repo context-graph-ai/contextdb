@@ -48,7 +48,7 @@ pub(crate) fn execute_in_own_transaction(
     sql: &str,
     params: &Params,
     (reader, generation): (&query::Reader, u64),
-    erase: impl FnOnce(
+    mut erase: impl FnMut(
         &mut StagedUnderLock<'_>,
         &Plan,
         (&mut Lease, Option<&str>),
@@ -91,13 +91,22 @@ pub(crate) fn execute_in_own_transaction(
                 if matches!(plan, Plan::Delete(_) | Plan::Purge(_)) {
                     // Lent, so what a trigger runs counts beside this text until the commit is
                     // over.
-                    let text = (&mut parsing, form.as_deref());
-                    let stage = |staged: &mut StagedUnderLock<'_>| erase(staged, &plan, text);
+                    let stage = |staged: &mut StagedUnderLock<'_>| {
+                        erase(staged, &plan, (&mut parsing, form.as_deref()))
+                    };
                     run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
                 } else {
-                    let text = (sql, parsing, form);
+                    let mut parsed = Some((parsing, form));
                     let stage = |staged: &mut StagedUnderLock<'_>| {
-                        staged.run_without_undo(&plan, text, params, generation)
+                        // Read again when the statement runs again.
+                        let (parsing, form) = match parsed.take() {
+                            Some(parsed) => parsed,
+                            None => {
+                                let (_, parsing, form) = open.plans().planned(sql, &open.quota)?;
+                                (parsing, form)
+                            }
+                        };
+                        staged.run_without_undo(&plan, (sql, parsing, form), params, generation)
                     };
                     run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
                 }
