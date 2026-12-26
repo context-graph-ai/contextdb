@@ -635,3 +635,37 @@ fn vectors_written_beside_a_build_wait_until_the_limit() {
         db.verify().unwrap();
     }
 }
+
+#[test]
+fn an_index_of_one_group_under_compaction_none_answers_indexed_with_the_rows_of_exact() {
+    let db = support::open(&support::folder("one-group-kept-for-good"));
+    support::declare_docs(&db, GROUPED, "INDEXING_THRESHOLD 1 COMPACTION NONE");
+    support::load_docs(&db, 1..=1, "a", gathered);
+    support::index_all(&db);
+    assert_eq!(lists(&db), Some(1), "an index of one vector has one group");
+    let same = |what: &str| {
+        for query in [gathered(60_001), gathered(60_002)] {
+            let rows = |mode: &str| {
+                let sql = support::by_mode(None, mode, 10);
+                support::answer(&db, &sql, &query).rows().to_vec()
+            };
+            assert_eq!(
+                rows("INDEXED"),
+                rows("EXACT"),
+                "{what}: an index of one group is no index to choose from, so every vector is \
+                 compared"
+            );
+        }
+        let available = support::the_partition(&db)["indexed_available"].clone();
+        assert_eq!(available, Value::Bool(true), "{what}: SHOW says the same");
+    };
+    support::load_docs(&db, 2..=11, "a", gathered);
+    same("ten vectors wait beside it");
+    support::cycle(&db);
+    support::cycle(&db);
+    same("after two cycles");
+    support::load_docs(&db, 12..=3000, "a", gathered);
+    support::index_all(&db);
+    assert_eq!(lists(&db), Some(1), "COMPACTION NONE keeps the first index");
+    same("3,000 times its vectors came since");
+}
