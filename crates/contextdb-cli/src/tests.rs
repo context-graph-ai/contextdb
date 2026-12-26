@@ -340,7 +340,7 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
     };
     let progress = Progress {
         output,
-        threshold: 3,
+        interval_ms: 3,
         next: std::sync::atomic::AtomicU64::new(3),
     };
     let next = || progress.next.load(SeqCst);
