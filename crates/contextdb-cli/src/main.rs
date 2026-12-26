@@ -209,7 +209,7 @@ fn main() -> ExitCode {
     ExitCode::from(match result {
         Ok(code) => code,
         Err(error) => {
-            output.error(&error, None);
+            output.error(&error, None, false);
             1
         }
     })

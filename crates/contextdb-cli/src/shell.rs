@@ -140,7 +140,7 @@ impl<'a> Shell<'a> {
                     Err(e) => {
                         let (line, reason) = (self.line_number + 1, e.to_string());
                         self.output
-                            .error(&Refusal::InputNotText { line, reason }, None);
+                            .error(&Refusal::InputNotText { line, reason }, None, false);
                         return false;
                     }
                 }
@@ -240,10 +240,15 @@ impl<'a> Shell<'a> {
     fn print_error_and_go_on_or_end(&mut self, answer: Outcome, sql: &str) -> ControlFlow<()> {
         match answer {
             Ok(Ok(())) => {}
-            Err(e) => {
+            Err(mut e) => {
                 self.refused = true;
-                self.output
-                    .error(&e, Some((self.statement_line_number, sql)));
+                let mut at = self.statement_line_number;
+                // The library counts lines from where the statement begins, a user in his script.
+                let named = line_named(&mut e).map(|line| {
+                    *line += at as usize - 1;
+                    at = *line as u64;
+                });
+                self.output.error(&e, Some((at, sql)), named.is_some());
             }
             Ok(Err(e)) => {
                 // Whoever read the answers has left, as `head` does: nobody is there to be told.
@@ -263,7 +268,8 @@ impl<'a> Shell<'a> {
     /// Says why the terminal, or where the answers go, does not work, and marks the run as failed.
     fn fail(&mut self, error: &impl ToString) {
         let reason = error.to_string();
-        self.output.error(&Refusal::TerminalFailed { reason }, None);
+        self.output
+            .error(&Refusal::TerminalFailed { reason }, None, false);
         self.failed = true;
     }
     /// Says when the program that writes the store has ended or begun since the last statement.
@@ -420,7 +426,14 @@ impl<'a> Shell<'a> {
             State::Cursor { .. } | State::Idle => {}
         }
         let reader = &self.store.reader;
-        let cursor = interrupt::with_reader(reader, || reader.open_cursor(query, &HashMap::new()))?;
+        let cursor = interrupt::with_reader(reader, || reader.open_cursor(query, &HashMap::new()));
+        let cursor = cursor.map_err(|error| {
+            let mut refusal = Refusal::from(error);
+            if let Some(named) = line_named(&mut refusal) {
+                *named += line[..line.len() - query.len()].matches('\n').count();
+            }
+            refusal
+        })?;
         self.state = State::Cursor {
             name: without_quotes(&name).to_owned(),
             cursor: Box::new(cursor),
@@ -455,6 +468,19 @@ impl<'a> Shell<'a> {
             _ => return Err(missing(wanted)),
         }
         Ok(self.output.tag("CLOSE CURSOR"))
+    }
+}
+/// The line that a syntax error names itself.
+fn line_named(refusal: &mut Refusal) -> Option<&mut usize> {
+    let Refusal::Engine { error } = refusal else {
+        return None;
+    };
+    match error {
+        Error::UnexpectedWord { line, .. }
+        | Error::StatementEndsTooSoon { line, .. }
+        | Error::SyntaxError { line, .. }
+        | Error::InvalidCreateSink { line, .. } => Some(line),
+        _ => None,
     }
 }
 fn wrong(command: ShellCommand, line: &str) -> Refusal {

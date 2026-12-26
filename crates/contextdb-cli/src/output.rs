@@ -209,8 +209,9 @@ impl Output {
         self.print(kind, json!(value))
     }
     /// Prints a refusal: each part of it on a line of its own, or all of them as one JSON document.
-    /// `at` is the line that it stands at and what was typed there.
-    pub fn error(self, refusal: &Refusal, at: Option<(u64, &str)>) {
+    /// `at` is the line that it stands at, which `named` says the refusal names itself, and what
+    /// was typed there.
+    pub fn error(self, refusal: &Refusal, at: Option<(u64, &str)>, named: bool) {
         let mut told = refusal.diagnostic_with(OpenOption::flag);
         if let Refusal::Engine {
             error:
@@ -234,12 +235,12 @@ impl Output {
             }
             writeln!(stderr().lock(), "{}", json!({ "error": error }))
         } else {
-            print_lines(&told, at.map(|at| at.0), stderr().lock())
+            print_lines(&told, at.map(|at| at.0).filter(|_| !named), stderr().lock())
         };
     }
     /// What refuses the command line itself, which ends the program with status 2.
     pub fn refuse_command_line(self, refusal: &Refusal) -> ExitCode {
-        self.error(refusal, None);
+        self.error(refusal, None, false);
         ExitCode::from(2)
     }
 
