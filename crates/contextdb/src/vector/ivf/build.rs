@@ -1,11 +1,33 @@
-//! Building an IVF for a partition, in steps: when one is due, the record of how far a
-//! build has come, and the steps that find its centroids and say which group each slot goes to.
+//! Building the IVF of a partition, one step at a time.
 //!
-//! A build reads the partition as it stood when the build began (the IVF in force and the
-//! ungrouped blocks below `closed`) and writes beside it, under a number of its own. Nothing a
-//! search reads changes until the last step, which makes the new IVF the one in force in
-//! one commit. A step is worked out from one committed moment with no lock held, and staged
-//! under the commit lock only if the build has not moved since.
+//! The maintenance worker asks [`unindexed_work`] which partitions have work, and for each:
+//! [`prepare_step`] works out one step from one committed moment, with no lock; [`stage_step`]
+//! stages it under the commit lock, and only if the build has not moved since; or, when the step
+//! had no memory, [`stage_memory_refusal`] writes that down. [`progress`] counts what is left,
+//! for the report.
+//!
+//! ```text
+//! Phase           what a step does                           where                    the next one
+//! (none)          begins the build                           stage_step               Train or Assign
+//! Train           one round of ten over a sample             train.rs                 Train, Assign
+//! Assign          gives slots their groups                   assign.rs                Assign, Pack
+//! Pack            writes the next groups' blocks and codes   grouped_blocks.rs        Pack, MeasureGap
+//! MeasureGap      how many groups must a search read         measure_search::gap      itself, MeasureWidth
+//! MeasureWidth    how wide is a code's estimate to be taken  measure_search::width    itself, PutInForce
+//! PutInForce      this IVF takes the old one's place         put_in_force             RemoveDeparted, end
+//! RemoveDeparted  records of rows that have departed go      remove_departed          itself, end
+//! ```
+//!
+//! Three ways off that line. A build begins at Assign when it has one group or takes over the old
+//! IVF's centroids; Assign goes back to Train when too many vectors came since those were found;
+//! Pack goes straight to PutInForce when there is one group, or fewer than two slots to ask about.
+//!
+//! The old IVF and the ungrouped blocks serve every search until PutInForce. A build that does not
+//! get there: the partition emptied (`write.rs`) or a PURGE blanked a slot of it (`purge.rs`), and
+//! the build is given up; or the build's record does not decode, and [`discard_damaged_build`]
+//! throws it away.
+//!
+//! [`Build`], the record of how far a build is, stands at the end of the file.
 
 use super::{assign, grouped_blocks, measure_search, train};
 use crate::memory::{Lease, Quota};
@@ -387,6 +409,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         }
         build => build?,
     };
+    // The step begins a build.
     let Some((number, steps)) = step.at.1 else {
         let pending = u64::from(partition.pending);
         if build.is_some()
@@ -460,6 +483,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         changes.put_vector(entry, partition.encode())?;
         return Ok(0);
     };
+    // The step goes on with the build it was worked out for.
     let build = build.filter(|build| (build.number, build.steps) == (number, steps));
     let Some(build) = build.filter(|_| partition.building.map(|(n, _)| n) == Some(number)) else {
         return Ok(0);

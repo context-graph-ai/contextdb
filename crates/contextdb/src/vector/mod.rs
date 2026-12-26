@@ -1,26 +1,35 @@
-//! vector: the blocks of a VECTOR column, their IVFs and binary codes, search over them,
-//! and its partitions.
+//! Vector search on disk: the store grows, the memory a search needs does not.
 //!
-//! It never decides which rows a reader may see: `query` tells it, row by row, and a row is in
-//! an answer only with the distance `query` worked out from the row's stored vector.
+//! A clustered index on disk, made with IVF. Similar vectors form a group, each group has a
+//! centroid, and the vectors of a group lie next to each other in the file. A search reads
+//! only the groups nearest to it.
 //!
-//! Every vector is stored once with its row, at full precision unless the column is declared
-//! SQ8. For search this part keeps a second, smaller copy: per column and partition, one
-//! signed byte for each number of a vector, packed into blocks. A vector that is in no block
-//! yet is on its partition's pending list.
-//! Blocks and lists are derived from rows: a row that is gone, or whose vector has changed,
-//! leaves a slot behind that no answer can come from.
+//! ```text
+//! What happens to a vector
+//!   saved      a1 | c1 | b1 | a2 | c2 | b2 | a3     each on its own
+//!   in blocks  [a1 c1 b1 a2] [c2 b2 a3]             one read brings many, in arrival order
+//!   train      A, B, C                              the centroids are found, from a sample
+//!   assign     a1→A  c1→C  b1→B ..                  each vector gets the nearest centroid
+//!   grouped    [a1 a2 a3] [b1 b2] [c1 c2]           written again, ordered by group
 //!
-//! An exact search, and any search of a partition searched whole, screens every block of the
-//! partitions it was given with the one-byte copies. That gives each vector a range its true
-//! similarity is proven to lie in, and the search asks `query` for the true distance of only
-//! the rows whose range can still reach the answer. The rows it returns are the ones a
+//! What a search reads, for 1 million vectors of 768 numbers
+//!   centroids                 3 MB   all
+//!   one bit per number      100 MB   only the nearest groups
+//!   one byte per number     800 MB   only vectors that can still be among the nearest
+//!   the vector in its row     3 GB   only the few that are left; it decides the distance
+//!   Vectors that are in no group yet are compared too, so none is missed.
+//! ```
+//!
+//! `query` tells this module, row by row, which rows a reader may see, and a row is in an answer
+//! only with the distance `query` worked out from the row's stored vector.
+//!
+//! The one-byte copy gives each vector a range its true similarity is proven to lie in, and a
+//! search asks `query` for the true distance of only the rows whose range can still reach the
+//! answer. So an exact search, which screens every block of its partitions, returns the rows a
 //! comparison of every stored vector returns.
 //!
-//! A partition that has grown is given an IVF: its slots sorted around centroids, and for every
-//! slot a binary code of one bit a number. A search that may leave vectors out ranks the
-//! centroids, estimates the binary codes of the nearest groups and of the ungrouped blocks, and
-//! screens the one-byte copies of only the slots whose estimate can still reach the answer.
+//! Blocks and pending lists are derived from rows: a row that is gone, or whose vector has
+//! changed, leaves a slot behind that no answer can come from.
 
 /// Numbers and bytes in, numbers and bytes out: nothing here reads or writes the store.
 mod calculation {

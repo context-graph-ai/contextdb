@@ -1,5 +1,20 @@
-//! What a commit's row changes mean for the vector part, worked out once, inside the commit
-//! function, from the complete change set.
+//! What a commit's rows mean for the vectors: worked out once, inside the commit function, from the
+//! complete change set.
+//!
+//! ```text
+//! way in, one of these                                     by
+//! the rows of a commit, or of a part of a long write       stage_records
+//! ADD COLUMN .. DEFAULT, for the rows that are there       fill_default, one batch of rows at a time
+//! ```
+//!
+//! Both functions end in [`apply_moves`]. A vector leaves its partition, enters one, or does both.
+//! A vector that enters waits outside the blocks until one of these: its own commit writes the
+//! partition's waiting vectors into a block ([`apply_moves`]), the maintenance worker does
+//! (`ungrouped_blocks.rs`), or its row leaves first.
+//! Endings: it is in a block, for a build to read; the commit is refused with
+//! `VectorPartitionLimitExceeded`, and nothing of it is there; its row left, and its slot is stale
+//! until a build (`ivf/build.rs`) or a PURGE (`purge.rs`) takes it out.
+//! That one statement would make a partition too many is told sooner, by `partition_limit.rs`.
 
 use crate::settings::UnindexedVectorLimit;
 use std::collections::BTreeMap;
@@ -124,9 +139,6 @@ struct Count {
 /// every record kept for it, when its last one leaves. A row whose vector and partition key values
 /// are as they were stages nothing.
 ///
-/// Every vector that leaves is taken out before any arrives, so at the limit a commit may
-/// move the last vector of one partition into a new one.
-///
 /// The commit function calls this under the commit lock, after the change set is laid over the
 /// newest moment and every other rule has passed. Refuses with `VectorPartitionLimitExceeded`
 /// when a column would end the commit with more partitions than it may have, and stages
@@ -228,6 +240,8 @@ fn apply_moves<S: AsRef<[u8]>>(
     let mut touched: BTreeMap<(VectorId, Key), Touched> = BTreeMap::new();
     let mut counts: BTreeMap<VectorId, Count> = BTreeMap::new();
 
+    // Every vector that leaves, before any that enters: a row changed in place has its old and its
+    // new pending record under one key, so the old one goes before the new one comes.
     for moved in &moves {
         let Some(tuple) = &moved.leaves else { continue };
         let (table, column) = catalog.vector(moved.vector).expect("a staged column");
@@ -266,6 +280,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             changes.put_vector(record, pairs.concat())?;
         }
     }
+    // Every vector that enters. It waits, until this commit or the worker writes it into a block.
     for moved in &moves {
         let Some(tuple) = &moved.enters else { continue };
         let (table, column) = catalog.vector(moved.vector).expect("a staged column");
@@ -337,7 +352,8 @@ fn apply_moves<S: AsRef<[u8]>>(
     if changes.streaming() {
         changes.put_part(false)?;
     }
-    // Cleanup follows arrivals, after the row part and its owned moves have left memory.
+    // A partition whose last vector left goes with every record it has, after the row part and
+    // its owned moves have left memory.
     for ((vector, _), Touched { now: emptied, .. }) in &mut touched {
         if emptied.live == 0 {
             remove_emptied_partition(changes, catalog, *vector, emptied, quota)?;
@@ -345,6 +361,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             *emptied = Partition::default();
         }
     }
+    // The records of the partitions, and how many vectors wait in the store.
     for ((vector, tuple), partition) in &touched {
         let record = VectorRecord::Partition(*vector, tuple);
         if partition.now.live == 0 {
@@ -356,6 +373,7 @@ fn apply_moves<S: AsRef<[u8]>>(
     if pending != changes.vector_number(VectorNumber::Pending)? {
         changes.put_vector_number(VectorNumber::Pending, pending)?;
     }
+    // How many partitions the column has now: more than its MAX_PARTITIONS refuses the commit.
     for (vector, count) in &counts {
         let partitions = VectorNumber::Partitions(*vector);
         let now = changes
@@ -383,7 +401,8 @@ fn apply_moves<S: AsRef<[u8]>>(
             });
         }
     }
-    // Derive each column's committed live total solely from the partitions already touched.
+    // How many vectors each column has now, from the partitions already touched alone, and
+    // whether a build became due.
     for ((vector, _), partition) in &touched {
         let total = result.totals.values.entry(*vector);
         let total = total.or_insert_with(|| before.live(*vector));

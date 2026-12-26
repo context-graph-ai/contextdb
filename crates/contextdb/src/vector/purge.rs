@@ -1,5 +1,12 @@
 //! Nothing of the vector of a row that a PURGE takes is left: its slots are blanked, and what was
 //! worked out from them is worked out again.
+//!
+//! One way in: the commit of a PURGE. `erase/mod.rs` first asks [`for_each_departed_key`] which
+//! rows deleted earlier still have a slot, and says which of them the PURGE takes; then
+//! `stage_records` (`write.rs`) takes the PURGE's own rows out as it does for any DELETE; then
+//! [`erase`] runs, in the same commit.
+//! One ending: no block, code, centroid or mean has anything of the rows it took. Refused for
+//! memory, the whole statement is refused.
 
 use super::calculation::binary_code::{code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockWriter};

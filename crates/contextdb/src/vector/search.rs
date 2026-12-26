@@ -1,7 +1,20 @@
-//! The one search: score the rows that are in no block exactly, screen the slots of the
-//! selected partitions (every slot of a partition searched whole; of one searched by its
-//! nearest groups, the slots its binary codes keep), ask for the true distance of the rows whose
-//! range can reach the answer, and prove the answer before returning it.
+//! The one search, over the partitions that `query/search.rs` selects.
+//!
+//! That file calls twice. [`plan`] says how each partition is searched, from small records alone.
+//! [`search`] does that and nothing else, and asks back, row by row, through `distance_of`:
+//! `query` reads the row, decides whether it may be in the answer, keeps it, and gives its
+//! distance.
+//!
+//! The rows of the transaction that no commit has yet come first, each by its distance. Then
+//! [`Found::search_partition`], once for each partition: the vectors that wait in it, then either
+//! every slot (`Exact`, and `Indexed` where there is no more than one group), or the ungrouped
+//! blocks and the groups nearest first, by their codes, until the groups left out are past what
+//! the build measured, or past PROBES.
+//! Endings, one of these: every partition was walked; the caller's work is spent; a record is
+//! damaged, and under AUTO `query` runs the search again as EXACT.
+//!
+//! At the end of the file, what a build measures with the same code: [`gap_needed`] and
+//! [`kept_by_width`].
 
 use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};

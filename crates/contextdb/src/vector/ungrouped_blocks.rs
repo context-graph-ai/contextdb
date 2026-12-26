@@ -39,6 +39,8 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
     Ok(due)
 }
 
+/// Stages the move into blocks of the waiting vectors [`waiting_partition`] found, 4,096 at most.
+/// Stages nothing when they no longer reach their limit. Answers how many.
 pub(crate) fn write_waiting(
     changes: &mut ChangeSet,
     catalog: &Catalog,
