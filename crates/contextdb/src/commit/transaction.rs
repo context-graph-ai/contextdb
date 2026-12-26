@@ -195,7 +195,7 @@ impl OpenStore {
                 .purges
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        ordered(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
+        ordered(&self.work_done).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
             Ok(written) => Ok((staged, written)),
             Err(error) => Err(self.refuse_write_and_delete_old_events(guard, staged, error)),

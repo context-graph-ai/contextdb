@@ -243,7 +243,7 @@ impl OpenStore {
         let [.., compared] = cost.counts();
         let affected = result.as_ref().map_or(0, QueryResult::rows_affected);
         self.statements.ran(form, cost, affected);
-        let mut done = ordered(&self.work);
+        let mut done = ordered(&self.work_done);
         done.rows_read += rows_read;
         done.vectors_compared += compared;
         result

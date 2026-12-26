@@ -78,7 +78,7 @@ impl EngineJob for WaitingVectors {
 }
 fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
     let mut staged = store.acquire_commit_lock_for_job()?.begin()?;
-    ordered(&store.work).vectors_compared += step.compared;
+    ordered(&store.work_done).vectors_compared += step.compared;
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
     }

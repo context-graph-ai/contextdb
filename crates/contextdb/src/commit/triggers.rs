@@ -259,7 +259,7 @@ impl OpenStore {
         let id = found.id;
         let rows = query::rows_for_write(&asked, None, &staged.changes, &self.quota)?;
         let read = staged.changes.rows_read.get();
-        ordered(&self.work).rows_read += read - std::mem::replace(staged.work().counted, read);
+        ordered(&self.work_done).rows_read += read - std::mem::replace(staged.work().counted, read);
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
             return Ok(false);
         };

@@ -548,7 +548,7 @@ impl Database {
     /// The control refusals above.
     pub fn work_done(&self) -> Result<WorkDone> {
         let open = self.control("work_done")?;
-        let work = *ordered(&open.work);
+        let work = *ordered(&open.work_done);
         Ok(work)
     }
 }
