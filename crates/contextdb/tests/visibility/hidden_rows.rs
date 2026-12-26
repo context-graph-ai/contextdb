@@ -471,3 +471,143 @@ fn a_row_guard_answers_false_for_a_row_the_handle_may_not_see() {
         );
     }
 }
+
+/// What a session of `on` is told of the work of `sql`: the rows and the numbers of the whole
+/// answer, those of each page of a cursor, what its observer is told last, and the least work
+/// limit that lets it answer.
+fn told_of_work(on: &ScopedDatabase, sql: &str) -> String {
+    let observer = support::Observer::new(Default::default(), 0, false);
+    let session = |work: Option<u64>| {
+        let mut limits = support::reader_options(None).limits;
+        (limits.work, limits.cursor_page_rows) = (work, 1);
+        on.read_session_with_progress(limits, observer.clone())
+            .unwrap()
+    };
+    let numbers = |r: &contextdb::QueryResult| {
+        let numbers = (r.rows_examined(), r.distance_evaluations());
+        (
+            format!("{:?}", r.rows()),
+            numbers,
+            support::pages(r.pages()),
+        )
+    };
+    let free = session(None);
+    let whole = numbers(&support::run(&free, sql));
+    let [rows, bytes, told, _] = *observer.samples.lock().unwrap().last().unwrap();
+    let work = whole.1.0 + whole.1.1;
+    assert_eq!(
+        told, work,
+        "{sql}: an observer is told the work the answer tells"
+    );
+    let mut cursor = free.open_cursor(sql, &params! {}).unwrap();
+    let mut pages = Vec::new();
+    while cursor.has_more() {
+        pages.push(numbers(&cursor.fetch(None).unwrap()));
+    }
+    let answers = |work| match session(Some(work)).execute(sql, &params! {}) {
+        Ok(_) => true,
+        Err(Error::ReadLimitExceeded { .. }) => false,
+        Err(other) => panic!("{sql} under a work limit of {work}: {other:?}"),
+    };
+    let least = (0..).find(|&work| answers(work)).unwrap();
+    assert_eq!(
+        least, work,
+        "{sql}: a work limit holds the work the answer tells"
+    );
+    let progress = (rows, bytes, told);
+    format!("{whole:?}\n    cursor {pages:?}\n    progress {progress:?}, least work limit {least}")
+}
+
+/// Hidden rows lie before and after the session's own in every table, as near to the search as
+/// the nearest of its own, and other agents' grants lie before and after its own.
+#[test]
+fn a_narrowed_sessions_numbers_do_not_move_with_rows_and_grants_it_may_not_see() {
+    let mut moved = Vec::new();
+    for gate in Gate::ALL {
+        let db = support::open(&support::folder(&format!("narrowed-numbers-{gate:?}")));
+        support::run(&db, GRANTS);
+        grant(&db, 1_000, "agent", "report-reader", acl(1));
+        let reach = gate.column();
+        db.run_all(&[
+            &format!("CREATE TABLE notes (id INTEGER PRIMARY KEY, {reach}, v VECTOR(2))"),
+            &format!("CREATE TABLE cites (id INTEGER PRIMARY KEY, {reach}, note_id INTEGER)"),
+            &format!(
+                "CREATE TABLE edges (id INTEGER PRIMARY KEY, {reach}, source_id UUID NOT NULL, \
+                 target_id UUID NOT NULL, edge_type TEXT NOT NULL)"
+            ),
+        ]);
+        // One row in each table: every vector is at the same distance, and the edge leads on
+        // from node `at` to the next.
+        let node = |at: i64| Uuid::from_u128(0x0070_0000 + at as u128);
+        let put = |id: i64, seen: bool, at: i64| {
+            let values = params! {
+                "id" => id, "reach" => gate.reach(seen), "at" => at, "a" => node(at),
+                "b" => node(at + 1),
+            };
+            for sql in [
+                "INSERT INTO notes VALUES ($id, $reach, [1.0, 0.0])",
+                "INSERT INTO cites VALUES ($id, $reach, $at)",
+                "INSERT INTO edges VALUES ($id, $reach, $a, $b, 'NEXT')",
+            ] {
+                db.execute(sql, &values).unwrap();
+            }
+        };
+        (1..=4).for_each(|id| put(id, true, id));
+        let walk = format!(
+            "SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[:NEXT]->{{1,3}}(b) \
+             WHERE a.id = '{}' COLUMNS (b.id AS b_id))",
+            node(1)
+        );
+        let on = gate.handle(&db);
+        let told = || {
+            [
+                "SELECT id FROM notes",
+                "SELECT n.id, c.id FROM notes n JOIN cites c ON c.note_id = n.id",
+                &walk,
+                "SELECT id FROM notes ORDER BY v <=> [1.0, 0.0] LIMIT 2",
+            ]
+            .map(|sql| (sql.to_owned(), told_of_work(&on, sql)))
+        };
+        let before = told();
+        for step in ["hidden rows", "hidden grants"] {
+            for n in 1..=40 {
+                match step {
+                    "hidden rows" => [-n, 100 + n].map(|id| put(id, false, 1 + n % 4)),
+                    _ => [n, 2_000 + n].map(|id| {
+                        grant(&db, id as u128, "agent", "someone-else", acl(1 + n as u128 % 2))
+                    }),
+                };
+            }
+            for ((sql, was), (_, now)) in before.iter().zip(told()) {
+                if *was != now {
+                    moved.push(format!(
+                        "{gate:?}, after {step}: {sql}\n  was {was}\n  now {now}"
+                    ));
+                }
+            }
+        }
+        // Withheld from the same callers as the peak of memory: all but the owner.
+        let sees_all = db.scoped_with_constraints(None, None, None);
+        for on in [&on, &sees_all] {
+            let session = on.read_session(Default::default()).unwrap();
+            let answer = support::run(&session, "SHOW MEMORY_LIMIT");
+            let told = (answer.peak_bytes(), support::pages(answer.pages()));
+            if told != (None, None) {
+                moved.push(format!(
+                    "{gate:?}: a caller who is not the owner is told of memory and pages: {told:?}"
+                ));
+            }
+        }
+        let owner = db.read_session(Default::default()).unwrap();
+        let pages = support::pages(support::run(&owner, "SELECT id FROM notes").pages());
+        assert!(
+            pages.is_some_and(|(cached, read)| cached + read > 0),
+            "the owner is told how many pages his statement took: {pages:?}"
+        );
+    }
+    assert!(
+        moved.is_empty(),
+        "a number that moves with what is hidden tells of it:\n{}",
+        moved.join("\n")
+    );
+}

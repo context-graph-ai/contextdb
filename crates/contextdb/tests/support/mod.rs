@@ -57,6 +57,11 @@ impl RowDelivery for SinkEvent {
     }
 }
 
+/// The pages a result tells, from the page cache and from the file; `None` when withheld.
+pub fn pages(told: impl Into<Option<(u64, u64)>>) -> Option<(u64, u64)> {
+    told.into()
+}
+
 /// An empty folder for one test, under the build's temporary directory. It is left behind when
 /// the test ends, so that a failure can be looked at.
 pub fn folder(name: &str) -> PathBuf {

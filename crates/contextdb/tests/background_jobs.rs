@@ -1922,6 +1922,80 @@ fn letting_go_waits_for_saves_and_for_no_code() {
     assert_eq!(ids(&db, "SELECT id FROM tidied"), [1]);
 }
 
+/// The sink reads as an agent. Its answer to event 1 is saved in the step that reads the grants to
+/// see whether event 2 is for it, and the store begins to close while it reads them.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_given_before_the_store_closes_is_kept() {
+    const GRANTS: i64 = 5000;
+    let folder = folder("answer-at-close");
+    let db = open(&folder);
+    db.run_all(&[
+        "CREATE TABLE grants (id INT PRIMARY KEY, issuer TEXT, subject TEXT, acl_id UUID, name TEXT)",
+        "CREATE TABLE notes (id INT PRIMARY KEY, acl_id UUID ACL REFERENCES grants(acl_id))",
+        "CREATE EVENT TYPE noted WHEN INSERT ON notes",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE to_out EVENT noted TO out",
+    ]);
+    let tx = db.transaction().unwrap();
+    for id in 0..GRANTS {
+        let subject = if id == 0 { "a" } else { "other" };
+        let grant = params! { "id" => id, "subject" => subject, "acl" => acl(1), "name" => format!("grant-{id:04}") };
+        tx.execute(
+            "INSERT INTO grants VALUES ($id, 'agent', $subject, $acl, $name)",
+            &grant,
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    for id in [1_i64, 2] {
+        let note = params! { "id" => id, "acl" => acl(id as u128) };
+        db.execute("INSERT INTO notes VALUES ($id, $acl)", &note)
+            .unwrap();
+    }
+    close(db);
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let connect = |db: &Database| {
+        let calls = calls.clone();
+        let code = move |_, event: SinkEvent, response: SinkResponse| {
+            calls.lock().unwrap().push(id_of(&event));
+            response.success();
+        };
+        drop(db.connect_sink("out", Some(agent("a")), code).unwrap());
+    };
+    let (reads, among_grants) = channel();
+    let reads = Mutex::new(Some(reads));
+    let answered = calls.clone();
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(storage(move |call| {
+        let Call::Read(_, bytes) = call else { return };
+        let middle = b"grant-0500";
+        if answered.lock().unwrap().is_empty()
+            || !bytes.windows(middle.len()).any(|at| at == middle)
+        {
+            return;
+        }
+        if let Some(reads) = reads.lock().unwrap().take() {
+            reads.send(()).unwrap();
+            all_others_wait(); // the close has begun and waits for this step
+        }
+    }));
+    let db = Database::open_with_options(&folder, options).unwrap();
+    connect(&db);
+    among_grants.recv().unwrap();
+    close(db);
+
+    let db = open(&folder);
+    connect(&db);
+    finish(&db);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [1],
+        "the sink answered event 1 before the close, so it is not called for it again, and event 2 is not for it"
+    );
+}
+
 /// A transaction and a read session of a sink's `db` and the code of a schedule are still there
 /// when the store has been let go of and opened again. Their end leaves the new writer's store
 /// alone.

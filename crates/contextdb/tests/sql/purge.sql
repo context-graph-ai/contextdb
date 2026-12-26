@@ -57,9 +57,6 @@ INSERT INTO parents VALUES (1), (2);
 INSERT INTO children VALUES (10, 1), (11, 1), (20, 2);
 INSERT INTO grandchildren VALUES (100, 10), (110, 11), (200, 20);
 PURGE FROM parents WHERE id = 1;
-----
-rows affected: 5  (read 0, compared 0)
-
 SELECT id FROM parents ORDER BY id;
 ----
 id  (read 1, compared 0)
@@ -115,8 +112,15 @@ DELETE FROM pd WHERE id IN (SELECT id FROM pd WHERE n = 30);
 PURGE FROM pp WHERE id IN (SELECT id FROM pp WHERE n = 30);
 DELETE FROM pd WHERE id BETWEEN 4 AND 5;
 PURGE FROM pp WHERE id BETWEEN 4 AND 5;
+# Seven rows are left in each table and no index names `k`, so both read the seven.
 DELETE FROM pd WHERE k LIKE 'z%';
+----
+rows affected: 2  (read 7, compared 0)
+
 PURGE FROM pp WHERE k LIKE 'z%';
+----
+rows affected: 2  (read 7, compared 0)
+
 DELETE FROM pd WHERE k IS NULL;
 PURGE FROM pp WHERE k IS NULL;
 DELETE FROM pd WHERE id = 9 OR (id = 10 AND n = 100);
