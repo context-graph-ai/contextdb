@@ -38,7 +38,7 @@ impl EngineJob for SqlSink {
             &mut reads_live,
         );
         let mut staged = open
-            .turn_for_job()?
+            .acquire_commit_lock_for_job()?
             .stage_plan(&function.plan, &Reader::admin())?;
         let changes = staged.work().changes;
         let Some(mut position) = current(changes, &snapshot, name, place)? else {
@@ -103,7 +103,7 @@ impl EngineJob for SqlSink {
         // Time the retry from the refusal, even when saving it waits for another writer.
         let interval = open.interval.load(std::sync::atomic::Ordering::Relaxed);
         let retry = (open.clock.monotonic()).saturating_add(Duration::from_millis(interval));
-        let mut staged = open.turn_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let work = staged.work();
         if let Some(mut at) = current(work.changes, &snapshot, name, place)? {
             let state = first.fail(work.changes, &mut at, decl.suspend_after_failures, failure)?;

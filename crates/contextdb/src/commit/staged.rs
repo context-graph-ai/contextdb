@@ -108,7 +108,7 @@ impl Draft {
 
 /// Work staged under the turn it holds, to be committed by that turn alone. It lends out its
 /// parts, never the work as a whole. The work comes first: its snapshot is let go before the turn.
-pub(crate) struct Stage<'a>(pub(super) Staged, pub(super) Held<'a>);
+pub(crate) struct Stage<'a>(pub(super) Staged, pub(super) Guard<'a>);
 
 impl std::ops::Deref for Stage<'_> {
     type Target = Staged;
@@ -144,10 +144,10 @@ impl OpenStore {
     }
 }
 
-impl<'a> Held<'a> {
+impl<'a> Guard<'a> {
     /// Work begun under the turn, numbered at its commit.
     pub(crate) fn begin(self) -> Result<Stage<'a>> {
-        let staged = self.0.begin()?;
+        let staged = self.open.begin()?;
         Ok(Stage(staged, self))
     }
 
@@ -161,7 +161,7 @@ impl<'a> Held<'a> {
     /// and written through when `through` says so.
     pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
         let mut stage = self.begin()?;
-        let (open, staged) = (stage.1.0, &mut stage.0);
+        let (open, staged) = (stage.1.open, &mut stage.0);
         staged.number = open.execution_number(staged.changes.base())?;
         staged.reader = reader.clone();
         staged.changes.set_number(staged.number);

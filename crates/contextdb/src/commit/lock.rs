@@ -4,17 +4,17 @@ use super::*;
 
 /// Writers and at most one job queue in arrival order. Each departing job lets one more join.
 #[derive(Default)]
-pub(crate) struct Turn(pub(crate) Mutex<Line>, pub(crate) std::sync::Condvar);
+pub(crate) struct Lock(pub(crate) Mutex<Queue>, pub(crate) std::sync::Condvar);
 
 #[derive(Default)]
-pub(crate) struct Line {
+pub(crate) struct Queue {
     next: u64,
     saves: std::collections::VecDeque<u64>,
     jobs: std::collections::VecDeque<(u64, Arc<std::sync::Condvar>)>,
     job: Option<u64>,
 }
 
-impl Line {
+impl Queue {
     fn leave(&mut self, n: u64) {
         if self.saves.front() == Some(&n) {
             self.saves.pop_front();
@@ -31,10 +31,10 @@ impl Line {
     }
 }
 
-impl Turn {
-    pub(super) fn take(open: &OpenStore, job: bool) -> Result<Held<'_>> {
+impl Lock {
+    fn acquire(open: &OpenStore, job: bool) -> Result<Guard<'_>> {
         let place = crate::memory::Place::take();
-        let this = &open.committing;
+        let this = &open.commit_lock;
         let mut taken = locked(&this.0);
         taken.next += 1;
         let mine = taken.next;
@@ -86,32 +86,40 @@ impl Turn {
             };
             taken = system::wait_at_most(&this.1, taken, left);
         }
-        Ok(Held(open, mine, place))
+        Ok(Guard {
+            open,
+            number: mine,
+            _place: place,
+        })
     }
 }
 
 /// The turn of one open store, held. Work is committed only as a [`Stage`] made from the turn,
 /// which carries it, so a turn of one store never commits the work of another.
-pub(crate) struct Held<'a>(pub(super) &'a OpenStore, u64, crate::memory::Place<1>);
+pub(crate) struct Guard<'a> {
+    pub(super) open: &'a OpenStore,
+    number: u64,
+    _place: crate::memory::Place<1>,
+}
 
-impl Drop for Held<'_> {
+impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        locked(&self.0.committing.0).leave(self.1);
-        self.0.committing.1.notify_all();
+        locked(&self.open.commit_lock.0).leave(self.number);
+        self.open.commit_lock.1.notify_all();
     }
 }
 
 impl OpenStore {
     /// Takes the writer's turn, first finishing a `PURGE` that is not finished yet.
-    pub(crate) fn turn(&self) -> Result<Held<'_>> {
-        let held = Turn::take(self, false)?;
-        self.publish(&held)?;
-        Ok(held)
+    pub(crate) fn acquire_commit_lock(&self) -> Result<Guard<'_>> {
+        let guard = Lock::acquire(self, false)?;
+        self.publish(&guard)?;
+        Ok(guard)
     }
 
-    pub(crate) fn turn_for_job(&self) -> Result<Held<'_>> {
-        let held = Turn::take(self, true)?;
-        self.publish(&held)?;
-        Ok(held)
+    pub(crate) fn acquire_commit_lock_for_job(&self) -> Result<Guard<'_>> {
+        let guard = Lock::acquire(self, true)?;
+        self.publish(&guard)?;
+        Ok(guard)
     }
 }

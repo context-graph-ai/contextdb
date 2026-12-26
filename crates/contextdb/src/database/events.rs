@@ -190,7 +190,9 @@ pub(super) fn commit_bookkeeping(
     moved: Option<(&str, SinkMovement)>,
     stage: impl FnOnce(&mut ChangeSet, &crate::schema::Catalog) -> Result<()>,
 ) -> Result<()> {
-    let mut staged = open.turn()?.stage(true, &crate::query::Reader::admin())?;
+    let mut staged = open
+        .acquire_commit_lock()?
+        .stage(true, &crate::query::Reader::admin())?;
     let work = staged.work();
     let result = stage(work.changes, work.catalog);
     if let Some((sink, SinkMovement::Seek)) = moved {

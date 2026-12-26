@@ -104,9 +104,9 @@ impl OpenStore {
     pub(crate) fn writing_turn_after_deleting_old_events(
         &self,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Held<'_>> {
+    ) -> Result<Guard<'_>> {
         self.checked_writing_turn(&|| Ok((false, check()?)))
-            .map(|(held, ())| held)
+            .map(|(guard, ())| guard)
     }
 
     /// Checks the write under each newly acquired turn. A disk-limit raise proceeds
@@ -114,16 +114,16 @@ impl OpenStore {
     pub(super) fn checked_writing_turn<T>(
         &self,
         check: &dyn Fn() -> Result<(bool, T)>,
-    ) -> Result<(Held<'_>, T)> {
+    ) -> Result<(Guard<'_>, T)> {
         let mut asked = false;
         loop {
-            let held = self.turn()?;
+            let guard = self.acquire_commit_lock()?;
             let (immediate, checked) = check()?;
             if immediate {
-                return Ok((held, checked));
+                return Ok((guard, checked));
             }
-            let Some(usage) = self.delete_old_events_before_write(&held)? else {
-                return Ok((held, checked));
+            let Some(usage) = self.delete_old_events_before_write(&guard)? else {
+                return Ok((guard, checked));
             };
             if !asked && !self.held {
                 self.signal.name(MAKE_ROOM);
@@ -133,7 +133,7 @@ impl OpenStore {
             if self.held || self.signal.stopped() || !ordered(&self.disk_jobs).pending(self) {
                 return Err(self.no_room_now(usage)?);
             }
-            drop(held);
+            drop(guard);
             self.signal
                 .wait(seen, Duration::from_millis(self.interval.load(Relaxed)));
         }
@@ -143,10 +143,10 @@ impl OpenStore {
     /// log is past its retention limits. Answers the disk usage when there is still no room.
     pub(super) fn delete_old_events_before_write(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
     ) -> Result<Option<crate::store::DiskUsage>> {
         let wait = self
-            .delete_old_events_until_room(held, Retention::default())?
+            .delete_old_events_until_room(guard, Retention::default())?
             .wait_usage;
         Ok(wait)
     }
@@ -197,7 +197,7 @@ impl OpenStore {
     /// saved events remain.
     fn delete_old_events_until_room(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         mut scan: Retention,
     ) -> Result<DeletedForRoom> {
         let need = self.extra_room_target.load(Relaxed).max(ROOM_PAGES);
@@ -211,7 +211,7 @@ impl OpenStore {
                 _ if !room.below_target => RoomStep::Done,
                 0 if self.store.readers_hold()? => RoomStep::WaitForReaders,
                 bytes if bytes >= filling && self.store.readers_hold()? => RoomStep::Done,
-                _ => RoomStep::Deleted(self.delete_oldest_events(held, filling, &mut scan)?),
+                _ => RoomStep::Deleted(self.delete_oldest_events(guard, filling, &mut scan)?),
             };
             match step {
                 RoomStep::Deleted(0) | RoomStep::Done => self.extra_room_target.store(0, Relaxed),
@@ -246,7 +246,7 @@ impl OpenStore {
     /// refused for room (`maintenance/event_delivery/sql.rs`).
     pub(crate) fn delete_old_events_for_missing_room(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         missing_pages: Option<NonZeroU64>,
         error: &mut Error,
     ) -> Result<()> {
@@ -256,9 +256,9 @@ impl OpenStore {
             let target = ROOM_PAGES + pages.get();
             let mut scan = Retention::default();
             let deleted_bytes =
-                self.delete_oldest_events(held, crate::store::events_filling(target), &mut scan)?;
+                self.delete_oldest_events(guard, crate::store::events_filling(target), &mut scan)?;
             self.extra_room_target.fetch_max(target, Relaxed);
-            if self.delete_old_events_until_room(held, scan)?.deleted_any || deleted_bytes > 0 {
+            if self.delete_old_events_until_room(guard, scan)?.deleted_any || deleted_bytes > 0 {
                 *help = DiskHelp::RunAgain;
             }
         }
@@ -271,13 +271,13 @@ impl OpenStore {
     /// when no event can be deleted.
     fn delete_oldest_events(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         bytes: u64,
         scan: &mut Retention,
     ) -> Result<u64> {
         let retained = self.newest()?.0.saved_event_bytes()?;
         let keep = Ceiling::Bytes(retained.saturating_sub(bytes));
-        if !self.delete_oldest_batch_for_room(held, keep, scan)? {
+        if !self.delete_oldest_batch_for_room(guard, keep, scan)? {
             return Ok(0);
         }
         Ok(retained - self.newest()?.0.saved_event_bytes()?)
@@ -289,13 +289,13 @@ impl OpenStore {
     /// deletion. Answers false when there was nothing to delete.
     fn delete_oldest_batch_for_room(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         keep: Ceiling,
         scan: &mut Retention,
     ) -> Result<bool> {
         let holds = SinkDecl::holds_events_for_room;
         let deleted =
-            held.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)? > 0;
+            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)? > 0;
         if deleted {
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
@@ -312,14 +312,14 @@ impl OpenStore {
         let last = Some(TxId(commit.0 - 1));
         while left > 0 {
             // A writer's turn, which waits behind at most one job.
-            let held = self.turn()?;
+            let guard = self.acquire_commit_lock()?;
             let keep = retention_size_ceiling(&self.newest()?.0)?;
             // A failed batch leaves the cache empty, so the job starts at the oldest event.
             let mut scan = std::mem::take(&mut *locked(&self.retention));
             // Each batch needs a sync.
             let keys = left.min(1_024);
             let deleted =
-                held.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
+                guard.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
             *locked(&self.retention) = scan;
             if deleted == 0 {
                 break;
@@ -332,7 +332,7 @@ impl OpenStore {
     /// Applies the log's size and age limits while holding the writer's turn, in batches that
     /// each read at most `DELETE_BATCH_KEYS` events, kept ones included.
     pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
-        let held = self.turn_for_job()?;
+        let guard = self.acquire_commit_lock_for_job()?;
         let (view, _) = self.newest()?;
         let keep = retention_size_ceiling(&view)?;
         let saved_before = view
@@ -366,7 +366,7 @@ impl OpenStore {
         let holds = SinkDecl::holds_events_past_retention;
         let keys = DELETE_BATCH_KEYS;
         let deleted =
-            held.commit_oldest_events_batch(keep, None, saved_before, keys, holds, &mut scan)?;
+            guard.commit_oldest_events_batch(keep, None, saved_before, keys, holds, &mut scan)?;
         let more = deleted > 0 && scan.more();
         // Only a complete pass can rule out an older event beyond this batch.
         if more {
@@ -377,7 +377,7 @@ impl OpenStore {
     }
 }
 
-impl Held<'_> {
+impl Guard<'_> {
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
     /// kept, the scan moves on to the next `keys` events without writing a commit. When
@@ -397,7 +397,7 @@ impl Held<'_> {
         sink_holds: fn(&SinkDecl) -> bool,
         scan: &mut Retention,
     ) -> Result<u64> {
-        let open = self.0;
+        let open = self.open;
         let (view, catalog) = open.newest()?;
         let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
         loop {
@@ -439,12 +439,12 @@ fn no_room(usage: crate::store::DiskUsage, help: DiskHelp) -> Error {
     }
 }
 
-impl Held<'_> {
+impl Guard<'_> {
     /// Deletes the oldest saved events under this turn while the disk is short of room or the
     /// log is past its retention limits. Refuses a remaining shortage at once, without waiting for
     /// maintenance, and otherwise answers this same turn.
     pub(crate) fn delete_old_events_without_waiting(self) -> Result<Self> {
-        let open = self.0;
+        let open = self.open;
         match open.delete_old_events_before_write(&self)? {
             None => Ok(self),
             Some(usage) => Err(open.no_room_now(usage)?),

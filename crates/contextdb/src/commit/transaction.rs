@@ -44,19 +44,19 @@ impl Draft {
         // events as a writing turn would. A writing turn checks the schema and the cascade
         // depth against the newest commit before deleting old events.
         // A declaration that staged nothing can change the catalog when run again.
-        let held = if staged.changes.is_empty()
+        let guard = if staged.changes.is_empty()
             && staged.declared.is_empty()
             && staged.erasing != Erasure::Purge
         {
-            open.turn()?
+            open.acquire_commit_lock()?
         } else {
             open.writing_turn_after_deleting_old_events(&|| open.schema_still_valid(&staged))?
         };
-        Stage(staged, held).commit(CommitKind::User)
+        Stage(staged, guard).commit(CommitKind::User)
     }
 }
 
-impl<'a> Held<'a> {
+impl<'a> Guard<'a> {
     pub(crate) fn save_schedule(self, schedule: &str, draft: Draft) -> Result<()> {
         let next = draft.next.unwrap();
         Stage(draft.staged, self).commit(CommitKind::Run { schedule, next })
@@ -73,9 +73,9 @@ impl Stage<'_> {
     /// Commits the work as [`Self::commit`] does, answering a refusal with the write's own error
     /// kept apart from any error of cleaning up after it.
     pub(crate) fn commit_delivery(self, kind: CommitKind<'_>) -> std::result::Result<(), Refusal> {
-        let Stage(staged, held) = self;
-        let open = held.0;
-        open.commit_as(held, staged, OpenStore::commit_to_store, kind)
+        let Stage(staged, guard) = self;
+        let open = guard.open;
+        open.commit_as(guard, staged, OpenStore::commit_to_store, kind)
             .map(drop)
     }
 
@@ -85,16 +85,16 @@ impl Stage<'_> {
         kind: CommitKind<'_>,
         publish: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
-        let Stage(staged, held) = self;
-        let open = held.0;
+        let Stage(staged, guard) = self;
+        let open = guard.open;
         let (staged, written) = open
-            .write_settled(&held, staged, OpenStore::commit_to_store, kind)
+            .write_settled(&guard, staged, OpenStore::commit_to_store, kind)
             .map_err(Refusal::into_error)?;
         if written.is_none() {
             return Ok(None);
         }
         let answer = publish();
-        open.after_commit(held, staged, written)?;
+        open.after_commit(guard, staged, written)?;
         Ok(Some(answer))
     }
 
@@ -104,11 +104,11 @@ impl Stage<'_> {
     /// and counts from nothing. The code comes back beside the result, for the statement to let
     /// go once it holds no lock.
     pub(crate) fn commit_dropping_sink(self, dropping: &str) -> (Result<()>, Detached) {
-        let Stage(staged, held) = self;
-        let open = held.0;
+        let Stage(staged, guard) = self;
+        let open = guard.open;
         let kind = CommitKind::User;
         let (staged, written) =
-            match open.write_settled(&held, staged, OpenStore::commit_to_store, kind) {
+            match open.write_settled(&guard, staged, OpenStore::commit_to_store, kind) {
                 Ok(settled) => settled,
                 Err(refusal) => return (Err(refusal.into_error()), None),
             };
@@ -116,16 +116,20 @@ impl Stage<'_> {
             open.sink_calls.make_void(dropping);
             open.deliveries.forget(dropping)
         });
-        (open.after_commit(held, staged, written).map(drop), detached)
+        (
+            open.after_commit(guard, staged, written).map(drop),
+            detached,
+        )
     }
 
     /// Commits the work and answers the bytes the folder uses and the bytes free on its disk as
     /// the commit left them. Both are measured while no reader can start.
     pub(crate) fn commit_measured(self) -> Result<Option<DiskMeasurement>> {
-        let Stage(staged, held) = self;
-        held.0
+        let Stage(staged, guard) = self;
+        guard
+            .open
             .commit_as(
-                held,
+                guard,
                 staged,
                 OpenStore::commit_measuring_disk,
                 CommitKind::User,
@@ -146,10 +150,10 @@ impl Stage<'_> {
             Err(error) if self.changes.missing_pages.is_none() => return Err(error.into()),
             Err(error) => error,
         };
-        let Stage(staged, held) = self;
-        Err(held
-            .0
-            .delete_old_events_after_refusal(&held, staged.release(), error))
+        let Stage(staged, guard) = self;
+        Err(guard
+            .open
+            .delete_old_events_after_refusal(&guard, staged.release(), error))
     }
 }
 
@@ -158,13 +162,13 @@ impl OpenStore {
     /// it to the store with `to_store`. Answers the disk `to_store` measured, if it does.
     fn commit_as(
         &self,
-        held: Held<'_>,
+        guard: Guard<'_>,
         staged: Staged,
         to_store: ToStore,
         kind: CommitKind<'_>,
     ) -> std::result::Result<Option<DiskMeasurement>, Refusal> {
-        let (staged, written) = self.write_settled(&held, staged, to_store, kind)?;
-        self.after_commit(held, staged, written)
+        let (staged, written) = self.write_settled(&guard, staged, to_store, kind)?;
+        self.after_commit(guard, staged, written)
             .map_err(Refusal::from)
     }
 
@@ -172,7 +176,7 @@ impl OpenStore {
     /// A refusal is answered here, with old events deleted when that gives a retry room.
     fn write_settled(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         staged: Staged,
         to_store: ToStore,
         kind: CommitKind<'_>,
@@ -182,7 +186,7 @@ impl OpenStore {
             CommitKind::User => self.deliveries.cause_here(),
             _ => None,
         };
-        let (mut staged, overtaken) = self.settle_rows(held, staged)?;
+        let (mut staged, overtaken) = self.settle_rows(guard, staged)?;
         let written = self.write(&mut staged, overtaken, to_store, kind, cause);
         if written.is_ok() && staged.erasing == Erasure::Purge {
             self.signal
@@ -192,7 +196,7 @@ impl OpenStore {
         ordered(&self.work).rows_read += staged.changes.rows_read.get() - staged.counted;
         match written {
             Ok(written) => Ok((staged, written)),
-            Err(error) => Err(self.refuse_write_and_delete_old_events(held, staged, error)),
+            Err(error) => Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
         }
     }
 
@@ -209,7 +213,7 @@ impl OpenStore {
     /// Returns the staged write and, if it was rebased, its original snapshot.
     fn settle_rows(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         mut staged: Staged,
     ) -> std::result::Result<(Staged, Option<View>), Refusal> {
         let part = |staged: &mut Staged| {
@@ -219,12 +223,12 @@ impl OpenStore {
         let rebased = self.rebase(&mut staged);
         let overtaken = match rebased.and_then(|overtaken| part(&mut staged).map(|()| overtaken)) {
             Ok(overtaken) => overtaken,
-            Err(error) => return Err(self.refuse_write_and_delete_old_events(held, staged, error)),
+            Err(error) => return Err(self.refuse_write_and_delete_old_events(guard, staged, error)),
         };
         let mut fired = fire(self, staged);
         match fired.result.and_then(|()| part(&mut fired.write)) {
             Ok(()) => Ok((fired.write, overtaken)),
-            Err(error) => Err(self.refuse_write_and_delete_old_events(held, fired.write, error)),
+            Err(error) => Err(self.refuse_write_and_delete_old_events(guard, fired.write, error)),
         }
     }
 
@@ -407,7 +411,7 @@ impl OpenStore {
     /// 5. Old events the first batch left are deleted, each batch under a turn of its own.
     fn after_commit(
         &self,
-        held: Held<'_>,
+        guard: Guard<'_>,
         staged: Staged,
         written: Option<Written>,
     ) -> Result<Option<DiskMeasurement>> {
@@ -415,7 +419,7 @@ impl OpenStore {
             return Ok(None);
         };
         let published = match staged.erasing {
-            Erasure::Purge => self.publish(&held).map(drop),
+            Erasure::Purge => self.publish(&guard).map(drop),
             _ => Ok(()),
         };
         if wake != 0 {
@@ -424,7 +428,7 @@ impl OpenStore {
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
         // Past the turn only the plug-in reads the write's snapshot, and counts as a reader.
         let read = self.plugin.is_some().then_some(staged);
-        drop(held);
+        drop(guard);
         self.confirmed(read.as_ref(), event);
         drop(read);
         // The write is saved, so a failure here is not its own. The job deletes what is left.
@@ -436,23 +440,23 @@ impl OpenStore {
     /// oldest saved events when that makes the room the write missed.
     fn refuse_write_and_delete_old_events(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         staged: Staged,
         error: Error,
     ) -> Refusal {
         self.failed(&staged.changes, staged.source, &error);
-        self.delete_old_events_after_refusal(held, staged.release(), error)
+        self.delete_old_events_after_refusal(guard, staged.release(), error)
     }
 
     /// Deletes the oldest saved events when that makes the room a refused write missed, keeping
     /// any error of doing so apart from the write's own.
     fn delete_old_events_after_refusal(
         &self,
-        held: &Held<'_>,
+        guard: &Guard<'_>,
         missing_pages: Option<std::num::NonZeroU64>,
         mut error: Error,
     ) -> Refusal {
-        let deleted = self.delete_old_events_for_missing_room(held, missing_pages, &mut error);
+        let deleted = self.delete_old_events_for_missing_room(guard, missing_pages, &mut error);
         Refusal {
             error,
             deleting_old_events: deleted.err().map(Box::new),

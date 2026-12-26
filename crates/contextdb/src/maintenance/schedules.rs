@@ -56,7 +56,7 @@ fn waiting(mut stage: crate::commit::Stage<'_>, name: &str, due: NextDue) -> Res
 impl EngineJob for ScheduleTick {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        let mut stage = open.turn_for_job()?.begin()?;
+        let mut stage = open.acquire_commit_lock_for_job()?.begin()?;
         let catalog = stage.catalog.clone();
         let Some((decl, due)) = schedule(&catalog, &self.name) else {
             return Ok(JobState::Done);
@@ -81,7 +81,7 @@ impl CallbackJob for ScheduleCallback {
     fn start_call(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let name = &self.name;
-        let turn = open.turn_for_job()?;
+        let guard = open.acquire_commit_lock_for_job()?;
         let (_, catalog) = open.newest()?;
         let Some((decl, due)) = schedule(&catalog, name) else {
             return Ok(JobState::Done);
@@ -102,7 +102,7 @@ impl CallbackJob for ScheduleCallback {
         let now = system::now_millis(&*open.clock).max(0) as u64;
         let due = due.by_clock(decl.every_ms, now);
         if now < due.at_ms {
-            return waiting(turn.begin()?, name, due);
+            return waiting(guard.begin()?, name, due);
         }
         let ticks = (now - due.at_ms) / decl.every_ms + 1;
         let last = |runs: NonZeroU32| ticks.saturating_sub(runs.get().into());
@@ -127,7 +127,7 @@ impl CallbackJob for ScheduleCallback {
         let mut next = due.after(decl, (first + 1).min(ticks))?;
         let missed = *policy == FailAndAudit && ticks > 1;
         if missed || first == ticks {
-            let mut stage = turn.begin()?;
+            let mut stage = guard.begin()?;
             if missed {
                 next.last_failure = Some("runs missed");
                 step.counts.failure = Some(
@@ -180,21 +180,21 @@ impl CallbackJob for ScheduleCallback {
         };
         let open = step.store;
         let name = &self.name;
-        let turn = open.turn_for_job()?;
+        let guard = open.acquire_commit_lock_for_job()?;
         let calls = &open.schedule_calls;
         if !calls.is_out(name, &call) {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }
-        let (mut failure, turn) = match answer {
+        let (mut failure, guard) = match answer {
             ScheduleAnswer::Failed(Error::AuthoritativeErasure) => {
                 calls.make_void(name);
                 return Ok(step.go_on(Saved::Overtaken, 0));
             }
-            ScheduleAnswer::Failed(e) => (ReportedFailure::by_refusal(e)?, turn),
-            ScheduleAnswer::Panicked(text) => (ReportedFailure::by_panic(text), turn),
+            ScheduleAnswer::Failed(e) => (ReportedFailure::by_refusal(e)?, guard),
+            ScheduleAnswer::Panicked(text) => (ReportedFailure::by_panic(text), guard),
             ScheduleAnswer::Wrote(draft) => {
                 let later = open.newest()?.0.commit() != draft.changes.commit();
-                match turn.save_schedule(name, *draft) {
+                match guard.save_schedule(name, *draft) {
                     Ok(()) => {
                         calls.make_void(name);
                         return Ok(step.go_on(Saved::Yes, 1));
@@ -218,7 +218,10 @@ impl CallbackJob for ScheduleCallback {
                     ) if later && own.as_ref() != Some(&e.to_string()) => {
                         return Ok(step.go_on(Saved::Overtaken, 0));
                     }
-                    Err(e) => (ReportedFailure::by_refusal(e)?, open.turn_for_job()?),
+                    Err(e) => (
+                        ReportedFailure::by_refusal(e)?,
+                        open.acquire_commit_lock_for_job()?,
+                    ),
                 }
             }
         };
@@ -228,7 +231,7 @@ impl CallbackJob for ScheduleCallback {
         if calls.purged(&call) {
             failure.clear_text();
         }
-        let mut stage = turn.begin()?;
+        let mut stage = guard.begin()?;
         let Some((decl, due)) = schedule(&stage.catalog, name) else {
             return Ok(JobState::Done);
         };

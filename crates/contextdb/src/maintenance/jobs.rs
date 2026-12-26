@@ -366,7 +366,7 @@ impl EngineJob for RefusedWriteCounts {
         let more = open
             .access_denials
             .save_refused_write_counts(&mut |principal, counts| {
-                let mut staged = open.turn_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
                 let changes = staged.work().changes;
                 let commit = Commit::new(changes.commit_number(), 0, principal, None);
                 for denial in counts {

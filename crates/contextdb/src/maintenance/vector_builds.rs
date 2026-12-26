@@ -60,7 +60,7 @@ impl EngineJob for WaitingVectors {
         };
         let base = view.commit();
         drop(view);
-        let mut staged = open.turn_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
         let s = staged.work();
         let n = vector::seal(s.changes, s.catalog, s.quota, &work)?;
         if n == 0 {
@@ -77,7 +77,7 @@ impl EngineJob for WaitingVectors {
     }
 }
 fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
-    let mut staged = store.turn_for_job()?.begin()?;
+    let mut staged = store.acquire_commit_lock_for_job()?.begin()?;
     ordered(&store.work).vectors_compared += step.compared;
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
@@ -137,7 +137,7 @@ impl EngineJob for IndexBuild {
                     requested_bytes, ..
                 },
             ) => {
-                let mut staged = open.turn_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
                 let s = staged.work();
                 vector::stage_refusal(work, requested_bytes, s.changes, s.catalog, step.memory)?;
                 staged.commit(Bookkeeping)?;

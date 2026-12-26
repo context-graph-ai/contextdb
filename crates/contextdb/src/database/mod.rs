@@ -812,7 +812,7 @@ impl<A> Database<A> {
                 }
                 (Plan::ResumeSchedule(name), Some(statement)) => {
                     query::admin(reader, Some(statement))?;
-                    let mut stage = open.turn()?.begin()?;
+                    let mut stage = open.acquire_commit_lock()?.begin()?;
                     let mut due = stage.catalog.schedules.get(name).copied().ok_or_else(|| {
                         Error::DeclarationNotFound {
                             kind: crate::types::Kind::Schedule.words().0,

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::{CommitKind, Held, OpenStore, Staged};
+use super::{CommitKind, Guard, OpenStore, Staged};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
@@ -118,8 +118,8 @@ impl OpenStore {
     /// Applies the definitions under the writer's `turn`, in one transaction written through to
     /// the disk and committed as a user's commit with the host as its principal. They were
     /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
-    pub(super) fn define(&self, turn: Held<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
-        let mut stage = turn.stage(true, &Reader::admin())?;
+    pub(super) fn define(&self, guard: Guard<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
+        let mut stage = guard.stage(true, &Reader::admin())?;
         let result = self.stage_definitions(&definitions, &mut stage.0, false);
         let (mut stage, _) = stage.finish_staging(result).map_err(|r| r.into_error())?;
         stage.0.definitions_approved = true;

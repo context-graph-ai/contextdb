@@ -20,7 +20,7 @@ mod triggers;
 mod write_parts;
 pub use crate::events::CommitEvent;
 use declarations::changed_sink;
-use lock::Held;
+use lock::Guard;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, active};
 use save::ToStore;
@@ -286,7 +286,7 @@ pub(crate) struct OpenStore {
     disk: Mutex<Ceiling>,
     /// The commit lock: held from before a commit looks at the newest moment until it has
     /// replaced it.
-    pub(crate) committing: lock::Turn,
+    pub(crate) commit_lock: lock::Lock,
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
     /// and to read it again after a read that failed, never while a commit goes to the disk.
@@ -568,14 +568,14 @@ impl OpenStore {
             disk: Mutex::new(disk_started_under),
             quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
-            committing: lock::Turn::default(),
+            commit_lock: lock::Lock::default(),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
             newest: Ordered::new(newest),
             store,
         });
         // On failure, discard the temporary files before giving up writer ownership.
         let pending = unnamed;
-        drop(open.turn()?);
+        drop(open.acquire_commit_lock()?);
         if !definitions.is_empty() && open.rehearse(&listed)? {
             // Only a raise can help these definitions fit. It takes the turn immediately.
             if let Some(limit) = options.disk_limit.map(Declared::from)
@@ -584,8 +584,10 @@ impl OpenStore {
                 open.set_and_delete_old_events(DiskLimit, limit, false)?;
             }
             // Jobs start only after the definitions are committed.
-            let turn = open.turn()?.delete_old_events_without_waiting()?;
-            open.define(turn, listed)?;
+            let guard = open
+                .acquire_commit_lock()?
+                .delete_old_events_without_waiting()?;
+            open.define(guard, listed)?;
         }
         if open.store.recovery_state()?.finding.is_some() {
             open.signal.wake();

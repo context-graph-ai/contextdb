@@ -80,7 +80,7 @@ impl Stage<'_> {
         generation: u64,
     ) -> Result<QueryResult> {
         let reader = self.0.reader.clone();
-        let open = self.1.0;
+        let open = self.1.open;
         open.run(plan, text, params, &mut self.0, &reader, generation)
     }
 }

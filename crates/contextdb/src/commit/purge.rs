@@ -25,7 +25,7 @@ impl OpenStore {
     /// of older states must still be cut off. This cuts off every reader still on a state from
     /// before the purge, so none can read the rows it erased, then writes an empty commit that
     /// clears the mark. Does nothing when no mark is set.
-    pub(super) fn publish(&self, _held: &Held<'_>) -> Result<TxId> {
+    pub(super) fn publish(&self, _guard: &Guard<'_>) -> Result<TxId> {
         let (cutoff, catalog) = self.newest()?;
         if !cutoff.publication_owed()? {
             return Ok(cutoff.commit());

@@ -67,7 +67,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
     let now = open.clock.monotonic();
-    let held = open.turn_for_job()?;
+    let held = open.acquire_commit_lock_for_job()?;
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
     // A file with no page of room left starts a pass at once, as one over its limit does.

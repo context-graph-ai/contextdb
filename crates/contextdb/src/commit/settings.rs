@@ -49,7 +49,7 @@ impl OpenStore {
         n: Declared,
         answers: bool,
     ) -> Result<Option<DiskMeasurement>> {
-        let (held, (memory_limit, raise)) = self.checked_writing_turn(&|| {
+        let (guard, (memory_limit, raise)) = self.checked_writing_turn(&|| {
             let current = self.newest()?.0;
             crate::settings::check(at, n, &current.settings()?)?;
             let memory_limit = if at == MemoryLimit {
@@ -64,7 +64,7 @@ impl OpenStore {
                 .filter(|next| *next > *locked(&self.disk));
             Ok((raise.is_some(), (memory_limit, raise)))
         })?;
-        let mut staged = held.begin()?;
+        let mut staged = guard.begin()?;
         staged.0.memory_limit = memory_limit;
         staged.0.changes.put_setting(at as usize, n)?;
         staged.0.raise = raise;
