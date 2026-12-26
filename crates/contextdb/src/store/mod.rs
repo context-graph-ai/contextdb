@@ -842,27 +842,6 @@ impl Store {
         self.data().opened_past_damaged_commit()
     }
 
-    /// Opens the folder for writing, creating the store if the folder is missing or empty.
-    ///
-    /// Waits for the folder's `lock` and holds it for the life of the value.
-    /// Clears what a killed reader or writer left behind.
-    ///
-    /// Reserves the page cache from `quota`: the cache the quota's limit calls for, and with
-    /// no limit there the cache that the limit the store remembers calls for. The caller sets
-    /// the remembered limit on the quota afterwards, and the cache fits under it.
-    ///
-    /// A store the open creates keeps its temporary name until the caller names it with
-    /// [`Unnamed::publish_new_file`], or at once with [`Self::publish_new_file`].
-    pub(crate) fn open_for_writing<'a>(
-        folder: &Path,
-        quota: &Quota,
-        options: impl Into<WriteOpenOptions<'a>>,
-    ) -> Result<(Store, Unnamed)> {
-        let options = options.into();
-        let cache = writer_page_cache_bytes(quota.ceiling().into());
-        folder::writing(folder, quota, &options, cache)
-    }
-
     /// The store just opened, named `data` if the open created it.
     pub(crate) fn publish_new_file((store, unnamed): (Store, Unnamed)) -> Result<Store> {
         unnamed.publish_new_file(&store).map(|()| store)
