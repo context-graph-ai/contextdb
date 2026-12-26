@@ -1050,7 +1050,7 @@ fn a_space_file_that_failed_to_be_written_is_written_at_the_next_chance() {
     store.remember(|_| {});
     assert_eq!(read(), [(VectorId(1), 2, 3, true)]);
 
-    store.room.get().unwrap().counted(0);
+    store.disk_usage.get().unwrap().set_used_bytes(0);
     let limit = Ceiling::Bytes(u64::MAX - 2);
     store.set_disk_ceiling(limit);
     assert_eq!(store.recovery_state().unwrap().limit, limit);

@@ -19,7 +19,7 @@
 mod tests;
 
 use super::data::{DataFile, Plain};
-use super::disk_usage::Room;
+use super::disk_usage::SharedDiskUsage;
 use super::failure::Failed;
 use super::record::spill_row as row;
 use super::unfinished_files::Removed;
@@ -166,11 +166,14 @@ impl Store {
         let mut lease = lease.split(0);
         let made = (|| -> Stored<Store> {
             let dir = &view.tables.dir;
-            let (gate, room) = (at(dir, "readers", Folder)?, Room::shared(dir)?);
+            let (gate, usage) = (
+                at(dir, "readers", Folder)?,
+                SharedDiskUsage::open_for_spill(dir)?,
+            );
             // What programs that died left goes first, when no step of any program is running.
             if let Ok(Ok(alone)) = Locked::try_exclusive(&gate) {
                 let backend = view.tables.backend.upgrade();
-                sweep(dir, Some(&room), Sweep::Dead(backend.as_deref()))?;
+                sweep(dir, Some(&usage), Sweep::Dead(backend.as_deref()))?;
                 alone.release()?;
             }
             let held = Locked::shared(&gate)?;
@@ -190,7 +193,7 @@ impl Store {
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
             lease.grow(CACHE)?;
             let maps = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
-            let file = DataFile(plain, maps, Arc::new(room.into()));
+            let file = DataFile(plain, maps, Arc::new(usage.into()));
             let opened = (|| -> Stored<_> {
                 let mut data = redb::Builder::new();
                 let data = data.set_cache_size(super::pages(CACHE));
@@ -517,8 +520,8 @@ impl Drop for Store {
 /// Cuts a store's file to no bytes and gives them back to the folder's count.
 fn emptied(file: &DataFile) {
     let len = file.0.len().unwrap_or(0);
-    if let (Ok(()), Some(room)) = (file.0.set_len(0), file.2.get()) {
-        room.give(len);
+    if let (Ok(()), Some(usage)) = (file.0.set_len(0), file.2.get()) {
+        usage.give_back(len);
     }
 }
 
@@ -536,7 +539,11 @@ pub(super) enum Sweep<'a> {
 /// as a store is, and to no other; gives the bytes taken off to `room`, if any. Answers the
 /// bytes of the folders left. With `room` and no writer growing `data`, `used` is counted again
 /// from the files, so a growth a dead sort asked for and never made is let go too.
-pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Result<u64> {
+pub(super) fn sweep(
+    dir: &File,
+    usage: Option<&SharedDiskUsage>,
+    how: Sweep<'_>,
+) -> io::Result<u64> {
     let Some(work) = found(at(dir, "work", Folder))? else {
         return Ok(0);
     };
@@ -574,20 +581,20 @@ pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Resu
                 }
             }
         };
-        match room.filter(|_| gone) {
-            Some(room) => room.give(len),
+        match usage.filter(|_| gone) {
+            Some(usage) => usage.give_back(len),
             None => left += if gone { 0 } else { len },
         }
         Ok(())
     })?;
-    if let (Some(room), Sweep::Dead(backend)) = (room, how) {
+    if let (Some(usage), Sweep::Dead(backend)) = (usage, how) {
         let data = system::open_in(dir, "data".as_ref(), Opening::Read, false)?;
         if let Ok(Ok(held)) = Locked::try_shared(&data) {
             let len = match backend {
                 Some(backend) => backend.len()?,
                 None => data.metadata()?.len(),
             };
-            room.counted(len + left);
+            usage.set_used_bytes(len + left);
             held.release()?;
         }
     }

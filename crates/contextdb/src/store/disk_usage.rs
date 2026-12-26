@@ -58,7 +58,7 @@ use crate::types::{Ceiling, Error, Result};
 /// writer's own mapping also holds a higher limit for its growth alone, never on the page, while
 /// the commit that saves that limit runs; 0 for none. A mapping for a store in `work/` is marked,
 /// and grows short of the write reserve.
-pub(super) struct Room(system::SharedPage, AtomicU64, bool);
+pub(super) struct SharedDiskUsage(system::SharedPage, AtomicU64, bool);
 
 /// Cap on the disk headroom reserved exclusively for `data` commits (16 MiB) and share of a
 /// finite disk limit reserved (one tenth). Guesstimate: temporary `work/` spills stop below this
@@ -93,7 +93,7 @@ const LIMIT: usize = 1;
 const USED: usize = 2;
 const MARK: u64 = u64::from_le_bytes(*b"counted1");
 
-impl Room {
+impl SharedDiskUsage {
     /// Clears the mark of a `room` there is, as a writer takes the store, so nothing trusts a
     /// dead writer's count while the open runs; answers whether it was marked.
     pub(super) fn unmark(dir: &Folder) -> io::Result<bool> {
@@ -107,9 +107,9 @@ impl Room {
     }
 
     /// The page `name` a writer counts at open, holding the readers gate alone, mapped and
-    /// unmarked until [`Room::counted`]. It is made a page long by writing it, so a full disk is
-    /// an error and never a fault on the mapped page.
-    pub(super) fn uncounted(dir: &Folder, name: &str) -> io::Result<Room> {
+    /// unmarked until [`SharedDiskUsage::set_limit`]. It is made a page long by writing it, so a
+    /// full disk is an error and never a fault on the mapped page.
+    pub(super) fn uncounted(dir: &Folder, name: &str) -> io::Result<SharedDiskUsage> {
         let file = system::open_in(&dir.0, name.as_ref(), Opening::Kept, true)?;
         // A new page has no limit; one there keeps its limit in force until the store's own is.
         if file.metadata()?.len() < system::SharedPage::BYTES {
@@ -117,7 +117,7 @@ impl Room {
             page[LIMIT * 8..][..8].copy_from_slice(&u64::MAX.to_ne_bytes());
             file.write_all_at(&page, 0)?;
         }
-        Ok(Room(
+        Ok(SharedDiskUsage(
             system::SharedPage::map(&file)?,
             AtomicU64::new(0),
             false,
@@ -125,19 +125,19 @@ impl Room {
     }
 
     /// Sets `used` to a count made while nothing grows the folder. Only stores, so it cannot fail.
-    pub(super) fn counted(&self, bytes: u64) {
+    pub(super) fn set_used_bytes(&self, bytes: u64) {
         self.0.number(USED).store(bytes, Ordering::Release);
     }
 
     /// The counted page of the store folder open as `dir`, mapped for a store in `work/`; refused
     /// while no writer has counted it.
-    pub(super) fn shared(dir: &File) -> io::Result<Room> {
+    pub(super) fn open_for_spill(dir: &File) -> io::Result<SharedDiskUsage> {
         let file = system::open_in(dir, "room".as_ref(), Opening::Write, true)?;
         let page = file.metadata()?.len() >= system::SharedPage::BYTES;
         let page = page.then(|| system::SharedPage::map(&file)).transpose()?;
         let page = page.filter(|page| page.number(COUNTED).load(Ordering::Acquire) == MARK);
         let page = page.ok_or_else(|| io::Error::other(Error::DiskUsageNotCounted))?;
-        Ok(Room(page, AtomicU64::new(0), true))
+        Ok(SharedDiskUsage(page, AtomicU64::new(0), true))
     }
 
     /// Adds `n` to `used`, refused for room as the storage library's own limit refuses it when
@@ -165,12 +165,12 @@ impl Room {
     }
 
     /// Sets this mapping's own limit, never the page's; `None` takes it away.
-    pub(super) fn raise(&self, limit: Option<Ceiling>) {
+    pub(super) fn raise_limit(&self, limit: Option<Ceiling>) {
         let encoded = limit.map_or(0, |limit| limit.bytes().unwrap_or(u64::MAX).max(1));
         self.1.store(encoded, Ordering::Release);
     }
 
-    pub(super) fn give(&self, n: u64) {
+    pub(super) fn give_back(&self, n: u64) {
         let used = self.0.number(USED);
         let _ = used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
             Some(u.saturating_sub(n))
@@ -178,13 +178,12 @@ impl Room {
     }
 
     /// Puts `limit` in force for every program that grows the folder, then the mark, so no
-    /// other program grows it before the store's own limit is on the page; answers `used`.
-    pub(super) fn limit(&self, limit: Option<u64>) -> u64 {
+    /// other program grows it before the store's own limit is on the page.
+    pub(super) fn set_limit(&self, limit: Option<u64>) {
         self.0
             .number(LIMIT)
             .store(limit.unwrap_or(u64::MAX), Ordering::Release);
         self.0.number(COUNTED).store(MARK, Ordering::Release);
-        self.0.number(USED).load(Ordering::Acquire)
     }
 }
 
@@ -192,8 +191,8 @@ impl Store {
     /// Puts a disk limit in force: on the folder's page, for every program that grows the
     /// folder, and in the storage library.
     pub(crate) fn set_disk_ceiling(&self, ceiling: crate::types::Ceiling) {
-        if let Some(room) = self.room.get() {
-            room.limit(ceiling.bytes());
+        if let Some(usage) = self.disk_usage.get() {
+            usage.set_limit(ceiling.bytes());
         }
         self.fit();
     }
@@ -202,8 +201,8 @@ impl Store {
     /// folder's page that other programs read, while the commit that saves it runs; `None` takes
     /// it away. Other programs, and this writer's stores in `work/`, keep the saved limit.
     pub(crate) fn raise_disk_ceiling_for_commit(&self, ceiling: Option<crate::types::Ceiling>) {
-        if let Some(room) = self.room.get() {
-            room.raise(ceiling);
+        if let Some(usage) = self.disk_usage.get() {
+            usage.raise_limit(ceiling);
         }
         self.fit();
     }
@@ -212,19 +211,19 @@ impl Store {
     /// from the files, so a growth a dead sort asked for and never made is let go. A count it
     /// cannot make leaves the one there.
     pub(super) fn recount(&self) {
-        let Some((room, backend)) = self.room.get().zip(self.held.backend.upgrade()) else {
+        let Some((usage, backend)) = self.disk_usage.get().zip(self.held.backend.upgrade()) else {
             return;
         };
-        if !backend.len().is_ok_and(|len| len != room.numbers().0) {
+        if !backend.len().is_ok_and(|len| len != usage.numbers().0) {
             return;
         }
         if let Ok(gate) = self.dir.open("readers".as_ref(), Opening::Folder)
             && let Ok(Ok(alone)) = Locked::try_exclusive(&gate)
         {
-            if let Ok(left) = sweep(&self.dir.0, Some(room), Sweep::Dead(Some(&*backend)))
+            if let Ok(left) = sweep(&self.dir.0, Some(usage), Sweep::Dead(Some(&*backend)))
                 && let Ok(now) = backend.len()
             {
-                room.counted(now + left);
+                usage.set_used_bytes(now + left);
             }
             let _ = alone.release();
         }
@@ -233,7 +232,7 @@ impl Store {
     /// Puts in the storage library, as each write begins, the length of `data` and the room the
     /// folder has left, never above the limit: bytes a sort in `work/` gave back are usable again.
     pub(super) fn fit(&self) {
-        let Some((used, limit)) = self.room.get().map(Room::numbers) else {
+        let Some((used, limit)) = self.disk_usage.get().map(SharedDiskUsage::numbers) else {
             return;
         };
         let len = self
@@ -250,14 +249,15 @@ impl Store {
 
     /// The folder's live atomic `used` counter from `room`, or `None` for an in-memory store.
     pub(crate) fn room_atomic(&self) -> Option<u64> {
-        self.room.get().map(|room| room.numbers().0)
+        self.disk_usage.get().map(|usage| usage.numbers().0)
     }
 
     /// Under the readers gate held alone, removes dead `work/` folders, measures active backend
     /// `data` plus live `work/`, publishes that exact count into `room`, and returns the count
     /// with the held gate so no spill can reserve or release bytes while `SET DISK_LIMIT` commits.
     pub(crate) fn reconcile_room(&self) -> Result<Option<(u64, impl Drop)>> {
-        let (Some(room), Some(backend)) = (self.room.get(), self.held.backend.upgrade()) else {
+        let (Some(usage), Some(backend)) = (self.disk_usage.get(), self.held.backend.upgrade())
+        else {
             return Ok(None);
         };
         let fail = |e| failure::failed(&self.held.folder, "read", e);
@@ -269,7 +269,7 @@ impl Store {
         let work = sweep(&self.dir.0, None, Sweep::Dead(None)).map_err(fail)?;
         let data = backend.len().map_err(fail)?;
         let total = data + work;
-        room.counted(total);
+        usage.set_used_bytes(total);
         Ok(Some((total, alone)))
     }
 }

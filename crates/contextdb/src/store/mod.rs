@@ -681,7 +681,7 @@ pub(crate) struct Store {
     /// The writer's copy of the folder's `refused_maintenance` file, and whether the file holds it.
     refused_maintenance: Mutex<(RefusedMaintenance, bool)>,
     /// The folder's two numbers, once counted.
-    room: Arc<std::sync::OnceLock<disk_usage::Room>>,
+    disk_usage: Arc<std::sync::OnceLock<disk_usage::SharedDiskUsage>>,
     held: Held,
 }
 
@@ -883,9 +883,9 @@ impl Store {
         let readers = self.dir.open("readers".as_ref(), Folder);
         let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
         let result = readers::cut_off(&gate, self.dir.1, before);
-        let room = self.room.get();
+        let usage = self.disk_usage.get();
         let result =
-            result.and_then(|()| spill::sweep(&self.dir.0, room, spill::Sweep::Before(before)));
+            result.and_then(|()| spill::sweep(&self.dir.0, usage, spill::Sweep::Before(before)));
         result.and(gate.release()).map_err(failed)
     }
 
@@ -929,7 +929,10 @@ impl Store {
                     limit_bytes,
                     ..
                 } = &mut error
-                    && let Some((used, limit)) = self.room.get().map(disk_usage::Room::numbers)
+                    && let Some((used, limit)) = self
+                        .disk_usage
+                        .get()
+                        .map(disk_usage::SharedDiskUsage::numbers)
                 {
                     *current_bytes = used;
                     if let crate::types::Ceiling::Bytes(limit) = limit {

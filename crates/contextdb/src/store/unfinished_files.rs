@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::disk_usage::Room;
+use super::disk_usage::SharedDiskUsage;
 use super::open_for_writing::Create;
 use crate::system::{self, Folder, Opening};
 
@@ -79,7 +79,7 @@ pub(super) fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Op
 /// the commits flushed the whole store to disk. The page there is unmarked first, so a kill
 /// part way leaves readers counting `data` themselves.
 pub(super) fn name_created(dir: &Folder, creating: Creating) -> io::Result<()> {
-    Room::unmark(dir)?;
+    SharedDiskUsage::unmark(dir)?;
     system::rename_in(&dir.0, CREATING.as_ref(), "data".as_ref())?;
     system::rename_in(&dir.0, ROOM_CREATING.as_ref(), "room".as_ref())?;
     creating.data.keep();

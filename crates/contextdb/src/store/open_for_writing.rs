@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use super::data::DataFile;
-use super::disk_usage::Room;
+use super::disk_usage::SharedDiskUsage;
 use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::readers::oldest_held;
@@ -125,7 +125,7 @@ pub(super) fn writing_in(
         super::format::opened(&backend, folder)?;
         // A store this open creates counts on its own page, and leaves `room` as it is.
         if creating.is_none() {
-            marked = Room::unmark(&dir)?;
+            marked = SharedDiskUsage::unmark(&dir)?;
         }
         // Only a writer holds the page maps of its file.
         locked(&maps.0).cover(super::writer_file_index_bytes(redb::StorageBackend::len(
@@ -181,7 +181,7 @@ pub(super) fn writing_in(
         surplus: Default::default(),
         refused_maintenance: super::refused_maintenance::RefusedMaintenance::opened(&dir),
         dir,
-        room: file.2.clone(),
+        disk_usage: file.2.clone(),
         held: Held {
             maps,
             folder: folder.into(),
@@ -212,13 +212,13 @@ pub(super) fn writing_in(
     } else {
         "room"
     };
-    let room = Room::uncounted(&store.dir, page).map_err(|e| failed(e.into()))?;
+    let usage = SharedDiskUsage::uncounted(&store.dir, page).map_err(|e| failed(e.into()))?;
     let flushed = if marked { Ok(()) } else { file.0.sync_data() };
     let len = flushed
         .and_then(|()| Ok(file.0.len()? + sweep(&store.dir.0, None, Sweep::Dead(None))?))
         .map_err(|e| failed(e.into()))?;
-    room.counted(len);
-    drop((held, file.2.set(room)));
+    usage.set_used_bytes(len);
+    drop((held, file.2.set(usage)));
     drop(waiting);
     Ok((store, Unnamed(creating)))
 }

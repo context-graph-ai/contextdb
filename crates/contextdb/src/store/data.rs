@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use super::disk_usage::Room;
+use super::disk_usage::SharedDiskUsage;
 use super::{MapCover, StorageBackend, WrapStorage};
 use crate::system;
 use crate::types::Error;
@@ -18,7 +18,7 @@ use crate::types::Error;
 pub(super) struct DataFile(
     pub(super) Arc<dyn StorageBackend>,
     pub(super) super::MapCover,
-    pub(super) Arc<OnceLock<Room>>,
+    pub(super) Arc<OnceLock<SharedDiskUsage>>,
 );
 impl std::fmt::Debug for DataFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,10 +96,10 @@ impl redb::StorageBackend for DataFile {
     /// memory set aside for the larger file (at most 768 KiB, used by the next growth) and the
     /// page cache emptied.
     fn set_len(&self, len: u64) -> Backed<()> {
-        let (file, room) = (self.sound()?, self.2.get());
+        let (file, usage) = (self.sound()?, self.2.get());
         let old = file.len()?;
-        if let Some(room) = room.filter(|_| old < len) {
-            room.take(len - old)?;
+        if let Some(usage) = usage.filter(|_| old < len) {
+            usage.take(len - old)?;
         }
         // A new store's file carries its format line, flushed to disk (fsync), before any page of
         // the storage library
@@ -111,12 +111,13 @@ impl redb::StorageBackend for DataFile {
         let done = done.inspect_err(|_| {
             let cut = old < len && file.set_len(old).is_err();
             self.1.1.fetch_or(cut, Ordering::Release);
-            if let Some(room) = room.filter(|_| old < len) {
-                room.give(len.saturating_sub(if cut { file.len().unwrap_or(len) } else { old }));
+            if let Some(usage) = usage.filter(|_| old < len) {
+                let has = if cut { file.len().unwrap_or(len) } else { old };
+                usage.give_back(len.saturating_sub(has));
             }
         });
-        if let Some(room) = room.filter(|_| len < old && done.is_ok()) {
-            room.give(old - len);
+        if let Some(usage) = usage.filter(|_| len < old && done.is_ok()) {
+            usage.give_back(old - len);
         }
         // A growth the disk has no room for is refused for room, as a declared limit refuses it.
         let full = |e: &io::Error| {
@@ -130,7 +131,7 @@ impl redb::StorageBackend for DataFile {
             sound(&self.1)?;
         }
         if old < len && done.as_ref().is_err_and(full) {
-            let used = room.map_or(old, |r| r.numbers().0);
+            let used = usage.map_or(old, |r| r.numbers().0);
             let full = redb::FileSizeLimit(used, super::failure::DISK_FULL);
             return Err(redb::BackendError::Io(io::Error::other(full)));
         }
