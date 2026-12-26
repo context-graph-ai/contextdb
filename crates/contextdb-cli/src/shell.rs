@@ -59,7 +59,7 @@ pub fn prompt(writer: bool, pending: bool) -> &'static str {
 pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, bool) {
     let mut s = Shell::new(store, output, stop, terminal);
     if terminal {
-        s.at_a_terminal();
+        s.run_at_terminal();
         return (succeeded(true, s.refused, s.failed), false);
     }
     let (lines, input) = std::sync::mpsc::channel();
@@ -119,7 +119,7 @@ impl<'a> Shell<'a> {
             writer: None,
         }
     }
-    fn at_a_terminal(&mut self) {
+    fn run_at_terminal(&mut self) {
         let writer = self.store.writer.is_some();
         let mut editor = match DefaultEditor::new() {
             Ok(e) => e,
