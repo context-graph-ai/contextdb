@@ -144,6 +144,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             let args = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
             match scalar {
                 Scalar::Now => Some(ColumnType::Timestamp),
+                Scalar::Uuidv7 => Some(ColumnType::Uuid),
                 _ if args.contains(&Deferred) => return Ok(Deferred),
                 Scalar::Arithmetic(_) if args.contains(&Bound(Some(Real))) => Some(Real),
                 Scalar::Arithmetic(_) => {

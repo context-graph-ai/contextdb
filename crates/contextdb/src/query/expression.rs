@@ -397,6 +397,7 @@ fn worked<'a>(
                 arithmetic(op, &*value(left)?, &*value(right)?)?
             }
             (Some(Scalar::Now), []) => Value::Timestamp(ctx.now),
+            (Some(Scalar::Uuidv7), []) => Value::Uuid(crate::system::new_row_id(ctx.now)),
             (Some(Scalar::Coalesce), args) => {
                 for arg in args {
                     let first = value(arg)?;
@@ -792,6 +793,8 @@ pub(super) fn refused(name: &str) -> Error {
 pub(super) enum Scalar {
     Arithmetic(Arithmetic),
     Now,
+    /// A new id at each call.
+    Uuidv7,
     /// The first of its values that is not NULL.
     Coalesce,
 }
@@ -816,6 +819,7 @@ pub(super) fn scalar(name: &str) -> Option<Scalar> {
         ("__div", Scalar::Arithmetic(Arithmetic::Div)),
         ("__mod", Scalar::Arithmetic(Arithmetic::Rem)),
         ("now", Scalar::Now),
+        ("uuidv7", Scalar::Uuidv7),
         ("coalesce", Scalar::Coalesce),
     ]
     .into_iter()
