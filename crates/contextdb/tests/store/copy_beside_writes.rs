@@ -4,6 +4,7 @@
 use crate::support::{self, Call, Child};
 use contextdb::{Database, Error, ReadProgress, ReadProgressObserver, ReadSession, params};
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
@@ -136,23 +137,32 @@ fn a_purge_while_a_copy_is_filled_does_not_wait_and_the_copy_starts_over() {
 }
 
 /// The writing program of the two tests below. It stops as it saves its PURGE of the rows 1 and 2,
-/// before that is on the disk.
+/// before that is on the disk, and again once other programs see it, where it has told no reader.
 fn purges_when_told(folder: &Path) {
     let purging = Arc::new(AtomicBool::new(false));
-    let armed = purging.clone();
+    let (armed, data) = (purging.clone(), folder.join("data"));
+    let synced = AtomicBool::new(false);
     let mut options = contextdb::DatabaseOpenOptions::default();
-    options.storage = Some(support::storage(move |call| {
-        if matches!(call, Call::Sync) && armed.swap(false, SeqCst) {
+    options.storage = Some(support::storage(move |call| match call {
+        Call::Sync if armed.swap(false, SeqCst) => {
             support::say("saving");
             support::hear();
+            synced.store(true, SeqCst);
         }
+        // The header shows other programs a commit once it is on the disk.
+        Call::Write(at @ ..4096, header) if synced.swap(false, SeqCst) => {
+            let file = File::options().write(true).open(&data).unwrap();
+            file.write_all_at(header, at).unwrap();
+            support::say("saved");
+            support::hear();
+        }
+        _ => (),
     }));
     let db = support::open_with(folder, options).unwrap();
     support::say("open");
     support::hear();
     purging.store(true, SeqCst);
     support::run(&db, "PURGE FROM t WHERE id < 3");
-    support::say("purged");
 }
 
 #[test]
@@ -167,7 +177,7 @@ fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over
     let mut writer = Child::start(TEST, "writer", &folder);
     writer.expect("open");
     let writer = Mutex::new(writer);
-    let (watched, readers) = (around.clone(), folder.join("readers"));
+    let watched = around.clone();
     let (session, restarts) = copying(&folder, move || being_filled(&watched), {
         let first = AtomicBool::new(true);
         move || {
@@ -176,13 +186,8 @@ fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over
             }
             let mut writer = writer.lock().unwrap();
             writer.ask("purge", "saving");
-            // Once it is saved, the PURGE asks for this lock to end the readers.
-            let gate = File::open(&readers).unwrap();
-            gate.lock_shared().unwrap();
-            writer.tell("save");
-            writer.blocked_on(&readers);
+            writer.ask("save", "saved");
             writer.kill();
-            gate.unlock().unwrap();
         }
     });
     let report = session
@@ -210,41 +215,43 @@ fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
     support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
     let mut writer = Child::start(TEST, "writer", &folder);
     writer.expect("open");
-    writer.ask("purge", "saving");
     let readers = folder.join("readers");
     let (publishing, published) = mpsc::channel();
     let (go, held) = mpsc::channel::<()>();
     let (once, held) = (AtomicBool::new(true), Mutex::new(held));
     let (watched, gate) = (around.clone(), File::open(&readers).unwrap());
-    // The copy holds this lock while it moves what it filled to its destination.
-    let in_publication =
-        move || being_filled(&watched) && gate.try_lock().map(|()| gate.unlock().unwrap()).is_err();
+    // The copy shares this lock while it moves what it filled to its destination. A PURGE holds it
+    // alone.
+    let in_publication = move || {
+        let held = gate.try_lock().is_err();
+        let shared = held && gate.try_lock_shared().is_ok();
+        gate.unlock().unwrap();
+        shared && being_filled(&watched)
+    };
     let (session, _restarts) = copying(&folder, in_publication, move || {
         if once.swap(false, SeqCst) {
             publishing.send(()).unwrap();
             held.lock().unwrap().recv().unwrap();
         }
     });
+    // The session is open before the PURGE is saved, and its copy begins while it is.
+    writer.ask("purge", "saving");
     let there_before = std::thread::scope(|scope| {
         let copy = scope.spawn(|| session.export_snapshot(&dest));
         // The copy stops as it is published, or waits for the PURGE, or is there before it is saved.
         let there_before = loop {
-            if published.try_recv().is_ok() {
-                writer.tell("save");
-                // Once it is saved, the PURGE asks for this lock to end the readers.
-                writer.blocked_on(&readers);
-                writer.kill();
-                go.send(()).unwrap();
-                break false;
-            }
+            let stopped = published.try_recv().is_ok();
             let waits = support::blocked_on(std::process::id(), &readers);
             let there = dest.exists();
-            if waits || there {
-                writer.ask("save", "purged");
+            if stopped || waits || there {
                 break there;
             }
             std::thread::yield_now();
         };
+        writer.ask("save", "saved");
+        writer.kill();
+        // One that waited stops as it is published after all.
+        go.send(()).unwrap();
         copy.join().unwrap().expect("a PURGE does not end a copy");
         there_before
     });
