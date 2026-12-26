@@ -1,11 +1,12 @@
 //! A copy made by `export_snapshot` beside a program that writes: a `PURGE` makes it start over,
 //! and a write that needs the space of the rows it keeps ends it.
 
-use crate::support::{self, Call};
-use contextdb::{Database, ReadProgress, ReadProgressObserver, ReadSession, params};
+use crate::support::{self, Call, Child};
+use contextdb::{Database, Error, ReadProgress, ReadProgressObserver, ReadSession, params};
+use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// Runs `meanwhile` once inside a read of the copy, each time it is armed.
@@ -132,6 +133,181 @@ fn a_purge_at_the_first_page_a_copy_reads_does_not_wait_and_the_copy_starts_over
 #[test]
 fn a_purge_while_a_copy_is_filled_does_not_wait_and_the_copy_starts_over() {
     copy_with_two_purges("purge-beside-copy", being_filled);
+}
+
+/// The writing program of the two tests below. It stops as it saves its PURGE of the rows 1 and 2,
+/// before that is on the disk.
+fn purges_when_told(folder: &Path) {
+    let purging = Arc::new(AtomicBool::new(false));
+    let armed = purging.clone();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.storage = Some(support::storage(move |call| {
+        if matches!(call, Call::Sync) && armed.swap(false, SeqCst) {
+            support::say("saving");
+            support::hear();
+        }
+    }));
+    let db = support::open_with(folder, options).unwrap();
+    support::say("open");
+    support::hear();
+    purging.store(true, SeqCst);
+    support::run(&db, "PURGE FROM t WHERE id < 3");
+    support::say("purged");
+}
+
+#[test]
+fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over() {
+    const TEST: &str = "copy_beside_writes::a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over";
+    if let Some(role) = support::role() {
+        return purges_when_told(&role.folder);
+    }
+    let around = support::folder("purge-by-a-dead-writer");
+    let (folder, dest) = (around.join("store"), around.join("copy"));
+    support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
+    let mut writer = Child::start(TEST, "writer", &folder);
+    writer.expect("open");
+    let writer = Mutex::new(writer);
+    let (watched, readers) = (around.clone(), folder.join("readers"));
+    let (session, restarts) = copying(&folder, move || being_filled(&watched), {
+        let first = AtomicBool::new(true);
+        move || {
+            if !first.swap(false, SeqCst) {
+                return;
+            }
+            let mut writer = writer.lock().unwrap();
+            writer.ask("purge", "saving");
+            // Once it is saved, the PURGE asks for this lock to end the readers.
+            let gate = File::open(&readers).unwrap();
+            gate.lock_shared().unwrap();
+            writer.tell("save");
+            writer.blocked_on(&readers);
+            writer.kill();
+            gate.unlock().unwrap();
+        }
+    });
+    let report = session
+        .export_snapshot(&dest)
+        .expect("a PURGE does not end a copy");
+    let copy = support::open(&dest);
+    assert_eq!(
+        support::ids(&copy, "SELECT id FROM t"),
+        [3],
+        "the PURGE was saved, so no copy made after it holds an erased row"
+    );
+    support::close(copy);
+    assert_eq!(report.started_over, 1, "once for the PURGE");
+    assert_eq!(*restarts.heard.lock().unwrap(), [1]);
+}
+
+#[test]
+fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
+    const TEST: &str = "copy_beside_writes::a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row";
+    if let Some(role) = support::role() {
+        return purges_when_told(&role.folder);
+    }
+    let around = support::folder("purge-beside-publication");
+    let (folder, dest) = (around.join("store"), around.join("copy"));
+    support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
+    let mut writer = Child::start(TEST, "writer", &folder);
+    writer.expect("open");
+    writer.ask("purge", "saving");
+    let readers = folder.join("readers");
+    let (publishing, published) = mpsc::channel();
+    let (go, held) = mpsc::channel::<()>();
+    let (once, held) = (AtomicBool::new(true), Mutex::new(held));
+    let (watched, gate) = (around.clone(), File::open(&readers).unwrap());
+    // The copy holds this lock while it moves what it filled to its destination.
+    let in_publication =
+        move || being_filled(&watched) && gate.try_lock().map(|()| gate.unlock().unwrap()).is_err();
+    let (session, _restarts) = copying(&folder, in_publication, move || {
+        if once.swap(false, SeqCst) {
+            publishing.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+        }
+    });
+    let there_before = std::thread::scope(|scope| {
+        let copy = scope.spawn(|| session.export_snapshot(&dest));
+        // The copy stops as it is published, or waits for the PURGE, or is there before it is saved.
+        let there_before = loop {
+            if published.try_recv().is_ok() {
+                writer.tell("save");
+                // Once it is saved, the PURGE asks for this lock to end the readers.
+                writer.blocked_on(&readers);
+                writer.kill();
+                go.send(()).unwrap();
+                break false;
+            }
+            let waits = support::blocked_on(std::process::id(), &readers);
+            let there = dest.exists();
+            if waits || there {
+                writer.ask("save", "purged");
+                break there;
+            }
+            std::thread::yield_now();
+        };
+        copy.join().unwrap().expect("a PURGE does not end a copy");
+        there_before
+    });
+    let copy = support::open(&dest);
+    assert_eq!(
+        support::ids(&copy, "SELECT id FROM t ORDER BY id"),
+        if there_before { vec![1, 2, 3] } else { vec![3] },
+        "a copy that appears after the PURGE was saved holds no erased row"
+    );
+    support::close(copy);
+}
+
+#[test]
+fn a_copy_that_begins_while_the_disk_refuses_a_write_and_that_write_do_not_wait_for_each_other() {
+    let around = support::folder("copy-beside-refused-growth");
+    let (folder, dest) = (around.join("store"), around.join("copy"));
+    let (data, readers) = (folder.join("data"), folder.join("readers"));
+    let armed = Arc::new(AtomicBool::new(false));
+    let copied = Arc::new(AtomicBool::new(false));
+    let (growing, begin) = mpsc::channel();
+    let (refuses, done) = (armed.clone(), copied.clone());
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.storage = Some(support::failing_storage(move |call| {
+        match call {
+            Call::Resize(len) if refuses.load(SeqCst) && len > std::fs::metadata(&data)?.len() => {}
+            _ => return Ok(()),
+        }
+        refuses.store(false, SeqCst);
+        growing.send(()).unwrap();
+        // Refused once the copy holds the readers' folder, which it does as it begins.
+        let folder = File::open(&readers).unwrap();
+        while !done.load(SeqCst) && folder.try_lock().is_ok() {
+            folder.unlock().unwrap();
+            std::thread::yield_now();
+        }
+        Err(std::io::ErrorKind::StorageFull.into())
+    }));
+    let db = three_rows(&folder, options);
+    armed.store(true, SeqCst);
+    let (written, copy) = std::thread::scope(|scope| {
+        let (db, dest) = (&db, &dest);
+        let copy = scope.spawn(move || {
+            begin.recv().unwrap();
+            let copy = db.export_snapshot(dest);
+            copied.store(true, SeqCst);
+            copy
+        });
+        let row = params! { "name" => support::letters(1, 1 << 20) };
+        let written = db.execute("INSERT INTO t (id, name, tag) VALUES (4, $name, 4)", &row);
+        (written, copy.join().unwrap())
+    });
+    assert!(
+        matches!(written, Err(Error::DiskFull { .. })),
+        "the copy keeps no room that the write could use: {written:?}"
+    );
+    copy.expect("nothing the copy reads was taken for the write");
+    let copy = support::open(&dest);
+    assert_eq!(
+        support::ids(&copy, "SELECT id FROM t ORDER BY id"),
+        [1, 2, 3]
+    );
+    support::close(copy);
+    support::close(Arc::into_inner(db).unwrap());
 }
 
 #[test]
