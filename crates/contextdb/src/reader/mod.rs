@@ -348,7 +348,7 @@ impl ReadSession {
         let quota = self.quota.for_statement();
         let (mut seen, mut form) = (None, None);
         let result = (|| {
-            work.breaker.look(None)?;
+            work.breaker.check_not_canceled()?;
             let (plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
             form = formed;
             let parse_bytes = parsing.bytes();

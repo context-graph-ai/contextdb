@@ -55,7 +55,7 @@ impl Cursor {
         let (store, quota) = (&session.store, &session.quota);
         let writer = session.writer.as_ref();
         let result = (|| {
-            work.breaker.look(None)?;
+            work.breaker.check_not_canceled()?;
             let (plan, mut parsing, formed) = session.plans.planned(sql, quota)?;
             form = formed;
             parsing.grow(crate::sql::planning(sql))?;
@@ -167,7 +167,7 @@ impl Cursor {
                 let (_, (option, value)) = Self::deadline(&self.limits, self.opened, self.touched);
                 return Err(Error::ReadLimitExceeded { option, value });
             }
-            work.breaker.look(None)?;
+            work.breaker.check_not_canceled()?;
             at.page((rows, self.limits.cursor_page_bytes), (&work, &reports))
         })();
         // The host clock is read before the handoff, so an erasure committed meanwhile is

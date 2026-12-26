@@ -142,8 +142,10 @@ impl<'a> Gateway<'a> {
         let total = before.saturating_add(amount);
         check_read_limit(OpenOption::Work, total, self.breaker.limits.work)?;
         // A cancel is observed on the next row. Progress is reported every 1024.
-        let reported = total / 1024 != before / 1024;
-        self.breaker.look(reported.then_some(self.measurements))
+        if total / 1024 != before / 1024 {
+            self.breaker.report_progress(self.measurements);
+        }
+        self.breaker.check_not_canceled()
     }
 
     /// One more than the work the statement may still do: what a count reads at most, so that
@@ -164,10 +166,11 @@ impl<'a> Gateway<'a> {
         check_read_limit(OpenOption::ResultBytes, bytes, limits.result_bytes)?;
         given.rows.set(rows);
         given.bytes.set(bytes);
-        match rows.is_multiple_of(1024) {
-            true => self.breaker.look(Some(given)),
-            false => Ok(()),
+        if rows.is_multiple_of(1024) {
+            self.breaker.report_progress(given);
+            self.breaker.check_not_canceled()?;
         }
+        Ok(())
     }
 
     /// Keeps the first index a path left unused, with why.

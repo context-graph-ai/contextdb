@@ -168,7 +168,7 @@ impl OpenStore {
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
     ) -> Result<QueryResult> {
         let work = query::Work::unlimited(reader, self.stop(generation));
-        work.breaker.look(None)?;
+        work.breaker.check_not_canceled()?;
         let (result, rows_read) = run(&work);
         let (result, cost) = work.finish(result, quota);
         let [.., compared] = cost.counts();

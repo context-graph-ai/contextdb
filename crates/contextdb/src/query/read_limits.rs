@@ -221,13 +221,14 @@ impl<'a> Work<'a> {
     }
     /// The last look at the stop of a session's statement, whose observer is given its totals.
     pub(crate) fn completed<T>(&self, result: Result<T>) -> Result<T> {
-        let admitted = self.breaker.look(Some(&self.measurements));
+        self.breaker.report_progress(&self.measurements);
+        let admitted = self.breaker.check_not_canceled();
         if let Some(observer) = self.breaker.observer {
             observer.completed(self.breaker.progress(&self.measurements));
         }
         result.and_then(|value| {
             admitted?;
-            self.breaker.look(None)?;
+            self.breaker.check_not_canceled()?;
             Ok(value)
         })
     }
@@ -287,12 +288,14 @@ impl Breaker<'_> {
     fn active(&self) -> Duration {
         self.clock.monotonic().saturating_sub(self.started)
     }
-    /// Refuses a statement that is cancelled, whose store is closing or whose time is up, once
-    /// the observer is given what it has cost when that is `reported`.
-    pub(crate) fn look(&self, reported: Option<&Measurements>) -> Result<()> {
-        if let (Some(cost), Some(observer)) = (reported, self.observer) {
+    /// Gives the observer, when the session has one, what the statement has cost so far.
+    pub(super) fn report_progress(&self, cost: &Measurements) {
+        if let Some(observer) = self.observer {
             observer.progress(self.progress(cost));
         }
+    }
+    /// Refuses a statement that is cancelled, whose store is closing or whose time is up.
+    pub(crate) fn check_not_canceled(&self) -> Result<()> {
         self.unlooked.set(0);
         match self.stop {
             Stop::Cancel(cancels, begun) if cancels.load(Ordering::Relaxed) != begun => {
@@ -318,14 +321,14 @@ impl Breaker<'_> {
         self.unlooked.set(self.unlooked.get() + rows * ROW + bytes);
         match self.unlooked.get() < LOOK {
             true => Ok(()),
-            false => self.look(None),
+            false => self.check_not_canceled(),
         }
     }
     /// Looks once more when something was read since the last look.
     pub(crate) fn last_look(&self) -> Result<()> {
         match self.unlooked.get() {
             0 => Ok(()),
-            _ => self.look(None),
+            _ => self.check_not_canceled(),
         }
     }
 }
