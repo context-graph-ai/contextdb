@@ -976,15 +976,15 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
-    let named = rest.is_some() && search::reads_named_keys(&source.choose(&[], &[])?, mode);
     let how = (mode, k, search.rank.is_some());
-    let decided = search::decide(&source, (table, &scope.key, rest), &planned, how)?;
+    let whole = source.choose(&[], &[])?;
+    let on = (table, &scope.key[..], rest);
+    let decided = search::decide(&source, &whole, on, &planned, how)?;
     let refused = search::refusal(mode, &planned, &decided, table.vector_ref(vector));
     for (partition, decided) in planned.iter().zip(&decided) {
         // A direct read goes past the index.
-        let direct = named || decided.direct;
         let route = match partition.route {
-            Route::Indexed if partition.groups > 1 && !direct => "indexed",
+            Route::Indexed if partition.groups > 1 && !decided.direct => "indexed",
             _ => "exact",
         };
         let ivf = |number: u32| match partition.groups {
@@ -1007,7 +1007,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         if rest.is_none() || refused.is_some() {
             continue;
         }
-        let way = if direct { "direct" } else { "walk" };
+        let way = if decided.direct { "direct" } else { "walk" };
         lines.push(format!("  filter_route: {way}"));
         if decided.path.is_some() {
             let (m, crossing) = (decided.m, decided.crossing);
