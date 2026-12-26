@@ -107,6 +107,34 @@ fn a_cancelled_purge_erases_no_row() {
     support::assert_rows_are(&*db, 1..=ROWS);
 }
 
+/// The saved events are read newest first, and those of one commit are saved in the order of their
+/// keys, so the keys of `noise` run against its names.
+#[test]
+fn a_cancelled_purge_stops_reading_saved_events_and_erases_none() {
+    let folder = support::folder("cancel-purge-events");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE wanted (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE noise (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE EVENT TYPE wanted_in WHEN INSERT ON wanted",
+        "CREATE EVENT TYPE noise_in WHEN INSERT ON noise",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE r1 EVENT wanted_in TO out",
+        "CREATE ROUTE r2 EVENT noise_in TO out",
+        "INSERT INTO wanted VALUES (1, 'kept')",
+    ]);
+    fill(&db, "INSERT INTO noise VALUES (0 - $id, $name)");
+    support::close(db);
+    let (walk, db) = Walk::writer(&folder);
+    cancelled(&walk, &db, &*db, "PURGE FROM wanted WHERE id = 1");
+    walk.assert_stopped_early("a cancel among the saved events");
+    assert_eq!(
+        support::rows(&*db, "SELECT name FROM wanted"),
+        [vec![support::text("kept")]],
+        "a cancelled PURGE erases nothing"
+    );
+}
+
 #[test]
 fn a_cancelled_create_index_leaves_no_index() {
     let folder = support::folder("cancel-create-index");

@@ -324,6 +324,8 @@ fn a_follower_the_handle_may_not_write_refuses_the_statement_by_kind_and_nothing
     assert_eq!(statuses(&db, "tasks"), all("active", 2));
 }
 
+/// Each project has three tasks. A handle that may not see every row is told of no row that
+/// followed; the store's record of statements, which only its owner reads, has them all.
 #[test]
 fn an_update_counts_the_followers_it_read_and_for_a_narrowed_handle_only_its_own_row() {
     let db = support::open(&support::folder("propagation-counted"));
@@ -336,26 +338,50 @@ fn an_update_counts_the_followers_it_read_and_for_a_narrowed_handle_only_its_own
          STATE MACHINE (status: active -> [invalidated])",
     ]);
     let mine = support::context(1);
-    support::run(
-        &db,
-        &format!("INSERT INTO projects VALUES (1, '{mine}', 'active'), (2, '{mine}', 'active')"),
+    for id in 1..=3 {
+        support::run(
+            &db,
+            &format!("INSERT INTO projects VALUES ({id}, '{mine}', 'active')"),
+        );
+    }
+    for id in 0..9 {
+        let task = format!(
+            "INSERT INTO tasks VALUES ({id}, '{mine}', 'active', {})",
+            1 + id / 3
+        );
+        support::run(&db, &task);
+    }
+    let narrowed = support::in_contexts(&db, &[1]);
+    let sees_all = db.scoped_with_constraints(None, None, None);
+    let handles: [(&str, &dyn Run, u64); 3] = [
+        ("the full handle", &db, 4),
+        ("a handle narrowed to a Context", &narrowed, 1),
+        ("a handle no rule narrows", &sees_all, 4),
+    ];
+    let (mut told, mut promised) = (Vec::new(), Vec::new());
+    for (project, (handle, on, its_own)) in (1..).zip(handles) {
+        support::run(&db, "RESET STATEMENT_STATISTICS");
+        let archive = format!("UPDATE projects SET status = 'archived' WHERE id = {project}");
+        let answer = on.run(&archive, &params! {}).unwrap();
+        let record = support::run(&db, "SHOW STATEMENT_STATISTICS");
+        let at = |name: &str| record.columns().iter().position(|c| c == name).unwrap();
+        let update = |line: &&Vec<Value>| format!("{:?}", line[at("statement")]).contains("UPDATE");
+        let line = record
+            .rows()
+            .iter()
+            .find(update)
+            .expect("the UPDATE's line");
+        let whole = line[at("rows_examined")].clone();
+        told.push((handle, answer.rows_examined(), whole));
+        promised.push((handle, its_own, Value::Int64(4)));
+    }
+    assert_eq!(
+        told, promised,
+        "the answer counts the rows its handle may know of, the record the project and its three tasks"
     );
-    let task = |id| format!("({id}, '{mine}', 'active', {})", 1 + id / 4);
-    let tasks: Vec<_> = (1..=6).map(task).collect();
-    support::run(
-        &db,
-        &format!("INSERT INTO tasks VALUES {}", tasks.join(",")),
-    );
-    let archive = |id| format!("UPDATE projects SET status = 'archived' WHERE id = {id}");
-    // Each project has three tasks. How many followed is not told to a handle that may not see
-    // every row.
-    let whole = support::run(&db, &archive(1));
-    assert_eq!(whole.rows_examined(), 4, "the project and its three tasks");
-    let narrowed = support::run(&support::in_contexts(&db, &[1]), &archive(2));
-    assert_eq!(narrowed.rows_examined(), 1, "the project the handle named");
     assert_eq!(
         statuses(&db, "tasks"),
-        all("invalidated", 6),
+        all("invalidated", 9),
         "every task followed"
     );
 }

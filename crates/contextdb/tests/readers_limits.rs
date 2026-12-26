@@ -210,8 +210,8 @@ fn each_read_limit_refuses_by_name() {
         let default = open(defaults.clone()).unwrap();
         assert_eq!(support::memory_shown(&default, "limit"), (16 << 20).into());
         let sql = "SELECT id FROM t WHERE id = 1";
-        let cold = default.execute(sql, &params! {}).unwrap().pages();
-        let warm = default.execute(sql, &params! {}).unwrap().pages();
+        let pages = || support::pages(default.execute(sql, &params! {}).unwrap().pages()).unwrap();
+        let (cold, warm) = (pages(), pages());
         assert!(
             !file || (warm.0 > 0 && warm.1 == 0),
             "a file reader answers a lookup from its cache {cold:?}, {warm:?}"

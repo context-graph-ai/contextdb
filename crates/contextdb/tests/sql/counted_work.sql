@@ -138,9 +138,10 @@ id  (read 16, compared 0)
 12
 16
 
+# An index is made from every row of its table: sixteen.
 CREATE INDEX plain_k ON plain (k);
 ----
-rows affected: 0  (read 0, compared 0)
+rows affected: 0  (read 16, compared 0)
 
 SELECT id FROM plain WHERE k = -1 ORDER BY id;
 ----
