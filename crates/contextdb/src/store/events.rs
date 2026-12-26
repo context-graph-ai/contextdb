@@ -753,12 +753,12 @@ fn pack_body(mut record: Vec<u8>, head: usize, lease: &mut Lease) -> EncodedEven
 pub(super) fn delete_old_events_and_update_log_metadata(
     (vectors, beside): (&mut redb::Table<&[u8], &[u8]>, &mut Slices<'_>),
     numbers: &mut redb::Table<u64, u64>,
-    changes: &mut ChangeSet,
+    changes: &ChangeSet,
     write: &redb::WriteTransaction,
 ) -> Stored<()> {
     let added = changes.new_event_bytes();
-    let erased = std::mem::take(&mut changes.erased_event_bytes);
-    let deleting = changes.deleting_old_events.take();
+    let erased = changes.erased_event_bytes;
+    let deleting = &changes.deleting_old_events;
     if added == 0 && erased == 0 && deleting.is_none() {
         return Ok(());
     }
@@ -776,7 +776,7 @@ pub(super) fn delete_old_events_and_update_log_metadata(
         ..
     }) = deleting
     {
-        let (from, to) = (key(first), key(last));
+        let (from, to) = (key(*first), key(*last));
         let stays = |key: &[u8]| event_id(key).is_some_and(|id| kept.binary_search(&id).is_ok());
         // A deleted row's body kept in slices goes with it, found one at a time so that no
         // read of the log is open while its slices are removed.
@@ -800,7 +800,7 @@ pub(super) fn delete_old_events_and_update_log_metadata(
             after = Excluded(key);
         }
         vectors.retain_in(from.0.as_slice()..=to.0.as_slice(), |key, _| stays(key))?;
-        retained = retained.checked_sub(bytes).ok_or(Damage::EventCounts)?;
+        retained = retained.checked_sub(*bytes).ok_or(Damage::EventCounts)?;
         past_deleted = Some(last.following());
     }
     if oldest_moves && let Some(oldest) = first_saved(vectors)?.or(past_deleted) {

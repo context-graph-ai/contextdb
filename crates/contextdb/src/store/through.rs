@@ -12,9 +12,8 @@ pub(super) const ERASED: u8 = 2;
 
 impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
-        self.refresh_data_size_limit(0);
+        self.refresh_data_size_limit();
         (changes.data, changes.first) = (Some(self.data().clone()), Some(changes.base.clone()));
-        changes.disk_usage = Some(self.disk_usage.clone());
     }
 }
 
@@ -91,17 +90,7 @@ impl ChangeSet {
             ),
         }
     }
-    /// The bytes that writing what is staged may take: its pages are at least half full, and
-    /// a commit rewrites a few more.
-    pub(super) fn room_to_write(&self) -> u64 {
-        2 * self.reserved.bytes() + 8 * super::PAGE_BYTES
-    }
     pub(crate) fn put_part(&mut self, rows: bool) -> Result<()> {
-        let usage = self.disk_usage.as_ref().and_then(|usage| usage.get());
-        if let (Some(data), Some(usage)) = (&self.data, usage) {
-            let backend = self.first().tables.backend.upgrade();
-            usage.limit_data(data, backend, self.room_to_write());
-        }
         let put = (|| -> Stored<WriteTransaction> {
             let write = self.writing()?;
             match rows {
@@ -118,6 +107,7 @@ impl ChangeSet {
         self.derived = 0;
         self.vectors.clear();
         self.numbers.clear();
+        (self.erased_event_bytes, self.deleting_old_events) = (0, None);
         if rows {
             self.rows.clear();
             self.index.clear();
