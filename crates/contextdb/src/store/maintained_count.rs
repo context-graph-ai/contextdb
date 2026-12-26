@@ -11,7 +11,12 @@ use crate::types::{Damage, Result};
 
 impl ChangeSet {
     /// Stages a change to one record of a kept count.
-    pub(crate) fn add_kept(&mut self, count: CountId, key: Key, delta: i64) -> Result<()> {
+    pub(crate) fn add_to_maintained_count(
+        &mut self,
+        count: CountId,
+        key: Key,
+        delta: i64,
+    ) -> Result<()> {
         let bytes = self.counted(&key, 0)?;
         let counts = self.kept.entry(count.0).or_default();
         let before = counts.get(&key).copied();

@@ -485,7 +485,9 @@ pub(super) fn plant(folder: &Path, sound: Sound) {
         Sound::Count => {
             let group = key(&[text("group")]);
             return commit_staged(folder, |changes| {
-                changes.add_kept(CountId(1), group, 7).unwrap()
+                changes
+                    .add_to_maintained_count(CountId(1), group, 7)
+                    .unwrap()
             });
         }
         Sound::Plain | Sound::PlainRow => text(&scattered(2000)),

@@ -90,7 +90,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
     let key = Key::from_values(&[Value::Int64(1)], &[]).unwrap();
     changes.add_count(table.id, i64::MAX).unwrap();
     changes
-        .add_kept(table.rules.counts[0].id, key, i64::MAX)
+        .add_to_maintained_count(table.rules.counts[0].id, key, i64::MAX)
         .unwrap();
     store.commit(changes).unwrap();
     drop(store);

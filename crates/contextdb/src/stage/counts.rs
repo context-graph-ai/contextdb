@@ -61,7 +61,7 @@ impl Rules<'_> {
         };
         let values: Vec<_> = columns.iter().map(|&(at, _)| row[at].clone()).collect();
         let key = self.identity(listed, &values, &ways)?;
-        changes.add_kept(self.table.rules.counts[at].id, key, by)
+        changes.add_to_maintained_count(self.table.rules.counts[at].id, key, by)
     }
 }
 
