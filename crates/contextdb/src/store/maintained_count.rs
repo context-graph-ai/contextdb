@@ -21,7 +21,7 @@ impl ChangeSet {
         let counts = self.maintained_counts.entry(count.0).or_default();
         let before = counts.get(&key).copied();
         *counts.entry(key.clone()).or_default() += delta;
-        self.remember((Undo::Kept(count.0, key, before), bytes))
+        self.remember((Undo::MaintainedCount(count.0, key, before), bytes))
     }
 }
 
