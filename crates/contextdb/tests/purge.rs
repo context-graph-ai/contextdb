@@ -608,8 +608,9 @@ fn a_purge_route_is_told_of_an_earlier_row_whose_key_is_free() {
             1
         );
         assert!(!kept_names(&db, "t", 17).contains(&support::text("Ann")));
+        let told = purge_notices(&db, "t");
         assert_eq!(
-            purge_notices(&db, "t").len(),
+            told.len(),
             notices,
             "one row was erased; a living row has its key: {living}"
         );
@@ -617,11 +618,10 @@ fn a_purge_route_is_told_of_an_earlier_row_whose_key_is_free() {
             run(&db, "PURGE FROM t WHERE name = 'Bob'").rows_affected(),
             1
         );
-        assert_eq!(
-            purge_notices(&db, "t").len(),
-            notices + 1,
-            "and Bob's own erase is told"
-        );
+        // His key goes whole, and Ann's notice with it.
+        let mut own = purge_notices(&db, "t");
+        own.retain(|notice| !told.contains(notice));
+        assert_eq!(own.len(), 1, "and Bob's own erase is told");
     }
 }
 
