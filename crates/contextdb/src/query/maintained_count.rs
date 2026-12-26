@@ -6,7 +6,7 @@ use super::row_visibility::Reader;
 use crate::schema::{Table, count_index, render};
 use crate::sql::Expr;
 use crate::store::{Key, Read};
-use crate::types::{Result, SortDirection, Value};
+use crate::types::{KeptCounts, Result, SortDirection, Value};
 use crate::user_texts::{PlanLine, WhyUnused};
 
 /// The number of rows of `table` that pass `filter`, when it is known with no row read: the
@@ -107,26 +107,24 @@ pub(super) fn used(table: &Table, columns: &[(usize, SortDirection)]) -> String 
 pub(super) fn say_undeclared(
     table: &Table,
     ctx: &EvalContext,
-    wanted: impl Iterator<Item = usize> + Clone,
+    wanted: impl Iterator<Item = usize>,
 ) {
     if ctx.said.is_none() {
         return;
     }
     let name = |at: usize| (table.meta.columns[at].name.clone(), SortDirection::Asc);
-    let list: Vec<_> = wanted.clone().map(name).collect();
+    let list: Vec<_> = wanted.map(name).collect();
     if count_index(&table.name, &table.meta, &list).is_err() {
         return;
     }
-    let kept = table.rules.counts.iter().map(|count| {
-        let columns = names(
-            table,
-            table.count_columns(count).iter().map(|column| column.0),
-        );
-        format!("({columns}), ")
-    });
+    let mut lists = match &table.meta.kept_counts {
+        Some(KeptCounts::Lists(lists)) => lists.clone(),
+        _ => Vec::new(),
+    };
+    lists.push(list);
     let line = PlanLine::CountNotDeclared {
         table: render::name(&table.name),
-        lists: format!("{}({})", kept.collect::<String>(), names(table, wanted)),
+        lists: render::counted(&lists),
     };
     ctx.say(|| line.to_string());
 }

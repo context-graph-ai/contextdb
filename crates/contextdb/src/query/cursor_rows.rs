@@ -159,6 +159,7 @@ impl CursorRows {
             read: &self.view,
             quota: &self.quota,
             ctx,
+            outer: &[],
             named: None,
             bound: None,
         };

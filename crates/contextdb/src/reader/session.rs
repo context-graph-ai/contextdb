@@ -239,6 +239,15 @@ impl ReadSession {
     /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
     /// `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
+        self.answer(sql, params, false)
+    }
+    /// The answer of the statement `sql`, or its explanation.
+    fn answer(
+        &self,
+        sql: &str,
+        params: &HashMap<String, Value>,
+        explain: bool,
+    ) -> Result<QueryResult> {
         let work = query::Work::new(
             &self.reader,
             &self.limits,
@@ -257,8 +266,12 @@ impl ReadSession {
         let (mut seen, mut form) = (None, None);
         let result = (|| {
             work.breaker.check_not_canceled()?;
-            let (plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
-            form = formed;
+            let (mut plan, mut parsing, formed) = self.plans.planned(sql, &self.quota)?;
+            if explain {
+                plan = Plan::Explain(Box::new(plan));
+            } else {
+                form = formed;
+            }
             let parse_bytes = parsing.bytes();
             parsing.grow(crate::sql::planning(sql))?;
             self.admit(&plan, None)?;
@@ -361,7 +374,7 @@ impl ReadSession {
     /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
     /// `StoreCorrupted` when the current view cannot be read.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
-        let result = self.execute(&format!("EXPLAIN {sql}"), &HashMap::new())?;
+        let result = self.answer(sql, &HashMap::new(), true)?;
         let bytes = result
             .rows()
             .iter()
@@ -483,7 +496,10 @@ impl ReadSession {
         if let Some(core) = &self.pinned {
             return Ok(core.clone());
         }
-        let view = self.store.view_on(self.quota.standing(), false)?;
+        self.state_of(self.store.view_on(self.quota.standing(), false)?)
+    }
+    /// The state of the commit that `view` reads, whose limit on the statistics holds from now.
+    pub(super) fn state_of(&self, view: View) -> Result<KeptCommittedState> {
         // Through a writer the record is the writer's, which sets the limit itself.
         if self.writer.is_none() {
             let limit = view.effective(StatementStatisticsLimit)?;
