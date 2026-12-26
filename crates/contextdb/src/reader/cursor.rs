@@ -96,7 +96,6 @@ impl Cursor {
             query::CursorRows::open(
                 (plan, parsing),
                 params,
-                sql.len(),
                 (view, catalog, quota.clone(), now),
                 (&work, &reports),
             )
