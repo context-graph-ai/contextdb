@@ -86,7 +86,7 @@ impl CallbackJob for ScheduleCallback {
         let open = step.store;
         let name = &self.name;
         let guard = open.acquire_commit_lock_for_job()?;
-        let (_, catalog) = open.newest()?;
+        let catalog = open.last_committed_state()?.catalog;
         let Some((decl, due)) = schedule(&catalog, name) else {
             return Ok(JobState::Done);
         };
@@ -197,7 +197,7 @@ impl CallbackJob for ScheduleCallback {
             ScheduleAnswer::Failed(e) => (ReportedFailure::by_refusal(e)?, guard),
             ScheduleAnswer::Panicked(text) => (ReportedFailure::by_panic(text), guard),
             ScheduleAnswer::Wrote(draft) => {
-                let later = open.newest()?.0.commit() != draft.changes.commit();
+                let later = open.last_committed_state()?.view.commit() != draft.changes.commit();
                 match guard.save_schedule(name, *draft) {
                     Ok(()) => {
                         calls.make_void(name);

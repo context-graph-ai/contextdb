@@ -29,7 +29,7 @@ impl OpenStore {
         self.passes(changes, catalog, quota, &mut staged.passes)?;
         let mut vectors = staged.passes.take().expect("the passes just run");
         if staged.kind == Staging::Schema {
-            let stored = Arc::clone(&ordered(&self.newest).catalog);
+            let stored = Arc::clone(&ordered(&self.last_committed_state).catalog);
             vectors.include_new_columns(changes, &stored, catalog)?;
         }
         Ok(vectors)

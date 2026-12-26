@@ -23,7 +23,7 @@ pub use crate::commit::{
     CommitEvent, CommitSource, CorePlugin, DatabaseOpenOptions, DatabasePlugin, InSave,
     PluginHealth, QueryOutcome, SubscriptionMetrics, WorkDone,
 };
-use crate::commit::{CommitKind, Erasure, OpenStore, Sent};
+use crate::commit::{CommitKind, CommittedState, Erasure, OpenStore, Sent};
 pub use crate::events::{
     EventBusStatus, EventTypeStatus, RouteStatus, ScheduleStatus, SinkMetrics, SinkStatus,
 };
@@ -513,7 +513,7 @@ impl Database {
     /// when verification cannot reserve its working memory, plus the control refusals above.
     pub fn verify(&self) -> Result<crate::Owned<crate::VerifyReport>> {
         let open = self.control("verify")?;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         maintenance::verify(&view, &catalog, &open.quota)
     }
 
@@ -536,7 +536,7 @@ impl Database {
 
     pub fn page_slack_ratio(&self) -> Option<f64> {
         let open = self.opened().ok()?;
-        open.newest().ok()?.0.page_slack().ok()
+        open.last_committed_state().ok()?.view.page_slack().ok()
     }
 
     /// Running work totals for this open.
@@ -594,7 +594,7 @@ impl<A> Database<A> {
 
     /// The id kept by this store across reopen, move and restore.
     pub fn store_id(&self) -> Result<StoreId> {
-        self.opened()?.newest()?.0.store_id()
+        self.opened()?.last_committed_state()?.view.store_id()
     }
 
     fn subscription<T>(
@@ -716,13 +716,15 @@ impl<A> Database<A> {
     /// Metadata reads use the reader quota and bounds, as statement reads do.
     pub fn table_meta(&self, name: &str) -> Result<crate::Owned<TableMeta>> {
         let open = self.opened()?;
-        ordered(&open.newest).catalog.meta_answer(name, &open.quota)
+        ordered(&open.last_committed_state)
+            .catalog
+            .meta_answer(name, &open.quota)
     }
 
     /// The older versions of one row, as [`crate::ReadSession::row_versions`] lists them.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         let (open, reader) = (self.opened()?, &self.inner.reader);
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let work = query::Work::unlimited(reader, open.stop(open.generation()));
         let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &open.quota, (table, key, n));
@@ -738,7 +740,7 @@ impl<A> Database<A> {
     pub fn declared_events(&self) -> Result<crate::Owned<crate::types::DeclaredEvents>> {
         use sql::ast::NamedDeclaration::*;
         let open = self.control("declared_events")?;
-        let newest = ordered(&open.newest);
+        let newest = ordered(&open.last_committed_state);
         let held = newest.catalog.answering(&open.quota, 1)?;
         let mut answer = crate::types::DeclaredEvents::default();
         for (event, _) in newest.catalog.named_values() {
@@ -1005,7 +1007,9 @@ impl<A> Database<A> {
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn table_names(&self) -> Result<crate::Owned<Vec<String>>> {
         let open = self.opened()?;
-        ordered(&open.newest).catalog.table_names(&open.quota, None)
+        ordered(&open.last_committed_state)
+            .catalog
+            .table_names(&open.quota, None)
     }
 
     /// A table's declaration as SQL text, as of the newest commit: the `CREATE TABLE` statement
@@ -1021,7 +1025,7 @@ impl<A> Database<A> {
     /// `ControlInCallback` is also returned during trigger callback dispatch.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         let open = self.opened()?;
-        ordered(&open.newest).declaration(table, &open.quota)
+        ordered(&open.last_committed_state).declaration(table, &open.quota)
     }
 
     /// The number of the newest commit on disk: 0 for a store nothing was ever committed to,
@@ -1038,7 +1042,7 @@ impl<A> Database<A> {
     /// A refused write whose triggers fired advances it by the commit that stores
     /// their rolled-back entries, past numbers other writes may hold.
     pub fn committed_watermark(&self) -> Result<TxId> {
-        Ok(ordered(&self.opened()?.newest).commit)
+        Ok(ordered(&self.opened()?.last_committed_state).commit)
     }
 
     /// What a statement would do as of the newest commit, without running it, as text of one
@@ -1056,7 +1060,7 @@ impl<A> Database<A> {
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
         let ((plan, parsing, _), open) = self.planned(sql)?;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let now = system::now_millis(&*open.clock);
         let work = query::Work::unlimited(&self.inner.reader, open.stop(open.generation()));
         let gateway = work.gateway(&catalog);
@@ -1264,7 +1268,7 @@ impl Database {
     /// Declared events and confirmed delivery counters.
     pub fn event_bus_status(&self) -> Result<crate::Owned<EventBusStatus>> {
         let open = self.control("event_bus_status")?;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let mode = crate::events::StatusMode::Live {
             opened_without_code: open.triggers.without_code,
         };
@@ -1273,7 +1277,7 @@ impl Database {
     /// Confirmed outcomes and committed pending depth.
     pub fn sink_metrics(&self, sink: &str) -> Result<SinkMetrics> {
         let open = self.control("sink_metrics")?;
-        let (view, _) = open.newest()?;
+        let view = open.last_committed_state()?.view;
         open.deliveries.metrics(&open.quota, &view, sink)
     }
 }

@@ -262,7 +262,7 @@ impl OpenStore {
                 }
             }
         }
-        if staged.changes.is_empty() && !(purge && self.newest()?.0.any_owed()?) {
+        if staged.changes.is_empty() && !(purge && self.last_committed_state()?.view.any_owed()?) {
             return Ok(None);
         }
         self.check(staged, overtaken.as_ref())?;
@@ -335,7 +335,7 @@ impl OpenStore {
     pub(super) fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog) = (&staged.changes, &staged.catalog);
         if !staged.declared.is_empty() {
-            let stored = Arc::clone(&ordered(&self.newest).catalog);
+            let stored = Arc::clone(&ordered(&self.last_committed_state).catalog);
             self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
         if !staged.definitions_approved {

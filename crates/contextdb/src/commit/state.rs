@@ -3,16 +3,24 @@
 use super::*;
 use crate::types::Damage;
 
-/// A matching committed view and catalog. Writers publish it under their commit lock;
-/// file readers acquire their view independently and reuse catalogs by schema commit.
+/// What a statement or a transaction begins from: a view of the last commit, and the tables
+/// declared as of it.
+pub(crate) struct CommittedState {
+    pub(crate) view: View,
+    pub(crate) catalog: Arc<Catalog>,
+}
+
+/// The last committed state as it is kept, with its view once one was read. A writer replaces
+/// it under the commit lock; a read session reads its own view and keeps the catalog while no
+/// declaration was committed.
 #[derive(Clone)]
-pub(crate) struct Core {
+pub(crate) struct KeptCommittedState {
     pub(crate) commit: TxId,
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) view: Option<View>,
 }
 
-impl Core {
+impl KeptCommittedState {
     pub(crate) fn load(
         view: View,
         kept: &mut Option<(TxId, Arc<Catalog>)>,
@@ -35,14 +43,14 @@ impl Core {
         &mut self,
         store: &impl crate::store::Viewing,
         quota: &Quota,
-    ) -> Result<(View, Arc<Catalog>)> {
+    ) -> Result<CommittedState> {
         if self.view.is_none() {
             self.view = Some(store.view_on(quota.standing(), false)?);
         }
-        Ok((
-            self.view.as_ref().expect("loaded view").clone(),
-            self.catalog.clone(),
-        ))
+        Ok(CommittedState {
+            view: self.view.as_ref().expect("loaded view").clone(),
+            catalog: self.catalog.clone(),
+        })
     }
 
     pub(crate) fn declaration(
@@ -56,9 +64,9 @@ impl Core {
 
 impl OpenStore {
     /// A view of the newest commit and the tables declared as of it.
-    pub(crate) fn newest(&self) -> Result<(View, Arc<Catalog>)> {
+    pub(crate) fn last_committed_state(&self) -> Result<CommittedState> {
         self.store.valid()?;
-        ordered(&self.newest).newest(&self.store, &self.quota)
+        ordered(&self.last_committed_state).newest(&self.store, &self.quota)
     }
 
     /// Makes a commit the newest, returning the previous catalog. A commit with a catalog of
@@ -72,14 +80,14 @@ impl OpenStore {
         let mut last = ordered(&self.numbered);
         *last = (*last).max(commit.0);
         drop(last);
-        let declared = !Arc::ptr_eq(&ordered(&self.newest).catalog, &catalog);
+        let declared = !Arc::ptr_eq(&ordered(&self.last_committed_state).catalog, &catalog);
         ordered(&self.live).merge(totals, declared.then_some(&*catalog));
-        let next = Core {
+        let next = KeptCommittedState {
             commit,
             catalog,
             view: None,
         };
-        std::mem::replace(&mut *ordered(&self.newest), next).catalog
+        std::mem::replace(&mut *ordered(&self.last_committed_state), next).catalog
     }
 
     pub(super) fn execution_number(&self, view: &View) -> Result<TxId> {
@@ -92,7 +100,7 @@ impl OpenStore {
     }
 
     pub(crate) fn settings(&self) -> Result<(View, Ceiling)> {
-        let view = self.newest()?.0;
+        let view = self.last_committed_state()?.view;
         Ok((view, *locked(&self.disk)))
     }
 }

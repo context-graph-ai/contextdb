@@ -1,7 +1,7 @@
 //! Plan and build each partition independently, computing without the commit lock.
 use super::jobs::*;
 use crate::{
-    commit::{self, CommitKind::Bookkeeping, OpenStore},
+    commit::{self, CommitKind::Bookkeeping, CommittedState, OpenStore},
     store::Read,
     system::{self, locked, ordered},
     types::{Error, Result},
@@ -27,7 +27,7 @@ pub(crate) struct IndexBuild {
 impl EngineJob for DueIndexes {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         if let Some((_, column)) = catalog.vector(self.column) {
             let vectors = ordered(&open.live).live(self.column);
             let mut held = step.memory.split(0);
@@ -51,7 +51,7 @@ impl EngineJob for DueIndexes {
 impl EngineJob for WaitingVectors {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, column)) = catalog.vector(self.column) else {
             return Ok(JobState::Done);
         };
@@ -95,7 +95,7 @@ impl EngineJob for IndexBuild {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let work = &self.work;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let view = view.until(&open.signal);
         let vectors = ordered(&open.live).live(work.vector);
         let base = view.commit();
@@ -159,7 +159,7 @@ fn record_disk_wait(
     held: &mut crate::memory::Lease,
     e: &Error,
 ) -> Result<()> {
-    let (view, catalog) = open.newest()?;
+    let CommittedState { view, catalog } = open.last_committed_state()?;
     if view.commit() == base
         && let Some(at) = vector::stamp(
             &view,

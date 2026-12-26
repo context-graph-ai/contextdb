@@ -6,7 +6,7 @@ use super::{
 use crate::{
     commit::{
         CommitKind::{Bookkeeping, Reaction},
-        OpenStore,
+        CommittedState, OpenStore,
     },
     events::{self, CallOut, SinkAnswer, SinkResponse},
     memory::Lease,
@@ -189,7 +189,7 @@ impl ProgramSink {
         let open = step.store;
         let name = &self.name;
         let calls = &open.sink_calls;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, decl)) = catalog.sink(name) else {
             return Ok(JobState::Done);
         };

@@ -1,6 +1,7 @@
 //! Give free space back to disk, one step without waiting for readers.
 use super::jobs::*;
 use crate::{
+    commit::CommittedState,
     settings::{CompactionInterval, CompactionStart, CompactionStop, Setting},
     store::Read,
     system::{locked, ordered},
@@ -44,7 +45,7 @@ impl EngineJob for Compaction {
         if matches!(next, JobState::Done)
             && !asked
             && let Some(at) = *locked(&state.last_sweep)
-            && let Ok((view, _)) = open.newest()
+            && let Ok(CommittedState { view, .. }) = open.last_committed_state()
             && let Ok(interval) = view.setting(CompactionInterval as usize)
         {
             let delay = interval.number().unwrap_or(CompactionInterval.default());
@@ -61,7 +62,7 @@ impl EngineJob for Compaction {
 /// Takes one step of the pass. `Done` says that the pass rests until its interval is over.
 fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let (open, state) = (step.store, step.state);
-    let (view, _) = open.newest()?;
+    let view = open.last_committed_state()?.view;
     let settings = view.settings()?;
     let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
@@ -135,7 +136,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     });
     // The newest view is read again, so it holds no page the step let go.
     let commit = {
-        let mut newest = ordered(&open.newest);
+        let mut newest = ordered(&open.last_committed_state);
         newest.view = None;
         newest.commit
     };

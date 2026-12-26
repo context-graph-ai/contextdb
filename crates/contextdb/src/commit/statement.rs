@@ -266,8 +266,8 @@ impl OpenStore {
         let (catalog, view) = match staged {
             Some(stage) => (&stage.catalog, None),
             None => {
-                newest = self.newest()?;
-                (&newest.1, Some(&newest.0))
+                newest = self.last_committed_state()?;
+                (&newest.catalog, Some(&newest.view))
             }
         };
         query::check_write_grant_table(plan, catalog, work.reader)?;

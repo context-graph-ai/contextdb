@@ -15,7 +15,10 @@ impl OpenStore {
     /// - Every row it changed or guarded must be as it was when the transaction began. If a
     ///   commit since changed one, the commit is refused as a conflict.
     pub(crate) fn rebase(&self, staged: &mut Staged) -> Result<Option<View>> {
-        let (view, tables) = self.newest()?;
+        let CommittedState {
+            view,
+            catalog: tables,
+        } = self.last_committed_state()?;
         staged.check_row_schema(&view)?;
         let (changes, catalog, declared, quota) = (
             &mut staged.changes,
@@ -46,7 +49,10 @@ impl OpenStore {
     /// refusal comes before any old event is deleted for room. When no declaration has been
     /// committed since the transaction began, its own catalog is that catalog already.
     pub(super) fn schema_still_valid(&self, staged: &Staged) -> Result<()> {
-        let (view, newest) = self.newest()?;
+        let CommittedState {
+            view,
+            catalog: newest,
+        } = self.last_committed_state()?;
         staged.check_row_schema(&view)?;
         if staged.declared.is_empty() {
             return Ok(());

@@ -147,7 +147,7 @@ impl super::jobs::Jobs {
         let now = open.store.recovery_state()?;
         counts.reclaimed_bytes = Some(before.saturating_sub(now.used_bytes));
         counts.recovery_pages_remaining = Some(now.finding.unwrap_or(0));
-        let (view, catalog) = open.newest()?;
+        let crate::commit::CommittedState { view, catalog } = open.last_committed_state()?;
         for count in [
             &mut counts.expired_rows,
             &mut counts.removed_records,

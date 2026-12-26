@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-pub(crate) use crate::commit::Core;
-use crate::commit::OpenStore;
+pub(crate) use crate::commit::KeptCommittedState;
+use crate::commit::{CommittedState, OpenStore};
 use crate::query::{Statements, admin};
 use crate::sql::plan::KeptPlans;
 use crate::system::locked;
@@ -181,7 +181,7 @@ pub struct ReadSession {
     observer: Option<Arc<dyn ReadProgressObserver>>,
     stop: Arc<AtomicU64>,
     /// The one moment every read answers from, once `into_one_moment` has taken it.
-    pinned: Option<Core>,
+    pinned: Option<KeptCommittedState>,
 }
 /// The sinks of the writer a session was opened through, while that writer is open. `SHOW SINKS`
 /// asks it whether each sink has code connected: false when the writer has none for a sink, and
@@ -326,9 +326,9 @@ impl ReadSession {
     ///
     /// SQL parse/plan, name, visibility and vector refusals as for `Database::execute`;
     /// `ReadOnlySession` for a statement that is not read-only (execute only);
-    /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`;
-    /// `MemoryLimitExceeded`; `StatementTimeout` past the active time; `QueryCanceled` on cancellation;
-    /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
+    /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`; `MemoryLimitExceeded`;
+    /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
+    /// `StoreCorrupted` when the current view cannot be read.
     pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
         let work = query::Work::new(
             &self.reader,
@@ -355,7 +355,7 @@ impl ReadSession {
             parsing.grow(crate::sql::planning(sql))?;
             self.admit(&plan, None)?;
             let mut core = self.newest()?;
-            let (view, catalog) = core.newest(&*self.store, &self.quota)?;
+            let CommittedState { view, catalog } = core.newest(&*self.store, &self.quota)?;
             let view = &*seen.insert(view);
             self.admit(&plan, Some(&catalog))?;
             let now = system::now_millis(&*self.clock);
@@ -374,7 +374,8 @@ impl ReadSession {
         self.statements.ran(form.as_deref(), cost, 0);
         handoff((&self.store, self.writer.as_ref()), seen.as_ref(), result)
     }
-    /// Copies the newest committed view through the purge-fenced exporter, giving it a new store id.
+    /// Copies the newest committed view through the purge-fenced exporter, giving it a new store
+    /// id.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         admin(&self.reader, Some("export_snapshot"))?;
         crate::maintenance::export(
@@ -390,7 +391,7 @@ impl ReadSession {
     }
     /// The store id at this session's current view, including a pinned view.
     pub fn store_id(&self) -> Result<crate::StoreId> {
-        let (view, _) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let view = self.newest()?.newest(&*self.store, &self.quota)?.view;
         handoff(
             (&self.store, self.writer.as_ref()),
             Some(&view),
@@ -415,7 +416,7 @@ impl ReadSession {
     pub fn event_bus_status(&self) -> Result<crate::Owned<crate::events::EventBusStatus>> {
         admin(&self.reader, Some("event_bus_status"))?;
         self.check_store_wide()?;
-        let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let CommittedState { view, catalog } = self.newest()?.newest(&*self.store, &self.quota)?;
         // The writer's registry is held for this one call, which runs no host code.
         let live = WriterSinks::new(self.live.as_ref()).0;
         let (deliveries, mode) = live.unwrap_or_else(|| (Default::default(), StatusMode::Offline));
@@ -441,9 +442,9 @@ impl ReadSession {
     ///
     /// SQL parse/plan, name, visibility and vector refusals as for `Database::execute`;
     /// `ReadOnlySession` for a statement that is not read-only (execute only);
-    /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`;
-    /// `MemoryLimitExceeded`; `StatementTimeout` past the active time; `QueryCanceled` on cancellation;
-    /// `StoreIo` or `StoreCorrupted` when the current view cannot be read.
+    /// `ReadLimitExceeded` for `work`, `result_rows` or `result_bytes`; `MemoryLimitExceeded`;
+    /// `StatementTimeout` past the active time; `QueryCanceled` on cancellation; `StoreIo` or
+    /// `StoreCorrupted` when the current view cannot be read.
     pub fn explain(&self, sql: &str) -> Result<crate::Owned<String>> {
         let result = self.execute(&format!("EXPLAIN {sql}"), &HashMap::new())?;
         let bytes = result
@@ -498,7 +499,7 @@ impl ReadSession {
     /// with its row rule's refusal.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
-        let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
+        let CommittedState { view, catalog } = self.newest()?.newest(&*self.store, &self.quota)?;
         let work = query::Work::unlimited(&self.reader, query::Stop::from_now(&self.stop));
         let gateway = work.gateway(&catalog);
         let versions = row_versions(&view, gateway, &self.quota, (table, key, n));
@@ -557,7 +558,7 @@ impl ReadSession {
             None => Ok(()),
         }
     }
-    fn newest(&self) -> Result<Core> {
+    fn newest(&self) -> Result<KeptCommittedState> {
         self.writer.as_ref().map_or(Ok(()), Health::valid)?;
         if let Some(core) = &self.pinned {
             return Ok(core.clone());
@@ -566,6 +567,6 @@ impl ReadSession {
         if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
             self.statements.set_limit(limit);
         }
-        Core::load(view, &mut locked(&self.catalog), &self.quota)
+        KeptCommittedState::load(view, &mut locked(&self.catalog), &self.quota)
     }
 }

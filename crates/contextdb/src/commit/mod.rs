@@ -28,7 +28,7 @@ use settings::memory_ceiling;
 pub(crate) use staged::{
     CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
 };
-pub(crate) use state::Core;
+pub(crate) use state::{CommittedState, KeptCommittedState};
 pub(crate) use transaction::CommitKind;
 pub use triggers::InSave;
 pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
@@ -292,7 +292,7 @@ pub(crate) struct OpenStore {
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
     /// and to read it again after a read that failed, never while a commit goes to the disk.
-    pub(crate) newest: Ordered<Core, 3>,
+    pub(crate) last_committed_state: Ordered<KeptCommittedState, 3>,
     /// The highest number a transaction was given or a commit carries.
     numbered: Ordered<u64, 4>,
     /// The free pages to make before the next write, `ROOM_PAGES` included, after a write ran
@@ -509,7 +509,7 @@ impl OpenStore {
         }
         let live = vector::Totals::load(&view, &catalog)?;
         let past_damage = store.past_damage().then_some(view.commit());
-        let newest = Core {
+        let last_committed = KeptCommittedState {
             commit: view.commit(),
             catalog,
             view: Some(view),
@@ -561,7 +561,7 @@ impl OpenStore {
             work: Ordered::new(WorkDone::default()),
             signal,
             held: options.held,
-            numbered: Ordered::new(newest.commit.0),
+            numbered: Ordered::new(last_committed.commit.0),
             extra_room_target: Default::default(),
             cancelled: Default::default(),
             trigger_cancels: Default::default(),
@@ -573,7 +573,7 @@ impl OpenStore {
             clock: options.clock.unwrap_or_else(system::machine_clock),
             commit_lock: lock::Lock::default(),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
-            newest: Ordered::new(newest),
+            last_committed_state: Ordered::new(last_committed),
             store,
         });
         // On failure, discard the temporary files before giving up writer ownership.

@@ -6,7 +6,7 @@ impl EngineJob for SqlSink {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
         let name = &self.name;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let Some((_, decl)) = catalog.sink(name) else {
             return Ok(JobState::Done);
         };

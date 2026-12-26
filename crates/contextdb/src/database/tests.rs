@@ -318,7 +318,7 @@ fn expiry_uses_current_declarations_and_keeps_every_derived_answer_atomic() {
     let fault = report::Fault::new("dependent-validation-sentinel");
     let db = open(fault.options(Default::default()).storage);
     let opened = db.opened().unwrap();
-    let (view, catalog) = opened.newest().unwrap();
+    let crate::commit::CommittedState { view, catalog } = opened.last_committed_state().unwrap();
     let child = catalog.table("b_child").unwrap();
     let reference = &child.rules.references[0];
     let key = Key::from_values(&[Value::Int64(10000)], &[]).unwrap();

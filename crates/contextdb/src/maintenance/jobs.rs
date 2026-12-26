@@ -5,7 +5,7 @@ use super::{
     user_code::ReportedFailure, vector_builds::*,
 };
 use crate::{
-    commit::{self, CommitKind, OpenStore, ScheduleAnswer},
+    commit::{self, CommitKind, CommittedState, OpenStore, ScheduleAnswer},
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
     schema::Catalog,
@@ -525,7 +525,8 @@ impl Jobs {
         let routed =
             (work & commit::ROUTED != 0).then(|| std::mem::take(&mut *locked(&open.routed)));
         let due = std::mem::take(&mut *locked(&self.state.due));
-        let catalog = (work == u32::MAX).then(|| ordered(&open.newest).catalog.clone());
+        let catalog =
+            (work == u32::MAX).then(|| ordered(&open.last_committed_state).catalog.clone());
         let mut list = ordered(&self.list);
         if let Some(catalog) = catalog {
             let count = list.len();
@@ -1145,7 +1146,7 @@ impl MaintenanceJob {
 
 impl Jobs {
     pub(crate) fn report(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<MaintenanceJob>> {
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let mut rows = vec![];
         for s in ordered(&self.list).iter() {
             held.room(&mut rows, usize::MAX)?;
@@ -1164,7 +1165,7 @@ impl Jobs {
     }
     pub(super) fn rows(&self, open: &OpenStore, held: &mut Lease) -> Result<Vec<JobRow>> {
         let rows = self.report(open, held)?;
-        let catalog = ordered(&open.newest).catalog.clone();
+        let catalog = ordered(&open.last_committed_state).catalog.clone();
         let can_run = |job: &JobName| match job {
             JobName::Sink { sink } => {
                 let (_, sink) = catalog.sink(sink)?;

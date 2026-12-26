@@ -275,12 +275,12 @@ impl OpenStore {
         bytes: u64,
         scan: &mut Retention,
     ) -> Result<u64> {
-        let retained = self.newest()?.0.saved_event_bytes()?;
+        let retained = self.last_committed_state()?.view.saved_event_bytes()?;
         let keep = Ceiling::Bytes(retained.saturating_sub(bytes));
         if !self.delete_oldest_batch_for_room(guard, keep, scan)? {
             return Ok(0);
         }
-        Ok(retained - self.newest()?.0.saved_event_bytes()?)
+        Ok(retained - self.last_committed_state()?.view.saved_event_bytes()?)
     }
 
     /// Deletes one batch of the oldest saved events to make room for a write at the disk limit,
@@ -313,7 +313,7 @@ impl OpenStore {
         while left > 0 {
             // The lock of a writer, which waits behind at most one job.
             let guard = self.acquire_commit_lock()?;
-            let keep = retention_size_ceiling(&self.newest()?.0)?;
+            let keep = retention_size_ceiling(&self.last_committed_state()?.view)?;
             // A failed batch leaves the cache empty, so the job starts at the oldest event.
             let mut scan = std::mem::take(&mut *locked(&self.retention));
             // Each batch needs a sync.
@@ -333,7 +333,7 @@ impl OpenStore {
     /// each read at most `DELETE_BATCH_KEYS` events, kept ones included.
     pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
         let guard = self.acquire_commit_lock_for_job()?;
-        let (view, _) = self.newest()?;
+        let view = self.last_committed_state()?.view;
         let keep = retention_size_ceiling(&view)?;
         let saved_before = view
             .effective(EventRetentionAge)?
@@ -398,7 +398,7 @@ impl Guard<'_> {
         scan: &mut Retention,
     ) -> Result<u64> {
         let open = self.open;
-        let (view, catalog) = open.newest()?;
+        let CommittedState { view, catalog } = open.last_committed_state()?;
         let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
         loop {
             let mut changes = ChangeSet::new(view.clone(), &open.quota)?;

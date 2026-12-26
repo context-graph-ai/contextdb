@@ -28,7 +28,7 @@ impl<A> Database<A> {
         F: Fn(Database<A>, SinkEvent, crate::events::SinkResponse) + Send + Sync + 'static,
     {
         let open = self.opened()?;
-        let newest = || Ok(open.newest()?.1);
+        let newest = || Ok(open.last_committed_state()?.catalog);
         let given = (
             &newest as &dyn Fn() -> Result<Arc<_>>,
             &open.quota,
@@ -130,8 +130,8 @@ pub(super) fn asked_sink(
     sink: &str,
 ) -> Result<Option<Weak<Owned<Named>>>> {
     Ok(open
-        .newest()?
-        .1
+        .last_committed_state()?
+        .catalog
         .sink(sink)
         .map(|(entry, _)| Arc::downgrade(entry)))
 }

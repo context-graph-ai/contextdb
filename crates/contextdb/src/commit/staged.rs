@@ -193,7 +193,7 @@ impl<'a> Guard<'a> {
 impl OpenStore {
     /// An empty transaction over the newest commit.
     pub(crate) fn begin(&self) -> Result<Staged> {
-        let (view, catalog) = self.newest()?;
+        let CommittedState { view, catalog } = self.last_committed_state()?;
         let quota = self.quota.for_statement();
         Ok(Staged {
             kind: Staging::Empty,
