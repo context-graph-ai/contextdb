@@ -6,10 +6,10 @@
 //! the slices of one value are under consecutive places, and its row says how many bytes there
 //! are and which place is the first. The vector part's blocks have a table to themselves.
 //! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), sinks' places in the
-//! log (`SINK_POS`, 14), schedules, and dropped ranges, each under its own first byte. Kept counts
-//! and versions have one table each. `NUMBERS` holds the store id and scalar counters: newest
-//! commit, schema commit, next free place, settings, per-table row counts, vector counters, and
-//! saved-event accounting (oldest event and total event bytes).
+//! log (`SINK_POS`, 14), schedules, and dropped ranges, each under its own first byte. Maintained
+//! counts and versions have one table each. `NUMBERS` holds the store id and scalar counters:
+//! newest commit, schema commit, next free place, settings, per-table row counts, vector counters,
+//! and saved-event accounting (oldest event and total event bytes).
 
 use crate::settings::{Declared, RESET, Setting, UNLIMITED};
 use std::cell::Cell;
@@ -45,7 +45,7 @@ pub(super) const INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("in
 pub(super) const BESIDE: TableDefinition<u64, &[u8]> = TableDefinition::new("beside");
 /// Versions: a row's stored key and the commit that replaced it (eight bytes), to the old row.
 pub(super) const VERSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("versions");
-/// Kept counts: count number and the group's key, to the count in eight bytes.
+/// Maintained counts: count number and the group's key, to the count in eight bytes.
 pub(super) const COUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("counts");
 /// Schema records by name, as `schema` wrote them.
 pub(super) const SCHEMA: TableDefinition<&str, &[u8]> = TableDefinition::new("schema");
@@ -365,7 +365,7 @@ impl CommittedTables {
         })
     }
 
-    /// The records of a kept count inside a span. One that is not eight bytes is damage.
+    /// The records of a maintained count inside a span. One that is not eight bytes is damage.
     pub(super) fn maintained_count_groups(
         &self,
         count: u32,
