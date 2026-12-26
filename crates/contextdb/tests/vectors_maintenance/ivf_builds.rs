@@ -805,6 +805,60 @@ fn due(db: &Database, dimension: usize, rows: i64) {
     assert_eq!(waiting(db), rows, "the limit is 5,000");
 }
 
+/// Code of the host that, once armed, stops the background work after each of its commits, where
+/// other writers can proceed, until the test lets it go on.
+struct StoppedCommits {
+    armed: AtomicBool,
+    told: mpsc::Sender<()>,
+    go: Mutex<mpsc::Receiver<()>>,
+    /// The commits of this thread go on.
+    test: std::thread::ThreadId,
+}
+
+impl contextdb::DatabasePlugin for StoppedCommits {
+    fn after_commit(&self, _: &contextdb::ChangeSet, _: contextdb::CommitSource) {
+        let jobs = std::thread::current().id();
+        if self.armed.load(Ordering::SeqCst) && self.test != jobs {
+            self.told.send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+        }
+    }
+}
+
+/// A store where 800 vectors, more than a block of them, wait for a due index, and the background
+/// work ran to its end with `act` done between the commit of the first block and the next commit.
+fn acted_on(name: &str, act: fn(&Database)) -> Database {
+    let ((told, committed), (let_go, go)) = (mpsc::channel(), mpsc::channel());
+    let commits = Arc::new(StoppedCommits {
+        armed: AtomicBool::new(false),
+        told,
+        go: Mutex::new(go),
+        test: std::thread::current().id(),
+    });
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(commits.clone());
+    let db = support::open_with(&support::folder(name), options).unwrap();
+    due(&db, WIDE, 800);
+    commits.armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| db.finish_background_work());
+        loop {
+            committed.recv().unwrap();
+            let first = waiting(&db) < 800;
+            if first {
+                commits.armed.store(false, Ordering::SeqCst);
+                act(&db);
+            }
+            let_go.send(()).unwrap();
+            if first {
+                break;
+            }
+        }
+        work.join().unwrap().unwrap();
+    });
+    db
+}
+
 /// The vectors of 512 numbers that a block takes: each has 8 bytes beside its numbers, a key of 9
 /// and the 4 that say where the key ends, and the block has 4 for their count.
 const IN_A_BLOCK: i64 = (262_144 - 4) / (WIDE as i64 + 8 + 9 + 4);
@@ -850,4 +904,33 @@ fn an_index_build_begins_beside_a_writer_and_leaves_none_waiting_when_it_rests()
         "after the writer came to rest",
     );
     db.verify().unwrap();
+}
+
+#[test]
+fn an_alter_made_while_waiting_vectors_are_written_holds_for_the_build_that_follows() {
+    let db = acted_on("altered-before-the-build", |db| {
+        let raise = "ALTER TABLE docs ALTER COLUMN v SET INDEXING_THRESHOLD 900";
+        support::run(db, raise);
+    });
+    assert_eq!(
+        lists(&db),
+        None,
+        "800 rows are under the threshold of 900 that was committed before the build began"
+    );
+    assert_eq!(state(&db).0, "idle", "no build is due or under way");
+    db.verify().unwrap();
+}
+
+#[test]
+fn a_cancel_while_waiting_vectors_are_written_stops_after_the_commit_under_way() {
+    let db = acted_on("cancelled-before-the-build", |db| db.cancel());
+    assert_eq!(
+        (state(&db).0.as_str(), waiting(&db)),
+        ("pending", 800 - IN_A_BLOCK),
+        "one block was committed when cancel() came, and nothing after it"
+    );
+    db.verify().unwrap();
+    db.finish_background_work().unwrap();
+    assert_eq!((state(&db).0.as_str(), waiting(&db)), ("idle", 0));
+    assert_eq!(lists(&db), Some(28), "the square root of all 800");
 }
