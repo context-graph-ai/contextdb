@@ -15,7 +15,7 @@ use super::calculation::centroids::{
 use super::ivf::{self, LEVELS, Place, centroids_per_record};
 use super::pack;
 use super::partition::{self, Grouped, Partition, kept};
-use super::seal;
+use super::ungrouped_blocks;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -825,7 +825,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             .transpose()?;
         for at in partition.closed..partition.blocks {
             let block = (vector, partition.number, at);
-            seal::recode(changes, block, dimension, mean.as_deref(), &mut held)?;
+            ungrouped_blocks::recode(changes, block, dimension, mean.as_deref(), &mut held)?;
         }
     }
     if let Some(grouped) = step.switch {

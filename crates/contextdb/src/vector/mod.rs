@@ -35,10 +35,10 @@ mod ivf;
 mod pack;
 mod partition;
 mod partition_limit;
-mod seal;
 mod search;
 #[cfg(test)]
 pub(crate) mod tests;
+mod ungrouped_blocks;
 mod unindexed;
 
 pub(crate) use build::{
@@ -48,6 +48,6 @@ pub(crate) use calculation::quantized_vector::{Reduced, distance};
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
 pub(crate) use partition::partition;
 pub(crate) use partition_limit::Tally;
-pub(crate) use seal::{seal, waiting_partition};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
+pub(crate) use ungrouped_blocks::{seal, waiting_partition};
 pub(crate) use unindexed::{Committed, Totals, erase, fill_default, left_behind, track_unindexed};

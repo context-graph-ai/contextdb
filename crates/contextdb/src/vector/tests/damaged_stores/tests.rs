@@ -381,7 +381,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         })?;
         if let Some((tuple, p)) = first {
             let of = (c, dimension);
-            crate::vector::seal::seal_partition(
+            crate::vector::ungrouped_blocks::seal_partition(
                 changes,
                 of,
                 (&tuple, p),

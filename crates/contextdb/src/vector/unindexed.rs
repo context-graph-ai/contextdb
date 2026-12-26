@@ -11,7 +11,7 @@ use super::calculation::quantized_vector::{slot_len, write_slot};
 use super::pack;
 use super::partition::{self, Partition};
 use super::partition_limit::{position, tuples};
-use super::seal;
+use super::ungrouped_blocks;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -238,7 +238,10 @@ fn apply_moves<S: AsRef<[u8]>>(
             changes.delete_vector(unindexed)?;
             left.pending_bytes = left
                 .pending_bytes
-                .checked_sub(seal::bytes(table.dimension(column).get(), &moved.row))
+                .checked_sub(ungrouped_blocks::bytes(
+                    table.dimension(column).get(),
+                    &moved.row,
+                ))
                 .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
             left.unindexed = left
                 .unindexed
@@ -277,7 +280,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             entered.number = u32::try_from(number).map_err(|_| Error::PartitionNumbersUsedUp)?;
             (count.change, count.made) = (count.change + 1, count.made + 1);
         }
-        let more = seal::bytes(table.dimension(column).get(), &moved.row);
+        let more = ungrouped_blocks::bytes(table.dimension(column).get(), &moved.row);
         // A tail that cannot take the arriving record is full for subsequent sealing.
         if u64::from(entered.tail_room) < more {
             entered.tail_room = 0;
@@ -295,7 +298,7 @@ fn apply_moves<S: AsRef<[u8]>>(
                 let mut sealing =
                     quota.lease(super::calculation::block::BLOCK_BYTES as u64, "maintenance")?;
                 let dimension = table.dimension(column).get();
-                *pending -= seal::seal_partition(
+                *pending -= ungrouped_blocks::seal_partition(
                     changes,
                     (column, dimension),
                     (tuple, *entered),
@@ -831,7 +834,7 @@ fn repair(
         None => None,
     };
     for block in tail {
-        seal::recode(changes, (id, p.number, block), dim, mean.as_deref(), room)?;
+        ungrouped_blocks::recode(changes, (id, p.number, block), dim, mean.as_deref(), room)?;
     }
     room.shrink(room.bytes() - before);
     Ok(())
