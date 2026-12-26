@@ -8,24 +8,125 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use super::aggregate::{Grouped, Groups, spelled};
-use super::expression::{EvalContext, Scope, eval, most_bytes, numbers, reads, unbound};
+use super::explain::explain;
+use super::expression::{EvalContext, Kept, Scope, eval, most_bytes, numbers, reads, unbound};
 use super::graph::Graph;
+use super::result::{columns_bytes, result_row, row_overhead};
 use super::row_visibility::{Gateway, Visible};
+use super::show::show;
 use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
 use super::spill::Keyed;
 use super::table::{self, Path};
 use super::vector_search::{self, Search};
 use super::window::{Numbered, Window};
-use super::{join, maintained_count, row_overhead, subquery, union};
+use super::{QueryResult, Reports, join, maintained_count, subquery, union};
 use crate::memory::{Lease, Quota};
 use crate::schema::Table;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, Plan, find_asked_vector, find_vector_search, holds, only_in_a_search};
-use crate::store::Read;
+use crate::store::{Read, Working};
 use crate::types::{
     ColumnDef, ColumnType, Error, Result, Value, VectorIndexRef, excerpt, heap_bytes,
 };
 use crate::user_texts::NotASearch;
+
+/// Answers one planned SELECT from one store, for the reader of `gateway`.
+///
+/// The statement is answered by the row sources `select` puts one above the other. At
+/// the bottom is what FROM names: the table source, which picks an index when the filter can
+/// use one and scans otherwise, hands on only the rows that reader may see, and loads a value kept
+/// beside its row only when a selected or filtered column needs it. Above it the rows are
+/// aggregated, or sorted when the path does not give the order and the select list worked
+/// out; then DISTINCT, OFFSET and LIMIT. A `COUNT(*)` is answered with no row read when a kept
+/// number or the entries of one index range give it. The result, and whatever a source keeps
+/// on the way to it, grows through leases on `quota` and refuses with
+/// `MemoryLimitExceeded` before it grows.
+///
+/// A similarity search, `ORDER BY column <=> vector LIMIT k`, is the table source of its
+/// statement: the vector part finds the nearest of the rows this part lets it see.
+pub(crate) fn run(
+    plan: &Plan,
+    params: &HashMap<String, Value>,
+    gateway: Gateway<'_>,
+    read: &dyn Read,
+    quota: &Quota,
+    reports: &Reports<'_>,
+    (now, (parsing, parse_bytes)): (i64, (u64, u64)),
+) -> Result<QueryResult> {
+    read.valid()?;
+    quota.reset_peak(parsing);
+    if let (Plan::ResetStatements, Some(statements)) = (plan, reports.statements) {
+        statements.reset();
+        return Ok(QueryResult::affected(0));
+    }
+    if let Some(shown) = show(
+        plan,
+        gateway,
+        read,
+        (reports, true),
+        (quota, parsing),
+        (params, now),
+    )? {
+        return Ok(shown);
+    }
+    if let Plan::Explain(plan) = plan {
+        let lines = explain(plan, params, gateway, read, quota, (now, parse_bytes))?;
+        let mut held = quota.lease(0, "materialize_answer")?;
+        let mut rows = Vec::new();
+        for line in lines.lines() {
+            let row = vec![Value::Text(line.to_owned())];
+            result_row(&row, Some(&mut held), Some(gateway))?;
+            held.room(&mut rows, usize::MAX)?;
+            rows.push(row);
+        }
+        return Ok(QueryResult::answer(
+            vec!["QUERY PLAN".to_owned()],
+            rows,
+            held,
+        ));
+    }
+    let Plan::Select(select) = plan else {
+        return Err(Error::StatementGivesNoRows);
+    };
+    let kept = Kept::new(quota.peak_lease("expression evaluation")?);
+    let room = Working::new(read.committed());
+    let mut ctx = EvalContext::new(params, now, &kept);
+    ctx.disk = Some(&room);
+    let given = Given {
+        params,
+        gateway,
+        read,
+        quota,
+        ctx,
+        named: None,
+        bound: None,
+    };
+    // What the reader's filter holds is given back with the statement.
+    let mut filter_lease = quota.lease(0, "query")?;
+    let mut graph_columns = Vec::new();
+    let (columns, source) = self::select(select, &given, &mut graph_columns, &mut filter_lease)?;
+    let result = collect(columns, &*source, quota, gateway)?;
+    gateway.breaker().last_look()?;
+    Ok(result)
+}
+
+fn collect(
+    columns: Vec<String>,
+    source: &dyn Source,
+    quota: &Quota,
+    gateway: Gateway<'_>,
+) -> Result<QueryResult> {
+    let bytes = columns_bytes(columns.capacity(), columns.iter().map(String::capacity));
+    let mut held = quota.lease(bytes, "materialize_answer")?;
+    let mut rows = Vec::new();
+    source.rows(&mut held, &mut |row, bytes, held| {
+        gateway.result_row(bytes)?;
+        held.room(&mut rows, usize::MAX)?;
+        rows.push(row);
+        Ok(true)
+    })?;
+    Ok(QueryResult::answer(columns, rows, held))
+}
 
 /// What takes the rows of a source: one row, and the bytes of the statement's lease the
 /// row holds, which are the taker's from then on to pass on or give back. Answers false when
