@@ -234,6 +234,7 @@ impl OpenStore {
         quota: &Quota,
         work: &query::Work<'_>,
     ) -> Result<QueryResult> {
+        self.check_rights_and_code(plan, work)?;
         let beside_others = staged.source == CommitSource::User || self.triggers.firing_here();
         if let Some(statement) = plan.runs_alone().filter(|_| beside_others) {
             return Err(Error::RequiresStandaloneExecution { statement });
@@ -360,7 +361,6 @@ impl OpenStore {
         staged: &Staged,
         work: &query::Work<'_>,
     ) -> Result<()> {
-        self.check_rights_and_code(plan, work)?;
         query::check_write_grant_table(plan, &staged.catalog, work.reader)?;
         if matches!(
             (staged.kind, plan.effect()),
