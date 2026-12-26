@@ -164,9 +164,9 @@ pub(crate) fn erase_taken(
 }
 
 /// An event goes with the first version its row left after it. With no such version, erases each
-/// saved copy that `passes`, and hands `each` its key and row; under a key in use, not one of the
-/// row that has it now, unless the table keeps no versions and the copy itself meets the
-/// condition. If `reach` lists keys, reads event bodies only for those keys.
+/// saved copy that `passes`, and hands `each` its key, and its row unless that was a doubt; under
+/// a key in use, not one of the row that has it now, unless the table keeps no versions and the
+/// copy itself meets the condition. If `reach` lists keys, reads event bodies only for those keys.
 /// If the event left out a column the condition needs, tells `passes` the condition is
 /// undecidable.
 pub(crate) fn erase_gone(
@@ -174,8 +174,8 @@ pub(crate) fn erase_gone(
     reach: Option<&[Key]>,
     (wanted, condition): (&[bool], &[bool]),
     quota: &Quota,
-    mut passes: impl FnMut(&mut ChangeSet, &[Value], bool) -> Result<bool>,
-    mut each: impl FnMut(&mut ChangeSet, &Key, &[Value]) -> Result<()>,
+    mut passes: impl FnMut(&mut ChangeSet, &[Value], bool) -> Result<Option<bool>>,
+    mut each: impl FnMut(&mut ChangeSet, &Key, Option<&[Value]>) -> Result<()>,
 ) -> Result<impl FnMut(&mut ChangeSet, SavedRow<'_>) -> Result<()>> {
     let routed = row_routes(catalog, table.id, None).next().is_some();
     Ok(move |changes: &mut ChangeSet, saved: SavedRow<'_>| {
@@ -218,15 +218,18 @@ pub(crate) fn erase_gone(
         let mut decoded = quota.lease(0, "purge event")?;
         let (row, undecidable) =
             saved_values(first, table, &saved, wanted, condition, &mut decoded)?;
-        if undecidable && of_row_there || !passes(changes, &row, undecidable)? {
+        if undecidable && of_row_there {
             return Ok(());
         }
+        let Some(sure) = passes(changes, &row, undecidable)? else {
+            return Ok(());
+        };
         // Whoever hears that a key is purged drops the row that has it now.
         if routed && !in_use {
             super::rows::note_purge(changes, saved.header, saved.id, quota)?;
         }
         changes.erase_event(saved.id)?;
-        each(changes, key, &row)
+        each(changes, key, sure.then_some(&row))
     })
 }
 

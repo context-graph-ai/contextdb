@@ -845,12 +845,13 @@ vector stay in the index until it is built anew, with the row's key, its `PARTIT
 scope label and access id. A `PURGE` erases them too, unless one of these shows that the condition
 does not mean the row: `WHERE id = 17` erases what 17 left, and `WHERE name = 'Ann'` what every such
 row left, since a name is not kept there. In a child table it erases those of the parents that it
-erases, and with any of them those that do not tell their parent. No query answers with them. A `PURGE` never erases what a row its handle may not see left
+erases, or that its condition names by what the reference holds, and with any parent it erases those
+that do not tell theirs. No query answers with them. A `PURGE` never erases what a row its handle may not see left
 behind, except under a key whose own row it erases, and it passes by such vectors of rows its handle
 may not write. If a saved event of a row deleted earlier omits a column the purge condition names
 (left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column), `PURGE` fails closed and
 erases that visible historical copy rather than guessing the missing value or leaving a potentially
-matching trace behind.
+matching trace behind. What it erases on such a doubt takes no child rows with it.
 `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for each erased
 row, including children that follow its erase. The event carries only the key and the table
 name. A purge route takes no `WHERE`. For an earlier row of a
