@@ -143,8 +143,11 @@ impl<'v> StatementSpill<'v> {
     }
 }
 
-/// How long the `lock` file is of a store that a write has ended.
-const ENDED: u64 = 2;
+/// The one byte in a store's `lock` file, there from the start, since a full disk has no room for
+/// it later: whether the store gives way to a write short of disk, and that it did.
+const STAYS: [u8; 1] = *b"!";
+const GIVES_WAY: [u8; 1] = *b".";
+const ENDED: [u8; 1] = *b"x";
 
 /// A statement's store in `spill/`. Dropped, it removes its folder.
 struct Store {
@@ -183,8 +186,7 @@ pub(crate) struct SpillTable {
 impl Store {
     /// A store of its own in `spill/` of the folder `view` holds open, made under the readers
     /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
-    /// charged to `lease`'s quota. A refusal names `operation`. One that does not give way to a
-    /// write says so with a byte in its `lock` file.
+    /// charged to `lease`'s quota. A refusal names `operation`.
     fn open(
         view: &View,
         gives_way: bool,
@@ -219,9 +221,7 @@ impl Store {
             let removed = RemovedUnlessKept::within(spill.try_clone()?, name.as_ref(), true);
             let made = at(&spill, &name, Folder)?;
             let lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
-            if !gives_way {
-                std::io::Write::write_all(&mut &*lock, b"!")?;
-            }
+            lock.write_all_at(if gives_way { &GIVES_WAY } else { &STAYS }, 0)?;
             let data = at(&made, "data", Opening::Private)?;
             let plain = Arc::new(Plain(data.try_clone()?, false));
             lease.grow(CACHE)?;
@@ -255,13 +255,15 @@ impl Store {
     /// Whether it may go on: refused, and closed to writes, once a `PURGE` or a write short of
     /// disk has ended it. The caller holds the readers gate.
     fn valid(&self) -> Result<()> {
-        let whole = self.view.valid().and_then(|()| match self.lock.metadata() {
-            Ok(lock) if lock.len() == ENDED => Err(crate::types::Error::ReadEndedForWrite {
+        let mut mark = [0];
+        let read = |()| match self.lock.read_exact_at(&mut mark, 0) {
+            Ok(()) if mark == ENDED => Err(crate::types::Error::ReadEndedForWrite {
                 held: HeldByRead::TemporaryFiles,
             }),
             Ok(_) => Ok(()),
             Err(e) => Err(failure::failed(self.view.folder(), "read", e)),
-        });
+        };
+        let whole = self.view.valid().and_then(read);
         whole.inspect_err(|_| self.file.1.1.store(true, AtomicOrdering::Release))
     }
 }
@@ -616,10 +618,10 @@ pub(super) fn sweep(
             },
             Sweep::Reads { cuts } => {
                 // `lock` says whose it is before there is a `data`.
-                let lock = found(at(&made, "lock", Opening::Write))?;
+                let (lock, mut mark) = (found(at(&made, "lock", Opening::Write))?, STAYS);
                 match data.zip(lock) {
-                    Some((data, lock)) if lock.metadata()?.len() != 1 => {
-                        lock.write_all_at(&[0; ENDED as usize], 0)?;
+                    Some((data, lock)) if lock.read_at(&mut mark, 0)? == 1 && mark != STAYS => {
+                        lock.write_all_at(&ENDED, 0)?;
                         cuts && data.set_len(0).map(|()| true)?
                     }
                     _ => false,
