@@ -180,7 +180,7 @@ impl Output {
     pub fn trace(self, r: &QueryResult) {
         let _=self.render("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().map(|pages|pages.0),"cache_reads":r.pages().map(|pages|pages.1),"peak_bytes":r.peak_bytes()}));
     }
-    pub fn status(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
+    pub fn export_report(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
         self.render(kind, json!(value))
     }
     /// Prints a refusal: each part of it on a line of its own, or all of them as one JSON document.

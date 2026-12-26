@@ -42,7 +42,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
     let printed = match command {
         Command::Snapshot {
             command: Snapshot::Export { store, copy },
-        } => output.status("snapshot", reader(store)?.export_snapshot(copy)?),
+        } => output.export_report("snapshot", reader(store)?.export_snapshot(copy)?),
         Command::Inspect {
             command:
                 Inspect::Key {
