@@ -20,9 +20,9 @@ pub(crate) use inspect::Push;
 mod events;
 mod held;
 mod join;
-mod plan;
 mod rank;
 mod search;
+mod select;
 mod sets;
 mod sort;
 mod statements;
@@ -57,7 +57,7 @@ use crate::store::{Read, View, Working};
 use crate::system::{Clock, MachineClock, Signal};
 use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
 use crate::user_texts::{OpenOption, WhyUnused};
-use plan::Given;
+use select::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The limits of one reading session; reaching a limit exactly is allowed. Result, work,
@@ -518,7 +518,7 @@ pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) ->
 
 /// Answers one planned SELECT from one store, for the reader of `gateway`.
 ///
-/// The statement is answered by the row sources `plan::select` puts one above the other. At
+/// The statement is answered by the row sources `select::select` puts one above the other. At
 /// the bottom is what FROM names: the table source, which picks an index when the filter can
 /// use one and scans otherwise, hands on only the rows that reader may see, and loads a value kept
 /// beside its row only when a selected or filtered column needs it. Above it the rows are
@@ -590,7 +590,7 @@ pub(crate) fn run(
     // What the reader's filter holds is given back with the statement.
     let mut filter_lease = quota.lease(0, "query")?;
     let mut graph_columns = Vec::new();
-    let (columns, source) = plan::select(select, &given, &mut graph_columns, &mut filter_lease)?;
+    let (columns, source) = select::select(select, &given, &mut graph_columns, &mut filter_lease)?;
     let result = collect(columns, &*source, quota, gateway)?;
     gateway.breaker().last_look()?;
     Ok(result)
@@ -602,7 +602,7 @@ fn columns_bytes(slots: usize, strings: impl Iterator<Item = usize>) -> u64 {
 
 fn collect(
     columns: Vec<String>,
-    source: &dyn plan::Source,
+    source: &dyn select::Source,
     quota: &Quota,
     gateway: Gateway<'_>,
 ) -> Result<QueryResult> {

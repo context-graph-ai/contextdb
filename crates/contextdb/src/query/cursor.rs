@@ -14,7 +14,7 @@ pub(crate) struct CursorRows {
     pub(crate) view: View,
     pub(crate) quota: Quota,
     now: i64,
-    walk: plan::Walk,
+    walk: select::Walk,
     whole: Option<QueryResult>,
     /// The whole answer of a statement that ends before its first row, its columns, and how
     /// many of its rows are handed on: in memory or, past it, in a store in `work/`.
@@ -33,7 +33,7 @@ impl CursorRows {
         (work, reports): (&Work<'_>, &Reports<'_>),
     ) -> Result<Self> {
         let (left, offset) = match &plan {
-            Plan::Select(select) => plan::limits(select, params)?,
+            Plan::Select(select) => select::limits(select, params)?,
             Plan::ShowSetting(_) | Plan::ShowReport(_) => (0, 0),
             _ => return Err(Error::CursorInvalidStatement),
         };
@@ -71,7 +71,7 @@ impl CursorRows {
             view,
             quota,
             now,
-            walk: plan::Walk {
+            walk: select::Walk {
                 left: Cell::new(left),
                 offset: Cell::new(offset),
                 ..Default::default()
@@ -160,7 +160,7 @@ impl CursorRows {
         // Every other statement a cursor takes was answered whole above.
         let (columns, source) = match &self.plan {
             Plan::Select(select) => {
-                plan::select(select, &given, &mut graph_columns, &mut filter_lease)
+                select::select(select, &given, &mut graph_columns, &mut filter_lease)
                     .map(|(columns, source)| (columns, Some(source)))?
             }
             Plan::ShowReport(_) if self.events.is_some() => (

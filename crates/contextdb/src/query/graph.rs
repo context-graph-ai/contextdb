@@ -15,9 +15,9 @@ use super::bind::bind;
 use super::expression::{EvalContext, Kept, Scope, eval, mark, reads};
 use super::filter::{Columns, Fact, read};
 use super::held::{Keyed, Rows as Frontier};
-use super::plan::{self, Each, Given};
 use super::row_overhead;
 use super::row_visibility::Visible;
+use super::select::{self, Each, Given};
 use super::table::{Source, equal};
 use crate::memory::Lease;
 use crate::schema::Table;
@@ -647,7 +647,7 @@ fn listed(allowed: Option<&BTreeSet<String>>, table: &str) -> bool {
     allowed.is_none_or(|names| names.contains(table))
 }
 
-impl plan::Source for Graph<'_> {
+impl select::Source for Graph<'_> {
     /// A row for every match the pattern's filter passes: what COLUMNS names. The one start an
     /// `=` names, when the reader may not see it, is the refusal of the rule that hides it.
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {

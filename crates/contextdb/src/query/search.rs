@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use super::aggregate::made;
 use super::expression::{EvalContext, Scope as Names, contains_raise, eval, sort_order};
 use super::filter::{self, Columns, Fact, MOST_CASES};
-use super::plan::{self, Each, Given, Source};
 use super::rank::Rank;
 use super::row_visibility::{Reader, Visible};
+use super::select::{self, Each, Given, Source};
 use super::table;
 use crate::memory::Lease;
 use crate::schema::{Table, VectorColumn};
@@ -161,7 +161,7 @@ impl Source for Search<'_> {
             let Some((mut row, bytes)) = shown.row(key, lease)? else {
                 return Ok(true);
             };
-            row.extend(plan::list(select).map(|_| by.clone()));
+            row.extend(select::list(select).map(|_| by.clone()));
             each(row, bytes, lease)
         };
 

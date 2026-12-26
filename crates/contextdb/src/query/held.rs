@@ -18,7 +18,7 @@ use std::collections::BinaryHeap;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 
-use super::plan::{To, hand_on};
+use super::select::{To, hand_on};
 use super::sort::Key;
 use crate::memory::Lease;
 use crate::store::{Perishable, Working};

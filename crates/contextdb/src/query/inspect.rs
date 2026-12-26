@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use super::expression::{EvalContext, Kept};
-use super::plan::{self, Given};
 use super::search::{self, Scope, Search};
+use super::select::{self, Given};
 use super::{Gateway, QueryResult, Reports, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
@@ -849,7 +849,7 @@ fn check_and_explain(
     let mut graph_columns = Vec::new();
     match plan {
         Plan::Select(select) => {
-            drop(plan::select(
+            drop(select::select(
                 select,
                 &given,
                 &mut graph_columns,

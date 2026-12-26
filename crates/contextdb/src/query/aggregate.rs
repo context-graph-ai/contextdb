@@ -12,9 +12,9 @@ use super::expression::{
 };
 use super::filter::{self, Columns};
 use super::held::Keyed;
-use super::plan::{Each, Filter, Source, listed};
 use super::row_overhead;
 use super::row_visibility::Reader;
+use super::select::{Each, Filter, Source, listed};
 use super::sort::{Key, on_disk};
 use crate::memory::Lease;
 use crate::schema::Table;

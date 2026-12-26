@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use super::aggregate::made;
 use super::expression::{EvalContext, Scope, eval, most_bytes, sort_order};
-use super::plan::{Each, Source, listed};
+use super::select::{Each, Source, listed};
 use super::sort::Sort;
 use crate::memory::Lease;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};

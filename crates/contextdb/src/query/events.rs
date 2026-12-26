@@ -19,7 +19,7 @@
 //! `sql/planner.rs` refuses a column outside them. `store/events.rs` stores the events.
 
 use super::expression::{Scope, eval, reads};
-use super::plan::{Each, Given};
+use super::select::{Each, Given};
 use super::subquery::{self, Pass};
 use super::{Values, row_overhead};
 use crate::memory::Lease;

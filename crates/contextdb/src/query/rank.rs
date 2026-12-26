@@ -6,8 +6,8 @@
 use std::cmp::Ordering;
 
 use super::expression::{Scope, column_index, compare, eval, reads};
-use super::plan::Given;
 use super::row_visibility::Visible;
+use super::select::Given;
 use super::table::Source;
 use crate::memory::Lease;
 use crate::schema::Table;

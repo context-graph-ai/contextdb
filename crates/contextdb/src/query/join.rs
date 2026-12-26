@@ -9,9 +9,9 @@ use std::cmp::Ordering;
 use super::SubqueryResult;
 use super::expression::{EvalContext, Scope, compare, contains_raise, eval, mark, reads};
 use super::held::Keyed as Kept;
-use super::plan::{self, Cut, Each, Given, Rows, Source};
 use super::row_overhead;
 use super::row_visibility::Visible;
+use super::select::{self, Cut, Each, Given, Rows, Source};
 use super::sets::List;
 use super::sort::{Key, infallible_predicate, meet_on_disk};
 use super::subquery::Named;
@@ -62,7 +62,7 @@ pub(super) struct Held<'c> {
 }
 
 /// Looks up the relations of FROM, a missing table refused first, and binds WHERE against
-/// them. `None` for a FROM `plan::one` answers alone: nothing, a pattern, or one stored table.
+/// them. `None` for a FROM `select::one` answers alone: nothing, a pattern, or one stored table.
 pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Option<Held<'c>>> {
     let items = select.from.iter();
     let (mut relations, mut seeing) = (Vec::new(), Vec::new());
@@ -199,7 +199,7 @@ fn infallible_membership(part: &Expr, scope: &Scope, ctx: &EvalContext) -> bool 
 /// The columns of `scope` a SELECT reads of its rows above their sources: every one for `*`,
 /// else those its list, ON, WHERE, GROUP BY, HAVING and ORDER BY name.
 fn wanted(select: &SelectPlan, scope: &Scope) -> Vec<bool> {
-    let mut wanted = vec![plan::list(select).is_none(); scope.columns().count()];
+    let mut wanted = vec![select::list(select).is_none(); scope.columns().count()];
     let mut mark = |expr: &Expr| mark(expr, scope, &mut wanted);
     select.columns.iter().for_each(|column| mark(&column.expr));
     select.order_by.iter().for_each(|key| mark(&key.expr));

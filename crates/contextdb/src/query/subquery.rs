@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use super::bind::{bind, kind};
 use super::expression::Scope;
 use super::held::Rows;
-use super::plan::{self, Each, Given, Source};
+use super::select::{self, Each, Given, Source};
 use super::{Subquery, SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
 use crate::memory::Lease;
 use crate::schema::Catalog;
@@ -239,7 +239,7 @@ fn frame<R>(
         (None, Some(held)) => Some(join::from(select, &given, held, depth)?),
         (None, None) => None,
     };
-    let (columns, source) = plan::one(
+    let (columns, source) = select::one(
         select,
         &given,
         &mut graph_columns,
@@ -658,7 +658,7 @@ pub(super) fn columns(
     let Some(list) = list else {
         return Ok(scope.columns().cloned().collect());
     };
-    let names = plan::names(scope, Some(list));
+    let names = select::names(scope, Some(list));
     let typed = names.into_iter().zip(list).map(|(name, column)| {
         // An aggregate is typed by what it answers: binding, which has passed, knows none.
         let mut expr = column.expr.clone();

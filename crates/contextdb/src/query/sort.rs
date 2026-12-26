@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 
 use super::expression::{EvalContext, Scalar, Scope, eval, most_bytes, scalar, sort_order};
 use super::held::Sorted;
-use super::plan::{Each, Source};
 use super::row_overhead;
+use super::select::{Each, Source};
 use super::{aggregate::Function, bind};
 use crate::memory::Lease;
 use crate::sql::ast::SortDirection;

@@ -4,7 +4,7 @@
 
 use super::expression::{Scope, reads};
 use super::join::Parts;
-use super::plan::{Cut, Distinct, Each, Given, Source, limits};
+use super::select::{Cut, Distinct, Each, Given, Source, limits};
 use super::sort::Sort;
 use super::subquery::{Pass, Then, Whole};
 use crate::memory::Lease;
