@@ -4,7 +4,7 @@
 //! COMMIT`, or one statement in a transaction of its own. Both go on in the common part.
 //!
 //! One write commits at a time: the one that holds the commit lock. A transaction stages its work
-//! before it takes the lock, a statement on its own takes the lock first.
+//! before it takes the lock, a statement in its own transaction takes the lock first.
 
 use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
@@ -106,7 +106,7 @@ pub(super) fn run_in_own_transaction(
     Ok(result.measured(&quota, reader))
 }
 
-/// Begins a statement that commits on its own. The statement decides whether its changes are
+/// Begins a statement in its own transaction. The statement decides whether its changes are
 /// held in memory or written in parts. The statement of a SQL sink begins here too.
 pub(crate) fn begin_statement<'a>(
     guard: Guard<'a>,

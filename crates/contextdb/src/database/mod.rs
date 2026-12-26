@@ -1,9 +1,9 @@
 //! database: the handle a store is opened for writing with and its transactions, each
 //! handed to the one commit function in `commit`.
 //!
-//! It never has a second way to commit: a statement run on its own, a transaction, a change of
-//! the memory limit and every background save each build a change set and hand it
-//! to the same function.
+//! It never has a second way to commit: a statement in its own transaction, a transaction, a
+//! change of the memory limit and every background save each build a change set and hand it to
+//! the same function.
 
 mod events;
 crate::maintenance::test_util::controls!();
@@ -756,8 +756,8 @@ impl<A> Database<A> {
     /// is no positional form. A `$name` with no key in the map is refused with
     /// [`crate::Error::ParameterNotBound`], and a key the statement does not use is ignored.
     ///
-    /// This may be called while a [`Transaction`] of the same handle is open, on the same
-    /// thread too. The statement commits on its own, the open transaction does not see it, and
+    /// This may be called while a [`Transaction`] of the same handle is open, on the same thread
+    /// too. The statement runs in its own transaction, the open transaction does not see it, and
     /// the transaction's commit is then checked against it as [`Transaction::commit`] says.
     ///
     /// # Errors
