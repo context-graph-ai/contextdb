@@ -257,11 +257,12 @@ pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> 
 }
 
 /// Ends every reader of a commit before `before` whose pages a write needs: its next read is
-/// refused. One between two reads needs no page kept, so its file goes, and with it its pages. One
-/// at work keeps them until it lets go: with `at_work` it is told, and its file is among the
-/// answered ones, to be waited for. Also answers whether a file went.
+/// refused. One between two reads needs no page kept, so its file goes, and with it its pages, when
+/// `alone` says that `readers` is held alone. One at work keeps them until it lets go: with
+/// `at_work` it is told, and its file is among the answered ones, to be waited for. Also answers
+/// whether a file went.
 pub(super) fn end_older(
-    readers: &File,
+    (readers, alone): (&File, bool),
     own: bool,
     before: u64,
     at_work: bool,
@@ -270,10 +271,12 @@ pub(super) fn end_older(
     while each_reader_file(readers, own, |file, remove| {
         let (text, commit, deadline) = read_file(file)?;
         let holds = commit != 0 && commit < before && text != "!" && text.len() != ENDED;
-        if !holds || deadline.is_none() && !at_work {
+        let ends = if deadline.is_some() { alone } else { at_work };
+        if !holds || !ends {
             return Ok(());
         }
-        file.write_all_at(format!("{commit:>ENDED$}").as_bytes(), 0)?;
+        // The number first: a reader stamping its file just now may cut the end off.
+        file.write_all_at(format!("{commit:<ENDED$}").as_bytes(), 0)?;
         match deadline {
             Some(_) => {
                 gone = true;

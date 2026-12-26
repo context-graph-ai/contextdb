@@ -1005,13 +1005,19 @@ impl Store {
             } {
                 return Ok(false);
             }
-            let Some(gate) = alone(self.dir.open("readers".as_ref(), Folder)?)? else {
+            let readers = self.dir.open("readers".as_ref(), Folder)?;
+            let gate = alone(readers.try_clone()?)?;
+            // Someone was stopped with it: those at work are told all the same.
+            if gate.is_none() && deadline.is_none() {
                 return Ok(false);
-            };
+            }
             let (mut gone, told) = match held {
                 HeldByRead::TemporaryFiles => {
                     let counted = self.used_bytes_counted();
-                    spill::sweep(&self.dir.0, self.disk_usage.get(), spill::Sweep::Reads)?;
+                    let how = spill::Sweep::Reads {
+                        cuts: gate.is_some(),
+                    };
+                    spill::sweep(&self.dir.0, self.disk_usage.get(), how)?;
                     (self.used_bytes_counted() < counted, Vec::new())
                 }
                 HeldByRead::OldRows => {
@@ -1022,10 +1028,11 @@ impl Store {
                     let oldest = pinned.iter().find(|(_, pin)| pin.strong_count() > 0);
                     let before = oldest.map_or(newest, |(&at, _)| at.min(newest));
                     drop(pinned);
-                    readers::end_older(&gate, self.dir.1, before, deadline.is_some())?
+                    let readers = (&readers, gate.is_some());
+                    readers::end_older(readers, self.dir.1, before, deadline.is_some())?
                 }
             };
-            gate.release()?;
+            gate.map_or(Ok(()), Locked::release)?;
             for file in told {
                 gone |= alone(file)?.is_some();
             }

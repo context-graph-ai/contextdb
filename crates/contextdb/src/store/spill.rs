@@ -30,6 +30,7 @@ use crate::system::{self, Opening};
 use crate::types::Damage;
 use crate::user_texts::HeldByRead;
 use redb::ReadableTable as _;
+use std::os::unix::fs::FileExt as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
 
 /// Page-cache budget (256 KiB, one per statement spill store) and flush/scan batch target
@@ -142,6 +143,9 @@ impl<'v> StatementSpill<'v> {
     }
 }
 
+/// How long the `lock` file is of a store that a write has ended.
+const ENDED: u64 = 2;
+
 /// A statement's store in `spill/`. Dropped, it removes its folder.
 struct Store {
     /// The storage transaction, dropped before its store; the file, its page maps' memory, a
@@ -151,7 +155,7 @@ struct Store {
     folder: (File, String),
     gate: File,
     view: View,
-    _lock: Locked,
+    lock: Locked,
     /// The page cache.
     _cache: Lease,
     /// How many tables were given out.
@@ -214,9 +218,9 @@ impl Store {
             system::create_dir_in(&spill, name.as_ref(), 0o700)?;
             let removed = RemovedUnlessKept::within(spill.try_clone()?, name.as_ref(), true);
             let made = at(&spill, &name, Folder)?;
-            let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
+            let lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
             if !gives_way {
-                std::io::Write::write_all(&mut &*_lock, b"!")?;
+                std::io::Write::write_all(&mut &*lock, b"!")?;
             }
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
             lease.grow(CACHE)?;
@@ -239,7 +243,7 @@ impl Store {
                 folder,
                 gate,
                 view,
-                _lock,
+                lock,
                 _cache,
                 tables,
             })
@@ -247,11 +251,11 @@ impl Store {
         made.map_err(|e| failure::failed(view.folder(), operation, e))
     }
 
-    /// Whether its file is whole: refused, and closed to writes, once a `PURGE` or a write short
-    /// of disk has cut it to nothing. The caller holds the readers gate.
+    /// Whether it may go on: refused, and closed to writes, once a `PURGE` or a write short of
+    /// disk has ended it. The caller holds the readers gate.
     fn valid(&self) -> Result<()> {
-        let whole = self.view.valid().and_then(|()| match self.file.0.len() {
-            Ok(0) => Err(crate::types::Error::ReadEndedForWrite {
+        let whole = self.view.valid().and_then(|()| match self.lock.metadata() {
+            Ok(lock) if lock.len() == ENDED => Err(crate::types::Error::ReadEndedForWrite {
                 held: HeldByRead::TemporaryFiles,
             }),
             Ok(_) => Ok(()),
@@ -569,14 +573,15 @@ pub(super) enum Sweep<'a> {
     Dead(Option<&'a dyn StorageBackend>),
     /// Cuts to no bytes the `data` of those made at a commit older than this one.
     Before(u64),
-    /// Cuts to no bytes the `data` of those that give way to a write.
-    Reads,
+    /// Tells those that give way to a write that they are ended, and with `cuts` cuts their `data`
+    /// to no bytes. One that does not cut needs no gate.
+    Reads { cuts: bool },
     /// Changes nothing, and passes over one that goes while it looks.
     Measure,
 }
 
-/// Under the readers gate held alone, but to measure, does `how` to each folder in `spill/` named
-/// as a store is, and to no other; gives the bytes taken off to `usage`, if any. Answers the
+/// Under the readers gate held alone, but to measure or to tell, does `how` to each folder in
+/// `spill/` named as a store is, and to no other; gives the bytes taken off to `usage`, if any. Answers the
 /// bytes of the folders left. With `usage` and no writer growing `data`, `used` is counted again
 /// from the files, so a growth a dead sort asked for and never made is let go too.
 pub(super) fn sweep(
@@ -596,7 +601,7 @@ pub(super) fn sweep(
         else {
             return Ok(());
         };
-        let cuts = matches!(how, Sweep::Before(_) | Sweep::Reads);
+        let cuts = matches!(how, Sweep::Before(_) | Sweep::Reads { .. });
         let mode = [Opening::Read, Opening::Write][usize::from(cuts)];
         let data = found(at(&made, "data", mode))?;
         let len = data
@@ -608,11 +613,13 @@ pub(super) fn sweep(
                 Some(data) => data.set_len(0).map(|()| true)?,
                 None => false,
             },
-            Sweep::Reads => {
-                let lock = found(at(&made, "lock", Opening::Read))?;
+            Sweep::Reads { cuts } => {
+                // `lock` says whose it is before there is a `data`.
+                let lock = found(at(&made, "lock", Opening::Write))?;
                 match data.zip(lock) {
-                    Some((data, lock)) if lock.metadata()?.len() == 0 => {
-                        data.set_len(0).map(|()| true)?
+                    Some((data, lock)) if lock.metadata()?.len() != 1 => {
+                        lock.write_all_at(&[0; ENDED as usize], 0)?;
+                        cuts && data.set_len(0).map(|()| true)?
                     }
                     _ => false,
                 }
