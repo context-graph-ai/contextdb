@@ -1977,7 +1977,8 @@ reader-wait status. A second writer waiting for ownership does not block readers
 The writer-open deadline and cancellation also bound its reader-gate wait.
 
 Read sessions default to 500 result rows, 4 MiB of result bytes, 5,000 active milliseconds and
-16 MiB of memory. Work (rows read plus distance evaluations) has no limit unless a caller
+16 MiB of memory, or a quarter of the program's own limit when that is below 64 MiB, and never less
+than 4 MiB. Work (rows read plus distance evaluations) has no limit unless a caller
 declares one.
 Equality is accepted; exceeding a result or work limit gives `ReadLimitExceeded` with its
 name, exceeding memory gives `MemoryLimitExceeded`, running out of time gives
@@ -1993,8 +1994,9 @@ An embedded reader is opened with `db.read_session(limits)`; use
 reports and one `completed` total through `ReadProgressObserver`. Observer work counts as part
 of the read. Both methods inherit the handle's contexts, labels and principal. For example,
 make a handle with `db.scoped_with_contexts(contexts)` and call its `read_session`.
-Each session reopens the files and reserves its own caches: a memory limit below 10 MiB
-is refused. Standalone `ReadSession::open` is unnarrowed; options for `open_with_options`
+Each session reopens the files and reserves its own caches: a declared memory limit below 10 MiB
+is refused unless `cache_share` is 0, which leaves out the page cache. A session that gets less than
+16 MiB because the program's limit is small has no page cache either, unless it asks for one. Standalone `ReadSession::open` is unnarrowed; options for `open_with_options`
 can declare contexts, scope labels and a principal.
 
 `ReadSessionOptions` has `limits: ReadLimits`, `contexts`, `scope_labels`, `principal`,
@@ -2090,7 +2092,9 @@ fn main() -> contextdb::Result<()> {
 ```
 
 A reader has its own limits, given through `ReadLimits` when it opens. Its default memory
-limit is 16 MiB; it never takes the limit the store remembers.
+limit is 16 MiB. A session opened with `db.read_session` in a program whose limit is below 64 MiB
+gets a quarter of that limit, at least 4 MiB: 8 MiB of 32 MiB. A session opened on its own never
+takes the limit the store remembers.
 
 Every open counts 1 MiB for small fixed things, a page cache and a statement-plan cache as
 used from the start. Both caches keep their opening size. The page cache takes a quarter of an
@@ -2215,7 +2219,8 @@ statement the disk limit leaves no room for is refused with `DiskLimitExceeded` 
 held the rows (`sort`, `group`, `distinct`, `join`, `with`, `in_list`, `graph` or `cursor`) and
 changes nothing; raise the limit and it answers. Writes come before these stores: the last tenth
 of a disk limit, at most 16 MiB, is kept for `data`, so a statement refused for the disk still
-leaves a commit room. A process killed in the middle of
+leaves a commit room. A write that still finds no room takes the space of these stores, and the
+read that used one is refused with `ReadEndedForWrite`. A process killed in the middle of
 such a statement leaves its folder behind; the next writer to open the store removes it, and
 `PURGE` cuts the stores of statements and cursors that began before it, whose next read is then
 refused with `AuthoritativeErasure`. Leave `room` and `work/` alone while the store is open.
@@ -2253,7 +2258,12 @@ switch on or off, so a store of long text is usually smaller than the text. Whil
 folder: copy it, move it or delete it with ordinary tools. Do not copy it while a writer is
 running; `Database::export_snapshot(dest)` copies one committed moment of every record kind to a
 new folder beside a live writer, refusing an existing destination, leaving out `identity.key`
-and giving the copy a new store id. `Database::export_backup(dest)` uses the same export path
+and giving the copy a new store id. Writes and a `PURGE` do not wait for a copy. When a `PURGE`
+erases rows during a copy, the copy starts over from the newest commit, so that it holds none of
+them; `ExportReport::started_over` counts the times, a read session's observer is told of each
+through `ReadProgressObserver::copy_starts_over`, and the shell prints a line. A copy that keeps
+old versions of rows a write needs the space of ends with `ReadEndedForWrite`, and nothing is
+left at the destination. `Database::export_backup(dest)` uses the same export path
 and preserves the source id for restoration. The store id is generated on the first writing
 open and lives in `data`. It stays the same when a folder is reopened, moved, restored or
 copied by hand. Every handle can read it with `SHOW STORE_ID`, and Rust database handles
@@ -2305,8 +2315,9 @@ rows out (one that declares neither `SYNC OFF` nor `SYNC PULL ONLY`) unless it a
 `SYNC CONFLICT KEEP LATEST`. `ALTER TABLE ... SET HISTORY CURRENT ONLY` hides the kept versions
 from its own commit on. A background job removes them in batches that each leave the store
 whole. The `finished` count of `dropped records` in `SHOW MAINTENANCE_JOBS` includes them.
-`SET HISTORY ALL` keeps the versions of later changes again. A read session held at one moment (`into_one_moment`) still reads a row as it
-stood, and `PURGE` removes a purged row's versions. `verify` counts their bytes in each table's
+`SET HISTORY ALL` keeps the versions of later changes again. A read session held at one moment
+(`into_one_moment`) still reads a row as it stood, until a write needs the disk space of the old
+versions it keeps, and `PURGE` removes a purged row's versions. `verify` counts their bytes in each table's
 `versions`.
 
 `Database::row_versions(table, key, n)`, and `ReadSession::row_versions` for a read session,
@@ -2482,5 +2493,23 @@ row, and says when the disk has less free than the limit allows. `db.disk_limit(
 A write that would grow the file past its limit is refused with `DiskLimitExceeded`; a write
 that fits in free pages inside the file still succeeds. A write that would grow the file when the
 disk has no room is refused with `DiskFull`, the file keeps its old length, and the handle stays
-usable; free space on the disk and run the statement again. Both leave committed work intact.
+usable; free space on the disk and run the statement again. The error names the disk limit and what
+the store's files take, when there is a limit, and the bytes the disk has left. Both refusals leave
+committed work intact.
+
+Before a write is refused for the disk, reads give way to it, because a read can be run again:
+
+1. The temporary files of sorts, joins and cursors that are open are removed.
+2. Read sessions held at one moment, cursors and copies that keep old versions of rows are ended.
+   One that is idle is ended at once. One that is at work ends at its next look, at the latest after
+   1,024 rows; the write waits for it, one minute unless `DatabaseOpenOptions::callback_wait` is set.
+3. Under a disk limit, the oldest saved events are deleted, but not where a sink is declared to
+   refuse writes. When the disk itself is full below the limit, no event is deleted.
+
+A read that was ended is refused with `ReadEndedForWrite`, which says whether its temporary files or
+the old versions of rows it kept took the space; run it again. This holds for readers in other
+processes too. A `SELECT` or a transaction of the handle that writes is not ended. A single
+statement whose write was refused runs again by itself once room was made. A transaction, or a
+statement whose commit ran code of a trigger or a plug-in, is refused, and the error says to run it
+again.
 `parse_size` reads a size in bytes as the settings read it.

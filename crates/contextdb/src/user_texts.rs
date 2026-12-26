@@ -2276,7 +2276,7 @@ user_texts! {
 #[derive(Copy, Eq)]
 #[non_exhaustive]
 pub enum HeldByRead {
-    /// The rows it had moved to `spill/`, for a sort, a join or a grouping.
+    /// The rows it had moved to `spill/`, for a sort, a join or a `GROUP BY`.
     TemporaryFiles = "its temporary files";
     /// Rows changed or deleted since it began.
     OldRows = "the old versions of rows it kept";

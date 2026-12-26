@@ -9,7 +9,8 @@ pub(crate) const GIB: u64 = 1024 * MIB;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MemoryLimit {
     /// The default limit. A writer takes the limit the store remembers, else a quarter of the
-    /// memory the process may use, 2 GiB where that is unknown. A reader takes 16 MiB.
+    /// memory the process may use, 2 GiB where that is unknown. A reader takes 16 MiB, and one that a
+    /// writer with less than 64 MiB opens takes a quarter of the writer's limit.
     #[default]
     Default,
     /// A limit of this many bytes. `u64::MAX` is not a size: [`MemoryLimit::from_bytes`]
