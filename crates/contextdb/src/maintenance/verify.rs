@@ -220,7 +220,7 @@ impl<'a> Walk<'a> {
         if row.cells.len() > table.meta.columns.len() {
             return Err(view.damaged(Damage::RowCells));
         }
-        load_beside(view, row, loaded)?;
+        check_large_values(view, row, loaded)?;
         for (index, id) in table.index_ids.iter().enumerate() {
             if index_name(table, index).starts_with("__pk_") {
                 continue;
@@ -243,7 +243,7 @@ impl<'a> Walk<'a> {
         if row.cells.len() > self.tables[at].meta.columns.len() {
             return Err(self.view.damaged(Damage::VersionCells));
         }
-        load_beside(self.view, row, loaded)?;
+        check_large_values(self.view, row, loaded)?;
         self.report.tables[at].versions += bytes;
         Ok(())
     }
@@ -461,7 +461,7 @@ fn undeclared(view: &View) -> crate::types::Error {
     view.damaged(Damage::Owner)
 }
 
-fn load_beside(view: &View, row: &Row, loaded: &mut Lease) -> Result<()> {
+fn check_large_values(view: &View, row: &Row, loaded: &mut Lease) -> Result<()> {
     let before = loaded.bytes();
     for cell in &row.cells {
         if let Cell::Beside(beside) = cell {
