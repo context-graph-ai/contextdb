@@ -113,7 +113,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
 
 #[test]
 fn ties_let_go_when_a_walk_turns_direct_take_their_room_with_them() {
-    use crate::query::search::{keep, let_go};
+    use crate::query::vector_search::{keep, let_go};
     let quota = Quota::new(Ceiling::Unlimited).expect("a statement quota");
     let mut held = quota.lease(0, "query").expect("a lease");
     let mut best = Vec::new();

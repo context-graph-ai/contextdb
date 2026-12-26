@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use super::expression::{EvalContext, Kept};
-use super::search::{self, Scope, Search};
 use super::select::{self, Given};
+use super::vector_search::{self, Scope, Search};
 use super::{Gateway, QueryResult, Reports, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
@@ -890,7 +890,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let further = usize::from(select.order_by.len() > 1);
     let k = search.most.saturating_add(further);
     let (mode, reader) = (&select.use_vector, given.gateway.identity());
-    let (bound, filter) = search::bound(select, &given.ctx);
+    let (bound, filter) = vector_search::bound(select, &given.ctx);
     let mode = mode.unwrap_or_else(|| vector.mode());
     let scope = Scope::new(table, search.qualifier, vector, given);
     // A narrowed handle is told nothing the state of the index decides: no partition is planned.
@@ -965,10 +965,10 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
-    let named = rest.is_some() && search::reads_named_keys(&source.choose(&[], &[])?, mode);
+    let named = rest.is_some() && vector_search::reads_named_keys(&source.choose(&[], &[])?, mode);
     let how = (mode, k, search.rank.is_some());
-    let decided = search::decide(&source, (table, &scope.key, rest), &planned, how)?;
-    let refused = search::refusal(mode, &planned, &decided, table.vector_ref(vector));
+    let decided = vector_search::decide(&source, (table, &scope.key, rest), &planned, how)?;
+    let refused = vector_search::refusal(mode, &planned, &decided, table.vector_ref(vector));
     for (partition, decided) in planned.iter().zip(&decided) {
         let route = match partition.route {
             Route::Exact => "exact",
@@ -1040,7 +1040,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     // A narrowed handle is told the refusal that what it may see decides, and no other.
     let owned = source.screen_owned(scope.context_leads());
     let index = table.vector_ref(vector);
-    let unseen = search::check_reader_sees_partitions(mode, owned, index).err();
+    let unseen = vector_search::check_reader_sees_partitions(mode, owned, index).err();
     if unseen.is_some() || !narrowed && keys.is_some() {
         match unseen.or(refused).map(|refused| refused.diagnostic()) {
             Some(told) => {

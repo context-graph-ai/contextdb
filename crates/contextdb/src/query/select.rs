@@ -11,10 +11,10 @@ use super::aggregate::{Grouped, Groups, spelled};
 use super::expression::{EvalContext, Scope, eval, most_bytes, numbers, reads, unbound};
 use super::graph::Graph;
 use super::row_visibility::{Gateway, Visible};
-use super::search::{self, Search};
 use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
 use super::spill::Keyed;
 use super::table::{self, Path};
+use super::vector_search::{self, Search};
 use super::window::{Numbered, Window};
 use super::{counts, join, row_overhead, subquery, union};
 use crate::memory::{Lease, Quota};
@@ -149,7 +149,7 @@ pub(super) fn one<'a>(
             // column is left open: neither changes what the search says.
             let explained = given.ctx.said.is_some();
             if explained {
-                let keys = search::Scope::new(table, qualifier, vector, given);
+                let keys = vector_search::Scope::new(table, qualifier, vector, given);
                 keys.keys(select.filter.as_ref())?;
                 scope.open = keys.unbound.take();
             }
