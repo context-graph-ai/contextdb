@@ -3,14 +3,14 @@ use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{SyncSender, TrySendError};
 
-thread_local! { static HOST: RefCell<Vec<*const OpenStore>> = const { RefCell::new(Vec::new()) }; }
-pub(crate) fn active(open: &OpenStore) -> bool {
-    HOST.with(|held| held.borrow().contains(&(open as *const OpenStore)))
+thread_local! { static IN_PLUG_IN_CALL: RefCell<Vec<*const OpenStore>> = const { RefCell::new(Vec::new()) }; }
+pub(crate) fn is_in_plug_in_call(open: &OpenStore) -> bool {
+    IN_PLUG_IN_CALL.with(|held| held.borrow().contains(&(open as *const OpenStore)))
 }
-struct Host;
-impl Drop for Host {
+struct PlugInCall;
+impl Drop for PlugInCall {
     fn drop(&mut self) {
-        HOST.with(|held| {
+        IN_PLUG_IN_CALL.with(|held| {
             held.borrow_mut().pop();
         });
     }
@@ -33,8 +33,8 @@ impl OpenStore {
         if self.plugin.is_none() {
             return call(&CorePlugin);
         }
-        HOST.with(|held| held.borrow_mut().push(self as *const OpenStore));
-        let _host = Host;
+        IN_PLUG_IN_CALL.with(|held| held.borrow_mut().push(self as *const OpenStore));
+        let _call = PlugInCall;
         let _locks = crate::memory::OuterLocks::take();
         call(self.plugin())
     }

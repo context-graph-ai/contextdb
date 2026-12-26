@@ -22,7 +22,7 @@ pub use crate::events::CommitEvent;
 use declarations::changed_sink;
 use lock::Guard;
 pub use observers::SubscriptionMetrics;
-pub(crate) use observers::{Sent, active};
+pub(crate) use observers::{Sent, is_in_plug_in_call};
 use save::ToStore;
 use settings::memory_ceiling;
 pub(crate) use staged::{
@@ -31,7 +31,7 @@ pub(crate) use staged::{
 pub(crate) use state::{CommittedState, KeptCommittedState};
 pub(crate) use transaction::CommitKind;
 pub use triggers::InSave;
-pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
+pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, is_in_callback};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use crate::types::excerpt;

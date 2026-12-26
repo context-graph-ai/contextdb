@@ -273,7 +273,7 @@ impl Writer {
     fn held_here(&self) -> bool {
         let retirements = &self.requests.retirements;
         self.open.signal.notice.here()
-            || crate::commit::running_here(&self.open)
+            || crate::commit::is_in_callback(&self.open)
             || listening_here(retirements)
             || retiring_here(retirements)
     }
@@ -564,7 +564,7 @@ impl Handle {
     /// The open store, refused on the firing thread during dispatch and after a failed write.
     fn opened(&self) -> Result<Statement<'_>> {
         let open = self.writer.enter()?;
-        if open.triggers.firing_here() || crate::commit::active(&open) {
+        if open.triggers.firing_here() || crate::commit::is_in_plug_in_call(&open) {
             return Err(Error::ControlInCallback);
         }
         open.store.valid()?;
