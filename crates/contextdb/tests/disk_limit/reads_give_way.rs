@@ -181,6 +181,81 @@ fn a_write_takes_the_temporary_files_of_a_sort_and_deletes_no_saved_event() {
     support::close(db);
 }
 
+/// A file that keeps every block of the disk while it has any: until then no other file gets one.
+#[cfg(target_os = "linux")]
+static KEEPS_THE_DISK: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn no_block_is_left() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let keeps = KEEPS_THE_DISK.lock().unwrap();
+    let blocks = |file: &std::fs::File| file.metadata().unwrap().blocks();
+    keeps.as_ref().is_some_and(|file| blocks(file) > 0)
+}
+
+/// Every positioned write of this test program, which the storage door does not see all of. The
+/// first byte of a file that has no block yet is refused while the disk has none left.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+extern "C" fn pwrite64(
+    fd: libc::c_int,
+    bytes: *const libc::c_void,
+    len: libc::size_t,
+    at: libc::off_t,
+) -> libc::ssize_t {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    if no_block_is_left() {
+        // SAFETY: the caller's file stays open through its call, and is not closed here.
+        let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        if file.metadata().is_ok_and(|file| file.blocks() == 0) {
+            // SAFETY: this is the calling thread's own error number.
+            unsafe { *libc::__errno_location() = libc::ENOSPC };
+            return -1;
+        }
+    }
+    // SAFETY: the caller's arguments, handed on as they came.
+    unsafe { libc::pwrite(fd, bytes, len, at) }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_takes_the_temporary_files_of_a_sort_when_the_disk_has_not_one_block_left() {
+    let folder = support::folder("no-block-left");
+    let data = folder.join("data");
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(support::failing_storage(move |call| match call {
+        support::Call::Resize(len)
+            if no_block_is_left() && len > std::fs::metadata(&data)?.len() =>
+        {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        _ => Ok(()),
+    }));
+    let db = support::open_with(&folder, options).unwrap();
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)");
+    let (reader, sorted) = sorted_on_disk(&db, &folder);
+    let mut cursor = reader.open_cursor(sorted, &params! {}).unwrap();
+    cursor.fetch(None).unwrap();
+    let spill = folder.join("spill");
+    let [sort] = &support::listing(&spill)[..] else {
+        panic!("the sort alone keeps rows in spill/");
+    };
+    let len = more_than_is_free(&db, &folder);
+    let rows = std::fs::File::open(spill.join(sort).join("data")).unwrap();
+    *KEEPS_THE_DISK.lock().unwrap() = Some(rows);
+    assert!(no_block_is_left(), "the sort holds what the disk had");
+
+    let written = insert_letters(&db, 97, len);
+    assert!(
+        written.is_ok() && !no_block_is_left(),
+        "the write needs what the sort holds, and to give that back takes no new block: \
+         {written:?}"
+    );
+    assert_ended_for_temporary_files(cursor.fetch(None).map(drop));
+    support::close(db);
+}
+
 #[test]
 fn a_write_the_room_of_old_rows_suffices_for_deletes_no_saved_event() {
     let folder = support::folder("reads-before-events");
@@ -639,7 +714,10 @@ fn an_update_that_ran_again_counts_the_rows_it_changed_once() {
 /// deleted, each of 3,000 letters.
 fn many_old_rows_held(name: &str) -> (Database, contextdb::ReadSession) {
     let folder = support::folder(name);
-    let db = support::open(&folder);
+    let mut options = DatabaseOpenOptions::default();
+    // The session is idle, so there is nobody to wait for.
+    options.callback_wait = Some(Duration::ZERO);
+    let db = support::open_with(&folder, options).unwrap();
     let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)";
     support::run(&db, &format!("{table} {}", support::NO_VERSIONS));
     let tx = db.transaction().unwrap();
