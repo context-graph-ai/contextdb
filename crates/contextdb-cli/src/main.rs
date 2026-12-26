@@ -334,7 +334,7 @@ fn run(
             let mut options = ReadSessionOptions::default();
             options.limits = args.limits();
             options.observer = Some(observer);
-            read(path, options, output)?
+            open_for_reading(path, options, output)?
         }
     });
     interrupt::install().expect("installing the Ctrl-C handler");
@@ -386,7 +386,11 @@ fn open_for_writing(
     Ok(db)
 }
 /// Every read session the shell opens on a store, which tells as a writer's open does.
-fn read(path: &Path, options: ReadSessionOptions, out: Output) -> contextdb::Result<ReadSession> {
+fn open_for_reading(
+    path: &Path,
+    options: ReadSessionOptions,
+    out: Output,
+) -> contextdb::Result<ReadSession> {
     let session = ReadSession::open_with_options(path, options)?;
     opened_past_damage(session.opened_past_damage()?, out);
     Ok(session)

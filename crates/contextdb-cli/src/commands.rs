@@ -37,7 +37,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
     let reader = |p: &Path| {
         let mut options = ReadSessionOptions::default();
         options.limits = args.limits();
-        read(p, options, output)
+        open_for_reading(p, options, output)
     };
     let printed = match command {
         Command::Snapshot {
