@@ -775,7 +775,7 @@ impl View {
         let a = self.told(record::decode_record(a.value(), &mut cover))?;
         let mut second = quota.peak_lease("compare row")?;
         let b = other.told(record::decode_record(b.value(), &mut second))?;
-        Ok(a.written == b.written
+        Ok(a.schema_version == b.schema_version
             && a.cells.len() == b.cells.len()
             && a.cells.iter().zip(&b.cells).all(|(a, b)| match (a, b) {
                 (super::Cell::Here(a), super::Cell::Here(b)) => eq(a, b),

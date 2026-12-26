@@ -359,7 +359,7 @@ impl Key {
 /// One stored row as a read returns it: one cell per column, in the order the row was written.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Row {
-    pub written: Option<u32>,
+    pub schema_version: Option<u32>,
     pub cells: Vec<Cell>,
     pub bytes: u64,
 }
@@ -597,7 +597,7 @@ fn shown(row: &StagedRow, cover: &mut PeakLease) -> Result<Option<Row>> {
     cover.cover(bytes)?;
     Ok(Some(Row {
         cells: join_cells(values.clone(), &row.left),
-        written: row.written,
+        schema_version: row.written,
         bytes,
     }))
 }

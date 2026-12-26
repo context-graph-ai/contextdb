@@ -160,7 +160,7 @@ fn put_cell(out: &mut impl Write, value: &Value, compact: Option<&Compact>) {
 pub(super) fn encode_row<E: From<types::Error>>(
     values: &[Value],
     compact: &[Compact],
-    (written, left): (Option<u32>, &[(usize, Beside)]),
+    (schema_version, left): (Option<u32>, &[(usize, Beside)]),
     cover: &mut PeakLease,
     mut beside: impl FnMut(Large<'_>) -> Result<u64, E>,
 ) -> Result<Vec<u8>, E> {
@@ -169,7 +169,7 @@ pub(super) fn encode_row<E: From<types::Error>>(
         (None, Value::Json(json)) => FRONT + json_len(json),
         (None, _) => value_len(value),
     };
-    let mut size = 5 * usize::from(written.is_some());
+    let mut size = 5 * usize::from(schema_version.is_some());
     let mut largest = 0;
     let mut streaming = false;
     for (at, value) in values.iter().enumerate() {
@@ -188,8 +188,8 @@ pub(super) fn encode_row<E: From<types::Error>>(
     }
     cover.cover((size + largest) as u64)?;
     let mut row = Vec::with_capacity(size);
-    if let Some(written) = written {
-        put(&mut row, WRITTEN, &written.to_le_bytes());
+    if let Some(version) = schema_version {
+        put(&mut row, WRITTEN, &version.to_le_bytes());
     }
     let mut record = Vec::with_capacity(largest);
     for (at, value) in values.iter().enumerate() {
@@ -399,7 +399,7 @@ pub(super) fn unsqueeze(
 /// Reads cells only after their lengths, tags and payloads have been checked.
 pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
     let row = unpack_row(row, cover)?;
-    let (written, cells) = match row.split_first_chunk::<5>() {
+    let (schema_version, cells) = match row.split_first_chunk::<5>() {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
         _ => (None, row.as_ref()),
     };
@@ -408,7 +408,7 @@ pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
     cover.cover(bytes)?;
     Ok(Row {
         cells: decode_row(cells, count)?,
-        written,
+        schema_version,
         bytes,
     })
 }
