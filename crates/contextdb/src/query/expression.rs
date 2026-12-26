@@ -759,33 +759,6 @@ pub(super) fn unbound(name: &str) -> Error {
     }
 }
 
-/// Whether the values of a row alone brought [`eval`] to refuse: a memory limit, a cancel or
-/// damage is no such refusal.
-pub(super) fn of_values(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Raised { .. }
-            | Error::AggregateMisplaced { .. }
-            | Error::ArithmeticNeedsNumbers
-            | Error::CannotCast { .. }
-            | Error::DistanceNeedsVectors
-            | Error::DivisionByZero
-            | Error::FunctionNotSupported { .. }
-            | Error::IntegerOutOfRange
-            | Error::InvalidUuid { .. }
-            | Error::NegateNeedsNumber
-            | Error::ParameterNotBound { .. }
-            | Error::RemainderOfReal
-            | Error::RowValueLengthsDiffer
-            | Error::RowValueMisplaced
-            | Error::SubqueryNotRun
-            | Error::TextComparedWithJson
-            | Error::TextIsNotJson
-            | Error::VectorLengthsDiffer
-            | Error::VectorNotFinite
-    )
-}
-
 /// The refusal of a call [`eval`] does not work out.
 pub(super) fn refused(name: &str) -> Error {
     Error::FunctionNotSupported {

@@ -279,12 +279,6 @@ impl<'a> Visible<'a> {
         }
     }
 
-    /// `None` for a row the reader may see, and otherwise the refusal of the rule that hides
-    /// it.
-    pub(crate) fn hidden(&mut self, row: &[Value], read: &dyn Read) -> Result<Option<Error>> {
-        self.refusal(|column| row.get(column), read, false)
-    }
-
     /// Refuses a new or changed row the reader may not write.
     pub(crate) fn may_write(&mut self, row: &[Value], read: &dyn Read) -> Result<()> {
         self.refusal(|column| row.get(column), read, true)?
@@ -481,9 +475,7 @@ impl Grants<'_> {
         let ctx = EvalContext::new(&self.params, 0, &kept);
         let source = Source::granting(Some(&self.filter), &ctx, read, seen)
             .reading(self.filtered.clone(), &self.filtered);
-        let mut path = source.choose(&[], &[])?;
-        // A grant row the reader may not see is no grant, however the lookup names it.
-        path.hidden_is_error = false;
+        let path = source.choose(&[], &[])?;
         let mut found = false;
         source.walk(&path, self.lease, |_, _, bytes, lease| {
             lease.shrink(bytes);

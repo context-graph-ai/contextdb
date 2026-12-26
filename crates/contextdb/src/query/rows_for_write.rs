@@ -135,7 +135,6 @@ fn walk(
     };
     let source = source.reading(filtered, asked.needed);
     let mut path = source.choose(&[], asked.assigned)?;
-    path.hidden_is_error = false;
     if let Some(keys) = asked.keys {
         lease.grow(keys.iter().map(|k| k.as_bytes().len() as u64 + 24).sum())?;
         path.reach = Reach::Keys(keys.to_vec());

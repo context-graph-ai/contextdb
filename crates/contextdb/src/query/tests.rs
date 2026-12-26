@@ -230,33 +230,3 @@ fn a_show_events_condition_charges_its_subqueries_values_once_directly_and_in_a_
     );
     assert_eq!(answers(&one, enough + 400 * value - 1), None);
 }
-
-#[test]
-fn a_hidden_row_hides_only_a_failure_of_its_values() {
-    use super::of_values;
-    use crate::{Error, MemoryHelp};
-    for refused in [
-        Error::DivisionByZero,
-        Error::Raised {
-            message: "private".into(),
-        },
-    ] {
-        assert!(of_values(&refused), "{refused}");
-    }
-    for refused in [
-        Error::TableNotAllowed {
-            table: "forbidden".into(),
-        },
-        Error::MemoryLimitExceeded {
-            operation: "a query",
-            requested_bytes: 123,
-            available_bytes: 12,
-            limit_bytes: 234,
-            help: MemoryHelp::OpenWithLimit,
-        },
-        Error::StatementTimeout,
-        Error::QueryCanceled,
-    ] {
-        assert!(!of_values(&refused), "{refused}");
-    }
-}

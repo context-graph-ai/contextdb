@@ -413,8 +413,8 @@ impl ReadSession {
     }
     /// The older versions of one row, newest first: each the row as it stood before a commit
     /// replaced or removed it, at most `n`, with `more` when there are others. `key` is
-    /// the primary key's values in order. A version the reader may not see refuses the call
-    /// with its row rule's refusal.
+    /// the primary key's values in order. A version the reader may not see is left out, and
+    /// `more` says nothing of it.
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
         let CommittedState { view, catalog } =

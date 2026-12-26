@@ -179,7 +179,10 @@ fn a_grant_matches_both_the_issuer_and_subject_of_a_service_principal() {
 
     grant(&db, 3, "service", "shipping", acl(3));
     grant(&db, 4, "agent", "billing", acl(3));
-    refused(&reader, by_key, Rule::Grant, "notes");
+    assert!(
+        texts(&reader, by_key).is_empty(),
+        "a grant to the same name of another kind, or to another name of the kind, shows no row"
+    );
 
     grant(&db, 5, "service", "billing", acl(3));
     assert_eq!(texts(&reader, by_key), ["note-5"]);
@@ -208,20 +211,18 @@ fn a_handle_with_a_context_and_a_principal_sees_only_granted_rows_of_its_context
     assert_eq!(ids(&both(&[1, 2], human("ana")), ALL_NOTES), [2, 4]);
     assert_eq!(ids(&both(&[1, 2], agent("nobody")), ALL_NOTES), [0_i64; 0]);
 
-    // Named by its key, a hidden row is refused by the rule that hid it, and the Context is
-    // asked before the grant: note 3 is granted and outside the Context, note 2 is inside it
-    // and not granted, note 4 is neither.
+    // Named by its key, a row that either rule hides is not there, as note 99 is not: note 3 is
+    // granted and outside the Context, note 2 is inside it and not granted, note 4 is neither.
+    // Note 7 is under no Context: it is outside every Context a handle can be narrowed to.
     let by_key = |id: i64| format!("SELECT payload FROM notes WHERE id = {id}");
     assert_eq!(texts(&reader, &by_key(1)), ["note-1"]);
-    refused(&reader, &by_key(3), Rule::Context, "notes");
-    refused(&reader, &by_key(2), Rule::Grant, "notes");
-    refused(&reader, &by_key(4), Rule::Context, "notes");
-    // Note 7 is under no Context: it is outside every Context a handle can be narrowed to.
-    refused(&reader, &by_key(7), Rule::Context, "notes");
-    assert!(texts(&reader, &by_key(99)).is_empty());
+    for id in [2, 3, 4, 7, 99] {
+        assert!(texts(&reader, &by_key(id)).is_empty(), "note {id}");
+    }
 
-    // All three rules on one table: a row that fails two is refused by the first asked, the
-    // Context, then the label, then the grant.
+    // All three rules on one table: a row that fails any is not there to be read, and one the
+    // handle writes is refused by the first it fails, the Context, then the label, then the
+    // grant.
     support::run(
         &db,
         "CREATE TABLE guarded (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID, label TEXT \
@@ -240,19 +241,17 @@ fn a_handle_with_a_context_and_a_principal_sees_only_granted_rows_of_its_context
         (4, 1, "internal", 2, Some(Rule::Label)),
         (5, 1, "public", 2, Some(Rule::Grant)),
     ] {
-        support::run(
-            &db,
-            &format!(
-                "INSERT INTO guarded VALUES ({id}, '{}', '{label}', '{}')",
-                context(context_number),
-                acl(acl_number)
-            ),
-        );
+        let row = |id| {
+            let (context, acl) = (context(context_number), acl(acl_number));
+            format!("INSERT INTO guarded VALUES ({id}, '{context}', '{label}', '{acl}')")
+        };
+        support::run(&db, &row(id));
         let by_key = format!("SELECT id FROM guarded WHERE id = {id}");
         match wanted {
             None => assert_eq!(ids(&triple, &by_key), [id], "row {id}"),
             Some(rule) => {
-                refused(&triple, &by_key, rule, "guarded");
+                assert!(ids(&triple, &by_key).is_empty(), "row {id}");
+                refused(&triple, &row(id + 10), rule, "guarded");
             }
         }
     }

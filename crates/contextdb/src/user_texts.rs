@@ -927,17 +927,15 @@ macro_rules! user_texts {
     /// `Principal::try_from`; no host acts as the engine.
     #[error("the engine's own principal, `system`, cannot be given to a handle, reader or sink")]
     PrincipalSystem,
-    /// A handle narrowed to some Contexts named, by its key, a row of another Context, or
-    /// wrote a row outside them.
+    /// A handle narrowed to some Contexts wrote a row outside them.
     #[error("context scope violation: this row of {table} is outside the Contexts this handle was \
              given")]
     ContextScopeViolation { table: String },
-    /// A handle narrowed by scope labels named, by its key, a row its labels do not allow, or
-    /// wrote one.
+    /// A handle narrowed by scope labels wrote a row its labels do not allow.
     #[error("scope label violation: this row of {table} is outside the labels this handle was \
              given")]
     ScopeLabelViolation { table: String },
-    /// A handle's principal holds no grant for the row it named by its key.
+    /// A handle wrote a row that its principal holds no grant for.
     #[error("access denied: this handle's principal holds no grant for this row of {table}")]
     AclDenied { table: String },
     /// A table with an `ACL REFERENCES` column was read through a narrowed handle that names

@@ -421,7 +421,7 @@ fn a_hidden_node_reached_on_the_way_is_left_out_with_no_error(
 }
 
 #[test]
-fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
+fn a_pattern_pinned_to_a_hidden_node_matches_nothing() {
     // Hidden by its Context.
     let db = partly_hidden("graph-pinned-context");
     let narrowed = in_contexts(&db, &[1]);
@@ -434,10 +434,11 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
         from(2, "(a)-[:E]->{1,3}(b)"),
         pattern("(a)-[:E]->(b)", &by_subquery),
     ] {
-        match narrowed.execute(&sql, &params! {}) {
-            Err(Error::ContextScopeViolation { .. }) => {}
-            other => panic!("{sql}\ngot {other:?}"),
-        }
+        assert!(
+            !support::rows(&db, &sql).is_empty(),
+            "{sql}: node 2 has edges"
+        );
+        assert_eq!(support::rows(&narrowed, &sql), reached(&[]), "{sql}");
     }
     // A node no row carries is hidden from nobody: the pattern is answered.
     assert_eq!(
@@ -492,10 +493,11 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
     edge(&db, 2, 11, 13, 1);
     edge(&db, 3, 12, 13, 1);
     let ann = db.scoped_with_constraints(None, None, Some(support::agent("ann")));
-    match ann.execute(&from(12, "(a)-[:E]->(b)"), &params! {}) {
-        Err(Error::AclDenied { .. }) => {}
-        other => panic!("a pattern pinned to a node with no grant got {other:?}"),
-    }
+    assert_eq!(
+        support::rows(&ann, &from(12, "(a)-[:E]->(b)")),
+        reached(&[]),
+        "a pattern pinned to a node with no grant"
+    );
     assert_eq!(
         support::rows(&ann, &from(11, "(a)-[:E]->(b)")),
         reached(&[(13, 1)])
@@ -521,10 +523,11 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
     edge(&db, 2, 22, 23, 1);
     let labels = label_set(&["public"]);
     let public = db.scoped_with_constraints(None, Some(labels), None);
-    match public.execute(&from(22, "(a)-[:E]->(b)"), &params! {}) {
-        Err(Error::ScopeLabelViolation { .. }) => {}
-        other => panic!("a pattern pinned to a node under another label got {other:?}"),
-    }
+    assert_eq!(
+        support::rows(&public, &from(22, "(a)-[:E]->(b)")),
+        reached(&[]),
+        "a pattern pinned to a node under another label"
+    );
     assert_eq!(
         support::rows(&public, &from(21, "(a)-[:E]->{1,2}(b)")),
         reached(&[])
@@ -532,17 +535,9 @@ fn a_pattern_pinned_to_a_hidden_node_is_refused_by_the_rule_that_hid_it() {
 }
 
 #[test]
-fn no_refusal_text_and_no_count_tells_of_a_hidden_node() {
+fn no_count_tells_of_a_hidden_node() {
     let db = partly_hidden("graph-tells-nothing");
     let narrowed = in_contexts(&db, &[1]);
-    let error = support::refusal(&narrowed, &from(2, "(a)-[:E]->(b)"));
-    let words = format!("{error} {error:?}");
-    for hidden in [node(2), context(2), node(3), node(5)] {
-        assert!(
-            !words.contains(&hidden.to_string()),
-            "the refusal names {hidden}: {words}"
-        );
-    }
     // A count over a walk counts what the handle is shown: nodes 4, 6, 1 and 5 of the seven.
     let count = format!(
         "WITH met AS (SELECT b_id FROM GRAPH_TABLE(edges MATCH (a)-[:E]->{{1,3}}(b) \
@@ -554,7 +549,7 @@ fn no_refusal_text_and_no_count_tells_of_a_hidden_node() {
 }
 
 #[test]
-fn a_pattern_that_meets_a_row_needing_a_grant_is_refused_unless_another_rule_hid_the_row() {
+fn a_node_whose_row_needs_a_grant_is_hidden_from_a_handle_with_no_principal() {
     let db = store(
         "graph-principal-required",
         &[
@@ -566,7 +561,7 @@ fn a_pattern_that_meets_a_row_needing_a_grant_is_refused_unless_another_rule_hid
         ],
     );
     // Node 30 is a file; node 41 is a document of Context 2, nodes 51 and 62 of Context 1. Every
-    // edge is under Context 1. The nodes 10, 11, 20, 40, 50 and 60 have no row.
+    // edge is under Context 1. The other nodes have no row.
     db.execute(
         "INSERT INTO files (id, acl_id) VALUES ($id, $acl)",
         &params! { "id" => node(30), "acl" => node(801) },
@@ -579,73 +574,126 @@ fn a_pattern_that_meets_a_row_needing_a_grant_is_refused_unless_another_rule_hid
         )
         .expect("a document");
     }
-    for (id, (a, b)) in [(10, 11), (20, 30), (40, 41), (50, 51), (60, 61), (61, 62)]
-        .into_iter()
-        .enumerate()
-    {
+    let edges = [
+        (10, 11),
+        (20, 30),
+        (30, 31),
+        (40, 41),
+        (41, 42),
+        (50, 51),
+        (51, 52),
+        (60, 61),
+        (61, 62),
+    ];
+    for (id, (a, b)) in edges.into_iter().enumerate() {
         edge(&db, id as i64 + 1, a, b, 1);
     }
     let narrowed = in_contexts(&db, &[1]);
     let host = db.scoped_with_constraints(None, None, Some(Principal::HOST));
-    let required = |table: &str| Error::PrincipalRequired {
-        table: table.to_owned(),
-    };
     let step = "(a)-[:E]->(b)";
     let walk = "(a)-[:E]->{1,2}(b)";
 
-    assert_eq!(
-        support::rows(&narrowed, &from(10, step)),
-        reached(&[(11, 1)]),
-        "a pattern that reaches only nodes no such row carries is answered"
+    // What each pattern gives a handle that may see everything, and what a narrowed one.
+    type Case<'a> = (
+        &'a ScopedDatabase,
+        u128,
+        &'a str,
+        &'a [(u128, i64)],
+        &'a [(u128, i64)],
+        &'a str,
     );
-    for (reader, start, pattern_text, wanted, why) in [
+    let cases: [Case<'_>; 9] = [
+        (
+            &narrowed,
+            10,
+            step,
+            &[(11, 1)],
+            &[(11, 1)],
+            "no such row is met",
+        ),
         (
             &narrowed,
             20,
-            step,
-            required("files"),
-            "a reach to a row of an access-controlled table",
+            walk,
+            &[(30, 1), (31, 2)],
+            &[],
+            "a file, and what lies behind it",
         ),
         (
             &narrowed,
             50,
-            step,
-            required("docs"),
-            "a document of the reader's Context at depth 1",
+            walk,
+            &[(51, 1), (52, 2)],
+            &[],
+            "a document of the reader's Context",
         ),
         (
             &narrowed,
             60,
             walk,
-            required("docs"),
-            "a document of the reader's Context at depth 2",
+            &[(61, 1), (62, 2)],
+            &[(61, 1)],
+            "a document at depth 2",
+        ),
+        (
+            &narrowed,
+            40,
+            walk,
+            &[(41, 1), (42, 2)],
+            &[],
+            "a document of another Context",
+        ),
+        (
+            &narrowed,
+            30,
+            step,
+            &[(31, 1)],
+            &[],
+            "a start that is a file",
+        ),
+        (
+            &narrowed,
+            41,
+            step,
+            &[(42, 1)],
+            &[],
+            "a start that is a document of another Context",
+        ),
+        (
+            &narrowed,
+            51,
+            step,
+            &[(52, 1)],
+            &[],
+            "a start that is a document of its own Context",
         ),
         (
             &host,
             20,
-            step,
-            required("files"),
-            "the principal System holds no grants",
+            walk,
+            &[(30, 1), (31, 2)],
+            &[],
+            "the host holds no grants",
         ),
-    ] {
+    ];
+    for (reader, start, pattern_text, all, shown, why) in cases {
+        let sql = from(start, pattern_text);
         assert_eq!(
-            support::refusal(reader, &from(start, pattern_text)).to_string(),
-            wanted.to_string(),
-            "{why} needs a handle that names a principal able to hold grants"
+            support::rows(&db, &sql),
+            reached(all),
+            "{why}: the whole graph"
+        );
+        assert_eq!(
+            support::rows(reader, &sql),
+            reached(shown),
+            "{why}: a refusal or the node itself would tell that the row is there"
         );
     }
-    assert_eq!(
-        support::rows(&narrowed, &from(40, step)),
-        reached(&[]),
-        "a document outside the reader's Contexts is hidden by that rule: no row and no error"
-    );
-    assert!(
-        matches!(
-            support::refusal(&narrowed, &from(41, step)),
-            Error::ContextScopeViolation { .. }
-        ),
-        "a start named that the Context rule hides is that rule's refusal"
-    );
+    // The statement that names the table itself is refused, for that is said of the table.
+    assert!(matches!(
+        support::refusal(&narrowed, "SELECT id FROM files"),
+        Error::PrincipalRequired { table } if table == "files"
+    ));
 }
 
 #[test]
