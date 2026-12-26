@@ -1521,3 +1521,77 @@ fn giving_old_rows_an_id_is_no_update() {
         "an UPDATE of a row is what leaves each of the three"
     );
 }
+
+#[test]
+fn every_old_row_is_found_by_its_made_id_when_the_rows_are_written_in_parts() {
+    const ROWS: i64 = 4000;
+    let folder = support::folder("added-ids-in-parts");
+    let db = support::open(&folder);
+    support::run(&db, support::NOTES);
+    // 2.4 MB of rows: a statement keeps 1 MiB of what it writes and then writes it out.
+    let body = "b".repeat(600);
+    let values: Vec<String> = (1..=ROWS).map(|id| format!("({id}, '{body}')")).collect();
+    support::run(
+        &db,
+        &format!("INSERT INTO notes (id, body) VALUES {}", values.join(", ")),
+    );
+    support::run(&db, ADD_REF);
+    let made = refs(&db);
+    assert_eq!(made.len(), 4000);
+    assert_found_by_ref(&db, &made, "after the ALTER");
+    db.verify().expect("each row and its index entry agree");
+
+    let db = support::reopen(db, &folder);
+    for made in [made[0], made[3999]] {
+        let again = format!("INSERT INTO notes (id, body, ref) VALUES (4001, 'new', '{made}')");
+        let refused = support::refusal(&db, &again);
+        assert!(
+            matches!(&refused, Error::UniqueViolation { column, .. } if column == "ref"),
+            "an id that an old row has cannot be saved a second time: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn an_added_id_stays_when_another_transaction_added_a_column_first() {
+    let folder = support::folder("added-id-other-column");
+    let db = notes_with_a_column_added(&folder, 5, DatabaseOpenOptions::default());
+    let tx = db.transaction().expect("begin");
+    support::run(&tx, ADD_REF);
+    let shown = refs(&tx);
+    support::run(
+        &db,
+        "ALTER TABLE notes ADD COLUMN other TEXT DEFAULT 'other'",
+    );
+    tx.commit().expect("commit the added column");
+    assert_eq!(
+        refs(&db),
+        shown,
+        "the ids that a SELECT showed inside the transaction are the ones saved"
+    );
+    assert_found_by_ref(&db, &shown, "after both columns are saved");
+}
+
+#[test]
+fn two_columns_added_in_one_transaction_share_no_id() {
+    // The clock stands, so nothing but the columns tells the ids of one row apart.
+    let now = Arc::new(AtomicU64::new(1_700_000_000_123));
+    let options = support::clock_options(Arc::new(support::Millis(now)));
+    let db = notes_with_a_column_added(&support::folder("added-ids-two-columns"), 5, options);
+    let tx = db.transaction().expect("begin");
+    for sql in [
+        "ALTER TABLE notes ADD COLUMN p UUID DEFAULT uuidv7()",
+        "ALTER TABLE notes DROP COLUMN note",
+        "ALTER TABLE notes ADD COLUMN q UUID DEFAULT uuidv7()",
+    ] {
+        support::run(&tx, sql);
+    }
+    tx.commit().expect("commit both columns");
+    let shown = support::rows(&db, "SELECT p, q FROM notes ORDER BY id");
+    let own: BTreeSet<String> = shown.iter().flatten().map(|id| format!("{id:?}")).collect();
+    assert_eq!(
+        own.len(),
+        10,
+        "the two columns give the five rows ten ids: {shown:?}"
+    );
+}
