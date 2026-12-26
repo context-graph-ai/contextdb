@@ -474,60 +474,6 @@ impl OpenStore {
         staged.check_rows(overtaken)
     }
 
-    /// Judge a write's declarations together against the catalog they make, but check what
-    /// each sink is owed against the latest committed view, even if the schema didn't change.
-    pub(super) fn check_declarations(
-        &self,
-        declared: &[Declaration],
-        catalog: &Catalog,
-        view: &View,
-        stored: &Catalog,
-    ) -> Result<()> {
-        for declaration in declared {
-            schema::check_declared(&declaration.plan, catalog)?;
-        }
-        for declaration in declared {
-            self.check_sink_kind(view, stored, &declaration.plan, Some(catalog))?;
-        }
-        Ok(())
-    }
-
-    /// Refuses a sink switched between a callback and a SQL function while deliveries wait for
-    /// it: waiting work keeps the kind it was routed to.
-    pub(super) fn check_sink_kind(
-        &self,
-        view: &View,
-        stored: &Catalog,
-        plan: &Plan,
-        catalog: Option<&Catalog>,
-    ) -> Result<()> {
-        if let Some(sink) = changed_sink(stored, plan, catalog)
-            && view
-                .sink_position(&sink.name, &mut self.quota.lease(0, "sink position")?)?
-                .is_some_and(|position| position.waiting > 0)
-        {
-            return Err(Error::SinkKindInUse {
-                sink: excerpt(&sink.name),
-            });
-        }
-        Ok(())
-    }
-
-    /// Stamps the retention of what a declaring write declared, in a catalog of its own.
-    fn stamp_declared_retention(&self, staged: &mut Staged) -> Result<()> {
-        if staged.kind != Staging::Schema {
-            return Ok(());
-        }
-        let (changes, quota) = (&mut staged.changes, &staged.quota);
-        let catalog = &mut staged.catalog;
-        if Arc::get_mut(catalog).is_none() {
-            *catalog = Arc::new(catalog.next(quota)?);
-        }
-        let own = Arc::get_mut(catalog).expect("the transaction's own catalog");
-        let plans = staged.declared.iter().map(|declaration| &declaration.plan);
-        own.stamp_retention(plans, changes, self.now_seconds(), quota)
-    }
-
     /// Finishes a commit once it is written to `data`:
     ///
     /// 1. A `PURGE` publishes the moment it erased to.
@@ -597,25 +543,5 @@ struct Written {
     event: CommitEvent,
     wake: u32,
     disk: Option<DiskMeasurement>,
-}
-
-/// The new sink when this write changes its delivery kind. Use the final declaration of
-/// the whole write, or the replacement itself when admitting a single statement.
-fn changed_sink<'a>(
-    stored: &Catalog,
-    plan: &'a Plan,
-    catalog: Option<&'a Catalog>,
-) -> Option<&'a SinkDecl> {
-    let Plan::DeclareNamed(Sink(sink), action) = plan else {
-        return None;
-    };
-    let (_, before) = stored.sink(&sink.name)?;
-    let after = match catalog {
-        Some(catalog) => catalog.sink(&sink.name)?.1,
-        None if *action == sql::ast::IfDeclared::Replace => sink,
-        None => return None,
-    };
-    let function = |sink: &SinkDecl| sink.sink_type.function().is_some();
-    (function(before) != function(after)).then_some(after)
 }
 
