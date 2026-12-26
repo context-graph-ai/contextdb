@@ -111,7 +111,9 @@ impl OpenStore {
             return Ok(false);
         }
         self.call_plug_in(|plugin| plugin.before_commit(&staged.changes, staged.source))
-            .inspect_err(|error| self.failed(&staged.changes, staged.source, error))?;
+            .inspect_err(|error| {
+                self.tell_plug_in_commit_failed(&staged.changes, staged.source, error)
+            })?;
         Ok(true)
     }
 

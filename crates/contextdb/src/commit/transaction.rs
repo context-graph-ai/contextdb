@@ -432,7 +432,7 @@ impl OpenStore {
         // a reader.
         let read = self.plugin.is_some().then_some(staged);
         drop(guard);
-        self.confirmed(read.as_ref(), event);
+        self.announce_commit(read.as_ref(), event);
         drop(read);
         // The write is saved, so a failure here is not its own. The job deletes what is left.
         let _ = self.delete_for_write(commit, left);
@@ -447,7 +447,7 @@ impl OpenStore {
         staged: Staged,
         error: Error,
     ) -> Refusal {
-        self.failed(&staged.changes, staged.source, &error);
+        self.tell_plug_in_commit_failed(&staged.changes, staged.source, &error);
         self.delete_old_events_after_refusal(guard, staged.release(), error)
     }
 

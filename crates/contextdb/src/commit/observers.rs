@@ -41,7 +41,12 @@ impl OpenStore {
     pub(crate) fn plugin(&self) -> &dyn DatabasePlugin {
         self.plugin.as_deref().unwrap_or(&CorePlugin)
     }
-    pub(crate) fn failed(&self, changes: &ChangeSet, source: CommitSource, error: &Error) {
+    pub(crate) fn tell_plug_in_commit_failed(
+        &self,
+        changes: &ChangeSet,
+        source: CommitSource,
+        error: &Error,
+    ) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.call_plug_in(|plugin| plugin.commit_failed(changes, source, error))
         }));
@@ -72,7 +77,7 @@ impl OpenStore {
         }));
         result
     }
-    pub(super) fn confirmed(&self, read: Option<&Staged>, event: CommitEvent) {
+    pub(super) fn announce_commit(&self, read: Option<&Staged>, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             read.map(|s| self.call_plug_in(|plugin| plugin.after_commit(&s.changes, s.source)))
         }));
