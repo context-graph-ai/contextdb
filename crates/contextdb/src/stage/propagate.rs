@@ -143,7 +143,7 @@ pub(super) fn run_queued(
             }
         } else {
             let edge = &table.rules.propagate_edges[place];
-            walk.along(table, edge, &values[0], changes, partitions)?;
+            walk.set_state_along_edges(table, edge, &values[0], changes, partitions)?;
         }
     }
     Ok(())
@@ -158,7 +158,7 @@ impl Walk<'_> {
     /// Moves the rows of `table` that an edge of the declared type joins to the row with this
     /// id, over every table of edges: OUTGOING follows an edge from its source to its target,
     /// INCOMING from its target to its source, and BOTH either way.
-    fn along(
+    fn set_state_along_edges(
         &mut self,
         table: &Table,
         edge: &EdgePropagation,
