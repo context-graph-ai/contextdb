@@ -144,7 +144,7 @@ fn minimum_writer_memory_bytes(file_bytes: u64) -> u64 {
     least.total_bytes() + crate::store::SETTING_COMMIT_BYTES
 }
 
-// ==== Around the save, for every commit. Called by `write_to_store` (`commit/save.rs`)
+// ==== Around the save, for every commit. Called by `save::to_disk`
 
 /// The limits a commit changes. While this lives, memory is given only below the lower of the old
 /// and the new limit, and this writer's files may grow to the higher disk limit. Dropped without

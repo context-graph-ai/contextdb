@@ -3,33 +3,31 @@
 use super::*;
 use crate::store::DiskMeasurement;
 
-impl OpenStore {
-    /// Writes the commit to `data` with `to_store`, with the limits it changes in force around
-    /// it, and puts them in force for good once it is written.
-    ///
-    /// A raised disk limit is in force for this writer during its own commit, so a store that is
-    /// full at the saved limit can still save the raise. Other programs see it only once it is
-    /// saved. If even the raised limit leaves no room, the refusal says so and clears the
-    /// write's missing pages, so no saved event is deleted just to raise the limit. A lower
-    /// memory limit holds the memory in use while it commits.
-    pub(super) fn write_to_store(
-        &self,
-        staged: &mut Staged,
-        to_store: ToStore,
-    ) -> Result<StoreCommit> {
-        let limits = settings::use_new_limits_during_save(self, staged)?;
-        let mut written = to_store(self, &mut staged.changes);
-        if staged.raised_disk_limit.is_some()
-            && matches!(written, Err(Error::DiskLimitExceeded { .. }))
-        {
-            staged.changes.missing_pages = None;
-            written = written.map_err(settings::explain_refused_raise);
-        }
-        let written = written?;
-        limits.put_in_force(self, staged);
-        Ok(written)
+/// Writes the commit to `data` with `to_store`, with the limits it changes in force around it,
+/// and puts them in force for good once it is written.
+///
+/// A raised disk limit is in force for this writer during its own commit, so a store that is full
+/// at the saved limit can still save the raise. Other programs see it only once it is saved. A
+/// lower memory limit holds the memory in use while it commits.
+pub(super) fn to_disk(
+    open: &OpenStore,
+    staged: &mut Staged,
+    to_store: ToStore,
+) -> Result<StoreCommit> {
+    let limits = settings::use_new_limits_during_save(open, staged)?;
+    let mut written = to_store(open, &mut staged.changes);
+    if staged.raised_disk_limit.is_some() && matches!(written, Err(Error::DiskLimitExceeded { .. }))
+    {
+        // No saved event is deleted to make room for a higher limit.
+        staged.changes.missing_pages = None;
+        written = written.map_err(settings::explain_refused_raise);
     }
+    let written = written?;
+    limits.put_in_force(open, staged);
+    Ok(written)
+}
 
+impl OpenStore {
     /// Writes the commit's changes to the store.
     pub(super) fn commit_to_store(&self, changes: &mut ChangeSet) -> Result<StoreCommit> {
         let commit = self.store.commit(changes)?;

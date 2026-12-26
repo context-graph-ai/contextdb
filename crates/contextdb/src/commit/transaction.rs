@@ -266,7 +266,7 @@ fn save(
     };
     let mut events = open.stage_events_of_commit(staged, kind, cause)?;
     let scan = open.stage_deletion_of_old_events_past_retention(staged, &events)?;
-    let StoreCommit { commit, disk } = open.write_to_store(staged, to_store)?;
+    let StoreCommit { commit, disk } = save::to_disk(open, staged, to_store)?;
     // It is on the disk. A call that is out for a sink that moved counts no more.
     for sink in &staged.changes.void_sinks {
         open.sink_calls.make_void(sink);
