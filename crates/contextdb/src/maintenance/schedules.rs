@@ -1,4 +1,4 @@
-//! Run schedules or save their ticks, without holding the turn across a callback.
+//! Run schedules or save their ticks, without holding the commit lock across a callback.
 use super::{
     jobs::*,
     user_code::{self, ReportedFailure},

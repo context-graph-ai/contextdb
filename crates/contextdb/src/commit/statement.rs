@@ -71,7 +71,7 @@ impl InSave<'_> {
 }
 
 impl Stage<'_> {
-    /// Runs one planned statement through the store whose turn this is.
+    /// Runs one planned statement through the store whose commit lock this holds.
     pub(crate) fn run(
         &mut self,
         plan: &Plan,
@@ -139,7 +139,7 @@ impl OpenStore {
         match plan.effect() {
             Effect::Declares => {
                 // Standalone statements and definitions notified the host before taking the
-                // turn. A transaction or callback first has to admit this statement above.
+                // commit lock. A transaction or callback first has to admit this statement above.
                 if staged.source == CommitSource::User || self.triggers.firing_here() {
                     self.host(|plugin| plugin.on_ddl(text))?;
                 }
@@ -249,8 +249,8 @@ impl OpenStore {
         result
     }
 
-    /// Checks authority and required host code for a statement before it runs or waits for a turn.
-    /// Before taking a turn, check dependencies against the latest declarations. In a
+    /// Checks authority and required host code for a statement before it runs or waits for the
+    /// lock. Before taking the lock, check dependencies against the latest declarations. In a
     /// transaction the final declarations are checked together and its own triggers apply.
     pub(crate) fn admit_statement(
         &self,

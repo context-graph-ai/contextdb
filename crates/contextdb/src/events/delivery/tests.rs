@@ -6,7 +6,7 @@ use crate::types::Ceiling;
 
 /// The registry tells a connection by its generation alone, through its own entry lent to
 /// `ConnectedSink::is`, which has no `Arc` to clone: a caller comparing connections under the
-/// writer's turn never holds the code, and the registry stays its only holder.
+/// commit lock never holds the code, and the registry stays its only holder.
 #[test]
 fn a_connection_is_compared_through_its_lent_entry_and_never_held() {
     let quota = Quota::new(Ceiling::Unlimited).expect("a quota");

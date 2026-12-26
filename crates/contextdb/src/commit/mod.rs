@@ -186,12 +186,12 @@ impl DatabaseOpenOptions {
     /// definitions declare it, the one added last counts. A declaration that no definition
     /// names stays in the store.
     ///
-    /// Everything new or replaced is saved in one commit. When nothing is, no commit is made.
-    /// A refused statement refuses the open with [`crate::Error::DefinitionLineRefused`], which
+    /// Everything new or replaced is saved in one commit. When nothing is, no commit is made. A
+    /// refused statement refuses the open with [`crate::Error::DefinitionLineRefused`], which
     /// holds the name, the line and the statement's own error, and text that does not read with
-    /// [`crate::Error::DefinitionRefused`]. A refusal for memory, for the disk or by a cancel is its own kind. None of the
-    /// declarations and none of their events is then saved, and a store this open would have
-    /// created is not left behind.
+    /// [`crate::Error::DefinitionRefused`]. A refusal for memory, for the disk or by a cancel is
+    /// its own kind. None of the declarations and none of their events is then saved, and a store
+    /// this open would have created is not left behind.
     ///
     /// ```
     /// let folder = std::env::temp_dir().join(format!("definition-doc-{}", std::process::id()));
@@ -297,7 +297,8 @@ pub(crate) struct OpenStore {
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
     extra_room_target: std::sync::atomic::AtomicU64,
-    /// Committed retention scan progress. Only the turn's holder exchanges it under this mutex.
+    /// Committed retention scan progress. Only the holder of the commit lock exchanges it under
+    /// this mutex.
     retention: Mutex<crate::store::Retention>,
     pub(crate) cancelled: std::sync::atomic::AtomicU64,
     /// A trigger in a save observes explicit cancellation, never shutdown.
@@ -577,7 +578,7 @@ impl OpenStore {
         let pending = unnamed;
         drop(open.acquire_commit_lock()?);
         if !definitions.is_empty() && open.rehearse(&listed)? {
-            // Only a raise can help these definitions fit. It takes the turn immediately.
+            // Only a raise can help these definitions fit. It takes the commit lock immediately.
             if let Some(limit) = options.disk_limit.map(Declared::from)
                 && crate::settings::disk_ceiling(limit) > disk_started_under
             {

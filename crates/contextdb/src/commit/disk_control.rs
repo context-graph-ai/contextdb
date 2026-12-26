@@ -38,7 +38,7 @@
 //! # Event retention
 //!
 //! A write deletes old events over the size limit: a first batch in its own commit and the rest
-//! after it lets the turn go, taking the turn again for each batch. The job deletes any excess
+//! after it lets the commit lock go, taking it again for each batch. The job deletes any excess
 //! left, events past their age and those past a newly declared limit. A sink is owed an
 //! event while its scan of the log has not yet passed the event, or while a delivery of the
 //! event to it is still pending. Retention never deletes an event owed to a sink that declares
@@ -95,12 +95,12 @@ enum RoomStep {
 }
 
 impl OpenStore {
-    /// Takes the writer's turn for a host write first, and then deletes old events while
-    /// holding it. Each time it takes the turn it runs `check`. If `check` fails, its error is
-    /// returned and nothing is deleted. Otherwise, still holding the turn, it deletes the oldest
-    /// saved events, in commits of their own, while the disk is short of room or events are
-    /// past retention, and then returns the turn to the caller for the write. If there is still
-    /// no room, the writer waits outside the turn while a job can free space.
+    /// Takes the commit lock for a host write first, and then deletes old events while holding
+    /// it. Each time it takes the commit lock it runs `check`. If `check` fails, its error is
+    /// returned and nothing is deleted. Otherwise, still holding the commit lock, it deletes the
+    /// oldest saved events, in commits of their own, while the disk is short of room or events
+    /// are past retention, and then returns the commit lock to the caller for the write. If there
+    /// is still no room, the writer waits outside the commit lock while a job can free space.
     pub(crate) fn writing_turn_after_deleting_old_events(
         &self,
         check: &dyn Fn() -> Result<()>,
@@ -109,7 +109,7 @@ impl OpenStore {
             .map(|(guard, ())| guard)
     }
 
-    /// Checks the write under each newly acquired turn. A disk-limit raise proceeds
+    /// Checks the write under each newly acquired lock. A disk-limit raise proceeds
     /// immediately so its commit can use the additional room.
     pub(super) fn checked_writing_turn<T>(
         &self,
@@ -139,8 +139,8 @@ impl OpenStore {
         }
     }
 
-    /// Under the turn, deletes the oldest saved events while the disk is short of room or the
-    /// log is past its retention limits. Answers the disk usage when there is still no room.
+    /// Under the commit lock, deletes the oldest saved events while the disk is short of room or
+    /// the log is past its retention limits. Answers the disk usage when there is still no room.
     pub(super) fn delete_old_events_before_write(
         &self,
         guard: &Guard<'_>,
@@ -178,7 +178,7 @@ impl OpenStore {
         ))
     }
 
-    /// Makes room for a write at the disk limit, under the turn. The pages needed are
+    /// Makes room for a write at the disk limit, under the commit lock. The pages needed are
     /// `ROOM_PAGES`, or the extra free-space target an earlier refusal set when that is more.
     ///
     /// While fewer pages are free than that, it deletes batches of the oldest saved events.
@@ -241,9 +241,9 @@ impl OpenStore {
     /// deleted, and a refused raise of the disk limit clears them; a hook's refusal has none.
     ///
     /// `missing_pages` is what `ChangeSet::record_write_shortfall` (`store/old_events.rs`)
-    /// counted. The callers are a refused commit (`commit/turn.rs`), a statement refused while it
-    /// stages a part (`Database::execute` in `database/mod.rs`) and a function sink's delivery
-    /// refused for room (`maintenance/event_delivery/sql.rs`).
+    /// counted. The callers are a refused commit (`commit/transaction.rs`), a statement refused
+    /// while it stages a part (`Database::execute` in `database/mod.rs`) and a function sink's
+    /// delivery refused for room (`maintenance/event_delivery/sql.rs`).
     pub(crate) fn delete_old_events_for_missing_room(
         &self,
         guard: &Guard<'_>,
@@ -304,14 +304,14 @@ impl OpenStore {
         Ok(deleted)
     }
 
-    /// Once the write `commit` has let the turn go, retires up to `left` more events, as many as
-    /// it added less those it already deleted. Each batch takes the turn behind whoever waits.
-    /// The write's own events stay even if they alone exceed the limit.
+    /// Once the write `commit` has let the lock go, retires up to `left` more events, as many as
+    /// it added less those it already deleted. Each batch takes the commit lock behind whoever
+    /// waits. The write's own events stay even if they alone exceed the limit.
     pub(super) fn delete_for_write(&self, commit: TxId, mut left: u64) -> Result<()> {
         let holds = SinkDecl::holds_events_past_retention;
         let last = Some(TxId(commit.0 - 1));
         while left > 0 {
-            // A writer's turn, which waits behind at most one job.
+            // The lock of a writer, which waits behind at most one job.
             let guard = self.acquire_commit_lock()?;
             let keep = retention_size_ceiling(&self.newest()?.0)?;
             // A failed batch leaves the cache empty, so the job starts at the oldest event.
@@ -329,7 +329,7 @@ impl OpenStore {
         Ok(())
     }
 
-    /// Applies the log's size and age limits while holding the writer's turn, in batches that
+    /// Applies the log's size and age limits while holding the commit lock, in batches that
     /// each read at most `DELETE_BATCH_KEYS` events, kept ones included.
     pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
         let guard = self.acquire_commit_lock_for_job()?;
@@ -440,9 +440,9 @@ fn no_room(usage: crate::store::DiskUsage, help: DiskHelp) -> Error {
 }
 
 impl Guard<'_> {
-    /// Deletes the oldest saved events under this turn while the disk is short of room or the
+    /// Deletes the oldest saved events under this lock while the disk is short of room or the
     /// log is past its retention limits. Refuses a remaining shortage at once, without waiting for
-    /// maintenance, and otherwise answers this same turn.
+    /// maintenance, and otherwise answers this same lock.
     pub(crate) fn delete_old_events_without_waiting(self) -> Result<Self> {
         let open = self.open;
         match open.delete_old_events_before_write(&self)? {

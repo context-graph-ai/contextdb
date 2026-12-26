@@ -137,7 +137,7 @@ pub(super) fn asked_sink(
 }
 
 /// Moves the position of the sink declared as `asked` to `to`, with the writer's
-/// turn held. A sink a DROP SINK removed while this waited is refused, even when one was
+/// commit lock held. A sink a DROP SINK removed while this waited is refused, even when one was
 /// declared again under its name, and no position is made or moved. The write goes through to
 /// the data file in parts, so removing a backlog of any length holds a bounded part of it in
 /// memory, and still commits once.
@@ -183,7 +183,7 @@ pub(super) fn outside_sink(open: &super::OpenStore, statement: &str) -> Result<(
 }
 
 /// Stages administrative bookkeeping and commits it while the
-/// writer's turn is held. A statement refused for room as it stages a part deletes the oldest
+/// commit lock is held. A statement refused for room as it stages a part deletes the oldest
 /// saved events that make the room it missed, as any refused write does.
 pub(super) fn commit_bookkeeping(
     open: &super::OpenStore,

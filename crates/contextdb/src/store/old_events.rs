@@ -65,7 +65,7 @@ pub(crate) enum Earliest {
 }
 
 /// What the scan of the oldest events has learned, kept between writes. The writer takes it
-/// while it holds its turn and puts it back only with progress that was committed.
+/// while it holds the commit lock and puts it back only with progress that was committed.
 #[derive(Default)]
 pub(crate) struct Retention {
     /// Tables that may have saved row events. Unknown after open, until a full walk or
@@ -552,9 +552,9 @@ impl ChangeSet {
     }
 
     /// Erases one row event: its values, its slices and its pending deliveries. Sinks still owed
-    /// it settle each delivery and keep their missed mark. `EVENT_BYTES` loses what the erased record
-    /// no longer takes. Deleting old events later in this commit counts the event at its erased
-    /// size.
+    /// it settle each delivery and keep their missed mark. `EVENT_BYTES` loses what the erased
+    /// record no longer takes. Deleting old events later in this commit counts the event at its
+    /// erased size.
     pub(crate) fn erase_event(&mut self, id: EventId) -> Result<()> {
         let at = key(id);
         let mut sinks = SinkChanges::new(self.reserved.split(0));

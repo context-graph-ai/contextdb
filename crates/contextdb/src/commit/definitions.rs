@@ -1,5 +1,5 @@
 //! Applies the definitions a program gives when it opens a store for writing: all of them in
-//! one commit, or none. They are read and rehearsed before the writer's turn is taken, so a
+//! one commit, or none. They are read and rehearsed before the commit lock is taken, so a
 //! refused definition deletes no old event to make room, and a store the open creates gets its
 //! name `data` only after the commit.
 
@@ -69,7 +69,7 @@ impl ReadStatement<'_> {
 impl OpenStore {
     /// Reads every definition into its statements, and finds for each whether a later
     /// definition declares the same thing. The text and plans are held under `quota`, the limit
-    /// the store remembers, before the writer's turn is taken.
+    /// the store remembers, before the commit lock is taken.
     pub(super) fn read_definitions<'t>(
         definitions: &'t [Definition],
         quota: &Quota,
@@ -97,9 +97,9 @@ impl OpenStore {
         })
     }
 
-    /// Runs the definitions once on work that is thrown away, without the writer's turn and
+    /// Runs the definitions once on work that is thrown away, without the commit lock and
     /// without writing to the disk. The plug-in hears each statement here, and every refusal a
-    /// statement can meet comes here, before the turn is taken, so it deletes no old event to
+    /// statement can meet comes here, before the lock is taken, so it deletes no old event to
     /// make room. An index on a table the store holds is compared with the store but not
     /// filled: the commit fills it, writing to the disk. Answers whether anything is to be
     /// declared.
@@ -115,7 +115,7 @@ impl OpenStore {
         Ok(true)
     }
 
-    /// Applies the definitions under the writer's `turn`, in one transaction written through to
+    /// Applies the definitions under the commit lock, in one transaction written through to
     /// the disk and committed as a user's commit with the host as its principal. They were
     /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
     pub(super) fn define(&self, guard: Guard<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {

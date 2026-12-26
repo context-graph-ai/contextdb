@@ -134,8 +134,9 @@ impl OpenStore {
     }
 }
 
-/// A disk limit raised for this writer alone, under its turn, while the commit that saves the
-/// raise runs. When it is dropped, the raise is taken away, whether the commit went in or not.
+/// A disk limit raised for this writer alone, under the commit lock, while the commit that saves
+/// the raise runs. When it is dropped, the raise is taken away, whether the commit went in or
+/// not.
 pub(super) struct Raised<'s>(&'s Store);
 
 impl<'s> Raised<'s> {

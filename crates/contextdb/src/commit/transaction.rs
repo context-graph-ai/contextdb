@@ -1,8 +1,8 @@
-//! The writer's turn. A store commits one write at a time, and this file is where it does.
+//! The life of a transaction. A store commits one write at a time, and this file is where it does.
 //!
-//! A write first takes the turn. Only one write holds it at a time, and the work it staged can
-//! be committed only by the turn that holds it. A transaction's work waits outside the turn,
-//! as a `Draft`, until it commits.
+//! A write first takes the commit lock. Only one write holds it at a time, and the work it staged
+//! can be committed only under that lock. A transaction's work waits outside the commit lock, as
+//! a `Draft`, until it commits.
 //!
 //! Committing then runs in five steps, in this order:
 //!
@@ -13,9 +13,9 @@
 //!    `PURGE` or a `DROP TABLE`.
 //! 4. Stage the commit's summary and events, then the deletion of one batch of the oldest saved
 //!    events past the log's retention limits.
-//! 5. Write it all to `data` in one storage commit and publish the new moment. Then let go of
-//!    the turn, and only after that tell the plug-in and subscribers and delete the rest of the
-//!    old events the write gives way to.
+//! 5. Write it all to `data` in one storage commit and publish the new moment. Then let go of the
+//!    commit lock, and only after that tell the plug-in and subscribers and delete the rest of
+//!    the old events the write gives way to.
 //!
 //! When any step is refused, the write's storage transaction is ended first, since it holds the
 //! pages that deleting the oldest saved events would free; then those events are deleted when
@@ -40,10 +40,10 @@ impl Draft {
             transaction: _count,
             ..
         } = self;
-        // An empty transaction still checks its row guards under the turn, without deleting old
-        // events as a writing turn would. A writing turn checks the schema and the cascade
-        // depth against the newest commit before deleting old events.
-        // A declaration that staged nothing can change the catalog when run again.
+        // An empty transaction still checks its row guards under the commit lock, without
+        // deleting old events as a writing commit would. A writing commit checks the schema and
+        // the cascade depth against the newest commit before deleting old events. A declaration
+        // that staged nothing can change the catalog when run again.
         let guard = if staged.changes.is_empty()
             && staged.declared.is_empty()
             && staged.erasing != Erasure::Purge
@@ -64,8 +64,8 @@ impl<'a> Guard<'a> {
 }
 
 impl Stage<'_> {
-    /// Commits the work through the one commit function of the store whose turn it holds.
-    /// Saves the work and its events in one transaction under the held turn.
+    /// Commits the work through the one commit function of the store whose commit lock it holds.
+    /// Saves the work and its events in one transaction under the commit lock.
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {
         self.commit_delivery(kind).map_err(Refusal::into_error)
     }
@@ -99,10 +99,10 @@ impl Stage<'_> {
     }
 
     /// Commits a user's DROP SINK of `dropping` as [`Self::commit`] does. Once the drop is
-    /// written, still under the turn, the sink's code connected to the dropped declaration and
-    /// its counters are taken away, so a sink declared again under the name starts disconnected
-    /// and counts from nothing. The code comes back beside the result, for the statement to let
-    /// go once it holds no lock.
+    /// written, still under the commit lock, the sink's code connected to the dropped declaration
+    /// and its counters are taken away, so a sink declared again under the name starts
+    /// disconnected and counts from nothing. The code comes back beside the result, for the
+    /// statement to let go once it holds no lock.
     pub(crate) fn commit_dropping_sink(self, dropping: &str) -> (Result<()>, Detached) {
         let Stage(staged, guard) = self;
         let open = guard.open;
@@ -138,7 +138,7 @@ impl Stage<'_> {
     }
 
     /// Keeps successful work for commit. On a write-through shortfall, releases the
-    /// staged work and, still holding the writer's turn, deletes the
+    /// staged work and, still holding the commit lock, deletes the
     /// oldest saved events to make the room it missed, before another writer can commit or
     /// change the disk limit.
     pub(crate) fn finish_staging<T>(
@@ -158,7 +158,7 @@ impl Stage<'_> {
 }
 
 impl OpenStore {
-    /// Commits a write under the turn it holds, in the five steps the module doc lists, writing
+    /// Commits a write under the commit lock, in the five steps the module doc lists, writing
     /// it to the store with `to_store`. Answers the disk `to_store` measured, if it does.
     fn commit_as(
         &self,
@@ -286,8 +286,8 @@ impl OpenStore {
         }
         let stored = self.adopt(commit, staged.catalog.clone(), vectors.totals);
         *locked(&self.retention) = saved.retention;
-        // Registration checks the published catalog while holding the callback lock. Any
-        // callback registered against the old one is now ours to release after the turn.
+        // Registration checks the published catalog while holding the callback lock. Any callback
+        // registered against the old one is now ours to release after the commit lock is let go.
         for declaration in &mut staged.declared {
             if declaration.effect != CatalogEffect::Unchanged {
                 match &declaration.plan {
@@ -407,8 +407,8 @@ impl OpenStore {
     /// 1. A `PURGE` publishes the moment it erased to.
     /// 2. Maintenance or delivery is woken when there is work for it.
     /// 3. The commit's own memory and snapshot are given back, or after step 4 with a plug-in.
-    /// 4. The turn is let go, and the plug-in and subscribers hear of the commit.
-    /// 5. Old events the first batch left are deleted, each batch under a turn of its own.
+    /// 4. The commit lock is let go, and the plug-in and subscribers hear of the commit.
+    /// 5. Old events the first batch left are deleted, each batch under the lock taken anew.
     fn after_commit(
         &self,
         guard: Guard<'_>,
@@ -426,7 +426,8 @@ impl OpenStore {
             self.signal.name(wake);
         }
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
-        // Past the turn only the plug-in reads the write's snapshot, and counts as a reader.
+        // With the commit lock let go, only the plug-in reads the write's snapshot, and counts as
+        // a reader.
         let read = self.plugin.is_some().then_some(staged);
         drop(guard);
         self.confirmed(read.as_ref(), event);

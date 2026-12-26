@@ -65,7 +65,7 @@ pub(crate) struct Declaration {
     /// What its last run did to the catalog. One that changed nothing, such as `CREATE TABLE
     /// IF NOT EXISTS` on a table that exists, saves no event.
     pub(crate) effect: CatalogEffect,
-    /// A replaced callback, kept here until the writer's turn has been released.
+    /// A replaced callback, kept here until the commit lock has been released.
     pub(crate) detached: Detached,
 }
 
@@ -106,8 +106,8 @@ impl Draft {
     }
 }
 
-/// Work staged under the turn it holds, to be committed by that turn alone. It lends out its
-/// parts, never the work as a whole. The work comes first: its snapshot is let go before the turn.
+/// Work staged under the commit lock, to be committed under that lock alone. It lends out its
+/// parts, never the work as a whole. The work comes first: its snapshot is let go before the lock.
 pub(crate) struct Stage<'a>(pub(super) Staged, pub(super) Guard<'a>);
 
 impl std::ops::Deref for Stage<'_> {
@@ -145,7 +145,7 @@ impl OpenStore {
 }
 
 impl<'a> Guard<'a> {
-    /// Work begun under the turn, numbered at its commit.
+    /// Work begun under the commit lock, numbered at its commit.
     pub(crate) fn begin(self) -> Result<Stage<'a>> {
         let staged = self.open.begin()?;
         Ok(Stage(staged, self))
@@ -157,7 +157,7 @@ impl<'a> Guard<'a> {
         self.stage(!matches!(plan, Plan::Insert(_)), reader)
     }
 
-    /// A statement's transaction begun under the turn for `reader`, numbered before it runs,
+    /// A statement's transaction begun under the commit lock for `reader`, numbered before it runs,
     /// and written through when `through` says so.
     pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
         let mut stage = self.begin()?;

@@ -180,8 +180,8 @@ pub enum CloseError<A = Full> {
 }
 
 impl<A> CloseError<A> {
-    /// The refusal as an [`Error`]: `StillHeld` is a [`crate::Error::StoreStillHeld`] that names the
-    /// store, `Failed` its failure.
+    /// The refusal as an [`Error`]: `StillHeld` is a [`crate::Error::StoreStillHeld`] that names
+    /// the store, `Failed` its failure.
     pub fn into_error(self) -> Error {
         match self {
             CloseError::StillHeld(db) => Error::StoreStillHeld {
@@ -336,10 +336,10 @@ impl Database {
 
     /// [`Database::open`] with options.
     ///
-    /// The default waits without a deadline and starts the background jobs. For one
-    /// attempt on contention, pass the current clock time as `deadline`. An open of a store this process already writes
-    /// is refused at once unless you give a deadline or cancel; use `clone()` for a second
-    /// handle.
+    /// The default waits without a deadline and starts the background jobs. For one attempt on
+    /// contention, pass the current clock time as `deadline`. An open of a store this process
+    /// already writes is refused at once unless you give a deadline or cancel; use `clone()` for
+    /// a second handle.
     ///
     /// # Errors
     ///
@@ -454,13 +454,13 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::MemoryLimitExceeded`] when the limit is below the smallest this open
-    /// can take: 1 MiB, its page and plan caches, what open transactions and live results
-    /// hold, and the room to commit one setting. That is never less than the open's floor, and is more for a store opened
-    /// with no limit in force. The refusal names it; a limit below the caches of a store opened
-    /// under a larger limit is given as [`DatabaseOpenOptions::memory_limit`] when the store is
-    /// opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both cases, and
-    /// when a plug-in refuses or panics in its commit, the limit stays what it was.
+    /// [`crate::Error::MemoryLimitExceeded`] when the limit is below the smallest this open can
+    /// take: 1 MiB, its page and plan caches, what open transactions and live results hold, and
+    /// the room to commit one setting. That is never less than the open's floor, and is more for
+    /// a store opened with no limit in force. The refusal names it; a limit below the caches of a
+    /// store opened under a larger limit is given as [`DatabaseOpenOptions::memory_limit`] when
+    /// the store is opened. [`crate::Error::StoreIo`] when the commit cannot be written. In both
+    /// cases, and when a plug-in refuses or panics in its commit, the limit stays what it was.
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
@@ -657,8 +657,8 @@ impl<A> Database<A> {
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
-    /// Inherits this handle's contexts, labels and principal. Opens the store files again
-    /// and reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
+    /// Inherits this handle's contexts, labels and principal. Opens the store files again and
+    /// reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
     ///
     /// # Errors
     ///
@@ -671,8 +671,8 @@ impl<A> Database<A> {
     ///
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     ///
-    /// Inherits this handle's contexts, labels and principal. Opens the store files again
-    /// and reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
+    /// Inherits this handle's contexts, labels and principal. Opens the store files again and
+    /// reserves separate page/plan caches; `limits.memory` must admit at least 11,018,240 bytes.
     ///
     /// # Errors
     ///
@@ -704,7 +704,8 @@ impl<A> Database<A> {
     }
 
     /// A table as it was declared, as of the newest commit: its columns, its UNIQUE rules, its
-    /// indexes and the options `TableMeta` has fields for. A primary key column is not nullable, however the key was written.
+    /// indexes and the options `TableMeta` has fields for. A primary key column is not nullable,
+    /// however the key was written.
     ///
     /// # Errors
     ///
@@ -878,8 +879,8 @@ impl<A> Database<A> {
                 });
             }
             if matches!(effect, Effect::Declares | Effect::WritesRows) {
-                // Checked before the writing turn and before `on_ddl`, so an unauthorized
-                // statement never waits for a turn, deletes old events, or reaches the plug-in.
+                // Checked before the commit lock and before `on_ddl`, so an unauthorized
+                // statement never waits for the lock, deletes old events, or reaches the plug-in.
                 let trial = query::Work::unlimited(reader, open.stop(generation));
                 let admit = || open.admit_statement(&plan, None, &trial);
                 admit()?;
@@ -1009,13 +1010,14 @@ impl<A> Database<A> {
 
     /// A table's declaration as SQL text, as of the newest commit: the `CREATE TABLE` statement
     /// that would declare the table as it stands, with every clause left at its default not
-    /// written (except `MAX_PARTITIONS`, which is printed for every column with a `PARTITION_KEY`), then one `CREATE INDEX` statement for each index that was made with one. Each
-    /// statement ends with `;` and a new line.
+    /// written (except `MAX_PARTITIONS`, which is printed for every column with a
+    /// `PARTITION_KEY`), then one `CREATE INDEX` statement for each index that was made with one.
+    /// Each statement ends with `;` and a new line.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::TableNotFound`] when the store has no table of this name. The answer is not read
-    /// from the disk. Metadata reads are charged and bounded by the reader quota.
+    /// [`crate::Error::TableNotFound`] when the store has no table of this name. The answer is
+    /// not read from the disk. Metadata reads are charged and bounded by the reader quota.
     /// `ControlInCallback` is also returned during trigger callback dispatch.
     pub fn declaration(&self, table: &str) -> Result<crate::memory::Owned<String>> {
         let open = self.opened()?;
@@ -1063,10 +1065,10 @@ impl<A> Database<A> {
     }
 
     /// Lets go of the store, so that the next writer can open it. Every commit that returned is
-    /// already on disk. Closing stops the background worker and the request listeners
-    /// and waits for them. It lets a save finish, including its triggers. A program sink or schedule
-    /// can still be running. If a view still holds the file, the next writer recovers the
-    /// free pages. Dropping the last handle also closes the store and ignores the result.
+    /// already on disk. Closing stops the background worker and the request listeners and waits
+    /// for them. It lets a save finish, including its triggers. A program sink or schedule can
+    /// still be running. If a view still holds the file, the next writer recovers the free pages.
+    /// Dropping the last handle also closes the store and ignores the result.
     ///
     /// # Errors
     ///
@@ -1180,11 +1182,11 @@ impl Transaction<'_> {
     ///
     /// Also [`crate::Error::StoreIo`] when the commit cannot be written.
     ///
-    /// Final validation can also return `ParentRowMissing` or `RowStillReferenced` (references are deferred),
-    /// `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryLimitExceeded` or
-    /// `StoreCorrupted`. Trigger dispatch can return
-    /// `TriggerCascadeDepthExceeded`, `TriggerCallbackFailed`, a callback's own error,
-    /// or `ControlInCallback` or `CallbackActive`.
+    /// Final validation can also return `ParentRowMissing` or `RowStillReferenced` (references
+    /// are deferred), `CycleDetected`, `VectorPartitionLimitExceeded`, `MemoryLimitExceeded` or
+    /// `StoreCorrupted`. Trigger dispatch can return `TriggerCascadeDepthExceeded`,
+    /// `TriggerCallbackFailed`, a callback's own error, or `ControlInCallback` or
+    /// `CallbackActive`.
     pub fn commit(self) -> Result<()> {
         let open = self.db.opened()?;
         self.staged

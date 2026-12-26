@@ -1,4 +1,4 @@
-//! Plan and build each partition independently, computing outside the turn to save.
+//! Plan and build each partition independently, computing without the commit lock.
 use super::jobs::*;
 use crate::{
     commit::{self, CommitKind::Bookkeeping, OpenStore},

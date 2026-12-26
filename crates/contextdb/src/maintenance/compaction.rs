@@ -184,7 +184,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
             }
         }
     }
-    // Asked before the turn is given back: the next write's own snapshot is no reader.
+    // Asked before the lock is given back: the next write's own snapshot is no reader.
     let readers = open.store.readers_hold()?;
     drop(held);
     open.store

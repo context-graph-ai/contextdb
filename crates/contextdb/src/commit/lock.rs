@@ -60,7 +60,7 @@ impl Lock {
                 continue;
             };
             let Some(now) = sampled.take() else {
-                // Sample the host clock unlocked, then recheck who holds the turn.
+                // Sample the host clock unlocked, then recheck who holds the commit lock.
                 drop(taken);
                 let time = system::sample(&*open.clock, |clock| clock.monotonic());
                 taken = locked(&this.0);
@@ -94,8 +94,8 @@ impl Lock {
     }
 }
 
-/// The turn of one open store, held. Work is committed only as a [`Stage`] made from the turn,
-/// which carries it, so a turn of one store never commits the work of another.
+/// The commit lock of one open store, held. Work is committed only as a [`Stage`] made from it,
+/// which carries it, so the lock of one store never commits the work of another.
 pub(crate) struct Guard<'a> {
     pub(super) open: &'a OpenStore,
     number: u64,
@@ -110,7 +110,7 @@ impl Drop for Guard<'_> {
 }
 
 impl OpenStore {
-    /// Takes the writer's turn, first finishing a `PURGE` that is not finished yet.
+    /// Takes the commit lock, first finishing a `PURGE` that is not finished yet.
     pub(crate) fn acquire_commit_lock(&self) -> Result<Guard<'_>> {
         let guard = Lock::acquire(self, false)?;
         self.publish(&guard)?;

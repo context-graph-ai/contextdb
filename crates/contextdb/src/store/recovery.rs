@@ -66,7 +66,7 @@ impl Store {
     }
 
     /// Measures the room a write has under the disk limit, against a target of `pages` pages.
-    /// It is asked under the writer's turn, so nothing else of this process grows `data`.
+    /// It is asked under the commit lock, so nothing else of this process grows `data`.
     ///
     /// The folder is counted again first when its count is not the length of `data`, and the
     /// storage library's limit is taken from it. The pages a write can take are the growth left

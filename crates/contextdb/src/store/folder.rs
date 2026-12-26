@@ -56,14 +56,14 @@
 //!   with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit itself.
 //!   So a statement refused for the disk still leaves a commit room. With no limit there is no
 //!   reserve.
-//! - **Raising the limit.** The new limit is saved by a commit, under the writer's turn, which no
+//! - **Raising the limit.** The new limit is saved by a commit, under the commit lock, which no
 //!   other commit shares. Once plug-ins have accepted that commit, a higher limit is put in force
 //!   for the writer's own growth of `data` alone, never on the page of `room`, so a store full at
 //!   the old limit can still write the row that saves the new one, with nothing deleted. Only a
 //!   commit that succeeds puts the new limit on the page; the writer's own raise is taken away
-//!   before its turn ends, whether the commit succeeded or not. Readers and stores in `work/`
-//!   never use room the saved limit does not give, and a writer that dies mid-commit leaves the
-//!   saved limit on the page.
+//!   before it lets the commit lock go, whether the commit succeeded or not. Readers and stores
+//!   in `work/` never use room the saved limit does not give, and a writer that dies mid-commit
+//!   leaves the saved limit on the page.
 //! - **Lowering the limit.** A lower limit is saved by a commit made under the old one and drawn
 //!   only once that commit has succeeded. A line below the file's current size is allowed: the
 //!   file keeps its size and stops growing.

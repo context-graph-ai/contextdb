@@ -1,6 +1,6 @@
 //! The tidy-up's calls into the storage library, and the store folder's one advisory file,
 //! `space`: what the writer must remember past a commit the disk limit refused, which that
-//! commit cannot hold. Only the writer writes it, under its turn, by replacing it whole; any
+//! commit cannot hold. Only the writer writes it, under the commit lock, by replacing it whole; any
 //! process reads it. Each entry carries the committed state it was decided at and is believed
 //! only while that state holds, so a missing, stale or damaged file says nothing, never
 //! something wrong. It is not counted against the disk limit and a snapshot does not copy it.
@@ -223,8 +223,8 @@ impl Store {
         readers_hold(self.data()).map_err(|e| failure::failed(&self.held.folder, "readers_hold", e))
     }
 
-    /// With no disk limit, a commit of nothing under the turn, so a later transaction takes the
-    /// pages the last commit freed; the commit number stays.
+    /// With no disk limit, a commit of nothing under the commit lock, so a later transaction
+    /// takes the pages the last commit freed; the commit number stays.
     pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<()> {
         self.fit();
         let release = super::write::release_freed(self.data());

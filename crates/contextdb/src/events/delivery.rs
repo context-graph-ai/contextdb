@@ -312,10 +312,10 @@ impl Deliveries {
         current
     }
 
-    /// Forgets a dropped sink after publication and under the writer's turn. Registration
+    /// Forgets a dropped sink after publication and under the commit lock. Registration
     /// reads the published catalog under the callback lock, so a registration for this name
     /// still belongs to the dropped sink across policy replacements. Redeclaration needs
-    /// the writer's turn.
+    /// the commit lock.
     /// Returns the removed code for the caller to let go once it holds no lock.
     pub(crate) fn forget(&self, name: &str) -> Option<Arc<ConnectedSink>> {
         let removed = ordered(&self.callbacks).remove(name);

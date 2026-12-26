@@ -15,7 +15,7 @@ pub(super) struct DeclarationResult {
 }
 
 impl OpenStore {
-    /// Rehearse the catalog change before the writing turn deletes old events.
+    /// Rehearse the catalog change before the write takes the commit lock and deletes old events.
     /// Only execution fills indexes and kept counts from the existing rows.
     pub(super) fn rehearse_declaration(
         &self,
@@ -23,8 +23,8 @@ impl OpenStore {
         (catalog, view): (&Catalog, &View),
         work: &query::Work<'_>,
     ) -> Result<()> {
-        // An existing sink with no dependencies left can be dropped. Staging its removal
-        // here would hold the whole backlog in memory instead of streaming it under the turn.
+        // An existing sink with no dependencies left can be dropped. Staging its removal here
+        // would hold the whole backlog in memory instead of streaming it under the commit lock.
         if let Plan::DropNamed {
             kind: crate::types::Kind::Sink,
             name,

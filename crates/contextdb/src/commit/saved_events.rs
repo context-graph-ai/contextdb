@@ -112,7 +112,7 @@ impl OpenStore {
     }
 
     /// Lends the cached set of tables that may have saved row events while the writer
-    /// holds its turn.
+    /// holds the commit lock.
     pub(crate) fn row_events<T>(&self, run: impl FnOnce(&mut Option<u128>) -> T) -> T {
         run(&mut locked(&self.retention).row_events)
     }

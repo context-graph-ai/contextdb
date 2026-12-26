@@ -269,7 +269,7 @@ impl ProgramSink {
         self.save(step, decl, snapshot, position, reply, next)
     }
 
-    /// Recheck the position and the connection under the turn before saving either change.
+    /// Recheck the position and the connection under the commit lock before saving either change.
     fn save(
         &self,
         step: &mut StepContext<'_>,
