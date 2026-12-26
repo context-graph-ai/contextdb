@@ -295,7 +295,7 @@ pub(super) fn damage_stores() -> HashMap<&'static str, Vec<u8>> {
                         |_, p| matches!(p, Some(Phase::Assign { next: 0 }))
                     }
                     "training" => |_, p| matches!(p, Some(Phase::Train { round: 1 })),
-                    "assigned" => |_, p| matches!(p, Some(Phase::Pack { group: 0 })),
+                    "assigned" => |_, p| matches!(p, Some(Phase::WriteGroups { group: 0 })),
                     "packed" => |_, p| matches!(p, Some(Phase::MeasureGap { done: 0, .. })),
                     "width" => |_, p| matches!(p, Some(Phase::MeasureWidth { .. })),
                     "switch" => |_, p| matches!(p, Some(Phase::PutInForce { .. })),

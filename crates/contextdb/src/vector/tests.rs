@@ -1021,7 +1021,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
     let (entry, ivf) = (|b| Alone(Kind::Partition, b), |b| Alone(Kind::Ivf, b));
     let (means, builds) = (|b| Alone(Kind::Mean, b), |b| Alone(Kind::Build, b));
     let assign = a_build(Phase::Assign { next: 5 }).encode();
-    let mut pack = a_build(Phase::Pack { group: 46 });
+    let mut pack = a_build(Phase::WriteGroups { group: 46 });
     pack.counts = given().0;
     let train = a_build(Phase::Train { round: 3 }).encode();
     let binary = |column| VectorRecord::Binary(column, 0, 0);

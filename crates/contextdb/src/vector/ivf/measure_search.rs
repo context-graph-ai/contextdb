@@ -2,7 +2,7 @@
 //! the estimate of a binary code is to be taken.
 
 use super::build::{
-    Ground, MEASURED, Phase, STEP_COMPARISONS, Step, copy, ivf_of, packed, put_build,
+    Ground, MEASURED, Phase, STEP_COMPARISONS, Step, copy, grouped, ivf_of, put_build,
 };
 use super::grouped_blocks::with_block;
 use super::{Place, mean, nearest};
@@ -76,7 +76,7 @@ pub(super) fn gap(
 ) -> Result<()> {
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let mut build = copy(ground, step)?;
-    let grouped = packed(&build);
+    let grouped = grouped(&build);
     let ivf = ivf_of(&build, step, (0, 1, 0))?;
     step.held.grow(12 * dimension as u64)?;
     let mut query = Vec::with_capacity(dimension);
@@ -120,7 +120,7 @@ pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 1
     let ([gap, mut probes, mut done, mut asked], mut keeps) = at;
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let build = copy(ground, step)?;
-    let grouped = packed(&build);
+    let grouped = grouped(&build);
     let ivf = ivf_of(&build, step, (gap, 1, 0))?;
     step.held.grow(12 * dimension as u64)?;
     let mut query = Vec::with_capacity(dimension);

@@ -1,10 +1,10 @@
-//! The IVF of a partition: its slots sorted by the centroid each is nearest, packed into full
+//! The IVF of a partition: its slots sorted by the centroid each is nearest, written into full
 //! blocks, with the centroids, the place where each group's slots begin, and a binary code of every
 //! slot taken from its group's centroid.
 //!
 //! An IVF is written once, by the build that made it, and never changed: the partition's
 //! record names the IVF in force, and one commit replaces that name. The IVF owns
-//! its packed members' mean, which supplies the reference for the partition's ungrouped codes.
+//! its grouped members' mean, which supplies the reference for the partition's ungrouped codes.
 
 mod assign;
 pub(super) mod build;
@@ -325,7 +325,7 @@ pub(in crate::vector) fn nearest(
 }
 
 /// The bytes that the records of an IVF take beside its blocks and their binary codes: its places
-/// and reach, and of more than one group its centroids and the total of its packed members.
+/// and reach, and of more than one group its centroids and the total of its grouped members.
 pub(in crate::vector) fn record_bytes(groups: u32, dimension: usize) -> u64 {
     let (groups, dimension) = (u64::from(groups), dimension as u64);
     let places = 12 + 8 * (groups + 1) + 4 * LEVELS as u64;
@@ -333,10 +333,10 @@ pub(in crate::vector) fn record_bytes(groups: u32, dimension: usize) -> u64 {
     places + if groups > 1 { centroids } else { 0 }
 }
 
-/// The running total of an IVF's packed members: how many, and the sum of their vectors.
+/// The running total of an IVF's grouped members: how many, and the sum of their vectors.
 pub(in crate::vector) type Total = (u64, Vec<f64>);
 
-/// Stages the total of an IVF's packed members: the count, then `dimension` numbers of eight
+/// Stages the total of an IVF's grouped members: the count, then `dimension` numbers of eight
 /// bytes, low byte first. An erasure takes its slots away from it, never summing the rest.
 pub(in crate::vector) fn put_mean(
     changes: &mut ChangeSet,
@@ -349,7 +349,7 @@ pub(in crate::vector) fn put_mean(
     changes.put_vector(VectorRecord::Mean(vector, ivf), value.collect())
 }
 
-/// The total of an IVF's packed members, read into memory that `held` is grown by first. A
+/// The total of an IVF's grouped members, read into memory that `held` is grown by first. A
 /// record that is missing for a partition whose entry says it has one, of another length, or
 /// with a number that is not finite, is damage.
 pub(in crate::vector) fn total(
@@ -373,7 +373,7 @@ pub(in crate::vector) fn total(
     found.ok_or_else(|| read.damaged(Damage::PartitionMean))
 }
 
-/// The mean of an IVF's packed members, held as four bytes a number.
+/// The mean of an IVF's grouped members, held as four bytes a number.
 pub(in crate::vector) fn mean(
     read: &dyn Read,
     vector: VectorId,

@@ -136,7 +136,7 @@ pub(super) fn write_pending(
         .filter(|g| g.groups > 1)
         .map(|g| ivf::mean(&*changes, vector, g.number, dimension, held))
         .transpose()?;
-    // Unlike the packing of groups, this holds BLOCK_BYTES throughout and the change set charges
+    // Unlike the writing of groups, this holds BLOCK_BYTES throughout and the change set charges
     // each staged record.
     let put = |changes: &mut ChangeSet, held: &mut Lease, block, writer| {
         let reference = mean.as_deref().map(|mean| move |_| mean);

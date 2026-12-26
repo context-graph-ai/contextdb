@@ -10,8 +10,8 @@
 //! Phase           what a step does                           where                    the next one
 //! (none)          begins the build                           stage_step               Train or Assign
 //! Train           one round of ten over a sample             train.rs                 Train, Assign
-//! Assign          gives slots their groups                   assign.rs                Assign, Pack
-//! Pack            writes the next groups' blocks and codes   grouped_blocks.rs        Pack, MeasureGap
+//! Assign          gives slots their groups                   assign.rs                Assign, WriteGroups
+//! WriteGroups     writes the next groups' blocks and codes   grouped_blocks.rs        WriteGroups, MeasureGap
 //! MeasureGap      how many groups must a search read         measure_search::gap      itself, MeasureWidth
 //! MeasureWidth    how wide is a code's estimate to be taken  measure_search::width    itself, PutInForce
 //! PutInForce      this IVF takes the old one's place         put_in_force             RemoveDeparted, end
@@ -20,7 +20,7 @@
 //!
 //! Three ways off that line. A build begins at Assign when it has one group or takes over the old
 //! IVF's centroids; Assign goes back to Train when too many vectors came since those were found;
-//! Pack goes straight to PutInForce when there is one group, or fewer than two slots to ask about.
+//! WriteGroups goes straight to PutInForce when there is one group, or fewer than two slots to ask about.
 //!
 //! The old IVF and the ungrouped blocks serve every search until PutInForce. A build that does not
 //! get there: the partition emptied (`write.rs`) or a PURGE blanked a slot of it (`purge.rs`), and
@@ -41,7 +41,7 @@ use crate::vector::ivf::{self, Ivf, LEVELS, Place, centroids_per_record};
 use crate::vector::partition::{self, Grouped, Partition, kept};
 use crate::vector::ungrouped_blocks;
 
-/// The most slots one step gives a group or packs, unless one group is larger.
+/// The most slots one step gives a group or writes into groups, unless one group is larger.
 pub(in crate::vector) const STEP_SLOTS: u64 = 4096;
 
 /// The most comparisons of a slot with a centroid in one step that gives slots their groups or
@@ -70,8 +70,8 @@ pub(in crate::vector) enum Phase {
     /// Giving slots their groups: the next block to read, by its place among those the build
     /// reads.
     Assign { next: u32 },
-    /// Packing: the next group to write, and the block of the new IVF it starts in.
-    Pack { group: u32 },
+    /// Writing the grouped blocks: the next group to write, and the block of the new IVF it starts in.
+    WriteGroups { group: u32 },
     /// Measuring the gap: how many questions have been asked, and the largest gap any of them
     /// needed for its ten nearest, in ten-thousandths.
     MeasureGap { done: u32, most: u32 },
@@ -125,11 +125,11 @@ pub(crate) struct Step {
     pub(in crate::vector) in_force: Option<Grouped>,
     /// The centroids a round made, in the order of the groups; empty for any other step.
     pub(in crate::vector) centroids: Vec<f32>,
-    /// The finished packed members' total, staged under this build's number.
+    /// The finished grouped members' total, staged under this build's number.
     pub(in crate::vector) mean: Option<ivf::Total>,
-    /// The keys whose `SlotPlaces` records the step writes again, each with the slot it packed.
+    /// The keys whose `SlotPlaces` records the step writes again, each with its new slot.
     pub(in crate::vector) slot_places: Vec<(Key, Option<[u32; 3]>)>,
-    /// How many vectors the step finished: those it packed.
+    /// How many vectors the step finished: those it wrote into groups.
     pub(in crate::vector) done: u64,
     /// The comparisons assigning made, apart from `done`.
     pub(crate) compared: u64,
@@ -391,7 +391,7 @@ pub(crate) fn prepare_step(
     match ground.build.phase {
         Phase::Train { round } => train::train(&ground, &mut step, round)?,
         Phase::Assign { next } => assign::assign(&ground, &mut step, next)?,
-        Phase::Pack { group } => grouped_blocks::pack(&ground, &mut step, group)?,
+        Phase::WriteGroups { group } => grouped_blocks::write_groups(&ground, &mut step, group)?,
         Phase::MeasureGap { done, most } => measure_search::gap(&ground, &mut step, [done, most])?,
         Phase::MeasureWidth {
             gap,
@@ -579,7 +579,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
 
 /// Stages the removal of a build whose record does not decode: the record and every record
 /// numbered for the build, found by scanning; the partition then builds none, and the notes
-/// of slots in the build's blocks are let go of as the next build packs their rows. A build
+/// of slots in the build's blocks are let go of as the next build writes their rows. A build
 /// whose IVF is in force has departed records to remove yet: it is answered with their removal
 /// begun again, from the IVF's first block, and the rest of its records are the IVF's.
 pub(in crate::vector) fn discard_damaged_build(
@@ -677,7 +677,7 @@ pub(crate) fn progress(
         Build::read_unless_damaged(read, work.vector, partition.number, dimension, held)?;
     match build {
         Some(_) if partition.needing > 0 => Ok((0, 1, 1)),
-        Some(build) => Ok((build.unpacked(), 1, 0)),
+        Some(build) => Ok((build.left_to_group(), 1, 0)),
         None if damaged
             || due(&partition, u64::from(partition.pending), column, vectors)
             || ivf_is_damaged(read, work.vector, &partition, held)? =>
@@ -759,8 +759,8 @@ pub(super) fn copy(ground: &Ground<'_>, step: &mut Step) -> Result<Build> {
     Ok(ground.build.clone())
 }
 
-/// The IVF a build has packed, as the partition's record names it once it is in force.
-pub(super) fn packed(build: &Build) -> Grouped {
+/// The IVF a build has written, as the partition's record names it once it is in force.
+pub(super) fn grouped(build: &Build) -> Grouped {
     let end = build.starts.last().copied().unwrap_or_default();
     Grouped {
         number: build.number,
@@ -809,7 +809,7 @@ fn put_in_force(
         .grow((12 + 8 * build.starts.len() + 4 * LEVELS) as u64 + listed)?;
     let record = VectorRecord::Ivf(vector, build.number);
     step.puts.push((record, ivf.encode()));
-    step.in_force = Some(packed(&build));
+    step.in_force = Some(grouped(&build));
     if let Some(from) = build.from {
         step.removes
             .extend(grouped_blocks::records_of(vector, from, dimension));
@@ -821,7 +821,7 @@ fn put_in_force(
     }
     // The centroids, blocks and binary codes the build wrote are the IVF's now.
     let written = build.written(vector, number, dimension);
-    let blocks = packed(&build).blocks;
+    let blocks = grouped(&build).blocks;
     let next = release(ground, step, (build.number, blocks), 0)?;
     let removing = build.stale || next < blocks;
     step.removes.extend(written.filter(|record| match record {
@@ -924,7 +924,7 @@ pub(in crate::vector) struct Build {
     /// Whether any of them had been left behind by its row, so that every slot's key is
     /// looked up among the partition's `Departed` records. No row is read.
     pub stale: bool,
-    /// Kept centroids, live outside assignments, and the packed members' sum.
+    /// Kept centroids, live outside assignments, and the grouped members' sum.
     pub reusing: bool,
     pub outside: u64,
     pub sum: Vec<f64>,
@@ -934,7 +934,7 @@ pub(in crate::vector) struct Build {
     pub phase: Phase,
     /// How many slots each group has been given so far, by group.
     pub counts: Vec<u32>,
-    /// Where each group packed so far begins in the new blocks, and where the next begins.
+    /// Where each group written so far begins in the new blocks, and where the next begins.
     pub starts: Vec<Place>,
     /// The ten slots nearest each question asked so far, in the order asked: what measuring
     /// the gap found and measuring the width reads. Empty until the first question.
@@ -961,7 +961,7 @@ impl Build {
         let (phase, fields) = match self.phase {
             Phase::Train { round } => (0, vec![round]),
             Phase::Assign { next } => (1, vec![next]),
-            Phase::Pack { group } => (2, vec![group]),
+            Phase::WriteGroups { group } => (2, vec![group]),
             Phase::MeasureGap { done, most } => (3, vec![done, most]),
             Phase::MeasureWidth {
                 gap,
@@ -1030,7 +1030,7 @@ impl Build {
         let phase = match head[57] {
             0 => Phase::Train { round: short(7) },
             1 => Phase::Assign { next: short(7) },
-            2 => Phase::Pack { group: short(7) },
+            2 => Phase::WriteGroups { group: short(7) },
             3 => Phase::MeasureGap {
                 done: short(7),
                 most: short(8),
@@ -1082,22 +1082,24 @@ impl Build {
         let ungrouped_blocks = build.ungrouped.1.checked_sub(build.ungrouped.0)?;
         let blocks = ungrouped_blocks.checked_add(inside)?;
         let ungrouped = build.slots.checked_sub(grouped)?;
-        let packed: u64 = build.counts.iter().map(|&count| u64::from(count)).sum();
-        let each = packed.min(10) as usize;
+        let members: u64 = build.counts.iter().map(|&count| u64::from(count)).sum();
+        let each = members.min(10) as usize;
         let questions = build.tens.len().checked_div(each).unwrap_or(0);
         let whole = build.tens.len() == each * questions && questions <= MEASURED as usize;
         let ended = begun == groups + 1;
-        let measuring = ended && groups > 1 && packed >= 2;
+        let measuring = ended && groups > 1 && members >= 2;
         let agrees = match phase {
             Phase::Train { round } => round < ROUNDS && begun == 0 && questions == 0,
             Phase::Assign { next } => next < blocks && begun == 0 && questions == 0,
-            Phase::Pack { group } => (group as usize) < groups && begun == group as usize + 1,
+            Phase::WriteGroups { group } => {
+                (group as usize) < groups && begun == group as usize + 1
+            }
             Phase::MeasureGap { done, .. } => measuring && done as usize == questions,
             Phase::MeasureWidth {
                 done, asked, kept, ..
             } => {
                 measuring
-                    && questions as u64 == packed.min(u64::from(MEASURED))
+                    && questions as u64 == members.min(u64::from(MEASURED))
                     && done as usize <= questions
                     && asked as usize == each * done as usize
                     && kept.iter().all(|kept| *kept <= asked)
@@ -1109,9 +1111,10 @@ impl Build {
         let placed = build.starts.is_sorted()
             && build.starts.first().is_none_or(|p| *p == Place::default())
             && build.starts.iter().all(Place::fits)
-            && u64::from(end.blocks()) <= packed;
+            && u64::from(end.blocks()) <= members;
         let removing = matches!(phase, Phase::RemoveDeparted { .. });
-        // Removing departed records no longer reads the source. Departures can leave fewer packed slots than groups.
+        // Removing departed records no longer reads the source, and departures can leave the groups
+        // fewer slots than there are groups.
         let source = removing
             || (groups as u64 <= build.slots
                 && build.outside <= ungrouped
@@ -1125,7 +1128,7 @@ impl Build {
             && whole
             && placed
             && source
-            && packed <= build.slots
+            && members <= build.slots
             && (!measuring || end != Place::default())
             && build.from.is_none_or(|g| g.fits() && g.upto <= build.upto)
             && build.steps < u64::MAX
@@ -1170,7 +1173,7 @@ impl Build {
     }
 
     /// Every record the build has written so far, for the commit that removes them: its own
-    /// record, the groups it gave, its centroids and the blocks it packed with their binary codes.
+    /// record, the groups it gave, its centroids and the blocks it wrote with their binary codes.
     /// Once its IVF is in force those are the IVF's and it has its record alone.
     pub(in crate::vector) fn written(
         &self,
@@ -1181,12 +1184,12 @@ impl Build {
         let number = self.number;
         let many = u32::from(self.groups > 1);
         let centroids = self.groups.div_ceil(centroids_per_record(dimension) as u32);
-        let packed = self.starts.last().map_or(0, |end| end.blocks());
-        let (given, centroids, packed) = match self.phase {
+        let blocks = self.starts.last().map_or(0, |end| end.blocks());
+        let (given, centroids, blocks) = match self.phase {
             Phase::RemoveDeparted { .. } => (0, 0, 0),
-            Phase::Train { round } => (0, centroids * u32::from(round > 0), packed),
-            Phase::Assign { next } => (next, centroids * many, packed),
-            _ => (self.blocks(), centroids * many, packed),
+            Phase::Train { round } => (0, centroids * u32::from(round > 0), blocks),
+            Phase::Assign { next } => (next, centroids * many, blocks),
+            _ => (self.blocks(), centroids * many, blocks),
         };
         let removing = matches!(self.phase, Phase::RemoveDeparted { .. });
         let mean = many > 0 && self.starts.len() > self.groups as usize && !removing;
@@ -1194,16 +1197,16 @@ impl Build {
             .chain(mean.then_some(VectorRecord::Mean(vector, number)))
             .chain((0..given).map(move |place| VectorRecord::Assigned(vector, number, place)))
             .chain((0..centroids).map(move |place| VectorRecord::Centroids(vector, number, place)))
-            .chain((0..packed).map(move |block| VectorRecord::Block(vector, number, block)))
-            .chain((0..packed * many).map(move |block| VectorRecord::Binary(vector, number, block)))
+            .chain((0..blocks).map(move |block| VectorRecord::Block(vector, number, block)))
+            .chain((0..blocks * many).map(move |block| VectorRecord::Binary(vector, number, block)))
     }
 
-    /// How many slots the build has still to pack: every slot it reads until each has its
+    /// How many slots the build has still to group: every slot it reads until each has its
     /// group, then those of the groups it has not written.
-    pub(in crate::vector) fn unpacked(&self) -> u64 {
+    pub(in crate::vector) fn left_to_group(&self) -> u64 {
         let counts = match self.phase {
             Phase::Train { .. } | Phase::Assign { .. } => return self.slots,
-            Phase::Pack { group } => &self.counts[group as usize..],
+            Phase::WriteGroups { group } => &self.counts[group as usize..],
             _ => &[],
         };
         counts.iter().map(|count| u64::from(*count)).sum()

@@ -1,7 +1,7 @@
 //! The step that writes the vectors again, ordered by group, with a binary code of each, and
 //! the one way a block and its codes are read and checked.
 
-use super::build::{Build, Ground, Phase, STEP_SLOTS, Step, copy, packed, put_build};
+use super::build::{Build, Ground, Phase, STEP_SLOTS, Step, copy, grouped, put_build};
 use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};
@@ -66,7 +66,7 @@ pub(in crate::vector) fn with_verified_block<T>(
         p.ivf,
         b.and_then(|b| b.from),
         b.filter(|b| !matches!(b.phase, Phase::RemoveDeparted { .. }))
-            .map(packed),
+            .map(grouped),
     ];
     let (span, many) = if n == p.number {
         (
@@ -99,7 +99,7 @@ pub(in crate::vector) fn with_verified_block<T>(
     }
 }
 
-/// The step that packs the next groups: whole groups while they come to at most
+/// The step that writes the next groups: whole groups while they come to at most
 /// `STEP_SLOTS` slots, and one group at least. Within a group the slots are in the order of
 /// their rows' keys and a key comes once. Every block it writes comes with the record of its
 /// binary codes, each taken from the centroid of its slot's group.
@@ -108,7 +108,11 @@ pub(in crate::vector) fn with_verified_block<T>(
 /// the entries of the list the slots are sorted in and of the two that list is parted into;
 /// the lists of the block being written, and every block and record of binary codes the step
 /// puts.
-pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<()> {
+pub(in crate::vector) fn write_groups(
+    ground: &Ground<'_>,
+    step: &mut Step,
+    group: u32,
+) -> Result<()> {
     let (read, vector, dimension) = (ground.read, step.work.vector, ground.dimension);
     let number = ground.partition.number;
     let mut build = copy(ground, step)?;
@@ -194,7 +198,7 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
         }
         if end == build.groups {
             step.held.grow(8 * dimension as u64)?;
-            step.mean = Some((packed(&build).slots, build.sum.clone()));
+            step.mean = Some((grouped(&build).slots, build.sum.clone()));
         }
     }
     found.sort_unstable();
@@ -262,8 +266,8 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
 
     step.done = keys.len() as u64;
     build.phase = if end < build.groups {
-        Phase::Pack { group: end }
-    } else if build.groups == 1 || packed(&build).slots < 2 {
+        Phase::WriteGroups { group: end }
+    } else if build.groups == 1 || grouped(&build).slots < 2 {
         let (gap, probes, width) = (0, 1, 0);
         Phase::PutInForce { gap, probes, width }
     } else {

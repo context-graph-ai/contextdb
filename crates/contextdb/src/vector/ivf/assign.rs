@@ -10,7 +10,7 @@ use crate::vector::calculation::centroids::{groups_for, nearest_among};
 /// The step that gives the slots of the next blocks their groups: whole blocks while their
 /// slots times the build's groups come to at most `STEP_COMPARISONS`, and one block at least.
 /// A block's groups are one record, two bytes a slot, `0xFFFF` for a stale slot. After the
-/// last block the build packs, from the first place.
+/// last block the build writes, from the first place.
 ///
 /// A slot goes to the group whose centroid is nearest; a build of one group reads no centroid.
 /// A build with stale slots first looks up when the row of the slot's key last left a slot,
@@ -105,7 +105,7 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
     }
     after.phase = Phase::Assign { next: place };
     if place == build.blocks() {
-        after.phase = Phase::Pack { group: 0 };
+        after.phase = Phase::WriteGroups { group: 0 };
         after.starts = vec![Place::default()];
         if build.reusing && ground.partition.assigned + after.outside >= u64::from(groups).pow(2) {
             held.grow((place as u64 + u64::from(groups)) * size_of::<VectorRecord<'_>>() as u64)?;

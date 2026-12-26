@@ -58,7 +58,7 @@ pub(crate) struct Inspected {
     /// Why a search of the nearest groups may not be given this partition; `None` when it may.
     pub availability_reason: Option<AvailabilityReason>,
     pub state: State,
-    /// Of a build under way: the slots it reads and those it has packed; of an IVF that
+    /// Of a build under way: the slots it reads and those it has grouped; of an IVF that
     /// is due and not begun: the partition's slots and zero.
     pub total: u64,
     pub done: u64,
@@ -155,7 +155,12 @@ fn inspected(
         full.get(at).filter(|f| (f.1, f.2) == key)
     };
     let due = damage || damaged_build || build::due(p, pending, column, vectors);
-    let of = |build: &Build| (build.slots, build.slots.saturating_sub(build.unpacked()));
+    let of = |build: &Build| {
+        (
+            build.slots,
+            build.slots.saturating_sub(build.left_to_group()),
+        )
+    };
     let (total, done) = build.as_ref().map_or((slots, 0), of);
     let (state, total, done, needing) = match build {
         _ if refused.is_some_and(|f| f.3) => (State::DiskFull, slots, 0, 0),
