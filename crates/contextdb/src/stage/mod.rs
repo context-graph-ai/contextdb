@@ -782,9 +782,8 @@ impl<'a> Rules<'a> {
         cells: Vec<Cell>,
     ) -> Result<()> {
         let before = Row {
-            bytes: 0,
             cells,
-            schema_version: None,
+            ..Default::default()
         };
         if let Some(partitions) = partitions
             && !self.partitions.is_empty()
@@ -951,9 +950,8 @@ impl<'a> Rules<'a> {
             // The row as it was read: a statement that reaches here read all of it that the
             // tally looks at.
             let before = was.map(|(_, old)| Row {
-                bytes: 0,
-                schema_version: None,
                 cells: join_cells(old.to_vec(), &left),
+                ..Default::default()
             });
             partitions.note(table, before.as_ref(), Some((&row, &left)), &*changes)?;
         }
@@ -963,6 +961,8 @@ impl<'a> Rules<'a> {
         };
         let cells = join_cells(row, &left);
         self.keep(changes)?;
+        // A row taken out and put back is no new row.
+        let new_key = new_key && kept.is_none();
         changes.put_row(table.id, key, cells, compact, new_key, inserted)?;
         self.acyclic(&*changes, edge)
     }

@@ -518,16 +518,18 @@ fn rewrite(
         let mut after = records.range(from.as_slice()..end.as_slice())?;
         let Some(next) = after.next() else { break };
         // The record is copied out, so that no page is lent while the table changes.
-        let (key, changed) = {
+        let (key, ended, changed) = {
             let (key, row) = next?;
+            let ended = record::row_ended(row.value());
             let plain = record::unpack_row(row.value(), cover)?;
             cover.cover(2 * plain.len() as u64)?;
-            (key.value().to_vec(), change(key.value(), &plain)?)
+            (key.value().to_vec(), ended, change(key.value(), &plain)?)
         };
         drop(after);
         let mut held = None;
         if let Some((mut changed, cell)) = changed {
             let room = record::pack(&mut changed, reserved);
+            let changed = record::version(&changed, ended);
             records.insert_discard(key.as_slice(), changed.as_slice())?;
             reserved.shrink(room);
             held = cell;

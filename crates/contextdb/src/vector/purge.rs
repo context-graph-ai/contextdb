@@ -16,10 +16,11 @@ use super::ivf::build;
 use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, Place};
 use super::partition::{self, Grouped, Partition};
+use super::partition_limit::tuples;
 use super::ungrouped_blocks;
 use super::write::{abandon_build, next_departed_key};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Table};
+use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{ChangeSet, KEY_LIMIT, Key, Read, TableId, VectorId, VectorRecord};
 use crate::types::{Damage, Error, Result};
 
@@ -85,7 +86,7 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
                             abandon_build(changes, id, &mut p, dim, &mut room)?;
                             changes.put_vector(VectorRecord::Partition(id, &tuple), p.encode())?;
                         }
-                        blank_slots(changes, (id, &p, dim), &keys, &mut room)?;
+                        blank_slots(changes, (table, column), (&tuple, &p), &keys, &mut room)?;
                         let bytes = keys.iter().map(|key| key.as_bytes().len() as u64).sum();
                         room.shrink(bytes);
                         keys.clear();
@@ -145,49 +146,65 @@ fn erased_from(
 }
 
 /// Blanks the slots of `keys`, erased rows of partition `p`, in the blocks their `SlotPlaces`
-/// records name, and works out again what those slots touched: the IVF's total and the
-/// centroids and codes of the groups that lost one, and the codes of the ungrouped blocks blanked,
-/// or of every ungrouped block when the mean moved.
+/// records name, all but the one of the vector that a row under the key has now, and works out
+/// again what those slots touched: the IVF's total and the centroids and codes of the groups that
+/// lost one, and the codes of the ungrouped blocks blanked, or of every ungrouped block when the
+/// mean moved.
 fn blank_slots(
     changes: &mut ChangeSet,
-    (id, p, dim): (VectorId, &Partition, usize),
+    (table, column): (&Table, &VectorColumn),
+    (tuple, p): (&Key, &Partition),
     keys: &[Key],
     room: &mut Lease,
 ) -> Result<()> {
+    let (id, dim, g) = (column.id, table.dimension(column).get(), p.ivf);
+    let mut cover = room.peak_lease();
     let before = room.bytes();
-    // Each erased slot as (block's number, block, slot, key's place), read from the borrowed
-    // record and charged at its exact capacity before the list grows; grouped by block.
-    let mut slots: Vec<(u32, u32, u32, usize)> = Vec::new();
+    // Each erased slot of a block still in force as (in an ungrouped block, block's number, block,
+    // slot, key's place), read from the borrowed record and charged at its exact capacity before
+    // the list grows; grouped by block.
+    let mut slots: Vec<(bool, u32, u32, u32, usize)> = Vec::new();
     for (at, key) in keys.iter().enumerate() {
         let record = VectorRecord::SlotPlaces(id, p.number, key);
+        let from = slots.len();
         let held = partition::kept(&*changes, record, |v| {
             for [under, block, slot] in partition::slot_places(v) {
-                room.room(&mut slots, usize::MAX)?;
-                slots.push((under, block, slot, at));
+                let ungrouped =
+                    under == p.number && (p.ungrouped_start..p.ungrouped_end).contains(&block);
+                if ungrouped || g.is_some_and(|g| g.number == under && block < g.blocks) {
+                    room.room(&mut slots, usize::MAX)?;
+                    slots.push((ungrouped, under, block, slot, at));
+                }
             }
             Ok::<_, Error>(())
         })?;
         if held.transpose()?.is_some() {
             changes.delete_vector(record)?;
         }
+        // A row that has the key now has its vector here when none waits: in the newest slot, and
+        // an ungrouped block is newer than every grouped one.
+        let row = changes.row(table.id, key, &mut cover)?;
+        let (now, _) = tuples(table, column, row.as_ref(), None, &*changes, room)?;
+        let waiting = VectorRecord::Pending(id, p.number, key);
+        if now.as_ref() == Some(tuple)
+            && partition::kept(&*changes, waiting, |_| ())?.is_none()
+            && let Some(newest) = (from..slots.len()).max_by_key(|&at| slots[at])
+        {
+            let (_, under, block, slot, _) = slots.swap_remove(newest);
+            let place = [under, block, slot].map(u32::to_le_bytes).concat();
+            changes.put_vector(record, place)?;
+        }
     }
     slots.sort_unstable();
-    let slots = slots.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
-    let slots = slots.map(|run| ((run[0].0, run[0].1), run));
-    let g = p.ivf;
+    let slots = slots.chunk_by(|a, b| (a.1, a.2) == (b.1, b.2));
+    let slots = slots.map(|run| ((run[0].0, run[0].1, run[0].2), run));
     let many = g.is_some_and(|g| g.groups > 1);
     let mut ivf = g.map(|g| Ivf::read(&*changes, id, g, room)).transpose()?;
     let total = |g: Grouped| ivf::total(&*changes, id, g.number, dim, room);
     let mut total = g.filter(|_| many).map(total).transpose()?;
     let groups = g.map_or(0, |g| g.groups as usize);
     let (mut changed, mut moved, mut ungrouped) = (vec![false; groups], false, Vec::new());
-    for ((under, block), erased) in slots {
-        let in_ungrouped =
-            under == p.number && (p.ungrouped_start..p.ungrouped_end).contains(&block);
-        let grouped = g.is_some_and(|g| g.number == under && block < g.blocks);
-        if !in_ungrouped && !grouped {
-            continue;
-        }
+    for ((in_ungrouped, under, block), erased) in slots {
         let record = VectorRecord::Block(id, under, block);
         let writer = grouped_blocks::with_block(&*changes, record, dim, &mut |reader| {
             room.grow(3 * BLOCK_BYTES as u64)?;
@@ -198,9 +215,9 @@ fn blank_slots(
                 let key = reader.key(at);
                 let gone = erased
                     .iter()
-                    .any(|(_, _, slot, k)| *slot as usize == at && keys[*k] == key);
+                    .any(|(.., slot, k)| *slot as usize == at && keys[*k] == key);
                 hit |= gone;
-                if gone && grouped {
+                if gone && !in_ungrouped {
                     let place = Place {
                         block,
                         slot: at as u32,

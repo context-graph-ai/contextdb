@@ -56,6 +56,9 @@ const VECTOR: u8 = 8;
 const TXID: u8 = 9;
 const BESIDE: u8 = 10;
 pub(super) const WRITTEN: u8 = 11;
+/// In front of a kept version's record when the row ended there: its commit deleted the row, or
+/// gave its key to another row. A version without it was left by a change of the row.
+const ROW_ENDED: u8 = 12;
 /// A vector as a scale and one signed byte a number.
 const REDUCED: u8 = 0x88;
 /// The first byte of a row's record that is stored as one block.
@@ -368,12 +371,24 @@ fn put_long(out: &mut impl Write, tag: u8, bytes: &[u8]) {
     out.write_all(bytes).unwrap();
 }
 
+/// Whether a kept version's record says that the row ended there.
+pub(super) fn row_ended(version: &[u8]) -> bool {
+    version.first() == Some(&ROW_ENDED)
+}
+
+/// The record of a row or of a kept version as a version that says whether the row `ended` there.
+pub(super) fn version(record: &[u8], ended: bool) -> Vec<u8> {
+    let front: &[u8] = if ended { &[ROW_ENDED] } else { &[] };
+    [front, record.strip_prefix(&[ROW_ENDED]).unwrap_or(record)].concat()
+}
+
 /// A stored row's record as it was written, the one way a stored row is read; a block that does
 /// not decode to its length is damage. Its buffer is admitted before expansion.
 pub(super) fn unpack_row<'a>(
     row: &'a [u8],
     cover: &mut PeakLease,
 ) -> Stored<std::borrow::Cow<'a, [u8]>> {
+    let row = row.strip_prefix(&[ROW_ENDED]).unwrap_or(row);
     let Some(([PACKED, len @ ..], block)) = row.split_first_chunk::<5>() else {
         return Ok(row.into());
     };
@@ -398,6 +413,7 @@ pub(super) fn unsqueeze(
 
 /// Reads cells only after their lengths, tags and payloads have been checked.
 pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
+    let row_ended = row_ended(row);
     let row = unpack_row(row, cover)?;
     let (schema_version, cells) = match row.split_first_chunk::<5>() {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
@@ -410,6 +426,7 @@ pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
         cells: decode_row(cells, count)?,
         schema_version,
         bytes,
+        row_ended,
     })
 }
 

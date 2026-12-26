@@ -166,8 +166,7 @@ pub(crate) fn stage(
         count.set(count.get() + taken);
     }
     // A search code holds no value to test, so a reader who sees every row clears, in each
-    // table reached, every one whose row is gone.
-    let mut rows = rows.expect("purge");
+    // table reached, every one but that of the vector a row has now.
     for &table in tables.iter().filter(|t| !t.vectors.is_empty()) {
         // Every named or reached table has already passed this check in walk. A follower
         // never reached may require a principal, so this reader cannot clear all its codes.
@@ -182,22 +181,21 @@ pub(crate) fn stage(
         }
         crate::vector::for_each_departed_key(&first, table, &mut |key| {
             given.gateway.breaker().passed(1, 0)?;
-            match first.row(table.id, key, &mut rows)? {
-                Some(_) => Ok(()),
-                None => changes.note(b'V', table.id, key),
-            }
+            changes.note(b'V', table.id, key)
         })?;
     }
     given.gateway.breaker().last_look()?;
     Ok(count.get())
 }
 
-/// Takes the keys of `table` with no row in the first view whose copy is selected: by `filter`
+/// Takes what rows that ended before the first view left behind and that is selected: by `filter`
 /// when the statement names the table, or by meeting the values a parent taken left for it. Each
-/// key is tested by its newest kept version. A key with no version left is tested by each saved
-/// event of its row, one at a time. A visible saved copy is selected if it matches or omits a
-/// column the condition needs. Selected copies must be writable. Only the columns that
-/// visibility, the condition and the references read are loaded. Returns how many keys it took.
+/// such row is tested by its last kept version, also when another row has its key now; a row that
+/// was only changed is tested by what it is now. When no row has the key and its newest version is
+/// selected, all that the key left goes. A row with no version left is tested by each of its saved
+/// events, one at a time. A visible saved copy is selected if it matches or omits a column the
+/// condition needs. Selected copies must be writable. Only the columns that visibility, the
+/// condition and the references read are loaded. Returns how many rows it took.
 fn rowless(
     open: &OpenStore,
     changes: &mut ChangeSet,
@@ -270,29 +268,44 @@ fn rowless(
     for key in keys {
         let key = key?;
         work.passed(1, 0)?;
-        if last.as_ref() == Some(&key) || first.contains(table.id, &key)? {
+        // The versions of a key that this statement took go with it.
+        if last.as_ref() == Some(&key) || changes.noted(b'N', table.id, &key, quota)? {
             continue;
         }
-        let mut versions = first.versions(table.id, &key, &mut cover)?;
-        let newest = versions.next().transpose()?;
-        last = Some(key);
-        let (Some((_, row)), Some(key)) = (newest, &last) else {
-            continue;
-        };
-        let mut decoded = quota.lease(row.bytes, "purge version")?;
-        let cell = |at| table.cell(&row, at).into_owned();
-        let values = loaded(first, &wanted, cell, &mut decoded)?;
-        if passes(changes, &values, false)? {
-            changes.operation = None;
-            if take(changes, given, table, key, &values, b'N')? {
-                changes.delete_row(table.id, key)?;
-                if let Some(wanted) = history {
-                    follow_versions(changes, given, table, wanted, versions)?;
+        let key: &Key = last.insert(key);
+        let mut versions = first.versions(table.id, key, &mut cover)?;
+        let (mut free, mut goes) = (!first.contains(table.id, key)?, false);
+        while let Some((commit, row)) = versions.next().transpose()? {
+            work.passed(1, 0)?;
+            if row.row_ended || goes {
+                let mut decoded = quota.lease(row.bytes, "purge version")?;
+                let cell = |at| table.cell(&row, at).into_owned();
+                let values = loaded(first, &wanted, cell, &mut decoded)?;
+                if row.row_ended {
+                    goes = passes(changes, &values, false)?;
                 }
-                taken += 1;
+                if goes && free {
+                    changes.operation = None;
+                    take(changes, given, table, key, &values, b'N')?;
+                    changes.delete_row(table.id, key)?;
+                    if let Some(wanted) = history {
+                        follow_versions(changes, given, table, wanted, versions)?;
+                    }
+                    taken += 1;
+                    break;
+                }
+                let version = key.version_key(commit);
+                if goes && !changes.noted(b'E', table.id, &version, quota)? {
+                    taken += u64::from(row.row_ended);
+                    changes.note(b'E', table.id, &version)?;
+                    changes.note(b'V', table.id, key)?;
+                    follow(changes, given, table, &values)?;
+                }
             }
-            changes.part_full(given.part)?;
+            // The newest version alone decides for all that a key no row has left.
+            free = false;
         }
+        changes.part_full(given.part)?;
     }
     let gone = crate::events::erase_gone(
         (given.gateway.policy(), table),
@@ -320,9 +333,9 @@ fn rowless(
 }
 
 /// Notes `key` of `table` taken, once (`kind` `N` for a key with a row or a kept version, `V`
-/// for one with only saved row events), and leaves, for each reference by which a child
-/// follows its erase, the values this copy of it names, once each whichever copy names them:
-/// queued for the live children and noted for the copies of children with no row to meet.
+/// for one of which only saved row events were taken), and leaves, for each reference by which a
+/// child follows its erase, the values this copy of it names, once each whichever copy names
+/// them: queued for the live children and noted for the copies of children with no row to meet.
 /// NULL values follow nothing, nor values a row not taken holds now, in any context. False
 /// when the key was taken before.
 fn take(
@@ -335,7 +348,7 @@ fn take(
 ) -> Result<bool> {
     let quota = given.quota;
     let first = !changes.noted(b'N', table.id, key, quota)?
-        && !changes.noted(b'V', table.id, key, quota)?;
+        && (kind == b'N' || !changes.noted(b'V', table.id, key, quota)?);
     if first {
         changes.note(kind, table.id, key)?;
     }

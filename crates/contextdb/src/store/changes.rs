@@ -194,6 +194,8 @@ pub(super) struct StagedRow {
     pub(super) compact: Vec<Compact>,
     /// What the transaction said when it first staged this key: it found no row there.
     pub(super) new_key: bool,
+    /// The transaction deleted a row under this key before it put this one there.
+    pub(super) after_another: bool,
     /// Whether this transaction inserted the row, even if an UPDATE changed it since.
     inserted: bool,
     /// Earliest call whose trigger can still see this key's current values.
@@ -433,6 +435,8 @@ impl ChangeSet {
         }
         let rows = self.rows.entry(table.0).or_default();
         let before = rows.get(&key);
+        let after_another =
+            before.is_some_and(|row| row.after_another || new_key && row.values.is_none());
         let new_key = before.map_or(new_key, |row| row.new_key);
         let call = self.calls.len();
         let live_from = match operation {
@@ -450,6 +454,7 @@ impl ChangeSet {
             left: left.unwrap_or_default(),
             compact,
             new_key,
+            after_another,
             inserted,
             live_from,
         };

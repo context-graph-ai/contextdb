@@ -835,15 +835,19 @@ such as encryption at rest with key erasure. Backups held by the operator requir
 commit's own events. A reference declared `FOLLOWS PARENT PURGE`, after a column's
 `REFERENCES table (column)` or a table's `FOREIGN KEY`, makes a `PURGE` of a parent row also
 purge the child rows that name it, through every generation, rows deleted earlier included.
-A `PURGE` tests a row deleted earlier by its newest kept version or, with no version left, by
-each of its saved row events, and erases only the events that match. It never erases what a row
-its handle may not see left behind. If a saved event of a row deleted earlier omits a column the
+A `PURGE` tests a row deleted earlier by its last kept version or, with no version left, by
+each of its saved row events, and erases only the events that match. A new row under the key of
+the deleted one changes nothing in that: what the deleted row left goes, and the new row stays,
+with what is its own, when the condition does not select it. A row that was only changed is
+tested by what it is now, not by its earlier versions. A `PURGE` never erases what a row its
+handle may not see left behind. If a saved event of a row deleted earlier omits a column the
 purge condition names (left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column),
 `PURGE` fails closed and erases that visible historical copy rather than guessing the missing
 value or leaving a potentially matching trace behind.
 `CREATE EVENT TYPE name WHEN PURGE ON table` lets a route deliver `row.purge` for each erased
 row, including children that follow its erase. The event carries only the key and the table
-name. A purge route takes no `WHERE`.
+name. A purge route takes no `WHERE`. For an earlier row of a
+key that a new row has now no such event is saved, as it would name the new row.
 <!-- enforced by: a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects, a_purge_follows_every_generation_and_every_clause, a_purge_follows_each_value_no_row_holds_and_reads_only_the_keys_it_names, a_purge_is_refused_inside_a_sink, purge_and_drop_table_erase_row_event_payloads_and_keep_the_commit_and_schema_events, every_script_gives_its_expected_output -->
 
 `EVENT_RETENTION_SIZE` defaults to 64 MiB and `EVENT_RETENTION_AGE` to 7 days. The log removes

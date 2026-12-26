@@ -276,7 +276,8 @@ impl ChangeSet {
         Ok(())
     }
     /// Notes a key: `N` one the statement took, `V` one whose vectors and deliveries alone go,
-    /// `M` the values a follower reference names. A `V` note names its table among those the
+    /// `E` a version of a key in use that goes, `O` the end or the start of a row under such a key
+    /// in the saved events, `M` the values a follower reference names. A `V` note names its table among those the
     /// commit changed, by no row, so the commit reaches what it notes.
     pub(crate) fn note(&mut self, kind: u8, table: TableId, key: &Key) -> Result<()> {
         let note = [&[kind][..], &keys::stored(table.0, &key.0)].concat();
