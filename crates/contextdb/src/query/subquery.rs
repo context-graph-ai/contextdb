@@ -11,6 +11,7 @@ use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
 use super::{Gateway, Visible, aggregate, join, subquery_values::List, union};
 use crate::memory::{Lease, Quota};
+use crate::policy::Kind;
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
@@ -386,7 +387,7 @@ impl Writing<'_> {
     /// and held in `held`.
     pub(crate) fn written(self, plan: &Plan, read: &dyn Read, held: &mut Lease) -> Result<Values> {
         let mut ctx = EvalContext::new(self.params, self.now, self.kept);
-        let room = StatementSpill::new(read.committed());
+        let room = StatementSpill::of(Kind::Write, read.committed());
         ctx.disk = Some(&room);
         let given = Given {
             params: self.params,

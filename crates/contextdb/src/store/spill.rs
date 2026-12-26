@@ -12,7 +12,8 @@
 //!
 //! The store lives in `spill/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
 //! A live store holds its `lock`; open and spill sweep folders without a live owner. A PURGE
-//! truncates older stores under the readers gate, which each step holds shared.
+//! truncates older stores under the readers gate, which each step holds shared, and so does a
+//! write that is short of disk with the stores of reads.
 //! Nothing is synced or recovered. The last holder drops the store and gives back its room.
 //! The disk limit counts `data` and `spill/` together.
 #[cfg(test)]
@@ -24,8 +25,10 @@ use super::failure::Failed;
 use super::record::spill_row as row;
 use super::unfinished_files::RemovedUnlessKept;
 use super::*;
+use crate::policy::{Kind, Then, When, gives_way};
 use crate::system::{self, Opening};
 use crate::types::Damage;
+use crate::user_texts::HeldByRead;
 use redb::ReadableTable as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
 
@@ -53,14 +56,24 @@ fn at(dir: &File, name: impl AsRef<std::ffi::OsStr>, how: Opening) -> io::Result
 pub(crate) struct StatementSpill<'v> {
     view: &'v View,
     store: Mutex<Weak<Store>>,
+    /// Whether it ends when a write is short of disk, as `policy` says of whose it is.
+    gives_way: bool,
 }
 
 impl<'v> StatementSpill<'v> {
     pub(crate) const OPENING: u64 = OPENING;
 
+    /// The room of a statement that reads.
     pub(crate) fn new(view: &'v View) -> Self {
-        let store = Mutex::new(Weak::new());
-        StatementSpill { view, store }
+        Self::of(Kind::Read, view)
+    }
+
+    pub(crate) fn of(kind: Kind, view: &'v View) -> Self {
+        StatementSpill {
+            view,
+            store: Mutex::new(Weak::new()),
+            gives_way: gives_way(kind, When::DiskShort) == Some(Then::Ends),
+        }
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Weak<Store>> {
@@ -101,7 +114,7 @@ impl<'v> StatementSpill<'v> {
         let mut open = self.store();
         let store = match open.upgrade() {
             Some(store) => store,
-            None => Arc::new(Store::open(self.view, lease, operation)?),
+            None => Arc::new(Store::open(self.view, self.gives_way, lease, operation)?),
         };
         *open = Arc::downgrade(&store);
         // A gate of its own: a table's step may run inside another's, whose lock it must keep.
@@ -160,8 +173,14 @@ pub(crate) struct SpillTable {
 impl Store {
     /// A store of its own in `spill/` of the folder `view` holds open, made under the readers
     /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
-    /// charged to `lease`'s quota. A refusal names `operation`.
-    fn open(view: &View, lease: &mut Lease, operation: &'static str) -> Result<Store> {
+    /// charged to `lease`'s quota. A refusal names `operation`. One that does not give way to a
+    /// write says so with a byte in its `lock` file.
+    fn open(
+        view: &View,
+        gives_way: bool,
+        lease: &mut Lease,
+        operation: &'static str,
+    ) -> Result<Store> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut lease = lease.split(0);
         let made = (|| -> Stored<Store> {
@@ -190,6 +209,9 @@ impl Store {
             let removed = RemovedUnlessKept::within(spill.try_clone()?, name.as_ref(), true);
             let made = at(&spill, &name, Folder)?;
             let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
+            if !gives_way {
+                std::io::Write::write_all(&mut &*_lock, b"!")?;
+            }
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
             lease.grow(CACHE)?;
             let state = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
@@ -217,6 +239,19 @@ impl Store {
             })
         })();
         made.map_err(|e| failure::failed(view.folder(), operation, e))
+    }
+
+    /// Whether its file is whole: refused, and closed to writes, once a `PURGE` or a write short
+    /// of disk has cut it to nothing. The caller holds the readers gate.
+    fn valid(&self) -> Result<()> {
+        let whole = self.view.valid().and_then(|()| match self.file.0.len() {
+            Ok(0) => Err(crate::types::Error::ReadEndedForWrite {
+                held: HeldByRead::TemporaryFiles,
+            }),
+            Ok(_) => Ok(()),
+            Err(e) => Err(failure::failed(self.view.folder(), "read", e)),
+        });
+        whole.inspect_err(|_| self.file.1.1.store(true, AtomicOrdering::Release))
     }
 }
 
@@ -452,10 +487,7 @@ impl SpillTable {
         let (store, table) = (&*self.store, TableDefinition::new(&self.table));
         let failed = |e: Failed| failure::failed(store.view.folder(), self.operation, e);
         let _gate = Locked::shared(&self.gate).map_err(|e| failed(e.into()))?;
-        if let Err(cut) = store.view.valid() {
-            store.file.1.1.store(true, AtomicOrdering::Release);
-            return Err(cut);
-        }
+        store.valid()?;
         let write = &store.store.as_ref().expect("open until dropped").0;
         (|| work(&mut write.open_table(table)?))().map_err(failed)
     }
@@ -498,7 +530,7 @@ impl Drop for SpillTable {
             return;
         };
         if let Ok(_gate) = Locked::shared(&self.gate)
-            && store.view.valid().is_ok()
+            && store.valid().is_ok()
         {
             let _ = write.delete_table(table);
         }
@@ -531,6 +563,8 @@ pub(super) enum Sweep<'a> {
     Dead(Option<&'a dyn StorageBackend>),
     /// Cuts to no bytes the `data` of those made at a commit older than this one.
     Before(u64),
+    /// Cuts to no bytes the `data` of those that give way to a write.
+    Reads,
     /// Changes nothing, and passes over one that goes while it looks.
     Measure,
 }
@@ -556,7 +590,8 @@ pub(super) fn sweep(
         else {
             return Ok(());
         };
-        let mode = [Opening::Read, Opening::Write][usize::from(matches!(how, Sweep::Before(_)))];
+        let cuts = matches!(how, Sweep::Before(_) | Sweep::Reads);
+        let mode = [Opening::Read, Opening::Write][usize::from(cuts)];
         let data = found(at(&made, "data", mode))?;
         let len = data
             .as_ref()
@@ -567,6 +602,15 @@ pub(super) fn sweep(
                 Some(data) => data.set_len(0).map(|()| true)?,
                 None => false,
             },
+            Sweep::Reads => {
+                let lock = found(at(&made, "lock", Opening::Read))?;
+                match data.zip(lock) {
+                    Some((data, lock)) if lock.metadata()?.len() == 0 => {
+                        data.set_len(0).map(|()| true)?
+                    }
+                    _ => false,
+                }
+            }
             Sweep::Dead(_) => {
                 let lock = found(at(&made, "lock", Opening::Read))?;
                 match lock.as_ref().map(Locked::try_exclusive) {

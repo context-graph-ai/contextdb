@@ -101,9 +101,22 @@ impl redb::StorageBackend for DataFile {
         if let Some(usage) = usage.filter(|_| old < len) {
             usage.take(len - old)?;
         }
+        let full = |e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        };
         // A new store's file carries its format line, flushed to disk (fsync), before any page of
         // the storage library
-        let done = file.set_len(len).and_then(|()| match old {
+        let mut done = file.set_len(len);
+        // Where the disk has no room, reads give up what they hold of it, and it is tried once more.
+        if done.as_ref().is_err_and(full)
+            && usage.is_some_and(|usage| usage.end_reads().unwrap_or(false))
+        {
+            done = file.set_len(len);
+        }
+        let done = done.and_then(|()| match old {
             0 => super::format::mark(file),
             _ => Ok(()),
         });
@@ -119,17 +132,11 @@ impl redb::StorageBackend for DataFile {
         if let Some(usage) = usage.filter(|_| len < old && done.is_ok()) {
             usage.give_back(old - len);
         }
-        // A growth the disk has no room for is refused for room, as a declared limit refuses it.
-        let full = |e: &io::Error| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-            )
-        };
         // A growth that could not be cut back fails the handle, a full disk included.
         if old < len && done.is_err() {
             sound(&self.1)?;
         }
+        // A growth the disk has no room for is refused for room, as a declared limit refuses it.
         if old < len && done.as_ref().is_err_and(full) {
             let used = usage.map_or(old, |r| r.numbers().0);
             let full = redb::FileSizeLimit(used, super::failure::DISK_FULL);

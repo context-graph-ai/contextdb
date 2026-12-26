@@ -72,7 +72,7 @@ impl Store {
     /// While recovery is still finding free pages, no write is counted as below its target.
     pub(crate) fn measure_write_room(&self, pages: u64) -> Result<DiskRoom> {
         self.recount_if_data_length_differs();
-        self.refresh_data_size_limit();
+        self.make_room_for(pages * super::PAGE_BYTES);
         let DiskState {
             finding,
             used_bytes: bytes,

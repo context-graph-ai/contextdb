@@ -14,6 +14,7 @@ impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
         self.refresh_data_size_limit();
         (changes.data, changes.first) = (Some(self.data().clone()), Some(changes.base.clone()));
+        changes.disk_usage = Some(self.disk_usage.clone());
     }
 }
 
@@ -90,7 +91,19 @@ impl ChangeSet {
             ),
         }
     }
+    /// The bytes that writing what is staged may take: its pages are at least half full, and
+    /// a commit rewrites a few more.
+    pub(super) fn room_to_write(&self) -> u64 {
+        2 * self.reserved.bytes() + 8 * super::PAGE_BYTES
+    }
     pub(crate) fn put_part(&mut self, rows: bool) -> Result<()> {
+        if let (Some(data), Some(usage)) = (&self.data, &self.disk_usage)
+            && let Some(usage) = usage.get()
+        {
+            let backend = self.first().tables.backend.upgrade();
+            let need = self.room_to_write();
+            super::disk_usage::limit_data_size(data, usage, backend.as_deref(), need);
+        }
         let put = (|| -> Stored<WriteTransaction> {
             let write = self.writing()?;
             match rows {

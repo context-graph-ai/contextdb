@@ -25,6 +25,11 @@
 //!   refused with `DiskLimitExceeded` short of that reserve, while `data` may grow to the limit
 //!   itself. So a statement refused for the disk still leaves a commit room. With no limit there is
 //!   no reserve.
+//! - **Reads give way.** When a write still finds too little left, or the machine's disk is full,
+//!   the stores of reads in `spill/` are cut to nothing and their bytes given back, under the lock
+//!   on `readers/` held alone. The next step of such a read is refused with `ReadEndedForWrite`.
+//!   The store of a statement that writes says so in its `lock` file and stays. Background jobs
+//!   take nothing from a read: they wait.
 //! - **Raising the limit.** The new limit is saved by a commit, under the commit lock, which no
 //!   other commit shares. Once plug-ins have accepted that commit, a higher limit is put in force
 //!   for the writer's own growth of `data` alone, never on the page of `disk_usage`, so a store
@@ -43,10 +48,11 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::file_lock::Locked;
 use super::spill::{Sweep, sweep};
-use super::{Store, failure};
+use super::{StorageBackend, Store, failure};
 use crate::system::{self, Folder, Opening};
 use crate::types::{Ceiling, Error, Result};
 
@@ -56,8 +62,17 @@ use crate::types::{Ceiling, Error, Result};
 /// `disk_usage` is opened in the store's folder and never through a link, and it is never made
 /// shorter. The writer's own mapping also holds a higher limit for its growth alone, never on the
 /// page, while the commit that saves that limit runs; 0 for none. A mapping for a store in `spill/`
-/// is marked, and grows short of the write reserve.
-pub(super) struct SharedDiskUsage(system::SharedPage, AtomicU64, bool);
+/// has no [`Writer`], and grows short of the write reserve.
+pub(super) struct SharedDiskUsage(system::SharedPage, AtomicU64, Option<Writer>);
+
+/// The folder of the writer that maps the page, and whether the write under way takes the disk
+/// that reads hold in `spill/`.
+struct Writer {
+    dir: Folder,
+    /// How many milliseconds that write waits for a read it ends; [`TAKES_NOTHING`] for none.
+    takes_from_reads: AtomicU64,
+}
+const TAKES_NOTHING: u64 = u64::MAX;
 
 /// Cap on the disk headroom reserved exclusively for `data` commits (16 MiB) and share of a
 /// finite disk limit reserved (one tenth). Guesstimate: temporary files in `spill/` stop below this
@@ -116,10 +131,14 @@ impl SharedDiskUsage {
             page[LIMIT * 8..][..8].copy_from_slice(&u64::MAX.to_ne_bytes());
             file.write_all_at(&page, 0)?;
         }
+        let writer = Writer {
+            dir: Folder(dir.0.try_clone()?, dir.1),
+            takes_from_reads: TAKES_NOTHING.into(),
+        };
         Ok(SharedDiskUsage(
             system::SharedPage::map(&file)?,
             AtomicU64::new(0),
-            false,
+            Some(writer),
         ))
     }
 
@@ -136,19 +155,64 @@ impl SharedDiskUsage {
         let page = page.then(|| system::SharedPage::map(&file)).transpose()?;
         let page = page.filter(|page| page.number(COUNTED).load(Ordering::Acquire) == MARK);
         let page = page.ok_or_else(|| io::Error::other(Error::DiskUsageNotCounted))?;
-        Ok(SharedDiskUsage(page, AtomicU64::new(0), true))
+        Ok(SharedDiskUsage(page, AtomicU64::new(0), None))
     }
 
     /// Adds `n` to `used`, refused for room as the storage library's own limit refuses it when
     /// that would pass the limit; a store in `spill/` is refused short of the write reserve.
     pub(super) fn take(&self, n: u64) -> io::Result<()> {
         let limit = self.in_force();
-        let cap = limit - if self.2 { write_reserve(limit) } else { 0 };
+        let reserve = self.2.as_ref().map_or_else(|| write_reserve(limit), |_| 0);
+        let cap = limit - reserve;
         let fits = |used: u64| used.checked_add(n).filter(|total| *total <= cap);
         let used = self.0.number(USED);
         used.fetch_update(Ordering::AcqRel, Ordering::Acquire, fits)
             .map(drop)
             .map_err(|used| io::Error::other(redb::FileSizeLimit(used, limit)))
+    }
+
+    /// Whether the write from now on ends the reads that hold disk it needs, and how long it
+    /// waits for one that is at work to let go.
+    pub(super) fn take_from_reads(&self, wait: Option<Duration>) {
+        if let Some(writer) = &self.2 {
+            let wait = wait.map_or(TAKES_NOTHING, |wait| {
+                u64::try_from(wait.as_millis())
+                    .map_or(TAKES_NOTHING - 1, |ms| ms.min(TAKES_NOTHING - 1))
+            });
+            writer.takes_from_reads.store(wait, Ordering::Release);
+        }
+    }
+
+    /// What [`SharedDiskUsage::take_from_reads`] was told, `None` when nothing may be taken.
+    pub(super) fn takes_from_reads(&self) -> Option<Duration> {
+        let wait = self.2.as_ref()?.takes_from_reads.load(Ordering::Acquire);
+        (wait != TAKES_NOTHING).then(|| Duration::from_millis(wait))
+    }
+
+    /// Ends the reads that hold disk in `spill/`, when the write under way takes it, and says
+    /// whether that gave any back. No step of a sort runs meanwhile; the next is refused.
+    pub(super) fn end_reads(&self) -> io::Result<bool> {
+        let takes = self.takes_from_reads().is_some();
+        let Some(writer) = self.2.as_ref().filter(|_| takes) else {
+            return Ok(false);
+        };
+        let gate = writer.dir.open("readers".as_ref(), Opening::Folder)?;
+        let alone = Locked::exclusive(gate)?;
+        let before = self.numbers().0;
+        sweep(&writer.dir.0, Some(self), Sweep::Reads)?;
+        let freed = self.numbers().0 < before;
+        alone.release().map(|()| freed)
+    }
+
+    /// How long `data`, `len` bytes now, may become. When reads in `spill/` leave it less than
+    /// `need` bytes to grow by, they are ended first.
+    pub(super) fn longest_data(&self, len: u64, need: u64) -> Option<u64> {
+        let (mut used, limit) = self.numbers();
+        let limit = limit.bytes()?;
+        if used > len && limit.saturating_sub(used) < need && self.end_reads().unwrap_or(false) {
+            used = self.numbers().0;
+        }
+        Some(limit - used.min(limit).saturating_sub(len))
     }
 
     /// `used` and the limit this mapping grows under.
@@ -184,6 +248,28 @@ impl SharedDiskUsage {
             .store(limit.unwrap_or(u64::MAX), Ordering::Release);
         self.0.number(COUNTED).store(MARK, Ordering::Release);
     }
+}
+
+/// The disk limit of the store in `folder`, and what is free on the disk `data` is on, read once
+/// for the refusal of a growth that this disk had no room for.
+pub(super) fn limit_and_free_bytes(folder: &std::path::Path) -> io::Result<(Option<u64>, u64)> {
+    let dir = File::open(folder)?;
+    // A link may lead from `data` to another disk.
+    let data = system::open_in(&dir, "data".as_ref(), Opening::Read, false)?;
+    let (_, limit) = SharedDiskUsage::open_for_spill(&dir)?.numbers();
+    Ok((limit.bytes(), system::free_bytes(&data)?))
+}
+
+/// Tells the storage library of `data` how long it may be, see [`SharedDiskUsage::longest_data`].
+pub(super) fn limit_data_size(
+    data: &redb::Database,
+    usage: &SharedDiskUsage,
+    backend: Option<&dyn StorageBackend>,
+    need: u64,
+) {
+    let len = backend.and_then(|backend| backend.len().ok());
+    let len = len.unwrap_or_else(|| usage.numbers().0);
+    data.set_file_size_limit(usage.longest_data(len, need));
 }
 
 impl Store {
@@ -231,19 +317,22 @@ impl Store {
     /// Tells the storage library how long `data` may be now: its length and what the store has
     /// left. Also as each write begins, for what a sort in `spill/` gave back can be used again.
     pub(super) fn refresh_data_size_limit(&self) {
-        let Some((used, limit)) = self.disk_usage.get().map(SharedDiskUsage::numbers) else {
-            return;
-        };
-        let len = self
-            .held
-            .backend
-            .upgrade()
-            .and_then(|b| b.len().ok())
-            .unwrap_or(used);
-        let left = limit
-            .bytes()
-            .map(|limit| limit - used.min(limit).saturating_sub(len));
-        self.data().set_file_size_limit(left);
+        self.make_room_for(0);
+    }
+
+    /// As [`Store::refresh_data_size_limit`], for a write that takes about `need` more bytes.
+    pub(super) fn make_room_for(&self, need: u64) {
+        if let Some(usage) = self.disk_usage.get() {
+            let backend = self.held.backend.upgrade();
+            limit_data_size(self.data(), usage, backend.as_deref(), need);
+        }
+    }
+
+    /// See [`SharedDiskUsage::take_from_reads`]; told as the commit lock is taken and let go.
+    pub(crate) fn take_from_reads(&self, wait: Option<Duration>) {
+        if let Some(usage) = self.disk_usage.get() {
+            usage.take_from_reads(wait);
+        }
     }
 
     /// The bytes counted in `disk_usage` now, or `None` before the open has counted them.
@@ -264,6 +353,8 @@ impl Store {
             .open("readers".as_ref(), Opening::Folder)
             .map_err(fail)?;
         let alone = Locked::exclusive(gate).map_err(fail)?;
+        // Ending a read takes the lock that is held here.
+        usage.take_from_reads(None);
         let spill = sweep(&self.dir.0, None, Sweep::Dead(None)).map_err(fail)?;
         let data = backend.len().map_err(fail)?;
         let total = data + spill;
