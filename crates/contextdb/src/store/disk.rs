@@ -26,8 +26,8 @@ use redb::{
 use super::failure::{Failed, Stored, failed};
 use super::keys::{self, Span, stored};
 use super::{
-    Beside, CountId, EntryIter, IndexId, Joined, KeptIter, Key, Keys, Read, Row, RowIter, TableId,
-    UnitIter, View,
+    Beside, CountId, EntryIter, IndexId, Joined, Key, Keys, MaintainedCountIter, Read, Row,
+    RowIter, TableId, UnitIter, View,
 };
 use super::{VectorId, VectorNumber, VectorRecord};
 use super::{drop, locked, maintained_count, record, split};
@@ -496,7 +496,7 @@ impl Read for View {
         count: CountId,
         from: Bound<&Key>,
         to: Bound<&Key>,
-    ) -> Result<KeptIter<'_>> {
+    ) -> Result<MaintainedCountIter<'_>> {
         let kept = self
             .tables
             .maintained_count_groups(count.0, &keys::span(from, to))?;

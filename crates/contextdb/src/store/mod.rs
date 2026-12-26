@@ -410,7 +410,7 @@ pub(crate) type EntryIter<'a> = Box<dyn Iterator<Item = Result<(Key, Key, Option
 pub(crate) type UnitIter<'a> = Box<dyn Iterator<Item = Result<()>> + 'a>;
 
 /// The records of a kept count in key order, each with its count.
-pub(crate) type KeptIter<'a> = Box<dyn Iterator<Item = Result<(Key, u64)>> + 'a>;
+pub(crate) type MaintainedCountIter<'a> = Box<dyn Iterator<Item = Result<(Key, u64)>> + 'a>;
 
 /// The rows a change set has staged: table, key, the new row or `None` for a delete, and
 /// whether the transaction found no row at the key when it first staged it. A row is its
@@ -495,7 +495,7 @@ pub(crate) trait Read {
         count: CountId,
         from: Bound<&Key>,
         to: Bound<&Key>,
-    ) -> Result<KeptIter<'_>>;
+    ) -> Result<MaintainedCountIter<'_>>;
 
     /// The rows of the one group of a kept count whose key, a value for each of the count's
     /// columns, is `key`: one lookup; 0 for a group with no record.

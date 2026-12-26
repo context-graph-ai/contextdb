@@ -6,7 +6,7 @@ use redb::{ReadableTable, Table};
 
 use super::failure::Stored;
 use super::keys::{Span, stored};
-use super::{ChangeSet, CountId, KeptIter, Key, Staged, Undo, overlay, staged_in};
+use super::{ChangeSet, CountId, Key, MaintainedCountIter, Staged, Undo, overlay, staged_in};
 use crate::types::{Damage, Result};
 
 impl ChangeSet {
@@ -36,7 +36,7 @@ pub(super) fn with_staged<'a>(
     changes: &'a ChangeSet,
     count: CountId,
     span: &Span,
-) -> Result<KeptIter<'a>> {
+) -> Result<MaintainedCountIter<'a>> {
     let stored = changes.base.tables.maintained_count_groups(count.0, span)?;
     let staged = staged_in(&changes.kept, count.0, span.clone(), false);
     let laid = |before: Option<u64>, change: &i64| {

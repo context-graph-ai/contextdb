@@ -411,7 +411,7 @@ impl Read for ChangeSet {
         count: CountId,
         from: Bound<&Key>,
         to: Bound<&Key>,
-    ) -> Result<KeptIter<'_>> {
+    ) -> Result<MaintainedCountIter<'_>> {
         maintained_count::with_staged(self, count, &keys::span(from, to))
     }
 
