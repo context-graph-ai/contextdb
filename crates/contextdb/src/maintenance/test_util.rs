@@ -126,10 +126,20 @@ impl super::jobs::Jobs {
             .request
             .store(if single { 1 } else { 2 }, SeqCst);
         self.signal.wake();
+        let mut moved = None;
         loop {
             let seen = self.signal.changes();
             if !self.control.requested() {
-                break;
+                // The reader may have been another job, which has ended: compaction looks again,
+                // until a look moves nothing.
+                let work = ordered(&self.state.counts.work);
+                if single || work.compaction_waiting_on.is_none() || work.compacted_pages == moved {
+                    break;
+                }
+                moved = work.compacted_pages;
+                self.control.request.store(2, SeqCst);
+                self.signal.name(crate::commit::FREED);
+                continue;
             }
             self.wait(open, seen)?;
         }
@@ -176,15 +186,17 @@ impl super::jobs::Jobs {
         counts.vector.stalled_partitions = Some(stalled);
 
         counts.dropped_records_remain = Some(view.any_owed()?);
-        // A full drive ends only after the worker has found no job ready.
+        // A full drive ends only after the worker has found no job ready. One that waits for a
+        // reader has work left.
         counts.work_remaining = Some(
-            single
-                && !super::jobs::jobs_with_work(
-                    self,
-                    super::jobs::Now::read(&*open.clock),
-                    self.signal.notice.runs.load(SeqCst),
-                )
-                .is_empty(),
+            counts.compaction_waiting_on.is_some()
+                || single
+                    && !super::jobs::jobs_with_work(
+                        self,
+                        super::jobs::Now::read(&*open.clock),
+                        self.signal.notice.runs.load(SeqCst),
+                    )
+                    .is_empty(),
         );
         Ok(counts)
     }
@@ -276,6 +288,7 @@ impl Steps {
         #[cfg(any(test, feature = "test-util"))]
         if _jobs.control.requested()
             && _idle
+            && !_jobs.writing.load(SeqCst)
             && (_jobs.control.single() || _jobs.state.counts.calling.load(SeqCst) == 0)
             && _jobs.signal.changes() == _seen
         {

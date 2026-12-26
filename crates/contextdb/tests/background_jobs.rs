@@ -2414,6 +2414,53 @@ fn paused_build(name: &str) -> (PathBuf, Database, Sender<()>, Arc<AtomicU64>) {
     (folder, db, go, blocks)
 }
 
+/// The first call waits for a build, and compaction for the moment it reads. Once a call says
+/// that no work is left, no page is moved.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_compaction_that_waits_for_a_build_has_work_left() {
+    let (folder, block, options) = cold_build("work-left-behind-a-build");
+    block.armed.store(true, SeqCst);
+    let db = Database::open_with_options(&folder, options).unwrap();
+    block.reached.recv().unwrap();
+    db.set_memory_limit(64 << 20).unwrap();
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
+    let left = std::thread::scope(|s| {
+        let first = s.spawn(|| db.finish_background_work().unwrap());
+        all_others_wait();
+        assert_eq!(waits_for(&db, &JobName::Compaction), [WaitsFor::Readers]);
+        block.go.send(()).unwrap();
+        first.join().unwrap().work_remaining
+    });
+    no_page_is_moved_once_no_work_is_left(&db, left);
+}
+
+/// The same behind a transaction of the program, which each call finds still open.
+#[test]
+fn a_compaction_that_waits_for_a_transaction_has_work_left() {
+    let (_, db) = held("work-left-behind-a-transaction", still_clock().1);
+    run(&db, "CREATE TABLE kept (id INT PRIMARY KEY, body TEXT)");
+    run(&db, "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)");
+    fill_table(&db, "big");
+    fill_table(&db, "kept");
+    run(&db, "DROP TABLE big");
+    finish(&db);
+    let reader = db.transaction().unwrap();
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 0 SECONDS");
+    let left = db.finish_background_work().unwrap().work_remaining;
+    assert_eq!(left, Some(true));
+    drop(reader);
+    no_page_is_moved_once_no_work_is_left(&db, left);
+}
+
+fn no_page_is_moved_once_no_work_is_left(db: &Database, mut left: Option<bool>) {
+    while left == Some(true) {
+        left = db.finish_background_work().unwrap().work_remaining;
+    }
+    let idle = db.finish_background_work().unwrap();
+    assert_eq!(idle.compacted_pages, Some(0));
+}
+
 #[cfg(target_os = "linux")]
 fn stop_during_build(db: Database, go: Sender<()>) {
     std::thread::scope(|s| {
