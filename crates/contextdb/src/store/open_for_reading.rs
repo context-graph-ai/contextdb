@@ -64,7 +64,7 @@ impl ReadStore {
     ) -> Result<ReadStore> {
         let cache = reader_page_cache_bytes(quota.ceiling(), cache_share);
         let reserved = quota.lease(cache + reader_commit_check_bytes(), CACHE_NEEDED)?;
-        let maps = Arc::new((
+        let state = Arc::new((
             Mutex::new(reserved.peak_lease()),
             Default::default(),
             Default::default(),
@@ -77,14 +77,14 @@ impl ReadStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(missing()),
             dir => dir.map_err(|e| failure::failed(folder, "open", e))?,
         };
-        let opened = Self::reading(folder, &dir, storage, cache, &maps);
+        let opened = Self::reading(folder, &dir, storage, cache, &state);
         let Some((lines, data, readers)) =
             opened.map_err(|e| failure::failed(folder, "open", e))?
         else {
             return Err(missing());
         };
         let held = Held {
-            maps,
+            state,
             folder: folder.into(),
             dir: Arc::new(dir),
             backend: Arc::downgrade(&lines.0.0),
@@ -149,7 +149,7 @@ impl ReadStore {
         dir: &File,
         storage: Option<&WrapStorage>,
         cache: u64,
-        maps: &super::MapCover,
+        state: &super::DataFileState,
     ) -> Stored<Option<Opened>> {
         // Every file is opened in the folder held open, wherever its path has since led.
         let open = |name: &str, how| crate::system::open_in(dir, name.as_ref(), how, false);
@@ -191,7 +191,7 @@ impl ReadStore {
         data.set_incremental_recovery(true)
             .set_verify_on_read(true)
             .set_cache_size(super::pages(cache));
-        let backend = DataFile::over(file, storage, maps)?;
+        let backend = DataFile::over(file, storage, state)?;
         if format::opened(&backend, folder)?.is_none() {
             return Ok(None);
         }

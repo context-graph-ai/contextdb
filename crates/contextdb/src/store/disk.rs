@@ -259,7 +259,7 @@ impl CommittedTables {
 
     /// The writer's process has met no I/O failure and no purge has cut this moment off.
     fn valid(&self) -> Result<()> {
-        if (self._pin.as_ref()).is_some_and(|(_, maps, ..)| maps.2.io.get().is_some()) {
+        if (self._pin.as_ref()).is_some_and(|(_, state, ..)| state.2.io.get().is_some()) {
             return Err(failed(&self.folder, "read", redb::StorageError::PreviousIo));
         }
         if self

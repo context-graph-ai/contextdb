@@ -16,7 +16,7 @@ use super::spill::{Sweep, sweep};
 use super::unfinished_files::{CREATING, DISK_USAGE_CREATING, prepare_open};
 use super::writer_lock;
 use super::{
-    Held, MapCover, Pins, Store, Unnamed, WrapStorage, disk, locked, writer_page_cache_bytes,
+    DataFileState, Held, Pins, Store, Unnamed, WrapStorage, disk, locked, writer_page_cache_bytes,
 };
 use crate::memory::Quota;
 use crate::system::{self, Clock, Folder, Opening};
@@ -98,7 +98,7 @@ pub(super) fn open(
 ) -> Result<(Store, Unnamed)> {
     let failed = |e| failure::failed(folder, "open", e);
     let mut cache = quota.lease(bytes, super::CACHE_NEEDED)?;
-    let maps: MapCover = Arc::new((
+    let state: DataFileState = Arc::new((
         Mutex::new(cache.peak_lease()),
         Default::default(),
         Default::default(),
@@ -112,7 +112,7 @@ pub(super) fn open(
     let opened = (|| -> Stored<_> {
         let (created, creating) = prepare_open(&dir, options.create)?;
         let name = if creating.is_some() { CREATING } else { "data" };
-        let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &maps)?;
+        let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &state)?;
         // A newer-format refusal never modifies `disk_usage`.
         super::format::opened(&backend, folder)?;
         // A store this open creates counts on its own page, and leaves `disk_usage` as it is.
@@ -120,7 +120,7 @@ pub(super) fn open(
             marked = SharedDiskUsage::unmark(&dir)?;
         }
         // Only a writer holds the page maps of its file.
-        locked(&maps.0).cover(super::writer_file_index_bytes(redb::StorageBackend::len(
+        locked(&state.0).cover(super::writer_file_index_bytes(redb::StorageBackend::len(
             &backend,
         )?))?;
         // Waits at most for a probe's instant.
@@ -175,7 +175,7 @@ pub(super) fn open(
         dir,
         disk_usage: file.2.clone(),
         held: Held {
-            maps,
+            state,
             folder: folder.into(),
             dir: Arc::new(held),
             backend: Arc::downgrade(&file.0),

@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use super::disk_usage::SharedDiskUsage;
-use super::{MapCover, StorageBackend, WrapStorage};
+use super::{DataFileState, StorageBackend, WrapStorage};
 use crate::system;
 use crate::types::Error;
 
@@ -17,7 +17,7 @@ use crate::types::Error;
 #[derive(Clone)]
 pub(super) struct DataFile(
     pub(super) Arc<dyn StorageBackend>,
-    pub(super) super::MapCover,
+    pub(super) super::DataFileState,
     pub(super) Arc<OnceLock<SharedDiskUsage>>,
 );
 impl std::fmt::Debug for DataFile {
@@ -30,7 +30,7 @@ impl DataFile {
     pub(super) fn over(
         file: File,
         storage: Option<&WrapStorage>,
-        maps: &MapCover,
+        state: &DataFileState,
     ) -> io::Result<DataFile> {
         // What a folder reads as differs between systems, so nothing is asked of one.
         if !file.metadata()?.is_file() {
@@ -42,7 +42,7 @@ impl DataFile {
         };
         Ok(DataFile(
             Arc::from(backend),
-            maps.clone(),
+            state.clone(),
             Default::default(),
         ))
     }
@@ -61,8 +61,8 @@ impl DataFile {
     }
 }
 
-pub(super) fn sound(maps: &MapCover) -> io::Result<()> {
-    match maps.1.load(Ordering::Acquire) {
+pub(super) fn sound(state: &DataFileState) -> io::Result<()> {
+    match state.1.load(Ordering::Acquire) {
         true => Err(io::Error::other(Error::GrowthNotCutBack)),
         false => Ok(()),
     }

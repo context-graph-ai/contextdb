@@ -611,7 +611,7 @@ fn split(joined: Result<(Key, Joined)>) -> Result<(Key, Key, Option<usize>)> {
 
 /// The page maps' memory, the record that a failed growth could not be cut back, and what
 /// else the store's process met that leaves it unreadable until it is opened again.
-type MapCover = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
+type DataFileState = Arc<(Mutex<PeakLease>, AtomicBool, Failures)>;
 
 /// What a writer met that leaves its store unreadable until it is opened again: a write, sync
 /// or length of its data file that failed, and a commit that unwound once it may have written.
@@ -628,7 +628,7 @@ struct Failures {
 /// What a store holds of its folder however it is held: the page maps' memory, the folder's
 /// path, the quota the page cache is reserved from, and that cache.
 struct Held {
-    maps: MapCover,
+    state: DataFileState,
     folder: Arc<Path>,
     dir: Arc<File>,
     backend: Weak<dyn StorageBackend>,
@@ -689,7 +689,7 @@ pub(crate) struct Store {
 /// One shared token per pinned writer commit; weak entries do not prolong a view's life.
 type Pins = Arc<Mutex<BTreeMap<u64, Weak<AtomicBool>>>>;
 /// A writer's moment holds its pin, its failures, the data file, and the damaged IVFs it met.
-type Pin = (Arc<AtomicBool>, MapCover, Arc<redb::Database>, Marks);
+type Pin = (Arc<AtomicBool>, DataFileState, Arc<redb::Database>, Marks);
 type Marks = Arc<Marked>;
 #[derive(Default)]
 struct Marked {
@@ -747,7 +747,7 @@ impl Viewing for Store {
                 None,
                 Some((
                     pin,
-                    self.held.maps.clone(),
+                    self.held.state.clone(),
                     self.data().clone(),
                     self.marks.clone(),
                 )),
@@ -768,20 +768,20 @@ impl Health {
     pub(crate) fn valid(&self) -> Result<()> {
         self.0
             .upgrade()
-            .map_or(Ok(()), |maps| sound(&maps, &self.1))
+            .map_or(Ok(()), |state| sound(&state, &self.1))
     }
 }
 
-fn sound(maps: &MapCover, at: &Path) -> Result<()> {
-    if maps.2.broken.load(AtomicOrdering::Acquire) {
+fn sound(state: &DataFileState, at: &Path) -> Result<()> {
+    if state.2.broken.load(AtomicOrdering::Acquire) {
         return Err(Error::CommitNotFinished {
             path: at.to_path_buf(),
         });
     }
-    if maps.2.io.get().is_some() {
+    if state.2.io.get().is_some() {
         return Err(failure::failed(at, "read", redb::StorageError::PreviousIo));
     }
-    data::sound(maps).map_err(|e| failure::failed(at, "read", e))
+    data::sound(state).map_err(|e| failure::failed(at, "read", e))
 }
 
 impl Drop for Store {
@@ -801,18 +801,18 @@ impl Store {
         match Arc::try_unwrap(self.data.take()?) {
             Ok(file) => Some(file),
             Err(_held) => {
-                let _ = self.held.maps.2.closed.set(self.held.folder.to_path_buf());
+                let _ = self.held.state.2.closed.set(self.held.folder.to_path_buf());
                 None
             }
         }
     }
 
     pub(crate) fn valid(&self) -> Result<()> {
-        sound(&self.held.maps, &self.held.folder)
+        sound(&self.held.state, &self.held.folder)
     }
 
     pub(crate) fn health(&self) -> Health {
-        Health(Arc::downgrade(&self.held.maps), self.held.folder.clone())
+        Health(Arc::downgrade(&self.held.state), self.held.folder.clone())
     }
 
     /// Close a file we hold alone. With views outstanding the next open recovers it.
@@ -822,7 +822,7 @@ impl Store {
         };
         let first = self
             .held
-            .maps
+            .state
             .2
             .io
             .get()
@@ -916,7 +916,7 @@ impl Store {
             }
         }
         self.refresh_data_size_limit();
-        let unfinished = Unfinished(&self.held.maps.2.broken);
+        let unfinished = Unfinished(&self.held.state.2.broken);
         let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
         std::mem::forget(unfinished);
         match written {

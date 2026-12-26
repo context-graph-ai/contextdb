@@ -192,8 +192,8 @@ impl Store {
             let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
             lease.grow(CACHE)?;
-            let maps = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
-            let file = DataFile(plain, maps, Arc::new(usage.into()));
+            let state = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
+            let file = DataFile(plain, state, Arc::new(usage.into()));
             let opened = (|| -> Stored<_> {
                 let mut data = redb::Builder::new();
                 let data = data.set_cache_size(super::pages(CACHE));
