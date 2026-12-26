@@ -542,7 +542,7 @@ fn fired<'c>(
                 held.grow(column.name.len() as u64 + 128)?;
                 let value = match read(at, &column.name, &mut held)? {
                     Some(value) => value,
-                    None => table.default_value(at, &mut held)?,
+                    None => table.value_for_missing_cell(at, &mut held)?,
                 };
                 row.insert(column.name.clone(), value);
             }

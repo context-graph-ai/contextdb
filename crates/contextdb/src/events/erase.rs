@@ -218,7 +218,7 @@ fn saved_values(
     let rules = &table.rules;
     for (at, name) in names.iter().enumerate().filter(|(at, _)| wanted[*at]) {
         let Some(name) = name else {
-            row[at] = table.default_value(at, decoded)?;
+            row[at] = table.value_for_missing_cell(at, decoded)?;
             continue;
         };
         if let Some(value) = values.remove(name) {
