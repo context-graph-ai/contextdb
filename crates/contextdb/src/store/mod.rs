@@ -643,7 +643,7 @@ pub(crate) trait Viewing {
 /// until [`Self::publish_new_file`] renames them to `data` and `room`. Dropped before then, both
 /// are removed, and the `data` and `room` that `Create::Fresh` would replace are left as they
 /// are. It holds nothing for a store that was already there.
-pub(crate) struct Unnamed(Option<folder::Creating>);
+pub(crate) struct Unnamed(Option<unfinished_files::Creating>);
 
 impl Unnamed {
     /// Renames the created file to `data` and its own page, counted since the open, to `room`,
@@ -656,7 +656,7 @@ impl Unnamed {
         let failed = |e| failure::failed(&store.held.folder, "open", e);
         let gate = store.dir.open("readers".as_ref(), Folder);
         let gate = gate.and_then(Locked::exclusive).map_err(failed)?;
-        folder::name_created(&store.dir, creating).map_err(failed)?;
+        unfinished_files::name_created(&store.dir, creating).map_err(failed)?;
         gate.release().map_err(failed)
     }
 }

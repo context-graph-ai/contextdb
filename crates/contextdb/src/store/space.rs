@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 
+use super::unfinished_files::Removed;
 use super::{Store, Stored, VectorId, failure, locked};
 use crate::system::{self, Folder, Opening};
 use crate::types::Result;
@@ -141,7 +142,7 @@ impl Space {
         let temp = "space.tmp".as_ref();
         let copy = dir.0.try_clone()?;
         let mut file = dir.open(temp, Opening::Replaced)?;
-        let removed = super::Removed::within(copy, temp, false);
+        let removed = Removed::within(copy, temp, false);
         file.write_all(&self.encode())?;
         file.sync_all()?;
         system::rename_in(&dir.0, temp, "space".as_ref())?;
