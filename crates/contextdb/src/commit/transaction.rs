@@ -11,8 +11,8 @@ use super::staged::{Detached, roll_back};
 use super::statement::{Params, Text};
 use super::*;
 use crate::store::DiskMeasurement;
-use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
+use crate::types::{Kind, Principal};
 use crate::user_texts::DiskHelp;
 
 // ==== BEGIN .. COMMIT
@@ -64,7 +64,8 @@ impl Guard<'_> {
 // ==== One statement, in its own transaction
 
 /// Checks the statement, takes the commit lock before the statement reads anything, so that no
-/// other commit gets in between, and commits what `stage` staged, or rolls it back.
+/// other commit gets in between, and commits what `stage` staged, or rolls it back. The code of a
+/// sink that a `DROP SINK` disconnected goes to `dropped_sink_code`.
 pub(super) fn run_in_own_transaction(
     open: &OpenStore,
     plan: &Plan,
@@ -72,6 +73,7 @@ pub(super) fn run_in_own_transaction(
     (reader, generation): (&query::Reader, u64),
     stage: impl FnOnce(&mut StagedUnderLock<'_>) -> Result<QueryResult>,
     after_purge: impl FnOnce() -> Result<()>,
+    dropped_sink_code: &mut Detached,
 ) -> Result<QueryResult> {
     // An unauthorized statement never waits for the lock, deletes old events, or reaches the
     // plug-in.
@@ -88,9 +90,16 @@ pub(super) fn run_in_own_transaction(
     let mut staged = begin_statement(guard, plan, reader)?;
     let staging_result = stage(&mut staged);
     let quota = staged.quota.clone();
-    let result = staged
-        .commit_or_roll_back(staging_result, CommitKind::User)
-        .map_err(Refusal::into_error)?;
+    let saved =
+        staged.save_or_roll_back(staging_result, CommitKind::User, OpenStore::commit_to_store);
+    let (result, mut saved) = saved.map_err(Refusal::into_error)?;
+    if let Plan::DropNamed {
+        kind: Kind::Sink, ..
+    } = plan
+    {
+        *dropped_sink_code = (saved.staged.declared.iter_mut()).find_map(|d| d.detached.take());
+    }
+    saved.finish_commit()?;
     if matches!(plan, Plan::Purge(_)) {
         after_purge()?;
     }
@@ -288,7 +297,7 @@ impl SavedUnderLock<'_> {
     /// plug-in and the subscribers and deletes the old events that are left.
     fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
         let SavedUnderLock {
-            mut staged,
+            staged,
             guard,
             written,
         } = self;
@@ -308,10 +317,6 @@ impl SavedUnderLock<'_> {
             open.maintenance_signal.name(wake);
         }
         let (commit, left) = (event.commit, staged.changes.more_retention.unwrap_or(0));
-        // What the disconnected code of a sink holds may run code that needs a lock.
-        let _detached: Vec<Detached> = (staged.declared.iter_mut())
-            .map(|declaration| declaration.detached.take())
-            .collect();
         // With the commit lock let go, only the plug-in reads the write's snapshot, and counts as
         // a reader.
         let read = open.plugin.is_some().then_some(staged);

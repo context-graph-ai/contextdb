@@ -55,7 +55,7 @@ pub(crate) fn execute_in_own_transaction(
     after_purge: impl FnOnce() -> Result<()>,
     change_admin: impl FnOnce(&Plan) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
-    let (mut seen, mut writes) = (None, false);
+    let (mut seen, mut writes, mut dropped_sink_code) = (None, false, None);
     let result = open.run_with_query_hooks(sql, || {
         let (plan, mut parsing, form) = open.plans().planned(sql, &open.quota)?;
         writes = plan.effect() != Effect::Reads;
@@ -86,23 +86,26 @@ pub(crate) fn execute_in_own_transaction(
             // VACUUM, or an administrator's change of a sink, a schedule or the store's id.
             Effect::Bookkeeps => change_admin(&plan),
             Effect::Declares | Effect::WritesRows => {
-                let by = (reader, generation);
+                let (by, code) = ((reader, generation), &mut dropped_sink_code);
                 if matches!(plan, Plan::Delete(_) | Plan::Purge(_)) {
                     // Lent, so what a trigger runs counts beside this text until the commit is
                     // over.
                     let text = (&mut parsing, form.as_deref());
                     let stage = |staged: &mut StagedUnderLock<'_>| erase(staged, &plan, text);
-                    run_in_own_transaction(open, &plan, sql, by, stage, after_purge)
+                    run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
                 } else {
                     let text = (sql, parsing, form);
                     let stage = |staged: &mut StagedUnderLock<'_>| {
                         staged.run_without_undo(&plan, text, params, generation)
                     };
-                    run_in_own_transaction(open, &plan, sql, by, stage, after_purge)
+                    run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)
                 }
             }
         }
     });
+    // Only now, with no lock held and the plug-in told: what this code holds may run a statement
+    // when it is let go.
+    drop(dropped_sink_code);
     query::handed(result, seen.as_ref()).inspect_err(|error| {
         if writes {
             open.note_denial(reader, error);
