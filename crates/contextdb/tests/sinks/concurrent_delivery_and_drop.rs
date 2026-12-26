@@ -595,6 +595,55 @@ fn a_drop_sink_whose_code_disconnects_other_code_when_let_go_returns() {
     close(Arc::into_inner(db).expect("the only handle"));
 }
 
+/// The code of a dropped sink is let go only after the plug-in's `post_query` has heard of the
+/// DROP SINK, and `post_query` hears of it even when that code panics as it is let go.
+#[test]
+fn the_plugin_hears_of_a_drop_sink_before_its_code_is_let_go_even_when_that_panics() {
+    #[derive(Clone, Default)]
+    struct Heard(Arc<Mutex<Vec<String>>>);
+    impl contextdb::DatabasePlugin for Heard {
+        fn post_query(&self, sql: &str, _: std::time::Duration, _: &contextdb::QueryOutcome) {
+            self.0.lock().unwrap().push(format!("post_query {sql}"));
+        }
+    }
+    struct LetGo(Heard, bool);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.0.lock().unwrap().push("code let go".into());
+            assert!(!self.1, "this code panics as it is let go");
+        }
+    }
+    for panics in [false, true] {
+        let heard = Heard::default();
+        let mut options = contextdb::DatabaseOpenOptions::default();
+        options.plugin = Some(Arc::new(heard.clone()));
+        let folder = folder(&format!("drop-sink-told-first-{panics}"));
+        let db = open_with(&folder, options).expect("open");
+        run(&db, "CREATE SINK out TYPE callback");
+        let held = LetGo(heard.clone(), panics);
+        let code = db.connect_sink("out", None, move |_, _, answer| {
+            let _held = &held;
+            answer.success()
+        });
+        // Dropping the connection leaves the code connected: the sink's registry is its only hold.
+        drop(code.expect("connect code that tells when it is let go"));
+        heard.0.lock().unwrap().clear();
+        // Whether the panic reaches the caller is not what this test holds.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            db.execute("DROP SINK out", &params! {}).map(drop)
+        }));
+        let order = std::mem::take(&mut *heard.0.lock().unwrap());
+        assert_eq!(
+            order,
+            ["post_query DROP SINK out", "code let go"],
+            "the plug-in hears the end of the DROP SINK before the sink's code runs its \
+             destructor (which panics: {panics})"
+        );
+        assert!(rows(&db, "SHOW SINKS").is_empty(), "the sink is dropped");
+        close(db);
+    }
+}
+
 /// A place kept in the store for a sink that is not declared is damage to `verify`. A sink with
 /// no code whose place counts the most deliveries waiting a count holds, beside a sink whose
 /// code asks to retry, is damage to the delivery pass, which adds up what it leaves owed.
