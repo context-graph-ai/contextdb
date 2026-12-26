@@ -42,7 +42,7 @@ pub(crate) use self::dependencies::{
     check_declared, check_dependencies, check_statement_dependencies,
 };
 pub(crate) use self::function::{Function, RowRead, param_name};
-pub(crate) use self::rules::{Reference, Rules};
+pub(crate) use self::rules::{Reference, Rules, count_index};
 pub(crate) use self::vector_column::{Compaction, VectorColumn};
 use crate::memory::{self, Lease, Owned, Quota};
 use crate::sql::ast::{NamedDeclaration, OnConflict};

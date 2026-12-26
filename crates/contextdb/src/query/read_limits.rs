@@ -170,7 +170,7 @@ pub(crate) struct Measurements {
     /// The pages of a session's cache, with their counts when the statement began.
     pages: Option<((u64, u64), crate::store::PageCacheCounts)>,
     /// The index the statement's path left unused, with why, for the record of statements.
-    pub(super) unused: Cell<Option<(String, WhyUnused)>>,
+    pub(super) unused: OnceCell<(String, WhyUnused)>,
 }
 
 /// What a `SHOW` or a `RESET` is answered from beside the store.

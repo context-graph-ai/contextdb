@@ -81,12 +81,12 @@ impl Statements {
         so_far: [u64; 3],
         unused: Option<(String, WhyUnused)>,
     ) {
-        let (Some(form), limit) = (form, self.limit.load(Relaxed) as usize) else {
-            return;
-        };
+        let Some(form) = form else { return };
         let mut hash = DefaultHasher::new();
         form.hash(&mut hash);
         let (hash, mut lines) = (hash.finish(), locked(&self.lines));
+        // Read under the lock: `set_limit` stores the new one, then takes the lock and evicts.
+        let limit = self.limit.load(Relaxed) as usize;
         if !lines.contains_key(&hash) {
             evict(&mut lines, limit.saturating_sub(1));
             let end = (0..=form.len().min(KEPT_TEXT)).rfind(|&at| form.is_char_boundary(at));
@@ -98,20 +98,25 @@ impl Statements {
             };
             lines.insert(hash, (text, [0; 7], None, held));
         }
-        let (_, numbers, kept, _) = lines.get_mut(&hash).expect("the line of the form");
+        let (_, numbers, kept, held) = lines.get_mut(&hash).expect("the line of the form");
         numbers[0] += u64::from(call);
         for at in 0..3 {
             numbers[1 + at] += run[at];
             numbers[4 + at] = numbers[4 + at].max(so_far[at]);
         }
-        *kept = unused.or(kept.take().filter(|_| !call));
+        if call {
+            held.shrink(kept.take().map_or(0, |(index, _)| index.len() as u64));
+            *kept = unused.filter(|(index, _)| held.grow(index.len() as u64).is_ok());
+        }
     }
 
     /// The forms as rows of the report, most work first, from its offset and at most its limit.
-    pub(crate) fn rows(&self, show: &Show, push: Push<'_>) -> Result<()> {
+    /// The list that is sorted is charged to `held`.
+    pub(crate) fn rows(&self, show: &Show, held: &mut Lease, push: Push<'_>) -> Result<()> {
         let lines = locked(&self.lines);
+        held.grow((lines.len() * size_of::<&Line>()) as u64)?;
         let mut lines: Vec<&Line> = lines.values().collect();
-        lines.sort_by_key(|line| (Reverse(line.1[2] + line.1[3]), &line.0));
+        lines.sort_unstable_by_key(|line| (Reverse(line.1[2] + line.1[3]), &line.0));
         let shown = lines.into_iter().skip(show.offset as usize);
         let mut shown = shown.take(show.limit.map_or(usize::MAX, |limit| limit as usize));
         shown.try_for_each(|(text, numbers, unused, _)| {

@@ -225,11 +225,9 @@ fn access_values<T>(
     table: &Table,
     mut read: impl FnMut(usize) -> Result<T>,
 ) -> Result<[Option<T>; 3]> {
-    let rules = &table.rules;
-    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
+    let [context, label, grant] = table.rules.access_columns();
     Ok([
-        rules.context_column.map(&mut read).transpose()?,
+        context.map(&mut read).transpose()?,
         label.map(&mut read).transpose()?,
         grant.map(read).transpose()?,
     ])
@@ -242,9 +240,7 @@ fn access_values<T>(
 fn access_fixed(table: &Table) -> bool {
     let rules = &table.rules;
     let fixed = |at: &usize| rules.immutable_columns.contains(at);
-    let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-    let grant = rules.acl.as_ref().map(|(at, ..)| *at);
-    let access = [rules.context_column, label, grant];
+    let access = rules.access_columns();
     table.meta.immutable || (access.iter().flatten().all(fixed) && table.key.iter().all(fixed))
 }
 

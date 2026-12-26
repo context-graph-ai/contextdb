@@ -14,7 +14,7 @@ use super::graph::Graph;
 use super::result::{columns_bytes, row_bytes, row_overhead};
 use super::row_visibility::{Gateway, Visible};
 use super::show::show;
-use super::sort::{Key, Sort, infallible, infallible_predicate, made, on_disk, proven};
+use super::sort::{Key, Sort, infallible, infallible_predicate, made, proven};
 use super::spill::Keyed;
 use super::table::{self, Path};
 use super::vector_search::{self, Search};
@@ -98,6 +98,7 @@ pub(crate) fn run(
         read,
         quota,
         ctx,
+        outer: &[],
         named: None,
         bound: None,
     };
@@ -171,6 +172,8 @@ pub(super) struct Given<'a> {
     pub(super) quota: &'a Quota,
     /// What every expression of the statement is worked out with beside its row.
     pub(super) ctx: EvalContext<'a>,
+    /// The names that FROM gives the relations of the statement around, for a subquery.
+    pub(super) outer: &'a [&'a String],
     /// The last WITH name in reach, which leads to the ones before it.
     pub(super) named: Option<&'a subquery::Named<'a>>,
     /// For the SELECT of a WITH name read in place: the WHERE of the statement that reads it,
@@ -255,16 +258,19 @@ pub(super) fn prepare_single<'a>(
     }
     let (limit, offset) = limits(select, params)?;
     let list = list(select);
-    // A SELECT's values have one order on disk when every FROM item is a stored table and every
-    // listed expression has a single proven storage type.
-    let listed_exprs = list.map(|list| list.iter().map(|column| &column.expr));
+    // A SELECT's values are found on disk as SQL's `=` finds them when every FROM item is a stored
+    // table and every listed expression has a single proven storage type.
     let joined = select.joins.iter().map(|join| &join.item);
     let stored_item = |item: &FromItem| match item {
         FromItem::Table { name, .. } => subquery::Named::find(given, name).is_none(),
         FromItem::Graph(_) => false,
     };
     let stored_tables = select.from.iter().chain(joined).all(stored_item);
-    let one_type = stored_tables && listed_exprs.is_none_or(|list| on_disk(list, &scope, ctx));
+    let one_type = stored_tables
+        && list.is_none_or(|list| {
+            list.iter()
+                .all(|column| proven(&column.expr, &scope, ctx).is_some())
+        });
     let unseen = one_type && safe_membership_shape(select, &scope, ctx);
     let distinct = select.distinct && !unseen;
     let stored = table.map(|(table, _)| table);
@@ -352,14 +358,14 @@ pub(super) fn prepare_single<'a>(
         true => usize::MAX,
         false => limit.saturating_add(offset),
     };
-    // An IN subquery's values are of one type when they would be one order on disk, as a
-    // UNION's are when each of its SELECTs' are.
+    // An IN subquery's values are of one type when each listed expression's are, as a UNION's
+    // are when each of its SELECTs' are.
     if let Some((at, one)) = ctx.membership
         && at == select.at.0
     {
         one.set(Some(one.get() != Some(false) && one_type));
     }
-    let disk = ctx.disk.filter(|_| distinct && one_type);
+    let disk = ctx.disk;
     // Where the rows come from: a kept count, the nearest rows, a table, a graph pattern, a JOIN or
     // WITH, or no FROM. `in_order` says whether they arrive in the order asked for: the order of
     // the window when there is one, and none for rows that are grouped.
@@ -889,7 +895,7 @@ impl Cut<'_> {
 /// Reads every row of its input and holds one entry for each different row.
 pub(super) struct Distinct<'s> {
     pub(super) input: Box<dyn Source + 's>,
-    /// The view whose folder the rows seen go to when memory is short, if they have one order.
+    /// The view whose folder the rows seen go to when memory is short.
     pub(super) disk: Option<&'s crate::store::StatementSpill<'s>>,
 }
 

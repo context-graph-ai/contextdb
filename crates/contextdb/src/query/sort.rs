@@ -14,7 +14,8 @@ use crate::sql::plan::{ProjectColumn, SortKey};
 use crate::sql::{Expr, holds};
 use crate::types::{ColumnType, Result, Value};
 
-/// A type whose stored keys can be used for ordering and lookup. COALESCE needs every
+/// The one type of every value an expression gives, when it is known: SQL's `=` over such values
+/// finds what a lookup by their stored bytes finds. COALESCE needs every
 /// non-NULL alternative to agree. MIN and MAX preserve their input type, while COUNT,
 /// SUM and AVG use the numeric order.
 pub(super) fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<ColumnType> {
@@ -53,15 +54,6 @@ pub(super) fn proven(expr: &Expr, scope: &Scope, ctx: &EvalContext) -> Option<Co
         Some(ColumnType::Vector(_)) if !matches!(expr, Expr::Column(_)) => None,
         of => of,
     }
-}
-
-/// Whether entries under `keys` have one order on disk: each key's type is proven.
-pub(super) fn on_disk<'e>(
-    mut keys: impl Iterator<Item = &'e Expr>,
-    scope: &Scope,
-    ctx: &EvalContext,
-) -> bool {
-    keys.all(|key| proven(key, scope, ctx).is_some())
 }
 
 /// Whether evaluating `expr` on any bound row cannot raise a runtime error.
@@ -170,9 +162,7 @@ impl Source for Sort<'_> {
         let order = self.order.iter();
         let descending = order.map(|key| key.direction == SortDirection::Desc);
         let descending: Vec<bool> = descending.chain([false]).collect();
-        let keys = self.order.iter().map(|key| &key.expr);
-        let disk = ctx.disk.filter(|_| on_disk(keys, scope, ctx));
-        let mut held = Sorted::new(lease, disk, (&descending, "sort"));
+        let mut held = Sorted::new(lease, ctx.disk, (&descending, "sort"));
         let mut arrived = 0_i64;
         let width = scope.columns().count();
         let done = self.input.rows(lease, &mut |mut row, mut bytes, lease| {

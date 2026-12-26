@@ -536,3 +536,32 @@ fn a_fetch_without_a_count_takes_at_most_the_result_row_limit() {
     );
     assert_eq!(cursor.fetch(None).unwrap().rows(), [vec![Value::Int64(3)]]);
 }
+
+#[test]
+fn a_cursor_over_a_report_gives_the_rows_of_the_report() {
+    let folder = support::folder("cursor-over-report");
+    let db = support::open_with_rows(&folder, 1..=3);
+    for file in [false, true] {
+        let limits = support::reader_options(None).limits;
+        let session = support::read_session(&db, &folder, file, limits).unwrap();
+        support::run(&session, "SELECT id FROM t");
+        let paged = |sql: &str| {
+            let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+            let page = cursor.fetch(None).unwrap();
+            (page.columns().to_vec(), page.rows().to_vec())
+        };
+        let (columns, rows) = paged("SHOW STATEMENT_STATISTICS");
+        let at = columns.iter().position(|name| name == "statement").unwrap();
+        assert!(
+            rows.iter().any(|row| row[at] == "SELECT id FROM t".into()),
+            "the statement this session ran has its line, by a cursor too: {rows:?}"
+        );
+        let sql = "SHOW READ_CACHE_SHARE";
+        let whole = support::rows(&session, sql);
+        assert!(
+            whole[0].iter().any(|value| *value != Value::Null),
+            "the report has figures: {whole:?}"
+        );
+        assert_eq!(paged(sql).1, whole, "a cursor gives what execute gives");
+    }
+}

@@ -6,7 +6,7 @@ use super::expression::{Scope, reads};
 use super::join::Parts;
 use super::select::{Cut, Distinct, Each, Given, Source, limits};
 use super::sort::Sort;
-use super::subquery::{Pass, Then, Whole};
+use super::subquery::{Pass, Then, Whole, around};
 use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::sql::plan::{ProjectColumn, SelectPlan};
@@ -14,7 +14,7 @@ use crate::types::ColumnType::{self, Integer, Real};
 use crate::types::Value;
 use crate::types::{Error, Result};
 
-/// The proven disk-key type of each column across the arms bound so far, and its lease.
+/// The proven type of each column across the arms bound so far, and its lease.
 pub(super) type Agreement = (Option<Vec<Option<ColumnType>>>, Lease);
 
 pub(super) fn agree(
@@ -49,27 +49,17 @@ pub(super) fn after<R>(
         let expr = list.get(at).map(|column| &column.expr);
         matches!(expr, Some(Expr::Literal(Value::Null)))
     };
-    let mut first = select.clone();
-    (first.with, first.union, first.order_by) = (Vec::new(), Vec::new(), Vec::new());
-    (first.limit, first.offset, first.limit_name) = (None, None, None);
-    first.offset_name = None;
     let (mut columns, mut typed, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     let membership = given.ctx.membership.filter(|(at, _)| *at == select.at.0);
     let distinct = select.union.iter().rposition(|(all, _)| !all);
-    let disk = given.ctx.disk;
-    let ordered = !select.order_by.is_empty();
-    let prove = disk.is_some() && (membership.is_some() || distinct.is_some() || ordered);
     let mut keys = (None, pass.lease.split(0));
-    let complete = |keys: &Agreement| keys.0.iter().flatten().all(Option::is_some);
-    let mut distinct_disk = None;
-    let arms = select.union.iter().map(|(_, arm)| arm);
-    for (at, arm) in std::iter::once(&first).chain(arms).enumerate() {
+    for (_, arm) in &select.union {
         let arm = Whole {
             select: arm,
             given,
             depth,
         };
-        let theirs = arm.bound(prove.then_some(&mut keys))?;
+        let theirs = arm.bound(membership.map(|_| &mut keys))?;
         if sources.is_empty() {
             (columns, typed) = (theirs.clone(), vec![false; theirs.len()]);
         }
@@ -85,18 +75,16 @@ pub(super) fn after<R>(
                     meet(column.column_type, next.column_type).ok_or(Error::UnionColumnsDiffer)?;
             }
         }
-        if distinct.is_some_and(|last| last + 1 == at) {
-            distinct_disk = disk.filter(|_| complete(&keys));
-        }
         sources.push(Box::new(arm) as Box<dyn Source>);
     }
     if let Some((_, one)) = membership {
-        one.set(Some(complete(&keys)));
+        one.set(Some(keys.0.iter().flatten().all(Option::is_some)));
     }
+    drop(keys);
     if let Some(last) = distinct {
-        let rest = sources.split_off(last + 2);
+        let rest = sources.split_off(last + 1);
         let input = Box::new(Parts(std::mem::replace(&mut sources, rest), &columns));
-        let disk = distinct_disk;
+        let disk = given.ctx.disk;
         sources.insert(0, Box::new(Distinct { input, disk }));
     }
     let mut scope = Scope::of("", &columns);
@@ -106,26 +94,18 @@ pub(super) fn after<R>(
         let Expr::Column(_) = key.expr else {
             return Err(Error::UnionOrderByExpression);
         };
-        reads(&key.expr, &scope, &given.ctx, read)?;
+        reads(&key.expr, &scope, &given.ctx, read)
+            .map_err(|refused| around(given.outer, select, refused))?;
     }
     let (limit, offset) = limits(select, given.params)?;
-    let mut sort_ctx = given.ctx;
-    let sortable = keys
-        .0
-        .iter()
-        .flatten()
-        .zip(read)
-        .all(|(of, read)| !*read || of.is_some());
-    sort_ctx.disk = disk.filter(|_| sortable);
-    drop(keys);
     let mut input: Box<dyn Source + '_> = Box::new(Parts(sources, &columns));
-    if ordered {
+    if !select.order_by.is_empty() {
         given.ctx.say(|| "Sort".into());
         input = Box::new(Sort {
             input,
             scope,
             order: &select.order_by,
-            ctx: &sort_ctx,
+            ctx: &given.ctx,
             most: limit.saturating_add(offset),
             made: Vec::new(),
         });

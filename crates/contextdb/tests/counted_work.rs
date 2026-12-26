@@ -1156,3 +1156,87 @@ fn inserting_edges_from_one_node_reads_none_of_the_stored_edges() {
     let (few, many) = (reads_of_new_edges(1_000), reads_of_new_edges(10_000));
     assert!(many < few + 50, "50 new edges read {few} rows, then {many}");
 }
+
+/// The line of a statement keeps the name of the index its last call left unused, and
+/// `SHOW MEMORY_LIMIT` counts that name: two stores that differ in it alone differ by its length.
+#[test]
+fn the_name_of_an_unused_index_is_counted() {
+    let grew = [1, 63].map(|letters| {
+        let db = support::open(&support::folder(&format!("unused-index-{letters}")));
+        let name = "i".repeat(letters);
+        // No key, whose own index would be the one named.
+        support::run(&db, "CREATE TABLE ix (id INTEGER, tag INTEGER)");
+        support::run(&db, &format!("CREATE INDEX {name} ON ix (tag)"));
+        let before = support::used(&db);
+        support::run(&db, "SELECT id FROM ix WHERE tag = 1 OR id = 2");
+        let grew = support::used(&db) - before;
+        let kept = format!("{:?}", support::rows(&db, "SHOW STATEMENT_STATISTICS"));
+        assert!(
+            kept.contains(&format!("{name}: ")),
+            "the line names it: {kept}"
+        );
+        grew
+    });
+    assert_eq!(
+        grew[1] - grew[0],
+        62,
+        "a name of 63 letters takes 62 bytes more than one of a single letter: {grew:?}"
+    );
+}
+
+/// The writer sets how many forms a store keeps, for the sessions other programs open too.
+#[test]
+fn a_read_session_keeps_more_forms_again_when_the_writer_takes_its_limit_back() {
+    let folder = support::folder("statement-record-limit-back");
+    let db = support::open(&folder);
+    support::run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, tag INTEGER)");
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 1");
+    let session = support::open_reader(&folder, None);
+    let kept = || {
+        for columns in ["id", "tag", "id, tag"] {
+            support::run(&session, &format!("SELECT {columns} FROM t"));
+        }
+        let lines = support::rows(&session, "SHOW STATEMENT_STATISTICS");
+        lines
+            .iter()
+            .filter(|line| format!("{line:?}").contains("FROM t"))
+            .count()
+    };
+    assert_eq!(kept(), 1, "the writer said to keep one form");
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT DEFAULT");
+    assert_eq!(
+        kept(),
+        3,
+        "the writer took that back, and each form has its line"
+    );
+    // A cursor asks first each time: what `execute` finds after it is what the cursor left.
+    let paged = |sql: &str| {
+        let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+        cursor.fetch(None).unwrap().rows().to_vec()
+    };
+    let counted = || {
+        let lines = paged("SHOW STATEMENT_STATISTICS").len();
+        (
+            lines,
+            support::rows(&session, "SHOW STATEMENT_STATISTICS").len(),
+        )
+    };
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 1");
+    assert_eq!(
+        counted(),
+        (1, 1),
+        "the writer said to keep one form: lines by a cursor and by execute"
+    );
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT DEFAULT");
+    support::run(&session, "RESET STATEMENT_STATISTICS");
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 1");
+    support::run(&session, "SELECT id FROM t");
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT DEFAULT");
+    paged("SELECT tag FROM t");
+    paged("SELECT id, tag FROM t");
+    assert_eq!(
+        counted(),
+        (3, 3),
+        "a form read by a cursor has its line too once the writer took the limit back"
+    );
+}

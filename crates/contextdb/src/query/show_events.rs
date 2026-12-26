@@ -319,8 +319,8 @@ fn head_row(saved: &Saved<'_>, lease: &mut Lease) -> Result<Vec<Value>> {
     ])
 }
 
-/// What making the JSON object of `change` takes: the object and its two members, and the
-/// texts and list items it holds.
+/// What making the JSON object of `change` takes: the object, its members, and the texts and list
+/// items it holds.
 fn body_bytes(change: &Change<'_>) -> u64 {
     let item = size_of::<serde_json::Value>() as u64;
     let held = match change {
@@ -336,8 +336,18 @@ fn body_bytes(change: &Change<'_>) -> u64 {
             (keys + object.as_str().len() + statement.len()) as u64
         }
         Change::AccessDenied { .. } => ("rule".len() + "count".len() + "scope label".len()) as u64,
+        Change::SinkSuspended { .. } | Change::ScheduleSuspended { .. } => {
+            return JSON_OBJECT + JSON_MEMBER + "failures".len() as u64;
+        }
+        Change::ScheduleMissed { .. } => {
+            return JSON_OBJECT + JSON_MEMBER + "missed_runs".len() as u64;
+        }
         // A tick's body is an empty object. Row bodies use the image path above.
-        _ => return JSON_OBJECT,
+        Change::ScheduleDue { .. }
+        | Change::RowInsert { .. }
+        | Change::RowUpdate { .. }
+        | Change::RowDelete { .. }
+        | Change::RowPurge { .. } => return JSON_OBJECT,
     };
     JSON_OBJECT + 2 * JSON_MEMBER + held
 }

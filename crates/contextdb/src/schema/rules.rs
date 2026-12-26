@@ -41,6 +41,15 @@ pub(crate) struct Rules {
     pub retain_since: Option<u32>,
 }
 
+impl Rules {
+    /// The columns that decide who may see a row: its Context, its label and its grant.
+    pub(crate) fn access_columns(&self) -> [Option<usize>; 3] {
+        let label = self.scope_labels.as_ref().map(|(at, _)| *at);
+        let grant = self.acl.as_ref().map(|(at, ..)| *at);
+        [self.context_column, label, grant]
+    }
+}
+
 /// One reference of a table to a parent's key or UNIQUE rule.
 #[derive(Debug, Clone)]
 pub(crate) struct Reference {
@@ -315,25 +324,15 @@ pub(super) fn counts(
     kept: &[Count],
     catalog: &Catalog,
 ) -> Result<Vec<Count>> {
-    let indexes = || {
-        meta.indexes
-            .iter()
-            .filter(|index| index.json_path.is_empty())
-    };
-    // A list that holds every column of a key or a UNIQUE rule counts one row at most.
-    let bounded = |list: &[(String, SortDirection)]| {
-        let listed = |(column, _): &(String, SortDirection)| list.iter().any(|(c, _)| c == column);
-        indexes().any(|index| is_key_or_unique(index) && index.columns.iter().all(listed))
-    };
     let lists = match &meta.kept_counts {
         None | Some(KeptCounts::None) => return Ok(Vec::new()),
         Some(KeptCounts::Lists(lists)) => lists.iter().map(Vec::as_slice).collect(),
         Some(KeptCounts::AllPrefixes) => {
             let mut all: Vec<&[(String, SortDirection)]> = Vec::new();
-            for index in indexes() {
+            for index in column_indexes(meta) {
                 for length in 1..=index.columns.len() {
                     let list = &index.columns[..length];
-                    if !bounded(list) && !all.contains(&list) {
+                    if !counts_one_row(meta, list) && !all.contains(&list) {
                         all.push(list);
                     }
                 }
@@ -344,32 +343,15 @@ pub(super) fn counts(
     let mut next = catalog.numbers[2];
     let mut found = Vec::with_capacity(lists.len());
     for (at, list) in lists.iter().enumerate() {
-        let names: Vec<&str> = list.iter().map(|(column, _)| column.as_str()).collect();
         list.iter()
             .try_for_each(|(column, _)| position(table, meta, column).map(|_| ()))?;
-        let named = || (excerpt(table), listed(&names));
         if lists[..at].contains(list) {
-            let (table, columns) = named();
-            return Err(Error::CountListTwice { table, columns });
-        }
-        if (1..names.len()).any(|at| names[..at].contains(&names[at])) {
-            let (table, columns) = named();
-            return Err(Error::CountColumnTwice { table, columns });
-        }
-        let led = |i: &IndexDecl| i.json_path.is_empty() && i.columns.starts_with(list);
-        let Some(index) = meta.indexes.iter().position(led) else {
-            let (table, columns) = named();
-            let looked: Vec<&str> = indexes().map(|index| index.name.as_str()).collect();
-            return Err(Error::CountListNotIndexed {
-                table,
-                columns,
-                indexes: listed(&looked),
+            return Err(Error::CountListTwice {
+                table: excerpt(table),
+                columns: listed(&column_names(list)),
             });
-        };
-        if bounded(list) {
-            let (table, columns) = named();
-            return Err(Error::CountListIsUnique { table, columns });
         }
+        let index = count_index(table, meta, list)?;
         let prefix = list.len();
         let id = match kept.iter().find(|c| c.index == index && c.prefix == prefix) {
             Some(count) => count.id,
@@ -378,6 +360,52 @@ pub(super) fn counts(
         found.push(Count { id, index, prefix });
     }
     Ok(found)
+}
+
+/// The index that keeps a count over the columns `list`, by its place, or why the table cannot
+/// keep one.
+pub(crate) fn count_index(
+    table: &str,
+    meta: &TableMeta,
+    list: &[(String, SortDirection)],
+) -> Result<usize> {
+    let names = column_names(list);
+    let named = || (excerpt(table), listed(&names));
+    if (1..names.len()).any(|at| names[..at].contains(&names[at])) {
+        let (table, columns) = named();
+        return Err(Error::CountColumnTwice { table, columns });
+    }
+    let led = |i: &IndexDecl| i.json_path.is_empty() && i.columns.starts_with(list);
+    let Some(index) = meta.indexes.iter().position(led) else {
+        let (table, columns) = named();
+        let looked: Vec<&str> = column_indexes(meta).map(|i| i.name.as_str()).collect();
+        return Err(Error::CountListNotIndexed {
+            table,
+            columns,
+            indexes: listed(&looked),
+        });
+    };
+    if counts_one_row(meta, list) {
+        let (table, columns) = named();
+        return Err(Error::CountListIsUnique { table, columns });
+    }
+    Ok(index)
+}
+
+/// Whether `list` holds every column of a key or a UNIQUE rule and so counts one row at most.
+fn counts_one_row(meta: &TableMeta, list: &[(String, SortDirection)]) -> bool {
+    let listed = |(column, _): &(String, SortDirection)| list.iter().any(|(c, _)| c == column);
+    column_indexes(meta).any(|index| is_key_or_unique(index) && index.columns.iter().all(listed))
+}
+
+fn column_indexes(meta: &TableMeta) -> impl Iterator<Item = &IndexDecl> {
+    meta.indexes
+        .iter()
+        .filter(|index| index.json_path.is_empty())
+}
+
+fn column_names(list: &[(String, SortDirection)]) -> Vec<&str> {
+    list.iter().map(|(column, _)| column.as_str()).collect()
 }
 
 /// Checks the RANK_POLICY of the VECTOR column `vector` and gives the column of the table that

@@ -37,7 +37,6 @@ impl CursorRows {
     pub(crate) fn open(
         (plan, parsing): (Plan, Lease),
         params: &HashMap<String, Value>,
-        _text_bytes: usize,
         (view, catalog, quota, now): (View, Arc<Catalog>, Quota, i64),
         (work, reports): (&Work<'_>, &Reports<'_>),
     ) -> Result<Self> {
@@ -160,6 +159,7 @@ impl CursorRows {
             read: &self.view,
             quota: &self.quota,
             ctx,
+            outer: &[],
             named: None,
             bound: None,
         };

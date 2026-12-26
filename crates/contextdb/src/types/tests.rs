@@ -265,7 +265,6 @@ mod examples {
                 DistanceInWriteNotSupported,
                 ExplainNotSupported,
                 StatementGivesNoRows,
-                MixedKeyNotSupported,
                 PartitionNumbersUsedUp,
                 AggregateMisplaced { function },
                 RowValueMisplaced,

@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use super::ReadSession;
 use super::session::{WriterSinks, check_purge_finished, check_still_readable};
-use crate::commit::{CommittedState, KeptCommittedState};
+use crate::commit::CommittedState;
 use crate::memory::Quota;
 use crate::query::{self, QueryResult, ReadLimits, ReadProgressObserver, Statements};
 use crate::store::{Health, ReadStore, Stamp, Viewing};
-use crate::system::{self, Clock, locked};
+use crate::system::{self, Clock};
 use crate::types::{Error, Result, Value};
 use crate::user_texts::OpenOption;
 
@@ -63,7 +63,10 @@ impl Cursor {
         .of(&seen);
         let sinks = WriterSinks::new(session.live.as_ref());
         let connected = sinks.connected();
-        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
+        let reports = sinks.reports(
+            (&session.statements, &session.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let now = system::now_millis(&*session.clock);
         let opened = system::monotonic_millis(&*session.clock);
         let mut form = None;
@@ -79,12 +82,9 @@ impl Cursor {
             // newest commit, with a file of the cursor's own.
             let CommittedState { view, catalog } = match &session.pinned {
                 Some(moment) => moment.held_again(store)?.newest(&**store, quota)?,
-                None => KeptCommittedState::load(
-                    store.view_on(quota, true)?,
-                    &mut locked(&session.catalog),
-                    quota,
-                )?
-                .newest(&**store, quota)?,
+                None => session
+                    .state_of(store.view_on(quota, true)?)?
+                    .newest(&**store, quota)?,
             };
             writer.map_or(Ok(()), Health::valid)?;
             check_purge_finished(store, &view)?;
@@ -93,7 +93,6 @@ impl Cursor {
             query::CursorRows::open(
                 (plan, parsing),
                 params,
-                sql.len(),
                 (view, catalog, quota.clone(), now),
                 (&work, &reports),
             )
@@ -166,7 +165,10 @@ impl Cursor {
         .of(&seen);
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
-        let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
+        let reports = sinks.reports(
+            (&self.counted.0, &self.limits),
+            connected.as_ref().map(|c| c as query::Connected<'_>),
+        );
         let result = (|| {
             check_still_readable((store, writer), &at.view)?;
             query::check_read_limit(
