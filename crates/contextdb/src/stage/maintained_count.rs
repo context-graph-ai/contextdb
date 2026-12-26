@@ -69,7 +69,7 @@ impl Rules<'_> {
 /// has: the rows are read once for all of them, a batch at a time, so that what is held here
 /// does not grow with the table. The records are counted against the change set like any
 /// staged change, and counts that do not fit the memory limit are refused there.
-pub(crate) fn fill_kept_count(
+pub(crate) fn fill_maintained_counts(
     counts: &[CountId],
     table: &Table,
     gateway: Gateway<'_>,

@@ -25,7 +25,7 @@ mod tests;
 pub(crate) use self::commit::{
     check_rows_against_others, check_rows_unchanged_since, parent, put_expiry_entries, written,
 };
-pub(crate) use self::maintained_count::fill_kept_count;
+pub(crate) use self::maintained_count::fill_maintained_counts;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
