@@ -63,6 +63,10 @@ impl KeptCommittedState {
 }
 
 impl OpenStore {
+    pub(super) fn last_committed_catalog(&self) -> Arc<Catalog> {
+        ordered(&self.last_committed_state).catalog.clone()
+    }
+
     /// A view of the newest commit and the tables declared as of it.
     pub(crate) fn last_committed_state(&self) -> Result<CommittedState> {
         self.store.valid()?;

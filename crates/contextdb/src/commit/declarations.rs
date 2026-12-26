@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::query::Gateway;
-use crate::sql::ast::NamedDeclaration::Sink;
 use crate::sql::ast::{AlterAction, NamedDeclaration};
 use crate::types::SinkDecl;
+use NamedDeclaration::Sink;
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
 /// CASCADE` dropped, and what it did to the catalog.
@@ -112,11 +112,60 @@ pub(super) fn changed_sink<'a>(
 }
 
 impl OpenStore {
-    /// Stamps the retention of what a declaring write declared, in a catalog of its own.
-    pub(super) fn stamp_declared_retention(&self, staged: &mut Staged) -> Result<()> {
-        if staged.kind != Staging::Schema {
-            return Ok(());
+    /// Calls that are out for a schedule or a sink that was dropped or declared anew count no
+    /// more, and a sink that is gone, or runs SQL from now on, lets its code go. `before` is the
+    /// catalog the commit replaced.
+    pub(super) fn void_calls_of_changed_declarations(&self, staged: &mut Staged, before: &Catalog) {
+        // Registration checks the published catalog while holding the callback lock. Any callback
+        // registered against the old one is now ours to release after the commit lock is let go.
+        for declaration in &mut staged.declared {
+            if declaration.effect != CatalogEffect::Unchanged {
+                match &declaration.plan {
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Schedule,
+                        name,
+                        ..
+                    } => self.schedule_calls.make_void(name),
+                    Plan::DeclareNamed(NamedDeclaration::Schedule(d), _) => {
+                        self.schedule_calls.make_void(&d.name)
+                    }
+                    // The sink's code goes too, so a sink declared again under the name starts
+                    // disconnected and counts from nothing.
+                    Plan::DropNamed {
+                        kind: crate::types::Kind::Sink,
+                        name,
+                        ..
+                    } => {
+                        self.sink_calls.make_void(name);
+                        declaration.detached = self.deliveries.forget(name);
+                    }
+                    Plan::DeclareNamed(Sink(d), _) => {
+                        locked(&self.routed).changed.insert(d.name.clone());
+                    }
+                    Plan::DeclareNamed(NamedDeclaration::Function(f), _) => {
+                        let mut routed = locked(&self.routed);
+                        for (decl, _) in staged.catalog.named_values() {
+                            if let Sink(d) = decl
+                                && d.sink_type.function() == Some(&f.name)
+                            {
+                                routed.changed.insert(d.name.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(sink) = changed_sink(before, &declaration.plan, Some(&staged.catalog)) {
+                self.sink_calls.make_void(&sink.name);
+                if sink.sink_type.function().is_some() {
+                    declaration.detached = self.deliveries.forget(&sink.name);
+                }
+            }
         }
+    }
+
+    /// Starts each `RETAIN` this write declared, in a catalog of its own.
+    pub(super) fn stage_retain_start(&self, staged: &mut Staged) -> Result<()> {
         let (changes, quota) = (&mut staged.changes, &staged.quota);
         let catalog = &mut staged.catalog;
         if Arc::get_mut(catalog).is_none() {

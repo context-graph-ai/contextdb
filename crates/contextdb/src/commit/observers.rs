@@ -41,14 +41,9 @@ impl OpenStore {
     pub(crate) fn plugin(&self) -> &dyn DatabasePlugin {
         self.plugin.as_deref().unwrap_or(&CorePlugin)
     }
-    pub(crate) fn tell_plug_in_commit_failed(
-        &self,
-        changes: &ChangeSet,
-        source: CommitSource,
-        error: &Error,
-    ) {
+    pub(crate) fn tell_plug_in_commit_failed(&self, staged: &Staged, error: &Error) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            self.call_plug_in(|plugin| plugin.commit_failed(changes, source, error))
+            self.call_plug_in(|plugin| plugin.commit_failed(&staged.changes, staged.source, error))
         }));
     }
     pub(crate) fn run_with_query_hooks(
@@ -77,6 +72,11 @@ impl OpenStore {
         }));
         result
     }
+    pub(super) fn ask_plug_in_about_commit(&self, staged: &Staged) -> Result<()> {
+        self.call_plug_in(|plugin| plugin.before_commit(&staged.changes, staged.source))
+    }
+
+    /// Tells the plug-in, then the subscribers, of a saved commit.
     pub(super) fn announce_commit(&self, read: Option<&Staged>, event: CommitEvent) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             read.map(|s| self.call_plug_in(|plugin| plugin.after_commit(&s.changes, s.source)))
@@ -95,5 +95,47 @@ impl OpenStore {
             Sent::Full(tx) => keep(tx.try_send(event.clone()), sent, dropped),
             Sent::Scoped(tx) => keep(tx.try_send(event.commit), sent, dropped),
         });
+    }
+
+    /// Names the jobs this commit can unblock, and records the sinks and tables involved.
+    pub(super) fn jobs_to_wake(&self, staged: &mut Staged, vectors: bool, delivery: bool) -> u32 {
+        let mut wake = 0;
+        if !staged.declared.is_empty() || staged.kind == Staging::Schema {
+            wake = u32::MAX;
+        }
+        let changes = &mut staged.changes;
+        if changes.versions_dropped {
+            wake |= DROPPED;
+        }
+        if staged.erasing == Erasure::Purge
+            || changes.reclaim.is_some()
+            || changes
+                .changed_tables()
+                .any(|t| t.ops.may_include(crate::types::RowOperation::Delete))
+        {
+            wake |= FREED;
+        }
+        if !changes.expiry.is_empty() {
+            let mut due = locked(&self.expiry);
+            for (id, at) in std::mem::take(&mut changes.expiry) {
+                let earliest = due.entry(id).or_insert(at);
+                *earliest = (*earliest).min(at);
+            }
+            wake |= EXPIRY;
+        }
+        if vectors {
+            wake |= VECTORS;
+        }
+        if delivery {
+            locked(&self.routed).events.append(&mut changes.routed);
+            wake |= ROUTED;
+        }
+        if !changes.released.events.is_empty() || changes.retention_changed {
+            wake |= ROOM | RETIRE;
+        }
+        if changes.more_retention.is_some() {
+            wake |= RETIRE;
+        }
+        wake
     }
 }

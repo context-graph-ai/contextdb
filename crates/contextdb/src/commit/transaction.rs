@@ -28,7 +28,6 @@
 use super::save::StoreCommit;
 use super::staged::{Detached, roll_back};
 use super::*;
-use crate::sql::ast::NamedDeclaration::Sink;
 use crate::store::DiskMeasurement;
 use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
@@ -240,15 +239,7 @@ impl OpenStore {
         // A PURGE that matches no row still removes the dropped records that are left.
         let purge = staged.erasing == Erasure::Purge;
         if purge {
-            for (decl, _) in staged.catalog.named_values() {
-                if let crate::sql::ast::NamedDeclaration::Sink(sink) = decl
-                    && let Some(mut position) = staged.changes.staged_position(&sink.name)?
-                    && position.reason().is_some()
-                {
-                    position.clear_reason();
-                    staged.changes.put_sink_position(&sink.name, &position)?;
-                }
-            }
+            staged.clear_failures_of_sinks()?;
         }
         if staged.changes.is_empty()
             && !(purge && self.last_committed_state()?.view.has_dropped_records()?)
@@ -265,65 +256,22 @@ impl OpenStore {
             kind
         };
         drop(overtaken);
-        self.stamp_declared_retention(staged)?;
-        let vectors = self.stage_records_for_changed_rows(staged)?;
-        self.stage_erasure(staged)?;
-        let mut saved = self.stage_events_of_commit(staged, kind, cause)?;
-        if saved.summary_saved {
-            self.stage_deletion_of_old_events_past_retention(staged, &mut saved.retention)?;
+        if staged.kind == Staging::Schema {
+            self.stage_retain_start(staged)?;
         }
+        let vectors = self.stage_records_for_changed_rows(staged)?;
+        if purge {
+            self.stage_end_of_purge(staged)?;
+        }
+        let saved = self.stage_events_of_commit(staged, kind, cause)?;
+        let scan = self.stage_deletion_of_old_events_past_retention(staged, &saved)?;
         let StoreCommit { commit, disk } = self.write_to_store(staged, to_store)?;
         for name in &staged.changes.void_sinks {
             self.sink_calls.make_void(name);
         }
         let stored = self.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
-        *locked(&self.old_event_scan) = saved.retention;
-        // Registration checks the published catalog while holding the callback lock. Any callback
-        // registered against the old one is now ours to release after the commit lock is let go.
-        for declaration in &mut staged.declared {
-            if declaration.effect != CatalogEffect::Unchanged {
-                match &declaration.plan {
-                    Plan::DropNamed {
-                        kind: crate::types::Kind::Schedule,
-                        name,
-                        ..
-                    } => self.schedule_calls.make_void(name),
-                    Plan::DeclareNamed(crate::sql::ast::NamedDeclaration::Schedule(d), _) => {
-                        self.schedule_calls.make_void(&d.name)
-                    }
-                    // The sink's code goes too, so a sink declared again under the name starts
-                    // disconnected and counts from nothing.
-                    Plan::DropNamed {
-                        kind: crate::types::Kind::Sink,
-                        name,
-                        ..
-                    } => {
-                        self.sink_calls.make_void(name);
-                        declaration.detached = self.deliveries.forget(name);
-                    }
-                    Plan::DeclareNamed(Sink(d), _) => {
-                        locked(&self.routed).changed.insert(d.name.clone());
-                    }
-                    Plan::DeclareNamed(crate::sql::ast::NamedDeclaration::Function(f), _) => {
-                        let mut routed = locked(&self.routed);
-                        for (decl, _) in staged.catalog.named_values() {
-                            if let Sink(d) = decl
-                                && d.sink_type.function() == Some(&f.name)
-                            {
-                                routed.changed.insert(d.name.clone());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(sink) = changed_sink(&stored, &declaration.plan, Some(&staged.catalog)) {
-                self.sink_calls.make_void(&sink.name);
-                if sink.sink_type.function().is_some() {
-                    declaration.detached = self.deliveries.forget(&sink.name);
-                }
-            }
-        }
+        *locked(&self.old_event_scan) = scan;
+        self.void_calls_of_changed_declarations(staged, &stored);
         let mut event = saved.event;
         event.commit = commit;
         let wake = self.jobs_to_wake(staged, vectors.wake, saved.wakes_delivery);
@@ -335,11 +283,11 @@ impl OpenStore {
     pub(super) fn check(&self, staged: &Staged, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog) = (&staged.changes, &staged.catalog);
         if !staged.declared.is_empty() {
-            let stored = Arc::clone(&ordered(&self.last_committed_state).catalog);
+            let stored = self.last_committed_catalog();
             self.check_declarations(&staged.declared, catalog, changes.base(), &stored)?;
         }
         if !staged.plug_in_approved {
-            self.call_plug_in(|plugin| plugin.before_commit(changes, staged.source))?;
+            self.ask_plug_in_about_commit(staged)?;
         }
         staged.check_rows(overtaken)
     }
@@ -362,48 +310,6 @@ impl Staged {
 }
 
 impl OpenStore {
-    /// Name the jobs this commit can unblock and record the sinks and tables involved.
-    fn jobs_to_wake(&self, staged: &mut Staged, vectors: bool, delivery: bool) -> u32 {
-        let mut wake = 0;
-        if !staged.declared.is_empty() || staged.kind == Staging::Schema {
-            wake = u32::MAX;
-        }
-        let changes = &mut staged.changes;
-        if changes.versions_dropped {
-            wake |= DROPPED;
-        }
-        if staged.erasing == Erasure::Purge
-            || changes.reclaim.is_some()
-            || changes
-                .changed_tables()
-                .any(|t| t.ops.may_include(crate::types::RowOperation::Delete))
-        {
-            wake |= FREED;
-        }
-        if !changes.expiry.is_empty() {
-            let mut due = locked(&self.expiry);
-            for (id, at) in std::mem::take(&mut changes.expiry) {
-                let earliest = due.entry(id).or_insert(at);
-                *earliest = (*earliest).min(at);
-            }
-            wake |= EXPIRY;
-        }
-        if vectors {
-            wake |= VECTORS;
-        }
-        if delivery {
-            locked(&self.routed).events.append(&mut changes.routed);
-            wake |= ROUTED;
-        }
-        if !changes.released.events.is_empty() || changes.retention_changed {
-            wake |= ROOM | RETIRE;
-        }
-        if changes.more_retention.is_some() {
-            wake |= RETIRE;
-        }
-        wake
-    }
-
     /// Finishes a commit once it is written to `data`:
     ///
     /// 1. A `PURGE` publishes the moment it erased to.
@@ -445,7 +351,7 @@ impl OpenStore {
 
     /// Tells the plug-in of a refused commit, and rolls it back.
     fn refuse_commit(&self, guard: &Guard<'_>, staged: Staged, error: Error) -> Refusal {
-        self.tell_plug_in_commit_failed(&staged.changes, staged.source, &error);
+        self.tell_plug_in_commit_failed(&staged, &error);
         self.roll_back_and_make_room(guard, staged, error)
     }
 

@@ -19,7 +19,6 @@ mod transaction;
 mod triggers;
 mod write_parts;
 pub use crate::events::CommitEvent;
-use declarations::changed_sink;
 use lock::Guard;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, is_in_plug_in_call};
