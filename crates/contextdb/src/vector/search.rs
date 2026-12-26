@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, BinaryHeap};
 use std::ops::Range;
 
 use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
-use super::block::{BLOCK_BYTES, BlockReader};
 use super::build::usable;
+use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::directory::{self, Grouped, Partition};
 use super::ivf::{self, Ivf, LEVELS, Place, level};
 use super::pack;

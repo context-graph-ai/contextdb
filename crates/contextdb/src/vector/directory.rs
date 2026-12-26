@@ -9,7 +9,7 @@ use crate::schema::VectorColumn;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};
 
-use super::block::{BLOCK_BYTES, MAX_SLOTS, MIN_SLOT_BYTES};
+use super::calculation::block::{BLOCK_BYTES, MAX_SLOTS, MIN_SLOT_BYTES};
 
 /// What a column keeps about one partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

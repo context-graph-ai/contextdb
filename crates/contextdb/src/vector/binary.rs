@@ -13,7 +13,7 @@
 //! measured when an IVF is built, as a width in quarters of the factor, and a search keeps
 //! every slot whose estimate, widened by it, can still reach the answer.
 
-use super::block::BlockReader;
+use super::calculation::block::BlockReader;
 use super::slot::{SLOT_HEADER, length, scale};
 
 /// Bytes of a binary code after its bits.

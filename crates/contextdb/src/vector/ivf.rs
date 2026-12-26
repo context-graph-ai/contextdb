@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 
-use super::block::BLOCK_BYTES;
+use super::calculation::block::BLOCK_BYTES;
 use super::directory::{Grouped, kept};
 use super::slot::summed;
 use crate::memory::Lease;
@@ -28,7 +28,8 @@ impl Place {
     }
 
     pub(super) fn fits(&self) -> bool {
-        u64::from(self.slot) <= super::block::MAX_SLOTS && (self.slot == 0 || self.block < u32::MAX)
+        u64::from(self.slot) <= super::calculation::block::MAX_SLOTS
+            && (self.slot == 0 || self.block < u32::MAX)
     }
 }
 

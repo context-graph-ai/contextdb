@@ -22,8 +22,11 @@
 //! centroids, estimates the binary codes of the nearest groups and of the tail, and screens the
 //! one-byte copies of only the slots whose estimate can still reach the answer.
 
+/// Numbers and bytes in, numbers and bytes out: nothing here reads or writes the store.
+mod calculation {
+    pub(super) mod block;
+}
 mod binary;
-mod block;
 mod build;
 mod directory;
 mod inspect;

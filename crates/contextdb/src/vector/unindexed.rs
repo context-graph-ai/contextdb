@@ -8,9 +8,10 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use super::build::{self, Build};
 use super::directory::{self, Partition};
+use super::pack;
+use super::seal;
 use super::slot::{slot_len, write_slot};
 use super::tally::{position, tuples};
-use super::{pack, seal};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
 use crate::store::{Cell, ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
@@ -284,14 +285,15 @@ fn apply_moves<S: AsRef<[u8]>>(
         let room = if entered.blocks > entered.closed && entered.tail_room > 0 {
             u64::from(entered.tail_room)
         } else {
-            (super::block::BLOCK_BYTES - 4) as u64
+            (super::calculation::block::BLOCK_BYTES - 4) as u64
         };
         let seal =
             |changes: &mut ChangeSet, entered: &mut Partition, pending: &mut u64| -> Result<()> {
                 let record = VectorRecord::Partition(moved.vector, tuple);
                 changes.put_vector(record, entered.encode())?;
                 changes.put_vector_number(VectorNumber::Pending, *pending)?;
-                let mut sealing = quota.lease(super::block::BLOCK_BYTES as u64, "maintenance")?;
+                let mut sealing =
+                    quota.lease(super::calculation::block::BLOCK_BYTES as u64, "maintenance")?;
                 let dimension = table.dimension(column).get();
                 *pending -= seal::seal_partition(
                     changes,
@@ -727,7 +729,7 @@ fn repair(
     keys: &[Key],
     room: &mut Lease,
 ) -> Result<()> {
-    use super::block::{BLOCK_BYTES, BlockWriter};
+    use super::calculation::block::{BLOCK_BYTES, BlockWriter};
     use super::ivf::{self, Ivf, Place};
     use super::train;
     let before = room.bytes();

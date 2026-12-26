@@ -3,10 +3,10 @@
 //! takes a binary code's estimate to be, and putting the IVF in force.
 
 use super::binary::{Codes, WIDEST, code_len};
-use super::block::{BLOCK_BYTES, BlockReader, BlockWriter};
 use super::build::{
     Build, Ground, MEASURED, Phase, STEP_COMPARISONS, STEP_SLOTS, Step, left_at, moved,
 };
+use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
 use super::directory::{Grouped, Partition, kept};
 use super::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
 use super::seal::put_block;
@@ -271,8 +271,8 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
             if writer.len() > 0 {
                 put(step, &build, place.block, writer)?;
             }
-            place.block =
-                super::block::next(place.block).ok_or_else(|| read.damaged(Damage::Block))?;
+            place.block = super::calculation::block::next(place.block)
+                .ok_or_else(|| read.damaged(Damage::Block))?;
             place.slot = 0;
             (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
         }

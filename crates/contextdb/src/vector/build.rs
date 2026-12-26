@@ -7,14 +7,15 @@
 //! one commit. A step is worked out from one committed moment with no lock held, and staged
 //! under the commit lock only if the build has not moved since.
 
-use super::block::{BlockReader, MAX_SLOTS};
+use super::calculation::block::{BlockReader, MAX_SLOTS};
 use super::directory::{self, Grouped, Partition, kept};
 use super::ivf::{self, LEVELS, Place, centroids_per_record};
+use super::pack;
+use super::seal;
 use super::train::{
     DRAWN, Mean, ROUNDS, Round, SAMPLE_TO_A_CENTROID, first_centroids, groups_for, nearest_among,
     sampled,
 };
-use super::{pack, seal};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};

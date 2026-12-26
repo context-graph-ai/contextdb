@@ -124,7 +124,7 @@ fn inspected(
     let grouped = p.ivf.map_or(0, |ivf| ivf.slots);
     let slots = grouped + p.slots;
     let blocks = u64::from(p.blocks - p.first) + p.ivf.map_or(0, |g| u64::from(g.blocks));
-    if slots * (n + 12) > blocks * super::block::BLOCK_BYTES as u64 {
+    if slots * (n + 12) > blocks * super::calculation::block::BLOCK_BYTES as u64 {
         return Err(read.damaged(Damage::BlockSlots));
     }
     let mut index_bytes = 0;
@@ -243,7 +243,8 @@ pub(crate) fn owners(
     n: usize,
     held: &mut Held,
 ) -> Result<Owners> {
-    use super::{directory, ivf};
+    use super::directory;
+    use super::ivf;
     let id = column.id;
     let mut owners = Owners(Default::default());
     for (_, p) in directory::selected(read, column, &[], held)? {
@@ -306,7 +307,8 @@ pub(crate) fn verify_record(
     bytes: &[u8],
     cover: &mut crate::memory::PeakLease,
 ) -> Result<()> {
-    use super::{directory, directory::kept, pack};
+    use super::directory::{self, kept};
+    use super::pack;
     use VectorRecord::*;
     let damage = || read.damaged(Damage::VectorOwner);
     let owner = |n| {
@@ -329,7 +331,7 @@ pub(crate) fn verify_record(
         }
         Block(_, number, block) | Binary(_, number, block) => {
             let (p, b) = owner(number)?;
-            let mut rows = |data: &super::block::BlockReader<'_>| {
+            let mut rows = |data: &super::calculation::block::BlockReader<'_>| {
                 let len = if matches!(record, Block(..)) {
                     data.len()
                 } else {

@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
-use super::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
 use super::build::{Build, Phase, unindexed_work};
+use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
 use super::directory::{self, Grouped, Partition, partition};
 use super::ivf::{
     Ivf, LEVELS, MARGIN, MARGIN_FROM, Place, centroids, centroids_per_record, mean,
@@ -960,7 +960,11 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
         ("IVF, ends past blocks", ivf(with(&g, 36, 5))),
         (
             "IVF, start past a block's capacity",
-            ivf(with(&g, 24, super::block::MAX_SLOTS as u32 + 1)),
+            ivf(with(
+                &g,
+                24,
+                super::calculation::block::MAX_SLOTS as u32 + 1,
+            )),
         ),
         (
             "IVF, reach past groups",
