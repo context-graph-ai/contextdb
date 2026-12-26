@@ -32,6 +32,7 @@ pub(crate) struct State {
     vacuum: Mutex<compaction::Vacuum>,
     due: Mutex<Vec<(Vec<crate::vector::Work>, crate::memory::Lease)>>,
     counts: test_util::Counts,
+    calls: std::sync::Arc<crate::system::Threads>,
 }
 
 pub(crate) use event_delivery::skip_event;

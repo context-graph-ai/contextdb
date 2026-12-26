@@ -8,12 +8,14 @@ use crate::{
 };
 use std::sync::{Arc, mpsc};
 
-pub(crate) fn call<J: CallbackJob>(_job: &J, code: impl FnOnce() + Send + 'static) -> Result<()> {
-    system::launch(None, code)
-        .map(drop)
-        .map_err(|e| Error::MaintenanceFailed {
-            reason: e.to_string(),
-        })
+pub(crate) fn call<J: CallbackJob>(
+    _job: &J,
+    threads: &Arc<system::Threads>,
+    code: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    threads.launch(code).map_err(|e| Error::MaintenanceFailed {
+        reason: e.to_string(),
+    })
 }
 
 /// Start the thread first. The step hands it the call only after a successful save.
@@ -25,7 +27,7 @@ pub(super) fn prepare<J: CallbackJob>(
     let (start, wait) = mpsc::channel();
     let signal = Arc::clone(&step.store.signal);
     let running = step.state.calling();
-    call(job, move || {
+    call(job, &step.state.calls, move || {
         signal.notice.enter(false);
         if let Ok(ticket) = wait.recv() {
             code(ticket);

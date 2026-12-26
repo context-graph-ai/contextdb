@@ -365,12 +365,17 @@ impl ProgramSink {
                             };
                             code.clone()
                         };
+                        let number = ticket.number;
                         let response = SinkResponse::new(sink.clone(), ticket, &calls);
                         let _held = held;
                         #[allow(clippy::disallowed_methods, reason = "the program sink's call")]
                         let result =
                             deliveries.during_sink_call(cause, move || code.call(event, response));
-                        calls.end_call(&sink, result.err().map(|p| system::panic_text(&*p).into()));
+                        calls.end_call(
+                            &sink,
+                            number,
+                            result.err().map(|p| system::panic_text(&*p).into()),
+                        );
                     })?;
                     let mut mark = next.pending.unwrap_or(PendingDelivery::FRESH);
                     let retry = mark.failed();

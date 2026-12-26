@@ -226,6 +226,7 @@ struct StoppedSave {
     reached: Receiver<()>,
     go: Sender<()>,
     syncs: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+    peak: Arc<AtomicU64>,
 }
 
 fn stopping_a_save() -> (StoppedSave, DatabaseOpenOptions) {
@@ -240,12 +241,17 @@ fn stopping(at: fn(&support::Call<'_>) -> bool) -> (StoppedSave, DatabaseOpenOpt
         reached,
         go,
         syncs,
+        peak: Arc::default(),
     };
+    let peak = save.peak.clone();
     let (armed, syncs) = (save.armed.clone(), save.syncs.clone());
     let (test, let_go) = (std::thread::current().id(), Mutex::new(let_go));
     let mut options = DatabaseOpenOptions::default();
     options.storage = Some(storage(move |call| {
         let me = std::thread::current().id();
+        if let Call::Resize(bytes) = call {
+            peak.fetch_max(bytes, SeqCst);
+        }
         if at(&call) && me != test && armed.swap(false, SeqCst) {
             told.send(()).ok();
             let_go.lock().unwrap().recv().ok();
@@ -255,39 +261,6 @@ fn stopping(at: fn(&support::Call<'_>) -> bool) -> (StoppedSave, DatabaseOpenOpt
         }
     }));
     (save, options)
-}
-
-/// Returns once every other thread of this process waits for something: two looks in a row that
-/// find each of them asleep, and none that has run in between.
-#[cfg(target_os = "linux")]
-fn all_others_wait() {
-    let me = std::fs::read_link("/proc/thread-self").unwrap();
-    let me = me.file_name().unwrap().to_owned();
-    let look = || {
-        let mut others = Vec::new();
-        for task in std::fs::read_dir("/proc/self/task").unwrap() {
-            let task = task.unwrap();
-            if task.file_name() == me {
-                continue;
-            }
-            // A thread that ended since the folder was listed: look again.
-            let status = std::fs::read_to_string(task.path().join("status")).ok()?;
-            status.lines().find(|l| l.starts_with("State:\tS"))?;
-            let ran = status.lines().filter(|line| line.contains("ctxt_switches"));
-            let ran: Vec<_> = ran.map(str::to_owned).collect();
-            others.push((task.file_name(), ran));
-        }
-        Some(others)
-    };
-    let mut before = None;
-    loop {
-        let now = look();
-        if now.is_some() && now == before {
-            return;
-        }
-        before = now;
-        std::thread::yield_now();
-    }
 }
 
 // ---- code that is called, and its answers ----
@@ -1409,6 +1382,18 @@ fn every_sink_gets_its_turn() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sink_with_more_to_do_gives_up_its_place() {
+    turns_of_three_sinks("gives-up-its-place", 1);
+}
+
+/// All three runs would fit in memory. Two busy SQL sinks must yield to the third.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sink_waiting_for_a_run_gets_a_turn_before_the_others_drain_their_backlogs() {
+    turns_of_three_sinks("waiting-for-a-run", 32);
+}
+
+#[cfg(target_os = "linux")]
+fn turns_of_three_sinks(name: &str, extra_mib: usize) {
     let mut options = DatabaseOpenOptions::default();
     let order = Arc::new(Mutex::new(Vec::new()));
     let sinks = ["a", "b", "c"];
@@ -1418,13 +1403,11 @@ fn a_sink_with_more_to_do_gives_up_its_place() {
             let id = context.values["id"].clone();
             let mut order = order.lock().unwrap();
             order.push((sink, id));
-            if order.len() == 1 {
-                all_others_wait(); // the other sinks have been refused memory
-            }
+            all_others_wait(); // the worker has considered the other two sinks
             Ok(())
         });
     }
-    let (_, db) = held("gives-up-its-place", options);
+    let (_, db) = held(name, options);
     feed(&db, &[]);
     for sink in sinks {
         db.run_all(&[
@@ -1438,7 +1421,7 @@ fn a_sink_with_more_to_do_gives_up_its_place() {
     for id in 1..=5 {
         insert_row(&db, "fed", id);
     }
-    db.set_memory_limit((opening::open_floor() + (1 << 20)) as u64)
+    db.set_memory_limit((opening::open_floor() + (extra_mib << 20)) as u64)
         .unwrap();
     finish(&db);
     let order = order.lock().unwrap();
@@ -2198,6 +2181,87 @@ fn a_full_store_opens_after_a_kill_with_a_lower_limit() {
     }
 }
 
+/// Leave a build due on disk, then pause it in the first of nine block reads.
+#[cfg(target_os = "linux")]
+fn paused_build(name: &str) -> (PathBuf, Database, Sender<()>, Arc<AtomicU64>) {
+    const WIDE: usize = 4096;
+    let (folder, db) = held(name, DatabaseOpenOptions::default());
+    declare_docs(&db, WIDE, "INDEXING_THRESHOLD 500");
+    load_docs(&db, 1..=600, "a", |n| vector(n, WIDE));
+    db.step_background_work().unwrap();
+    assert!(whole(&the_partition(&db), "durable_vector_bytes") > 0);
+    close(db);
+
+    let ((told, reached), (go, let_go)) = (channel(), channel::<()>());
+    let (blocks, let_go) = (Arc::new(AtomicU64::new(0)), Mutex::new(let_go));
+    let (read, test) = (blocks.clone(), std::thread::current().id());
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(storage(move |call| {
+        if matches!(call, support::Call::Read(_, bytes) if bytes.len() > 128 << 10)
+            && std::thread::current().id() != test
+            && read.fetch_add(1, SeqCst) == 0
+        {
+            told.send(()).ok();
+            let_go.lock().unwrap().recv().ok();
+        }
+    }));
+    let db = Database::open_with_options(&folder, options).unwrap();
+    reached.recv().unwrap();
+    (folder, db, go, blocks)
+}
+
+#[cfg(target_os = "linux")]
+fn stop_during_build(db: Database, go: Sender<()>) {
+    std::thread::scope(|s| {
+        s.spawn(|| close(db));
+        all_others_wait(); // close is waiting for the paused read
+        go.send(()).unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_stops_an_index_step_at_the_current_block() {
+    let (_, db, go, blocks) = paused_build("stop-in-an-index-step");
+    stop_during_build(db, go);
+    assert_eq!(blocks.load(SeqCst), 1, "blocks read of the step's nine");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_index_step_saves_none_of_its_work() {
+    let (folder, db, go, _) = paused_build("close-in-an-index-step");
+    let before = folder.join("before");
+    db.export_snapshot(&before).unwrap();
+    stop_during_build(db, go);
+    assert!(
+        vector_records(&before) == vector_records(&folder),
+        "an interrupted step changed the vector records"
+    );
+    let db = open(&folder);
+    let partition = the_partition(&db);
+    assert_eq!(whole(&partition, "maintenance_vectors_done"), 0);
+    assert_eq!(partition["lists"], Value::Null);
+    db.verify().unwrap();
+    close(db);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_index_step_takes_no_sinks_place() {
+    let (_, db, go, _) = paused_build("deliver-beside-build");
+    feed(&db, &["free"]);
+    let events = answering(&db, "free");
+    insert_row(&db, "fed", 1);
+    all_others_wait();
+    let delivered = events.try_recv();
+    go.send(()).unwrap();
+    assert_eq!(
+        id_of(&delivered.expect("delivery while the build is stopped")),
+        1
+    );
+}
+
 // ---- memory, disk and what a user reads ----
 
 #[test]
@@ -2681,4 +2745,196 @@ fn locks_are_taken_in_one_order() {
         "in both stores"
     );
     close(db);
+}
+
+/// All hundred deliveries become ready together. While the first save is stopped, the
+/// others get a chance to pin its pages. Count growth at each resize, before compaction.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hundred_ready_sinks_do_not_pin_a_hundred_saves() {
+    let (save, options) = stopping_a_save();
+    let peak = &save.peak;
+    let (folder, db) = held("ready-sinks", options);
+    let names = hundred();
+    feed(&db, &names.iter().map(String::as_str).collect::<Vec<_>>());
+    let events: Vec<_> = names.iter().map(|name| answering(&db, name)).collect();
+    insert_row(&db, "fed", 1);
+    let before = data_file(&folder);
+    peak.store(before, SeqCst);
+    save.armed.store(true, SeqCst);
+    let examined = std::thread::scope(|scope| {
+        scope.spawn(|| finish(&db));
+        save.reached.recv().unwrap();
+        all_others_wait();
+        let read = db
+            .event_bus_status()
+            .unwrap()
+            .sinks
+            .iter()
+            .map(|sink| sink.metrics.entries_examined)
+            .sum::<u64>();
+        save.go.send(()).unwrap();
+        read
+    });
+    assert_eq!(
+        examined, 2,
+        "each examined entry needs a view until its turn to save"
+    );
+    for event in events {
+        assert_eq!(id_of(&event.try_recv().unwrap()), 1);
+    }
+    let pages = (peak.load(SeqCst) - before) / 4096;
+    assert!(
+        pages < 512,
+        "{pages} extra pages for one row sent to a hundred sinks"
+    );
+}
+
+/// One backlog, one wake per answer. Asking for a new maintenance pass between
+/// answers would wake every unrelated job too, and they may take the idle threads.
+#[cfg(target_os = "linux")]
+fn delivery_threads(name: &str) -> (usize, usize) {
+    let (save, options) = stopping_a_save();
+    let (_, db) = working(name, options);
+    run(&db, NO_POLL);
+    feed(&db, &["copying"]);
+    let (tell, calls) = channel();
+    db.connect_sink("copying", None, move |_, event, response| {
+        tell.send((id_of(&event), std::thread::current().id(), response))
+            .unwrap();
+    })
+    .unwrap();
+    let (mut writers, mut callbacks) = (HashSet::new(), HashSet::new());
+    let main = std::thread::current().id();
+    run(
+        &db,
+        "INSERT INTO fed VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)",
+    );
+    for id in 1..=12 {
+        all_others_wait();
+        let (given, thread, response) = calls.try_recv().expect("one call after each wake");
+        assert_eq!(given, id);
+        callbacks.insert(thread);
+        let writer = save.syncs.lock().unwrap().drain(..).rfind(|&t| t != main);
+        writers.insert(writer.expect("saved the delivery"));
+        response.success();
+    }
+    finish(&db);
+    assert_eq!(db.sink_metrics("copying").unwrap().delivered, 12);
+    (writers.len(), callbacks.len())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sink_reuses_threads_to_save_its_deliveries() {
+    let (writers, _) = delivery_threads("reuse-saves");
+    assert!(writers < 12, "a fresh thread for every save");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sink_reuses_threads_to_call_the_program() {
+    let (_, calls) = delivery_threads("reuse-calls");
+    assert!(calls < 12, "a fresh thread for every call");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_delivery_threads_end_with_the_store() {
+    // A thread keeps its sender until its thread-local storage is destroyed.
+    thread_local! {
+        static HERE: std::cell::OnceCell<Sender<()>> = const { std::cell::OnceCell::new() };
+    }
+    let (run, saves) = channel();
+    let (call, calls) = channel();
+    let main = std::thread::current().id();
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(storage(move |access| {
+        if matches!(access, Call::Sync) && std::thread::current().id() != main {
+            HERE.with(|here| {
+                here.get_or_init(|| run.clone());
+            });
+            run.send(()).unwrap();
+        }
+    }));
+    let (_, db) = held("idle-threads", options);
+    feed(&db, &["copying"]);
+    db.connect_sink("copying", None, move |_, _, response| {
+        HERE.with(|here| {
+            here.get_or_init(|| call.clone());
+        });
+        call.send(()).unwrap();
+        response.success();
+    })
+    .unwrap();
+    insert_row(&db, "fed", 1);
+    finish(&db);
+    assert!(saves.try_iter().count() > 0);
+    calls.try_recv().unwrap();
+    close(db);
+    all_others_wait();
+    for heard in [saves, calls] {
+        assert_eq!(
+            heard.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+}
+
+/// The first sink returned without answering. The program hands its response
+/// to another sink, whose code unwinds on the thread the first sink used.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_response_dropped_during_another_sinks_panic_counts_as_dropped() {
+    let (_, db) = held("drop-during-another-panic", still_clock().1);
+    feed(&db, &["first", "second"]);
+    let first = asking(&db, "first");
+    insert_row(&db, "fed", 1);
+    finish(&db);
+    all_others_wait();
+    let (_, response) = first.try_recv().unwrap();
+    let pending = Mutex::new(Some(response));
+    db.connect_sink("second", None, move |_, _, _response| {
+        let _earlier = pending.lock().unwrap().take().unwrap();
+        panic!("the second sink failed");
+    })
+    .unwrap();
+    finish(&db);
+    assert_eq!(failures(&db, "SINKS", "second"), 1);
+    assert_eq!(failures(&db, "SINKS", "first"), 1);
+    assert_eq!(db.sink_metrics("first").unwrap().uncertain, 1);
+}
+
+/// Fill both places if callbacks are wrongly counted as runs. A sink connected
+/// only after both calls have started must still get its entire backlog.
+#[cfg(target_os = "linux")]
+#[test]
+fn calls_that_never_return_take_no_places_from_ready_sinks() {
+    let (_, db) = working("calls-without-places", DatabaseOpenOptions::default());
+    run(&db, NO_POLL);
+    feed(&db, &["left", "right", "free"]);
+    let (started, inside) = channel();
+    let (go, wait) = channel::<()>();
+    let wait = Arc::new(Mutex::new(wait));
+    for name in ["left", "right"] {
+        let (started, wait) = (started.clone(), wait.clone());
+        db.connect_sink(name, None, move |_, _, response| {
+            started.send(name).unwrap();
+            wait.lock().unwrap().recv().ok();
+            response.success();
+        })
+        .unwrap();
+    }
+    insert_row(&db, "fed", 1);
+    all_others_wait();
+    let mut hung = inside.try_iter().collect::<Vec<_>>();
+    hung.sort_unstable();
+    assert_eq!(hung, ["left", "right"]);
+    let free = answering(&db, "free");
+    insert_row(&db, "fed", 2);
+    all_others_wait();
+    let delivered: Vec<_> = free.try_iter().map(|event| id_of(&event)).collect();
+    drop(go);
+    finish(&db);
+    assert_eq!(delivered, [1, 2]);
 }

@@ -430,6 +430,10 @@ impl Read for View {
     }
     fn valid(&self) -> Result<()> {
         self.tables.valid()?;
+        if self.ends.as_ref().is_some_and(|stop| stop.stopped()) {
+            let path = self.folder().to_path_buf();
+            return Err(Error::StoreClosed { path });
+        }
         let Some(hold) = &self.hold else {
             // A writer's own view, or the store's lock held shared: nothing a purge revokes.
             return Ok(());

@@ -68,16 +68,12 @@ fn grant(db: &Database, id: i64) {
     (db.execute(grant, &params! { "id" => id, "acl" => acl(1) })).unwrap();
 }
 
-/// A pass chooses a sink's next delivery, passing over a row its code may not see, and takes
-/// the writer's turn to mark it in flight. The code is disconnected in between, when the clock
-/// is read under that turn. The disconnected code is not called again: the pass chooses afresh
-/// from the sink's saved place and finds no code, and both later rows stay owed to the code
-/// connected next.
+/// Disconnect after choosing a delivery, before saving the decision to pass
+/// over a hidden row or to call the code for a visible one.
 #[test]
 fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
-    let folder = folder("disconnected-after-choice");
-    let clock = Arc::new(Hooked::default());
-    let mut options = clock_options(clock.clone());
+    let folder = folder("disconnect-before-saving-choice");
+    let mut options = contextdb::DatabaseOpenOptions::default();
     let during_admission = Arc::new(Mutex::new(None::<SinkConnection>));
     let armed = during_admission.clone();
     options.plugin = Some(refusing_plugin(move || {
@@ -86,25 +82,35 @@ fn code_disconnected_after_a_delivery_is_chosen_is_not_called() {
         }
         None
     }));
-    // Agent `a` may see rows 1 and 3; row 2 is passed over.
+    // Agent `a` may see rows 1 and 3. Only the next connection may see row 2.
     let db = store_with_grants(&folder, options, &[], &[(1, 1), (2, 2), (3, 1)]);
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let (into, arm) = (seen.clone(), clock.clone());
+    let (tell, answers) = mpsc::channel();
+    let into = seen.clone();
     let code = db.connect_sink("out", Some(agent("a")), move |_, event, answer| {
         into.lock().unwrap().push(event.values()["id"].clone());
-        arm.arm();
-        answer.success()
+        tell.send(answer).unwrap();
     });
-    let mut code = Some(code.expect("connect code that reads as agent a"));
-    let disconnect = move || code.take().map_or((), SinkConnection::disconnect);
-    *clock.action.lock().unwrap() = Some(Box::new(disconnect));
+    let code = code.expect("connect code that reads as agent a");
+    assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
+    // The first call has returned. Its answer and the decision to pass over
+    // row 2 share the next save. Disconnect in that save's before_commit.
+    *during_admission.lock().unwrap() = Some(code);
+    answers.try_recv().unwrap().success();
     let report = db.finish_background_work().unwrap();
+    assert!(during_admission.lock().unwrap().is_none());
     assert_eq!(
         *seen.lock().unwrap(),
         [Value::Int64(1)],
         "called only while connected"
     );
     assert_eq!(report.delivered, Some(1));
+    let metrics = db.sink_metrics("out").unwrap();
+    assert_eq!(metrics.entries_examined, 2, "the hidden row was chosen");
+    assert_eq!(
+        metrics.queued, 2,
+        "the next connection is owed rows 2 and 3"
+    );
     let next = connect(&db, "out");
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(2));
     assert_eq!(row_ids(&next.events), [2, 3]);

@@ -95,6 +95,7 @@ impl EngineJob for IndexBuild {
         let open = step.store;
         let work = &self.work;
         let (view, catalog) = open.newest()?;
+        let view = view.until(&open.signal);
         let vectors = ordered(&open.live).live(work.vector);
         let base = view.commit();
         let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
@@ -116,6 +117,8 @@ impl EngineJob for IndexBuild {
         let save = match prepared {
             Ok(Some(step)) => save_step(step, open),
             Ok(None) => return Ok(JobState::Done),
+            // The store is closing: the step is worked out again after the next open.
+            Err(Error::StoreClosed { .. }) => return Ok(JobState::MoreToDo),
             Err(error) => Err(error),
         };
         match save {

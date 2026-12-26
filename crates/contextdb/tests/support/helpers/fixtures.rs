@@ -29,6 +29,41 @@ pub fn threads() -> usize {
     std::fs::read_dir("/proc/self/task").map_or(0, |tasks| tasks.count())
 }
 
+/// The other threads of this process at rest. Two consecutive snapshots must
+/// show the same sleeping tasks with no intervening context switches.
+#[cfg(target_os = "linux")]
+pub fn all_others_wait() -> BTreeSet<std::ffi::OsString> {
+    let me = std::fs::read_link("/proc/thread-self").unwrap();
+    let me = me.file_name().unwrap().to_owned();
+    let look = || {
+        let mut others = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap() {
+            let task = task.unwrap();
+            if task.file_name() == me {
+                continue;
+            }
+            // A thread that ended since the folder was listed: look again.
+            let status = std::fs::read_to_string(task.path().join("status")).ok()?;
+            status.lines().find(|l| l.starts_with("State:\tS"))?;
+            let ran = status.lines().filter(|line| line.contains("ctxt_switches"));
+            let ran: Vec<_> = ran.map(str::to_owned).collect();
+            others.push((task.file_name(), ran));
+        }
+        Some(others)
+    };
+    let mut before = None;
+    loop {
+        let now = look();
+        if now == before
+            && let Some(tasks) = now
+        {
+            return tasks.into_iter().map(|(id, _)| id).collect();
+        }
+        before = now;
+        std::thread::yield_now();
+    }
+}
+
 /// Row number `n`, as it is stored and as it must come back.
 pub fn row(n: i64) -> Vec<Value> {
     vec![

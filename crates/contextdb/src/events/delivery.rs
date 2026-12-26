@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 mod tests;
 
 pub(crate) struct CallOut {
-    number: u64,
+    pub(crate) number: u64,
     purges: usize,
     /// The event a sink's code was given. A schedule's call has none.
     pub(crate) event: Option<EventId>,
@@ -32,11 +32,13 @@ pub(crate) enum SinkAnswer {
 }
 enum Call<A> {
     Unanswered,
+    /// The code has returned and kept its response.
+    Kept,
     Answered(CallOut, A),
     Taken,
-    // Drop runs before the panic reaches the caller. Only the same thread can
-    // supply the panic text when it catches the unwind at the end of the call.
-    Panicking(CallOut, std::thread::ThreadId),
+    // Drop runs before the panic reaches the caller, which supplies the panic text when it
+    // catches the unwind at the end of the call.
+    Panicking(CallOut),
 }
 pub(crate) struct Calls<A> {
     next: AtomicU64,
@@ -68,13 +70,13 @@ impl<A> Calls<A> {
     pub(crate) fn unanswered(&self, job: &str) -> bool {
         matches!(
             ordered(&self.of).get(job),
-            Some((_, Call::Unanswered | Call::Panicking(..)))
+            Some((_, Call::Unanswered | Call::Kept | Call::Panicking(_)))
         )
     }
     pub(crate) fn put_answer(&self, job: &str, call: CallOut, answer: A) {
         if let Some((out, state)) = ordered(&self.of).get_mut(job)
             && *out == call.number
-            && matches!(state, Call::Taken | Call::Unanswered)
+            && matches!(state, Call::Taken | Call::Unanswered | Call::Kept)
         {
             *state = Call::Answered(call, answer);
             self.signal.changed();
@@ -103,20 +105,27 @@ impl<A> Calls<A> {
 }
 impl Calls<SinkAnswer> {
     /// Answers for code that let go of its response as it panicked, or after it caught a panic.
-    pub(crate) fn end_call(&self, job: &str, panic: Option<String>) {
+    pub(crate) fn end_call(&self, job: &str, number: u64, panic: Option<String>) {
         let mut calls = ordered(&self.of);
-        if let Some((_, state)) = calls.get_mut(job)
-            && matches!(state, Call::Panicking(_, thread) if *thread == std::thread::current().id())
-            && let Call::Panicking(call, _) = std::mem::replace(state, Call::Taken)
-        {
-            let dropped = || SinkError::OutcomeUncertain("the response was dropped".into());
-            let answer = panic.map(SinkAnswer::Panicked);
-            *state = Call::Answered(
-                call,
-                answer.unwrap_or_else(|| SinkAnswer::Failure(dropped())),
-            );
-            self.signal.changed();
+        let Some((out, state)) = calls.get_mut(job) else {
+            return;
+        };
+        if *out != number {
+            return;
         }
+        *state = match std::mem::replace(state, Call::Taken) {
+            Call::Unanswered => Call::Kept,
+            Call::Panicking(call) => {
+                let dropped = || SinkError::OutcomeUncertain("the response was dropped".into());
+                let answer = panic.map(SinkAnswer::Panicked);
+                self.signal.changed();
+                Call::Answered(
+                    call,
+                    answer.unwrap_or_else(|| SinkAnswer::Failure(dropped())),
+                )
+            }
+            state => state,
+        };
     }
 }
 /// Answers one delivery. Dropping it leaves the outcome uncertain.
@@ -158,13 +167,10 @@ impl Drop for SinkResponse {
         if std::thread::panicking()
             && self.thread == std::thread::current().id()
             && let Some(calls) = self.calls.upgrade()
-            && let Some(call) = self.call.take()
+            && let Some((out, state @ Call::Unanswered)) = ordered(&calls.of).get_mut(&self.sink)
+            && let Some(call) = self.call.take_if(|call| *out == call.number)
         {
-            if let Some((out, state)) = ordered(&calls.of).get_mut(&self.sink)
-                && *out == call.number
-            {
-                *state = Call::Panicking(call, self.thread);
-            }
+            *state = Call::Panicking(call);
             return;
         }
         self.say(SinkAnswer::Failure(SinkError::OutcomeUncertain(

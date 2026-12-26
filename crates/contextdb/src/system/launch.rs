@@ -1,5 +1,7 @@
 //! Engine threads and the scoped computation of an index step.
+use crate::system::locked;
 use crate::types::{Error, Result};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 
 /// Starts an engine-owned thread; callers join it before releasing their owner.
 #[allow(clippy::disallowed_methods, reason = "engine workers start only here")]
@@ -13,6 +15,60 @@ pub(crate) fn launch(
         None => thread,
     }
     .spawn(run)
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// The threads one open store uses again. Those with nothing to do end when this is dropped.
+#[derive(Default)]
+pub(crate) struct Threads {
+    stack: Option<usize>,
+    idle: Mutex<Vec<mpsc::Sender<Work>>>,
+}
+impl Threads {
+    const IDLE: usize = 4;
+
+    pub(crate) fn with_stack(bytes: usize) -> Arc<Self> {
+        let stack = Some(bytes);
+        Arc::new(Self {
+            stack,
+            ..Self::default()
+        })
+    }
+
+    /// Runs this on a thread with nothing to do, or starts one.
+    pub(crate) fn launch(
+        self: &Arc<Self>,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        let run: Work = Box::new(run);
+        let idle = locked(&self.idle).pop();
+        if let Some(thread) = idle {
+            return thread
+                .send(run)
+                .map_err(|e| std::io::Error::other(e.to_string()));
+        }
+        let of = Arc::downgrade(self);
+        let work = move || {
+            let mut next = Ok(run);
+            while let Ok(run) = next {
+                run();
+                let (thread, wait) = mpsc::channel();
+                Self::rest(&of, thread);
+                next = wait.recv();
+            }
+        };
+        launch(self.stack, work).map(drop)
+    }
+
+    fn rest(of: &Weak<Self>, thread: mpsc::Sender<Work>) {
+        if let Some(threads) = of.upgrade() {
+            let mut idle = locked(&threads.idle);
+            if idle.len() < Self::IDLE {
+                idle.push(thread);
+            }
+        }
+    }
 }
 
 /// Only this thread lowers its priority. Its caller saves at the usual priority.

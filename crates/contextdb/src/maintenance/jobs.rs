@@ -225,6 +225,9 @@ pub(crate) enum Priority {
 }
 
 impl Job {
+    pub(super) fn is_sink(&self) -> bool {
+        matches!(self, Job::SqlSink(_) | Job::ProgramSink(_))
+    }
     #[deny(clippy::wildcard_enum_match_arm)]
     fn name(&self, catalog: &Catalog) -> Option<JobName> {
         use JobName::*;
@@ -442,6 +445,9 @@ pub(crate) struct Jobs {
     file: Mutex<()>,
     vacuum: Mutex<()>,
     pub(super) active: AtomicUsize,
+    runs: Arc<system::Threads>,
+    /// A sink is ready and every place of a sink's run is taken.
+    pub(super) sinks_wait: AtomicBool,
     pub(super) control: super::test_util::Control,
 }
 
@@ -459,6 +465,8 @@ impl Jobs {
             file: Mutex::default(),
             vacuum: Mutex::default(),
             active: 0.into(),
+            runs: system::Threads::with_stack(STACK as usize),
+            sinks_wait: false.into(),
             control: super::test_util::Control {
                 held: open.held,
                 ..Default::default()
@@ -572,6 +580,12 @@ impl Jobs {
         ordered(&self.list)
             .iter()
             .any(|s| !s.running && s.job.priority() <= by && s.memory_wait())
+    }
+    /// Whether every place of a sink's run is taken.
+    pub(super) fn sinks_full(&self) -> bool {
+        let list = ordered(&self.list);
+        let running = list.iter().filter(|s| s.running && s.job.is_sink());
+        running.count() >= SINK_RUNS
     }
     fn stands(&self, job: &Job, mut state: JobState, purges: usize) {
         let Some(open) = self.store.upgrade() else {
@@ -737,6 +751,9 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, alone: bool) -> Vec<Job> {
 
 /// Stacks are leased before launch. The final share remains available to statements.
 pub(super) const STACK: u64 = 2 << 20;
+/// The most runs of sinks at one time. Each reads one moment of the store, whose pages no write
+/// uses again until the run lets it go, and only one of them can save at a time.
+const SINK_RUNS: usize = 2;
 impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
     pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> bool {
@@ -774,7 +791,7 @@ impl Jobs {
         let weak = self.store.clone();
         let next = job.clone();
         self.active.fetch_add(1, SeqCst);
-        let started = system::launch(Some(STACK as usize), move || {
+        let started = self.runs.launch(move || {
             jobs.signal.notice.enter(true);
             run(next, weak, jobs.clone());
             jobs.active.fetch_sub(1, SeqCst);
@@ -939,6 +956,7 @@ fn steps(
         if !matches!(state, JobState::MoreToDo)
             || jobs.control.single()
             || jobs.place_is_wanted(priority)
+            || key.is_sink() && jobs.sinks_wait.load(SeqCst)
         {
             return state;
         }

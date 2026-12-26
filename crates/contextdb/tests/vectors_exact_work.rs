@@ -112,3 +112,32 @@ fn a_search_through_the_index_and_over_a_key_list_reads_what_each_was_built_for(
         assert_eq!(got, (50, 60 + extra, 60 + extra), "{sql}");
     }
 }
+
+/// Vectors with no direction of their own: the build's questions need every list. The index then
+/// compares as many vectors as an exact search, which costs less than reading every row.
+#[test]
+fn an_auto_search_whose_index_probes_every_list_does_not_read_every_row() {
+    let (_, db) = vecsearch::docs("probes-every-list", 64, "INDEXING_THRESHOLD 500");
+    support::run(&db, "CREATE INDEX docs_ctx ON docs (ctx)");
+    support::load_docs(&db, 1..=1000, "a", |n| support::vector(n, 64));
+    support::index_all(&db);
+    let partition = support::the_partition(&db);
+    let of = |name| support::whole(&partition, name);
+    assert_eq!((of("lists"), of("probes")), (32, 32));
+    let stored = support::stored(&db, support::DOCS);
+    for question in 1..=10 {
+        let query = support::vector(-question, 64);
+        let sql = support::by_mode(Some("ctx = 'a'"), "AUTO", 10);
+        let result = support::answer(&db, &sql, &query);
+        support::assert_sound(
+            &result,
+            &stored,
+            |row| row[1] == support::text("a"),
+            &query,
+            10,
+            &sql,
+        );
+        let read = result.rows_examined();
+        assert!(read <= 100, "question {question} read {read} of 1,000 rows");
+    }
+}

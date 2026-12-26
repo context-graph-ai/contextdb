@@ -534,6 +534,8 @@ pub(crate) struct View {
     /// The rows read through this copy, when a statement counts the reads it makes beside its
     /// change set.
     read: Option<Arc<AtomicU64>>,
+    /// The signal of a closing store, when the work that reads this copy ends at it.
+    ends: Option<Arc<crate::system::Signal>>,
     /// The reader's file in `readers/` that keeps this moment's pages from being reused, shared
     /// with this view's clones alone. `None` for a writer's own view, and in a read-only folder,
     /// where the store's lock held shared protects every moment for as long as the reading
@@ -547,6 +549,13 @@ impl View {
     pub(crate) fn counting(&self, read: &Arc<AtomicU64>) -> View {
         View {
             read: Some(read.clone()),
+            ..self.clone()
+        }
+    }
+    /// A copy of this view whose every read is refused once the store is closing.
+    pub(crate) fn until(&self, stop: &Arc<crate::system::Signal>) -> View {
+        View {
+            ends: Some(stop.clone()),
             ..self.clone()
         }
     }
@@ -690,6 +699,7 @@ impl Held {
         Ok(View {
             tables: Arc::new(moment),
             read: None,
+            ends: None,
             hold,
         })
     }

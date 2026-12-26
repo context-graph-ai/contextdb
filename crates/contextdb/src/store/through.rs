@@ -134,6 +134,7 @@ impl ChangeSet {
             View {
                 tables: Arc::new(moment),
                 read: None,
+                ends: None,
                 hold: None,
             },
             Some(write),

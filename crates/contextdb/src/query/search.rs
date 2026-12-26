@@ -383,8 +383,9 @@ impl Source for Search<'_> {
 
 /// What one selected partition of a find does, the one decision execution and EXPLAIN read:
 /// whether its filter on rows is served, its countable path, the entries that path reaches
-/// counted no further than one past the crossing, the walk's expected cost in units, each
-/// vector compared or row read one, and whether it is read directly through its path.
+/// counted no further than one past the crossing, the walk's expected cost in units, each row
+/// read one and each vector compared a sixteenth, and whether it is read directly through its
+/// path.
 pub(super) struct Decided {
     pub(super) served: bool,
     pub(super) path: Option<table::Path>,
@@ -412,13 +413,14 @@ pub(super) fn decide(
     };
     let decided = |p: &Planned| {
         let (k, groups) = (k as u64, u64::from(p.groups));
-        let fixed = match p.route {
-            // Each centroid and each slot of the groups its build's questions needed is a unit.
+        let compared = match p.route {
+            // Each centroid, and each slot of the groups its build's questions needed.
             Route::Indexed if groups > 1 => {
                 groups + per(p.probes.into(), p.live, groups).min(p.live)
             }
-            _ => p.live / 16,
+            _ => p.live,
         };
+        let fixed = compared / 16;
         let crossing = crossing(fixed, p.live, k);
         let Some(rest) = rest else {
             let (path, m, walk, direct) = (None, 0, 0, false);

@@ -430,28 +430,46 @@ fn the_thread_count_follows_open_handles_only() {
         child.end();
         return;
     }
-    // The clock given at open is held by every thread the handle starts; once the handle closes
-    // none holds it, so the engine's worker is gone with it.
+    #[cfg(target_os = "linux")]
+    let before_open = support::all_others_wait();
     let clock = Arc::new(support::At(Arc::default()));
     let options = support::clock_options(clock.clone());
     let db = Database::open_with_options(support::folder("threads-engine"), options).unwrap();
     assert!(
         Arc::strong_count(&clock) > 2,
-        "the handle and its worker hold the clock"
+        "the open store holds the clock"
     );
-    // An import and an append leave the threads as they were.
     support::declare(&db);
-    db.finish_background_work().unwrap();
-    let census = support::threads();
     support::insert_together(&db, 1..=1000);
+    db.finish_background_work().unwrap();
+
+    // A finished run may still be leaving its thread or parking it for reuse.
+    // Compare the actual idle threads, without waking unrelated jobs for a second pass.
+    #[cfg(target_os = "linux")]
+    let after_import = {
+        let idle = support::all_others_wait();
+        assert!(
+            idle.len() > before_open.len(),
+            "the open store has a worker"
+        );
+        idle
+    };
     support::insert_together(&db, 1001..=1001);
-    assert_eq!(support::threads(), census, "after the append");
-    support::close(db);
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        Arc::strong_count(&clock),
-        1,
-        "no thread outlives the handle"
+        support::all_others_wait(),
+        after_import,
+        "an append left another thread"
     );
+
+    support::close(db);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        support::all_others_wait(),
+        before_open,
+        "a thread outlived the handle"
+    );
+    assert_eq!(Arc::strong_count(&clock), 1, "the clock was released");
     support::say("threads ok");
 }
 

@@ -86,16 +86,21 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         }
         steps.select(jobs, &mut ready, alone);
         let idle = alone && ready.is_empty();
-        let mut first = None;
+        let (mut first, mut sinks_wait) = (None, false);
         for job in ready {
             let priority = job.priority();
             if signal.stopped() || first.is_some_and(|p| p < priority) {
                 break;
             }
+            if job.is_sink() && (sinks_wait || jobs.sinks_full()) {
+                sinks_wait = true;
+                continue;
+            }
             if jobs.start(job, &open, std::mem::take(&mut alone)) {
                 first = Some(priority);
             }
         }
+        jobs.sinks_wait.store(sinks_wait, SeqCst);
         steps.finish(jobs, idle, seen);
         let delay = jobs.publish(&mut after, jobs.delay(now, interval));
         drop(open);
