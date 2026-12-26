@@ -224,7 +224,7 @@ impl<'a> Shell<'a> {
                 self.trace = state == "on";
                 Ok(self.output.trace_state(state))
             }
-            (Begin | Commit | Rollback, ..) => self.transaction(command, rest, line),
+            (Begin | Commit | Rollback, ..) => self.run_transaction_command(command, rest, line),
             (Declare, ..) => self.declare(Words(rest), line),
             (Fetch, ..) => self.fetch(rest, line),
             (Close, ..) => self.close(rest, line),
@@ -396,7 +396,7 @@ impl<'a> Shell<'a> {
         }
     }
     /// BEGIN, COMMIT or ROLLBACK, with nothing behind it or with TRANSACTION or WORK.
-    fn transaction(&mut self, command: ShellCommand, rest: &str, line: &str) -> Answer {
+    fn run_transaction_command(&mut self, command: ShellCommand, rest: &str, line: &str) -> Answer {
         let words = Words(rest)
             .take(2)
             .collect::<Result<Vec<String>, Refusal>>()?;
