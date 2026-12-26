@@ -60,7 +60,7 @@ const FIELDS: u64 = 256;
 const SWEPT: usize = 4096;
 
 /// Bytes of a build's record before its lists.
-pub(super) const HEAD: usize = 174 + 4 * LEVELS;
+pub(super) const HEAD: usize = 166 + 4 * LEVELS;
 
 /// What a build does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,10 +485,10 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             starts: Vec::new(),
             tens: Vec::new(),
             reach: [0; LEVELS],
-            needing: 0,
         };
         changes.put_vector(own, build.encode())?;
         partition.building = Some((number, changes.base().commit().0));
+        partition.needing = 0;
         partition.closed = partition.ungrouped_end;
         changes.put_vector(entry, partition.encode())?;
         return Ok(0);
@@ -499,6 +499,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         return Ok(0);
     };
     let was = partition;
+    partition.needing = 0;
     for (record, value) in step.puts {
         held.shrink(value.len() as u64);
         changes.put_vector(record, value)?;
@@ -592,7 +593,6 @@ pub(in crate::vector) fn discard_damaged_build(
             starts: vec![Place::default(); ivf.groups as usize + 1],
             tens: Vec::new(),
             reach: [0; LEVELS],
-            needing: 0,
         };
         changes.put_vector(own, build.encode())?;
         return Ok(Some(build));
@@ -623,23 +623,21 @@ pub(in crate::vector) fn discard_damaged_build(
 
 /// Records, in a commit of its own, that the next step of a partition's build was refused
 /// for memory and how many bytes it needed, so that every reader's inspection can say so.
-/// Stages nothing when the build's record says so already.
+/// Stages nothing when the partition's record says so already.
 pub(crate) fn stage_memory_refusal(
     work: &Work,
     needed: u64,
     changes: &mut ChangeSet,
     catalog: &Catalog,
-    held: &mut Lease,
 ) -> Result<()> {
-    if let Some((t, c)) = catalog.vector(work.vector)
-        && let Some(p) = partition::find(&*changes, c, &work.tuple)?
-        && p.number == work.number
-        && let Some(mut b) =
-            Build::read(&*changes, work.vector, p.number, t.dimension(c).get(), held)?
-        && b.needing != needed
+    if let Some((_, column)) = catalog.vector(work.vector)
+        && let Some(mut partition) = partition::find(&*changes, column, &work.tuple)?
+        && partition.number == work.number
+        && partition.needing != needed
     {
-        b.needing = needed;
-        changes.put_vector(VectorRecord::Build(work.vector, p.number), b.encode())?;
+        partition.needing = needed;
+        let entry = VectorRecord::Partition(work.vector, &work.tuple);
+        changes.put_vector(entry, partition.encode())?;
     }
     Ok(())
 }
@@ -662,17 +660,15 @@ pub(crate) fn progress(
     let (build, damaged) =
         Build::read_unless_damaged(read, work.vector, partition.number, dimension, held)?;
     match build {
-        None if damaged => Ok((0, 1, 0)),
-        Some(build) if build.needing > 0 => Ok((0, 1, 1)),
+        Some(_) if partition.needing > 0 => Ok((0, 1, 1)),
         Some(build) => Ok((build.unpacked(), 1, 0)),
-        None if due(&partition, u64::from(partition.pending), column, vectors)
+        None if damaged
+            || due(&partition, u64::from(partition.pending), column, vectors)
             || ivf_is_damaged(read, work.vector, &partition, held)? =>
         {
-            Ok((
-                partition.ungrouped_slots + partition.ivf.map_or(0, |g| g.slots),
-                1,
-                0,
-            ))
+            let slots = partition.ungrouped_slots + partition.ivf.map_or(0, |g| g.slots);
+            let refused = partition.needing > 0;
+            Ok((if refused { 0 } else { slots }, 1, u64::from(refused)))
         }
         None => Ok((0, 0, 0)),
     }
@@ -700,10 +696,9 @@ pub(super) fn stale(ground: &Ground<'_>, place: u32, written: u64, key: &Key) ->
             })))
 }
 
-/// Adds the build's record as a step leaves it to the step's records: one more step staged,
-/// and none refused.
+/// Adds the build's record as a step leaves it to the step's records: one more step staged.
 pub(in crate::vector) fn put_build(ground: &Ground<'_>, step: &mut Step, mut build: Build) {
-    (build.steps, build.needing) = (ground.build.steps + 1, 0);
+    build.steps = ground.build.steps + 1;
     let own = VectorRecord::Build(ground.column.id, ground.partition.number);
     step.puts.push((own, build.encode()));
 }
@@ -931,14 +926,11 @@ pub(in crate::vector) struct Build {
     /// For each likeness level, the most groups any question asked so far needed (`Ivf::reach`):
     /// what measuring the gap finds and [`put_in_force`] writes. Zero until then.
     pub reach: [u32; LEVELS],
-    /// The bytes the step that was last refused for memory needed; zero when the last step
-    /// was staged.
-    pub needing: u64,
 }
 
 impl Build {
-    /// The record of the build, every number low byte first. Eight numbers of eight bytes:
-    /// `steps`, `needing`, `slots`, `upto`, the `slots` and `upto` of `from`, outside assignments
+    /// The record of the build, every number low byte first. Seven numbers of eight bytes:
+    /// `steps`, `slots`, `upto`, the `slots` and `upto` of `from`, outside assignments
     /// and sum length. Flags (1: stale; 2: has `from`; 4: kept centroids) and one phase byte,
     /// counted from zero in the order of [`Phase`]. Then numbers of four bytes: `number`, the two
     /// of `ungrouped`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
@@ -977,7 +969,7 @@ impl Build {
         let short = short.chain(self.reach).chain([self.starts.len() as u32]);
         let short = short.chain(self.counts.iter().copied()).chain(places);
         let mut record = Vec::new();
-        let first = [self.steps, self.needing, self.slots, self.upto];
+        let first = [self.steps, self.slots, self.upto];
         let rest = [self.outside, self.sum.len() as u64];
         let long = first.into_iter().chain(long).chain(rest);
         record.extend(long.flat_map(u64::to_le_bytes));
@@ -993,7 +985,7 @@ impl Build {
     fn decode(record: &[u8], dimension: usize) -> Option<Build> {
         let (head, lists) = record.split_at_checked(HEAD)?;
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| head[8 * at + byte]));
-        let size = usize::try_from(long(7)).ok()?;
+        let size = usize::try_from(long(6)).ok()?;
         if ![0, dimension].contains(&size) {
             return None;
         }
@@ -1007,9 +999,9 @@ impl Build {
             return None;
         };
         let short =
-            |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| head[66 + 4 * at + byte]));
+            |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| head[58 + 4 * at + byte]));
         let listed = |at: usize| u32::from_le_bytes(lists[at]);
-        let (flags, groups, begun) = (head[64], short(3) as usize, short(26 + LEVELS) as usize);
+        let (flags, groups, begun) = (head[56], short(3) as usize, short(26 + LEVELS) as usize);
         if flags > 7
             || !(1..=usize::from(u16::MAX)).contains(&groups)
             || begun > groups + 1
@@ -1019,7 +1011,7 @@ impl Build {
         {
             return None;
         }
-        let phase = match head[65] {
+        let phase = match head[57] {
             0 => Phase::Train { round: short(7) },
             1 => Phase::Assign { next: short(7) },
             2 => Phase::Pack { group: short(7) },
@@ -1053,15 +1045,15 @@ impl Build {
                 number: short(4),
                 blocks: short(5),
                 groups: short(6),
-                slots: long(4),
-                upto: long(5),
+                slots: long(3),
+                upto: long(4),
             }),
             ungrouped: (short(1), short(2)),
-            slots: long(2),
-            upto: long(3),
+            slots: long(1),
+            upto: long(2),
             stale: flags & 1 != 0,
             reusing: flags & 4 != 0,
-            outside: long(6),
+            outside: long(5),
             sum,
             groups: short(3),
             phase,
@@ -1069,7 +1061,6 @@ impl Build {
             starts: places.by_ref().take(begun).collect(),
             tens: places.collect(),
             reach: std::array::from_fn(|at| short(26 + at)),
-            needing: long(1),
         };
         let (inside, grouped) = build.from.map_or((0, 0), |from| (from.blocks, from.slots));
         let ungrouped_blocks = build.ungrouped.1.checked_sub(build.ungrouped.0)?;

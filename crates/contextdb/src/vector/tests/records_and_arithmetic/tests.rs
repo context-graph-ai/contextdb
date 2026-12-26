@@ -173,6 +173,7 @@ pub(super) fn a_partition() -> Partition {
         }),
         building: Some((11, 0)),
         assigned: 23,
+        needing: 0,
     }
 }
 
@@ -220,7 +221,6 @@ pub(super) fn a_build(phase: Phase) -> Build {
         starts: Vec::new(),
         tens: Vec::new(),
         reach: [0; LEVELS],
-        needing: 0,
     }
 }
 

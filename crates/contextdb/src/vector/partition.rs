@@ -46,6 +46,9 @@ pub(crate) struct Partition {
     pub building: Option<(u32, u64)>,
     /// Live outside slots assigned since the centroids were last found anew.
     pub assigned: u64,
+    /// The bytes the last step of a build here was refused for want of, the step that begins one
+    /// included; zero when none was, or a step has been staged since.
+    pub needing: u64,
 }
 
 /// Where an IVF's records are and how many it has: all a search of every slot, and a
@@ -74,11 +77,12 @@ impl Grouped {
 }
 
 impl Partition {
-    /// The record of the partition, 105 bytes, every number low byte first: `number`, `live`,
-    /// `ungrouped_end`, `ungrouped_start`, `closed`, `ungrouped_slots`, `slots_written`, one byte of flags (1: it has an IVF;
-    /// 2: it is building one), the five numbers of the IVF in force, the number being built, the
-    /// pending counts, room in the last ungrouped block, assigned count and the view being built
-    /// from. An unset field is zero.
+    /// The record of the partition, 113 bytes, every number low byte first: `number`, `live`,
+    /// `ungrouped_end`, `ungrouped_start`, `closed`, `ungrouped_slots`, `slots_written`, one byte
+    /// of flags (1: it has an IVF; 2: it is building one), the five numbers of the IVF in force,
+    /// the number being built, the pending counts, room in the last ungrouped block, assigned
+    /// count, the view being built from and the bytes a refused step needed. An unset field is
+    /// zero.
     pub(super) fn encode(&self) -> Vec<u8> {
         let ivf = self.ivf.unwrap_or(Grouped {
             number: 0,
@@ -109,6 +113,7 @@ impl Partition {
         record.extend(self.ungrouped_room.to_le_bytes());
         record.extend(self.assigned.to_le_bytes());
         record.extend(source.to_le_bytes());
+        record.extend(self.needing.to_le_bytes());
         record
     }
 
@@ -151,6 +156,7 @@ impl Partition {
             }),
             building: (flags & 2 != 0).then(|| (short(69), long(97))),
             assigned: long(89),
+            needing: long(105),
         };
         let pending = u64::from(partition.pending);
         let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
@@ -179,7 +185,7 @@ impl Partition {
 }
 
 /// Bytes of a partition's record.
-const ENTRY: usize = 105;
+const ENTRY: usize = 113;
 
 /// The partition a column has under a key tuple at the committed moment, `None` when it has
 /// none.

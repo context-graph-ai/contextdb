@@ -23,7 +23,7 @@ pub(crate) enum State {
     Pending,
     /// A build is under way.
     Building,
-    /// A build is under way and its last step was refused for memory.
+    /// The last step of a build, the one that begins it included, was refused for memory.
     MemoryLimit,
     /// Its last step was refused because the store's folder was at its declared limit, as the
     /// folder's `space` file says while the partition stays as it was then.
@@ -157,21 +157,17 @@ fn inspected(
         let at = full.partition_point(|f| (f.1, f.2) < key);
         full.get(at).filter(|f| (f.1, f.2) == key)
     };
+    let due = damage || damaged_build || build::due(p, pending, column, vectors);
+    let of = |build: &Build| (build.slots, build.slots.saturating_sub(build.unpacked()));
+    let (total, done) = build.as_ref().map_or((slots, 0), of);
     let (state, total, done, needing) = match build {
         _ if refused.is_some_and(|f| f.3) => (State::DiskFull, slots, 0, 0),
         _ if refused.is_some() => (State::DiskLimit, slots, 0, 0),
-        Some(build) => {
-            let state = if build.needing > 0 {
-                State::MemoryLimit
-            } else {
-                State::Building
-            };
-            let done = build.slots.saturating_sub(build.unpacked());
-            (state, build.slots, done, build.needing)
+        _ if p.needing > 0 && (build.is_some() || due) => {
+            (State::MemoryLimit, total, done, p.needing)
         }
-        None if damage || damaged_build || build::due(p, pending, column, vectors) => {
-            (State::Pending, slots, 0, 0)
-        }
+        Some(_) => (State::Building, total, done, 0),
+        None if due => (State::Pending, slots, 0, 0),
         None => (State::Idle, 0, 0, 0),
     };
     Ok(Inspected {

@@ -139,13 +139,7 @@ impl EngineJob for IndexBuild {
             ) => {
                 let mut staged = open.turn_for_job()?.begin()?;
                 let s = staged.work();
-                vector::stage_memory_refusal(
-                    work,
-                    requested_bytes,
-                    s.changes,
-                    s.catalog,
-                    step.memory,
-                )?;
+                vector::stage_memory_refusal(work, requested_bytes, s.changes, s.catalog)?;
                 staged.commit(Bookkeeping)?;
                 Err(e)
             }

@@ -1238,7 +1238,7 @@ io {
     VectorColumn = "a VECTOR column or its PARTITION_KEY names no column";
     PendingVector = "a pending record of the vector part is of no row with a vector";
     PendingSlot = "a pending record is not a slot";
-    PartitionLength = "a partition record of the vector part is not 105 bytes";
+    PartitionLength = "a partition record of the vector part is not 113 bytes";
     Partition = "a partition record of the vector part disagrees with itself";
     PartitionTuple = "a vector partition tuple differs from its declared arity";
     PartitionMean = "the mean of a partition is not what its entry says";
