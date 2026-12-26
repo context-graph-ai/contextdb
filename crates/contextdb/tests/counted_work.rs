@@ -1209,4 +1209,34 @@ fn a_read_session_keeps_more_forms_again_when_the_writer_takes_its_limit_back() 
         3,
         "the writer took that back, and each form has its line"
     );
+    // A cursor asks first each time: what `execute` finds after it is what the cursor left.
+    let paged = |sql: &str| {
+        let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+        cursor.fetch(None).unwrap().rows().to_vec()
+    };
+    let counted = || {
+        let lines = paged("SHOW STATEMENT_STATISTICS").len();
+        (
+            lines,
+            support::rows(&session, "SHOW STATEMENT_STATISTICS").len(),
+        )
+    };
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 1");
+    assert_eq!(
+        counted(),
+        (1, 1),
+        "the writer said to keep one form: lines by a cursor and by execute"
+    );
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT DEFAULT");
+    support::run(&session, "RESET STATEMENT_STATISTICS");
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT 1");
+    support::run(&session, "SELECT id FROM t");
+    support::run(&db, "SET STATEMENT_STATISTICS_LIMIT DEFAULT");
+    paged("SELECT tag FROM t");
+    paged("SELECT id, tag FROM t");
+    assert_eq!(
+        counted(),
+        (3, 3),
+        "a form read by a cursor has its line too once the writer took the limit back"
+    );
 }
