@@ -162,7 +162,7 @@ pub(super) fn oldest_held_commit(gate: &File, own: bool, now: u64) -> io::Result
     let Ok(gate) = Locked::try_exclusive(gate)? else {
         return Ok(Some(0));
     };
-    let oldest = look_through(&gate, own, now);
+    let oldest = remove_stale_readers(&gate, own, now);
     gate.release()?;
     oldest
 }
@@ -175,7 +175,7 @@ fn parsed(body: &str) -> (u64, Option<u64>) {
 
 /// Also lets go of an idle cursor, on which no read is in flight, past its deadline at `now`.
 /// Looked through again until a walk removes nothing, since one that removes may pass a name.
-pub(super) fn look_through(readers: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
+pub(super) fn remove_stale_readers(readers: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
     let (mut oldest, mut removed) = (None, true);
     while std::mem::take(&mut removed) {
         oldest = None;

@@ -14,7 +14,7 @@ use super::failure::Stored;
 use super::file_lock::Locked;
 use super::locked;
 use super::open_for_writing::WriteOpenOptions;
-use super::readers::look_through;
+use super::readers::remove_stale_readers;
 use crate::system::{self, Clock, Folder, Opening};
 use crate::types::{Error, Result};
 
@@ -198,7 +198,7 @@ pub(super) fn take_lock(
             };
         }
     }
-    look_through(
+    remove_stale_readers(
         held.last().expect("the readers gate"),
         dir.1,
         system::monotonic_millis(clock),
