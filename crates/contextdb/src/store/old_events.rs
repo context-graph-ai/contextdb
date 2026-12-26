@@ -811,7 +811,7 @@ impl ChangeSet {
             return error;
         };
         let folder = self.first().folder();
-        let readers_hold = match super::space::readers_hold(data) {
+        let readers_hold = match super::refused_maintenance::readers_hold(data) {
             Ok(readers_hold) => readers_hold,
             Err(failed) => return super::failure::failed(folder, "readers_hold", failed),
         };

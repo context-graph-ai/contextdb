@@ -46,7 +46,7 @@ mod writer_lock;
 pub(crate) use recovery::{DiskMeasurement, DiskUsage};
 mod jobs_file;
 pub(crate) use jobs_file::{JobRow, ReportedJobs};
-mod space;
+mod refused_maintenance;
 #[cfg(test)]
 mod tests;
 
@@ -126,7 +126,7 @@ pub(crate) use sinks::{
     DeliveryFailure, DoneBy, OwnedPendingId, PendingDelivery, PendingId, PendingState,
     SinkPosition, SinkRecord, read_record,
 };
-pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
+pub(crate) use refused_maintenance::{COMPACTION_ROOM, Space, fnv};
 pub(crate) use spill::{SpillTable, StatementSpill, form};
 
 /// A reader's room to check one commit: the storage library's longest list, 8 bytes and a bit a
