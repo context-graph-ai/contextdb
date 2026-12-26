@@ -994,7 +994,7 @@ impl<A> Database<A> {
     /// [`crate::DiskLimit::Unlimited`] when none is set. Refuses the firing thread during
     /// trigger dispatch.
     pub fn disk_limit(&self) -> Result<crate::types::DiskLimit> {
-        Ok((*locked(self.opened()?.disk())).into())
+        Ok((*locked(self.opened()?.disk_limit())).into())
     }
 
     /// The bytes counted against the memory limit at this moment: what every open sets aside,

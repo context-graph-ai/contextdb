@@ -101,6 +101,6 @@ impl OpenStore {
 
     pub(crate) fn settings(&self) -> Result<(View, Ceiling)> {
         let view = self.last_committed_state()?.view;
-        Ok((view, *locked(&self.disk)))
+        Ok((view, *locked(&self.disk_limit)))
     }
 }

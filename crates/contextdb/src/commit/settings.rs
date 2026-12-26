@@ -61,7 +61,7 @@ impl OpenStore {
             };
             let raise = (at == DiskLimit)
                 .then(|| crate::settings::disk_ceiling(n))
-                .filter(|next| *next > *locked(&self.disk));
+                .filter(|next| *next > *locked(&self.disk_limit));
             Ok((raise.is_some(), (memory_limit, raise)))
         })?;
         let mut staged = guard.begin()?;
@@ -130,7 +130,7 @@ impl OpenStore {
     /// After the commit of a changed disk limit: puts the committed limit in force.
     pub(super) fn disk_limit_after_commit(&self, next: Ceiling) {
         self.store.set_disk_ceiling(next);
-        *locked(&self.disk) = next;
+        *locked(&self.disk_limit) = next;
     }
 }
 

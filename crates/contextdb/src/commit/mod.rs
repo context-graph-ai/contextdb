@@ -285,7 +285,7 @@ pub(crate) struct OpenStore {
     memory_limit_at_open: Option<u64>,
     /// The commit this open stood on after dropping a damaged newest commit.
     pub(crate) past_damage: Option<TxId>,
-    disk: Mutex<Ceiling>,
+    disk_limit: Mutex<Ceiling>,
     /// The commit lock: held from before a commit looks at the newest moment until it has
     /// replaced it.
     pub(crate) commit_lock: lock::Lock,
@@ -424,8 +424,8 @@ impl OpenStore {
         self.storage.as_ref()
     }
 
-    pub(crate) fn disk(&self) -> &Mutex<Ceiling> {
-        &self.disk
+    pub(crate) fn disk_limit(&self) -> &Mutex<Ceiling> {
+        &self.disk_limit
     }
 
     /// The transactions open on this store, `mem::forget`-ed ones included.
@@ -568,7 +568,7 @@ impl OpenStore {
             transactions: Arc::default(),
             memory_limit_at_open: ceiling,
             past_damage,
-            disk: Mutex::new(disk_started_under),
+            disk_limit: Mutex::new(disk_started_under),
             quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
             commit_lock: lock::Lock::default(),
