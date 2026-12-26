@@ -87,8 +87,10 @@ impl<'a> Scope<'a> {
     }
 
     /// As `find`, for binding: where the statement's own names can clash, a name that more than
-    /// one column in reach answers to is refused, as Postgres refuses it.
-    pub(super) fn one(&self, column: &ColumnRef) -> Result<(usize, ColumnType)> {
+    /// one column in reach answers to is refused, as Postgres refuses it. A name qualified with
+    /// one that only `outer`, the relations of the statements around, has is a read of an outer
+    /// row, which no version does, and is refused as that.
+    pub(super) fn one(&self, column: &ColumnRef, outer: &[&String]) -> Result<(usize, ColumnType)> {
         let (table, name) = (column.table.as_deref(), &column.column);
         let reached = self.relations.iter();
         let reached = reached.filter(|(at, _)| table.is_none_or(|table| table == *at));
@@ -98,7 +100,14 @@ impl<'a> Scope<'a> {
                 column: excerpt(name),
             });
         }
-        self.find(column)
+        self.find(column).map_err(|refused| {
+            let read = |at: &str| table == Some(at);
+            let own = self.relations.iter().any(|(at, _)| read(at));
+            match !own && outer.iter().any(|at| read(at)) {
+                true => Error::CorrelatedSubqueryNotSupported,
+                false => refused,
+            }
+        })
     }
 
     /// The refusal of a column that is not in reach, under the qualifier it was written with or
@@ -173,6 +182,7 @@ impl Kept {
 pub(crate) struct Bindings<'a> {
     pub(super) params: &'a HashMap<String, Value>,
     subqueries: &'a [Subquery],
+    pub(super) outer: &'a [&'a String],
 }
 
 impl<'a> Bindings<'a> {
@@ -186,6 +196,7 @@ impl<'a> From<&'a HashMap<String, Value>> for Bindings<'a> {
         Self {
             params,
             subqueries: &[],
+            outer: &[],
         }
     }
 }
@@ -195,6 +206,7 @@ impl<'a> From<&EvalContext<'a>> for Bindings<'a> {
         Self {
             params: ctx.params,
             subqueries: ctx.subqueries,
+            outer: ctx.outer,
         }
     }
 }
@@ -207,6 +219,8 @@ impl<'a> From<&EvalContext<'a>> for Bindings<'a> {
 pub(crate) struct EvalContext<'a> {
     pub(super) params: &'a HashMap<String, Value>,
     subqueries: &'a [Subquery],
+    /// The names FROM gives the relations of the statements around, for a subquery.
+    pub(super) outer: &'a [&'a String],
     pub(super) kept: &'a Kept,
     now: i64,
     pub(super) said: Option<&'a RefCell<Vec<String>>>,
@@ -224,6 +238,7 @@ impl<'a> EvalContext<'a> {
         EvalContext {
             params,
             subqueries: &[],
+            outer: &[],
             kept,
             now,
             said: None,

@@ -436,7 +436,6 @@ fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()>
         read: from.read,
         quota: from.quota,
         ctx,
-        outer: &[],
         named: None,
         bound: None,
     };

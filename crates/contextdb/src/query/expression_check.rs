@@ -99,7 +99,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
         }
     };
     Ok(Bound(match expr {
-        Expr::Column(column) => Some(scope.one(column)?.1),
+        Expr::Column(column) => Some(scope.one(column, bindings.outer)?.1),
         Expr::Raise { .. } => None,
         Expr::Parameter(name) if scope.open.contains(name) => None,
         Expr::Parameter(name) if !params.contains_key(name) => return Err(unbound(name)),

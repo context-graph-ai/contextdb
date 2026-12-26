@@ -100,7 +100,7 @@ pub(super) fn target<'a>(
     let Ok((_, column, near)) = find_asked_vector(select) else {
         return Ok(None);
     };
-    let (at, _) = scope.find(column)?;
+    let (at, _) = scope.one(column, given.ctx.outer)?;
     let Some(vector) = table.vector(&column.column) else {
         let (table, column) = (table.name.clone(), column.column.clone());
         let index = VectorIndexRef { table, column };

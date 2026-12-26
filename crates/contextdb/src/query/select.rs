@@ -98,7 +98,6 @@ pub(crate) fn run(
         read,
         quota,
         ctx,
-        outer: &[],
         named: None,
         bound: None,
     };
@@ -172,8 +171,6 @@ pub(super) struct Given<'a> {
     pub(super) quota: &'a Quota,
     /// What every expression of the statement is worked out with beside its row.
     pub(super) ctx: EvalContext<'a>,
-    /// The names that FROM gives the relations of the statement around, for a subquery.
-    pub(super) outer: &'a [&'a String],
     /// The last WITH name in reach, which leads to the ones before it.
     pub(super) named: Option<&'a subquery::Named<'a>>,
     /// For the SELECT of a WITH name read in place: the WHERE of the statement that reads it,
