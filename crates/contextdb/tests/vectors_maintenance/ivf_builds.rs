@@ -934,3 +934,51 @@ fn a_cancel_while_waiting_vectors_are_written_stops_after_the_commit_under_way()
     assert_eq!((state(&db).0.as_str(), waiting(&db)), ("idle", 0));
     assert_eq!(lists(&db), Some(28), "the square root of all 800");
 }
+
+#[test]
+fn a_disk_refusal_while_waiting_vectors_are_written_is_shown_and_the_build_goes_on_with_room() {
+    // 1,800 vectors of 1,024 numbers are eight blocks, and there is room for a few of them.
+    let folder = support::folder("refused-before-the-build");
+    let db = support::open(&folder);
+    due(&db, 1024, 1800);
+    // A reader keeps every page that is freed, so each block takes new room and nothing else
+    // that works beside the build makes any.
+    let reader = db.read_session(Default::default()).unwrap();
+    let reader = reader.into_one_moment().unwrap();
+    db.set_disk_limit(support::data_file(&folder) + (1 << 20))
+        .unwrap();
+    let refused = || {
+        db.maintenance_jobs().unwrap().iter().any(|job| {
+            matches!(job.job, JobName::Index { .. })
+                && matches!(&job.state, JobState::Waits(on) if on.contains(&WaitsFor::DiskLimit))
+        })
+    };
+    let mut steps = 0;
+    while !refused() {
+        db.step_background_work().unwrap();
+        steps += 1;
+        assert!(steps <= 9, "eight blocks do not fit into 1 MiB");
+    }
+    let left = waiting(&db);
+    assert!(
+        left > 0 && left < 1800,
+        "some blocks fit under the limit, and not all: {left} wait"
+    );
+    let told = support::the_partition(&db);
+    let words = ["maintenance_state", "maintenance_reason", "recovery_action"];
+    assert_eq!(
+        words.map(|name| support::word(&told, name)),
+        ["stalled", "disk_limit", "raise the disk limit or free space"],
+        "SHOW VECTOR_PARTITIONS says why the {left} still wait"
+    );
+    drop(reader);
+    db.set_disk_limit(contextdb::DiskLimit::Unlimited).unwrap();
+    let mut steps = 0;
+    while state(&db).0 != "building" {
+        db.step_background_work().unwrap();
+        steps += 1;
+        assert!(steps <= 9, "with room the build begins after eight blocks at most");
+    }
+    assert_eq!(waiting(&db), 0, "with room the rest went into blocks");
+    db.verify().unwrap();
+}
