@@ -382,7 +382,7 @@ fn open_for_writing(
         }
         None => first,
     }?;
-    opened_past_damage(db.opened_past_damage()?, out);
+    announce_opened_past_damage(db.opened_past_damage()?, out);
     Ok(db)
 }
 /// Every read session the shell opens on a store, which tells as a writer's open does.
@@ -392,11 +392,11 @@ fn open_for_reading(
     out: Output,
 ) -> contextdb::Result<ReadSession> {
     let session = ReadSession::open_with_options(path, options)?;
-    opened_past_damage(session.opened_past_damage()?, out);
+    announce_opened_past_damage(session.opened_past_damage()?, out);
     Ok(session)
 }
 /// The notice of an open that dropped a damaged newest commit for the commit before it.
-fn opened_past_damage(commit: Option<contextdb::TxId>, out: Output) {
+fn announce_opened_past_damage(commit: Option<contextdb::TxId>, out: Output) {
     if let Some(commit) = commit {
         out.notice(&Notice::OpenedPastDamage { commit });
     }
