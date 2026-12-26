@@ -13,6 +13,7 @@
 //! `spill`.
 
 mod changes;
+mod compaction;
 mod counts;
 mod data;
 mod disk;
@@ -97,6 +98,7 @@ pub(crate) use changes::RowGuard;
 /// The transaction's row input for trigger dispatch.
 pub(crate) use changes::TriggerRow;
 use changes::*;
+pub(crate) use compaction::COMPACTION_ROOM;
 use disk::{CommittedTables, Tables};
 pub(crate) use disk::{OWED, Record, SCHEDULE, reading};
 pub(crate) use drop::{BATCH, Dropped, Reclaim};
@@ -122,11 +124,11 @@ pub(crate) use readers::Stamp;
 pub(crate) use record::{
     join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
 };
+pub(crate) use refused_maintenance::{Space, fnv};
 pub(crate) use sinks::{
     DeliveryFailure, DoneBy, OwnedPendingId, PendingDelivery, PendingId, PendingState,
     SinkPosition, SinkRecord, read_record,
 };
-pub(crate) use refused_maintenance::{COMPACTION_ROOM, Space, fnv};
 pub(crate) use spill::{SpillTable, StatementSpill, form};
 
 /// A reader's room to check one commit: the storage library's longest list, 8 bytes and a bit a

@@ -1,1 +1,1 @@
-CompactionStep the type returned by compact_pages_choosing, which store/space.rs calls
+CompactionStep the type returned by compact_pages_choosing, which store/compaction.rs calls
