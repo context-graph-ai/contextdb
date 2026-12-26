@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 
 use crate::memory::{Lease, Quota};
-use crate::query::{self, Gateway, Visible, equal, most_bytes};
+use crate::query::{self, Found, Gateway, Place, Visible, equal, most_bytes};
 use crate::schema::{Quantization, Table};
 use crate::sql::ast::OnConflict;
 use crate::sql::plan::InsertPlan;
@@ -183,7 +183,7 @@ pub(crate) fn fill_index(
     for &at in index.into_iter().flat_map(|index| &index.columns) {
         needed[at] = true;
     }
-    let asked = rules.asked(None, &params, &[], &needed, gateway);
+    let asked = rules.asked(None, &params, &[], &needed);
     let mut cover = quota.peak_lease("index row")?;
     rules.each(&asked, changes, |changes, key, cells| {
         let row = split(cells).0;
@@ -237,6 +237,27 @@ pub(crate) struct Rules<'a> {
     from: u64,
     /// The values of the SELECTs inside the statement, read before it changed a row.
     pub(crate) values: query::Values,
+}
+
+/// Hands `each` the rows `next` gives as they stand, a batch at a time, ending a `part`
+/// between two batches whenever it is full. A propagation reads its followers so.
+fn paged(
+    next: impl Fn(&mut Option<Place>, &ChangeSet) -> Found,
+    changes: &mut ChangeSet,
+    part: Option<Part<'_>>,
+    mut each: impl FnMut(&mut ChangeSet, Key, Vec<Cell>) -> Result<()>,
+) -> Result<()> {
+    let mut after = None;
+    while let Some((batch, _held)) = next(&mut after, changes)? {
+        for (key, cells) in batch {
+            each(changes, key, cells)?;
+        }
+        changes.part_full(part)?;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The key and whether the transaction inserted a row taken out for a UNIQUE check.
@@ -306,7 +327,6 @@ impl<'a> Rules<'a> {
         params: &'b HashMap<String, Value>,
         assigned: &'b [usize],
         needed: &'b [bool],
-        gateway: Gateway<'b>,
     ) -> query::Asked<'b> {
         query::Asked {
             table: self.table,
@@ -314,7 +334,7 @@ impl<'a> Rules<'a> {
             filter,
             assigned,
             needed,
-            gateway,
+            gateway: self.given.gateway,
             ctx: query::EvalContext::new(params, self.given.now, self.given.kept)
                 .over(&self.values),
         }
@@ -355,32 +375,11 @@ impl<'a> Rules<'a> {
             changes.rows_read.set(changes.rows_read.get() + fetched);
             return walked;
         }
-        self.paged(asked, changes, None, each)
-    }
-
-    /// Hands `each` the rows asked for as they stand, a batch at a time, ending a `part`
-    /// between two batches whenever it is full. A propagation reads its followers so.
-    fn paged(
-        &self,
-        asked: &query::Asked,
-        changes: &mut ChangeSet,
-        part: Option<Part<'_>>,
-        mut each: impl FnMut(&mut ChangeSet, Key, Vec<Cell>) -> Result<()>,
-    ) -> Result<()> {
         let quota = self.given.quota;
-        let mut after = None;
-        while let Some((batch, _held)) =
-            query::rows_for_write(asked, Some(&mut after), &*changes, quota)?
-        {
-            for (key, cells) in batch {
-                each(changes, key, cells)?;
-            }
-            changes.part_full(part)?;
-            if after.is_none() {
-                break;
-            }
-        }
-        Ok(())
+        let next = |after: &mut _, read: &ChangeSet| {
+            query::rows_for_write(asked, Some(after), read, quota)
+        };
+        paged(next, changes, None, each)
     }
 
     fn insert(
@@ -573,7 +572,7 @@ impl<'a> Rules<'a> {
         if named.into_iter().any(|at| assigned.contains(at)) {
             needed.fill(true);
         }
-        let asked = self.asked(filter, params, &assigned, &needed, given.gateway);
+        let asked = self.asked(filter, params, &assigned, &needed);
         let scope = crate::query::scope(table);
         // The keys this statement has moved rows to: a row met at one of them has been
         // changed already and is passed by.
@@ -732,7 +731,7 @@ impl<'a> Rules<'a> {
         let (table, given) = (self.table, self.given);
         // A removed row's values are read only to find its index entries and its counts.
         let needed = self.removal_columns();
-        let mut asked = self.asked(filter, given.params, &[], &needed, given.gateway);
+        let mut asked = self.asked(filter, given.params, &[], &needed);
         asked.keys = keys.map(|(keys, _)| keys);
         let parent = keys.is_some_and(|(_, defer)| defer)
             && given.gateway.policy().children(table).next().is_some();
@@ -1013,18 +1012,19 @@ impl<'a> Rules<'a> {
         entry: &Entry,
         row: &[Value],
         own: Option<&Key>,
-        visible: Option<&mut Visible<'_>>,
+        mut visible: Option<&mut Visible<'_>>,
     ) -> Result<bool> {
+        let mut seen = |key: &Key| match visible.as_deref_mut() {
+            Some(visible) => self.sees_key(read, key, visible),
+            None => Ok(true),
+        };
         let at = Bound::Included(&entry.key);
         let mut others = read
             .index(index.id, at, at, false)?
             .filter(|found| !matches!(found, Ok(found) if Some(&found.1) == own));
         if entry.cut.is_none() {
-            let Some(visible) = visible else {
-                return Ok(others.next().transpose()?.is_some());
-            };
             for found in others {
-                if self.sees_key(read, &found?.1, visible)? {
+                if seen(&found?.1)? {
                     return Ok(true);
                 }
             }
@@ -1035,15 +1035,17 @@ impl<'a> Rules<'a> {
         }
         drop(others);
         let (filter, bound) = equal(self.table, &index.columns, &pick(&index.columns, row));
-        let given = self.given;
-        let gateway = match visible {
-            Some(_) => given.gateway.engine_read(),
-            None => given.gateway.as_engine(),
-        };
         let needed = vec![false; row.len()];
-        let asked = self.asked(Some(&filter), &bound, &[], &needed, gateway);
-        let found = query::rows_for_write(&asked, None, read, given.quota)?;
-        Ok(found.is_some_and(|(rows, _)| rows.iter().any(|(key, _)| Some(key) != own)))
+        let raw = self.asked(Some(&filter), &bound, &[], &needed).raw();
+        let Some((rows, _held)) = raw.rows(None, read, self.given.quota)? else {
+            return Ok(false);
+        };
+        for (key, _) in rows.iter().filter(|(key, _)| Some(key) != own) {
+            if seen(key)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The refusal of a row whose values in `columns`, its key or a unique rule's, another row

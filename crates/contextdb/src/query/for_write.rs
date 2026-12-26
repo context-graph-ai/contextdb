@@ -2,7 +2,7 @@
 
 use super::expression::{EvalContext, reads};
 use super::table::{Place, Reach, Source};
-use super::visible::{Gateway, Visible};
+use super::visible::{Gateway, Purpose, Visible};
 use crate::memory::{Lease, Quota};
 use crate::schema::Table;
 use crate::sql::Expr;
@@ -28,8 +28,33 @@ pub(crate) struct Asked<'a> {
 /// The most rows one batch holds.
 const BATCH: usize = 1024;
 
+/// Finds rows for a rule a table declares, whoever asks, and cannot change any; the change is
+/// checked through the caller's gateway.
+pub(crate) struct RawSearch<'a>(Asked<'a>);
+
+impl<'a> Asked<'a> {
+    pub(crate) fn raw(self) -> RawSearch<'a> {
+        RawSearch(self)
+    }
+}
+
+impl RawSearch<'_> {
+    /// The next batch of the rows found, as [`rows_for_write`] gives it.
+    pub(crate) fn rows(
+        &self,
+        place: Option<&mut Option<Place>>,
+        read: &dyn Read,
+        quota: &Quota,
+    ) -> Found {
+        batch(&self.0, Purpose::Rule, place, read, quota)
+    }
+}
+
 /// Rows with their keys, each row one cell for each column of its table.
 pub(crate) type Batch = Vec<(Key, Vec<Cell>)>;
+
+/// The next batch with what holds its memory, or none when no rows remain.
+pub(crate) type Found = Result<Option<(Batch, Lease)>>;
 
 /// The next batch in the source's undisturbed order. An optional place retains its charge
 /// after the batch is dropped; exhaustion clears it. An absent batch means no rows remain.
@@ -46,20 +71,41 @@ pub(crate) fn rows_for_write(
     place: Option<&mut Option<Place>>,
     read: &dyn Read,
     quota: &Quota,
-) -> Result<Option<(Batch, Lease)>> {
+) -> Found {
+    batch(asked, Purpose::Asked, place, read, quota)
+}
+
+fn batch(
+    asked: &Asked,
+    purpose: Purpose,
+    place: Option<&mut Option<Place>>,
+    read: &dyn Read,
+    quota: &Quota,
+) -> Found {
     let mut lease = quota.lease(0, "query_decode")?;
     let mut batch = Vec::new();
     let mut keep = |(key, cells, _), _: &mut Lease| {
         batch.push((key, cells));
         Ok(batch.len() < BATCH)
     };
-    walk_for_write(asked, place, read, &mut lease, &mut keep)?;
+    walk(asked, purpose, place, read, &mut lease, &mut keep)?;
     Ok((!batch.is_empty()).then_some((batch, lease)))
 }
 
 /// Walks one table source without releasing or choosing its path between rows.
 pub(crate) fn walk_for_write(
     asked: &Asked,
+    place: Option<&mut Option<Place>>,
+    read: &dyn Read,
+    lease: &mut Lease,
+    each: &mut impl FnMut((Key, Vec<Cell>, u64), &mut Lease) -> Result<bool>,
+) -> Result<()> {
+    walk(asked, Purpose::Asked, place, read, lease, each)
+}
+
+fn walk(
+    asked: &Asked,
+    purpose: Purpose,
     place: Option<&mut Option<Place>>,
     read: &dyn Read,
     lease: &mut Lease,
@@ -77,8 +123,17 @@ pub(crate) fn walk_for_write(
     }
     // What the reader's filter holds is given back when the batch is found.
     let mut seeing = lease.split(0);
-    let visible = Visible::new(table, asked.gateway, &mut seeing)?;
-    let source = Source::new(filter, &asked.ctx, read, visible).reading(filtered, asked.needed);
+    let source = match purpose {
+        Purpose::Rule => {
+            let cover = seeing.peak_lease();
+            Source::raw(filter, &asked.ctx, read, (table, asked.gateway), cover)
+        }
+        Purpose::Asked => {
+            let visible = Visible::new(table, asked.gateway, &mut seeing)?;
+            Source::new(filter, &asked.ctx, read, visible)
+        }
+    };
+    let source = source.reading(filtered, asked.needed);
     let mut path = source.choose(&[], asked.assigned)?;
     path.one = false;
     if let Some(keys) = asked.keys {

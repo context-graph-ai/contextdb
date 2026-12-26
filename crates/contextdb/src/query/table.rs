@@ -11,7 +11,7 @@ use super::expression::{EvalContext, Scope, eval, of_values, sort_order};
 use super::filter::{self, Case, Columns, Fact, MOST_CASES, Part, Reading};
 use super::held::{Rows as Rest, Sorted};
 use super::row_overhead;
-use super::visible::{Gateway, Visible};
+use super::visible::{Gateway, Purpose, Visible};
 use crate::memory::{Lease, PeakLease};
 use crate::schema::Table;
 use crate::sql::Expr;
@@ -23,7 +23,7 @@ use crate::user_texts::WhyUnused;
 
 /// The keys or entries between two bounds.
 type Range = (Bound<Key>, Bound<Key>);
-pub(super) type Place = (Key, Lease);
+pub(crate) type Place = (Key, Lease);
 
 /// Where the rows of one table are reached.
 #[derive(Clone)]
@@ -328,6 +328,7 @@ pub(super) struct Source<'a> {
     cover: RefCell<PeakLease>,
     defaults: u64,
     gateway: Gateway<'a>,
+    purpose: Purpose,
     /// The reader's filter, which remembers the grants it has looked up; `None` when it reads
     /// no column of a row, and so hides none.
     visible: Option<RefCell<Visible<'a>>>,
@@ -347,10 +348,35 @@ impl<'a> Source<'a> {
         read: &'a dyn Read,
         visible: Visible<'a>,
     ) -> Source<'a> {
-        let (table, gateway) = (visible.table, visible.gateway);
+        Source {
+            purpose: Purpose::Asked,
+            ..Source::granting(filter, ctx, read, visible)
+        }
+    }
+
+    /// The source of the grants a caller holds, read through `visible`.
+    pub(super) fn granting(
+        filter: Option<&'a Expr>,
+        ctx: &'a EvalContext<'a>,
+        read: &'a dyn Read,
+        visible: Visible<'a>,
+    ) -> Source<'a> {
+        let cover = visible.cover.peak_lease();
+        let mut source = Source::raw(filter, ctx, read, (visible.table, visible.gateway), cover);
+        visible.reads(&mut source.seen);
+        source.visible = source.seen.contains(&true).then(|| RefCell::new(visible));
+        source
+    }
+
+    /// The source of a table for a rule it declares: every row, whoever asks.
+    pub(super) fn raw(
+        filter: Option<&'a Expr>,
+        ctx: &'a EvalContext<'a>,
+        read: &'a dyn Read,
+        (table, gateway): (&'a Table, Gateway<'a>),
+        cover: PeakLease,
+    ) -> Source<'a> {
         let width = table.meta.columns.len();
-        let mut seen = vec![false; width];
-        visible.reads(&mut seen);
         Source {
             table,
             scope: crate::query::scope(table),
@@ -358,11 +384,12 @@ impl<'a> Source<'a> {
             reading: OnceCell::new(),
             ctx,
             read,
-            cover: RefCell::new(visible.cover.peak_lease()),
+            cover: RefCell::new(cover),
             defaults: table.missing.iter().map(crate::types::heap_bytes).sum(),
             gateway,
-            visible: seen.contains(&true).then(|| RefCell::new(visible)),
-            seen,
+            purpose: Purpose::Rule,
+            visible: None,
+            seen: vec![false; width],
             filtered: vec![false; width],
             rest: vec![false; width],
         }
@@ -431,7 +458,7 @@ impl<'a> Source<'a> {
         }
         // The statement's record names an index EXPLAIN lists as considered whose first column a
         // kept part reads, else one that gives the order not given.
-        if self.gateway.in_rows_examined() {
+        if self.gateway.is_callers(self.purpose, true) {
             let work = self.gateway.breaker();
             let chosen = tried.first().filter(|tried| walked(tried));
             let mut others = tried.iter().skip(usize::from(chosen.is_some()));
@@ -881,10 +908,22 @@ impl<'a> Source<'a> {
         })
     }
 
+    /// How many rows the path reaches, for a choice between paths.
+    pub(super) fn entries(&self, path: &Path, most: u64) -> Result<u64> {
+        self.reached(path, most, |n| self.gateway.breaker().passed(n, 0))
+    }
+
+    /// How many rows the path reaches, for an answer: each is a row the caller asked for, and
+    /// past his limit of work the count is refused.
+    pub(super) fn counted(&self, path: &Path) -> Result<u64> {
+        let most = self.gateway.breaker().left();
+        self.reached(path, most, |n| self.gateway.examined(n))
+    }
+
     /// How many rows the path reaches, counted by keys or index entries alone and no further
-    /// than `most`; a named key counts when its row is there. With `charged`, what is counted
-    /// is work the statement examined, read no further than one past its work limit.
-    pub(super) fn entries(&self, path: &Path, most: u64, charged: bool) -> Result<u64> {
+    /// than `most`; a named key counts when its row is there. `each` takes what was counted
+    /// every 1,024 and for the rest at the end.
+    fn reached(&self, path: &Path, most: u64, each: impl Fn(u64) -> Result<()>) -> Result<u64> {
         let of = match path.reach {
             Reach::Index(at, _) => Keys::Index(self.table.index_ids[at]),
             _ => Keys::Table(self.table.id),
@@ -899,18 +938,7 @@ impl<'a> Source<'a> {
                 .map(|(from, to)| (from.as_ref(), to.as_ref()))
                 .collect(),
         };
-        // What is counted is charged every 1,024 and for the rest at the end.
-        let (mut counted, work) = (0_u64, self.gateway.breaker());
-        // The limit is held only by what counts towards it: another count is never cut short.
-        let charged = charged && self.gateway.in_rows_examined();
-        let most = match charged {
-            true => most.min(work.left()),
-            false => most,
-        };
-        let charge = |n| match charged {
-            true => self.gateway.count(&work.examined, n),
-            false => work.passed(n, 0),
-        };
+        let mut counted = 0_u64;
         'ranges: for (from, to) in ranges {
             for found in self.read.counted(of, from, to)? {
                 if counted == most {
@@ -919,11 +947,11 @@ impl<'a> Source<'a> {
                 found?;
                 counted += 1;
                 if counted.is_multiple_of(1024) {
-                    charge(1024)?;
+                    each(1024)?;
                 }
             }
         }
-        charge(counted % 1024)?;
+        each(counted % 1024)?;
         Ok(counted)
     }
 
@@ -1182,16 +1210,15 @@ impl<'a> Source<'a> {
             self.take(&mut cells, &mut values, &self.seen, lease)?;
             hidden = visible.borrow_mut().hidden(&values, self.read)?;
         }
-        let work = self.gateway.breaker();
         let mut passes = match check {
             Check::Visible => hidden.is_none(),
             Check::Named => true,
             Check::Hidden => hidden.is_some(),
         };
-        let counts = passes && hidden.is_none() && self.gateway.in_rows_examined();
+        let callers = (self.gateway).is_callers(self.purpose, passes && hidden.is_none());
         if passes {
-            if counts {
-                work.count(&work.examined, 1)?;
+            if callers {
+                self.gateway.examined(1)?;
             }
             self.take(&mut cells, &mut values, &self.filtered, lease)?;
             let parts = self.facts()?.parts.iter().enumerate();
@@ -1218,8 +1245,8 @@ impl<'a> Source<'a> {
             self.take(&mut cells, &mut values, &self.rest, lease)?;
         }
         let bytes = lease.bytes() - before;
-        if !counts {
-            work.passed(1, bytes)?;
+        if !callers {
+            self.gateway.beside(bytes)?;
         }
         if !shown {
             lease.shrink(bytes);

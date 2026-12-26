@@ -907,10 +907,6 @@ impl<A> Database<A> {
                         let staged = &mut staged;
                         let catalog = staged.catalog.clone();
                         let gateway = query::Gateway::new(reader, &catalog, counted);
-                        let gateway = match mode {
-                            Erasure::Purge => gateway.engine_read(),
-                            _ => gateway,
-                        };
                         let work = staged.work();
                         let result = crate::erase::stage(
                             &open, selections, mode, params, work, now, gateway,

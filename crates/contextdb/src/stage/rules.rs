@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use super::Rules;
-use crate::query::{self, equal};
+use crate::query::equal;
 use crate::sql::ast::OnConflict;
 use crate::sql::{Expr, Plan};
 use crate::store::{Cell, Key, Read};
@@ -144,7 +144,6 @@ impl Rules<'_> {
         let source = table.meta.columns[at[0]].name.clone();
         let mut needed = vec![false; table.meta.columns.len()];
         needed[at[1]] = true;
-        let gateway = given.gateway.as_engine();
         let mut reserved = given.quota.lease(0, "query")?;
         let (mut reached, mut leave) = (BTreeSet::new(), vec![to]);
         while let Some(node) = leave.pop() {
@@ -155,11 +154,9 @@ impl Rules<'_> {
                 });
             }
             bound.insert(source.clone(), Value::Uuid(node));
-            let asked = self.asked(Some(&filter), &bound, &[], &needed, gateway);
+            let raw = self.asked(Some(&filter), &bound, &[], &needed).raw();
             let mut after = None;
-            while let Some((edges, _held)) =
-                query::rows_for_write(&asked, Some(&mut after), read, given.quota)?
-            {
+            while let Some((edges, _held)) = raw.rows(Some(&mut after), read, given.quota)? {
                 for (_, cells) in &edges {
                     if let Cell::Here(Value::Uuid(next)) = cells[at[1]]
                         && !reached.contains(&next)

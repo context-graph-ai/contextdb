@@ -87,7 +87,7 @@ pub(crate) fn stage(
                     (rules, seen): &mut Cached| {
         let mut visible = seen.take().unwrap()?;
         let needed = rules.removal_columns();
-        let asked = rules.asked(filter, params, &[], &needed, given.gateway);
+        let asked = rules.asked(filter, params, &[], &needed);
         let mut named = Vec::new();
         let history = if purge {
             named.resize(needed.len(), false);
@@ -208,7 +208,7 @@ fn rowless(
     filter: Option<Option<&Expr>>,
 ) -> Result<u64> {
     let (quota, width) = (given.quota, table.meta.columns.len());
-    let asked = rules.asked(filter.flatten(), given.params, &[], &[], given.gateway);
+    let asked = rules.asked(filter.flatten(), given.params, &[], &[]);
     let mut seeing = quota.lease(0, "visibility")?;
     let mut visible = Visible::new(table, given.gateway, &mut seeing)?;
     let _masks = quota.lease(3 * width as u64, "purge columns")?;
@@ -365,10 +365,6 @@ fn follow_versions(
 
 fn follow(changes: &mut ChangeSet, given: &Given, table: &Table, row: &[Value]) -> Result<()> {
     let quota = given.quota;
-    let whole = Given {
-        gateway: given.gateway.as_engine(),
-        ..*given
-    };
     for (child, at, r) in followers(given.gateway.policy(), table) {
         let column = |name: &String| Ok(row[table.column(name)?].clone());
         let columns = &r.parent_columns;
@@ -376,7 +372,7 @@ fn follow(changes: &mut ChangeSet, given: &Given, table: &Table, row: &[Value]) 
         let named = follower(at, &values)?;
         if values.contains(&Value::Null)
             || changes.noted(b'M', child.id, &named, quota)?
-            || stage::parent(table, columns, &values, &*changes, &whole)?
+            || stage::parent(table, columns, &values, &*changes, given)?
         {
             continue;
         }

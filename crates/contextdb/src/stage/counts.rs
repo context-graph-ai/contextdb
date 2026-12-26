@@ -93,7 +93,7 @@ pub(crate) fn fill_kept_count(
     {
         needed[column] = true;
     }
-    let asked = rules.asked(None, &params, &[], &needed, gateway);
+    let asked = rules.asked(None, &params, &[], &needed);
     rules.each(&asked, changes, |changes, _, cells| {
         let row = split(cells).0;
         made.iter()

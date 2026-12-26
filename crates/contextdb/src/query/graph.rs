@@ -183,6 +183,10 @@ impl<'a> Graph<'a> {
                     table: excerpt(&table.name),
                 });
             }
+            // What the session may not read says nothing of a node.
+            if !listed(gateway.tables(), &table.name) {
+                continue;
+            }
             if needs_principal {
                 held.grow(table.heap)?;
                 let mut open = table.clone();
@@ -528,9 +532,7 @@ impl<'a> Graph<'a> {
         }
         lease.grow(NODE)?;
         match self.hidden(node, lease)? {
-            Some(refusal) if named && disclosed(self.given.gateway.tables(), &refusal) => {
-                Err(refusal)
-            }
+            Some(refusal) if named => Err(refusal),
             hidden => {
                 self.seen.borrow_mut().insert(node, hidden.is_none());
                 Ok(hidden.is_none())
@@ -560,19 +562,12 @@ impl<'a> Graph<'a> {
                     refusal @ (Error::ContextScopeViolation { .. }
                     | Error::ScopeLabelViolation { .. }
                     | Error::AclDenied { .. }),
-                ) => {
-                    if disclosed(self.given.gateway.tables(), &refusal) {
-                        return Ok(Some(refusal));
-                    }
-                    continue;
-                }
+                ) => return Ok(Some(refusal)),
                 read => read?,
             };
             if closed && carried {
                 let table = table.name.clone();
-                if listed(self.given.gateway.tables(), &table) {
-                    return Err(Error::PrincipalRequired { table });
-                }
+                return Err(Error::PrincipalRequired { table });
             }
         }
         Ok(None)
@@ -608,11 +603,7 @@ impl<'a> Graph<'a> {
         }
         // What the reader's filter holds for this read is given back with it.
         let mut seeing = given.quota.lease(0, "query")?;
-        let gateway = match listed(given.gateway.tables(), &table.name) {
-            true => given.gateway,
-            false => given.gateway.engine_read(),
-        };
-        let visible = Visible::new(table, gateway, &mut seeing)?;
+        let visible = Visible::new(table, given.gateway, &mut seeing)?;
         let source = Source::new(filter, &ctx, given.read, visible).reading(filtered, &taken);
         let mut path = source.choose(&[], &[])?;
         path.one = wanted.is_empty();
@@ -654,16 +645,6 @@ fn at_end(
 
 fn listed(allowed: Option<&BTreeSet<String>>, table: &str) -> bool {
     allowed.is_none_or(|names| names.contains(table))
-}
-
-fn disclosed(allowed: Option<&BTreeSet<String>>, error: &Error) -> bool {
-    match error {
-        Error::ContextScopeViolation { table }
-        | Error::ScopeLabelViolation { table }
-        | Error::AclDenied { table, .. }
-        | Error::PrincipalRequired { table } => listed(allowed, table),
-        _ => true,
-    }
 }
 
 impl plan::Source for Graph<'_> {

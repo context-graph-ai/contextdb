@@ -40,11 +40,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
-pub(crate) use for_write::{Asked, named_keys, rows_for_write, walk_for_write};
+pub(crate) use for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
 pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
 pub(crate) use subquery::tables_read;
 pub(crate) use table::equal;
-pub(crate) use table::{index_place, resumed};
+pub(crate) use table::{Place, index_place, resumed};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use visible::check_write_grant_table;
 pub(crate) use visible::{Gateway, Reader, Visible};
@@ -173,7 +173,10 @@ const ROW: u64 = LOOK / 1024;
 
 /// The statement's existing row and distance counters, plus session admission and progress.
 pub(crate) struct Work<'a> {
+    /// The rows read that the caller asked for and is shown.
     pub(crate) examined: Cell<u64>,
+    /// Every other row read for the statement.
+    others: Cell<u64>,
     pub(crate) evaluations: Cell<u64>,
     pages: Option<((u64, u64), crate::store::Pages)>,
     rows: Cell<u64>,
@@ -209,6 +212,7 @@ impl<'a> Work<'a> {
         };
         Self {
             examined: Cell::new(0),
+            others: Cell::new(0),
             evaluations: Cell::new(0),
             pages: None,
             rows: Cell::new(0),
@@ -321,9 +325,10 @@ impl<'a> Work<'a> {
         }
         Ok(())
     }
-    /// Rows given, rows examined and distance evaluations, as the record of statements counts.
+    /// Rows given, every row examined and distance evaluations, for the record of statements.
     pub(crate) fn counts(&self) -> [u64; 3] {
-        [self.rows.get(), self.examined.get(), self.evaluations.get()]
+        let examined = self.examined.get().saturating_add(self.others.get());
+        [self.rows.get(), examined, self.evaluations.get()]
     }
     pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
         let admitted = self.checkpoint(true);

@@ -1,7 +1,6 @@
 //! Who is asking, and the one filter that says which rows of a table that reader may see and
 //! write.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -41,6 +40,11 @@ impl Reader {
         }
     }
 
+    /// True when some rule can keep a row from this reader.
+    pub(super) fn is_narrowed(&self) -> bool {
+        self.contexts.is_some() || self.scope_labels.is_some() || self.principal.is_some()
+    }
+
     /// True for the store's administrator.
     pub(crate) fn is_admin(&self) -> bool {
         self.admin
@@ -55,8 +59,15 @@ pub(crate) struct Gateway<'a> {
     identity: &'a Reader,
     policy: &'a Catalog,
     breaker: &'a Work<'a>,
-    /// Whether the rows of this read count in the statement's `rows_examined`.
-    in_rows_examined: bool,
+}
+
+/// What a table is read for, which says to whose sum its rows go.
+#[derive(Clone, Copy)]
+pub(super) enum Purpose {
+    /// The rows the caller asked for.
+    Asked,
+    /// A rule a table declares, or the grants that say what a narrowed caller sees.
+    Rule,
 }
 
 impl<'a> Gateway<'a> {
@@ -65,38 +76,12 @@ impl<'a> Gateway<'a> {
             identity,
             policy,
             breaker,
-            in_rows_examined: true,
         }
     }
 
     /// What the engine reads for itself, with no reader who asks.
     pub(crate) fn engine(policy: &'a Catalog, breaker: &'a Work<'a>) -> Self {
-        Gateway::new(&ADMIN, policy, breaker).engine_read()
-    }
-
-    /// The engine's own read inside somebody's statement: its rows are not in `rows_examined`.
-    pub(crate) fn engine_read(self) -> Self {
-        Gateway {
-            in_rows_examined: false,
-            ..self
-        }
-    }
-
-    /// The same read with every row shown.
-    pub(super) fn as_admin(self) -> Self {
-        Gateway {
-            identity: &ADMIN,
-            ..self
-        }
-    }
-
-    /// The engine's read of rows the reader may not see. For a narrowed reader it is not in
-    /// `rows_examined`, which would say that they are there.
-    pub(crate) fn as_engine(self) -> Self {
-        match self.identity.is_admin() {
-            true => self,
-            false => self.engine_read().as_admin(),
-        }
+        Gateway::new(&ADMIN, policy, breaker)
     }
 
     pub(crate) fn identity(self) -> &'a Reader {
@@ -116,16 +101,29 @@ impl<'a> Gateway<'a> {
         self.breaker.limits.tables.as_ref()
     }
 
-    pub(super) fn in_rows_examined(self) -> bool {
-        self.in_rows_examined
+    /// Whether a row read for `purpose` is the caller's, by whether he is shown it. One whom no
+    /// rule narrows may know of every row a rule reads.
+    pub(super) fn is_callers(self, purpose: Purpose, shown: bool) -> bool {
+        match purpose {
+            Purpose::Asked => shown,
+            Purpose::Rule => !self.identity.is_narrowed(),
+        }
     }
 
-    /// Adds rows read or distances worked out to the statement's counter of them.
-    pub(super) fn count(self, counter: &Cell<u64>, amount: u64) -> Result<()> {
-        match self.in_rows_examined {
-            true => self.breaker.count(counter, amount),
-            false => self.breaker.passed(amount, 0),
-        }
+    /// Counts rows the caller asked for and is shown, before what they hold is looked at.
+    pub(super) fn examined(self, rows: u64) -> Result<()> {
+        self.breaker.count(&self.breaker.examined, rows)
+    }
+
+    /// Counts distances worked out for the caller.
+    pub(super) fn compared(self, distances: u64) -> Result<()> {
+        self.breaker.count(&self.breaker.evaluations, distances)
+    }
+
+    /// Counts a row that is not the caller's, of `bytes`.
+    pub(super) fn beside(self, bytes: u64) -> Result<()> {
+        self.breaker.others.set(self.breaker.others.get() + 1);
+        self.breaker.passed(1, bytes)
     }
 }
 
@@ -304,11 +302,10 @@ fn grant_table<'a>(
     catalog: &'a Catalog,
     reader: &'a Reader,
 ) -> Result<Option<GrantTable<'a>>> {
-    let declares = reader.contexts.is_some() || reader.scope_labels.is_some();
     let Some((column, from, access)) = &table.rules.acl else {
         return Ok(None);
     };
-    if !declares && reader.principal.is_none() {
+    if !reader.is_narrowed() {
         return Ok(None);
     }
     let Some(Subject::Id(issued)) = reader.principal.as_deref().map(Principal::actor) else {
@@ -425,12 +422,12 @@ impl Grants<'_> {
         let seen = Visible {
             cover: self.lease.peak_lease(),
             table: self.table,
-            gateway: gateway.engine_read(),
+            gateway,
             acl: None,
         };
         let kept = super::Kept::new(self.lease.peak_lease());
         let ctx = EvalContext::new(&self.params, 0, &kept);
-        let source = Source::new(Some(&self.filter), &ctx, read, seen)
+        let source = Source::granting(Some(&self.filter), &ctx, read, seen)
             .reading(self.filtered.clone(), &self.filtered);
         let mut path = source.choose(&[], &[])?;
         // A grant row the reader may not see is no grant, however the lookup names it.

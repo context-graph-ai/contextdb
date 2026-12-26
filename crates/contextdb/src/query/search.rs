@@ -113,7 +113,6 @@ impl Source for Search<'_> {
         let (ctx, at) = (&given.ctx, self.at);
         let (bound, rest) = bound(select, ctx);
         let filter = rest.as_ref();
-        let evaluations = &given.gateway.breaker().evaluations;
         // A NULL vector is near no row: no row has a distance from it.
         let Some(near) = &self.near else {
             return Ok(());
@@ -155,7 +154,7 @@ impl Source for Search<'_> {
         let path = &path;
         // A row of the answer passed both filters when it was asked about: now only what is read.
         let mut shown = reserve()?;
-        let shown = Visible::new(table, given.gateway.as_admin(), &mut shown)?;
+        let shown = Visible::new(table, given.gateway, &mut shown)?;
         let shown = table::Source::new(None, ctx, given.read, shown);
         let shown = shown.reading(vec![false; columns.len()], &self.wanted);
         let mut answer = |key: &Key, by: &Value, lease: &mut Lease| {
@@ -174,7 +173,7 @@ impl Source for Search<'_> {
         let owned = asked.screen_owned(scope.context_leads());
         let mode = select.use_vector.unwrap_or_else(|| vector.mode());
         check_reader_sees_partitions(mode, owned, table.vector_ref(vector))?;
-        let count = |amount| given.gateway.count(evaluations, amount);
+        let count = |amount| given.gateway.compared(amount);
         let (Some(keys), on_rows) = scope.keys(filter)? else {
             return Ok(());
         };
@@ -210,7 +209,7 @@ impl Source for Search<'_> {
         // own path: refused when it is hidden and passes. A handle that hides nothing skips it.
         if names && !asked.screen_owned(false) {
             let mut seeing = reserve()?;
-            let visible = Visible::new(table, given.gateway.engine_read(), &mut seeing)?;
+            let visible = Visible::new(table, given.gateway, &mut seeing)?;
             let whole = table::Source::new(select.filter.as_ref(), ctx, given.read, visible);
             let whole = whole.named(self.qualifier);
             let whole = whole.reading(self.filtered.clone(), &self.filtered);
@@ -269,11 +268,8 @@ impl Source for Search<'_> {
                     if read.get() == next.get() {
                         let mut reached = 0_u64;
                         for path in walked.iter().filter_map(|decided| decided.path.as_ref()) {
-                            reached = reached.saturating_add(asked.entries(
-                                path,
-                                next.get().saturating_add(1),
-                                false,
-                            )?);
+                            let most = next.get().saturating_add(1);
+                            reached = reached.saturating_add(asked.entries(path, most)?);
                         }
                         if reached <= next.get() {
                             doubled.set(true);
@@ -427,7 +423,7 @@ pub(super) fn decide(
             });
         let (served, path) = asked.partition(&tuple.fold(rest.clone(), and), key)?;
         let m = match &path {
-            Some(path) => asked.entries(path, crossing.saturating_add(1), false)?,
+            Some(path) => asked.entries(path, crossing.saturating_add(1))?,
             None => 0,
         };
         let walk = fixed.saturating_add(per(3 * u128::from(k), p.live, m.max(1)));

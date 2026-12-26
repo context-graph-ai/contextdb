@@ -400,7 +400,7 @@ pub(super) fn one<'a>(
             {
                 counted = Some(match ctx.said {
                     Some(_) => 0,
-                    None => rows.entries(&path, u64::MAX, true)?,
+                    None => rows.counted(&path)?,
                 });
             }
             let in_order = path.in_order;

@@ -745,7 +745,7 @@ pub(crate) fn explain(
     quota: &Quota,
     (now, parsing): (i64, u64),
 ) -> Result<crate::Owned<String>> {
-    let given = (gateway.engine_read(), read, quota);
+    let given = (gateway, read, quota);
     let (said, mut held) = check_and_explain(plan, params, given, (now, Some(parsing)))?;
     if said.is_empty() {
         return Err(Error::ExplainNotSupported);

@@ -354,11 +354,10 @@ fn holds(
         filter: Some(&filter),
         assigned: &[],
         needed: &vec![false; table.meta.columns.len()],
-        gateway: given.gateway.engine_read(),
+        gateway: given.gateway,
         ctx: query::EvalContext::new(&bound, given.now, given.kept),
     };
-    let found = query::rows_for_write(&asked, None, read, given.quota)?;
-    Ok(found.is_some())
+    Ok(asked.raw().rows(None, read, given.quota)?.is_some())
 }
 
 /// The referencing columns, as `reference` of `table` lists them.
