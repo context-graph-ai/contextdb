@@ -72,6 +72,6 @@ pub(super) fn alter_table(pair: Pair<'_>) -> Result<AlterTable> {
     Ok(AlterTable {
         table,
         action,
-        ids: Default::default(),
+        ids: crate::system::RowIds::new(),
     })
 }

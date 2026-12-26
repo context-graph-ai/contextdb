@@ -100,16 +100,25 @@ pub(crate) fn new_row_id(now: i64) -> Uuid {
 }
 
 /// What the ids are made from that the rows already there get in a column added with
-/// `DEFAULT uuidv7()`: random keys, so that one row has the same id however often it is asked
-/// for and no other machine makes it.
-#[derive(Debug, Clone, Default)]
-pub struct RowIds(std::hash::RandomState);
+/// `DEFAULT uuidv7()`: random bytes of the operating system, so that one row has the same id
+/// however often it is asked for and no other machine or forked process makes it.
+#[derive(Debug, Clone)]
+pub struct RowIds(Uuid);
 
 impl RowIds {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a fork shares the seeds of the standard library's hashers, not these"
+    )]
+    pub(crate) fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
     /// The UUID of version 7 of the row stored under `row`, in a column added at `now`.
     pub(crate) fn of(&self, now: i64, row: &[u8]) -> Uuid {
-        use std::hash::BuildHasher;
-        let half = |half: u8| self.0.hash_one((half, row)).to_ne_bytes();
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hashes = BuildHasherDefault::<DefaultHasher>::new();
+        let half = |half: u8| hashes.hash_one((self.0, half, row)).to_ne_bytes();
         let random = [half(0), half(1)].concat();
         let random = random.first_chunk().expect("two halves of eight bytes");
         uuid::Builder::from_unix_timestamp_millis(now.max(0) as u64, random).into_uuid()
