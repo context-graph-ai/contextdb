@@ -181,7 +181,7 @@ fn infallible_membership(part: &Expr, scope: &Scope, ctx: &EvalContext) -> bool 
         return false;
     };
     let (Ok((_, kind)), Some(SubqueryResult::Values(List::Memory(values)))) =
-        (scope.one(column), ctx.peek_subquery(query))
+        (scope.find(column), ctx.peek_subquery(query))
     else {
         return false;
     };

@@ -794,6 +794,39 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             db.execute(&text, &params! { "id" => n, "t" => t }).unwrap();
         }
     }
+    // JSON objects of 20 MiB together, and three to look for: the fifth with its members in another
+    // order, the fifth but for one member inside, and the sixth.
+    support::run(&db, "CREATE TABLE o (id INTEGER PRIMARY KEY, d JSON)");
+    support::run(&db, "CREATE TABLE p (id INTEGER PRIMARY KEY, d JSON)");
+    let json = |text: &str| Value::Json(serde_json::from_str(text).expect("JSON"));
+    let object = |n: i64, k: i64| {
+        let pad = pad(n);
+        json(&format!(
+            r#"{{"at": {{"n": {k}, "m": [null]}}, "pad": "{pad}"}}"#
+        ))
+    };
+    let turned = format!(r#"{{"pad": "{}", "at": {{"m": [null], "n": 5}}}}"#, pad(5));
+    let objects = (1..=41_i64).map(|n| ("o", n, object(n, n)));
+    let looked_for = [
+        ("p", 1, json(&turned)),
+        ("p", 2, object(5, 6)),
+        ("p", 3, object(6, 6)),
+    ];
+    for (table, id, d) in objects.chain(looked_for) {
+        let sql = format!("INSERT INTO {table} (id, d) VALUES ($id, $d)");
+        db.execute(&sql, &params! { "id" => id, "d" => d }).unwrap();
+    }
+    // Twenty vectors of 16 KiB and a NULL: with each row of `r` they are 20 MiB.
+    support::run(
+        &db,
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, v VECTOR(4096))",
+    );
+    for n in 1..=20_i64 {
+        let row = params! { "id" => n, "v" => support::vector(n, 4096) };
+        db.execute("INSERT INTO w (id, v) VALUES ($id, $v)", &row)
+            .unwrap();
+    }
+    support::run(&db, "INSERT INTO w (id) VALUES (21)");
     // Two rows whose keys differ only after a NaN, which come once the groups are on disk.
     support::run(
         &db,
@@ -811,6 +844,8 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
     let on = "ON COALESCE(l.n, l.t) = COALESCE(r.n, r.u) AND r.pad <> ''";
     // What each reader gives: two numbers, or a refusal that says this.
     let both = |n| [Ok(n), Ok(n)];
+    let listed = "SELECT COALESCE(w.v, $wide) FROM w JOIN r ON r.id > 0 WHERE w.id <> 7";
+    let vectors = "SELECT COUNT(*), MAX(id) FROM w WHERE (id = 6 OR id = 7 OR id = 21)";
     let cases = [
         (
             format!("SELECT COUNT(*), MAX(r.id) FROM l JOIN r {on}"),
@@ -874,8 +909,26 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
                 .to_owned(),
             both([41, 1]),
         ),
+        // Equal JSON objects are found, whatever the order of their members, and no others.
+        (
+            "SELECT COUNT(*), MAX(id) FROM p WHERE d IN (SELECT d FROM o)".to_owned(),
+            both([2, 3]),
+        ),
+        // Beside a vector with NaN in the list the others are found, and row 7, which is not in
+        // it, is not.
+        (
+            format!("{vectors} AND v NOT IN ({listed})"),
+            both([1, 7]),
+        ),
+        // The vector with NaN of row 21 equals none, not even itself.
+        (
+            format!("{vectors} AND COALESCE(v, $wide) IN ({listed})"),
+            both([1, 6]),
+        ),
     ];
-    let nan = params! { "nan" => Value::Vector(vec![f32::NAN]) };
+    let mut wide = vec![1.0; 4096];
+    wide[4095] = f32::NAN;
+    let nan = params! { "nan" => Value::Vector(vec![f32::NAN]), "wide" => Value::Vector(wide) };
     for (sql, expected) in cases {
         for (reader, expected) in readers.iter().zip(expected) {
             let answer = reader.execute(&sql, &nan);
@@ -918,6 +971,10 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             "{table}: DESC is the order of ASC from its end, whatever types the key has"
         );
     }
+    // Whether a vector with NaN is NOT IN a list that has one is answered on disk as in memory.
+    let not_in = format!("SELECT id FROM w WHERE id = 21 AND COALESCE(v, $wide) NOT IN ({listed})");
+    let [in_memory, on_disk] = [0, 1].map(|at| ids(&readers[at], &not_in));
+    assert_eq!(on_disk, in_memory, "{not_in}");
     // A key that a subquery gives says nothing of its type before it runs. It is one value for
     // every row, so the key after it orders them as it does alone.
     let alone = ids(&readers[0], "SELECT id FROM r ORDER BY pad");

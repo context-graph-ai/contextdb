@@ -6,7 +6,7 @@ use super::expression::{Scope, reads};
 use super::join::Parts;
 use super::select::{Cut, Distinct, Each, Given, Source, limits};
 use super::sort::Sort;
-use super::subquery::{Pass, Then, Whole, around};
+use super::subquery::{Pass, Then, Whole};
 use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::sql::plan::{ProjectColumn, SelectPlan};
@@ -94,8 +94,7 @@ pub(super) fn after<R>(
         let Expr::Column(_) = key.expr else {
             return Err(Error::UnionOrderByExpression);
         };
-        reads(&key.expr, &scope, &given.ctx, read)
-            .map_err(|refused| around(given.outer, select, refused))?;
+        reads(&key.expr, &scope, &given.ctx, read)?;
     }
     let (limit, offset) = limits(select, given.params)?;
     let mut input: Box<dyn Source + '_> = Box::new(Parts(sources, &columns));

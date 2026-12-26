@@ -234,22 +234,8 @@ fn frame<R>(
     if !select.union.is_empty() {
         return union::after(select, depth, given, pass, then);
     }
-    own(select, depth, bound, given, pass, keys, then)
-        .map_err(|refused| around(given.outer, select, refused))
-}
-
-/// As [`frame`], for a SELECT that is no UNION, once its WITH names are in reach.
-fn own<R>(
-    select: &SelectPlan,
-    depth: usize,
-    bound: Option<&Expr>,
-    given: &Given<'_>,
-    pass: &mut Pass<'_>,
-    keys: Option<&mut union::Agreement>,
-    then: &mut Then<'_, R>,
-) -> Result<R> {
-    let start = pass.lease.bytes();
-    let outer: Vec<_> = relations(select).collect();
+    let around = given.ctx.outer.iter().copied();
+    let outer: Vec<_> = relations(select).chain(around).collect();
     let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
     let taken = pass.lease.bytes() - start;
     let given = Given {
@@ -305,7 +291,7 @@ fn raises_instead(query: &Select) -> bool {
         }
 }
 
-/// Works out each SELECT of `found`, written inside a statement whose relations FROM names
+/// Works out each SELECT of `found`, written inside statements whose relations FROM names
 /// `outer`, `depth` statements deep: its values, under the place its text begins.
 pub(super) fn values(
     found: &[(&Select, Purpose)],
@@ -353,7 +339,8 @@ pub(super) fn values(
             }
             Ok(found)
         };
-        let mut given = Given { outer, ..*given };
+        let mut given = Given { ..*given };
+        given.ctx.outer = outer;
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
         let result = {
@@ -409,7 +396,6 @@ impl Writing<'_> {
             read,
             quota: self.quota,
             ctx,
-            outer: &[],
             named: None,
             bound: None,
         };
@@ -699,20 +685,6 @@ fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
         FromItem::Table { name, alias } => Some(alias.as_ref().unwrap_or(name)),
         FromItem::Graph(_) => None,
     })
-}
-
-/// The refusal of a SELECT `inner` inside a statement whose relations are `outer`: a column it
-/// could not find under a name that only the statement around it gives a relation is a read of
-/// the outer row, which no version does, and is refused by that name.
-pub(super) fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
-    match &refused {
-        Error::ColumnNotFound { table, .. }
-            if outer.contains(&table) && !relations(inner).any(|name| name == table) =>
-        {
-            Error::CorrelatedSubqueryNotSupported
-        }
-        _ => refused,
-    }
 }
 
 /// The columns a SELECT gives a statement that reads it, for the select list `list` over

@@ -194,7 +194,11 @@ impl<'a> Shell<'a> {
                     if self.run_statement(&text).is_break() {
                         return ControlFlow::Break(());
                     }
-                    self.began = end;
+                    // The lines before the one it ends on are finished with.
+                    let line = self.typed[..end].rfind('\n').map_or(0, |at| at + 1);
+                    let done = self.typed.drain(..line).filter(|c| *c == '\n');
+                    self.typed_line_number += done.count() as u64;
+                    self.began = end - line;
                 }
                 Scan::Open => break,
                 Scan::Blank => {

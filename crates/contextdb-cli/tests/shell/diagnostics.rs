@@ -285,7 +285,10 @@ fn a_wrong_schedule_shows_its_own_syntax() {
 fn a_syntax_error_in_a_script_names_its_line_and_column_once() {
     let (dir, store) = folder_with_store("script-place");
     run_write(&dir, &store, "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n").ok();
+    // A statement is open at the end of each line, and one ends on each.
+    let open = format!("SELECT\n{}* FROM );\n", "1; SELECT\n".repeat(300));
     for script in [
+        open.as_str(),
         "SELECT * FROM );\n",
         "SELECT 1;\n\n-- the notes\nSELECT 'é'; SELECT * FROM );\n",
         "SELECT 1; SELECT id\n  FROM\n    );\n",
