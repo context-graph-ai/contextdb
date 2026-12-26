@@ -1,5 +1,5 @@
 //! Statement collection and dispatch; the library owns reads, cursors and transactions.
-use crate::input::{Scan, comment_end, scan};
+use crate::input::{Scan, scan};
 use crate::interrupt;
 use crate::output::{Json, Output, json};
 use contextdb::{Cursor, Database, Error, QueryResult, ReadSession, Result, Transaction};
@@ -208,24 +208,19 @@ impl<'a> Shell<'a> {
     }
     fn command(&mut self, line: &str) -> ControlFlow<()> {
         let mut words = line.split_whitespace();
-        let answer = match (words.next(), words.next(), words.next()) {
+        let command = words.next();
+        let rest = line[command.map_or(0, str::len)..].trim();
+        let answer = match (command, words.next(), words.next()) {
             (Some(".tables" | "\\dt"), None, _) => self.measured(
                 "tables",
                 self.store.reader.table_names().map(|v| Output::tables(&v)),
             ),
-            (Some(".schema" | "\\d"), Some(t), None) => {
-                let reader = &self.store.reader;
-                let meta = reader.table_meta(t);
-                let doc = reader
-                    .declaration(t)
-                    .and_then(|v| meta.map(|m| Output::schema(t, &v, &m)));
-                self.measured("schema", doc)
-            }
+            (Some(".schema" | "\\d"), ..) => match contextdb::read_identifier(rest) {
+                Some(table) => self.schema(&table),
+                None => self.unknown(line),
+            },
             (Some(".explain"), Some(_), _) => {
-                let lines = self
-                    .store
-                    .reader
-                    .explain(line[8..].trim().trim_end_matches(';'));
+                let lines = self.store.reader.explain(rest.trim_end_matches(';'));
                 self.measured("explain", lines.map(|v| Output::explain(&v)))
             }
             (Some(".help" | "\\?"), None, _) => Ok(self.output.help(HELP)),
@@ -243,26 +238,35 @@ impl<'a> Shell<'a> {
                 self.trace = state == "on";
                 Ok(self.output.trace_state(state))
             }
-            _ => {
-                self.refused = true;
-                let first = line.split_whitespace().next().unwrap_or_default();
-                let usage = HELP
-                    .iter()
-                    .find(|h| h.split_whitespace().any(|w| w == first));
-                self.output.unknown_command(line, usage.copied());
-                Ok(Ok(()))
-            }
+            _ => self.unknown(line),
         };
         self.answered(answer, line)
     }
-    /// PostgreSQL's DECLARE, FETCH and CLOSE; `None` for any other statement.
-    fn cursor(&mut self, sql: &str) -> Option<Result<io::Result<()>>> {
+    fn schema(&mut self, table: &str) -> Result<io::Result<()>> {
+        let reader = &self.store.reader;
+        let (ddl, meta) = (reader.declaration(table)?, reader.table_meta(table)?);
+        self.measured("schema", Ok(Output::schema(table, &ddl, &meta)))
+    }
+    /// A line that is no command: its usage, when its first word is one.
+    fn unknown(&mut self, line: &str) -> Result<io::Result<()>> {
+        self.refused = true;
+        let first = line.split_whitespace().next().unwrap_or_default();
+        let usage = HELP
+            .iter()
+            .find(|h| h.split_whitespace().any(|w| w == first));
+        self.output.unknown_command(line, usage.copied());
+        Ok(Ok(()))
+    }
+    /// The statements the shell answers itself, as PostgreSQL has them: BEGIN, COMMIT, ROLLBACK,
+    /// DECLARE, FETCH and CLOSE; `None` for any other.
+    fn shell_statement(&mut self, sql: &str) -> Option<Result<io::Result<()>>> {
         let mut words = Words(sql);
         let first = words.next()?.ok()?;
-        if first == "declare" {
-            return Some(self.declare(words));
-        } else if first != "fetch" && first != "close" {
-            return None;
+        match first.as_str() {
+            "begin" | "commit" | "rollback" => return Some(self.transaction(&first, words)),
+            "declare" => return Some(self.declare(words)),
+            "fetch" | "close" => {}
+            _ => return None,
         }
         let words = match words.collect::<Result<Vec<String>>>() {
             Ok(words) => words,
@@ -369,17 +373,8 @@ impl<'a> Shell<'a> {
                     .notice("writer", &format!("{what}; reading commit {n}"));
             }
             self.writer = Some(current);
-            if let Some(answer) = self.cursor(sql) {
+            if let Some(answer) = self.shell_statement(sql) {
                 answer
-            } else if sql.eq_ignore_ascii_case("BEGIN") {
-                self.begin()
-            } else if sql.eq_ignore_ascii_case("COMMIT") {
-                self.end(Transaction::commit)
-            } else if sql.eq_ignore_ascii_case("ROLLBACK") {
-                self.end(|t| {
-                    t.rollback();
-                    Ok(())
-                })
             } else {
                 let result = self.execute(sql)?;
                 if self.trace {
@@ -452,6 +447,23 @@ impl<'a> Shell<'a> {
             _ => interrupt::reading(reader, || reader.execute(sql, &params)),
         }
     }
+    /// BEGIN, COMMIT or ROLLBACK, with nothing behind it or with TRANSACTION or WORK.
+    fn transaction(&mut self, verb: &str, mut words: Words) -> Result<io::Result<()>> {
+        let word = words.next().transpose()?;
+        let more = words.next().transpose()?;
+        if more.is_some() || !matches!(word.as_deref(), None | Some("transaction" | "work")) {
+            let usage = format!("{} [TRANSACTION | WORK]", verb.to_ascii_uppercase());
+            return self.refuse("usage", &usage);
+        }
+        match verb {
+            "begin" => self.begin(),
+            "commit" => self.end(Transaction::commit),
+            _ => self.end(|t| {
+                t.rollback();
+                Ok(())
+            }),
+        }
+    }
     fn begin(&mut self) -> Result<io::Result<()>> {
         let db = self.store.writer.as_ref().ok_or(Error::ReadOnlySession)?;
         match self.state {
@@ -483,7 +495,7 @@ impl<'a> Shell<'a> {
 /// The words at the front of a statement, read as PostgreSQL reads them: `--` and nested
 /// `/* */` comments are skipped, a bare word is folded to ASCII lower case, and a quoted
 /// identifier keeps its text, `""` read as one quote, inside its quotes so it is never a keyword.
-/// An empty quoted identifier, an unclosed quote and an unclosed comment are syntax errors.
+/// An empty quoted identifier, an unclosed quote and an unclosed or too deep comment are errors.
 /// The rest of the statement is left in place and unread.
 struct Words<'a>(&'a str);
 impl Iterator for Words<'_> {
@@ -494,10 +506,13 @@ impl Iterator for Words<'_> {
             if let Some(line) = s.strip_prefix("--") {
                 self.0 = line.find('\n').map_or("", |at| &line[at..]);
             } else if s.starts_with("/*") {
-                let Some(end) = comment_end(s) else {
-                    return Some(Err(Error::ParseError("unterminated /* comment".into())));
+                self.0 = match contextdb::block_comment(s) {
+                    (_, Some(too_deep)) => return Some(Err(too_deep)),
+                    (Some(end), _) => &s[end..],
+                    (None, _) => {
+                        return Some(Err(Error::ParseError("unterminated /* comment".into())));
+                    }
                 };
-                self.0 = &s[end..];
             } else {
                 break s;
             }

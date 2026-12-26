@@ -715,3 +715,27 @@ fn a_plug_in_never_hears_a_declaration_the_handle_may_not_run() {
     drop(scoped);
     close(db);
 }
+
+#[test]
+fn a_reserved_index_name_in_a_file_is_refused_even_when_the_index_matches() {
+    let path = folder("definition-reserved-index");
+    let db = open(&path);
+    run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    let index = "CREATE INDEX __pk_id ON t (id)";
+    let typed = refusal(&db, index);
+    assert_eq!(
+        typed.to_string(),
+        "reserved index name: t.__pk_id uses reserved prefix `__pk_`"
+    );
+    close(db);
+
+    let file = format!("CREATE TABLE earlier (id INT);\n{index};");
+    let error = defined(&path, &[("keys.sql", &file)])
+        .err()
+        .expect("reserved index");
+    assert!(
+        matches!(&error, Error::SchemaInvalid { reason } if reason == &format!("keys.sql, line 2: {typed}")),
+        "{error}"
+    );
+    assert_eq!(open(&path).table_names().unwrap().as_slice(), ["t"]);
+}

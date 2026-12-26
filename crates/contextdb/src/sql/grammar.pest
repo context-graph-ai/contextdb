@@ -1,7 +1,8 @@
 WHITESPACE = _{ SPACE | line_comment | block_comment }
 SPACE = _{ " " | "\t" | "\r" | "\n" }
 line_comment = _{ "--" ~ (!"\n" ~ ANY)* }
-block_comment = _{ "/*" ~ (!"*/" ~ ANY)* ~ "*/" }
+// A comment inside a comment counts, as `sql::block_comment` reads it.
+block_comment = _{ "/*" ~ (block_comment | !("*/" | "/*") ~ ANY)* ~ "*/" }
 
 statement = { SOI ~ stmt ~ ";"? ~ EOI }
 // Several statements with `;` between them, as a definition or a function's text holds them.
@@ -61,7 +62,11 @@ subquery = @{ ^"SELECT" ~ !ident_char }
 // of the text unread.
 vector_options = { "(" }
 
-setting_known = _{ ^"MEMORY_LIMIT" | ^"DISK_LIMIT" | ^"MAINTENANCE_POLL_INTERVAL" | ^"UNINDEXED_VECTOR_LIMIT" | ^"STATEMENT_STATISTICS_LIMIT" | ^"EVENT_RETENTION_SIZE" | ^"EVENT_RETENTION_AGE" | ^"CASCADE_DEPTH_LIMIT" | ^"EVENT_INLINE_LIMIT" }
+// Each setting of `settings::SETTINGS`.
+setting_known = _{
+    ^"STORAGE_COMPACTION" ~ SPACE+ ~ (^"START_RATIO" | ^"STOP_RATIO" | ^"MIN_INTERVAL")
+    | ^"MEMORY_LIMIT" | ^"DISK_LIMIT" | ^"MAINTENANCE_POLL_INTERVAL" | ^"UNINDEXED_VECTOR_LIMIT" | ^"STATEMENT_STATISTICS_LIMIT" | ^"EVENT_RETENTION_SIZE" | ^"EVENT_RETENTION_AGE" | ^"CASCADE_DEPTH_LIMIT" | ^"EVENT_INLINE_LIMIT"
+}
 reset_stmt = { ^"RESET" ~ ^"STATEMENT_STATISTICS" ~ &(";" | EOI) }
 regenerate_store_id_stmt = { ^"REGENERATE" ~ ^"STORE_ID" ~ &(";" | EOI) }
 set_setting = { ^"SET" ~ setting_name ~ "="? ~ setting_value }
@@ -242,7 +247,8 @@ propagate_edge = {
 edge_direction = { ^"INCOMING" | ^"OUTGOING" | ^"BOTH" }
 exclude_vector = { ^"PROPAGATE" ~ ^"ON" ~ ^"STATE" ~ as_written ~ ^"EXCLUDE" ~ ^"VECTOR" }
 retain = { ^"RETAIN" ~ integer ~ retain_unit ~ sync_safe? }
-retain_unit = { ^"SECONDS" | ^"MINUTES" | ^"HOURS" | ^"DAYS" }
+// The plural stands first, for the first word that fits is taken.
+retain_unit = { ^"SECONDS" | ^"SECOND" | ^"MINUTES" | ^"MINUTE" | ^"HOURS" | ^"HOUR" | ^"DAYS" | ^"DAY" }
 // RETAIN names no direction. One written here is read so that the refusal can name the clause
 // to write instead.
 sync_safe = { ^"SYNC" ~ ^"SAFE" ~ nested_direction? }
@@ -464,11 +470,12 @@ create_schedule_stmt = {
     ^"CREATE" ~ ^"SCHEDULE" ~ identifier ~ ^"EVERY" ~ (schedule_seconds | string)
     ~ (^"EXECUTE" ~ ^"CALLBACK" ~ identifier ~ missed_tick_clause? ~ suspend_after_failures?)?
 }
-schedule_seconds = { integer ~ ^"SECONDS" }
+schedule_seconds = { integer ~ seconds }
+seconds = _{ ^"SECONDS" | ^"SECOND" }
 missed_tick_clause = { ^"MISSED_TICK_POLICY" ~ string ~ catch_up_range? }
 catch_up_range = { ^"ALL" | catch_up_last ~ catch_up_within? | catch_up_within }
 catch_up_last = { ^"LAST" ~ integer }
-catch_up_within = { ^"WITHIN" ~ integer ~ ^"SECONDS" }
+catch_up_within = { ^"WITHIN" ~ integer ~ seconds }
 drop_schedule_stmt = { ^"DROP" ~ ^"SCHEDULE" ~ if_exists? ~ identifier }
 create_function_stmt = { ^"CREATE" ~ or_replace? ~ ^"FUNCTION" ~ identifier ~ function_arguments? ~ ^"AS" ~ string }
 or_replace = { ^"OR" ~ ^"REPLACE" }

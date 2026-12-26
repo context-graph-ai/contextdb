@@ -658,3 +658,42 @@ fn catch_up_keeps_its_interval_while_the_clock_is_behind() {
         ],
     );
 }
+
+#[test]
+fn a_one_second_schedule_is_due_at_the_same_time_with_either_spelling() {
+    let now = Arc::new(AtomicU64::new(100));
+    let options = clock_options(Arc::new(At(now.clone())));
+    let db = open_with(&folder("every-second"), options).unwrap();
+    run(&db, "CREATE SCHEDULE first EVERY 1 SECOND");
+    run(&db, "CREATE SCHEDULE second_timer EVERY 1 SECONDS");
+    db.finish_background_work().unwrap();
+    let ticks = || rows(&db, "SHOW EVENTS WHERE type = 'schedule.due'").len();
+    assert_eq!(ticks(), 0);
+    now.store(101, SeqCst);
+    db.finish_background_work().unwrap();
+    assert_eq!(ticks(), 2);
+}
+
+#[test]
+fn within_one_second_keeps_the_same_ticks_as_the_plural() {
+    for unit in ["SECOND", "SECONDS"] {
+        let now = Arc::new(AtomicU64::new(100));
+        let mut options = clock_options(Arc::new(At(now.clone())));
+        options.schedule("advance", |tx| {
+            tx.execute("UPDATE ticks SET calls = calls + 1", &params! {})?;
+            Ok(())
+        });
+        let db = open_with(&folder(&format!("within-{unit}")), options).unwrap();
+        run(&db, "CREATE TABLE ticks (calls INT)");
+        run(&db, "INSERT INTO ticks VALUES (0)");
+        let sql = format!(
+            "CREATE SCHEDULE timer EVERY 1 SECONDS EXECUTE CALLBACK advance \
+                           MISSED_TICK_POLICY 'catch-up' WITHIN 1 {unit}"
+        );
+        run(&db, &sql);
+        // The tick at 101 is too old. Both 102 and 103 are in the one-second window.
+        now.store(103, SeqCst);
+        db.finish_background_work().unwrap();
+        assert_eq!(int(&db, "SELECT calls FROM ticks"), 2, "{unit}");
+    }
+}

@@ -28,14 +28,15 @@ struct SqlParser;
 
 type Pair<'a> = pest::iterators::Pair<'a, Rule>;
 
-/// The deepest an expression may nest, in the text and in the tree built from it. It bounds the
-/// parser's own recursion and the recursion of everything that later walks an expression.
+/// The deepest an expression may nest, in the text and in the tree built from it, and the deepest
+/// comments may stand in one another. It bounds the parser's own recursion and the recursion of
+/// everything that later walks an expression.
 pub(crate) const MAX_EXPR_NESTING: usize = 64;
 
 /// Whether a read session answers this statement, read from its words and charging nothing:
 /// `SELECT`, `WITH`, `EXPLAIN`, and a `SHOW` of what is not a setting.
 pub fn read_session_answers(text: &str) -> bool {
-    let mut words = Tokens { text, at: 0 };
+    let mut words = Tokens::new(text);
     match words.next().map(str::to_ascii_uppercase).as_deref() {
         Some("SELECT" | "WITH" | "EXPLAIN") => true,
         Some("SHOW") => {
@@ -45,6 +46,15 @@ pub fn read_session_answers(text: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// A name as SQL reads it: lower case without quotes, as written between double quotes, and its
+/// first 63 bytes. `None` when `typed` is anything but one whole name. For the shell, whose
+/// commands take a name outside a statement.
+#[doc(hidden)]
+pub fn read_identifier(typed: &str) -> Option<String> {
+    let read = SqlParser::parse(Rule::identifier, typed).ok()?.next()?;
+    (read.as_str() == typed).then(|| ident(&read))
 }
 
 pub(super) fn parse(text: &str) -> Result<(Statement, String)> {
@@ -309,7 +319,7 @@ fn unexpected((line, column): (usize, usize), word: &str) -> Error {
 /// `None` when nothing but comments and space is left to tell.
 fn creates_sink(text: &str) -> Option<bool> {
     // The grammar accepts adjacent keywords. Redact even EXPLAINCreateSinkx.
-    let mut tokens = Tokens { text, at: 0 };
+    let mut tokens = Tokens::new(text);
     let mut rest = "";
     let mut word = |keyword: &str| {
         if rest.is_empty() {
@@ -341,6 +351,18 @@ pub(crate) fn depth_error(depth: usize) -> Error {
 struct Tokens<'a> {
     text: &'a str,
     at: usize,
+    /// The refusal of a comment read past that holds others too deep.
+    too_deep: Option<Error>,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(text: &'a str) -> Self {
+        Tokens {
+            text,
+            at: 0,
+            too_deep: None,
+        }
+    }
 }
 
 impl<'a> Iterator for Tokens<'a> {
@@ -355,7 +377,9 @@ impl<'a> Iterator for Tokens<'a> {
             } else if rest.starts_with("--") {
                 rest.find('\n').unwrap_or(rest.len())
             } else if rest.starts_with("/*") {
-                rest.find("*/").map_or(rest.len(), |end| end + 2)
+                let (end, too_deep) = super::block_comment(rest);
+                self.too_deep = self.too_deep.take().or(too_deep);
+                end.unwrap_or(rest.len())
             } else {
                 break;
             };
@@ -396,10 +420,10 @@ const TOKEN: u64 = (2 * 2 * 2 * QUEUED + size_of::<Expr>()) as u64;
 /// The parse bound: every allocation the parser makes is for a token or a node made from tokens,
 /// so it is the tokens the first scan counts times the most one token makes, the text's bytes
 /// for the slices kept, and 4 bytes a number of a vector, which is one token. The scan itself
-/// never allocates.
+/// allocates only the words that refuse a comment.
 pub(super) fn charge(text: &str) -> u64 {
     let mut bytes = text.len() as u64;
-    let mut tokens = Tokens { text, at: 0 };
+    let mut tokens = Tokens::new(text);
     while let Some(token) = tokens.next() {
         bytes = bytes.saturating_add(TOKEN);
         if token == "[" {
@@ -407,7 +431,7 @@ pub(super) fn charge(text: &str) -> u64 {
             let mut numbers = 1u64;
             let mut vector = Tokens {
                 at: tokens.at,
-                ..tokens
+                ..Tokens::new(text)
             };
             while let Some(part) = vector.next() {
                 if part == "]" {
@@ -429,8 +453,8 @@ pub(super) fn charge(text: &str) -> u64 {
     bytes
 }
 
-/// Refuses text whose expressions nest deeper than the limit, before the grammar recurses into
-/// it. A parenthesis, a NOT and a unary minus each count one level.
+/// Refuses text whose expressions or comments nest deeper than the limit, before the grammar
+/// recurses into it. A parenthesis, a NOT and a unary minus each count one level.
 fn check_source_nesting(text: &str) -> Result<()> {
     // The depth outside each open parenthesis, innermost last.
     let mut frames = vec![0usize];
@@ -438,7 +462,8 @@ fn check_source_nesting(text: &str) -> Result<()> {
     let mut prefixes = 0;
     // Whether a minus read now would be unary.
     let mut operand_next = true;
-    for token in (Tokens { text, at: 0 }) {
+    let mut tokens = Tokens::new(text);
+    for token in &mut tokens {
         match token {
             "(" => {
                 frames.push(frames[frames.len() - 1] + prefixes + 1);
@@ -470,7 +495,7 @@ fn check_source_nesting(text: &str) -> Result<()> {
             return Err(depth_error(depth));
         }
     }
-    Ok(())
+    tokens.too_deep.map_or(Ok(()), Err)
 }
 
 /// Reads a rank formula by the grammar's formula rules, into the tree any expression is.

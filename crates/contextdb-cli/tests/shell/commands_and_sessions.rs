@@ -804,3 +804,292 @@ fn input_ending_without_a_semicolon_runs_and_an_unclosed_comment_fails_loudly() 
         run.stdout
     );
 }
+
+#[test]
+fn a_transaction_begins_and_ends_however_it_is_written() {
+    let (dir, store) = folder_with_store("transaction-spelling");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    for (id, suffix) in [(1, "tRaNsAcTiOn"), (2, "WoRk"), (3, "")] {
+        let sql = format!(
+            "/* start */ bEgIn/* here */{suffix} -- at the end
+            ;
+            INSERT INTO notes VALUES ({id}, 'kept');
+            cOmMiT /* here */ {suffix} /* end */;
+            BeGiN {suffix};
+            DELETE FROM notes;
+            -- forget this delete
+            rOlLbAcK/* here */{suffix};\n"
+        );
+        let run = run_write(&dir, &store, sql).ok();
+        assert!(!run.stderr.contains("warning:"), "{}", run.stderr);
+        let saved = run_json(&dir, &store, "SELECT COUNT(*) AS n FROM notes;\n").ok();
+        assert_eq!(
+            documents(&saved.stdout)[0]["result"]["rows"],
+            json!([{"n":id}])
+        );
+    }
+}
+
+#[test]
+fn a_wrong_transaction_command_leaves_the_transaction_as_it_was() {
+    let (dir, store) = folder_with_store("transaction-usage");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    for command in ["BEGIN", "COMMIT", "ROLLBACK"] {
+        let sql = match command {
+            "BEGIN" => {
+                "BEGIN tidy;
+                        INSERT INTO notes VALUES (1, 'outside');"
+            }
+            "COMMIT" => {
+                "BEGIN;
+                         INSERT INTO notes VALUES (2, 'undone');
+                         COMMIT WORK tidy;
+                         ROLLBACK;"
+            }
+            _ => {
+                "BEGIN;
+                  INSERT INTO notes VALUES (3, 'kept');
+                  ROLLBACK tidy;
+                  COMMIT;"
+            }
+        };
+        let run = shell(
+            &dir,
+            &[arg(&store), "--write", "--json"],
+            format!("{sql}\n"),
+        );
+        let errors = run.refusals();
+        assert_eq!(errors.len(), 1, "{}", run.stderr);
+        let error = &errors[0]["error"];
+        assert_eq!(error["detail"]["kind"], "usage", "{error}");
+        let usage = format!("{command} [TRANSACTION | WORK]");
+        assert!(error.to_string().contains(&usage), "{error}");
+    }
+    let saved = run_json(&dir, &store, "SELECT id FROM notes ORDER BY id;\n").ok();
+    assert_eq!(
+        documents(&saved.stdout)[0]["result"]["rows"],
+        json!([{"id":1},{"id":3}])
+    );
+}
+
+#[test]
+fn the_shell_and_sql_end_a_nested_comment_at_the_same_place() {
+    let (dir, store) = folder_with_store("nested-comment");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    let input = "SELECT /* outer /* inner */ ; SELECT 2; /* again */ */ 1 AS n;\n";
+    let run = run_json(&dir, &store, input).ok();
+    let answers = documents(&run.stdout);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["result"]["rows"], json!([{"n":1}]));
+    let open = run_json(&dir, &store, "/* /* */ SELECT 1;\n");
+    assert_eq!(open.code, Some(1), "{}", open.stderr);
+    assert!(open.stdout.is_empty());
+    let errors = open.refusals();
+    assert_eq!(errors.len(), 1, "{}", open.stderr);
+    assert_eq!(errors[0]["error"]["detail"]["kind"], "parse_error");
+}
+
+#[test]
+fn a_table_argument_must_be_one_name_before_it_is_cut_to_63_bytes() {
+    let (dir, store) = folder_with_store("one-name-before-cut");
+    let table = "t".repeat(63);
+    let sql = format!(
+        "CREATE TABLE {table} (id INTEGER PRIMARY KEY);\n\
+         INSERT INTO {table} VALUES (1), (2);\n"
+    );
+    run_write(&dir, &store, sql).ok();
+    let key = r#"{"column":"id","value":{"Int64":1}}"#;
+    for typed in [
+        format!("{table} WHERE id = 1"),
+        format!("{table},other"),
+        format!("1{table}"),
+        format!("/*hidden*/{table}"),
+        format!("\"{table}"),
+        format!("{table}$"),
+        format!("{table}/*note*/"),
+        format!("{table}\""),
+        format!("\"{table}\"extra"),
+    ] {
+        let refused = |run: Run| {
+            assert_eq!(run.code, Some(1), "{typed}: {}{}", run.stdout, run.stderr);
+            assert!(run.stdout.is_empty(), "{typed}: {}", run.stdout);
+            let errors = run.refusals();
+            assert_eq!(errors.len(), 1, "{typed}: {}", run.stderr);
+            assert_eq!(
+                errors[0]["error"]["class"], "usage",
+                "{typed}: {}",
+                run.stderr
+            );
+        };
+        let path = arg(&store);
+        refused(shell(
+            &dir,
+            &["--json", "purge", path, "--table", &typed, "--force"],
+            "",
+        ));
+        refused(shell(
+            &dir,
+            &[
+                "--json",
+                "inspect",
+                "key",
+                path,
+                "--table",
+                &typed,
+                "--key-json",
+                key,
+            ],
+            "",
+        ));
+        for command in [".schema", "\\d"] {
+            refused(run_json(&dir, &store, format!("{command} {typed}\n")));
+        }
+    }
+    let read = format!("SELECT id FROM {table} ORDER BY id;\n");
+    let saved = run_json(&dir, &store, read).ok();
+    assert_eq!(
+        documents(&saved.stdout)[0]["result"]["rows"],
+        json!([{"id":1},{"id":2}])
+    );
+}
+
+fn too_deep_comment() -> String {
+    format!("{} text {}", "/*".repeat(65), "*/".repeat(65))
+}
+
+fn refused_by_comment_depth(run: &Run, count: usize) {
+    let errors = run.refusals();
+    assert_eq!(errors.len(), count, "{}{}", run.stdout, run.stderr);
+    for document in errors {
+        let error = &document["error"];
+        assert_eq!(error["detail"]["kind"], "parse_error", "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("nesting of 65 is deeper than the limit of 64"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_comment_past_the_depth_limit_cannot_begin_or_end_a_transaction() {
+    let (dir, store) = folder_with_store("deep-commit");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    let nested = too_deep_comment();
+    let sql = format!(
+        "BEGIN {nested};
+        INSERT INTO notes VALUES (1, 'outside');
+        BEGIN;
+        INSERT INTO notes VALUES (2, 'undone');
+        COMMIT {nested};
+        ROLLBACK;
+        BEGIN;
+        INSERT INTO notes VALUES (3, 'kept');
+        ROLLBACK {nested};
+        COMMIT;\n"
+    );
+    let run = shell(&dir, &[arg(&store), "--write", "--json"], sql);
+    refused_by_comment_depth(&run, 3);
+    let saved = run_json(&dir, &store, "SELECT id FROM notes ORDER BY id;\n").ok();
+    assert_eq!(
+        documents(&saved.stdout)[0]["result"]["rows"],
+        json!([{"id":1},{"id":3}])
+    );
+}
+
+#[test]
+fn a_comment_past_the_depth_limit_leaves_a_cursor_in_place() {
+    let dir = folder("deep-cursor");
+    let store = notes_store(&dir, "store", 2);
+    let nested = too_deep_comment();
+    let sql = format!(
+        "DECLARE {nested} other CURSOR FOR SELECT id FROM notes;
+        DECLARE c CURSOR FOR SELECT id FROM notes ORDER BY id;
+        FETCH {nested} c;
+        CLOSE {nested} c;
+        FETCH c;\n"
+    );
+    let run = run_json(&dir, &store, sql);
+    refused_by_comment_depth(&run, 3);
+    let answers = documents(&run.stdout);
+    assert_eq!(answers.len(), 2, "{}", run.stdout);
+    assert_eq!(answers[1]["cursor"]["rows"], json!([{"id":1}]));
+}
+
+#[test]
+fn a_comment_alone_past_the_depth_limit_stops_a_script_at_first_refusal() {
+    let (dir, store) = folder_with_store("deep-comment-alone");
+    run_write(&dir, &store, CREATE_NOTES).ok();
+    let input = format!("{}\nSELECT 1 AS n;\n", too_deep_comment());
+    let stopped = shell(
+        &dir,
+        &[arg(&store), "--json", "--stop-at-first-refusal"],
+        &input,
+    );
+    refused_by_comment_depth(&stopped, 1);
+    assert_eq!(stopped.code, Some(1));
+    assert!(stopped.stdout.is_empty(), "{}", stopped.stdout);
+
+    let continued = run_json(&dir, &store, input);
+    refused_by_comment_depth(&continued, 1);
+    assert_eq!(continued.code, Some(1));
+    let answers = documents(&continued.stdout);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["result"]["rows"], json!([{"n":1}]));
+}
+
+#[test]
+fn a_key_column_must_be_one_name_before_it_is_cut_to_63_bytes() {
+    let (dir, store) = folder_with_store("one-key-name-before-cut");
+    let column = "c".repeat(63);
+    let sql =
+        format!("CREATE TABLE t ({column} INTEGER PRIMARY KEY);\nINSERT INTO t VALUES (1);\n");
+    run_write(&dir, &store, sql).ok();
+    let key = json!({"column":format!("{column},other"), "value":{"Int64":1}}).to_string();
+    let run = shell(
+        &dir,
+        &[
+            "--json",
+            "inspect",
+            "key",
+            arg(&store),
+            "--table",
+            "t",
+            "--key-json",
+            &key,
+        ],
+        "",
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stdout.is_empty(), "{}", run.stdout);
+    let errors = run.refusals();
+    assert_eq!(errors.len(), 1, "{}", run.stderr);
+    assert_eq!(
+        errors[0]["error"]["detail"]["kind"], "parse_error",
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn schema_uses_sql_case_even_when_both_tables_exist() {
+    let (dir, store) = folder_with_store("schema-both");
+    let sql =
+        "CREATE TABLE orders (lower_id INTEGER);\nCREATE TABLE \"Orders\" (mixed_id INTEGER);\n";
+    run_write(&dir, &store, sql).ok();
+    for command in [".schema", "\\d"] {
+        let input = format!("{command} Orders\n{command} \"Orders\"\n");
+        let run = run_json(&dir, &store, input).ok();
+        let answers = documents(&run.stdout);
+        assert_eq!(answers.len(), 2);
+        for (answer, table, column) in [
+            (&answers[0], "orders", "lower_id"),
+            (&answers[1], "Orders", "mixed_id"),
+        ] {
+            assert_eq!(answer["schema"]["table"], table);
+            assert_eq!(answer["schema"]["columns"][0]["name"], column);
+        }
+    }
+}

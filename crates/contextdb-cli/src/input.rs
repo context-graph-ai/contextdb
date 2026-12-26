@@ -3,7 +3,8 @@
 /// What the text gathered so far holds.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Scan {
-    /// A whole statement: the text up to this byte offset, which is just past its `;`.
+    /// A whole statement: the text up to this byte offset, which is just past its `;`. A comment
+    /// that holds others too deep is one too when it stands alone, so that SQL refuses it.
     Ends(usize),
     /// The start of a statement that the next line continues.
     Open,
@@ -19,6 +20,7 @@ pub enum Scan {
 pub fn scan(text: &str) -> Scan {
     let mut chars = text.char_indices().peekable();
     let mut blank = true;
+    let mut refused = false;
     while let Some((at, c)) = chars.next() {
         let next = chars.peek().map(|(_, next)| *next);
         match c {
@@ -27,9 +29,10 @@ pub fn scan(text: &str) -> Scan {
                 chars.by_ref().find(|(_, c)| *c == '\n');
             }
             '/' if next == Some('*') => {
-                let Some(end) = comment_end(&text[at..]) else {
+                let (Some(end), too_deep) = contextdb::block_comment(&text[at..]) else {
                     return Scan::Open;
                 };
+                refused |= too_deep.is_some();
                 while chars.next_if(|(i, _)| *i < at + end).is_some() {}
             }
             '\'' | '"' => {
@@ -41,21 +44,9 @@ pub fn scan(text: &str) -> Scan {
             _ => blank &= c.is_whitespace(),
         }
     }
-    if blank { Scan::Blank } else { Scan::Open }
-}
-
-/// The length of the block comment `text` starts with, nested comments included, as PostgreSQL
-/// reads it; `None` when it is not closed.
-pub fn comment_end(text: &str) -> Option<usize> {
-    let (mut at, mut depth) = (0, 0);
-    loop {
-        match text.as_bytes().get(at..at + 2)? {
-            b"/*" => (at, depth) = (at + 2, depth + 1),
-            b"*/" => (at, depth) = (at + 2, depth - 1),
-            _ => at += 1,
-        }
-        if depth == 0 {
-            return Some(at);
-        }
+    match blank {
+        true if refused => Scan::Ends(text.len()),
+        true => Scan::Blank,
+        false => Scan::Open,
     }
 }

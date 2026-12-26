@@ -181,7 +181,9 @@ impl From<MemoryLimit> for Declared {
         }
     }
 }
+/// The setting that SET or SHOW names, in any letter case and with any spaces between two words.
 pub(crate) fn named(verb: &str, name: &str) -> Result<Setting> {
+    let name = &name.split_whitespace().collect::<Vec<_>>().join(" ");
     Setting::ALL
         .into_iter()
         .find(|at| SETTINGS[*at as usize].0[4..].eq_ignore_ascii_case(name))

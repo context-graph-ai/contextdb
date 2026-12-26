@@ -274,8 +274,8 @@ fn partitions(
     }
 }
 
-/// The table a CREATE INDEX names, with the new index as its last.
-pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<Table> {
+/// Refuses a CREATE INDEX whose name begins as the names of the engine's own indexes do.
+pub(super) fn check_index_name(create: &CreateIndexPlan) -> Result<()> {
     let reserved = RESERVED_PREFIXES
         .into_iter()
         .find(|prefix| create.name.starts_with(*prefix));
@@ -286,6 +286,12 @@ pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<
             prefix: prefix.to_owned(),
         });
     }
+    Ok(())
+}
+
+/// The table a CREATE INDEX names, with the new index as its last.
+pub(super) fn with_index(create: &CreateIndexPlan, catalog: &Catalog) -> Result<Table> {
+    check_index_name(create)?;
     let mut table = catalog
         .table(&create.table)
         .ok_or_else(|| Error::TableNotFound(create.table.clone()))?

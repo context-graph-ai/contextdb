@@ -283,6 +283,8 @@ DROP EVENT TYPE [IF EXISTS] name;
 DROP SCHEDULE [IF EXISTS] name;
 ```
 
+- The unit behind `RETAIN`, `EVERY n` and `WITHIN n` is taken without its S too: `RETAIN 1 DAY`,
+  `EVERY 1 SECOND`.
 - A default is a literal or `NOW()`. A table, column or index name written without quotes is
   folded to lower case, as in Postgres; a state or an edge type is a value and is kept as written.
 - A condition or a value is built from column names (`table.column` or `alias.column` when
@@ -362,7 +364,8 @@ DROP SCHEDULE [IF EXISTS] name;
 - A JSON field read with `->` can be compared with a quoted JSON literal, as in
   `doc -> 'kind' = '"note"'`; `->>` compares its text instead.
   <!-- enforced by: every_script_gives_its_expected_output -->
-- `--` and `/* */` comments are read past.
+- `--` and `/* */` comments are read past. A `/* */` comment may hold others, as in Postgres, up
+  to 64 deep in one another.
 - The library has one way to run a transaction, `Database::transaction`; its `execute` refuses
   `BEGIN`, `COMMIT` and `ROLLBACK` by name, which are words of the `contextdb` program.
 
@@ -2338,11 +2341,18 @@ contextdb ./notes --write    read and write it, creating it if it is missing
 callback schedules wait for that program, and a write that needs an unregistered Rust trigger is refused with
 `CallbackMissing` naming the trigger.
 
-A statement ends at `;`. `BEGIN;`, `COMMIT;` and `ROLLBACK;` run a transaction, which needs
-`--write`; a `BEGIN` inside a transaction, and a `COMMIT` or `ROLLBACK` outside one, change nothing,
-answer `ok` and print a `warning:` line on the error stream; `.tables` lists
-the tables, `.schema <table>` prints a table's declaration, `.explain <sql>` prints how a
-statement would be answered without running it, and `.help` lists the commands.
+A statement ends at `;`. `BEGIN;`, `COMMIT;` and `ROLLBACK;`, each also with `TRANSACTION` or
+`WORK` behind it, run a transaction, which needs `--write`; a `BEGIN` inside a transaction, and a
+`COMMIT` or `ROLLBACK` outside one, change nothing, answer `ok` and print a `warning:` line on the
+error stream; `.tables` lists the tables, `.schema <table>` prints a table's declaration,
+`.explain <sql>` prints how a statement would be answered without running it, and `.help` lists the
+commands.
+A table's name behind `.schema`, `\d`, `purge --table` and `inspect key --table` is read as SQL
+reads it: lower case without quotes, as written between double quotes, as in `.schema "My Table"`.
+A terminal takes one pair of quotes away, so there it is `--table '"My Table"'`. Text that is not
+one whole name, as `orders WHERE id = 1`, is refused. When `--table
+Orders` can mean two tables, `"Orders"` and `orders`, nothing is done and the refusal shows how
+each is written.
 `DECLARE <name> [NO SCROLL] CURSOR FOR <query>;`, `FETCH [<n> | NEXT] [FROM | IN] <name>;` and
 `CLOSE <name>;` or `CLOSE ALL;` page a read as PostgreSQL's do. `FETCH` gives one row unless
 given a count, and a finished cursor gives empty pages until it is closed or a new `DECLARE`

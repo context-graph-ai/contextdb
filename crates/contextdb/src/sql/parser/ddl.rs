@@ -196,10 +196,11 @@ pub(super) fn table_option(part: Pair<'_>, options: &mut TableOptions) -> Result
             once(options.retain.is_some(), "RETAIN")?;
             let mut parts = part.into_inner();
             let count = number(&parts.next().expect("a count"), "RETAIN")?;
-            let unit = match keyword(&parts.next().expect("a unit")).as_str() {
-                "SECONDS" => RetainUnit::Seconds,
-                "MINUTES" => RetainUnit::Minutes,
-                "HOURS" => RetainUnit::Hours,
+            let unit = keyword(&parts.next().expect("a unit"));
+            let unit = match unit.trim_end_matches('S') {
+                "SECOND" => RetainUnit::Seconds,
+                "MINUTE" => RetainUnit::Minutes,
+                "HOUR" => RetainUnit::Hours,
                 _ => RetainUnit::Days,
             };
             let sync_safe = parts.next();

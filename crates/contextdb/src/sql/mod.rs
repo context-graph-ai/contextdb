@@ -13,8 +13,8 @@ mod planner;
 
 pub(crate) use crate::types::{not_carried, not_supported};
 pub(crate) use ast::{Expr, Statement, Statement as Plan};
-pub use parser::read_session_answers;
 pub(crate) use parser::{MAX_EXPR_NESTING, depth_error};
+pub use parser::{read_identifier, read_session_answers};
 pub(crate) use plan::Effect;
 pub(crate) use planner::{AGGREGATES, any_inside, inside, inside_mut, try_inside_mut};
 
@@ -145,6 +145,28 @@ fn refusal_words(error: &Error) -> String {
         Error::SchemaInvalid { reason } => reason.clone(),
         other => other.to_string(),
     }
+}
+
+/// The block comment that `text` begins with, as PostgreSQL reads it: its length with the comments
+/// inside it, `None` when it is not closed, and the refusal of one that holds others too deep.
+#[doc(hidden)]
+pub fn block_comment(text: &str) -> (Option<usize>, Option<Error>) {
+    let (mut at, mut depth, mut deepest) = (0, 0, 0);
+    let mut end = None;
+    while let Some(two) = text.as_bytes().get(at..at + 2) {
+        match two {
+            b"/*" => (at, depth) = (at + 2, depth + 1),
+            b"*/" => (at, depth) = (at + 2, depth - 1),
+            _ => at += 1,
+        }
+        if depth == 0 {
+            end = Some(at);
+            break;
+        }
+        deepest = deepest.max(depth);
+    }
+    let too_deep = (deepest > MAX_EXPR_NESTING).then(|| depth_error(deepest));
+    (end, too_deep)
 }
 
 /// The first 63 bytes of an identifier, ending on a whole UTF-8 character.

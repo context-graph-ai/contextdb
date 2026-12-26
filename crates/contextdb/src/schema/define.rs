@@ -246,7 +246,7 @@ pub(crate) enum Standing {
 ///
 /// A table or an index that differs is refused with `SchemaInvalid`, quoting the first line of
 /// the two printed declarations that differs, or naming the table alone when they print alike.
-/// An index is named with its table.
+/// An index is named with its table, and one with a name of the engine's is refused.
 pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<Standing> {
     let (stored, mut file) = match plan {
         Plan::CreateTable(create) => {
@@ -260,6 +260,7 @@ pub(crate) fn standing(plan: &Plan, catalog: &Catalog, quota: &Quota) -> Result<
             (stored, file)
         }
         Plan::CreateIndex(create) => {
+            check::check_index_name(create)?;
             let stored = catalog.table(&create.table);
             let stored = stored.ok_or_else(|| Error::TableNotFound(create.table.clone()))?;
             let index = IndexDecl {

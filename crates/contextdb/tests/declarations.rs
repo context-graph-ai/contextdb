@@ -644,3 +644,19 @@ fn a_rank_policy_finds_the_column_it_joins_by_one_rule_or_is_refused() {
     }
     support::run(&db, "ALTER TABLE scored DROP COLUMN coalesce");
 }
+
+#[test]
+fn a_retain_unit_without_its_s_is_saved_as_the_same_unit() {
+    let db = support::open(&support::folder("retain-unit"));
+    for unit in ["SECOND", "MINUTE", "HOUR", "DAY"] {
+        let table = format!("by_{unit}").to_lowercase();
+        let create = format!("CREATE TABLE {table} (id INT PRIMARY KEY) RETAIN 1 {unit}");
+        support::run(&db, &create);
+        let expected = format!("RETAIN 1 {unit}S");
+        let saved = db.declaration(&table).unwrap();
+        assert!(saved.contains(&expected), "{saved}");
+        support::run(&db, &format!("ALTER TABLE {table} SET RETAIN 2 {unit}S"));
+        support::run(&db, &format!("ALTER TABLE {table} SET RETAIN 1 {unit}"));
+        assert_eq!(db.declaration(&table).unwrap().as_str(), saved.as_str());
+    }
+}

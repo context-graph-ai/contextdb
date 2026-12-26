@@ -1172,3 +1172,24 @@ fn a_join_does_not_evaluate_fallible_keys_before_on() {
         }
     }
 }
+
+#[test]
+fn block_comments_nest_64_deep_and_the_next_level_is_refused() {
+    let db = support::open(&support::folder("block-comment-depth"));
+    let nested = |depth| {
+        format!(
+            "SELECT {} text {} 42",
+            "/*".repeat(depth),
+            "*/".repeat(depth)
+        )
+    };
+    assert_eq!(support::int(&db, &nested(64)), 42);
+    for depth in [65, 4096] {
+        let error = support::refusal(&db, &nested(depth));
+        assert!(
+            matches!(&error, Error::ParseError(why) if why.contains("deeper than the limit of 64")),
+            "{error}"
+        );
+    }
+    assert_eq!(support::int(&db, "SELECT 43"), 43);
+}

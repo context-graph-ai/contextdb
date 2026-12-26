@@ -46,3 +46,9 @@ SELECT id FROM notes WHERE body = '/* also text */';
 ----
 id  (read 3, compared 0)
 3
+
+# The outer comment still hides SQL after the inner one ends.
+/* outer /* inner */ ; SELECT 2; /* again */ */ SELECT id FROM notes WHERE id = 1;
+----
+id  (read 1, compared 0)
+1

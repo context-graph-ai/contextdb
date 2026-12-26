@@ -1,5 +1,5 @@
 use super::*;
-use contextdb::{Create, Value, serde_json};
+use contextdb::{Create, Value, read_identifier, serde_json};
 use serde::Deserialize;
 use std::collections::HashMap;
 #[derive(Deserialize)]
@@ -9,9 +9,32 @@ struct Key {
     #[serde(default)]
     rest: Vec<(String, Value)>,
 }
-/// One quoted identifier, folded to lower case as a bare name is, so a name never reads as SQL.
+/// A name between quotes, so that it never reads as SQL.
 fn ident(name: &str) -> String {
-    format!("\"{}\"", name.to_lowercase().replace('"', "\"\""))
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+/// The table that `--table` names, as SQL reads it. Text that is not one whole name is refused.
+/// When the letters as typed are another table of the store, neither is taken: a terminal takes
+/// the quotes away, so nobody can tell which one was written. A refusal is its kind and its words.
+fn typed_table(typed: &str, tables: &[String]) -> Result<String, (&'static str, String)> {
+    let quoted = ident(typed);
+    let (Some(name), Some(as_typed)) = (read_identifier(typed), read_identifier(&quoted)) else {
+        // The text as typed is not shown as a name: past 63 bytes the cut could name another table.
+        let why = format!(
+            "'{typed}' is not one table name; nothing was done. A name with a space in it is \
+             written --table '\"My Table\"'"
+        );
+        return Err(("usage", why));
+    };
+    let is_table = |name: &String| tables.contains(name);
+    if typed.starts_with('"') || name == as_typed || !is_table(&as_typed) || !is_table(&name) {
+        return Ok(name);
+    }
+    let why = format!(
+        "'{typed}' can mean two tables, {quoted} and {name}; nothing was done. For {quoted}, \
+         write --table '{quoted}'; for {name}, write --table {name}"
+    );
+    Err(("table_name_ambiguous", why))
 }
 
 pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<bool> {
@@ -19,6 +42,10 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
         let mut options = ReadSessionOptions::default();
         options.limits = args.limits();
         read(p, options, output)
+    };
+    let refused = |(kind, why): (&str, String)| {
+        output.shell_refusal(kind, &why, None);
+        Ok(false)
     };
     let printed = match command {
         Command::Snapshot {
@@ -37,12 +64,16 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
                 .map_err(|e| contextdb::Error::ParseError(e.to_string()))?;
             let mut params = HashMap::new();
             let mut predicates = Vec::new();
-            // Each name folded once, as a bare name is, so the row read and its history agree.
-            let table = table.to_lowercase();
-            let given: Vec<_> = std::iter::once((key.column, key.value))
-                .chain(key.rest)
-                .map(|(name, value)| (name.to_lowercase(), value))
-                .collect();
+            // Each name read once, as SQL reads it, so the row and its history agree.
+            let given = std::iter::once((key.column, key.value)).chain(key.rest);
+            let given = given.map(|(name, value)| match read_identifier(&name) {
+                Some(name) => Ok((name, value)),
+                None => Err(contextdb::Error::ParseError(format!(
+                    "--key-json: '{name}' is not one column name; a name with other characters \
+                     than letters, digits and _ stands between double quotes, as in SQL"
+                ))),
+            });
+            let given = given.collect::<contextdb::Result<Vec<_>>>()?;
             for (i, (name, value)) in given.iter().enumerate() {
                 params.insert(format!("key{i}"), value.clone());
                 predicates.push(format!("{} = $key{i}", ident(name)));
@@ -51,6 +82,10 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "*".into());
             let session = reader(path)?.into_one_moment()?;
+            let table = match typed_table(table, &session.table_names()?) {
+                Ok(table) => table,
+                Err(why) => return refused(why),
+            };
             let rows = session.execute(
                 &format!(
                     "SELECT {fields} FROM {} WHERE {}",
@@ -101,8 +136,12 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
             };
             let db = open(path, options, false, output)?;
             let answer = if let Command::Purge { table, .. } = command {
+                let table = match typed_table(table, &db.table_names()?) {
+                    Ok(table) => table,
+                    Err(why) => return refused(why),
+                };
                 output
-                    .result(&db.execute(&format!("PURGE FROM {}", ident(table)), &HashMap::new())?)
+                    .result(&db.execute(&format!("PURGE FROM {}", ident(&table)), &HashMap::new())?)
             } else {
                 output.notice(
                     "reset",

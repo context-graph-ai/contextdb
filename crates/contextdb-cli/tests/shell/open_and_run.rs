@@ -1669,3 +1669,193 @@ fn another_program_sees_a_sink_disconnect() {
 fn another_program_sees_a_disconnect_with_a_response_outstanding() {
     check_disconnect(true);
 }
+
+fn inspect_key(dir: &Path, store: &Path, table: &str, key: Json) -> Run {
+    shell(
+        dir,
+        &[
+            "inspect",
+            "key",
+            arg(store),
+            "--table",
+            table,
+            "--key-json",
+            &key.to_string(),
+        ],
+        "",
+    )
+}
+
+fn purge_table(dir: &Path, store: &Path, table: &str) -> Run {
+    shell(dir, &["purge", arg(store), "--table", table, "--force"], "")
+}
+
+fn schema_name(dir: &Path, store: &Path, command: &str, typed: &str) -> Json {
+    let run = run_json(dir, store, format!("{command} {typed}\n")).ok();
+    let output = documents(&run.stdout);
+    assert_eq!(output.len(), 1, "{}", run.stdout);
+    output[0]["schema"]["table"].clone()
+}
+
+#[test]
+fn a_typed_table_name_means_the_table_sql_reads() {
+    let (dir, store) = folder_with_store("sql-table-names");
+    let key = json!({"column":"id", "value":{"Int64":1}});
+    for (typed, stored) in [
+        ("Notes", "notes"),
+        (r#""My Table""#, "My Table"),
+        (r#""A""B""#, "A\"B"),
+    ] {
+        let sql = format!(
+            "CREATE TABLE {typed} (id INT PRIMARY KEY, body TEXT);\n\
+                           INSERT INTO {typed} VALUES (1, 'found');\n"
+        );
+        run_write(&dir, &store, sql).ok();
+        for command in [".schema", "\\d"] {
+            assert_eq!(schema_name(&dir, &store, command, typed), stored);
+        }
+        let row = inspect_key(&dir, &store, typed, key.clone()).ok();
+        assert!(row.stdout.contains("found"), "{}", row.stdout);
+        let purge = purge_table(&dir, &store, typed).ok();
+        assert!(purge.stdout.contains("rows_affected=1"), "{}", purge.stdout);
+    }
+}
+
+#[test]
+fn an_ambiguous_table_name_does_nothing_and_shows_both_spellings() {
+    let (dir, store) = folder_with_store("ambiguous-table");
+    let sql = "CREATE TABLE orders (id INT PRIMARY KEY, body TEXT);
+               CREATE TABLE \"Orders\" (id INT PRIMARY KEY, body TEXT);
+               INSERT INTO orders VALUES (1, 'lower');
+               INSERT INTO \"Orders\" VALUES (1, 'mixed');\n";
+    run_write(&dir, &store, sql).ok();
+    let inspect = |table| {
+        inspect_key(
+            &dir,
+            &store,
+            table,
+            json!({"column":"id", "value":{"Int64":1}}),
+        )
+    };
+    for run in [purge_table(&dir, &store, "Orders"), inspect("Orders")] {
+        assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+        assert!(run.stdout.is_empty(), "{}", run.stdout);
+        for advice in [
+            "can mean two tables",
+            r#"--table '"Orders"'"#,
+            "--table orders",
+        ] {
+            assert!(
+                run.stderr.contains(advice),
+                "missing {advice}: {}",
+                run.stderr
+            );
+        }
+    }
+    for (table, body) in [(r#""Orders""#, "mixed"), ("orders", "lower")] {
+        let row = inspect(table).ok();
+        assert!(row.stdout.contains(body), "{}", row.stdout);
+        let purge = purge_table(&dir, &store, table).ok();
+        assert!(purge.stdout.contains("rows_affected=1"), "{}", purge.stdout);
+    }
+}
+
+#[test]
+fn a_schema_name_with_spaces_needs_double_quotes() {
+    let (dir, store) = folder_with_store("schema-spaces");
+    run_write(&dir, &store, "CREATE TABLE \"My Table\" (id INT);\n").ok();
+    for command in [".schema", "\\d"] {
+        assert_eq!(
+            schema_name(&dir, &store, command, r#""My Table""#),
+            "My Table"
+        );
+        let run = run_read(&dir, &store, format!("{command} My Table\n"));
+        assert!(run.stdout.is_empty());
+        assert!(run.stderr.contains("Usage:"), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn key_json_reads_quoted_column_names_as_sql_does() {
+    let (dir, store) = folder_with_store("quoted-key");
+    let sql = "CREATE TABLE p (\"A\" INT, \"B\" INT, body TEXT, PRIMARY KEY (\"A\", \"B\"));
+               INSERT INTO p VALUES (1, 2, 'old');
+               UPDATE p SET body = 'new' WHERE \"A\" = 1;\n";
+    run_write(&dir, &store, sql).ok();
+    let key = json!({"column":"\"A\"", "value":{"Int64":1}, "rest":[["\"B\"", {"Int64":2}]]});
+    let row = inspect_key(&dir, &store, "p", key).ok();
+    for body in ["old", "new"] {
+        assert!(row.stdout.contains(body), "{}", row.stdout);
+    }
+}
+
+#[test]
+fn the_shell_reads_the_first_63_bytes_of_a_name_like_sql() {
+    let (dir, store) = folder_with_store("identifier-length");
+    let table = "t".repeat(63);
+    let column = "c".repeat(62);
+    let sql = format!(
+        "CREATE TABLE {table} ({column} INT PRIMARY KEY, body TEXT);\n\
+                       INSERT INTO {table}long VALUES (1, 'kept');\n"
+    );
+    run_write(&dir, &store, sql).ok();
+    let long = format!("{table}more");
+    for command in [".schema", "\\d"] {
+        assert_eq!(schema_name(&dir, &store, command, &long), table);
+    }
+    let key = json!({"column":format!(r#""{column}é""#), "value":{"Int64":1}});
+    let row = inspect_key(&dir, &store, &long, key).ok();
+    assert!(row.stdout.contains("kept"), "{}", row.stdout);
+    let purge = purge_table(&dir, &store, &long).ok();
+    assert!(purge.stdout.contains("rows_affected=1"), "{}", purge.stdout);
+}
+
+#[test]
+fn an_unquoted_name_never_falls_back_to_a_mixed_case_table() {
+    let (dir, store) = folder_with_store("mixed-alone");
+    let sql = "CREATE TABLE \"Orders\" (id INT PRIMARY KEY);
+               INSERT INTO \"Orders\" VALUES (1);\n";
+    run_write(&dir, &store, sql).ok();
+    let key = json!({"column":"id", "value":{"Int64":1}});
+    for run in [
+        purge_table(&dir, &store, "Orders"),
+        inspect_key(&dir, &store, "Orders", key),
+        run_read(&dir, &store, ".schema Orders\n"),
+        run_read(&dir, &store, "\\d Orders\n"),
+    ] {
+        assert!(run.stdout.is_empty(), "{}", run.stdout);
+        assert!(
+            run.stderr.contains("table not found: orders"),
+            "{}",
+            run.stderr
+        );
+    }
+    let run = run_json(&dir, &store, "SELECT id FROM \"Orders\";\n").ok();
+    assert_eq!(
+        documents(&run.stdout)[0]["result"]["rows"],
+        json!([{"id":1}])
+    );
+}
+
+#[test]
+fn a_long_name_is_checked_for_ambiguity_after_truncation() {
+    let (dir, store) = folder_with_store("long-ambiguous");
+    let upper = "X".repeat(63);
+    let lower = upper.to_lowercase();
+    let sql = format!(
+        "CREATE TABLE {lower} (id INT PRIMARY KEY);
+                       CREATE TABLE \"{upper}\" (id INT PRIMARY KEY);
+                       INSERT INTO {lower} VALUES (1);
+                       INSERT INTO \"{upper}\" VALUES (2);\n"
+    );
+    run_write(&dir, &store, sql).ok();
+    let run = purge_table(&dir, &store, &format!("{upper}more"));
+    assert!(run.stderr.contains("can mean two tables"), "{}", run.stderr);
+    let read =
+        format!("SELECT id FROM {lower} UNION ALL SELECT id FROM \"{upper}\" ORDER BY id;\n");
+    let saved = run_json(&dir, &store, read).ok();
+    assert_eq!(
+        documents(&saved.stdout)[0]["result"]["rows"],
+        json!([{"id":1},{"id":2}])
+    );
+}
