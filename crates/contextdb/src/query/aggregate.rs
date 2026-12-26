@@ -14,7 +14,7 @@ use super::maintained_count::{given_values, say_undeclared, say_unused, used};
 use super::row_overhead;
 use super::row_visibility::Reader;
 use super::select::{Each, Filter, Source, listed};
-use super::sort::{Key, on_disk};
+use super::sort::Key;
 use super::spill::Keyed;
 use crate::memory::Lease;
 use crate::schema::Table;
@@ -431,8 +431,7 @@ impl Source for Entries<'_, '_> {
                 Ok((entry, bytes))
             }
         };
-        let disk = ctx.disk.filter(|_| on_disk(groups.keys.iter(), scope, ctx));
-        let mut held = Keyed::new(lease, disk, (&groups.descending, "group"));
+        let mut held = Keyed::new(lease, ctx.disk, (&groups.descending, "group"));
         let as_is = |_: &mut Vec<Value>, bytes, _: &mut Lease| Ok(bytes);
         let done = (|| {
             if let Some(kept) = &grouped.kept {

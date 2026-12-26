@@ -14,7 +14,7 @@ use crate::types::ColumnType::{self, Integer, Real};
 use crate::types::Value;
 use crate::types::{Error, Result};
 
-/// The proven disk-key type of each column across the arms bound so far, and its lease.
+/// The proven type of each column across the arms bound so far, and its lease.
 pub(super) type Agreement = (Option<Vec<Option<ColumnType>>>, Lease);
 
 pub(super) fn agree(
@@ -52,19 +52,14 @@ pub(super) fn after<R>(
     let (mut columns, mut typed, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     let membership = given.ctx.membership.filter(|(at, _)| *at == select.at.0);
     let distinct = select.union.iter().rposition(|(all, _)| !all);
-    let disk = given.ctx.disk;
-    let ordered = !select.order_by.is_empty();
-    let prove = disk.is_some() && (membership.is_some() || distinct.is_some() || ordered);
     let mut keys = (None, pass.lease.split(0));
-    let complete = |keys: &Agreement| keys.0.iter().flatten().all(Option::is_some);
-    let mut distinct_disk = None;
-    for (at, (_, arm)) in select.union.iter().enumerate() {
+    for (_, arm) in &select.union {
         let arm = Whole {
             select: arm,
             given,
             depth,
         };
-        let theirs = arm.bound(prove.then_some(&mut keys))?;
+        let theirs = arm.bound(membership.map(|_| &mut keys))?;
         if sources.is_empty() {
             (columns, typed) = (theirs.clone(), vec![false; theirs.len()]);
         }
@@ -80,18 +75,16 @@ pub(super) fn after<R>(
                     meet(column.column_type, next.column_type).ok_or(Error::UnionColumnsDiffer)?;
             }
         }
-        if distinct == Some(at) {
-            distinct_disk = disk.filter(|_| complete(&keys));
-        }
         sources.push(Box::new(arm) as Box<dyn Source>);
     }
     if let Some((_, one)) = membership {
-        one.set(Some(complete(&keys)));
+        one.set(Some(keys.0.iter().flatten().all(Option::is_some)));
     }
+    drop(keys);
     if let Some(last) = distinct {
         let rest = sources.split_off(last + 1);
         let input = Box::new(Parts(std::mem::replace(&mut sources, rest), &columns));
-        let disk = distinct_disk;
+        let disk = given.ctx.disk;
         sources.insert(0, Box::new(Distinct { input, disk }));
     }
     let mut scope = Scope::of("", &columns);
@@ -104,23 +97,14 @@ pub(super) fn after<R>(
         reads(&key.expr, &scope, &given.ctx, read)?;
     }
     let (limit, offset) = limits(select, given.params)?;
-    let mut sort_ctx = given.ctx;
-    let sortable = keys
-        .0
-        .iter()
-        .flatten()
-        .zip(read)
-        .all(|(of, read)| !*read || of.is_some());
-    sort_ctx.disk = disk.filter(|_| sortable);
-    drop(keys);
     let mut input: Box<dyn Source + '_> = Box::new(Parts(sources, &columns));
-    if ordered {
+    if !select.order_by.is_empty() {
         given.ctx.say(|| "Sort".into());
         input = Box::new(Sort {
             input,
             scope,
             order: &select.order_by,
-            ctx: &sort_ctx,
+            ctx: &given.ctx,
             most: limit.saturating_add(offset),
             made: Vec::new(),
         });

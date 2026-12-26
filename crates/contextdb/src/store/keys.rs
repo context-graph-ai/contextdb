@@ -448,15 +448,14 @@ impl EntryShape {
 }
 
 /// Writes `values` to `out` in bytes that compare as `sort_order` compares them, each turned
-/// where `descending` says so; false for a vector holding NaN, whose order no bytes give. Each is
-/// a kind byte, in the order `sort_order` gives values that do not compare (BOOL, numbers, JSON,
-/// TEXT, TIMESTAMP, TXID, UUID, VECTOR, NULL), then a form no other form begins with; 1 and 1.0
-/// are the same bytes. A text read as a UUID, TIMESTAMP or VECTOR has no bytes that agree.
+/// where `descending` says so. Each is a kind byte, in the order `sort_order` gives values that do
+/// not compare (BOOL, numbers, JSON, TEXT, TIMESTAMP, TXID, UUID, VECTOR, NULL), then a form no
+/// other form begins with; 1 and 1.0 are the same bytes. A text read as a UUID, TIMESTAMP or VECTOR has no bytes that agree.
 pub(crate) fn working<'v>(
     out: &mut Vec<u8>,
     values: impl IntoIterator<Item = &'v Value>,
     descending: &[bool],
-) -> bool {
+) {
     for (at, value) in values.into_iter().enumerate() {
         let start = out.len();
         match value {
@@ -469,12 +468,13 @@ pub(crate) fn working<'v>(
             Value::Timestamp(millis) => out.extend([5].into_iter().chain(signed(*millis))),
             Value::TxId(id) => out.extend([6].into_iter().chain(id.0.to_be_bytes())),
             Value::Uuid(id) => out.extend([7].into_iter().chain(*id.as_bytes())),
-            Value::Vector(numbers) if numbers.iter().any(|n| n.is_nan()) => return false,
             Value::Vector(numbers) => {
                 out.push(8);
                 for n in numbers {
-                    // As `real` orders reals; adding zero makes the two zeros one.
-                    let bits = (n + 0.0).to_bits();
+                    // As `real` orders reals: every NaN is one, and adding zero makes the two
+                    // zeros one.
+                    let n = if n.is_nan() { f32::NAN } else { n + 0.0 };
+                    let bits = n.to_bits();
                     let bits = if bits >> 31 == 1 {
                         !bits
                     } else {
@@ -489,7 +489,6 @@ pub(crate) fn working<'v>(
             out[start..].iter_mut().for_each(|byte| *byte = !*byte);
         }
     }
-    true
 }
 
 /// The bytes [`working`] writes for `values`, and those of the lists it puts the pairs of JSON
