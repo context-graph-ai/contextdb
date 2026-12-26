@@ -221,7 +221,7 @@ impl<'k, T: Entries> Holder<'k, T> {
         lease.give(&mut self.lease, bytes);
         self.largest = self.largest.max(bytes);
         if let Some(work) = self.disk
-            && short(lease, work, self.largest)
+            && should_spill(lease, work, self.largest)
         {
             self.spill(work, lease)?;
         }
@@ -568,13 +568,13 @@ pub(super) fn told<T>(done: Result<T>, refused: Option<Error>) -> Result<T> {
 
 /// Whether what holds entries of at most `largest` bytes moves to disk: the session has what a
 /// move to `work` takes, and less than twice that and two such entries.
-/// Spill-timing guesstimate: `short` triggers when `opening <= free < 2 * (opening + largest)`
+/// Spill-timing guesstimate: `should_spill` triggers when `opening <= free < 2 * (opening + largest)`
 /// (inclusive lower bound so the holder can still afford the move, exclusive upper bound). The
 /// opening/batch bill itself is derived from the spill store's cache, page-map allowance, and
 /// batch; the `2x` factor is a guesstimate balancing earlier spillover against migration safety.
 const SPILL_HEADROOM_FACTOR: u64 = 2;
 
-pub(super) fn short(lease: &Lease, work: &Working, largest: u64) -> bool {
+pub(super) fn should_spill(lease: &Lease, work: &Working, largest: u64) -> bool {
     let free = lease.free();
     if free >= SPILL_HEADROOM_FACTOR * (Working::OPENING + largest) {
         return false;

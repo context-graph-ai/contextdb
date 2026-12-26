@@ -2,7 +2,7 @@
 //! the session is short of memory a table on disk, of each value under itself when the SELECT
 //! gives one type, and in the order they came otherwise.
 use super::expression::{EvalContext, among};
-use super::spill::{opened, short};
+use super::spill::{opened, should_spill};
 use crate::memory::Lease;
 use crate::sql::Expr;
 use crate::store::{Perishable, Working, form};
@@ -73,7 +73,7 @@ impl List {
             } else {
                 false
             };
-            spill_early || short(held, disk, heap_bytes(&value))
+            spill_early || should_spill(held, disk, heap_bytes(&value))
         }) {
             Some(disk) => opened(disk.table(held, (&[], "in_list")), refused)?,
             None => None,
