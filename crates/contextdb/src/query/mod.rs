@@ -71,7 +71,8 @@ pub struct ReadLimits {
     pub result_bytes: Option<u64>,
     /// The caller measures what it prints of `declaration`, `table_names` and `event_bus_status`.
     pub caller_checks_metadata: bool,
-    /// Most row reads plus distance evaluations per statement; none unless declared.
+    /// Most [`QueryResult::rows_examined`] plus [`QueryResult::distance_evaluations`] of one
+    /// statement; none unless declared.
     pub work: Option<u64>,
     /// Most active time per statement; default 5 seconds.
     pub active: Option<Duration>,
@@ -137,7 +138,8 @@ pub struct ReadProgress {
     pub phase: ReadPhase,
     pub rows: u64,
     pub bytes: u64,
-    /// Most row reads plus distance evaluations per statement; none unless declared.
+    /// The statement's [`QueryResult::rows_examined`] plus
+    /// [`QueryResult::distance_evaluations`] so far.
     pub work: u64,
     /// Active time of the statement so far.
     pub active: Duration,
@@ -448,8 +450,8 @@ impl QueryResult {
 
     /// The pages a read session found in its cache and the pages it read from the file, as
     /// Postgres counts hits and reads; the counts are per statement, not summed over the session.
-    /// `None` outside a read session, and withheld as [`QueryResult::peak_bytes`] is: both move
-    /// with rows the handle may not see.
+    /// `None` where no read session counted them, and on a handle [`QueryResult::peak_bytes`] is
+    /// withheld from: both move with rows it may not see.
     pub fn pages(&self) -> Option<(u64, u64)> {
         self.pages
     }
