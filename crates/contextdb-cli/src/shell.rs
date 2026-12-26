@@ -269,7 +269,7 @@ impl<'a> Shell<'a> {
             State::Cursor { .. } | State::Idle => {}
         }
         let reader = &self.store.reader;
-        let cursor = interrupt::reading(reader, || reader.open_cursor(query, &HashMap::new()))?;
+        let cursor = interrupt::with_reader(reader, || reader.open_cursor(query, &HashMap::new()))?;
         self.state = State::Cursor {
             name: without_quotes(&name).to_owned(),
             cursor: Box::new(cursor),
@@ -285,7 +285,7 @@ impl<'a> Shell<'a> {
         let reader = &self.store.reader;
         match &mut self.state {
             State::Cursor { name, cursor } if name == without_quotes(&wanted) => {
-                let page = interrupt::reading(reader, || cursor.fetch(Some(rows)))?;
+                let page = interrupt::with_reader(reader, || cursor.fetch(Some(rows)))?;
                 Ok(self.output.cursor(&page, cursor.has_more()))
             }
             _ => Err(missing(&wanted)),
@@ -393,7 +393,7 @@ impl<'a> Shell<'a> {
                 interrupt::with_writer(db, || tx.execute(sql, &params))
             }
             (_, Some(db)) if !contextdb::read_session_answers(sql) => write(db),
-            _ => interrupt::reading(reader, || reader.execute(sql, &params)),
+            _ => interrupt::with_reader(reader, || reader.execute(sql, &params)),
         }
     }
     /// BEGIN, COMMIT or ROLLBACK, with nothing behind it or with TRANSACTION or WORK.

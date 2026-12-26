@@ -37,7 +37,7 @@ pub fn with_target<T>(now: Target, call: impl FnOnce() -> T) -> T {
     let _restore = Restore(target().replace(now));
     call()
 }
-pub fn reading<T>(reader: &Arc<ReadSession>, call: impl FnOnce() -> T) -> T {
+pub fn with_reader<T>(reader: &Arc<ReadSession>, call: impl FnOnce() -> T) -> T {
     with_target(Target::Reader(reader.clone()), call)
 }
 /// Through a clone of the handle that lives only while the statement runs.
