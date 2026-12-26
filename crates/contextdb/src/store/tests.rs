@@ -1079,7 +1079,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     let dest = around.join("copy");
     let quota = Quota::new(Ceiling::Unlimited).unwrap();
     let staged = |storage: Option<&super::WrapStorage>, dest: &std::path::Path| {
-        let temp = super::Export::beside(dest).unwrap();
+        let temp = super::export::Export::beside(dest).unwrap();
         let options = super::WriteOpenOptions {
             storage,
             ..Default::default()
@@ -1160,7 +1160,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
             .into_iter()
             .find(|n| n.to_string_lossy().starts_with(".c"))
     };
-    let probe = super::Export::beside(&around.join("probe")).unwrap();
+    let probe = super::export::Export::beside(&around.join("probe")).unwrap();
     let probed = made(&around).unwrap();
     let (name, n) = probed.to_str().unwrap().rsplit_once('-').unwrap();
     let clash = around.join(format!("{name}-{}", n.parse::<u64>().unwrap() + 1));
@@ -1188,7 +1188,7 @@ fn the_space_file_and_an_export_are_replaced_whole_and_an_export_never_over_a_fo
     // where it went; the folder now at its old path, holding one of the same name, is untouched.
     let (home, moved) = (around.join("home-2"), around.join("moved-2"));
     std::fs::create_dir(&home).unwrap();
-    let temp = super::Export::beside(&home.join("copy")).unwrap();
+    let temp = super::export::Export::beside(&home.join("copy")).unwrap();
     let other = home.join(made(&home).unwrap());
     std::fs::rename(&home, &moved).unwrap();
     std::fs::create_dir_all(&other).unwrap();
@@ -1230,7 +1230,7 @@ fn a_store_is_opened_through_a_link_and_an_export_opens_nothing_through_one() {
     assert!(std::fs::metadata(elsewhere.join("data")).unwrap().len() > 0);
     // In an export's own folder no file is opened through a link: one planted there is refused
     // and the empty file it points at, which a store would be written into, is left empty.
-    let temp = super::Export::beside(&around.join("copy")).unwrap();
+    let temp = super::export::Export::beside(&around.join("copy")).unwrap();
     let mut names = std::fs::read_dir(&around)
         .unwrap()
         .map(|e| e.unwrap().file_name());

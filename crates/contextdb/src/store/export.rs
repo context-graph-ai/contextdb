@@ -1,15 +1,25 @@
 //! Walks the store's physical records for verification and snapshot export.
 
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use redb::ReadableTable;
 
 use super::disk::{
     COMMIT, EVENT, NEXT_PLACE, OWED, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
     STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
+use super::file_lock::Locked;
+use super::open_for_writing::{WriteOpenOptions, writing_in};
+use super::unfinished_files::Removed;
 use super::{
-    ChangeSet, CountId, IndexId, Key, Read, TableId, VectorId, View, counts, drop, keys, record,
+    ChangeSet, CountId, IndexId, Key, Read, Store, TableId, VectorId, View, counts, drop, failure,
+    keys, record,
 };
 use crate::memory::Quota;
+use crate::system::{self, Folder, Opening};
 use crate::types::{Damage, Result, StoreId};
 
 /// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
@@ -235,5 +245,124 @@ impl View {
         changes.put_store_id(id)?;
         dest.commit(changes)?;
         Ok(records + 2)
+    }
+}
+
+/// An export's own folder, made beside its destination: the folder it was made in and that
+/// folder itself, both open, its name and the destination's, and the path it is named by in
+/// a refusal. It is removed when dropped unless published.
+pub(super) struct Export {
+    beside: File,
+    made: Folder,
+    temp: Removed,
+    to: std::ffi::OsString,
+    path: PathBuf,
+}
+
+impl Export {
+    /// A folder in the folder that holds `dest`, made under a short name nobody else had and
+    /// that is not `dest`'s, refusing at once a `dest` that is already there. Both folders are
+    /// opened once, here, and the export is written, published and removed through them, so a
+    /// later change of the working directory, of a link on the way or of where either is moves
+    /// none of it.
+    pub(super) fn beside(dest: &Path) -> io::Result<Export> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = dest.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = fs::canonicalize(parent.unwrap_or(Path::new(".")))?;
+        let beside = File::open(&parent)?;
+        let copy = beside.try_clone()?;
+        if fs::symlink_metadata(parent.join(name)).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let temp = format!(".contextdb-export-{}-{n}", std::process::id());
+            if temp.eq_ignore_ascii_case(&name.to_string_lossy()) {
+                continue;
+            }
+            match system::create_dir_in(&beside, temp.as_ref(), 0o777) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                made => made?,
+            }
+            let removed = Removed::within(copy, temp.as_ref(), true);
+            return Ok(Export {
+                made: Folder(
+                    system::open_in(&beside, temp.as_ref(), Opening::Folder, true)?,
+                    true,
+                ),
+                beside,
+                temp: removed,
+                to: name.into(),
+                path: parent.join(temp),
+            });
+        }
+    }
+
+    /// The store written in the export's folder, every file of it opened in that folder.
+    pub(super) fn writer(&self, quota: &Quota, options: &WriteOpenOptions) -> Result<Store> {
+        let dir = self.made.0.try_clone().map(|made| Folder(made, true));
+        let dir = dir.map_err(|e| failure::failed(&self.path, "export", e))?;
+        writing_in(&self.path, dir, quota, options, 0).and_then(Store::publish_new_file)
+    }
+
+    /// The bytes of the data file in the export's folder, wherever that has moved.
+    pub(super) fn data_len(&self) -> io::Result<u64> {
+        self.made
+            .open("data".as_ref(), Opening::Read)?
+            .metadata()
+            .map(|data| data.len())
+    }
+
+    /// Moves the export's folder to its destination, refusing one that is there, and keeps it.
+    pub(super) fn publish(self) -> io::Result<()> {
+        system::rename_no_replace_in(&self.beside, self.temp.path().as_os_str(), &self.to)?;
+        self.temp.keep();
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Closes a store written in the export folder `temp` and moves that folder to its
+    /// destination, `dest` as the caller named it; answers the bytes of its data file.
+    pub(super) fn publish(self, temp: Export, dest: &Path) -> Result<u64> {
+        let failed = |e| failure::failed(dest, "export", e);
+        self.close()?;
+        let bytes = temp.data_len().map_err(failed)?;
+        temp.publish().map_err(failed).map(|()| bytes)
+    }
+
+    /// Copies records through bounded commits into a folder of its own beside `dest`, closes
+    /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
+    /// purges wait for the move; a failure before it leaves nothing behind.
+    pub(crate) fn copy_view(
+        view: &View,
+        dest: &Path,
+        quota: &Quota,
+        id: StoreId,
+    ) -> Result<(u64, u64)> {
+        let failed = |e| failure::failed(dest, "export", e);
+        let temp = Export::beside(dest).map_err(failed)?;
+        let store = temp.writer(quota, &Default::default())?;
+        let readers = crate::system::open_in(
+            &view.tables.dir,
+            "readers".as_ref(),
+            crate::system::Opening::Folder,
+            true,
+        );
+        let gate = readers.and_then(Locked::shared);
+        let gate = gate.map_err(failed)?;
+        view.valid()?;
+        let published = match view.copy_to(&store, quota, id) {
+            // The copy's page is counted and holds its limit before a reader can find it.
+            Ok(records) => view
+                .setting(crate::settings::DiskLimit as usize)
+                .map(|limit| store.set_disk_ceiling(crate::settings::disk_ceiling(limit)))
+                .and_then(|()| store.publish(temp, dest))
+                .map(|bytes| (records, bytes)),
+            Err(error) => Err(error),
+        };
+        gate.release().map_err(failed)?;
+        published
     }
 }

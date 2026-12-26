@@ -105,10 +105,11 @@ pub(crate) use events::{
     StoredEvent, event_bill, event_omits_column,
 };
 use failure::Stored;
-pub use folder::Create;
-use folder::{Export, Hold, Locked, Removed};
-pub(crate) use folder::{Stamp, link_channel, remove_stale_socket, unlink_channel, writer_id};
-pub(crate) use folder::{WriteOpenOptions, canonical, channel_directory, data_identity, data_len};
+use file_lock::Locked;
+pub(crate) use folder::{
+    canonical, channel_directory, data_identity, data_len, link_channel, remove_stale_socket,
+    unlink_channel, writer_id,
+};
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
 use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
@@ -884,40 +885,6 @@ impl Store {
         let result =
             result.and_then(|()| spill::sweep(&self.dir.0, room, spill::Sweep::Before(before)));
         result.and(gate.release()).map_err(failed)
-    }
-
-    /// Copies records through bounded commits into a folder of its own beside `dest`, closes
-    /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
-    /// purges wait for the move; a failure before it leaves nothing behind.
-    pub(crate) fn copy_view(
-        view: &View,
-        dest: &Path,
-        quota: &Quota,
-        id: StoreId,
-    ) -> Result<(u64, u64)> {
-        let failed = |e| failure::failed(dest, "export", e);
-        let temp = Export::beside(dest).map_err(failed)?;
-        let store = temp.writer(quota, &Default::default())?;
-        let readers = crate::system::open_in(
-            &view.tables.dir,
-            "readers".as_ref(),
-            crate::system::Opening::Folder,
-            true,
-        );
-        let gate = readers.and_then(Locked::shared);
-        let gate = gate.map_err(failed)?;
-        view.valid()?;
-        let published = match view.copy_to(&store, quota, id) {
-            // The copy's page is counted and holds its limit before a reader can find it.
-            Ok(records) => view
-                .setting(crate::settings::DiskLimit as usize)
-                .map(|limit| store.set_disk_ceiling(crate::settings::disk_ceiling(limit)))
-                .and_then(|()| store.publish(temp, dest))
-                .map(|bytes| (records, bytes)),
-            Err(error) => Err(error),
-        };
-        gate.release().map_err(failed)?;
-        published
     }
 
     /// Writes a change set as one commit and waits for the disk.
