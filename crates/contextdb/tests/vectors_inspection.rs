@@ -697,3 +697,35 @@ fn durable_index_bytes_is_the_length_of_every_record_of_an_index() {
         );
     }
 }
+
+#[test]
+fn an_index_whose_record_cannot_be_read_is_refused_as_damaged_before_and_after_verify() {
+    let wide = |n| support::gathered(n, 512);
+    // 600 vectors of 512 numbers in 24 groups, over two blocks.
+    let (folder, db) = support::built("unreadable-index", 512, "INDEXING_THRESHOLD 500", 600);
+    support::close(db);
+    let mut records = support::raw::vector_records(&folder).into_iter();
+    let (key, record) = records.find(|(key, _)| key[0] == 3).expect("an index");
+    support::raw::insert_record(&folder, &key, &record[..record.len() - 1]);
+    let db = support::open(&folder);
+    let query = wide(60_001);
+    for when in ["before verify", "after verify"] {
+        let wanted = [
+            ("availability_reason", support::text("damaged")),
+            ("indexed_available", Value::Bool(false)),
+        ];
+        assert_fields(&support::the_partition(&db), &wanted, when);
+        let refused = support::search(&db, &searched(None, "INDEXED"), &query);
+        support::assert_indexed_refused(refused, "is damaged", when);
+        let rows = |mode: &str| {
+            let result = support::answer(&db, &searched(None, mode), &query);
+            result.rows().to_vec()
+        };
+        assert_eq!(
+            rows("AUTO"),
+            rows("EXACT"),
+            "{when}: AUTO compares every vector when the index is damaged"
+        );
+        assert!(matches!(db.verify(), Err(Error::StoreCorrupted { .. })));
+    }
+}
