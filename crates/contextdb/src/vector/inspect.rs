@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::ivf::build::{self, Build, Phase};
-use super::ivf::{Ivf, LEVELS};
+use super::ivf::{Ivf, record_bytes};
 use super::partition::{self, Partition};
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
@@ -135,12 +135,9 @@ fn inspected(
     let (mut groups, mut probes, mut damage) = (0, 0, false);
     if let Some(ivf) = p.ivf {
         (groups, damage) = (ivf.groups, read.committed().marked(column.id, ivf.number));
-        let (g, ungrouped) = (u64::from(groups), p.ungrouped_end - p.ungrouped_start);
-        index_bytes += 12 + 8 * (g + 1) + 4 * LEVELS as u64;
+        index_bytes = record_bytes(groups, n as usize);
         if groups > 1 {
-            let codes =
-                slots * (n.div_ceil(8) + 2) + 4 * (u64::from(ivf.blocks) + u64::from(ungrouped));
-            index_bytes += 4 * n * (g + 1) + codes;
+            index_bytes += slots * (n.div_ceil(8) + 2) + 4 * blocks;
         }
         match Ivf::read(read, column.id, ivf, held) {
             Ok(ivf) => probes = ivf.probes,

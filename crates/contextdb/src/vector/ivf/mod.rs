@@ -324,6 +324,15 @@ pub(in crate::vector) fn nearest(
     Ok(found)
 }
 
+/// The bytes that the records of an IVF take beside its blocks and their binary codes: its places
+/// and reach, and of more than one group its centroids and the total of its packed members.
+pub(in crate::vector) fn record_bytes(groups: u32, dimension: usize) -> u64 {
+    let (groups, dimension) = (u64::from(groups), dimension as u64);
+    let places = 12 + 8 * (groups + 1) + 4 * LEVELS as u64;
+    let centroids = 4 * dimension * groups + 8 + 8 * dimension;
+    places + if groups > 1 { centroids } else { 0 }
+}
+
 /// The running total of an IVF's packed members: how many, and the sum of their vectors.
 pub(in crate::vector) type Total = (u64, Vec<f64>);
 
