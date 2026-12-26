@@ -296,9 +296,10 @@ impl SavedUnderLock<'_> {
     /// Finishes a `PURGE`, wakes the jobs, lets go of the commit lock, and only then tells the
     /// plug-in and the subscribers and deletes the old events that are left.
     fn finish_commit(self) -> Result<Option<DiskMeasurement>> {
+        // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
-            staged,
             guard,
+            staged,
             written,
         } = self;
         let open = guard.open;
@@ -307,6 +308,8 @@ impl SavedUnderLock<'_> {
             (open.maintenance_signal.purges).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         let Some(Written { event, wake, disk }) = written else {
+            // First its memory: the next writer must find it given back.
+            drop(staged);
             return Ok(None);
         };
         let purged = match purge {
