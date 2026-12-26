@@ -235,17 +235,17 @@ fn access_values<T>(
     ])
 }
 
-/// Whether no statement can change the access columns of a row of `table` or move a row to
-/// another key: the table is IMMUTABLE, or it declares IMMUTABLE every access column and every
-/// column of its key. In a write no INSERT took part in, each updated row of such a table is the
-/// row its key held when the write began, with the access it had then.
+/// Whether no statement can change the access columns of a row of `table`: the table is
+/// IMMUTABLE, or it declares every access column IMMUTABLE. In a write no INSERT took part in,
+/// each updated row of such a table is the row its key held when the write began, with the
+/// access it had then.
 fn access_fixed(table: &Table) -> bool {
     let rules = &table.rules;
     let fixed = |at: &usize| rules.immutable_columns.contains(at);
     let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
     let grant = rules.acl.as_ref().map(|(at, ..)| *at);
     let access = [rules.context_column, label, grant];
-    table.meta.immutable || (access.iter().flatten().all(fixed) && table.key.iter().all(fixed))
+    table.meta.immutable || access.iter().flatten().all(fixed)
 }
 
 /// Builds the event header from the row's context, scope label and grant, borrowing the label.

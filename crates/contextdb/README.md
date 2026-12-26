@@ -452,7 +452,9 @@ CREATE TABLE chunks (
 - **Keys.** `PRIMARY KEY` is written on one column or as a table element over several, and
   `UNIQUE` the same. A table may declare no primary key: it keeps its rows under a hidden key,
   made of the number of the transaction that wrote the row and a count within it, which is not a
-  column and which no statement can name. A key, a `UNIQUE` rule or an index has a limit on the
+  column and which no statement can name. The primary key of a row cannot be changed: an `UPDATE`
+  or an upsert that would give the row another one is refused (`ImmutablePrimaryKey`), and one that
+  sets the value it already has goes through. A key, a `UNIQUE` rule or an index has a limit on the
   columns it may name, and a row key a limit on its length; a declaration or a write past
   either is refused (`IndexTooWide`, `KeyTooLong`). An index entry is never refused for a long
   value: it keeps the first 256 bytes of a long text and a digest of the whole, and a read checks the
@@ -512,10 +514,11 @@ Error: foreign key violation: docs is still referenced by chunks (doc_id) = (1)
 
 **If you know Postgres.** A reference is checked when the transaction commits, not when the
 statement ends, as if every one were `DEFERRABLE INITIALLY DEFERRED`; in the shell, where a
-statement is its own transaction, the two come to the same. A primary key is judged when the
-statement ends, as the SQL standard says: an `UPDATE` that swaps two keys or shifts a run of
-them succeeds, where Postgres decides by the order it visits the rows unless the key is
-declared `DEFERRABLE`; two rows left under one key are still refused, by that key. An index
+statement is its own transaction, the two come to the same. Postgres changes a primary key and
+contextdb refuses to: `DELETE` the row and `INSERT` it again. A `UNIQUE` rule is judged when the
+statement ends, as the SQL standard says: an `UPDATE` that swaps two values or shifts a run of
+them succeeds, where Postgres decides by the order it visits the rows unless the rule is
+declared `DEFERRABLE`; two rows left with one value are still refused. An index
 name that begins `__pk_`,
 `__unique_`, `__fk_`, `__graph_` or `__retain_` is the engine's, and is refused for an index of yours
 (`ReservedIndexName`).

@@ -453,7 +453,8 @@ macro_rules! user_texts {
     /// are the referencing columns and `key` the values they hold, as text.
     #[error("foreign key violation: {table} ({columns}) = ({key}) has no row in {parent}")]
     ParentRowMissing { table: String, columns: String, parent: String, key: String },
-    /// A commit would remove or re-key a row of `parent` while a row of `table` points at it.
+    /// A commit would remove a row of `parent`, or change the values it is named by, while a row
+    /// of `table` points at it.
     #[error("foreign key violation: {parent} is still referenced by {table} ({columns}) = ({key})")]
     RowStillReferenced { table: String, columns: String, parent: String, key: String },
     /// An UPDATE, a DELETE or an `ON CONFLICT DO UPDATE` named a table declared `IMMUTABLE`.
@@ -465,6 +466,20 @@ macro_rules! user_texts {
     #[error("column {table}.{column} is IMMUTABLE: it is set when the row is inserted and never \
              changed")]
     ImmutableColumn { table: String, column: String },
+    /// An UPDATE, or the `DO UPDATE` of an INSERT, would give a row another primary key. `key` is
+    /// the key the row has, `column` the first of its columns whose value would change and
+    /// `new_value` what the statement gives it.
+    #[error("the primary key of a row cannot be changed: {table}.{column} of the row ({key}) would \
+             become {new_value}")]
+    #[help("{help}")]
+    #[help("keep a value that changes in a column of its own")]
+    ImmutablePrimaryKey {
+        table: String,
+        column: String,
+        key: String,
+        new_value: String,
+        help: KeyHelp,
+    },
     /// An UPDATE would move a row's state to one its table's `STATE MACHINE` does not list
     /// after the state the row is in.
     #[error("invalid state transition of {table}.{column}: {from} -> {to}")]
@@ -2234,6 +2249,18 @@ pub enum DiskHelp {
     RaiseFurther =
         "saving the higher disk limit needs more room than it gives; raise it further or remove \
          data";
+}
+}
+
+user_texts! {
+/// What gives a row another primary key, or leaves it the one it has.
+#[derive(Copy)]
+#[non_exhaustive]
+pub enum KeyHelp {
+    DeleteAndInsert =
+        "for the other key, DELETE the row and INSERT it again, which makes it another row; if \
+         other rows reference it, change those in the same transaction";
+    LeaveOutOfSet = "leave the key out of the SET: the row that is there keeps the one it has";
 }
 }
 

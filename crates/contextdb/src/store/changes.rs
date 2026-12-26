@@ -83,8 +83,8 @@ pub struct ChangeSet {
     pub(super) copied: Vec<(super::export::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
     pub(super) made: u64,
-    /// The statement operation for a trigger. None marks internal work such as
-    /// freeing an old key during UPDATE or removing a row during PURGE.
+    /// The statement operation for a trigger. None marks internal work such as removing a row
+    /// during PURGE.
     pub(crate) operation: Option<RowOperation>,
     /// Every staging call of a statement in order, each with what it put aside and the bytes it
     /// was counted as, so that the calls after a mark can be undone.
@@ -194,7 +194,7 @@ pub(super) struct StagedRow {
     pub(super) compact: Vec<Compact>,
     /// What the transaction said when it first staged this key: it found no row there.
     pub(super) new_key: bool,
-    /// Whether this transaction inserted the row, even if an UPDATE moved it here.
+    /// Whether this transaction inserted the row, even if an UPDATE changed it since.
     inserted: bool,
     /// Earliest call whose trigger can still see this key's current values.
     live_from: usize,
@@ -360,7 +360,7 @@ impl ChangeSet {
             .shrink(((capacity - self.calls.capacity()) * size_of::<(Undo, u64)>()) as u64);
     }
 
-    /// The origin of the row at this key before an UPDATE moves it or takes it out.
+    /// The origin of the row at this key before an UPDATE changes it or takes it out.
     pub(crate) fn inserted(&self, table: TableId, key: &Key) -> bool {
         let row = self.rows.get(&table.0).and_then(|rows| rows.get(key));
         row.is_some_and(|row| row.inserted)
@@ -406,19 +406,6 @@ impl ChangeSet {
     /// Frees a key during a UNIQUE check without recording another trigger input.
     pub(crate) fn lift_row(&mut self, table: TableId, key: &Key) -> Result<()> {
         self.stage_row(table, key.clone(), RowEdit::Lift, Vec::new(), false, false)
-    }
-
-    /// If the statement left this lifted key empty, later statements start a new lifetime there.
-    pub(crate) fn finish_lift(&mut self, table: TableId, key: &Key) {
-        let call = self.mark();
-        if let Some(row) = self
-            .rows
-            .get_mut(&table.0)
-            .and_then(|rows| rows.get_mut(key))
-            && row.values.is_none()
-        {
-            row.live_from = call;
-        }
     }
 
     fn stage_row(
