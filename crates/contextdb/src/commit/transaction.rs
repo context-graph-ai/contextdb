@@ -174,17 +174,19 @@ impl<'a> StagedUnderLock<'a> {
         kind: CommitKind<'_>,
         to_store: ToStore,
     ) -> std::result::Result<(T, SavedUnderLock<'a>), Refusal> {
-        let (open, commit_had_begun) = (self.guard.open, staging_result.is_ok());
-        let staged = &mut self.staged;
-        let saved = staging_result.and_then(|value| {
-            let overtaken = settle_rows(open, staged)?;
-            let saved = save(open, staged, overtaken, kind, to_store);
-            open.count_rows_read(staged);
-            Ok((value, saved?))
+        let (open, staged) = (self.guard.open, &mut self.staged);
+        let saved = staging_result.map(|value| {
+            let written = settle_rows(open, staged).and_then(|overtaken| {
+                let written = save(open, staged, overtaken, kind, to_store);
+                open.count_rows_read(staged);
+                written
+            });
+            (value, written)
         });
-        let StagedUnderLock { staged, guard } = self;
-        let error = match saved {
-            Ok((value, written)) => {
+        // The answer of a refused commit keeps its memory until the clean-up is over.
+        let (value, error) = match saved {
+            Ok((value, Ok(written))) => {
+                let StagedUnderLock { staged, guard } = self;
                 let saved = SavedUnderLock {
                     staged,
                     guard,
@@ -192,9 +194,11 @@ impl<'a> StagedUnderLock<'a> {
                 };
                 return Ok((value, saved));
             }
-            Err(error) => error,
+            Ok((value, Err(error))) => (Some(value), error),
+            Err(error) => (None, error),
         };
-        if commit_had_begun {
+        let StagedUnderLock { staged, guard } = self;
+        if value.is_some() {
             open.tell_plug_in_commit_failed(&staged, &error);
         }
         // First the rollback: its storage transaction holds the pages that old events would free.
