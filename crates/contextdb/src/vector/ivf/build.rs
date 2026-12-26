@@ -389,12 +389,18 @@ pub(crate) fn prepare_step(
 /// that begins a build stages nothing either when no IVF is due any more. Otherwise
 /// answers how many vectors the step finished.
 ///
-/// The step that begins a build writes a block of the vectors that wait, and goes no further while
-/// more of them do. With the last of them it takes the build's number from the column's run of partition
-/// numbers, writes the build's record, and closes the partition's ungrouped blocks. Any other
+/// A due index first takes the vectors that wait, a block in each step. `waited` counts how many
+/// that still is: all that wait when it is zero, less by what each step writes. The step that
+/// brings it to zero begins the build, and newer vectors wait for the next one. That step takes the
+/// build's number from the column's run of partition numbers, writes the build's record, and closes the partition's ungrouped blocks. Any other
 /// stages its records, and writes the partition's record again, from what it says now, when
 /// it stages the mean, puts an IVF in force or removes the build's record.
-pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> Result<u64> {
+pub(crate) fn stage_step(
+    step: Step,
+    changes: &mut ChangeSet,
+    vectors: u64,
+    waited: &mut u64,
+) -> Result<u64> {
     let (vector, tuple, dimension) = (step.work.vector, &step.work.tuple, step.dimension.get());
     let found = partition::find(&*changes, &step.column, tuple)?;
     let Some(mut partition) = found.filter(|partition| partition.number == step.at.0) else {
@@ -421,12 +427,16 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             return Ok(0);
         }
         partition.needing = 0;
-        // What waits goes into blocks first, one in each commit, and the build begins in the commit
-        // of the last.
+        if *waited == 0 {
+            *waited = u64::from(partition.pending);
+        }
         let at = (&step.column, dimension);
         let to = (tuple, &mut partition);
         let done = ungrouped_blocks::write_block(changes, at, to, &mut held, STEP_SLOTS as usize)?;
-        if partition.pending > 0 {
+        *waited = waited
+            .saturating_sub(done)
+            .min(u64::from(partition.pending));
+        if *waited > 0 {
             return Ok(done);
         }
         let next = VectorNumber::NextPartition(vector);
@@ -435,7 +445,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             u32::try_from(number).map_err(|_| crate::types::Error::PartitionNumbersUsedUp)?;
         changes.put_vector_number(next, u64::from(number) + 1)?;
         let slots = partition.ivf.map_or(0, |ivf| ivf.slots) + partition.ungrouped_slots;
-        let stale = slots > partition.live;
+        let stale = slots + u64::from(partition.pending) > partition.live;
         let grouped = sized(&step.column, vectors) && slots >= step.column.grouped_from();
         let mut groups = if grouped { groups_for(slots) } else { 1 };
         let mut reusing = false;

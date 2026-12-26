@@ -76,18 +76,20 @@ impl EngineJob for WaitingVectors {
         Ok(step.go_on(Saved::Yes, n))
     }
 }
-fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
+fn save_step(step: vector::Step, store: &OpenStore, waited: &mut u64) -> Result<(Saved, u64)> {
     let mut staged = store.turn_for_job()?.begin()?;
     ordered(&store.work).vectors_compared += step.compared;
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
     }
     let vectors = ordered(&store.live).live(step.work.vector);
-    let done = vector::stage_step(step, staged.work().changes, vectors)?;
+    let mut left = *waited;
+    let done = vector::stage_step(step, staged.work().changes, vectors, &mut left)?;
     if staged.changes.is_empty() {
         return Ok((Saved::Overtaken, 0));
     }
     staged.commit(Bookkeeping)?;
+    *waited = left;
     Ok((Saved::Yes, done))
 }
 
@@ -119,8 +121,9 @@ impl EngineJob for IndexBuild {
         };
         drop((view, catalog));
         let save = match prepared {
-            Ok(Some(step)) => save_step(step, open),
+            Ok(Some(prepared)) => save_step(prepared, open, &mut step.counts.waited),
             Ok(None) => {
+                step.counts.waited = 0;
                 // What waited beside the build may be due for blocks now.
                 open.signal.name(commit::VECTORS);
                 return Ok(JobState::Done);
