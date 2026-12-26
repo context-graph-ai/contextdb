@@ -203,6 +203,108 @@ fn a_purge_cuts_off_a_reader_holding_an_older_view() {
     }
 }
 
+/// The first read of the file after a PURGE is on the disk fails, and the program lives on.
+#[test]
+fn a_purge_that_fails_after_its_save_still_stops_the_transactions_of_its_own_program() {
+    let folder = support::folder("purge-fails-after-save");
+    // Given a handle, the sync that saves the next commit reads the table `big` through it, more
+    // than the page cache holds, so that the next read goes to the file.
+    let given: Arc<Mutex<Option<Database>>> = Arc::default();
+    let refused = Arc::new(AtomicBool::new(false));
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(support::failing_storage({
+        let (given, refused) = (given.clone(), refused.clone());
+        let (header_written, fails) = (AtomicBool::new(false), AtomicBool::new(false));
+        move |call| {
+            match call {
+                support::Call::Write(0, _) if given.lock().unwrap().is_some() => {
+                    header_written.store(true, Ordering::SeqCst);
+                }
+                support::Call::Sync if header_written.swap(false, Ordering::SeqCst) => {
+                    let db = given.lock().unwrap().take().unwrap();
+                    let none = "SELECT id FROM big WHERE body = ''";
+                    assert!(support::ids(&db, none).is_empty());
+                    fails.store(true, Ordering::SeqCst);
+                }
+                support::Call::Read(..) if fails.swap(false, Ordering::SeqCst) => {
+                    refused.store(true, Ordering::SeqCst);
+                    return Err(std::io::Error::other("the disk failed"));
+                }
+                _ => (),
+            }
+            Ok(())
+        }
+    }));
+    let db = support::open_with(&folder, options).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    support::run(&db, "CREATE TABLE big (id INT PRIMARY KEY, body TEXT)");
+    let filling = db.transaction().unwrap();
+    for id in 1..=6000 {
+        let row = params! { "id" => id, "body" => support::letters(id, 3500) };
+        let insert = "INSERT INTO big VALUES ($id, $body)";
+        filling.execute(insert, &row).unwrap();
+    }
+    filling.commit().unwrap();
+    let open = db.transaction().unwrap();
+    let erased = "SELECT id FROM t WHERE id = 1";
+    assert_eq!(support::ids(&open, erased), [1]);
+    *given.lock().unwrap() = Some(db.clone());
+    let purged = db.execute("PURGE FROM t WHERE id = 1", &params! {});
+    assert!(
+        refused.load(Ordering::SeqCst),
+        "a read after the save was to fail: {purged:?}"
+    );
+    let read = open.execute(erased, &params! {});
+    assert!(
+        matches!(read, Err(Error::AuthoritativeErasure)),
+        "the PURGE is saved, so nothing answers with the row any more: {read:?}"
+    );
+    drop(open);
+    assert_eq!(support::ids(&db, "SELECT id FROM t ORDER BY id"), [2, 3]);
+}
+
+#[test]
+fn a_purge_whose_save_fails_has_erased_nothing() {
+    let folder = support::folder("purge-not-saved");
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut options = DatabaseOpenOptions::default();
+    options.storage = Some(support::failing_storage({
+        let (armed, readers) = (armed.clone(), folder.join("readers"));
+        move |call| {
+            // The header makes a commit the newest. A PURGE writes it with this folder held alone.
+            let header = matches!(call, support::Call::Write(0, _));
+            if header && armed.load(Ordering::SeqCst) {
+                let readers = std::fs::File::open(&readers).unwrap();
+                if readers.try_lock_shared().is_err() {
+                    armed.store(false, Ordering::SeqCst);
+                    return Err(std::io::Error::other("the disk failed"));
+                }
+            }
+            Ok(())
+        }
+    }));
+    let db = support::open_with(&folder, options).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let session = support::open_reader(&folder, None);
+    let held = session.into_one_moment().unwrap();
+    armed.store(true, Ordering::SeqCst);
+    db.execute("PURGE FROM t WHERE id < 3", &params! {})
+        .expect_err("it was not saved");
+    let all = "SELECT id FROM t ORDER BY id";
+    match held.execute(all, &params! {}) {
+        Ok(read) => assert_eq!(read.rows().len(), 3, "never too few rows"),
+        Err(ended) => assert!(matches!(ended, Error::AuthoritativeErasure), "{ended:?}"),
+    }
+    let again = support::open_reader(&folder, None);
+    assert_eq!(support::ids(&again, all), [1, 2, 3], "it reads all rows");
+    drop((held, again, db));
+    let db = support::open(&folder);
+    assert_eq!(support::ids(&db, all), [1, 2, 3], "nothing was erased");
+    support::close(db);
+}
+
 #[test]
 fn a_reader_in_another_process_reads_while_the_writer_commits() {
     if let Some(role) = support::role() {
