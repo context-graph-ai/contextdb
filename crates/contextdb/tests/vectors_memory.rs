@@ -1045,3 +1045,48 @@ fn a_commit_with_no_room_for_its_vector_records_changes_nothing() {
         "{refused} limits refused the commit; committed at the last: {committed}"
     );
 }
+
+/// A DELETE of vectors that wait for the index drops their records and tells the index nothing,
+/// so its commit does not hold the rows' scope labels beside what the statement staged: it goes
+/// through where half of those labels would not fit.
+#[test]
+fn a_delete_of_waiting_vectors_does_not_hold_their_scope_labels_at_commit() {
+    const ROWS: usize = 2_000;
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.memory_limit = contextdb::MemoryLimit::Bytes((256 * MIB) as u64);
+    let db = support::open_with(&support::folder("delete-waiting-labels"), options).unwrap();
+    let label = "private".repeat(1500);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100000");
+    support::run(
+        &db,
+        &format!(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT SCOPE_LABEL ('{label}'), \
+             v VECTOR(4)) HISTORY CURRENT ONLY SYNC OFF"
+        ),
+    );
+    for from in (0..ROWS).step_by(200) {
+        let tx = db.transaction().unwrap();
+        for id in from..from + 200 {
+            tx.execute(
+                "INSERT INTO t VALUES ($id, $label, [1.0, 2.0, 3.0, 4.0])",
+                &params! { "id" => id as i64, "label" => label.clone() },
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let tx = db.transaction().unwrap();
+    let deleted = support::run(&tx, "DELETE FROM t WHERE id > 0").rows_affected();
+    assert_eq!(deleted, ROWS as u64 - 1);
+    let room = ROWS * label.len() / 2;
+    db.set_memory_limit((support::used(&db) + room) as u64)
+        .unwrap();
+    if let Err(refused) = tx.commit() {
+        panic!(
+            "with {room} bytes free, half of what the labels take, the commit of a DELETE of \
+             waiting vectors was refused: {refused}"
+        );
+    }
+    assert_eq!(support::int(&db, "SELECT COUNT(*) FROM t"), 1);
+    db.verify().unwrap();
+}
