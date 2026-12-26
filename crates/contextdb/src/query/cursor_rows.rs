@@ -139,7 +139,7 @@ impl CursorRows {
                 check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
                 gateway.count_result_row(charge)?;
                 published += charge;
-                held.room(&mut page, usize::MAX)?;
+                held.reserve(&mut page)?;
                 page.push(std::mem::take(row));
                 Ok((true, (page.len() as u64) < rows))
             })?;
@@ -206,7 +206,7 @@ impl CursorRows {
             )?;
             gateway.count_result_row(charge)?;
             published += charge;
-            held.room(&mut page, usize::MAX)?;
+            held.reserve(&mut page)?;
             page.push(row);
             Ok((page.len() as u64) < rows)
         };

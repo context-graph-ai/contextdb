@@ -87,7 +87,7 @@ pub(crate) fn partitions(
     let mut vectors = Some(0_u64);
     let mut entries = Vec::new();
     partition::for_each(read, column, None, &mut |tuple, partition| {
-        held.room(&mut entries, usize::MAX)?;
+        held.reserve(&mut entries)?;
         held.grow(tuple.as_bytes().len() as u64)?;
         vectors = vectors.and_then(|sum| sum.checked_add(partition.live));
         entries.push((tuple.clone(), partition));

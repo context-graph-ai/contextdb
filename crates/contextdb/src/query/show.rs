@@ -186,7 +186,7 @@ pub(super) fn show(
             gateway.count_result_row(bytes)?;
         }
         if !setting {
-            assembled.room(&mut rows, usize::MAX)?;
+            assembled.reserve(&mut rows)?;
         }
         rows.push(row);
         Ok(())

@@ -283,7 +283,7 @@ pub(crate) fn unindexed_work(
             || due(&partition, column, vectors)
             || ivf_is_damaged(read, column.id, &partition, held)?
         {
-            held.room(&mut found, usize::MAX)?;
+            held.reserve(&mut found)?;
             held.grow(tuple.as_bytes().len() as u64)?;
             found.push((
                 partition.ivf.is_some(),
@@ -872,7 +872,7 @@ fn remove_departed(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Resu
         }
         let [(_, fence), _] = decode_departed(ground.read, &ground.partition, value)?;
         if fence <= cutoff {
-            held.room(left, SWEPT)?;
+            held.reserve_at_most(left, SWEPT)?;
             held.grow(key.as_bytes().len() as u64)?;
             left.push((key.clone(), fence));
         }

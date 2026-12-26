@@ -189,7 +189,7 @@ pub(crate) fn fill_default(
                 let (enters, _) = tuples(table, column, Some(&row), None, changes, &mut held)?;
                 let Some(tuple) = &enters else { continue };
                 held.grow((key.as_bytes().len() + tuple.as_bytes().len()) as u64)?;
-                held.room(&mut moves, BATCH)?;
+                held.reserve_at_most(&mut moves, BATCH)?;
                 moves.push(Move {
                     vector: column.id,
                     row: key,
@@ -512,7 +512,7 @@ fn moves(changes: &ChangeSet, catalog: &Catalog, held: &mut Lease) -> Result<Vec
                     _ => Vec::new(),
                 };
                 held.grow((bytes + quantized.len()) as u64)?;
-                held.room(&mut moves, usize::MAX)?;
+                held.reserve(&mut moves)?;
                 moves.push(Move {
                     vector: column.id,
                     row: key.clone(),

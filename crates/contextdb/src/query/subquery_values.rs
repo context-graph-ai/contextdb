@@ -83,7 +83,7 @@ impl List {
             None => None,
         };
         let Some(mut list) = list else {
-            held.room(values, usize::MAX)?;
+            held.reserve(values)?;
             values.push(value);
             return Ok(());
         };

@@ -1025,7 +1025,7 @@ impl<'a> Source<'a> {
         let mut held = lease.split(0);
         if let Some(reach) = path.named_row.as_ref().filter(|_| path.hidden_is_error) {
             self.named_rows(reach, |key| {
-                held.room(&mut keys, usize::MAX)?;
+                held.reserve(&mut keys)?;
                 held.grow(key.as_bytes().len() as u64)?;
                 keys.push(key.clone());
                 Ok(())

@@ -79,7 +79,7 @@ impl ExpiredRows {
                 }
                 step.memory.grow(key.as_bytes().len() as u64 + 64)?;
                 place = Some(query::index_place(&entry, &key, step.memory)?);
-                step.memory.room(&mut keys, 1024)?;
+                step.memory.reserve_at_most(&mut keys, 1024)?;
                 keys.push(key);
             }
             if keys.is_empty() {

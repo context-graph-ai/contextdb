@@ -114,7 +114,7 @@ impl<'a> Walk<'a> {
         let (mut indexes, mut maintained_counts, mut vectors) =
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for (at, table) in tables.iter().enumerate() {
-            answer.room(&mut report.tables, usize::MAX)?;
+            answer.reserve(&mut report.tables)?;
             answer.grow(table.name.len() as u64)?;
             report.tables.push(ContentSize {
                 table: table.name.clone(),

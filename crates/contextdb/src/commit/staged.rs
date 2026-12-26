@@ -236,7 +236,7 @@ impl Staged {
         for index in dropped {
             let row = vec![Value::Text(index)];
             held.grow(query::row_bytes(&row))?;
-            held.room(&mut rows, usize::MAX)?;
+            held.reserve(&mut rows)?;
             rows.push(row);
         }
         (self.kind, self.catalog) = (Staging::Schema, Arc::new(catalog));

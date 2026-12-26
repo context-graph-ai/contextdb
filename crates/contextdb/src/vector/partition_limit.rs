@@ -103,7 +103,7 @@ impl PartitionLimit {
     fn count(&mut self, at: (&VectorColumn, Key), arrived: bool, read: &dyn Read) -> Result<()> {
         let (col, place) = (at.0, (at.0.id, at.1));
         let (vector, tuple) = (place.0, &place.1);
-        self.notes.room(&mut self.noted, usize::MAX)?;
+        self.notes.reserve(&mut self.noted)?;
         self.notes.grow(tuple.as_bytes().len() as u64 + 16)?;
         let node = crate::memory::node::<((VectorId, Key), u64)>();
         self.reserved.grow(

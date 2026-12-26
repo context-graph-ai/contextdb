@@ -286,7 +286,7 @@ impl ChangeSet {
     }
 
     pub(super) fn write_room(&mut self, bytes: u64) -> Result<()> {
-        self.undo.room(&mut self.calls, usize::MAX)?;
+        self.undo.reserve(&mut self.calls)?;
         self.reserved.grow(bytes + self.drain_due())?;
         self.drain = true;
         Ok(())

@@ -76,7 +76,7 @@ pub(crate) fn run(
             let bytes = row_bytes(&row);
             held.grow(bytes)?;
             gateway.count_result_row(bytes)?;
-            held.room(&mut rows, usize::MAX)?;
+            held.reserve(&mut rows)?;
             rows.push(row);
         }
         return Ok(QueryResult::answer(
@@ -121,7 +121,7 @@ fn collect(
     let mut rows = Vec::new();
     source.rows(&mut held, &mut |row, bytes, held| {
         gateway.count_result_row(bytes)?;
-        held.room(&mut rows, usize::MAX)?;
+        held.reserve(&mut rows)?;
         rows.push(row);
         Ok(true)
     })?;

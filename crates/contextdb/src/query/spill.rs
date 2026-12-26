@@ -325,7 +325,7 @@ impl Sorted<'_> {
                 .put(&key, &row, bytes)
                 .map(|()| lease.shrink(bytes + beside)),
             Kept::Memory(heap) => {
-                self.lease.room(heap, usize::MAX)?;
+                self.lease.reserve(heap)?;
                 heap.push(Key(key, self.how.0, (row, bytes, beside)));
                 self.take_charge(lease, bytes + beside)
             }
@@ -358,7 +358,7 @@ impl<E: Formed> Rows<'_, E> {
                     .map(|()| lease.shrink(bytes))
             }
             Kept::Memory(rows) => {
-                self.lease.room(rows, usize::MAX)?;
+                self.lease.reserve(rows)?;
                 rows.push((row, bytes));
                 self.take_charge(lease, bytes)
             }

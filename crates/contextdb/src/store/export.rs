@@ -219,7 +219,7 @@ impl View {
                 )?,
                 _ => {
                     changes.write_room(bytes)?;
-                    changes.reserved.room(&mut changes.copied, usize::MAX)?;
+                    changes.reserved.reserve(&mut changes.copied)?;
                     changes.copied.push((kind, k.to_vec(), v.to_vec()));
                 }
             }

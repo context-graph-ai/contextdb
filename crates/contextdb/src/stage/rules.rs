@@ -163,7 +163,7 @@ impl Rules<'_> {
                     {
                         reserved.grow(NODE_BYTES * if reached.is_empty() { 4 } else { 1 })?;
                         reached.insert(next);
-                        reserved.room(&mut leave, usize::MAX)?;
+                        reserved.reserve(&mut leave)?;
                         leave.push(next);
                     }
                 }

@@ -618,7 +618,7 @@ pub(super) fn keep(
     if at >= most && beyond(best, &value) || best.get(at).is_some_and(|(_, held)| held == key) {
         return Ok(());
     }
-    lease.room(best, usize::MAX)?;
+    lease.reserve(best)?;
     lease.grow(bytes(key))?;
     best.insert(at, (value, key.clone()));
     trim(best, lease);
@@ -793,7 +793,7 @@ impl<'a> Scope<'a> {
         let mut keys = Vec::new();
         for leading in tuples.iter().filter(|_| !every) {
             held.grow(crate::store::encoded_len(leading) as u64)?;
-            held.room(&mut keys, usize::MAX)?;
+            held.reserve(&mut keys)?;
             keys.push(Key::from_values(leading, &[])?);
         }
         // A partition is named once, and not again under a key that begins as another does.

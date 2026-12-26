@@ -360,7 +360,7 @@ pub(super) fn values(
             Err(Error::Raised { message }) => SubqueryResult::Raised { message },
             Err(refused) => return Err(around(outer, query, refused)),
         };
-        pass.lease.room(&mut values, usize::MAX)?;
+        pass.lease.reserve(&mut values)?;
         values.push(Subquery {
             at: query.at.0,
             column_type,

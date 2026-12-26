@@ -660,7 +660,7 @@ impl<'c> Dispatch<'c> {
                     0 => &mut self.initial,
                     _ => &mut self.pending,
                 };
-                self.held.room(queue, usize::MAX)?;
+                self.held.reserve(queue)?;
                 queue.push_back(fired);
             }
         }

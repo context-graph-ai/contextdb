@@ -68,7 +68,7 @@ pub(crate) fn row_versions(
         for (at, _) in needed.iter().enumerate().filter(|(_, used)| !**used) {
             values[at + 1] = load(at)?;
         }
-        held.room(&mut rows, usize::MAX)?;
+        held.reserve(&mut rows)?;
         let bytes = decoded.bytes();
         decoded.give(&mut held, bytes);
         rows.push(values);

@@ -762,7 +762,7 @@ impl Found<'_> {
         if held.len() == HELD {
             self.screen_held(asked, at, held)?;
         }
-        self.lease.room(held, HELD)?;
+        self.lease.reserve_at_most(held, HELD)?;
         held.push((high, place));
         Ok(())
     }
@@ -857,7 +857,7 @@ impl Kept {
 
     /// Adds a slot to a list that holds fewer than `HELD`.
     fn keep(&mut self, high: f32, key: &Key, lease: &mut Lease) -> Result<()> {
-        lease.room(&mut self.slots, HELD)?;
+        lease.reserve_at_most(&mut self.slots, HELD)?;
         let key = key.as_bytes();
         let start = self.keys.len();
         if start + key.len() > self.key_room {

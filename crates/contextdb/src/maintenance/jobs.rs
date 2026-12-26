@@ -1149,7 +1149,7 @@ impl Jobs {
         let CommittedState { view, catalog } = open.last_committed_state()?;
         let mut rows = vec![];
         for s in ordered(&self.list).iter() {
-            held.room(&mut rows, usize::MAX)?;
+            held.reserve(&mut rows)?;
             held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
             if let Some(job) = s.job.name(&view, &catalog) {
                 rows.push(MaintenanceJob {
