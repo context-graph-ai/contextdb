@@ -430,6 +430,8 @@ impl ProgramSink {
                     step.state.count(|counts| counts.defer(1));
                     step.stopped_by(error)
                 }
+                // The store is closing: the answer in hand is saved, and the next event waits.
+                Err(Error::StoreClosed { .. }) => JobState::MoreToDo,
                 Err(e) => return Err(e),
             }
         } else if open.deliveries.connected(decl) {
