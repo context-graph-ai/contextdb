@@ -756,3 +756,20 @@ fn an_index_build_with_its_record_missing_is_damaged_and_made_again() {
         db.verify().expect("no block of the lost build is left");
     }
 }
+
+#[test]
+fn a_delete_of_every_row_removes_what_a_build_with_its_record_missing_wrote() {
+    for (phase, folder) in support::builds_without_record("missing-build-deleted") {
+        let db = support::open(&folder);
+        support::run(&db, "DELETE FROM docs");
+        support::close(db);
+        let left: Vec<_> = support::raw::vector_records(&folder).into_keys().collect();
+        assert!(
+            left.is_empty(),
+            "a partition with no row keeps no record, nor does its build, lost in phase {phase}: \
+             {left:?}"
+        );
+        let db = support::open(&folder);
+        db.verify().expect("an emptied store is sound");
+    }
+}
