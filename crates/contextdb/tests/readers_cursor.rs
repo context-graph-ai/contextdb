@@ -82,6 +82,37 @@ fn a_cursor_page_reads_its_own_rows() {
         let words =
             "only a SELECT or a SHOW reads through a cursor; run this statement without a cursor";
         assert_eq!(explained.to_string(), words);
+        // Whose name `x` is, a cursor, `execute` and `explain` say alike. The innermost SELECT has
+        // an `x` of its own, without such a column; and a UNION's ORDER BY reads what the UNION
+        // gives, so that the only `x` it can mean is the statement's around it.
+        for (sql, name) in [
+            (
+                "SELECT (SELECT (SELECT x.nope FROM t x) FROM t UNION ALL SELECT x.id FROM t x) \
+                 FROM t x",
+                "ColumnNotFound",
+            ),
+            (
+                "SELECT (SELECT id FROM t x UNION ALL SELECT id FROM t ORDER BY x.id) FROM t x",
+                "CorrelatedSubqueryNotSupported",
+            ),
+        ] {
+            let paged = session.open_cursor(sql, &params! {});
+            let refused = [
+                session.execute(sql, &params! {}).err(),
+                paged.and_then(|mut cursor| cursor.fetch(None)).err(),
+                session.explain(sql).err(),
+                session
+                    .execute(&format!("EXPLAIN {sql}"), &params! {})
+                    .err(),
+            ];
+            for (error, by) in refused
+                .iter()
+                .zip(["execute", "cursor", "explain", "EXPLAIN"])
+            {
+                let error = format!("{error:?}");
+                assert!(error.contains(name), "{by} says {error}, not {name}: {sql}");
+            }
+        }
         drop(session.open_cursor(sql, &q).unwrap());
         support::run(&db, "CREATE TABLE s (i INT PRIMARY KEY,c UUID CONTEXT_ID)");
         let p = params! {"c" => support::context(1)};
