@@ -19,13 +19,13 @@ mod observers;
 mod open;
 mod plugin;
 mod triggers;
-mod turn;
+mod transaction;
 pub use crate::events::CommitEvent;
 pub use observers::SubscriptionMetrics;
 pub(crate) use observers::{Sent, active};
 pub use triggers::InSave;
 pub(crate) use triggers::{ScheduleAnswer, Triggers, fire, running_here};
-pub(crate) use turn::{CommitKind, Draft, Stage};
+pub(crate) use transaction::{CommitKind, Draft, Stage};
 
 use crate::settings::{Declared, DiskLimit, MemoryLimit, StatementStatisticsLimit};
 use crate::types::excerpt;
@@ -293,7 +293,7 @@ pub(crate) struct OpenStore {
     disk: Mutex<Ceiling>,
     /// The commit lock: held from before a commit looks at the newest moment until it has
     /// replaced it.
-    pub(crate) committing: turn::Turn,
+    pub(crate) committing: transaction::Turn,
     callback_wait: Duration,
     /// What every statement and every transaction begins from. Held to copy it, to replace it
     /// and to read it again after a read that failed, never while a commit goes to the disk.
@@ -334,7 +334,7 @@ pub(crate) enum Staging {
 }
 
 /// The parts of staged work that a statement, an erasure or a maintenance step changes, lent
-/// by a [`turn::Stage`] or a [`Draft`] that keeps the work itself, so no work is put in another's place.
+/// by a [`transaction::Stage`] or a [`Draft`] that keeps the work itself, so no work is put in another's place.
 pub(crate) struct Work<'a> {
     pub(crate) changes: &'a mut ChangeSet,
     pub(crate) catalog: &'a mut Arc<Catalog>,
@@ -743,7 +743,7 @@ impl OpenStore {
             disk: Mutex::new(disk_started_under),
             quota,
             clock: options.clock.unwrap_or_else(system::machine_clock),
-            committing: turn::Turn::default(),
+            committing: transaction::Turn::default(),
             callback_wait: options.callback_wait.unwrap_or(Duration::from_secs(60)),
             newest: Ordered::new(newest),
             store,

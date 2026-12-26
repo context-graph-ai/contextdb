@@ -112,12 +112,12 @@ impl OpenStore {
         &self,
         reader: &query::Reader,
         count: bool,
-    ) -> Result<turn::Draft> {
+    ) -> Result<transaction::Draft> {
         let mut staged = self.begin()?;
         staged.number = self.execution_number(staged.changes.base())?;
         staged.source = CommitSource::User;
         staged.reader = reader.clone();
-        Ok(turn::Draft {
+        Ok(transaction::Draft {
             staged,
             transaction: count.then(|| self.transactions.clone()),
             next: None,
