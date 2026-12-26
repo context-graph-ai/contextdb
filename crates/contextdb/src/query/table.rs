@@ -901,6 +901,8 @@ impl<'a> Source<'a> {
         };
         // What is counted is charged every 1,024 and for the rest at the end.
         let (mut counted, work) = (0_u64, self.gateway.breaker());
+        // The limit is held only by what counts towards it: another count is never cut short.
+        let charged = charged && self.gateway.in_rows_examined();
         let most = match charged {
             true => most.min(work.left()),
             false => most,
