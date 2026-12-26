@@ -362,11 +362,11 @@ fn open_for_writing(
         Err(Error::OpenedPastDamage { error, .. }) => (Some(&**error), true),
         opened => (opened.as_ref().err(), false),
     };
-    let held = path.to_owned();
+    let store_path = path.to_owned();
     let waiting = match refused {
-        Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: held }),
+        Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: store_path }),
         Some(Error::HeldByReaders { .. }) if wait_for_readers => {
-            Some(Notice::WaitingForReaders { path: held })
+            Some(Notice::WaitingForReaders { path: store_path })
         }
         _ => None,
     };
