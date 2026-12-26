@@ -267,6 +267,8 @@ mod examples {
                 TextIsNotJson,
                 JsonFieldOperandsInvalid,
                 NotComparable { left, right },
+                CannotCast { from, to },
+                InvalidUuid { text },
                 IntegerOutOfRange,
                 DivisionByZero,
                 RemainderOfReal,
