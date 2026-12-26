@@ -77,6 +77,22 @@ impl Grouped {
 }
 
 impl Partition {
+    /// Bytes for slots in the block the next waiting vector goes into, which takes `bytes` there:
+    /// the last ungrouped block while it is open and has room for it, or a new one.
+    pub(super) fn room(&self, bytes: u64) -> u64 {
+        let room = u64::from(self.ungrouped_room);
+        if self.ungrouped_end > self.closed && room > 0 && room >= bytes {
+            return room;
+        }
+        BLOCK_BYTES as u64 - 4
+    }
+
+    /// How many of the waiting vectors, of which there is one at least, fill that block.
+    pub(super) fn fill_a_block(&self) -> usize {
+        let each = self.pending_bytes / u64::from(self.pending);
+        (self.room(each) / each).max(1) as usize
+    }
+
     /// The record of the partition, 113 bytes, every number low byte first: `number`, `live`,
     /// `ungrouped_end`, `ungrouped_start`, `closed`, `ungrouped_slots`, `slots_written`, one byte
     /// of flags (1: it has an IVF; 2: it is building one), the five numbers of the IVF in force,
@@ -174,8 +190,7 @@ impl Partition {
             || partition.assigned > partition.slots_written
             || partition.ungrouped_room as usize > BLOCK_BYTES - 4
             || pending * MIN_SLOT_BYTES > partition.pending_bytes
-            || (pending == 0 && partition.pending_bytes != 0)
-            || partition.pending_bytes > BLOCK_BYTES as u64 - 4
+            || partition.pending_bytes > pending * (BLOCK_BYTES as u64 - 4)
             || partition.building.is_some_and(|b| b.1 > read.commit().0)
         {
             return Err(read.damaged(Damage::Partition));

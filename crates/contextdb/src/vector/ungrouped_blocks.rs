@@ -10,24 +10,26 @@ use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
+use crate::settings::UnindexedVectorLimit;
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result};
 
-/// Find a partition whose waiting list has reached the declared limit. The scan does
-/// not need the writer's turn. Recheck it under the turn in [`write_waiting`].
+/// Whether the vectors that wait in a partition go into blocks now: as many wait as `limit` says,
+/// or, with no limit, more than a block holds.
+fn waited_enough(p: &Partition, limit: Option<u64>) -> bool {
+    match limit {
+        Some(limit) => p.pending > 0 && u64::from(p.pending) >= limit,
+        None => p.pending_bytes > BLOCK_BYTES as u64 - 4,
+    }
+}
+
+/// Finds a partition of `column` whose waiting vectors go into blocks now. The scan does not need
+/// the writer's turn: [`write_waiting`] asks again.
 pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Result<Option<Work>> {
     let mut due = None;
-    let Some(limit) = read
-        .setting(crate::settings::UnindexedVectorLimit as usize)?
-        .number()
-    else {
-        return Ok(None);
-    };
+    let limit = read.setting(UnindexedVectorLimit as usize)?.number();
     partition::for_each(read, column, None, &mut |tuple, p| {
-        if p.pending > 0
-            && u64::from(p.pending) >= limit
-            && due.as_ref().is_none_or(|w: &Work| p.number < w.number)
-        {
+        if waited_enough(&p, limit) && due.as_ref().is_none_or(|w: &Work| p.number < w.number) {
             due = Some(Work {
                 vector: column.id,
                 number: p.number,
@@ -39,8 +41,9 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
     Ok(due)
 }
 
-/// Stages the move into blocks of the waiting vectors [`waiting_partition`] found, 4,096 at most.
-/// Stages nothing when they no longer reach their limit. Answers how many.
+/// Stages one block of the waiting vectors [`waiting_partition`] found, 4,096 vectors at most, and
+/// answers how many.
+/// Stages nothing when they may wait again.
 pub(crate) fn write_waiting(
     changes: &mut ChangeSet,
     catalog: &Catalog,
@@ -53,22 +56,19 @@ pub(crate) fn write_waiting(
     let Some(p) = partition::find(&*changes, column, &work.tuple)? else {
         return Ok(0);
     };
-    let limit = changes
-        .setting(crate::settings::UnindexedVectorLimit as usize)?
-        .number();
-    if p.number != work.number || p.pending == 0 || limit.is_none_or(|n| u64::from(p.pending) < n) {
+    let limit = changes.setting(UnindexedVectorLimit as usize)?.number();
+    if p.number != work.number || !waited_enough(&p, limit) {
         return Ok(0);
     }
     let mut held = quota.lease(BLOCK_BYTES as u64, "maintenance")?;
     let pending = changes.vector_number(VectorNumber::Pending)?;
-    let most = (p.pending as usize).min(4096);
     let dimension = table.dimension(column).get();
     write_pending(
         changes,
         (column, dimension),
         (&work.tuple, p),
         &mut held,
-        most,
+        p.fill_a_block().min(4096),
         pending,
     )
 }

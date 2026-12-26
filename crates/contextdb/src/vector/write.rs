@@ -237,6 +237,7 @@ fn apply_moves<S: AsRef<[u8]>>(
     }
     let waited = changes.vector_number(VectorNumber::Pending)?;
     let mut pending = waited;
+    let limit = changes.setting(UnindexedVectorLimit as usize)?.number();
     let mut touched: BTreeMap<(VectorId, Key), Touched> = BTreeMap::new();
     let mut counts: BTreeMap<VectorId, Count> = BTreeMap::new();
 
@@ -301,11 +302,6 @@ fn apply_moves<S: AsRef<[u8]>>(
         if u64::from(entered.ungrouped_room) < more {
             entered.ungrouped_room = 0;
         }
-        let room = if entered.ungrouped_end > entered.closed && entered.ungrouped_room > 0 {
-            u64::from(entered.ungrouped_room)
-        } else {
-            (super::calculation::block::BLOCK_BYTES - 4) as u64
-        };
         let write_block =
             |changes: &mut ChangeSet, entered: &mut Partition, pending: &mut u64| -> Result<()> {
                 let record = VectorRecord::Partition(moved.vector, tuple);
@@ -319,14 +315,17 @@ fn apply_moves<S: AsRef<[u8]>>(
                     (column, dimension),
                     (tuple, *entered),
                     &mut held,
-                    entered.pending as usize,
+                    entered.fill_a_block(),
                     *pending,
                 )?;
                 *entered =
                     partition::find(&*changes, column, tuple)?.expect("a partition with blocks");
                 Ok(())
             };
-        if entered.pending > 0 && entered.pending_bytes + more > room {
+        // No UNINDEXED_VECTOR_LIMIT is set, and with it what waits is more than the block has room
+        // for: written before it comes in.
+        let full = entered.pending_bytes + more > entered.room(more);
+        if limit.is_none() && entered.pending > 0 && full {
             write_block(changes, entered, &mut pending)?;
         }
         entered.live += 1;
@@ -338,11 +337,8 @@ fn apply_moves<S: AsRef<[u8]>>(
         let waiting = VectorRecord::Pending(moved.vector, entered.number, &moved.row);
         changes.put_vector(waiting, moved.quantized.as_ref().to_vec())?;
         pending = plus(changes, pending, 1)?;
-        if changes
-            .setting(UnindexedVectorLimit as usize)?
-            .number()
-            .is_some_and(|n| u64::from(entered.pending) >= n)
-        {
+        // UNINDEXED_VECTOR_LIMIT is reached: one block of them is written with it.
+        if limit.is_some_and(|n| u64::from(entered.pending) >= n) {
             write_block(changes, entered, &mut pending)?;
         }
     }
