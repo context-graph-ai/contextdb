@@ -244,8 +244,7 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     drop(reader);
     db.set_disk_limit(u64::MAX).unwrap();
     // A COALESCE that gives text in the first rows and UUIDs in the later ones, the UUIDs through
-    // a COALESCE of a number, has no order on disk: the sort stays in memory and is refused for
-    // it, never part way through on disk.
+    // a COALESCE of a number, is sorted on disk as in memory: text before UUIDs, each in order.
     support::run(
         &db,
         "CREATE TABLE mix (id INTEGER PRIMARY KEY, t TEXT, u UUID, x INTEGER, b TEXT)",
@@ -268,7 +267,11 @@ fn rows_that_pass_through_a_statement_are_not_held_by_it() {
     }
     for key in ["COALESCE(t, u)", "COALESCE(COALESCE(x, u), t)"] {
         let sql = format!("SELECT id FROM mix ORDER BY {key}, b LIMIT 40");
-        assert_refused_by_the_memory_limit(&db, &sql);
+        assert_eq!(
+            support::ids(&db, &sql),
+            (1..=40).collect::<Vec<i64>>(),
+            "a sort of texts and UUIDs that does not fit in memory is made on disk: {sql}"
+        );
     }
     // The 24 MiB of `more` are the right side of a join no index serves, held on disk under
     // the values ON says equal, so each left row reads only the rows its value meets.
@@ -683,11 +686,48 @@ fn union_arms_and_with_names_in_a_long_statement_are_read_or_refused_on_a_small_
     });
 }
 
+/// A long AND is a run of conditions and no depth: a JOIN and a search answer it as a SELECT of
+/// one table does. In a child, for a stack that overflows takes the whole program with it.
+#[test]
+fn twenty_thousand_conditions_in_a_join_and_a_search_are_answered() {
+    let test = "twenty_thousand_conditions_in_a_join_and_a_search_are_answered";
+    if let Some(role) = support::role() {
+        if role.name == "join" {
+            on_a_small_stack("ands-in-a-join", |db| {
+                let ands = " AND a.id > -1".repeat(20_000);
+                let sql = format!(
+                    "SELECT a.id FROM t AS a JOIN t AS b ON b.id = a.id WHERE b.id = 1{ands}"
+                );
+                assert_eq!(support::rows(db, &sql), [[Value::Int64(1)]]);
+                Vec::new()
+            });
+        } else {
+            on_a_small_stack("ands-beside-a-search", |db| {
+                support::run(db, "CREATE TABLE v (id INTEGER PRIMARY KEY, at VECTOR(2))");
+                support::run(db, "INSERT INTO v (id, at) VALUES (1, [1.0, 0.0])");
+                let ands = " AND id > -1".repeat(20_000);
+                let sql = format!(
+                    "SELECT id FROM v WHERE id > 0{ands} ORDER BY at <=> [1.0, 0.0] LIMIT 1"
+                );
+                assert_eq!(support::rows(db, &sql), [[Value::Int64(1)]]);
+                Vec::new()
+            });
+        }
+        return support::say(format!("answered {}", role.name));
+    }
+    for role in ["join", "search"] {
+        let folder = support::folder(&format!("ands-{role}"));
+        let mut child = support::Child::start(test, role, &folder);
+        child.expect(&format!("answered {role}"));
+        child.end();
+    }
+}
+
 #[test]
 fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_equal() {
     // One reader holds every row in memory, the other moves them to `spill/`. TEXT that reads as
     // a UUID or a VECTOR equals it in SQL but is written apart on disk: the reader on disk gives
-    // the answer the reader in memory gives, or refuses, and never another answer.
+    // the answer the reader in memory gives, and never another answer.
     let folder = support::folder("equal-across-types");
     let db = support::open(&folder);
     let pad = |n: i64| support::letters(n, MIB / 2);
@@ -765,19 +805,8 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
         support::open_reader(&folder, Some(16 << 20)),
     ];
     let on = "ON COALESCE(l.n, l.t) = COALESCE(r.n, r.u) AND r.pad <> ''";
-    // What each reader gives: two numbers, or a refusal that says this. A reader on disk refuses
-    // a key whose values the bytes there do not find as SQL does.
-    let (both, refused) = (
-        |n| [Ok(n), Ok(n)],
-        |n| {
-            [
-                Ok(n),
-                Err(
-                    "cannot have values of two types in one place of its key, or a VECTOR with NaN",
-                ),
-            ]
-        },
-    );
+    // What each reader gives: two numbers, or a refusal that says this.
+    let both = |n| [Ok(n), Ok(n)];
     let cases = [
         (
             format!("SELECT COUNT(*), MAX(r.id) FROM l JOIN r {on}"),
@@ -797,7 +826,7 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             "WITH w AS (SELECT COALESCE(n, t, v) AS k, id FROM g) \
              SELECT COUNT(*) AS c, MIN(id) AS m FROM w GROUP BY k ORDER BY c DESC, m LIMIT 1"
                 .to_owned(),
-            refused([1, 1]),
+            both([1, 1]),
         ),
         (
             "SELECT COUNT(*), MAX(id) FROM l WHERE t IN (SELECT COALESCE(t, d) FROM k)".to_owned(),
@@ -816,12 +845,30 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
             "SELECT COUNT(*), MAX(id) FROM l WHERE t IN (SELECT COALESCE(t, d) FROM m)".to_owned(),
             both([1, 1]),
         ),
-        // A vector with NaN has no order on disk: the reader there refuses to group by it.
+        // A vector with NaN equals none, and has its place in the order all the same.
         (
             "WITH w AS (SELECT COALESCE(n, $nan) AS k, t, id FROM h) \
              SELECT COUNT(*) AS c, MIN(id) AS m FROM w GROUP BY k, t ORDER BY c DESC, m LIMIT 1"
                 .to_owned(),
-            refused([1, 1]),
+            both([1, 1]),
+        ),
+        // The 41 values of `k` are all different, and `m` adds the one text that `k` has not.
+        (
+            "WITH w AS (SELECT DISTINCT COALESCE(t, d) AS c FROM k) SELECT COUNT(*), COUNT(c) FROM w"
+                .to_owned(),
+            both([41, 41]),
+        ),
+        (
+            "WITH w AS (SELECT COALESCE(t, d) AS c FROM k UNION SELECT COALESCE(t, d) FROM m) \
+             SELECT COUNT(*), COUNT(c) FROM w"
+                .to_owned(),
+            both([42, 42]),
+        ),
+        (
+            "WITH w AS (SELECT COUNT(*) AS n FROM k GROUP BY COALESCE(t, d)) \
+             SELECT COUNT(*), MAX(n) FROM w"
+                .to_owned(),
+            both([41, 1]),
         ),
     ];
     let nan = params! { "nan" => Value::Vector(vec![f32::NAN]) };
@@ -835,6 +882,45 @@ fn an_answer_on_disk_is_the_answer_in_memory_when_sql_calls_values_of_two_types_
                 (answer, expected) => panic!("{sql}: {answer:?}, not {expected:?}"),
             }
         }
+    }
+    // The order over values of two types, up and down, with keys that all differ: on disk it is
+    // the one in memory, and down is up read from its end.
+    let ids = |reader: &contextdb::ReadSession, sql: &str| -> Vec<Vec<Value>> {
+        let answer = reader.execute(sql, &nan);
+        let answer = answer.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        answer.rows().to_vec()
+    };
+    for (table, key, rows) in [
+        ("k", ["COALESCE(t, d)", "COALESCE(t, d) DESC"], 41),
+        ("g", ["COALESCE(n, t, v)", "COALESCE(n, t, v) DESC"], 42),
+        (
+            "h",
+            ["COALESCE(n, $nan), t", "COALESCE(n, $nan) DESC, t DESC"],
+            42,
+        ),
+    ] {
+        let [up, down] = key.map(|key| {
+            let sql = format!("SELECT id FROM {table} ORDER BY {key}");
+            let [in_memory, on_disk] = [0, 1].map(|at| ids(&readers[at], &sql));
+            assert_eq!(
+                on_disk, in_memory,
+                "a sort on disk has the order of one in memory: {sql}"
+            );
+            assert_eq!(on_disk.len(), rows, "each row once: {sql}");
+            on_disk
+        });
+        assert!(
+            up.iter().eq(down.iter().rev()),
+            "{table}: DESC is the order of ASC from its end, whatever types the key has"
+        );
+    }
+    // A key that a subquery gives says nothing of its type before it runs. It is one value for
+    // every row, so the key after it orders them as it does alone.
+    let alone = ids(&readers[0], "SELECT id FROM r ORDER BY pad");
+    assert_eq!(alone.len(), 64);
+    let by_subquery = "SELECT id FROM r ORDER BY (SELECT MAX(id) FROM l), pad";
+    for reader in &readers {
+        assert_eq!(ids(reader, by_subquery), alone, "{by_subquery}");
     }
 }
 
