@@ -197,7 +197,7 @@ impl<'a> Walk<'a> {
                     })),
                 }
             }
-            Record::Event(id, value) => self.events.meet(view, id, value, &mut loaded),
+            Record::Event(id, value) => self.events.check_event(view, id, value, &mut loaded),
             Record::Vector(id, block, record, value) => {
                 self.vector(id, block, record, value, bytes)
             }
@@ -485,7 +485,13 @@ impl EventsMet {
     /// Checks one saved event: its header and body must read as an event, and it must follow
     /// the event before it. Inside a commit the indexes rise across gaps left by retention.
     /// A retained commit ends with its summary.
-    fn meet(&mut self, view: &View, id: EventId, value: &[u8], lease: &mut Lease) -> Result<()> {
+    fn check_event(
+        &mut self,
+        view: &View,
+        id: EventId,
+        value: &[u8],
+        lease: &mut Lease,
+    ) -> Result<()> {
         let invalid = || view.damaged(Damage::EventRecord);
         if id.commit() == crate::types::TxId(0) || id.commit() > view.commit() {
             return Err(invalid());
