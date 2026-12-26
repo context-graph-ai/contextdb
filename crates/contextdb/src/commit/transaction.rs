@@ -175,9 +175,11 @@ impl<'a> StagedUnderLock<'a> {
         to_store: ToStore,
     ) -> std::result::Result<(T, SavedUnderLock<'a>), Refusal> {
         let (open, staged) = (self.guard.open, &mut self.staged);
+        // Declared here, so that work refused by a trigger is rolled back before it goes.
+        let mut overtaken = None;
         let saved = staging_result.map(|value| {
-            let written = settle_rows(open, staged).and_then(|overtaken| {
-                let written = save(open, staged, overtaken, kind, to_store);
+            let written = settle_rows(open, staged, &mut overtaken).and_then(|()| {
+                let written = save(open, staged, overtaken.take(), kind, to_store);
                 open.count_rows_read(staged);
                 written
             });
@@ -209,10 +211,10 @@ impl<'a> StagedUnderLock<'a> {
     }
 }
 
-/// Brings the rows up to the last committed state and runs the triggers. Answers the state the
-/// transaction began on when another commit got in since.
-fn settle_rows(open: &OpenStore, staged: &mut Staged) -> Result<Option<View>> {
-    let overtaken = open.move_onto_last_committed_state(staged)?;
+/// Brings the rows up to the last committed state and runs the triggers. `overtaken` gets the
+/// state the transaction began on when another commit got in since.
+fn settle_rows(open: &OpenStore, staged: &mut Staged, overtaken: &mut Option<View>) -> Result<()> {
+    *overtaken = open.move_onto_last_committed_state(staged)?;
     // Ended twice, so that the triggers see every row, and the checks see what the triggers wrote.
     let end_part = |staged: &mut Staged| {
         let (changes, passes) = (&mut staged.changes, &mut staged.passes);
@@ -220,8 +222,7 @@ fn settle_rows(open: &OpenStore, staged: &mut Staged) -> Result<Option<View>> {
     };
     end_part(staged)?;
     fire(open, staged)?;
-    end_part(staged)?;
-    Ok(overtaken)
+    end_part(staged)
 }
 
 /// Checks the work, stages what follows from it, and saves it all at once. Answers nothing when
