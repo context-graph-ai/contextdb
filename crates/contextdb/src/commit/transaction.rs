@@ -138,7 +138,7 @@ impl<'a> Guard<'a> {
             match work(self) {
                 Err(Refused {
                     again: Some(guard), ..
-                }) => self = guard,
+                }) => self = *guard,
                 done => return done.map_err(|refused| refused.error),
             }
         }
@@ -214,7 +214,7 @@ impl<'a> StagedUnderLock<'a> {
             Err(error) => (None, error),
         };
         let StagedUnderLock { staged, guard } = self;
-        let mut error = guard.telling_deleted_events(error);
+        let mut error = disk_control::telling_deleted_events(error, guard.events_deleted.get());
         // The plug-in hears of every commit.
         let code_ran = staged.program_code_ran || value.is_some() && open.plugin.is_some();
         if value.is_some() {
@@ -228,7 +228,7 @@ impl<'a> StagedUnderLock<'a> {
         let made_room = guard.make_room_after_refusal(&mut error, missing_pages)?;
         Err(Refused {
             error,
-            again: (made_room && !code_ran).then_some(guard),
+            again: (made_room && !code_ran).then(|| Box::new(guard)),
         })
     }
 }
@@ -417,7 +417,7 @@ impl<'a> CommitKind<'a> {
 pub(super) struct Refused<'a> {
     error: Error,
     /// The commit lock, still held, when something gave way for the write and it can run again.
-    again: Option<Guard<'a>>,
+    again: Option<Box<Guard<'a>>>,
 }
 
 impl From<Error> for Refused<'_> {

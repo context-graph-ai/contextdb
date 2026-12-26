@@ -26,6 +26,7 @@ pub(super) fn to_disk(
         match &written {
             Err(refused) if !staged.changes.streaming() && guard.end_reads_after(refused)? => {
                 staged.changes.missing_pages = None;
+                drop(staged.changes.rebase(open.last_committed_state()?.view));
                 written = to_store(open, &mut staged.changes);
             }
             _ => break,

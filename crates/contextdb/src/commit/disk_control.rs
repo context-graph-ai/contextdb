@@ -136,7 +136,7 @@ impl OpenStore {
         let (mut asked, mut events_deleted) = (false, false);
         loop {
             let guard = self.acquire_commit_lock();
-            let guard = guard.map_err(|error| telling_deleted_events(events_deleted, error))?;
+            let guard = guard.map_err(|error| telling_deleted_events(error, events_deleted))?;
             guard.events_deleted.set(events_deleted);
             let (immediate, checked) = check()?;
             if immediate {
@@ -319,7 +319,8 @@ impl OpenStore {
         let why = DiskShort;
         let deleted =
             guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, why, scan);
-        let deleted = deleted.map_err(|error| guard.telling_deleted_events(error))? > 0;
+        let deleted =
+            deleted.map_err(|error| telling_deleted_events(error, guard.events_deleted.get()))? > 0;
         if deleted {
             guard.events_deleted.set(true);
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
@@ -415,6 +416,8 @@ impl Guard<'_> {
         let until = wait.then(|| *self.waits_until.get_or_init(until));
         for held in READS_GIVE {
             if self.ends_reads && self.open.store.end_reads(held, until)? {
+                // The pages were given back by a commit that a view opened before it does not see.
+                ordered(&self.open.last_committed_state).view = None;
                 return Ok(true);
             }
         }
@@ -448,11 +451,6 @@ impl Guard<'_> {
             *help = gave;
         }
         Ok(true)
-    }
-
-    /// `error`, which says so when old events went for the room of this work.
-    pub(super) fn telling_deleted_events(&self, error: Error) -> Error {
-        telling_deleted_events(self.events_deleted.get(), error)
     }
 
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
@@ -506,7 +504,7 @@ impl Guard<'_> {
 }
 
 /// A refusal by a full disk says so when old events were `deleted` for the write before it.
-fn telling_deleted_events(deleted: bool, mut error: Error) -> Error {
+pub(super) fn telling_deleted_events(mut error: Error, deleted: bool) -> Error {
     if let Error::DiskFull { events, .. } = &mut error
         && deleted
     {
