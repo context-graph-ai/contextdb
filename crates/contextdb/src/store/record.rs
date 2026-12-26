@@ -370,7 +370,7 @@ fn put_long(out: &mut impl Write, tag: u8, bytes: &[u8]) {
 
 /// A stored row's record as it was written, the one way a stored row is read; a block that does
 /// not decode to its length is damage. Its buffer is admitted before expansion.
-pub(super) fn plain<'a>(
+pub(super) fn unpack_row<'a>(
     row: &'a [u8],
     cover: &mut PeakLease,
 ) -> Stored<std::borrow::Cow<'a, [u8]>> {
@@ -398,7 +398,7 @@ pub(super) fn unsqueeze(
 
 /// Reads cells only after their lengths, tags and payloads have been checked.
 pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
-    let row = plain(row, cover)?;
+    let row = unpack_row(row, cover)?;
     let (written, cells) = match row.split_first_chunk::<5>() {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
         _ => (None, row.as_ref()),

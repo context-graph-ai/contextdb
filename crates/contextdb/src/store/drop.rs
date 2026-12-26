@@ -387,7 +387,7 @@ pub(super) fn write(
                     let Some(row) = rows.get(key)? else {
                         return Ok(None);
                     };
-                    let plain = record::plain(row.value(), &mut second)?;
+                    let plain = record::unpack_row(row.value(), &mut second)?;
                     Ok(record::without_cell(&plain, slot)?.and_then(|cell| cell.1))
                 };
                 let mut last: Option<(Vec<u8>, Option<Beside>)> = None;
@@ -460,7 +460,7 @@ fn rewrite(
         // The record is copied out, so that no page is lent while the table changes.
         let (key, without) = {
             let (key, row) = next?;
-            let plain = record::plain(row.value(), cover)?;
+            let plain = record::unpack_row(row.value(), cover)?;
             cover.cover(2 * plain.len() as u64)?;
             (key.value().to_vec(), record::without_cell(&plain, slot)?)
         };
