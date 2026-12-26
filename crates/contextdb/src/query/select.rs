@@ -381,7 +381,7 @@ pub(super) fn one<'a>(
                 if matches!(explained, Plan::Select(top) if std::ptr::eq(top, select)) {
                     inner.retain(|line| line == "Sort" || line.starts_with("search: "));
                 }
-                inner.push(super::show::searched(&search)?);
+                inner.push(super::explain::searched(&search)?);
                 said.replace(inner);
             }
             (Box::new(search), select.order_by.len() == 1)

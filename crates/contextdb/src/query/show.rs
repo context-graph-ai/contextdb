@@ -1,30 +1,23 @@
 //! One dispatcher for declared settings and table-driven reports.
 
 use crate::settings::{DiskLimit, MemoryLimit, UnindexedVectorLimit};
-use crate::types::excerpt;
-use crate::user_texts::{PlanLine, Quantity, Recovery};
-use std::cell::RefCell;
+use crate::user_texts::{Quantity, Recovery};
 use std::collections::HashMap;
 
 use serde_json::json;
 
 use super::expression::{EvalContext, Kept};
-use super::select::{self, Given};
-use super::vector_search::{self, Scope, Search};
-use super::{Gateway, QueryResult, Reports, Visible};
-use super::{filter, subquery, table};
+use super::select::Given;
+use super::{Gateway, QueryResult, Reports};
 use crate::memory::{Lease, Quota};
-use crate::schema::{
-    Catalog, Compaction, Function, Quantization, RowRead, Table, VectorColumn, render,
-};
+use crate::schema::{Catalog, Compaction, Quantization, Table, VectorColumn};
+use crate::sql::Plan;
 use crate::sql::ast::{Report, Show};
-use crate::sql::{Expr, Plan};
 use crate::store::{Key, Read, ReportedJobs, VectorNumber};
 use crate::types::{
-    ColumnType, Damage, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode,
-    run_state,
+    Damage, Error, Result, SinkOverflowPolicy, Value, VectorIndexRef, VectorSearchMode, run_state,
 };
-use crate::vector::{self, Inspected, Nearest, Route, State};
+use crate::vector::{self, Inspected, State};
 
 const INDEX_FIELDS: [&str; 32] = [
     "table",
@@ -571,7 +564,7 @@ fn text(word: &str) -> Value {
     Value::Text(word.to_owned())
 }
 
-fn mode_name(mode: VectorSearchMode) -> &'static str {
+pub(super) fn mode_name(mode: VectorSearchMode) -> &'static str {
     match mode {
         VectorSearchMode::Auto => "AUTO",
         VectorSearchMode::Exact => "EXACT",
@@ -599,13 +592,13 @@ fn recovery(state: State) -> Recovery {
 }
 
 /// The names of the PARTITION_KEY columns as a JSON array.
-fn key_columns(column: &VectorColumn) -> String {
+pub(super) fn key_columns(column: &VectorColumn) -> String {
     json!(column.partition_key).to_string()
 }
 
 /// A partition's key tuple as a JSON object of the key columns, in declared order, and their
 /// values.
-fn key_object(column: &VectorColumn, tuple: &Key) -> String {
+pub(super) fn key_object(column: &VectorColumn, tuple: &Key) -> String {
     let values = tuple.values().unwrap_or_default();
     let members = column
         .partition_key
@@ -709,347 +702,4 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
         ivf(part.probes),
         text(&recovery(part.state).to_string()),
     ]
-}
-
-/// What a statement would do, as text of one `name: value` to a line, made ready as running
-/// it makes it with `params` and no row read. For a similarity search: its table and column, the mode asked for and
-/// the one in force, the column's `INDEXING_THRESHOLD`, how many partitions the filter selects, and
-/// for each of them how it is searched; the path of the filter; then what refuses the search,
-/// or `none`. A partition named through a `$name` with no value is not known: every partition
-/// is then listed, and the line of their count says so. A narrowed handle is told no count.
-/// For any other statement: the path each table is read by, and each count read from a kept
-/// number.
-pub(crate) fn explain(
-    plan: &Plan,
-    params: &HashMap<String, Value>,
-    gateway: Gateway<'_>,
-    read: &dyn Read,
-    quota: &Quota,
-    (now, parsing): (i64, u64),
-) -> Result<crate::Owned<String>> {
-    let given = (gateway, read, quota);
-    let (said, mut held) = check_and_explain(plan, params, given, (now, Some(parsing)))?;
-    if said.is_empty() {
-        return Err(Error::ExplainNotSupported);
-    }
-    let text = said.join("\n");
-    drop(said);
-    held.shrink(held.bytes().saturating_sub(text.capacity() as u64));
-    Ok(crate::Owned::charged(text, held))
-}
-
-/// Checks a function's plan without running it. Refuses built-in names and
-/// resolves statement references. RAISE is checked without raising its message.
-/// Bind each reference with its declared type. Actual values are checked
-/// when the trigger or sink runs the plan.
-pub(crate) fn check_function(
-    function: &Function,
-    gateway: Gateway<'_>,
-    read: &dyn Read,
-    quota: &Quota,
-) -> Result<()> {
-    let name = &function.declared.name;
-    let built_in = crate::sql::AGGREGATES
-        .iter()
-        .chain(&["raise", "row_number"])
-        .any(|a| a.eq_ignore_ascii_case(name));
-    if built_in || super::expression::scalar(name).is_some() {
-        return Err(Error::FunctionBuiltIn {
-            name: excerpt(name),
-        });
-    }
-    let mut held = quota.lease(0, "query")?;
-    let mut params = HashMap::new();
-    let mut has_text = false;
-    if let RowRead::Columns { table, columns } = &function.reads {
-        let firing = gateway.policy().require_table(table)?;
-        let entry = crate::memory::node::<(String, Value)>() + 1;
-        held.grow(
-            columns
-                .iter()
-                .map(|c| entry + (table.len() + c.len()) as u64)
-                .sum(),
-        )?;
-        params.reserve(columns.len());
-        for column in columns {
-            let at = firing.column(column)?;
-            // A vector search checks dimension, and LIMIT and OFFSET require a
-            // nonnegative integer. No spelling of TEXT represents every possible
-            // conversion, so leave the value absent until the row is available.
-            let value = match firing.meta.columns[at].column_type {
-                ColumnType::Integer => Value::Int64(0),
-                ColumnType::Real => Value::Float64(0.0),
-                ColumnType::Boolean => Value::Bool(false),
-                ColumnType::Text => {
-                    has_text = true;
-                    held.grow(entry + column.len() as u64)?;
-                    params.insert(crate::schema::param_name("", column), Value::Null);
-                    Value::Null
-                }
-                ColumnType::Json => Value::Json(serde_json::Value::Null),
-                ColumnType::Timestamp => Value::Timestamp(0),
-                ColumnType::TxId => Value::TxId(Default::default()),
-                ColumnType::Uuid => Value::Uuid(Default::default()),
-                ColumnType::Vector(n) => {
-                    held.grow((n * size_of::<f32>()) as u64)?;
-                    Value::Vector(vec![0.0; n])
-                }
-            };
-            params.insert(crate::schema::param_name(table, column), value);
-        }
-    }
-    // SQL requires an identifier after $. In a private copy, $.column marks
-    // unknown TEXT without making distinct columns equal. LIMIT and OFFSET
-    // still use the original names, as does the plan kept for firing.
-    let mut plan = std::borrow::Cow::Borrowed(&function.plan);
-    if has_text {
-        held.grow(crate::sql::planning(&function.declared.text))?;
-        subquery::parameters(plan.to_mut(), &|name| {
-            if let Some(dot) = name.find('.')
-                && params.contains_key(&name[dot..])
-            {
-                name.drain(..dot);
-            }
-        });
-    }
-    check_and_explain(&plan, &params, (gateway, read, quota), (0, None)).map(drop)
-}
-
-/// Runs the checks EXPLAIN runs on `plan`, with `params` bound and no row read, and returns the
-/// lines EXPLAIN prints for it, with the lease that holds their memory. With no `parsing`, the
-/// size of an EXPLAIN's own text, it checks and plans no search.
-fn check_and_explain(
-    plan: &Plan,
-    params: &HashMap<String, Value>,
-    (gateway, read, quota): (Gateway<'_>, &dyn Read, &Quota),
-    (now, parsing): (i64, Option<u64>),
-) -> Result<(Vec<String>, Lease)> {
-    let catalog = gateway.policy();
-    let named = subquery::tables_read(plan, Some(catalog), None)?;
-    let bytes: u64 = named
-        .iter()
-        .filter_map(|n| catalog.table(n))
-        .map(|t| t.heap)
-        .sum();
-    let held = RefCell::new(quota.lease(3 * (parsing.unwrap_or(0) + bytes), "explanation")?);
-    let said = RefCell::new(Vec::new());
-    let kept = super::Kept::new(quota.peak_lease("expression evaluation")?);
-    let mut ctx = EvalContext::new(params, now, &kept);
-    (ctx.said, ctx.explained, ctx.held) = (Some(&said), parsing.map(|_| plan), Some(&held));
-    let given = Given {
-        params,
-        gateway,
-        read,
-        quota,
-        ctx,
-        named: None,
-        bound: None,
-    };
-    let mut filter_lease = quota.lease(0, "query")?;
-    let mut graph_columns = Vec::new();
-    match plan {
-        Plan::Select(select) => {
-            drop(select::select(
-                select,
-                &given,
-                &mut graph_columns,
-                &mut filter_lease,
-            )?);
-        }
-        Plan::Insert(insert) => {
-            let table = catalog.require_table(&insert.table)?;
-            table.insert(insert)?;
-            said.borrow_mut()
-                .push(format!("Insert(table={})", table.name));
-        }
-        Plan::Delete(delete) => path(&given, &delete.table, delete.where_clause.as_ref(), &[])?,
-        Plan::Update(update) => {
-            let filter = update.where_clause.as_ref();
-            path(&given, &update.table, filter, &update.assignments)?;
-        }
-        _ => {}
-    }
-    subquery::written(plan, &given, &mut filter_lease)?;
-    Ok((said.take(), held.into_inner()))
-}
-
-/// Says the path the rows of the table `name` that pass `filter` are read by, with no index
-/// over a column `set` assigns walked.
-fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]) -> Result<()> {
-    let table = given.gateway.policy().require_table(name)?;
-    let set = table.targets(set.iter().map(|(name, _)| name))?;
-    let mut filter_lease = given.quota.lease(0, "query")?;
-    let visible = Visible::new(table, given.gateway, &mut filter_lease)?;
-    let source = table::Source::new(filter, &given.ctx, given.read, visible);
-    source.say(&[], &[], &set)
-}
-
-/// The explanation of a similarity search, as it is planned.
-pub(super) fn searched(search: &Search) -> Result<String> {
-    let (table, vector, select, given) = (search.table, search.vector, search.select, search.given);
-    let further = usize::from(select.order_by.len() > 1);
-    let k = search.most.saturating_add(further);
-    let (mode, reader) = (&select.use_vector, given.gateway.identity());
-    let (bound, filter) = vector_search::bound(select, &given.ctx);
-    let mode = mode.unwrap_or_else(|| vector.mode());
-    let scope = Scope::new(table, search.qualifier, vector, given);
-    // A narrowed handle is told nothing the state of the index decides: no partition is planned.
-    let narrowed = !reader.is_admin();
-    let mut lines = vec![
-        format!("search: {}", table.vector_ref(vector)),
-        format!("requested_mode: {}", mode_name(mode)),
-        format!("effective_indexing_threshold: {}", vector.index_at()),
-        format!("partition_key_columns: {}", key_columns(vector)),
-    ];
-    if let Some(n) = vector.probes {
-        lines.push(format!("effective_probes: {n} (declared)"));
-    }
-    if let Some((most, equal)) = bound {
-        let op = if equal { "<=" } else { "<" };
-        lines.push(format!("distance_bound: {op} {most}"));
-    }
-    let (keys, on_rows) = scope.keys(filter.as_ref())?;
-    let matching = |tuple: &Key| scope.matches(tuple);
-    let every = scope.unbound.take().pop();
-    // The list is let go with the text made from it; a reader with no partition plans none.
-    let mut lease = given.quota.lease(0, "query")?;
-    let planned = match &keys {
-        Some(scope) if !narrowed => {
-            let nearest = Nearest {
-                count: None,
-                table: table.id,
-                vector: vector.id,
-                column: vector,
-                mode,
-                scope,
-                matching: Some(&matching),
-                query: &[],
-                k,
-                ranked: false,
-                bound: None,
-                filtered: on_rows,
-            };
-            vector::plan(&nearest, given.read, &mut lease)?
-        }
-        _ => Vec::new(),
-    };
-
-    let names = vector.partition_key.iter().map(String::len).sum::<usize>();
-    let fixed = 128 * vector.partition_key.len() + 6 * (64 + size_of::<String>());
-    let bytes = planned
-        .iter()
-        .map(|p| 3 * (6 * (p.tuple.as_bytes().len() + names) + fixed) as u64)
-        .sum();
-    let held = given.ctx.held.expect("explanation lease");
-    held.borrow_mut().grow(bytes)?;
-    let allowed: u64 = planned.iter().map(|partition| partition.live).sum();
-    // AUTO over fewer vectors than the column's size is EXACT, as the search settles it.
-    let resolved = match mode {
-        VectorSearchMode::Auto if allowed < vector.index_at() => VectorSearchMode::Exact,
-        mode => mode,
-    };
-    // A narrowed handle is told no count of vectors or partitions.
-    if !narrowed {
-        lines.insert(2, format!("resolved_mode: {}", mode_name(resolved)));
-        lines.insert(4, format!("aggregate_allowed_vectors: {allowed}"));
-        lines.push(match &every {
-            None => format!("partitions: {}", planned.len()),
-            Some(name) => {
-                let parameter = name.to_string();
-                PlanLine::EveryPartition { parameter }.to_string()
-            }
-        });
-    }
-    let mut filter_lease = given.quota.lease(0, "query")?;
-    let visible = Visible::new(table, given.gateway, &mut filter_lease)?;
-    let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
-    let source = source.named(search.qualifier);
-    let rest = filter.as_ref().filter(|_| on_rows);
-    let named = rest.is_some() && vector_search::reads_named_keys(&source.choose(&[], &[])?, mode);
-    let how = (mode, k, search.rank.is_some());
-    let decided = vector_search::decide(&source, (table, &scope.key, rest), &planned, how)?;
-    let refused = vector_search::refusal(mode, &planned, &decided, table.vector_ref(vector));
-    for (partition, decided) in planned.iter().zip(&decided) {
-        let route = match partition.route {
-            Route::Exact => "exact",
-            Route::Indexed => "indexed",
-        };
-        let ivf = |number: u32| match partition.groups {
-            0 => "none".to_owned(),
-            _ => number.to_string(),
-        };
-        let key = key_object(vector, &partition.tuple);
-        lines.extend([
-            format!("partition: {key}"),
-            format!("  route: {route}"),
-            format!("  lists: {}", ivf(partition.groups)),
-            format!("  probes: {}", ivf(partition.probes)),
-            format!("  live_rows: {}", partition.live),
-            format!("  unindexed_rows: {}", partition.tail + partition.pending),
-        ]);
-        // A refusal made when planning has no walk and no cost to print.
-        if rest.is_none() || refused.is_some() {
-            continue;
-        }
-        let way = if named || decided.direct {
-            "direct"
-        } else {
-            "walk"
-        };
-        lines.push(format!("  filter_route: {way}"));
-        if decided.path.is_some() {
-            let (m, crossing) = (decided.m, decided.crossing);
-            let m = if m > crossing {
-                format!("more than {crossing}")
-            } else {
-                m.to_string()
-            };
-            lines.push(format!("  direct_cost: {m}"));
-            lines.push(format!("  walk_cost: {}", decided.walk));
-        }
-    }
-    // The path the filter is read by, as its table source says it, when every name has a value.
-    if filter.is_some() && every.is_none() {
-        source.say(&[], &[], &[])?;
-        let said = given.ctx.said.map(|said| said.take()).unwrap_or_default();
-        let mut said = said.iter().map(|line| line.trim_start());
-        let path = said.next().filter(|path| *path != "Scan");
-        lines.push(format!("filter_path: {}", path.unwrap_or("none")));
-        lines.extend(said.map(str::to_owned));
-        // For a filter of one case that is not countable for a selected partition: the index
-        // that would be, by the partition's columns, the columns the case gives values, then
-        // one it gives a range.
-        let (columns, cases) = (&table.meta.columns, &source.facts()?.cases);
-        let case = cases.iter().flatten().filter(|_| cases.len() == 1);
-        let (values, ranges): (Vec<_>, Vec<_>) = case
-            .filter(|(at, _)| *at < columns.len() && !scope.key.contains(at))
-            .partition(|(_, fact)| matches!(fact, filter::Fact::Among { .. }));
-        let wanted = values.iter().chain(ranges.first()).map(|(at, _)| at);
-        let wanted: Vec<usize> = scope.key.iter().chain(wanted).copied().collect();
-        let named: Vec<&str> = wanted.iter().map(|at| &*columns[*at].name).collect();
-        let uncountable = rest.is_some() && decided.iter().any(|d| d.path.is_none());
-        if (uncountable || planned.is_empty() && path.is_none()) && !wanted.is_empty() {
-            let missing = PlanLine::IndexMissing {
-                index: render::name(&format!("{}_{}_idx", table.name, named.join("_"))),
-                table: render::name(&table.name),
-                columns: super::maintained_count::names(table, wanted.into_iter()),
-            };
-            lines.push(missing.to_string());
-        }
-    }
-    // A narrowed handle is told the refusal that what it may see decides, and no other.
-    let owned = source.screen_owned(scope.context_leads());
-    let index = table.vector_ref(vector);
-    let unseen = vector_search::check_reader_sees_partitions(mode, owned, index).err();
-    if unseen.is_some() || !narrowed && keys.is_some() {
-        match unseen.or(refused).map(|refused| refused.diagnostic()) {
-            Some(told) => {
-                lines.push(format!("refusal: {}", told.message));
-                lines.extend(told.note.map(|note| format!("note: {note}")));
-                lines.extend(told.help.iter().map(|help| format!("help: {help}")));
-            }
-            None => lines.push("refusal: none".into()),
-        }
-    }
-    Ok(lines.join("\n"))
 }

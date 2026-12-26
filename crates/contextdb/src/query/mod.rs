@@ -11,6 +11,7 @@ mod cursor_rows;
 mod expression_check;
 mod maintained_count;
 pub(crate) use cursor_rows::CursorRows;
+mod explain;
 mod expression;
 mod filter;
 mod graph;
@@ -44,7 +45,8 @@ pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, s
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible};
 pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
-pub(crate) use show::{MEMORY_FIELDS, check_function, disk_row, explain};
+pub(crate) use explain::{check_function, explain};
+pub(crate) use show::{MEMORY_FIELDS, disk_row};
 pub(crate) use subquery::tables_read;
 pub(crate) use table::equal;
 pub(crate) use table::{Place, index_place, resumed};
@@ -556,7 +558,7 @@ pub(crate) fn run(
         return Ok(shown);
     }
     if let Plan::Explain(plan) = plan {
-        let lines = show::explain(plan, params, gateway, read, quota, (now, parse_bytes))?;
+        let lines = explain(plan, params, gateway, read, quota, (now, parse_bytes))?;
         let mut held = quota.lease(0, "materialize_answer")?;
         let mut rows = Vec::new();
         for line in lines.lines() {
