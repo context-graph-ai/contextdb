@@ -597,3 +597,41 @@ fn vectors_an_index_is_due_with_go_into_blocks_below_the_limit() {
     at_rest(&db, "240 vectors beside 1,200, by the worker");
     support::close(db);
 }
+
+#[test]
+fn vectors_written_beside_a_build_wait_until_the_limit() {
+    // 1,000 vectors in blocks make the first index due without the 40 written after them.
+    for limit in [100, 40] {
+        let folder = support::folder(&format!("beside-a-build-{limit}"));
+        let db = support::open(&folder);
+        support::declare_docs(&db, GROUPED, AT_1000);
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+        support::load_docs(&db, 1..=1000, "a", gathered);
+        support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+        assert_eq!((state(&db).0.as_str(), waiting(&db)), ("pending", 0));
+        support::load_docs(&db, 1001..=1040, "a", gathered);
+        let mut built = 0;
+        while state(&db).0 != "idle" {
+            let (now, left) = (state(&db).0, waiting(&db));
+            if limit == 100 || now == "pending" {
+                assert_eq!(left, 40, "{now}: the index is due without what waits");
+            }
+            if now == "building" {
+                built += 1;
+                // From here on 40 are as many as may wait.
+                support::run(&db, &format!("SET UNINDEXED_VECTOR_LIMIT {limit}"));
+                support::cycle(&db);
+                assert!(built > 1 || state(&db).0 == "building", "a build takes steps");
+                let wanted = if limit == 100 { 40 } else { 0 };
+                assert_eq!(waiting(&db), wanted, "beside a build, under a limit of {limit}");
+            } else {
+                support::cycle(&db);
+            }
+            assert!(built < 100, "the build ends");
+        }
+        assert!(built > 1, "a build was under way while 40 vectors waited");
+        assert_eq!(lists(&db), Some(32), "the square root of the 1,000 it was due with");
+        each_found_first(&db, 1001..=1040, gathered);
+        db.verify().unwrap();
+    }
+}
