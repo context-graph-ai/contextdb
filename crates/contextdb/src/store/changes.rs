@@ -37,6 +37,8 @@ pub struct ChangeSet {
     pub(super) schema: BTreeMap<String, Option<Vec<u8>>>,
     /// What is to be dropped whole, in the order it was staged.
     pub(super) dropped: Vec<Dropped>,
+    /// What a part has already dropped: a row of the first view still has it.
+    pub(super) dropped_before: Vec<Dropped>,
     /// Tables whose replaced rows are versions, true when a removed row's is too (no RETAIN).
     pub(super) keeps: BTreeMap<u32, bool>,
     /// A PURGE or an expiry: a removed row's versions go with it.
@@ -247,6 +249,7 @@ impl ChangeSet {
             kept: BTreeMap::new(),
             schema: BTreeMap::new(),
             dropped: Vec::new(),
+            dropped_before: Vec::new(),
             keeps: BTreeMap::new(),
             erasing: false,
             purging: false,
@@ -728,18 +731,17 @@ impl ChangeSet {
         self.calls.is_empty() && !self.written && self.reclaim.is_none()
     }
 
-    /// A stored row of `table` as it is once the cells this change set drops are gone, so that
-    /// a row is read by the same places inside the transaction as after its commit.
-    pub(super) fn shaped(&self, table: TableId, mut row: Row) -> Row {
-        for dropped in &self.dropped {
-            if let Dropped::Cell(of, slot) = *dropped
-                && of == table
-                && slot < row.cells.len()
-            {
-                row.cells.remove(slot);
-            }
-        }
-        row
+    /// The stored row of `table` under `key` as it is once the cells this change set drops are
+    /// gone and those it adds are there, so that a row is read by the same places inside the
+    /// transaction as after its commit.
+    pub(super) fn shaped(&self, table: TableId, key: &Key, row: Row) -> Row {
+        reshaped(&self.dropped, table, key, row)
+    }
+
+    /// A row of [`ChangeSet::first`] shaped so, also after a part was written.
+    pub(crate) fn shaped_first(&self, table: TableId, key: &Key, row: Row) -> Row {
+        let row = reshaped(&self.dropped_before, table, key, row);
+        self.shaped(table, key, row)
     }
 }
 
@@ -754,4 +756,34 @@ pub(super) fn put_back<K: Ord, C>(records: &mut BTreeMap<K, C>, key: K, before: 
 /// What a value is counted as while a transaction holds it: its cell and what it takes outside.
 pub(super) fn held(value: &Value) -> u64 {
     size_of::<Value>() as u64 + heap_bytes(value)
+}
+
+/// The stored row of `table` under `key` without the cells `dropped` drops, and with those it adds.
+fn reshaped(dropped: &[Dropped], table: TableId, key: &Key, mut row: Row) -> Row {
+    for dropped in dropped {
+        match dropped {
+            Dropped::Cell(of, slot) if *of == table && *slot < row.cells.len() => {
+                row.cells.remove(*slot);
+            }
+            Dropped::Added {
+                table: of,
+                ids,
+                at,
+                text,
+                missing,
+            } if *of == table => {
+                // A row read by the new declaration has the column already, with no id.
+                row.cells.truncate(missing.len());
+                let missed = missing.iter().skip(row.cells.len()).cloned();
+                row.cells.extend(missed.map(Cell::Here));
+                let id = ids.of(*at, &keys::stored(table.0, &key.0));
+                let id = drop::added(id, *text);
+                row.bytes += (row.cells.len() + 1) as u64 * size_of::<Cell>() as u64;
+                row.bytes += crate::types::heap_bytes(&id);
+                row.cells.push(Cell::Here(id));
+            }
+            _ => {}
+        }
+    }
+    row
 }

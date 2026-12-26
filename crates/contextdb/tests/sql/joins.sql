@@ -151,3 +151,56 @@ SELECT i.id FROM items i INNER JOIN tags t ON FALSE
 WHERE RAISE('empty join') AND t.missing = 99;
 ----
 error: ColumnNotFound
+
+# A join by a cast gives the pairs whose text is the other table's UUID, whichever table is
+# written first. A guard before the cast keeps it from a text that is no UUID.
+CREATE TABLE cases (id UUID PRIMARY KEY, no INTEGER);
+CREATE TABLE case_notes (id INTEGER PRIMARY KEY, kind TEXT, txt TEXT);
+INSERT INTO cases (id, no) VALUES ('550e8400-e29b-41d4-a716-446655440001', 1), ('550e8400-e29b-41d4-a716-446655440002', 2), ('550e8400-e29b-41d4-a716-446655440003', 3);
+INSERT INTO case_notes (id, kind, txt)
+VALUES (1, 'case', '550e8400-e29b-41d4-a716-446655440001'), (2, 'case', '550E8400-E29B-41D4-A716-446655440002'), (3, 'case', NULL), (4, 'person', 'Ann'),
+       (5, 'case', '550e8400-e29b-41d4-a716-446655440001'), (6, 'case', '550e8400-e29b-41d4-a716-446655440009');
+SELECT n.id, c.no FROM case_notes n JOIN cases c ON n.kind = 'case' AND n.txt::uuid = c.id
+ORDER BY n.id;
+----
+id | *
+1 | 1
+2 | 2
+5 | 1
+
+SELECT n.id, c.no FROM cases c JOIN case_notes n ON n.kind = 'case' AND c.id = CAST(n.txt AS UUID)
+ORDER BY n.id;
+----
+id | *
+1 | 1
+2 | 2
+5 | 1
+
+SELECT n.id, c.no FROM case_notes n LEFT JOIN cases c ON n.kind = 'case' AND n.txt::uuid = c.id
+ORDER BY n.id;
+----
+id | *
+1 | 1
+2 | 2
+3 | NULL
+4 | NULL
+5 | 1
+6 | NULL
+
+SELECT c.no, n.id FROM cases c LEFT JOIN case_notes n ON n.kind = 'case' AND n.txt::uuid = c.id
+ORDER BY c.no, n.id;
+----
+no | *
+1 | 1
+1 | 5
+2 | 2
+3 | NULL
+
+# With no guard the text that is no UUID is reached, and refused by its text.
+SELECT n.id, c.no FROM case_notes n JOIN cases c ON n.txt::uuid = c.id;
+----
+error: InvalidUuid | invalid input syntax for type uuid: "Ann"
+
+SELECT n.id, c.no FROM cases c LEFT JOIN case_notes n ON c.id = n.txt::uuid;
+----
+error: InvalidUuid | invalid input syntax for type uuid: "Ann"

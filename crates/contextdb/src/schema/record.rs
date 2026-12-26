@@ -402,6 +402,7 @@ impl Stored for ColumnDefault {
     fn put(&self, out: &mut Encoded<impl Write>) {
         match self {
             ColumnDefault::Now => 0u8.put(out),
+            ColumnDefault::Uuidv7 => 2u8.put(out),
             ColumnDefault::Literal(value) => {
                 1u8.put(out);
                 value.put(out);
@@ -421,6 +422,7 @@ impl Stored for ColumnDefault {
                     ),
                 })
                 .map(ColumnDefault::Literal),
+            2 => Some(ColumnDefault::Uuidv7),
             _ => None,
         }
     }

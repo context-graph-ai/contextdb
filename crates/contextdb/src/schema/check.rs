@@ -6,7 +6,7 @@ use crate::sql::ast::{self, CompactionClause, Expr};
 use crate::sql::plan::{CreateIndexPlan, CreateTablePlan};
 use crate::store::{IndexId, TableId, VectorId};
 use crate::types::{
-    ColumnDef, ColumnDefault, ColumnType, Error, IndexDecl, Result, SortDirection, TableMeta,
+    ColumnDef, ColumnDefault, ColumnType, Error, IndexDecl, Result, SortDirection, TableMeta, Uuid,
     Value, VectorIndexRef, excerpt,
 };
 use crate::user_texts::{Quantity, Takes};
@@ -349,20 +349,28 @@ fn column(table: &str, declared: &ast::ColumnDef) -> Result<ColumnDef> {
         default,
     };
     // A default that a row could not hold in the column is refused here, not at the first row.
-    if let Some(ColumnDefault::Literal(value)) = &column.default {
-        crate::types::typed(table, &column, value.clone())?;
-    }
+    let sample = column.default.as_ref().map(|default| match default {
+        ColumnDefault::Literal(value) => value.clone(),
+        ColumnDefault::Now => Value::Timestamp(0),
+        ColumnDefault::Uuidv7 => Value::Uuid(Uuid::nil()),
+    });
+    crate::types::typed(table, &column, sample.unwrap_or(Value::Null))?;
     Ok(column)
 }
 
 /// A DEFAULT as the catalog keeps it, in the type the author wrote. `None` for anything but
-/// NULL, TRUE, FALSE, a number, quoted text or `NOW()`.
+/// NULL, TRUE, FALSE, a number, quoted text, `NOW()` or `uuidv7()`.
 pub(super) fn default(expr: &Expr) -> Option<ColumnDefault> {
     let value = match expr {
         Expr::FunctionCall { name, args }
             if name.eq_ignore_ascii_case("NOW") && args.is_empty() =>
         {
             return Some(ColumnDefault::Now);
+        }
+        Expr::FunctionCall { name, args }
+            if name.eq_ignore_ascii_case("uuidv7") && args.is_empty() =>
+        {
+            return Some(ColumnDefault::Uuidv7);
         }
         Expr::Literal(Value::Null) => Value::Null,
         Expr::Literal(Value::Bool(flag)) => Value::Bool(*flag),

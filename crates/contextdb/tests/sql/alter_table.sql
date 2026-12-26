@@ -490,3 +490,19 @@ id | sync | history  (read 1, compared 0)
 ALTER TABLE passages ADD COLUMN w VECTOR(2) NOT NULL;
 ----
 error: AddedNotNull
+
+# A column that refers to a parent takes no made id over rows that are there, for no parent has a
+# new id. Nothing is added. A table with no rows takes it.
+CREATE TABLE owners (id UUID PRIMARY KEY);
+CREATE TABLE owned (id INTEGER PRIMARY KEY);
+CREATE TABLE owned_later (id INTEGER PRIMARY KEY);
+INSERT INTO owned (id) VALUES (1);
+ALTER TABLE owned ADD COLUMN owner UUID DEFAULT uuidv7() REFERENCES owners(id);
+----
+error: ParentRowMissing
+
+SELECT owner FROM owned;
+----
+error: ColumnNotFound
+
+ALTER TABLE owned_later ADD COLUMN owner UUID DEFAULT uuidv7() REFERENCES owners(id);

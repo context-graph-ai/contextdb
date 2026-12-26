@@ -10,7 +10,7 @@ use super::spill::Sorted;
 use super::{aggregate::Function, expression_check};
 use crate::memory::Lease;
 use crate::sql::ast::SortDirection;
-use crate::sql::plan::SortKey;
+use crate::sql::plan::{ProjectColumn, SortKey};
 use crate::sql::{Expr, holds};
 use crate::types::{ColumnType, Result, Value};
 
@@ -71,6 +71,8 @@ pub(super) fn infallible(expr: &Expr) -> bool {
         Expr::FunctionCall { name, args } if matches!(scalar(name), Some(Scalar::Coalesce)) => {
             args.iter().all(infallible)
         }
+        // Binding has read a constant that is cast.
+        Expr::Cast { expr, .. } => matches!(**expr, Expr::Literal(_) | Expr::Parameter(_)),
         _ => false,
     }
 }
@@ -105,13 +107,25 @@ pub(super) fn infallible_predicate(expr: &Expr, scope: &Scope, ctx: &EvalContext
     }
 }
 
+/// Whether `expr` casts a column or a field of one: nothing but the text can refuse it.
+pub(super) fn casts_a_text(expr: &Expr) -> bool {
+    fn field(expr: &Expr) -> bool {
+        match expr {
+            Expr::Field { json, key, .. } => field(json) && infallible(key),
+            _ => infallible(expr),
+        }
+    }
+    matches!(expr, Expr::Cast { expr, .. } if field(expr))
+}
+
 /// Whether two keys a join meets by equality can be precomputed and found by their bytes as SQL
-/// finds them: both are safe to evaluate on every row and proven of one type, so eager
-/// evaluation cannot raise and no value the lookup passes over is one SQL calls equal or refuses
-/// to compare.
+/// finds them: only a cast can refuse either, which the join leaves to the pairs, and both are
+/// proven of one type, so no value the lookup passes over is one SQL calls equal or refuses to
+/// compare.
 pub(super) fn meet_on_disk(left: &Expr, right: &Expr, scope: &Scope, ctx: &EvalContext) -> bool {
-    infallible(left)
-        && infallible(right)
+    let read = |key| infallible(key) || casts_a_text(key);
+    read(left)
+        && read(right)
         && proven(left, scope, ctx).is_some_and(|of| proven(right, scope, ctx) == Some(of))
 }
 
@@ -126,6 +140,25 @@ pub(super) struct Sort<'s> {
     pub(super) order: &'s [SortKey],
     pub(super) ctx: &'s EvalContext<'s>,
     pub(super) most: usize,
+    /// What is made once for each row, before it is sorted, and put after its other values.
+    pub(super) made: Vec<&'s Expr>,
+}
+
+/// The items of a select list that make an id. `moved` is told where a row that [`Sort`] has made
+/// them for holds each: from `width` on.
+pub(super) fn made<'s>(
+    columns: &'s [ProjectColumn],
+    width: usize,
+    moved: &mut [Option<usize>],
+) -> Vec<&'s Expr> {
+    let id = |e: &Expr| matches!(e, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("uuidv7"));
+    let items = columns.iter().zip(moved);
+    let made = items.filter(|(item, _)| holds(&item.expr, id)).enumerate();
+    made.map(|(at, (item, moved))| {
+        *moved = Some(width + at);
+        &item.expr
+    })
+    .collect()
 }
 
 impl Source for Sort<'_> {
@@ -141,14 +174,24 @@ impl Source for Sort<'_> {
         let disk = ctx.disk.filter(|_| on_disk(keys, scope, ctx));
         let mut held = Sorted::new(lease, disk, (&descending, "sort"));
         let mut arrived = 0_i64;
-        let done = self.input.rows(lease, &mut |row, bytes, lease| {
+        let width = scope.columns().count();
+        let done = self.input.rows(lease, &mut |mut row, mut bytes, lease| {
+            for (at, expr) in self.made.iter().enumerate() {
+                let room = size_of::<Value>() as u64 + most_bytes(expr, scope, &row, ctx);
+                lease.grow(room)?;
+                bytes += room;
+                let value = eval(expr, scope, &row, ctx)?.into_owned();
+                row.insert(width + at, value);
+            }
             let order = self.order.iter();
             let most = order.map(|key| most_bytes(&key.expr, scope, &row, ctx));
             let beside = row_overhead(descending.len()) + most.sum::<u64>();
             lease.grow(beside)?;
-            let order = self.order.iter();
-            let keys = order
-                .map(|key| eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned));
+            let made = |key: &SortKey| self.made.iter().position(|made| **made == key.expr);
+            let keys = self.order.iter().map(|key| match made(key) {
+                Some(at) => Ok(row[width + at].clone()),
+                None => eval(&key.expr, scope, &row, ctx).map(std::borrow::Cow::into_owned),
+            });
             let keys: Vec<Value> = keys
                 .chain([Ok(Value::Int64(arrived))])
                 .collect::<Result<_>>()?;

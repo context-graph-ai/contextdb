@@ -127,6 +127,7 @@ pub(super) fn after<R>(
             order: &select.order_by,
             ctx: &sort_ctx,
             most: limit.saturating_add(offset),
+            made: Vec::new(),
         });
     }
     let cut = Cut {

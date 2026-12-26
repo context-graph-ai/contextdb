@@ -98,3 +98,45 @@ SELECT COUNT(*) FROM flags;
 ----
 count  (read 0, compared 0)
 0
+
+# DEFAULT uuidv7() gives an id to a row that leaves it out. An id the statement gives is kept, and
+# a NULL it gives is a NULL, which a key refuses.
+CREATE TABLE cases (id UUID PRIMARY KEY DEFAULT uuidv7(), title TEXT);
+INSERT INTO cases (title) VALUES ('made');
+INSERT INTO cases (id, title) VALUES ('550e8400-e29b-41d4-a716-446655440001', 'given'), (uuidv7(), 'called');
+SELECT title FROM cases WHERE id = '550e8400-e29b-41d4-a716-446655440001';
+----
+title  (read 1, compared 0)
+given
+
+INSERT INTO cases (id, title) VALUES (NULL, 'none');
+----
+error: ColumnNotNullable
+
+SELECT title FROM cases ORDER BY title;
+----
+title  (read 3, compared 0)
+called
+given
+made
+
+# A TEXT column takes any UUID as its 36 characters, which a cast reads back: one made by its
+# default, one given and one copied from another column.
+CREATE TABLE tagged (id INTEGER PRIMARY KEY, name TEXT DEFAULT uuidv7(), ref UUID DEFAULT uuidv7());
+INSERT INTO tagged (id) VALUES (1);
+INSERT INTO tagged (id, name, ref) VALUES (2, '550E8400-E29B-41D4-A716-446655440001'::uuid, NULL);
+SELECT id FROM tagged WHERE name LIKE '________-____-7___-____-____________' AND name::uuid IS NOT NULL;
+----
+id  (read 2, compared 0)
+1
+
+SELECT name, ref FROM tagged WHERE id = 2;
+----
+name | ref  (read 1, compared 0)
+550e8400-e29b-41d4-a716-446655440001 | NULL
+
+UPDATE tagged SET name = ref WHERE id = 1;
+SELECT id FROM tagged WHERE name::uuid = ref;
+----
+id  (read 2, compared 0)
+1

@@ -7,6 +7,7 @@ pub(crate) use launch::{Threads, launch, prepare_index};
 use crate::types::{Error, StoreId, Uuid, excerpt};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::{ContextV7, Timestamp};
 
 /// Where the engine gets the time of day, and the time that passes.
 ///
@@ -75,13 +76,53 @@ pub(crate) fn sample<T>(clock: &dyn Clock, read: fn(&dyn Clock) -> T) -> std::th
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(clock)))
 }
 
-/// Makes a store's id. The one place in the engine that draws a random number.
+/// Makes a store's id.
 #[allow(
     clippy::disallowed_methods,
     reason = "store ids are generated only here"
 )]
 pub(crate) fn new_store_id() -> StoreId {
     StoreId(Uuid::new_v4())
+}
+
+/// Makes the id of a row at `now`, the time of its statement in milliseconds, as a UUID of
+/// version 7: the time, a count that rises, and random bits, so that no other machine makes it
+/// too. The ids of one process rise, also while its clocks stand or go back; a time before 1970
+/// counts as 1970.
+pub(crate) fn new_row_id(now: i64) -> Uuid {
+    static COUNT: Mutex<ContextV7> = Mutex::new(ContextV7::new());
+    let now = Duration::from_millis(now.max(0) as u64);
+    Uuid::new_v7(Timestamp::from_unix(
+        &COUNT,
+        now.as_secs(),
+        now.subsec_nanos(),
+    ))
+}
+
+/// What the ids are made from that the rows already there get in a column added with
+/// `DEFAULT uuidv7()`: random bytes of the operating system, so that one row has the same id
+/// however often it is asked for and no other machine or forked process makes it.
+#[derive(Debug, Clone)]
+pub struct RowIds(Uuid);
+
+impl RowIds {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a fork shares the seeds of the standard library's hashers, not these"
+    )]
+    pub(crate) fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    /// The UUID of version 7 of the row stored under `row`, in a column added at `now`.
+    pub(crate) fn of(&self, now: i64, row: &[u8]) -> Uuid {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hashes = BuildHasherDefault::<DefaultHasher>::new();
+        let half = |half: u8| hashes.hash_one((self.0, half, row)).to_ne_bytes();
+        let random = [half(0), half(1)].concat();
+        let random = random.first_chunk().expect("two halves of eight bytes");
+        uuid::Builder::from_unix_timestamp_millis(now.max(0) as u64, random).into_uuid()
+    }
 }
 
 /// Pause between attempts to take a file lock or read the writer's job report.

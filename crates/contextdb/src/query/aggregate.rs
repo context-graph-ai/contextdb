@@ -20,7 +20,7 @@ use crate::memory::Lease;
 use crate::schema::Table;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{AGGREGATES, Expr, inside_mut, try_inside_mut};
+use crate::sql::{AGGREGATES, Expr, holds, inside_mut, try_inside_mut};
 use crate::store::{self, CountId, Read};
 use crate::types::heap_bytes;
 use crate::types::{ColumnDef, ColumnType, Damage, Error, Result, SortDirection, Value, excerpt};
@@ -271,6 +271,17 @@ pub(super) fn spelled(expr: &Expr, scope: &Scope) -> String {
 /// Puts in place of each aggregate inside `expr` something of the type of its answer, so that
 /// what is written over the groups binds as any expression does.
 pub(super) fn typed(expr: &mut Expr) {
+    // A cast is of the answer, which only a row settles: MIN over none is NULL.
+    if let Expr::Cast { expr: of, .. } = expr
+        && holds(of, |expr| Function::of(expr).is_some())
+    {
+        typed(of);
+        let answer = std::mem::replace(&mut **of, Expr::Literal(Value::Null));
+        let (name, message) = ("coalesce".to_owned(), "".into());
+        let args = vec![Expr::Raise { message }, answer];
+        **of = Expr::FunctionCall { name, args };
+        return;
+    }
     let Some(function) = Function::of(expr) else {
         return inside_mut(expr, typed);
     };

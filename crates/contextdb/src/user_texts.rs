@@ -222,7 +222,18 @@ macro_rules! user_texts {
     #[error("-> and ->> take a JSON value, then a field's name or a place in an array")]
     JsonFieldOperandsInvalid,
     #[error("cannot compare {left} with {right}")]
+    #[help("{}", match (left.as_ref(), right.as_ref()) {
+        ("TEXT", "UUID") | ("UUID", "TEXT") => "cast the text, as in case_txt::uuid",
+        _ => "",
+    })]
     NotComparable { left: ColumnType, right: ColumnType },
+    /// `CAST(value AS type)` or `value::type` of a value whose type is not cast to that one.
+    #[error("cannot cast type {from} to {to}")]
+    #[help("{}", match from.as_ref() { "JSON" => "take the field as text, with ->>", _ => "" })]
+    CannotCast { from: ColumnType, to: ColumnType },
+    /// A text that is cast to UUID and spells none.
+    #[error("invalid input syntax for type uuid: \"{text}\"")]
+    InvalidUuid { text: String },
     #[error("integer out of range")]
     IntegerOutOfRange,
     #[error("division by zero")]
@@ -419,8 +430,8 @@ macro_rules! user_texts {
     #[help("declare it with CREATE SINK")]
     SinkNotDeclared { sink_name: String },
     /// An INSERT or UPDATE wrote a value that is not of its column's type. The only
-    /// conversions are quoted text into a UUID, TIMESTAMP, JSON or VECTOR column and an INTEGER
-    /// into a REAL column; text that does not read as the column's type, and a vector whose
+    /// conversions are quoted text into a UUID, TIMESTAMP, JSON or VECTOR column, a UUID into a
+    /// TEXT column and an INTEGER into a REAL column; text that does not read as the column's type, and a vector whose
     /// length is not the declared dimension, are refused. `expected` is the column's SQL type
     /// and `actual` what was given.
     #[error("column type mismatch: {} expected {expected}, got {actual}",
@@ -489,8 +500,8 @@ macro_rules! user_texts {
     #[error("table '{table}' declares more than one PRIMARY KEY")]
     #[help("write one, over one column or several")]
     PrimaryKeyTwice { table: String },
-    #[error("the DEFAULT of '{table}.{column}' must be NULL, TRUE, FALSE, a number, quoted text or \
-             NOW()")]
+    #[error("the DEFAULT of '{table}.{column}' must be NULL, TRUE, FALSE, a number, quoted text, \
+             NOW() or uuidv7()")]
     DefaultNotConstant { table: String, column: String },
     #[error("{clause} constraint references unknown column '{column}'")]
     ConstraintColumnNotFound { clause: &'static str, column: String },
@@ -1695,7 +1706,8 @@ io {
                         note: None$(.or_else(|| {
                             Some(format!($note $(, $crate::GapValue::text(&$fact, name))*))
                         }))?,
-                        help: vec![$(format!($help $(, $crate::GapValue::text(&$act, name))*)),*],
+                        help: [$(format!($help $(, $crate::GapValue::text(&$act, name))*)),*]
+                            .into_iter().filter(|help: &String| !help.is_empty()).collect(),
                         usage: [$($crate::GapValue::text(&$usage, name).into_owned())?]
                             .into_iter().find(|usage: &String| !usage.is_empty()),
                     };

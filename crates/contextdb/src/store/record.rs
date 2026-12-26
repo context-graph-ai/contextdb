@@ -497,6 +497,20 @@ pub(super) fn without_cell(row: &[u8], slot: usize) -> Stored<Option<(Vec<u8>, O
     Ok(Some(([&row[..start], rest].concat(), kept)))
 }
 
+/// A row with one more cell, after a cell of `missing` for each one it does not have.
+pub(super) fn with_cell(row: &[u8], missing: &[Value], cell: &Value) -> Stored<Vec<u8>> {
+    let (mut rest, mut has) = (from_cell(row, 0)?, 0);
+    while !rest.is_empty() {
+        skip_cell(&mut rest).ok_or(Damage::Record)?;
+        has += 1;
+    }
+    let mut row = row.to_vec();
+    for value in missing.iter().skip(has).chain([cell]) {
+        put_value(&mut row, value);
+    }
+    Ok(row)
+}
+
 /// Makes a large value from its stored record, in either form. `lease` already holds
 /// the record's bytes, and holds the bytes of the value's plain record when the value is made.
 ///

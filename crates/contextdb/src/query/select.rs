@@ -14,7 +14,7 @@ use super::graph::Graph;
 use super::result::{columns_bytes, row_bytes, row_overhead};
 use super::row_visibility::{Gateway, Visible};
 use super::show::show;
-use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
+use super::sort::{Key, Sort, infallible, infallible_predicate, made, on_disk, proven};
 use super::spill::Keyed;
 use super::table::{self, Path};
 use super::vector_search::{self, Search};
@@ -469,6 +469,7 @@ pub(super) fn prepare_single<'a>(
             })
         }
         (None, None) => {
+            let mut moved = moved(list, &scope);
             if !in_order {
                 say_sort();
                 rows = Box::new(Sort {
@@ -477,13 +478,13 @@ pub(super) fn prepare_single<'a>(
                     order,
                     ctx,
                     most,
+                    made: made(list.unwrap_or_default(), width, &mut moved),
                 });
             }
             // Without DISTINCT the list is worked out for the rows that leave, and for no other.
             if !distinct {
                 rows = cut(rows);
             }
-            let mut moved = moved(list, &scope);
             carried.into_iter().for_each(|at| moved[at] = Some(width));
             let listed = Box::new(Project {
                 input: rows,
@@ -777,7 +778,9 @@ pub(super) fn listed<'a>(
     ctx: &'a EvalContext<'a>,
     most: usize,
 ) -> Box<dyn Source + 'a> {
+    let mut moved = vec![None; columns.len()];
     if !order.is_empty() {
+        let made = made(columns, scope.columns().count(), &mut moved);
         let scope = scope.clone();
         input = Box::new(Sort {
             input,
@@ -785,9 +788,9 @@ pub(super) fn listed<'a>(
             order,
             ctx,
             most,
+            made,
         });
     }
-    let moved = vec![None; columns.len()];
     let columns = Some(columns);
     Box::new(Project {
         input,

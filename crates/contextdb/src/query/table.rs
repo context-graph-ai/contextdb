@@ -1203,7 +1203,9 @@ impl<'a> Source<'a> {
         lease.grow(row.bytes + self.defaults + row_overhead(missing.len()))?;
         // A column added since the row was written has no cell and reads as the table says.
         let mut cells = row.cells;
-        cells.extend(missing.iter().skip(cells.len()).cloned().map(Cell::Here));
+        if cells.len() < missing.len() {
+            cells.extend(missing[cells.len()..].iter().cloned().map(Cell::Here));
+        }
         let mut values = vec![Value::Null; cells.len()];
         let mut hidden = None;
         if let Some(visible) = &self.visible {

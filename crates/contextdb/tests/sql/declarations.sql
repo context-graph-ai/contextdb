@@ -577,3 +577,12 @@ error: SyncSafeWithoutKey | table 'sy_uniq' declares RETAIN ... SYNC SAFE withou
 CREATE TABLE rp_missing (id INTEGER PRIMARY KEY, v VECTOR(2) RANK_POLICY (JOIN nowhere ON id, FORMULA '{vector_score}', SORT_KEY s));
 ----
 error: RankPolicyTableNotFound | invalid rank policy on rp_missing.v: it joins the unknown table 'nowhere'
+
+# A default that its column cannot hold is refused when it is declared, for a function as for a value.
+CREATE TABLE made_bad (id INTEGER PRIMARY KEY DEFAULT uuidv7());
+----
+error: ColumnTypeMismatch
+
+CREATE TABLE made_bad (id INTEGER PRIMARY KEY, at INTEGER DEFAULT NOW());
+----
+error: ColumnTypeMismatch

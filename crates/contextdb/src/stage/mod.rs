@@ -367,7 +367,12 @@ impl<'a> Rules<'a> {
                 &first,
                 &mut held,
                 &mut |(key, cells, bytes), held| {
-                    each(changes, key, cells)?;
+                    let row = Row {
+                        cells,
+                        ..Default::default()
+                    };
+                    let row = changes.shaped_first(self.table.id, &key, row);
+                    each(changes, key, row.cells)?;
                     changes.part_full(Some(part))?;
                     held.shrink(bytes);
                     Ok(true)
@@ -399,6 +404,8 @@ impl<'a> Rules<'a> {
         let _blank = given.quota.lease(blank_bytes, "write row")?;
         let mut cover = given.quota.lease(0, "write row")?;
         let mut blank = vec![Value::Null; columns.len()];
+        // The columns that each row gets an id of its own in.
+        let mut made = Vec::new();
         for (at, column) in columns.iter().enumerate() {
             if named.contains(&at) {
                 continue;
@@ -406,6 +413,7 @@ impl<'a> Rules<'a> {
             match &column.default {
                 Some(ColumnDefault::Literal(value)) => blank[at] = value.clone(),
                 Some(ColumnDefault::Now) => blank[at] = Value::Timestamp(given.now),
+                Some(ColumnDefault::Uuidv7) => made.push(at),
                 None => {}
             }
         }
@@ -421,6 +429,9 @@ impl<'a> Rules<'a> {
             cover.shrink(cover.bytes());
             cover.grow(blank_bytes + most.sum::<u64>())?;
             let mut row = blank.clone();
+            for &at in &made {
+                row[at] = Value::Uuid(crate::system::new_row_id(given.now));
+            }
             for (&at, value) in named.iter().zip(values) {
                 row[at] = query::eval(value, &scope, &[], &ctx)?.into_owned();
             }

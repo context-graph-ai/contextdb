@@ -177,8 +177,13 @@ pub struct SelectColumn {
 impl SelectColumn {
     /// What a result calls the column: its alias; without one a column's own name, a function's
     /// name in lower case, `row_number`, the name a one-column SELECT gives, else `?column?`.
+    /// A cast is called what its operand is, and by its type instead of `?column?`.
     pub fn name(&self) -> String {
-        match (&self.alias, &self.expr) {
+        let (mut expr, mut unnamed) = (&self.expr, "?column?".to_owned());
+        while let Expr::Cast { expr: operand, to } = expr {
+            (expr, unnamed) = (operand, to.to_string().to_lowercase());
+        }
+        match (&self.alias, expr) {
             (Some(alias), _) => alias.clone(),
             (None, Expr::Column(column)) => column.column.clone(),
             // The four operators arrive as calls whose names begin `__`.
@@ -187,10 +192,10 @@ impl SelectColumn {
             }
             (None, Expr::RowNumber { .. }) => "row_number".to_owned(),
             (None, Expr::Subquery(query)) => match query.columns.as_slice() {
-                [item] if item.name() != "*" => item.name(),
-                _ => "?column?".to_owned(),
+                [item] if !["*", "?column?"].contains(&item.name().as_str()) => item.name(),
+                _ => unnamed,
             },
-            _ => "?column?".to_owned(),
+            _ => unnamed,
         }
     }
 }
@@ -265,6 +270,11 @@ pub enum Expr {
         low: Box<Expr>,
         high: Box<Expr>,
         negated: bool,
+    },
+    /// `CAST(expr AS type)`, and `expr::type`, which binds before every other operator.
+    Cast {
+        expr: Box<Expr>,
+        to: DataType,
     },
     /// `json -> key` and, with `as_text`, `json ->> key`. Both bind as `<=>` does.
     Field {
@@ -474,6 +484,9 @@ pub struct CreateIndex {
 pub struct AlterTable {
     pub table: String,
     pub action: AlterAction,
+    /// What the ids of an added column are made from: this statement's own, also when a commit
+    /// runs it again.
+    pub ids: crate::system::RowIds,
 }
 
 /// The one thing an ALTER TABLE changes, as it was written.

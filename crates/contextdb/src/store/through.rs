@@ -113,12 +113,13 @@ impl ChangeSet {
             self.counts.clear();
             self.kept.clear();
             self.schema.clear();
-            self.dropped = Vec::new();
+            self.dropped_before.append(&mut self.dropped);
             self.copied = Vec::new();
             self.calls.clear();
             let held_drain = if self.drain { DRAIN_BYTES as u64 } else { 0 };
+            let kept = held_drain + self.dropped_before.iter().map(Dropped::bytes).sum::<u64>();
             self.reserved
-                .shrink(self.reserved.bytes().saturating_sub(held_drain));
+                .shrink(self.reserved.bytes().saturating_sub(kept));
         }
         let first = &self.first().tables;
         let moment = CommittedTables::open(
@@ -333,7 +334,7 @@ impl Read for ChangeSet {
             None => Ok(self
                 .base
                 .row(table, key, cover)?
-                .map(|row| self.shaped(table, row))),
+                .map(|row| self.shaped(table, key, row))),
         }?;
         self.rows_read
             .set(self.rows_read.get() + u64::from(row.is_some()));
@@ -354,7 +355,12 @@ impl Read for ChangeSet {
         let mut staged_cover = self.reserved.peak_lease();
         let staged = staged.map(move |(key, row)| (key, shown(row, &mut staged_cover)));
         // A stored row is reshaped only while this change set drops something.
-        let stored = stored.map(move |row| row.map(|(key, row)| (key, self.shaped(table, row))));
+        let stored = stored.map(move |row| {
+            row.map(|(key, row)| {
+                let row = self.shaped(table, &key, row);
+                (key, row)
+            })
+        });
         Ok(Box::new(
             overlay(stored, staged, back, |_, row| row).inspect(|row| {
                 self.rows_read

@@ -218,7 +218,7 @@ macro_rules! visitors {
                     visit(right)?;
                 }
                 Expr::UnaryOp { operand, .. } | Expr::IsNull { expr: operand, .. }
-                | Expr::InSubquery { expr: operand, .. } => visit(operand)?,
+                | Expr::Cast { expr: operand, .. } | Expr::InSubquery { expr: operand, .. } => visit(operand)?,
                 Expr::FunctionCall { args, .. } | Expr::Row(args) => {
                     for arg in args {
                         visit(arg)?;
