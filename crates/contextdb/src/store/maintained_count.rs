@@ -27,7 +27,7 @@ pub(super) fn read(record: &[u8]) -> Option<u64> {
 
 /// The records of a kept count inside a span with a transaction's staged changes added to
 /// them, in key order; a count the changes bring to zero is left out.
-pub(super) fn kept<'a>(
+pub(super) fn with_staged<'a>(
     changes: &'a ChangeSet,
     count: CountId,
     span: &Span,

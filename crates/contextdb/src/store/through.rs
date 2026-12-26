@@ -407,7 +407,7 @@ impl Read for ChangeSet {
     }
 
     fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
-        maintained_count::kept(self, count, &keys::span(from, to))
+        maintained_count::with_staged(self, count, &keys::span(from, to))
     }
 
     fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
