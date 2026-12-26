@@ -583,6 +583,44 @@ fn a_reader_keeps_answering_when_the_writer_is_killed_and_follows_the_restarted_
 }
 
 #[test]
+fn opening_a_store_that_was_closed_ends_no_reader_of_another_program() {
+    if let Some(role) = support::role() {
+        return child(role);
+    }
+    let test = "opening_a_store_that_was_closed_ends_no_reader_of_another_program";
+    let folder = support::folder("open-ends-no-reader");
+    let db = support::open_with_rows(&folder, 1..=4);
+    support::run(&db, "PURGE FROM t WHERE id = 4");
+    support::close(db);
+    let held = support::open_reader(&folder, None);
+    let held = held.into_one_moment().unwrap();
+    let limits = contextdb::ReadLimits {
+        cursor_page_rows: 1,
+        ..Default::default()
+    };
+    let mut options = support::reader_options(None);
+    options.limits = limits;
+    let paging = ReadSession::open_with_options(&folder, options).unwrap();
+    let mut cursor = paging
+        .open_cursor("SELECT id FROM t ORDER BY id", &params! {})
+        .unwrap();
+    let mut seen = cursor.fetch(None).unwrap().rows().to_vec();
+
+    let mut writer = Child::start(test, "writer first=5 last=5 delete_to=1", &folder);
+    writer.expect("committed 5");
+    writer.end();
+
+    support::assert_rows_are(&held, 1..=3);
+    while cursor.has_more() {
+        let page = cursor.fetch(None);
+        let page = page.expect("the last writer left no PURGE unanswered, so no read is ended");
+        seen.extend(page.rows().to_vec());
+    }
+    let wanted: Vec<_> = (1..=3).map(|id| vec![Value::Int64(id)]).collect();
+    assert_eq!(seen, wanted, "the cursor goes on at its own moment");
+}
+
+#[test]
 fn several_readers_read_at_once() {
     if let Some(role) = support::role() {
         return child(role);
