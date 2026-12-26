@@ -25,6 +25,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(transparent)]
 pub struct TxId(pub(crate) u64);
 impl TxId {
+    pub(crate) const MAX: TxId = TxId(u64::MAX);
+
     /// The position's number.
     pub fn get(self) -> u64 {
         self.0

@@ -843,9 +843,9 @@ own, when the condition does not select it. A row that was only changed is teste
 not by its earlier versions. Of a deleted or changed row that left no version, the numbers of its
 vector stay in the index until it is built anew, with the row's key, its `PARTITION_KEY`, Context,
 scope label and access id. A `PURGE` erases them too, unless one of these shows that the condition
-does not mean the row, or, in a child table, names a parent that is still there: `WHERE id = 17`
-erases what 17 left, and `WHERE name = 'Ann'` what every such row left, since a name is not kept
-there. No query answers with them. A `PURGE` never erases what a row its handle may not see left
+does not mean the row: `WHERE id = 17` erases what 17 left, and `WHERE name = 'Ann'` what every such
+row left, since a name is not kept there. In a child table it erases those of the parents that it
+erases, and with any of them those that do not tell their parent. No query answers with them. A `PURGE` never erases what a row its handle may not see left
 behind, except under a key whose own row it erases, and it passes by such vectors of rows its handle
 may not write. If a saved event of a row deleted earlier omits a column the purge condition names
 (left out by `EVENT_INLINE_LIMIT`, `NOT IN EVENTS` or a `VECTOR` column), `PURGE` fails closed and

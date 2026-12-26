@@ -184,26 +184,28 @@ pub(crate) fn erase_gone(
         if reach.is_some_and(|keys| keys.binary_search(key).is_err()) {
             return Ok(());
         }
-        // A delete saved the event of the row it left as a version, any other write that of the
-        // row the next version is of.
+        // The event is of the row that the first version left after it is of, unless that row
+        // ended before.
         let (commit, change) = (saved.id.commit(), saved.record.event_type());
         let deleted = change == EventType::RowDelete;
         let next = first.next_version(table.id, key, TxId(commit.0 + u64::from(!deleted)))?;
         let in_use = first.contains(table.id, key)?;
         let known = in_use || next.is_some();
-        // Where versions do not tell, the first start or end of a row under this key after the
-        // event does: the walk is newest first and has noted it.
-        let mut bound = None;
-        if known && !saved.versions_kept {
-            let later = key.version_key(TxId(commit.0 + 1));
-            bound = changes.noted_from(b'O', table.id, &later, quota)?;
-            bound = bound.filter(|(at, _)| at.as_bytes().starts_with(key.as_bytes()));
+        // It ended with its delete, or by the first start or end of a row under this key after the
+        // event: the walk is newest first and has noted it.
+        let mut ended = deleted.then(|| key.version_key(commit));
+        if known {
+            if !deleted {
+                let later = key.version_key(TxId(commit.0 + 1));
+                let noted = changes.noted_from(b'O', table.id, &later, quota)?;
+                ended = noted.map(|(at, _)| at).filter(|at| at.starts_with(key));
+            }
             if deleted || change == EventType::RowInsert {
                 changes.note(b'O', table.id, &key.version_key(commit))?;
             }
         }
         if let Some(version) = &next
-            && bound.as_ref().is_none_or(|(at, _)| at >= version)
+            && ended.as_ref().is_none_or(|at| at >= version)
             && changes.noted(b'E', table.id, version, quota)?
         {
             return changes.erase_event(saved.id);
@@ -211,7 +213,7 @@ pub(crate) fn erase_gone(
         if known && saved.versions_kept {
             return Ok(());
         }
-        let of_row_there = in_use && !deleted && bound.is_none();
+        let of_row_there = in_use && ended.is_none();
         let first = changes.first();
         let mut decoded = quota.lease(0, "purge event")?;
         let (row, undecidable) =

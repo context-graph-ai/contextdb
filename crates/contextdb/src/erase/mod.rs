@@ -1,6 +1,6 @@
 //! One standalone removal, choosing from its first view and writing bounded parts.
 use crate::commit::{Erasure, OpenStore, Work};
-use crate::memory::Lease;
+use crate::memory::{Lease, Quota};
 use crate::query::{self, Gateway, Visible};
 use crate::schema::{Catalog, Reference, Table};
 use crate::sql::{
@@ -116,7 +116,7 @@ pub(crate) fn stage(
                 take(changes, &given, table, &key, &row, b'N')?;
                 if history {
                     let mut cover = given.quota.peak_lease("purge version")?;
-                    let versions = first.versions(table.id, &key, &mut cover)?;
+                    let versions = first.versions(table.id, &key, TxId::MAX, &mut cover)?;
                     follow_versions(changes, &given, table, &named, versions)?;
                 }
             }
@@ -167,8 +167,7 @@ pub(crate) fn stage(
             for (at, &table) in tables.iter().enumerate() {
                 let filter = selections.get(at).map(|s| s.where_clause.as_ref());
                 let rules = &rules[&table.id].0;
-                let taken =
-                    left_in_blocks(changes, &given, &first, (&tables, table), rules, filter)?;
+                let taken = left_in_blocks(changes, &given, &first, table, rules, filter)?;
                 parents |= taken && followers(given.gateway.policy(), table).next().is_some();
             }
             if parents {
@@ -220,12 +219,12 @@ fn rowless(
         *used |= parent;
     }
     visible.reads(&mut wanted);
-    let references = table.rules.references.iter().enumerate();
-    let references = references.filter(|(_, r)| r.follows_parent_purge);
-    for &at in references.clone().flat_map(|(_, r)| &r.columns) {
+    let references = table.rules.references.iter();
+    let references = references.filter(|r| r.follows_parent_purge);
+    for &at in references.flat_map(|r| &r.columns) {
         wanted[at] = true;
     }
-    let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
+    let follows = changes.has_note(b'M', table.id, quota)?;
     let work = given.gateway.breaker();
     let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable| {
         work.passed(1, row.iter().map(crate::types::heap_bytes).sum())?;
@@ -240,13 +239,7 @@ fn rowless(
                 Some(None) => true,
                 None => false,
             };
-        for (at, r) in references.clone() {
-            let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
-            let named = follower(at, &values)?;
-            chosen = chosen
-                || !values.contains(&Value::Null)
-                    && changes.noted(b'M', table.id, &named, quota)?;
-        }
+        chosen = chosen || parent_taken(changes, table, row, |_| true, quota)?;
         if chosen {
             visible.may_write(row, first)?;
         }
@@ -270,7 +263,7 @@ fn rowless(
             continue;
         }
         let key: &Key = last.insert(key);
-        let mut versions = first.versions(table.id, key, &mut cover)?;
+        let mut versions = first.versions(table.id, key, TxId::MAX, &mut cover)?;
         let (mut free, mut goes) = (!first.contains(table.id, key)?, false);
         while let Some((commit, row)) = versions.next().transpose()? {
             work.passed(1, 0)?;
@@ -333,14 +326,16 @@ fn rowless(
 /// the row that left each: its key, its partition key and whose it was. A slot whose row left a
 /// version was judged with that version. The rest go when this reader may see and write such a row
 /// and it may be meant: by `filter`, when no part of it that reads told columns alone is untrue,
-/// or by a reference that follows its parent's erase, when it names no parent that is there now.
-/// So what cannot be told apart goes too; no query answers with any of it. One slot of a key taken
-/// takes all but that of the vector its row has now. Returns whether it took any.
+/// or with a parent that this statement took. So what cannot be told apart goes too, but takes no
+/// children with it. One slot of a key taken, or one version, takes all but that of the vector its
+/// row has now, also those of rows this reader may not see: nobody loses by it, since no query
+/// reads the slot of a row that left, and a kept version has its vector itself. Returns whether
+/// it took any.
 fn left_in_blocks(
     changes: &mut ChangeSet,
     given: &Given,
     first: &View,
-    (tables, table): (&[&Table], &Table),
+    table: &Table,
     rules: &Rules,
     filter: Option<Option<&Expr>>,
 ) -> Result<bool> {
@@ -365,13 +360,6 @@ fn left_in_blocks(
         query::reads(part, &scope, given.params, &mut reads).map(|()| (part, reads))
     };
     let parts = parts.into_iter().map(reads).collect::<Result<Vec<_>>>()?;
-    let parent = |r: &Reference| tables.iter().copied().find(|t| t.name == r.parent);
-    let references = table
-        .rules
-        .references
-        .iter()
-        .filter(|r| r.follows_parent_purge);
-    let references: Vec<_> = references.filter_map(|r| Some((r, parent(r)?))).collect();
     let (mut held, mut taken) = (quota.lease(0, "purge vectors")?, false);
     let _row = quota.lease((width * (size_of::<Value>() + 1)) as u64, "purge vectors")?;
     crate::vector::for_each_departed_key(
@@ -424,24 +412,17 @@ fn left_in_blocks(
                     meant =
                         meant && *query::eval(part, &scope, &row, &asked.ctx)? == Value::Bool(true);
                 }
-                for (r, parent) in &references {
-                    let values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
-                    meant = meant
-                        || !r.columns.iter().all(|&c| told[c])
-                        || !values.contains(&Value::Null)
-                            && !stage::parent(
-                                parent,
-                                &r.parent_columns,
-                                &values,
-                                &*changes,
-                                given,
-                            )?;
-                }
-                if meant {
-                    taken = true;
+                let sure = meant && parts.iter().all(|(_, reads)| tells(reads))
+                    || parent_taken(changes, table, &row, |_| true, quota)?;
+                if sure {
                     take(changes, given, table, key, &row, b'V')?;
-                    return Ok(());
+                } else if meant || parent_taken(changes, table, &row, |at| told[at], quota)? {
+                    changes.note(b'V', id, key)?;
+                } else {
+                    continue;
                 }
+                taken = true;
+                return Ok(());
             }
             Ok(())
         },
@@ -510,6 +491,30 @@ fn follow(changes: &mut ChangeSet, given: &Given, table: &Table, row: &[Value]) 
         changes.note(b'M', child.id, &named)?;
     }
     Ok(())
+}
+
+/// Whether this statement took a parent that `row` follows: the one it names, or any that a
+/// reference may name when one of its columns is not `told`.
+fn parent_taken(
+    changes: &ChangeSet,
+    table: &Table,
+    row: &[Value],
+    told: impl Fn(usize) -> bool,
+    quota: &Quota,
+) -> Result<bool> {
+    let references = table.rules.references.iter().enumerate();
+    for (at, r) in references.filter(|(_, r)| r.follows_parent_purge) {
+        let mut values: Vec<_> = r.columns.iter().map(|&c| row[c].clone()).collect();
+        if !r.columns.iter().all(|&c| told(c)) {
+            values.clear();
+        }
+        let named = follower(at, &values)?;
+        let noted = changes.noted_from(b'M', table.id, &named, quota)?;
+        if !values.contains(&Value::Null) && noted.is_some_and(|(key, _)| key.starts_with(&named)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Each reference by which a child of `parent` follows its erase: the child, the reference's
