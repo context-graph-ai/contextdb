@@ -109,12 +109,14 @@ fn versions_check_visibility_and_more_before_loading_unused_values() {
     options.contexts = Some(support::context_set(&[1]));
     let scoped = ReadSession::open_with_options(&folder, options).unwrap();
     for limit in [1, 2] {
+        let page = scoped.row_versions("notes", &key, limit).unwrap_or_else(|error| {
+            panic!("limit {limit}: the hidden version is passed by, its large value not loaded: {error:?}")
+        });
+        let bodies: Vec<_> = page.rows.rows().iter().map(|row| &row[3]).collect();
+        assert_eq!(bodies, [&Value::Text("small".into())], "limit {limit}");
         assert!(
-            matches!(
-                scoped.row_versions("notes", &key, limit),
-                Err(Error::ContextScopeViolation { table }) if table == "notes"
-            ),
-            "limit {limit}"
+            !page.more,
+            "limit {limit}: `more` tells of a hidden version"
         );
     }
 }

@@ -99,14 +99,14 @@ fn a_label_with_a_read_side_hides_rows_and_is_checked_when_a_row_is_written() {
     assert_eq!(seen(&in_contexts(&db, &[1]), "briefs", all), [1, 2, 3, 4]);
     assert_eq!(seen(&db, "briefs", all), [1, 2, 3, 4]);
 
-    // Named by key, a row under a label the handle may not read is the label's refusal: one
-    // it does not hold, one the table is not read under, and a row with no label.
+    // Named by key, a row under a label the handle may not read is not there: one it does not
+    // hold, one the table is not read under, and a row with no label.
     let every = with_labels(&db, &["public", "internal", "draft"]);
     let public = with_labels(&db, &["public"]);
-    let by_key = |id: i64| format!("SELECT payload FROM briefs WHERE id = {id}");
-    refused(&public, &by_key(2), Rule::Label, "briefs");
-    refused(&every, &by_key(3), Rule::Label, "briefs");
-    refused(&every, &by_key(4), Rule::Label, "briefs");
+    for (handle, id) in [(&public, 2), (&every, 3), (&every, 4)] {
+        let by_key = format!("SELECT payload FROM briefs WHERE id = {id}");
+        assert_nothing_there(handle, &by_key, &params! {});
+    }
     assert_eq!(seen(&every, "briefs", "WHERE id = 2"), [2]);
 
     // Written under a label the table lists for writing and the handle holds, though a row
@@ -213,12 +213,9 @@ fn a_handle_made_from_a_narrowed_handle_sees_no_more_than_it() {
     assert_eq!(ids(&widened, ALL_ITEMS), [1, 3, 5, 7, 9, 11]);
     let undeclared = one.scoped_with_constraints(None, None, None);
     assert_eq!(ids(&undeclared, ALL_ITEMS), [1, 3, 5, 7, 9, 11]);
-    refused(
-        &undeclared,
-        "SELECT kind FROM items WHERE id = 2",
-        Rule::Context,
-        "items",
-    );
+    for handle in [&widened, &undeclared] {
+        assert_nothing_there(handle, "SELECT kind FROM items WHERE id = 2", &params! {});
+    }
     // Asking for other Contexts leaves none.
     let other = one.scoped_with_contexts(context_set(&[2]));
     assert_eq!(ids(&other, ALL_ITEMS), [0_i64; 0]);

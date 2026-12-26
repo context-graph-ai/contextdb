@@ -1904,7 +1904,7 @@ never names a row, and leaves it out.
 A value of another type for an `INTEGER` key (`id = 1.5`) gives no key, and a filter of more than
 4,096 cases is left unread; the statement then reads rows and asks each of them, and a row the
 handle may not see gives a no-row answer, never the row.
-<!-- enforced by: pages_in_an_order_with_ties_cost_their_rows_and_one_run, a_composite_key_a_unique_column_and_an_upsert_read_only_the_rows_they_name, partitioning_never_changes_the_contexts_a_caller_may_read, pages_of_one_indexed_value_read_backward_cost_their_rows, a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limit, a_filter_no_row_can_pass_reads_nothing_by_a_parameter_as_by_its_text, a_row_of_another_context_named_by_key_is_a_context_refusal_and_a_list_read_leaves_it_out, a_row_under_another_label_named_by_key_is_a_label_refusal_and_a_list_read_leaves_it_out -->
+<!-- enforced by: pages_in_an_order_with_ties_cost_their_rows_and_one_run, a_composite_key_a_unique_column_and_an_upsert_read_only_the_rows_they_name, partitioning_never_changes_the_contexts_a_caller_may_read, pages_of_one_indexed_value_read_backward_cost_their_rows, a_long_paged_read_in_an_order_with_ties_does_not_creep_toward_the_memory_limit, a_filter_no_row_can_pass_reads_nothing_by_a_parameter_as_by_its_text, a_row_of_another_context_is_not_there_however_a_read_names_it, a_row_under_another_label_is_not_there_however_a_read_names_it -->
 
 ## Binding values
 
@@ -2328,7 +2328,7 @@ commit replaced or removed it, with the column `replaced_by_commit` before the t
 at most `n` of them in `rows`, and `more` true when there are others. `key` is the primary key's
 values in key order; a key of another length is refused with `KeyValueCount`, and a version the
 reader may not see refuses the call with its row rule's refusal.
-<!-- enforced by: a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_goes_in_cycles, a_cleanup_goes_in_batches_that_each_leave_the_store_whole, row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_version_beyond_the_limit, a_purge_of_kept_versions_reads_only_what_it_tests_within_the_memory_limit -->
+<!-- enforced by: a_table_keeps_replaced_versions_until_it_declares_current_only_and_a_cleanup_goes_in_cycles, a_cleanup_goes_in_batches_that_each_leave_the_store_whole, row_versions_refuses_a_wrong_key_and_values_past_the_memory_limit_and_leaves_out_a_hidden_version, a_purge_of_kept_versions_reads_only_what_it_tests_within_the_memory_limit -->
 
 `Database::verify()` checks a committed view without modifying it and returns a `VerifyReport`
 with tables in name order. Each `ContentSize` counts key/value bytes for `rows`, `large_values`,

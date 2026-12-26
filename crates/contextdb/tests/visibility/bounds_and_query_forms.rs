@@ -298,7 +298,7 @@ fn a_count_through_an_index_counts_only_what_a_grant_handle_sees() {
 }
 
 /// A key and thirteen two-way alternatives still name the one row: a whole handle reads that
-/// row alone, and a handle that may not see it is refused as it is for the key alone.
+/// row alone, and for a handle that may not see it no row is there, as for the key alone.
 fn thirteen_alternatives_beside_a_key_still_name_one_row(gate: Gate) {
     let db = gate.store("visibility-thirteen");
     let ors = (0..13)
@@ -317,7 +317,12 @@ fn thirteen_alternatives_beside_a_key_still_name_one_row(gate: Gate) {
         1,
         "{gate:?}: the key names one row, and one row is read"
     );
-    refused(&gate.handle(&db), &sql, gate.rule(), "ledger");
+    let narrowed = support::run(&gate.handle(&db), &sql);
+    assert_eq!(
+        (narrowed.rows().len(), narrowed.rows_examined()),
+        (0, 0),
+        "{gate:?}: the one row the key names is not there, and none is counted as read"
+    );
 }
 
 #[test]
@@ -379,9 +384,9 @@ fn a_node_whose_row_the_reader_may_not_see_gives_no_property_to_columns() {
 }
 
 #[test]
-fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it() {
+fn a_row_vector_subquery_naming_a_hidden_row_finds_nothing() {
     let db = hidden_far_node(
-        "a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it",
+        "a_row_vector_subquery_naming_a_hidden_row_finds_nothing",
     );
     let nearest = |id: i64| {
         format!("SELECT id FROM vecs ORDER BY v <=> (SELECT v FROM vecs WHERE id = {id}) LIMIT 5")
@@ -392,7 +397,8 @@ fn a_row_vector_subquery_naming_a_hidden_row_is_refused_by_the_rule_that_hid_it(
         "a handle that sees row 2 searches by its vector, nearest first: row 2 itself at 0"
     );
     let one = in_contexts(&db, &[1]);
-    refused(&one, &nearest(2), Rule::Context, "vecs");
+    assert_nothing_there(&one, &nearest(2), &params! {});
+    assert_nothing_there(&one, &nearest(99), &params! {});
     assert_eq!(
         ids(&one, &nearest(1)),
         [1],
@@ -410,6 +416,7 @@ fn a_vector_search_with_a_guarded_raise_preserves_key_visibility() {
              ORDER BY v <=> [1.0, 1.0] LIMIT 5"
         )
     };
-    refused(&one, &nearest(2), Rule::Context, "vecs");
+    assert_eq!(ids(&db, &nearest(2)), [2], "row 2 passes the whole filter");
+    assert_nothing_there(&one, &nearest(2), &params! {});
     assert_eq!(ids(&one, &nearest(1)), [1]);
 }
