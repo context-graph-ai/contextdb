@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use super::expression::{EvalContext, Kept, Scope, eval, mark, reads};
 use super::expression_check::bind;
 use super::filter::{Columns, Fact, read};
-use super::row_bytes;
+use super::row_overhead;
 use super::row_visibility::Visible;
 use super::rows_for_write::Asked;
 use super::select::{self, Each, Given};
@@ -25,7 +25,9 @@ use crate::schema::Table;
 use crate::sql::Expr;
 use crate::sql::ast::ColumnRef;
 use crate::sql::plan::{EdgeDirection, EdgeStep, GraphTable, NodePattern};
-use crate::types::{ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt};
+use crate::types::{
+    ColumnDef, ColumnType, Error, IndexDecl, Result, Uuid, Value, excerpt, heap_bytes,
+};
 use crate::user_texts::PlanLine;
 
 /// The columns that hold the two ends of an edge: where it leaves, then where it arrives.
@@ -648,11 +650,15 @@ impl select::Source for Graph<'_> {
                 return Ok(true);
             }
             self.passed.set(self.passed.get() + 1);
+            let mut copied = 0;
             for (node, tables) in &self.props {
                 let (node, mut value) = (Value::Uuid(path[self.named[*node]]), Value::Null);
                 for &(table, id, at) in tables {
                     let carries = equal(table, &[id], std::slice::from_ref(&node));
-                    let found: &mut Rows<'_> = &mut |found, _| {
+                    let found: &mut Rows<'_> = &mut |found, lease| {
+                        let bytes = heap_bytes(&found[at]);
+                        lease.grow(bytes)?;
+                        copied += bytes;
                         value = found[at].clone();
                         Ok(false)
                     };
@@ -663,9 +669,11 @@ impl select::Source for Graph<'_> {
                 }
                 row.push(value);
             }
-            row = self.picks.iter().map(|at| row[*at].clone()).collect();
-            let bytes = row_bytes(&row);
+            let picks = self.picks.iter().map(|at| &row[*at]);
+            let bytes = row_overhead(picks.len()) + picks.clone().map(heap_bytes).sum::<u64>();
             lease.grow(bytes)?;
+            row = picks.cloned().collect();
+            lease.shrink(copied);
             each(row, bytes, lease)
         };
         match self.steps {
