@@ -18,7 +18,7 @@
 //! exists, saves no event: the caller hands on only the declarations that changed the catalog.
 //!
 //! The settings are the rows of `settings::SETTINGS`. `store/events.rs` stores the events and
-//! deletes the oldest; `query/events.rs` prints them for `SHOW EVENTS`.
+//! deletes the oldest; `query/show_events.rs` prints them for `SHOW EVENTS`.
 
 use super::CommitEvent;
 use crate::settings::{SETTINGS, event_value};

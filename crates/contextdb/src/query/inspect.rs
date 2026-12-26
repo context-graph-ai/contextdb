@@ -441,7 +441,7 @@ fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()>
         named: None,
         bound: None,
     };
-    let mut scan = super::events::Scan::of(show).expect("SHOW EVENTS");
+    let mut scan = super::show_events::Scan::of(show).expect("SHOW EVENTS");
     let each = &mut |row, charge, held: &mut Lease| {
         push(row, Some((held, charge)))?;
         Ok(true)
@@ -611,7 +611,7 @@ fn key_object(column: &VectorColumn, tuple: &Key) -> String {
         .partition_key
         .iter()
         .zip(values)
-        .map(|(name, value)| format!("{}:{}", json!(name), super::events::value_json(value)));
+        .map(|(name, value)| format!("{}:{}", json!(name), super::show_events::value_json(value)));
     format!("{{{}}}", members.collect::<Vec<_>>().join(","))
 }
 

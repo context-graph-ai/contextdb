@@ -74,7 +74,7 @@ impl Report {
     }
 }
 /// The columns of `SHOW EVENTS`, the ones its `WHERE` may name. Their types are `columns` in
-/// `query/events.rs`, which prints the rows.
+/// `query/show_events.rs`, which prints the rows.
 pub(crate) const EVENT_FIELDS: [&str; 9] = [
     "commit",
     "index",

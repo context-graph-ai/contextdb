@@ -3,7 +3,7 @@
 //!
 //! The records live in the `VECTORS` table under the first byte `EVENT` (13), beside the store's
 //! other records that are not rows. `events/notes.rs` and `events/rows.rs` make the events a
-//! commit saves, `query/events.rs` prints them for `SHOW EVENTS`, `maintenance/verify.rs` checks
+//! commit saves, `query/show_events.rs` prints them for `SHOW EVENTS`, `maintenance/verify.rs` checks
 //! them, and `commit/disk_control.rs` decides when the oldest are deleted for room.
 //!
 //! Each event's key is its commit's number and its index inside the commit, so the log is in

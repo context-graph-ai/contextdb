@@ -22,7 +22,7 @@ pub(crate) struct CursorRows {
     pending: Option<(Vec<Value>, u64)>,
     held: Lease,
     /// Where a `SHOW EVENTS` stands between its pages.
-    events: Option<events::Scan>,
+    events: Option<show_events::Scan>,
 }
 impl CursorRows {
     pub(crate) fn open(
@@ -60,7 +60,7 @@ impl CursorRows {
         let quota = quota.for_statement();
         let held = quota.lease(bytes, "cursor")?;
         let events = match &plan {
-            Plan::ShowReport(show) => events::Scan::of(show),
+            Plan::ShowReport(show) => show_events::Scan::of(show),
             _ => None,
         };
         Ok(Self {
