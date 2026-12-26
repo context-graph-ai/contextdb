@@ -564,7 +564,12 @@ impl Read for View {
         self.mark(self.tables.damaged(reason))
     }
 }
-thread_local!(static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
+thread_local! {
+    static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) };
+    /// The disk limit, and what the disk had left, when it last had no room for a growth on this
+    /// thread: the storage library hands the engine only two numbers of the refusal.
+    pub(super) static DISK_LEFT: Cell<(Option<u64>, u64)> = const { Cell::new((None, 0)) };
+}
 
 /// Marks the vector group this thread reads, so damage met there names it.
 pub(crate) fn set_ivf_being_read(at: Option<(VectorId, u32)>) {
