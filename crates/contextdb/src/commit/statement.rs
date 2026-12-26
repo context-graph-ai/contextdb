@@ -101,7 +101,7 @@ impl OpenStore {
             Effect::Reads => self.quota.for_statement(),
             _ => staged.quota.clone(),
         };
-        self.recorded(form.as_deref(), generation, (reader, &quota), |work| {
+        self.with_work_recorded(form.as_deref(), generation, (reader, &quota), |work| {
             let before = staged.changes.rows_read.get();
             let result = self.statement(plan, (text, parsing), params, staged, &quota, work);
             staged.changes.end_statement();
@@ -229,7 +229,7 @@ impl OpenStore {
 
     /// Runs a statement of the writer under no read limit, its peak that of `quota`, and adds
     /// its run and what it cost to the record.
-    pub(crate) fn recorded(
+    pub(crate) fn with_work_recorded(
         &self,
         form: Option<&str>,
         generation: u64,

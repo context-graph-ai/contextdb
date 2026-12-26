@@ -869,16 +869,21 @@ impl<A> Database<A> {
             }
             if let Effect::Sets(at, n) = effect {
                 let quota = open.quota.for_statement();
-                return open.recorded(form.as_deref(), generation, (reader, &quota), |work| {
-                    let result = (|| {
-                        parse.grow(sql::planning(sql))?;
-                        open.admit_statement(&plan, None, work)?;
-                        quota.reset_peak(open.quota.used());
-                        drop(parse);
-                        open.set_sql(at, n, &quota)
-                    })();
-                    (result, 0)
-                });
+                return open.with_work_recorded(
+                    form.as_deref(),
+                    generation,
+                    (reader, &quota),
+                    |work| {
+                        let result = (|| {
+                            parse.grow(sql::planning(sql))?;
+                            open.admit_statement(&plan, None, work)?;
+                            quota.reset_peak(open.quota.used());
+                            drop(parse);
+                            open.set_sql(at, n, &quota)
+                        })();
+                        (result, 0)
+                    },
+                );
             }
             if matches!(effect, Effect::Declares | Effect::WritesRows) {
                 // Checked before the commit lock and before `on_ddl`, so an unauthorized
@@ -906,7 +911,7 @@ impl<A> Database<A> {
                     parse.grow(sql::planning(sql))?;
                     quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                     let now = system::now_millis(&*open.clock);
-                    open.recorded(form.as_deref(), generation, (reader, &quota), |work| {
+                    open.with_work_recorded(form.as_deref(), generation, (reader, &quota), |work| {
                         let staged = &mut staged;
                         let catalog = staged.catalog.clone();
                         let gateway = work.gateway(&catalog);
