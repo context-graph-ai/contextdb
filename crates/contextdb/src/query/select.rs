@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use super::aggregate::{Grouped, Groups, spelled};
 use super::explain::explain;
-use super::expression::{EvalContext, Kept, Scope, eval, most_bytes, numbers, reads, unbound};
+use super::expression::{EvalContext, Kept, Scope, eval, most_bytes, reads, unbound};
 use super::graph::Graph;
 use super::result::{columns_bytes, row_bytes, row_overhead};
 use super::row_visibility::{Gateway, Visible};
@@ -23,11 +23,9 @@ use super::{QueryResult, Reports, join, maintained_count, subquery, union};
 use crate::memory::{Lease, Quota};
 use crate::schema::Table;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
-use crate::sql::{Expr, Plan, find_asked_vector, find_vector_search, holds, only_in_a_search};
+use crate::sql::{Expr, Plan, holds, only_in_a_search};
 use crate::store::{Read, Working};
-use crate::types::{
-    ColumnDef, ColumnType, Error, Result, Value, VectorIndexRef, excerpt, heap_bytes,
-};
+use crate::types::{ColumnDef, ColumnType, Error, Result, Value, excerpt, heap_bytes};
 use crate::user_texts::NotASearch;
 
 /// Answers one planned SELECT from one store, for the reader of `gateway`.
@@ -236,67 +234,10 @@ pub(super) fn prepare_single<'a>(
         (_, None, Some((table, qualifier))) => (None, Scope::of(qualifier, &table.meta.columns)),
         (_, None, None) => (None, Scope::default()),
     };
-    // A SELECT of the nearest rows names a VECTOR column of its table and a vector of its length,
-    // or NULL, and under USE RANK a policy of that column: all settled before any row, whatever
-    // the LIMIT.
-    let asked = match (table, find_asked_vector(select)) {
-        (Some((table, qualifier)), Ok((_, column, near))) => {
-            let (at, _) = scope.find(column)?;
-            let Some(vector) = table.vector(&column.column) else {
-                let (table, column) = (table.name.clone(), column.column.clone());
-                let index = VectorIndexRef { table, column };
-                return Err(Error::UnknownVectorIndex { index });
-            };
-            let (index, expected) = (table.vector_ref(vector), table.dimension(vector).get());
-            // Explained, a `$name` with no value as the vector, taken as NULL, or beside a key
-            // column is left open: neither changes what the search says.
-            let explained = given.ctx.said.is_some();
-            if explained {
-                let keys = vector_search::Scope::new(table, qualifier, vector, given);
-                keys.keys(select.filter.as_ref())?;
-                scope.open = keys.unbound.take();
-            }
-            let near = match near {
-                Expr::Parameter(name) if explained && !given.params.contains_key(name) => {
-                    scope.open.push(name.clone());
-                    None
-                }
-                near => numbers(&*eval(near, &crate::query::scope(table), &[], &given.ctx)?)?
-                    .map(Iterator::collect),
-            };
-            let actual = near.as_ref().map_or(expected, Vec::len);
-            if actual != expected {
-                return Err(Error::VectorIndexDimensionMismatch {
-                    index,
-                    expected,
-                    actual,
-                });
-            }
-            if let Some(position) = near.iter().flatten().position(|n| !n.is_finite()) {
-                return Err(Error::InvalidVectorValue { index, position });
-            }
-            let mut declared = table.rules.rank_policies.iter();
-            let rank = select.use_rank.as_ref().map(|sort_key| {
-                let at = declared
-                    .position(|ranked| ranked.column == at && ranked.policy.sort_key == *sort_key);
-                at.ok_or_else(|| Error::RankPolicyNotFound {
-                    index,
-                    sort_key: excerpt(sort_key),
-                })
-            });
-            // A reader the table its rank joins or this one refuses is refused, whatever follows.
-            let rank = rank.transpose()?;
-            let joined = rank.map(|at| &table.rules.rank_policies[at].policy.table);
-            let joined = joined.and_then(|name| given.gateway.policy().table(name));
-            for table in joined.into_iter().chain([table]) {
-                let mut held = given.quota.lease(0, "query")?;
-                Visible::new(table, given.gateway, &mut held)?;
-            }
-            Some((vector, at, near, rank))
-        }
-        _ => None,
-    };
-    let search = asked.filter(|_| find_vector_search(select).is_ok());
+    let mut search = None;
+    if let Some(table) = table {
+        search = vector_search::target(select, table, &mut scope, given)?;
+    }
     let (params, ctx) = (given.params, &given.ctx);
 
     // Everything the statement names is looked up before a row is read.
@@ -463,14 +404,11 @@ pub(super) fn prepare_single<'a>(
     let (mut rows, in_order): (Box<dyn Source + 'a>, bool) = match (table, search, graph, from) {
         (Some(_), ..) if counted.is_some() || kept.is_some() => (Box::new(One(Vec::new())), true),
         // The distance is the one sort key, or a rank orders the rows.
-        (Some((table, qualifier)), Some((vector, at, near, rank)), ..) => {
+        (Some((table, qualifier)), Some(target), ..) => {
             let search = Search {
                 table,
                 qualifier,
-                vector,
-                at,
-                near,
-                rank,
+                target,
                 select,
                 filtered,
                 wanted,

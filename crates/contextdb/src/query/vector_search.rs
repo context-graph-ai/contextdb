@@ -7,7 +7,9 @@
 use std::cell::{Cell, RefCell};
 
 use super::aggregate::made;
-use super::expression::{EvalContext, Scope as Names, contains_raise, eval, sort_order};
+use super::expression::{
+    EvalContext, Scope as Names, contains_raise, eval, numbers, scope as scope_of, sort_order,
+};
 use super::filter::{self, Columns, Fact, MOST_CASES};
 use super::rank::Rank;
 use super::row_visibility::{Reader, Visible};
@@ -17,10 +19,11 @@ use crate::memory::Lease;
 use crate::schema::{Table, VectorColumn};
 use crate::sql::ast::{BinOp, ColumnRef};
 use crate::sql::plan::SelectPlan;
-use crate::sql::{Expr, find_vector_search};
+use crate::sql::{Expr, find_asked_vector, find_vector_search};
 use crate::store::Key;
 use crate::types::{
-    ColumnType, ContextId, Error, Result, Value, VectorIndexRef, VectorSearchMode, heap_bytes,
+    ColumnType, ContextId, Error, Result, Value, VectorIndexRef, VectorSearchMode, excerpt,
+    heap_bytes,
 };
 use crate::vector::{self, Nearest, Planned, Route};
 
@@ -75,6 +78,87 @@ pub(super) fn bound(select: &SelectPlan, ctx: &EvalContext) -> (Option<(f64, boo
     (bound, rest.into_iter().cloned().reduce(and))
 }
 
+/// What a search looks for: the vector `near` in a VECTOR column of its table.
+pub(super) struct Target<'a> {
+    /// The VECTOR column, and where it is in a row.
+    pub(super) vector: &'a VectorColumn,
+    pub(super) at: usize,
+    /// The vector searched for; `None` for NULL, which is near no row.
+    pub(super) near: Option<Vec<f32>>,
+    /// Under `USE RANK`, where its policy is among the table's.
+    pub(super) rank: Option<usize>,
+}
+
+/// What `select` searches `table` for, `None` when it is no search. A SELECT of the nearest rows
+/// names a VECTOR column of its table and a vector of its length, or NULL, and under USE RANK a
+/// policy of that column: all settled before any row, whatever the LIMIT.
+pub(super) fn target<'a>(
+    select: &SelectPlan,
+    (table, qualifier): (&'a Table, &'a str),
+    scope: &mut Names<'_>,
+    given: &Given<'_>,
+) -> Result<Option<Target<'a>>> {
+    let Ok((_, column, near)) = find_asked_vector(select) else {
+        return Ok(None);
+    };
+    let (at, _) = scope.find(column)?;
+    let Some(vector) = table.vector(&column.column) else {
+        let (table, column) = (table.name.clone(), column.column.clone());
+        let index = VectorIndexRef { table, column };
+        return Err(Error::UnknownVectorIndex { index });
+    };
+    let (index, expected) = (table.vector_ref(vector), table.dimension(vector).get());
+    // Explained, a `$name` with no value as the vector, taken as NULL, or beside a key
+    // column is left open: neither changes what the search says.
+    let explained = given.ctx.said.is_some();
+    if explained {
+        let keys = Scope::new(table, qualifier, vector, given);
+        keys.keys(select.filter.as_ref())?;
+        scope.open = keys.unbound.take();
+    }
+    let near = match near {
+        Expr::Parameter(name) if explained && !given.params.contains_key(name) => {
+            scope.open.push(name.clone());
+            None
+        }
+        near => numbers(&*eval(near, &scope_of(table), &[], &given.ctx)?)?.map(Iterator::collect),
+    };
+    let actual = near.as_ref().map_or(expected, Vec::len);
+    if actual != expected {
+        return Err(Error::VectorIndexDimensionMismatch {
+            index,
+            expected,
+            actual,
+        });
+    }
+    if let Some(position) = near.iter().flatten().position(|n| !n.is_finite()) {
+        return Err(Error::InvalidVectorValue { index, position });
+    }
+    let mut declared = table.rules.rank_policies.iter();
+    let rank = select.use_rank.as_ref().map(|sort_key| {
+        let at =
+            declared.position(|ranked| ranked.column == at && ranked.policy.sort_key == *sort_key);
+        at.ok_or_else(|| Error::RankPolicyNotFound {
+            index,
+            sort_key: excerpt(sort_key),
+        })
+    });
+    // A reader the table its rank joins or this one refuses is refused, whatever follows.
+    let rank = rank.transpose()?;
+    let joined = rank.map(|at| &table.rules.rank_policies[at].policy.table);
+    let joined = joined.and_then(|name| given.gateway.policy().table(name));
+    for table in joined.into_iter().chain([table]) {
+        let mut held = given.quota.lease(0, "query")?;
+        Visible::new(table, given.gateway, &mut held)?;
+    }
+    Ok(find_vector_search(select).is_ok().then_some(Target {
+        vector,
+        at,
+        near,
+        rank,
+    }))
+}
+
 /// A similarity search as the source of a statement's rows: the `most` rows of the table nearest
 /// the vector `near`, nearest first and rows at one distance in key order, or under `USE RANK`
 /// the `most` the column's rank policy puts first among the rows the search compares. A row in
@@ -92,13 +176,7 @@ pub(super) struct Search<'a> {
     pub(super) table: &'a Table,
     /// The name the statement gives the table.
     pub(super) qualifier: &'a str,
-    /// The VECTOR column, and where it is in a row.
-    pub(super) vector: &'a VectorColumn,
-    pub(super) at: usize,
-    /// The vector searched for; `None` for NULL, which is near no row.
-    pub(super) near: Option<Vec<f32>>,
-    /// Under `USE RANK`, where its policy is among the table's.
-    pub(super) rank: Option<usize>,
+    pub(super) target: Target<'a>,
     pub(super) select: &'a SelectPlan,
     /// The columns the filter reads, and those the statement reads of a row of the answer.
     pub(super) filtered: Vec<bool>,
@@ -109,12 +187,13 @@ pub(super) struct Search<'a> {
 
 impl Source for Search<'_> {
     fn rows(&self, lease: &mut Lease, each: &mut Each<'_>) -> Result<()> {
-        let (table, vector, select, given) = (self.table, self.vector, self.select, self.given);
-        let (ctx, at) = (&given.ctx, self.at);
+        let (table, vector, select, given) =
+            (self.table, self.target.vector, self.select, self.given);
+        let (ctx, at) = (&given.ctx, self.target.at);
         let (bound, rest) = bound(select, ctx);
         let filter = rest.as_ref();
         // A NULL vector is near no row: no row has a distance from it.
-        let Some(near) = &self.near else {
+        let Some(near) = &self.target.near else {
             return Ok(());
         };
         let reserve = || given.quota.lease(0, "query");
@@ -135,7 +214,7 @@ impl Source for Search<'_> {
             (Value::Vector(stored), false) => Some(vector::distance(stored, near)),
             _ => None,
         };
-        let (rank, score) = (self.rank, [made(None, "vector_score").0]);
+        let (rank, score) = (self.target.rank, [made(None, "vector_score").0]);
         let rank = rank.map(|at| Rank::of(table, at, &score, given, &mut looking, &mut its));
         let rank = rank.transpose()?;
         let order = |a: &Value, b: &Value| match (a, b) {

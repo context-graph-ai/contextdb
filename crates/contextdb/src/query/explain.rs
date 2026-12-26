@@ -193,7 +193,12 @@ fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]
 
 /// The explanation of a similarity search, as it is planned.
 pub(super) fn searched(search: &Search) -> Result<String> {
-    let (table, vector, select, given) = (search.table, search.vector, search.select, search.given);
+    let (table, vector, select, given) = (
+        search.table,
+        search.target.vector,
+        search.select,
+        search.given,
+    );
     let further = usize::from(select.order_by.len() > 1);
     let k = search.most.saturating_add(further);
     let (mode, reader) = (&select.use_vector, given.gateway.identity());
@@ -273,7 +278,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
     let named = rest.is_some() && vector_search::reads_named_keys(&source.choose(&[], &[])?, mode);
-    let how = (mode, k, search.rank.is_some());
+    let how = (mode, k, search.target.rank.is_some());
     let decided = vector_search::decide(&source, (table, &scope.key, rest), &planned, how)?;
     let refused = vector_search::refusal(mode, &planned, &decided, table.vector_ref(vector));
     for (partition, decided) in planned.iter().zip(&decided) {
