@@ -1,7 +1,7 @@
 //! Statement collection and dispatch; the library owns reads, cursors and transactions.
 use crate::input::{Scan, scan};
 use crate::interrupt;
-use crate::output::{Json, Output, json};
+use crate::output::{Json, Outcome, Output, json};
 use crate::user_texts::{Notice, Refusal, ShellCommand, find_help};
 use contextdb::{Cursor, Database, Error, OpenOption, QueryResult, ReadSession, Transaction};
 use rustyline::DefaultEditor;
@@ -15,8 +15,6 @@ pub struct Store {
     pub reader: Arc<ReadSession>,
     pub writer: Option<Database>,
 }
-/// What a statement or a command ends in: printed, not printed, or refused.
-type Outcome = std::result::Result<io::Result<()>, Refusal>;
 pub struct Shell<'a> {
     store: &'a Store,
     terminal: bool,

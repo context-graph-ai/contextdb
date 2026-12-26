@@ -8,6 +8,8 @@ use contextdb::{
 };
 use std::io::{Result, Write, stderr, stdout};
 use std::process::ExitCode;
+/// What a statement or a command ends in: printed, not printed, or refused.
+pub type Outcome = std::result::Result<Result<()>, Refusal>;
 #[derive(Clone, Copy)]
 pub struct Output {
     pub json: bool,
