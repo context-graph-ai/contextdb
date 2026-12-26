@@ -16,7 +16,7 @@ pub struct Store {
     pub writer: Option<Database>,
 }
 /// What a statement or a command ends in: printed, not printed, or refused.
-type Answer = std::result::Result<io::Result<()>, Refusal>;
+type Outcome = std::result::Result<io::Result<()>, Refusal>;
 pub struct Shell<'a> {
     store: &'a Store,
     terminal: bool,
@@ -234,12 +234,12 @@ impl<'a> Shell<'a> {
         };
         self.answered(answer, line)
     }
-    fn print_schema(&mut self, table: &str) -> Answer {
+    fn print_schema(&mut self, table: &str) -> Outcome {
         let reader = &self.store.reader;
         let (ddl, meta) = (reader.declaration(table)?, reader.table_meta(table)?);
         self.measured("schema", Ok(Output::schema(table, &ddl, &meta)))
     }
-    fn declare(&mut self, mut words: Words, line: &str) -> Answer {
+    fn declare(&mut self, mut words: Words, line: &str) -> Outcome {
         let name = words.next().transpose()?.unwrap_or_default();
         let options = words
             .by_ref()
@@ -276,7 +276,7 @@ impl<'a> Shell<'a> {
         };
         Ok(self.output.tag("DECLARE CURSOR"))
     }
-    fn fetch(&mut self, rest: &str, line: &str) -> Answer {
+    fn fetch(&mut self, rest: &str, line: &str) -> Outcome {
         let Some((count, wanted)) = read_fetch(rest)? else {
             return Err(wrong(ShellCommand::Fetch, line));
         };
@@ -291,7 +291,7 @@ impl<'a> Shell<'a> {
             _ => Err(missing(&wanted)),
         }
     }
-    fn close(&mut self, rest: &str, line: &str) -> Answer {
+    fn close(&mut self, rest: &str, line: &str) -> Outcome {
         let words = Words(rest).collect::<Result<Vec<String>, Refusal>>()?;
         let [wanted] = &words[..] else {
             return Err(wrong(ShellCommand::Close, line));
@@ -350,7 +350,7 @@ impl<'a> Shell<'a> {
         self.writer_was_running = Some(current);
         Ok(())
     }
-    fn answered(&mut self, answer: Answer, sql: &str) -> ControlFlow<()> {
+    fn answered(&mut self, answer: Outcome, sql: &str) -> ControlFlow<()> {
         match answer {
             Ok(Ok(())) => {}
             Err(e) => {
@@ -373,7 +373,7 @@ impl<'a> Shell<'a> {
         }
     }
     /// Prints an answer about the store, which the limit on the bytes of an answer holds for too.
-    fn measured(&mut self, kind: &str, value: contextdb::Result<Json>) -> Answer {
+    fn measured(&mut self, kind: &str, value: contextdb::Result<Json>) -> Outcome {
         let mut text = Vec::new();
         let drawn = self.output.draw(kind, value?, &mut text);
         let (bytes, value) = (text.len() as u64, self.output.result);
@@ -397,7 +397,12 @@ impl<'a> Shell<'a> {
         }
     }
     /// BEGIN, COMMIT or ROLLBACK, with nothing behind it or with TRANSACTION or WORK.
-    fn run_transaction_command(&mut self, command: ShellCommand, rest: &str, line: &str) -> Answer {
+    fn run_transaction_command(
+        &mut self,
+        command: ShellCommand,
+        rest: &str,
+        line: &str,
+    ) -> Outcome {
         let words = Words(rest)
             .take(2)
             .collect::<Result<Vec<String>, Refusal>>()?;
@@ -414,7 +419,7 @@ impl<'a> Shell<'a> {
             }),
         }
     }
-    fn begin(&mut self) -> Answer {
+    fn begin(&mut self) -> Outcome {
         let db = self.store.writer.as_ref().ok_or(Error::ReadOnlySession)?;
         match self.state {
             State::Idle => self.state = State::Transaction(Box::new(db.transaction()?)),
@@ -423,7 +428,7 @@ impl<'a> Shell<'a> {
         }
         Ok(self.output.rows_affected(0))
     }
-    fn end(&mut self, how: impl FnOnce(Transaction<'a>) -> contextdb::Result<()>) -> Answer {
+    fn end(&mut self, how: impl FnOnce(Transaction<'a>) -> contextdb::Result<()>) -> Outcome {
         if self.store.writer.is_none() {
             return Err(Error::ReadOnlySession.into());
         }
