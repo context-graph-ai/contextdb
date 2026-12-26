@@ -32,7 +32,7 @@ use crate::user_texts::NotASearch;
 
 /// Answers one planned SELECT from one store, for the reader of `gateway`.
 ///
-/// The statement is answered by the row sources `select` puts one above the other. At
+/// The statement is answered by the row sources `prepare` puts one above the other. At
 /// the bottom is what FROM names: the table source, which picks an index when the filter can
 /// use one and scans otherwise, hands on only the rows that reader may see, and loads a value kept
 /// beside its row only when a selected or filtered column needs it. Above it the rows are
@@ -104,7 +104,7 @@ pub(crate) fn run(
     // What the reader's filter holds is given back with the statement.
     let mut filter_lease = quota.lease(0, "query")?;
     let mut graph_columns = Vec::new();
-    let (columns, source) = self::select(select, &given, &mut graph_columns, &mut filter_lease)?;
+    let (columns, source) = prepare(select, &given, &mut graph_columns, &mut filter_lease)?;
     let result = collect(columns, &*source, quota, gateway)?;
     gateway.breaker().last_look()?;
     Ok(result)
@@ -181,7 +181,7 @@ pub(super) struct Given<'a> {
 /// One SELECT ready to give its rows: what its columns are called, and the source of them.
 /// A statement that reads more than one table of its own is bound here and put together
 /// when its rows are asked for.
-pub(super) fn select<'a>(
+pub(super) fn prepare<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
     graph_columns: &'a mut Vec<ColumnDef>,
@@ -189,7 +189,7 @@ pub(super) fn select<'a>(
 ) -> Result<(Vec<String>, Box<dyn Source + 'a>)> {
     let (columns, source) = match subquery::Whole::of(select, given) {
         Some(whole) => (whole.bound(None)?, Box::new(whole) as Box<dyn Source + 'a>),
-        None => one(select, given, graph_columns, filter_lease, None, true, None)?,
+        None => prepare_single(select, given, graph_columns, filter_lease, None, true, None)?,
     };
     Ok((
         columns.into_iter().map(|column| column.name).collect(),
@@ -205,7 +205,7 @@ pub(super) fn select<'a>(
 /// table is looked up; then every name is bound against the scope of what FROM names, so no
 /// refusal depends on the rows. `filter_lease` accounts for the reader's filter of the table
 /// or the output column definitions of a graph query.
-pub(super) fn one<'a>(
+pub(super) fn prepare_single<'a>(
     select: &'a SelectPlan,
     given: &'a Given<'a>,
     graph_columns: &'a mut Vec<ColumnDef>,

@@ -156,7 +156,7 @@ fn check_and_explain(
     let mut graph_columns = Vec::new();
     match plan {
         Plan::Select(select) => {
-            drop(select::select(
+            drop(select::prepare(
                 select,
                 &given,
                 &mut graph_columns,

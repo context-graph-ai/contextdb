@@ -62,7 +62,7 @@ pub(super) struct Held<'c> {
 }
 
 /// Looks up the relations of FROM, a missing table refused first, and binds WHERE against
-/// them. `None` for a FROM `select::one` answers alone: nothing, a pattern, or one stored table.
+/// them. `None` for a FROM `select::prepare_single` answers alone: nothing, a pattern, or one stored table.
 pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Option<Held<'c>>> {
     let items = select.from.iter();
     let (mut relations, mut seeing) = (Vec::new(), Vec::new());

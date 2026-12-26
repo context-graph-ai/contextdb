@@ -169,7 +169,7 @@ impl CursorRows {
         // Every other statement a cursor takes was answered whole above.
         let (columns, source) = match &self.plan {
             Plan::Select(select) => {
-                select::select(select, &given, &mut graph_columns, &mut filter_lease)
+                select::prepare(select, &given, &mut graph_columns, &mut filter_lease)
                     .map(|(columns, source)| (columns, Some(source)))?
             }
             Plan::ShowReport(_) if self.events.is_some() => (

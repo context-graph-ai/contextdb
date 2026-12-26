@@ -260,7 +260,7 @@ fn frame<R>(
         (None, Some(held)) => Some(join::from(select, &given, held, depth)?),
         (None, None) => None,
     };
-    let (columns, source) = select::one(
+    let (columns, source) = select::prepare_single(
         select,
         &given,
         &mut graph_columns,
