@@ -1,4 +1,5 @@
-//! Sealing: moving the vectors on pending lists into blocks.
+//! Ungrouped blocks: the vectors that wait on pending lists are written into blocks, in the
+//! order they are read, and stay there until a build groups them.
 
 use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
@@ -13,7 +14,7 @@ use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result};
 
 /// Find a partition whose waiting list has reached the declared limit. The scan does
-/// not need the writer's turn. Recheck it under the turn in seal.
+/// not need the writer's turn. Recheck it under the turn in [`write_waiting`].
 pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Result<Option<Work>> {
     let mut due = None;
     let Some(limit) = read
@@ -37,7 +38,7 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
     })?;
     Ok(due)
 }
-pub(crate) fn seal(
+pub(crate) fn write_waiting(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     quota: &Quota,
@@ -59,7 +60,7 @@ pub(crate) fn seal(
     let pending = changes.vector_number(VectorNumber::Pending)?;
     let most = (p.pending as usize).min(4096);
     let dimension = table.dimension(column).get();
-    seal_partition(
+    write_pending(
         changes,
         (column, dimension),
         (&work.tuple, p),
@@ -74,9 +75,9 @@ pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
     (super::calculation::quantized_vector::slot_len(dimension) + 4 + key.as_bytes().len()) as u64
 }
 
-/// Stages the sealing of at most `most` of the waiting vectors of `column`'s `partition`, which
-/// is filed under `tuple`, of the `remaining` that wait over every column. Answers how many.
-pub(super) fn seal_partition(
+/// Stages the move into blocks of at most `most` of the waiting vectors of `column`'s `partition`,
+/// which is filed under `tuple`, of the `remaining` that wait over every column. Answers how many.
+pub(super) fn write_pending(
     changes: &mut ChangeSet,
     (column, dimension): (&VectorColumn, usize),
     (tuple, mut partition): (&Key, Partition),
@@ -117,7 +118,8 @@ pub(super) fn seal_partition(
         .filter(|g| g.groups > 1)
         .map(|g| ivf::mean(&*changes, vector, g.number, dimension, held))
         .transpose()?;
-    // Unlike pack, seal holds BLOCK_BYTES throughout and the change set charges each staged record.
+    // Unlike the packing of groups, this holds BLOCK_BYTES throughout and the change set charges
+    // each staged record.
     let put = |changes: &mut ChangeSet, held: &mut Lease, block, writer| {
         let reference = mean.as_deref().map(|mean| move |_| mean);
         let sink = |record, value| changes.put_vector(record, value);
@@ -129,8 +131,8 @@ pub(super) fn seal_partition(
     // Its last block is added to while it has room and is not closed. A writer is made, after
     // the block before it is staged, with room for exactly the slots still to come, which
     // `left` counts.
-    let open = partition.blocks > partition.closed && partition.tail_room > 0;
-    let mut block = match partition.blocks.checked_sub(1) {
+    let open = partition.ungrouped_end > partition.closed && partition.ungrouped_room > 0;
+    let mut block = match partition.ungrouped_end.checked_sub(1) {
         Some(last) if open => last,
         Some(last) => block::next(last).ok_or_else(|| changes.damaged(Damage::Block))?,
         None => 0,
@@ -160,12 +162,12 @@ pub(super) fn seal_partition(
         left -= 1;
         changes.delete_vector(VectorRecord::Pending(vector, number, key))?;
     }
-    partition.tail_room = BLOCK_BYTES.saturating_sub(writer.bytes()) as u32;
+    partition.ungrouped_room = BLOCK_BYTES.saturating_sub(writer.bytes()) as u32;
     put(changes, held, block, writer)?;
-    partition.blocks = block + 1;
-    let sealed = keys.len() as u64;
-    partition.slots += sealed;
-    partition.sealed += sealed;
+    partition.ungrouped_end = block + 1;
+    let moved = keys.len() as u64;
+    partition.ungrouped_slots += moved;
+    partition.slots_written += moved;
     let moved_bytes: u64 = keys.iter().map(|key| bytes(dimension, key)).sum();
     partition.pending_bytes = partition
         .pending_bytes
@@ -176,10 +178,10 @@ pub(super) fn seal_partition(
         .checked_sub(keys.len() as u32)
         .ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     changes.put_vector(VectorRecord::Partition(vector, tuple), partition.encode())?;
-    let left = remaining.checked_sub(sealed);
+    let left = remaining.checked_sub(moved);
     let left = left.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
     changes.put_vector_number(VectorNumber::Pending, left)?;
-    Ok(sealed)
+    Ok(moved)
 }
 
 /// Stages again the binary codes of a block of `under` from `mean`, or, with none, removes them.

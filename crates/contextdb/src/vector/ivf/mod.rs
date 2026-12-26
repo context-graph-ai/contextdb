@@ -4,7 +4,7 @@
 //!
 //! An IVF is written once, by the build that made it, and never changed: the partition's
 //! record names the IVF in force, and one commit replaces that name. The IVF owns
-//! its packed members' mean, which supplies the reference for the partition's tail codes.
+//! its packed members' mean, which supplies the reference for the partition's ungrouped codes.
 
 mod assign;
 pub(super) mod build;

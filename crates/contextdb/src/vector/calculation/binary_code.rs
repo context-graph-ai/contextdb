@@ -1,11 +1,11 @@
 //! One vector as a binary code keeps it, and the range a search gets from a binary code.
 //!
-//! A binary code is one bit for each number of the vector, then two bytes. The vector is the one its
-//! slot keeps (the slot's codes times its scale), less a reference: the centroid of its group for
-//! a slot of an IVF, the partition's mean for a slot of a tail block. Bit `i` is set when
-//! number `i` of that difference is zero or more. The two bytes are a factor, low byte first:
-//! the squared length of the difference over the sum of the sizes of its numbers, times 32,768
-//! and rounded, held to 65,535; zero for a difference of all zeros.
+//! A binary code is one bit for each number of the vector, then two bytes. The vector is the one
+//! its slot keeps (the slot's codes times its scale), less a reference: the centroid of its group
+//! for a slot of an IVF, the partition's mean for a slot of an ungrouped block. Bit `i` is set
+//! when number `i` of that difference is zero or more. The two bytes are a factor, low byte first:
+//! the squared length of the difference over the sum of the sizes of its numbers, times 32,768 and
+//! rounded, held to 65,535; zero for a difference of all zeros.
 //!
 //! The product of the slot's vector with the unit vector `w` of a search is estimated as the
 //! product of the reference with `w`, plus the factor times the sum of `w`'s numbers, each

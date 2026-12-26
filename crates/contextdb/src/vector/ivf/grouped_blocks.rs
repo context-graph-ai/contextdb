@@ -69,7 +69,10 @@ pub(in crate::vector) fn with_verified_block<T>(
             .map(packed),
     ];
     let (span, many) = if n == p.number {
-        (p.first..p.blocks, p.ivf.is_some_and(|g| g.groups > 1))
+        (
+            p.ungrouped_start..p.ungrouped_end,
+            p.ivf.is_some_and(|g| g.groups > 1),
+        )
     } else if let Some(g) = groups.into_iter().flatten().find(|g| g.number == n) {
         (0..g.blocks, g.groups > 1)
     } else {

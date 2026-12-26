@@ -62,7 +62,7 @@ impl EngineJob for WaitingVectors {
         drop(view);
         let mut staged = open.turn_for_job()?.begin()?;
         let s = staged.work();
-        let n = vector::seal(s.changes, s.catalog, s.quota, &work)?;
+        let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work)?;
         if n == 0 {
             return Ok(step.go_on(Saved::Overtaken, 0));
         }

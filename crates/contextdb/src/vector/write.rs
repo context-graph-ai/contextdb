@@ -117,12 +117,12 @@ struct Count {
 /// Stages the vector records that the rows staged in `changes` call for.
 ///
 /// For every staged row of a table with a VECTOR column, the row as the change set's committed
-/// moment has it is compared with the row as staged. A vector that is new, changed, or under
-/// other partition key values goes on its partition's pending list; the list it was on, if it
-/// was on one, lets it go, and a vector that was on none leaves a sealed slot, which a `Departed`
-/// record says from then on. A partition is made when its first vector arrives and removed,
-/// with every record kept for it, when its last one leaves. A row whose vector and partition
-/// key values are as they were stages nothing.
+/// moment has it is compared with the row as staged. A vector that is new, changed, or under other
+/// partition key values goes on its partition's pending list; the list it was on, if it was on
+/// one, lets it go, and a vector that was on none leaves a slot in a block, which a `Departed`
+/// record says from then on. A partition is made when its first vector arrives and removed, with
+/// every record kept for it, when its last one leaves. A row whose vector and partition key values
+/// are as they were stages nothing.
 ///
 /// Every vector that leaves is taken out before any arrives, so at the limit a commit may
 /// move the last vector of one partition into a new one.
@@ -251,7 +251,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             let fewer = pending.checked_sub(1);
             pending = fewer.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         } else {
-            // The row leaves a sealed slot: every slot of its key sealed so far is stale. A
+            // The row leaves a slot in a block: every slot of its key written so far is stale. A
             // running build keeps the departure in force at its source view.
             let fence = changes.base().commit().0 + 1;
             let record = VectorRecord::Departed(moved.vector, left.number, &moved.row);
@@ -262,7 +262,7 @@ fn apply_moves<S: AsRef<[u8]>>(
                     through = if last.1 <= source { last } else { before };
                 }
             }
-            let pairs = [left.sealed, fence, through.0, through.1].map(u64::to_le_bytes);
+            let pairs = [left.slots_written, fence, through.0, through.1].map(u64::to_le_bytes);
             changes.put_vector(record, pairs.concat())?;
         }
     }
@@ -282,36 +282,37 @@ fn apply_moves<S: AsRef<[u8]>>(
             (count.change, count.made) = (count.change + 1, count.made + 1);
         }
         let more = ungrouped_blocks::bytes(table.dimension(column).get(), &moved.row);
-        // A tail that cannot take the arriving record is full for subsequent sealing.
-        if u64::from(entered.tail_room) < more {
-            entered.tail_room = 0;
+        // A last block that cannot take the arriving record is full from here on.
+        if u64::from(entered.ungrouped_room) < more {
+            entered.ungrouped_room = 0;
         }
-        let room = if entered.blocks > entered.closed && entered.tail_room > 0 {
-            u64::from(entered.tail_room)
+        let room = if entered.ungrouped_end > entered.closed && entered.ungrouped_room > 0 {
+            u64::from(entered.ungrouped_room)
         } else {
             (super::calculation::block::BLOCK_BYTES - 4) as u64
         };
-        let seal =
+        let write_block =
             |changes: &mut ChangeSet, entered: &mut Partition, pending: &mut u64| -> Result<()> {
                 let record = VectorRecord::Partition(moved.vector, tuple);
                 changes.put_vector(record, entered.encode())?;
                 changes.put_vector_number(VectorNumber::Pending, *pending)?;
-                let mut sealing =
+                let mut held =
                     quota.lease(super::calculation::block::BLOCK_BYTES as u64, "maintenance")?;
                 let dimension = table.dimension(column).get();
-                *pending -= ungrouped_blocks::seal_partition(
+                *pending -= ungrouped_blocks::write_pending(
                     changes,
                     (column, dimension),
                     (tuple, *entered),
-                    &mut sealing,
+                    &mut held,
                     entered.pending as usize,
                     *pending,
                 )?;
-                *entered = partition::find(&*changes, column, tuple)?.expect("a sealed partition");
+                *entered =
+                    partition::find(&*changes, column, tuple)?.expect("a partition with blocks");
                 Ok(())
             };
         if entered.pending > 0 && entered.pending_bytes + more > room {
-            seal(changes, entered, &mut pending)?;
+            write_block(changes, entered, &mut pending)?;
         }
         entered.live += 1;
         entered.pending_bytes += more;
@@ -327,7 +328,7 @@ fn apply_moves<S: AsRef<[u8]>>(
             .number()
             .is_some_and(|n| u64::from(entered.pending) >= n)
         {
-            seal(changes, entered, &mut pending)?;
+            write_block(changes, entered, &mut pending)?;
         }
     }
 
@@ -409,7 +410,7 @@ fn apply_moves<S: AsRef<[u8]>>(
     Ok(result)
 }
 
-/// Removes a partition's tail blocks, codes, mean, IVF, build and departed-row records,
+/// Removes a partition's ungrouped blocks, codes, mean, IVF, build and departed-row records,
 /// including records staged by this commit; its caller removes the partition entry.
 fn remove_emptied_partition(
     changes: &mut ChangeSet,
@@ -419,7 +420,7 @@ fn remove_emptied_partition(
     quota: &Quota,
 ) -> Result<()> {
     let number = emptied.number;
-    for block in emptied.first..emptied.blocks {
+    for block in emptied.ungrouped_start..emptied.ungrouped_end {
         changes.delete_vector(VectorRecord::Block(vector, number, block))?;
         changes.delete_vector(VectorRecord::Binary(vector, number, block))?;
     }

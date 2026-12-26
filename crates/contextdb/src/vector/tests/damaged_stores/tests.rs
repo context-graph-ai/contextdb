@@ -207,7 +207,8 @@ fn loose(folder: &Path, db: Database) -> (usize, usize) {
     let (store, _, column, p) = beneath(folder, db);
     let (view, none, mut loose) = (store.view().unwrap(), Key::from_bytes(&[]), 0);
     let live = |&[under, block, _]: &[u32; 3]| {
-        (under == p.number && block >= p.first) || p.ivf.is_some_and(|g| g.number == under)
+        (under == p.number && block >= p.ungrouped_start)
+            || p.ivf.is_some_and(|g| g.number == under)
     };
     let slots = VectorRecord::SlotPlaces(column, p.number, &none);
     let ours = |r: &VectorRecord| matches!(r, VectorRecord::SlotPlaces(c, n, _) if (*c, *n) == (column, p.number));
@@ -382,7 +383,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
         })?;
         if let Some((tuple, p)) = first {
             let of = (c, dimension);
-            crate::vector::ungrouped_blocks::seal_partition(
+            crate::vector::ungrouped_blocks::write_pending(
                 changes,
                 of,
                 (&tuple, p),

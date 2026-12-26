@@ -73,8 +73,8 @@ pub(crate) struct Outcome {
 pub(crate) enum Route {
     /// Every slot of it.
     Exact,
-    /// The binary codes of its nearest groups and of its tail, and the slots of those whose
-    /// estimate can still reach the answer.
+    /// The binary codes of its nearest groups and of its ungrouped blocks, and the slots of those
+    /// whose estimate can still reach the answer.
     Indexed,
 }
 
@@ -86,8 +86,8 @@ pub(crate) struct Planned {
     /// Rows with a vector in it, and those of them that are pending.
     pub live: u64,
     pub pending: u64,
-    /// Slots in its tail blocks, outside its IVF.
-    pub tail: u64,
+    /// Slots in its ungrouped blocks, outside its IVF.
+    pub ungrouped: u64,
     /// The groups of its IVF and the most of them a search scanned for its build's own
     /// questions; zero and zero when it has none.
     pub groups: u32,
@@ -108,7 +108,7 @@ impl Planned {
     fn codes(&self) -> u64 {
         let grouped = self.partition.ivf.map_or(0, |grouped| grouped.slots);
         match &self.ivf {
-            Some(ivf) if ivf.width != 0 => self.partition.slots + grouped,
+            Some(ivf) if ivf.width != 0 => self.partition.ungrouped_slots + grouped,
             _ => 0,
         }
     }
@@ -168,7 +168,7 @@ pub(crate) fn plan(
             tuple,
             live: partition.live,
             pending,
-            tail: partition.slots,
+            ungrouped: partition.ungrouped_slots,
             groups: partition.ivf.map_or(0, |grouped| grouped.groups),
             probes: ivf
                 .as_ref()
@@ -387,14 +387,14 @@ pub(super) fn gap_needed(
     Ok((apart(nearest, least).ceil() as u32, places.collect()))
 }
 
-/// For each width from 2 to 16 quarters, how many of `wanted` (slots of the IVF's blocks,
-/// the places [`gap_needed`] gave) a search keeps by its binary codes, wherever the slot is kept:
-/// the binary codes of the groups inside `IVF.gap` are estimated, and a slot is kept at a
-/// width when the range of its binary code at that width reaches the tenth best low end of those
-/// ranges at that width, and so does the range of the binary code a tail block would keep of it,
-/// which is made here from the slot's vector and `mean`, the partition's. A search estimates
-/// a tail's binary codes after the groups', against that same low end. With the counts, how many
-/// groups were inside the gap: one at least, the nearest.
+/// For each width from 2 to 16 quarters, how many of `wanted` (slots of the IVF's blocks, the
+/// places [`gap_needed`] gave) a search keeps by its binary codes, wherever the slot is kept: the
+/// binary codes of the groups inside `IVF.gap` are estimated, and a slot is kept at a width when
+/// the range of its binary code at that width reaches the tenth best low end of those ranges at
+/// that width, and so does the range of the binary code an ungrouped block would keep of it, which
+/// is made here from the slot's vector and `mean`, the partition's. A search estimates the
+/// ungrouped blocks' binary codes after the groups', against that same low end. With the counts,
+/// how many groups were inside the gap: one at least, the nearest.
 pub(super) fn kept_by_width(
     read: &dyn Read,
     vector: VectorId,
@@ -512,15 +512,15 @@ const HELD: usize = 1_024;
 ///
 /// Over partitions searched whole the answer is exactly the `k` least of `(distance, key)` over
 /// the rows `distance_of` gives a distance for. A partition searched by its nearest groups is
-/// walked outward from its centroids, ranked once: its pending slots, its tail and its nearest
-/// group first, then one group at a time, each group's kept slots asked for before the next is
-/// taken. The walk takes the groups inside the IVF's gap, or the declared `PROBES`, and goes on
-/// past them only while the answer is short of `k` rows and its bound cut nothing; it ends at
-/// the last group. Blocks and binary codes are read in place from the page cache; everything
-/// that grows is taken from `lease` first. When the answer is returned, `lease`
-/// holds 32 bytes and the key's for each of its rows and nothing else of the search but what
-/// [`plan`] took. `targets` are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`,
-/// the search ends before its next distance.
+/// walked outward from its centroids, ranked once: its pending slots, its ungrouped blocks and its
+/// nearest group first, then one group at a time, each group's kept slots asked for before the
+/// next is taken. The walk takes the groups inside the IVF's gap, or the declared `PROBES`, and
+/// goes on past them only while the answer is short of `k` rows and its bound cut nothing; it ends
+/// at the last group. Blocks and binary codes are read in place from the page cache; everything
+/// that grows is taken from `lease` first. When the answer is returned, `lease` holds 32 bytes and
+/// the key's for each of its rows and nothing else of the search but what [`plan`] took. `targets`
+/// are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`, the search ends before
+/// its next distance.
 ///
 /// The caller may retry index damage as EXACT with its candidate set restored.
 pub(crate) fn search(
@@ -907,7 +907,7 @@ impl Found<'_> {
     }
 
     /// Walks one partition: its pending slots, then every slot of a partition searched whole,
-    /// or, outward from its nearest centroid, its tail and its groups.
+    /// or, outward from its nearest centroid, its ungrouped blocks and its groups.
     fn search_partition(
         &mut self,
         asked: &Asked<'_>,
@@ -930,7 +930,7 @@ impl Found<'_> {
             }
             _ => Ok(false),
         })?;
-        let tail = first_of(p.first)..first_of(p.blocks);
+        let ungrouped = first_of(p.ungrouped_start)..first_of(p.ungrouped_end);
         let (Some(ivf), Some(grouped)) = (&target.ivf, p.ivf) else {
             if let Some(grouped) = p.ivf {
                 self.screen_slots(
@@ -939,7 +939,7 @@ impl Found<'_> {
                     Place::default()..first_of(grouped.blocks),
                 )?;
             }
-            self.screen_slots(asked, p.number, tail)?;
+            self.screen_slots(asked, p.number, ungrouped)?;
             return self.ask_kept();
         };
         if self.stop.get() {
@@ -964,8 +964,8 @@ impl Found<'_> {
             self.lease.shrink(4 * n as u64);
             summed(&mean, unit, |number| number)
         };
-        // The tail's binary codes are held against the mean, as the build measured them.
-        self.screen_by_code(asked, (p, p.number), tail, (mean, width), (wide, held))?;
+        // The ungrouped blocks' binary codes are held against the mean, as the build measured them.
+        self.screen_by_code(asked, (p, p.number), ungrouped, (mean, width), (wide, held))?;
         let cover = self
             .declared
             .map_or_else(|| within(&ranked, f64::from(ivf.gap)), |n| n as usize);

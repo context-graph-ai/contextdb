@@ -16,7 +16,7 @@ use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Error, Result};
 
 /// Hands `each` the key of every `Departed` record of `table`'s vectors, or with `only` that key's
-/// for each record of it: the rows deleted earlier whose sealed vectors are still kept.
+/// for each record of it: the rows deleted earlier whose vectors are still kept in blocks.
 pub(crate) fn for_each_departed_key(
     read: &dyn Read,
     table: &Table,
@@ -123,8 +123,8 @@ pub(super) fn erased_from(
 
 /// Blanks the slots of `keys`, erased rows of partition `p`, in the blocks their `SlotPlaces`
 /// records name, and works out again what those slots touched: the IVF's total and the
-/// centroids and codes of the groups that lost one, and the codes of the tail blocks blanked,
-/// or of every tail block when the mean moved.
+/// centroids and codes of the groups that lost one, and the codes of the ungrouped blocks blanked,
+/// or of every ungrouped block when the mean moved.
 fn blank_slots(
     changes: &mut ChangeSet,
     (id, p, dim): (VectorId, &Partition, usize),
@@ -157,11 +157,12 @@ fn blank_slots(
     let total = |g: Grouped| ivf::total(&*changes, id, g.number, dim, room);
     let mut total = g.filter(|_| many).map(total).transpose()?;
     let groups = g.map_or(0, |g| g.groups as usize);
-    let (mut changed, mut moved, mut tail) = (vec![false; groups], false, Vec::new());
+    let (mut changed, mut moved, mut ungrouped) = (vec![false; groups], false, Vec::new());
     for ((under, block), erased) in slots {
-        let in_tail = under == p.number && (p.first..p.blocks).contains(&block);
+        let in_ungrouped =
+            under == p.number && (p.ungrouped_start..p.ungrouped_end).contains(&block);
         let grouped = g.is_some_and(|g| g.number == under && block < g.blocks);
-        if !in_tail && !grouped {
+        if !in_ungrouped && !grouped {
             continue;
         }
         let record = VectorRecord::Block(id, under, block);
@@ -204,8 +205,8 @@ fn blank_slots(
             let value = writer.finish();
             room.shrink(bytes);
             changes.put_vector(record, value)?;
-            if in_tail {
-                tail.push(block);
+            if in_ungrouped {
+                ungrouped.push(block);
             }
         }
         room.shrink(3 * BLOCK_BYTES as u64);
@@ -217,7 +218,7 @@ fn blank_slots(
         Some(total) if moved => {
             ivf::put_mean(changes, id, g.expect("an IVF in force").number, total)?;
             room.grow(4 * dim as u64)?;
-            tail = (p.first..p.blocks).collect();
+            ungrouped = (p.ungrouped_start..p.ungrouped_end).collect();
             Some(centroids::mean(&total.1, total.0))
         }
         Some(_) => Some(ivf::mean(
@@ -229,7 +230,7 @@ fn blank_slots(
         )?),
         None => None,
     };
-    for block in tail {
+    for block in ungrouped {
         ungrouped_blocks::recode(changes, (id, p.number, block), dim, mean.as_deref(), room)?;
     }
     room.shrink(room.bytes() - before);

@@ -175,8 +175,8 @@ impl VectorColumn {
         self.indexing_threshold.unwrap_or(DEFAULT_INDEX_AT)
     }
 
-    /// How many slots a partition's tail holds when its first IVF is due: a hundredth of
-    /// INDEXING_THRESHOLD in force and one at least, so 1,000 where nothing is declared.
+    /// How many slots a partition's ungrouped blocks hold when its first IVF is due: a hundredth
+    /// of INDEXING_THRESHOLD in force and one at least, so 1,000 where nothing is declared.
     pub(crate) fn grouped_from(&self) -> u64 {
         (self.index_at() / GROUPED_SHARE).max(1)
     }

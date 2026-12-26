@@ -986,7 +986,10 @@ pub(super) fn searched(search: &Search) -> Result<String> {
             format!("  lists: {}", ivf(partition.groups)),
             format!("  probes: {}", ivf(partition.probes)),
             format!("  live_rows: {}", partition.live),
-            format!("  unindexed_rows: {}", partition.tail + partition.pending),
+            format!(
+                "  unindexed_rows: {}",
+                partition.ungrouped + partition.pending
+            ),
         ]);
         // A refusal made when planning has no walk and no cost to print.
         if rest.is_none() || refused.is_some() {

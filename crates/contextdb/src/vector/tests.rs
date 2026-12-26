@@ -85,7 +85,7 @@ fn a_purge_reads_only_the_blocks_of_the_groups_it_erases_from_and_keeps_the_mean
     let (store, quota, column, entry) = beneath(&folder, db);
     let g = entry.ivf.expect("an IVF");
     assert!(
-        g.groups > 1 && g.blocks >= 7 && entry.blocks > entry.first,
+        g.groups > 1 && g.blocks >= 7 && entry.ungrouped_end > entry.ungrouped_start,
         "{entry:?}"
     );
     drop(store);
@@ -783,10 +783,10 @@ fn a_damaged_ivf_is_rebuilt_by_the_cycles_under_the_same_limit() {
     let held = &mut quota.lease(0, "query").expect("a lease");
     Ivf::read(&store.view().unwrap(), column, ivf, held).unwrap();
     assert_eq!(
-        ivf.slots + entry.slots + u64::from(entry.pending),
+        ivf.slots + entry.ungrouped_slots + u64::from(entry.pending),
         entry.live
     );
-    assert!(entry.assigned + entry.slots < u64::from(ivf.groups).pow(2));
+    assert!(entry.assigned + entry.ungrouped_slots < u64::from(ivf.groups).pow(2));
     let from = VectorRecord::Centroids(column, ivf.number, 0);
     let (record, centroids) = first_record(&store.view().unwrap(), from);
     drop(store);
@@ -921,7 +921,7 @@ fn every_damaged_vector_record_is_told_as_damage_by_each_path_that_meets_it() {
         groups: 65_536,
         slots: 65_536,
         upto: 65_536,
-        tail: (0, 8),
+        ungrouped: (0, 8),
         counts: vec![0; 65_536],
         ..a_build(Phase::Train { round: 0 })
     };

@@ -11,18 +11,18 @@ use crate::vector::calculation::centroids::{
 fn live_slots(ground: &Ground<'_>, each: &mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<u64> {
     let build = &ground.build;
     let inside = build.from.map_or(0, |from| from.blocks);
-    let mut sealed = build.upto - (build.slots - build.from.map_or(0, |from| from.slots));
+    let mut written = build.upto - (build.slots - build.from.map_or(0, |from| from.slots));
     let mut live = 0;
     for place in 0..build.blocks() {
         input(ground, place, &mut |block| {
             for at in 0..block.len() {
-                if !stale(ground, place, sealed + at as u64, &block.key(at))? {
+                if !stale(ground, place, written + at as u64, &block.key(at))? {
                     each(live, block.slot(at))?;
                     live += 1;
                 }
             }
             if place >= inside {
-                sealed += block.len() as u64;
+                written += block.len() as u64;
             }
             Ok(())
         })?;

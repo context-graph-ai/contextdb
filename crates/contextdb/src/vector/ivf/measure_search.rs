@@ -110,11 +110,11 @@ pub(super) fn gap(
     Ok(())
 }
 
-/// The step that asks the next of the same questions again, of the groups inside the gap
-/// alone, keeps the most groups any of them had inside, and counts for each width how many of
-/// the question's ten the binary codes kept: both the binary code a slot has from its group's centroid
-/// and the one a tail block would keep of it, from the partition's mean, so that the one
-/// width serves a search of the IVF and of its tail. When the last is asked, the width
+/// The step that asks the next of the same questions again, of the groups inside the gap alone,
+/// keeps the most groups any of them had inside, and counts for each width how many of the
+/// question's ten the binary codes kept: both the binary code a slot has from its group's centroid
+/// and the one an ungrouped block would keep of it, from the partition's mean, so that the one
+/// width serves a search of the IVF and of its ungrouped blocks. When the last is asked, the width
 /// is the least that kept 99 in 100 of all the neighbours asked for, and 0 when none did.
 pub(super) fn width(ground: &Ground<'_>, step: &mut Step, at: ([u32; 4], [u32; 15])) -> Result<()> {
     let ([gap, mut probes, mut done, mut asked], mut keeps) = at;

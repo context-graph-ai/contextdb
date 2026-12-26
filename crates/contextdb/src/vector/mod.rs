@@ -17,10 +17,10 @@
 //! the rows whose range can still reach the answer. The rows it returns are the ones a
 //! comparison of every stored vector returns.
 //!
-//! A partition that has grown is given an IVF: its slots sorted around centroids, and for
-//! every slot a binary code of one bit a number. A search that may leave vectors out ranks the
-//! centroids, estimates the binary codes of the nearest groups and of the tail, and screens the
-//! one-byte copies of only the slots whose estimate can still reach the answer.
+//! A partition that has grown is given an IVF: its slots sorted around centroids, and for every
+//! slot a binary code of one bit a number. A search that may leave vectors out ranks the
+//! centroids, estimates the binary codes of the nearest groups and of the ungrouped blocks, and
+//! screens the one-byte copies of only the slots whose estimate can still reach the answer.
 
 /// Numbers and bytes in, numbers and bytes out: nothing here reads or writes the store.
 mod calculation {
@@ -51,5 +51,5 @@ pub(crate) use ivf::build::{
 pub(crate) use partition_limit::PartitionLimit;
 pub(crate) use purge::{erase, for_each_departed_key};
 pub(crate) use search::{Nearest, Planned, Route, plan, search};
-pub(crate) use ungrouped_blocks::{seal, waiting_partition};
+pub(crate) use ungrouped_blocks::{waiting_partition, write_waiting};
 pub(crate) use write::{StagedTotals, Totals, fill_default, stage_records};

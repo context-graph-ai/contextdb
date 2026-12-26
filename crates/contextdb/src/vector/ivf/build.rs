@@ -2,7 +2,7 @@
 //! build has come, and the steps that find its centroids and say which group each slot goes to.
 //!
 //! A build reads the partition as it stood when the build began (the IVF in force and the
-//! tail blocks below `closed`) and writes beside it, under a number of its own. Nothing a
+//! ungrouped blocks below `closed`) and writes beside it, under a number of its own. Nothing a
 //! search reads changes until the last step, which makes the new IVF the one in force in
 //! one commit. A step is worked out from one committed moment with no lock held, and staged
 //! under the commit lock only if the build has not moved since.
@@ -127,18 +127,18 @@ pub(in crate::vector) struct Ground<'a> {
 /// rows have a vector in the column, every partition together; the column is at its size when
 /// that is its `index_at` or more, or when it declares `SEARCH_MODE INDEXED`.
 ///
-/// In a column at its size: the partition has no IVF and its tail holds at least the
+/// In a column at its size: the partition has no IVF and its ungrouped blocks hold at least the
 /// column's `grouped_from` slots (a hundredth of `index_at`, and one at least); or it has a
 /// IVF of one group, holds that many slots, and a build now would give it more than one
 /// group, the square root of its slots rounding to two or more, so that a partition whose
 /// IVF already has the groups a new build would give it is never due on its size alone;
-/// or it has an IVF and the vectors outside it (in tail blocks only) together with
+/// or it has an IVF and the vectors outside it (in ungrouped blocks only) together with
 /// the slots left behind come to `CHANGE_PERCENT` of the IVF's slots, or the slots left behind
 /// alone to `TOMBSTONE_PERCENT`. In any other column only the
 /// slots left behind count, against every slot the partition has: the build then has one
 /// group and writes no centroid and no binary code. Under `COMPACTION NONE` only a first IVF
 /// of a column at its size is ever due. The slots left behind are the slots of the IVF
-/// and the tail less the rows with a vector that are not pending.
+/// and the ungrouped blocks less the rows with a vector that are not pending.
 pub(in crate::vector) fn due(
     partition: &Partition,
     pending: u64,
@@ -146,22 +146,22 @@ pub(in crate::vector) fn due(
     vectors: u64,
 ) -> bool {
     let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
-    let slots = grouped + partition.slots;
-    // Only the sealed tail can move into the new IVF.
-    let out = partition.slots;
+    let slots = grouped + partition.ungrouped_slots;
+    // Only the ungrouped blocks can move into the new IVF.
+    let out = partition.ungrouped_slots;
     let stale = (slots + pending).saturating_sub(partition.live);
     let behind = enough_tombstones(partition, pending, column, vectors);
     if !sized(column, vectors) {
         return behind;
     }
     let Some(ivf) = partition.ivf else {
-        return partition.slots >= column.grouped_from();
+        return partition.ungrouped_slots >= column.grouped_from();
     };
     let grows = ivf.groups == 1 && slots >= column.grouped_from() && groups_for(slots) > 1;
     let reached = |(change, _): (u8, u8)| {
         grows || behind || (out + stale) * 100 >= u64::from(change) * grouped
     };
-    // A partition with no slot has nothing to group: its pending rows are sealed first.
+    // A partition with no slot has nothing to group: its pending rows go into blocks first.
     slots > 0 && pending < partition.live && column.compaction().is_some_and(reached)
 }
 
@@ -176,7 +176,7 @@ pub(in crate::vector) fn enough_tombstones(
     vectors: u64,
 ) -> bool {
     let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
-    let slots = grouped + partition.slots;
+    let slots = grouped + partition.ungrouped_slots;
     let stale = (slots + pending).saturating_sub(partition.live);
     let of = if sized(column, vectors) {
         grouped
@@ -193,7 +193,7 @@ fn sized(column: &VectorColumn, vectors: u64) -> bool {
 }
 
 /// True while a search of the nearest groups may be given this partition: the vectors
-/// outside its IVF, in tail blocks and pending, are fewer than twice what makes a
+/// outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes a
 /// IVF due. A partition with no IVF, or with one of one group, is searched whole,
 /// and so while the vectors outside its IVF are fewer than twice the column's
 /// `index_at`. Under `COMPACTION NONE` an IVF of more groups is usable unless it is marked damaged.
@@ -203,7 +203,7 @@ pub(in crate::vector) fn usable(
     pending: u64,
     column: &VectorColumn,
 ) -> bool {
-    let out = p.slots + pending;
+    let out = p.ungrouped_slots + pending;
     match p.ivf.filter(|ivf| ivf.groups > 1) {
         Some(ivf) if read.committed().marked(column.id, ivf.number) => false,
         None => out < column.index_at().saturating_mul(2),
@@ -366,7 +366,7 @@ pub(crate) fn prepare_step(
 /// answers how many vectors the step finished.
 ///
 /// The step that begins a build takes the build's number from the column's run of partition
-/// numbers, writes the build's record, and closes the partition's tail blocks. Any other
+/// numbers, writes the build's record, and closes the partition's ungrouped blocks. Any other
 /// stages its records, and writes the partition's record again, from what it says now, when
 /// it stages the mean, puts an IVF in force or removes the build's record.
 pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> Result<u64> {
@@ -399,7 +399,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         let number =
             u32::try_from(number).map_err(|_| crate::types::Error::PartitionNumbersUsedUp)?;
         changes.put_vector_number(next, u64::from(number) + 1)?;
-        let slots = partition.ivf.map_or(0, |ivf| ivf.slots) + partition.slots;
+        let slots = partition.ivf.map_or(0, |ivf| ivf.slots) + partition.ungrouped_slots;
         let stale = slots + pending > partition.live;
         let grouped = sized(&step.column, vectors) && slots >= step.column.grouped_from();
         let mut groups = if grouped { groups_for(slots) } else { 1 };
@@ -408,7 +408,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             grouped
                 && g.groups > 1
                 && g.groups <= groups
-                && partition.assigned + if stale { 0 } else { partition.slots }
+                && partition.assigned + if stale { 0 } else { partition.ungrouped_slots }
                     < u64::from(g.groups).pow(2)
         });
         if let Some(g) = keep
@@ -434,9 +434,9 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
             number,
             steps: 0,
             from: partition.ivf,
-            tail: (partition.first, partition.blocks),
+            ungrouped: (partition.ungrouped_start, partition.ungrouped_end),
             slots,
-            upto: partition.sealed,
+            upto: partition.slots_written,
             stale,
             reusing,
             outside: 0,
@@ -455,7 +455,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         };
         changes.put_vector(own, build.encode())?;
         partition.building = Some((number, changes.base().commit().0));
-        partition.closed = partition.blocks;
+        partition.closed = partition.ungrouped_end;
         changes.put_vector(entry, partition.encode())?;
         return Ok(0);
     };
@@ -494,22 +494,23 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         let mean = (build.groups > 1)
             .then(|| ivf::mean(&*changes, vector, number, dimension, &mut held))
             .transpose()?;
-        for at in partition.closed..partition.blocks {
+        for at in partition.closed..partition.ungrouped_end {
             let block = (vector, partition.number, at);
             ungrouped_blocks::recode(changes, block, dimension, mean.as_deref(), &mut held)?;
         }
     }
     if let Some(grouped) = step.in_force {
-        // The tail blocks the build read go with the old IVF, and their slots with them.
+        // The ungrouped blocks the build read go with the old IVF, and their slots with them.
         let read = build.slots - build.from.map_or(0, |from| from.slots);
-        let slots = partition.slots.checked_sub(read);
-        partition.slots = slots.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
+        let slots = partition.ungrouped_slots.checked_sub(read);
+        partition.ungrouped_slots =
+            slots.ok_or_else(|| changes.damaged(Damage::VectorCountShort))?;
         partition.assigned = if build.reusing {
             partition.assigned + build.outside
         } else {
             0
         };
-        (partition.ivf, partition.first) = (Some(grouped), build.tail.1);
+        (partition.ivf, partition.ungrouped_start) = (Some(grouped), build.ungrouped.1);
     }
     if step.removes.contains(&own) {
         partition.building = None;
@@ -543,7 +544,7 @@ fn discard_damaged_build(
             number: n,
             steps: 0,
             from: None,
-            tail: (0, 0),
+            ungrouped: (0, 0),
             slots: ivf.slots,
             upto: ivf.upto,
             stale: false,
@@ -638,7 +639,11 @@ pub(crate) fn progress(
         None if due(&partition, u64::from(partition.pending), column, vectors)
             || ivf_is_damaged(read, work.vector, &partition, held)? =>
         {
-            Ok((partition.slots + partition.ivf.map_or(0, |g| g.slots), 1, 0))
+            Ok((
+                partition.ungrouped_slots + partition.ivf.map_or(0, |g| g.slots),
+                1,
+                0,
+            ))
         }
         None => Ok((0, 0, 0)),
     }
@@ -656,13 +661,13 @@ pub(super) fn input<T>(
 }
 
 /// Whether a slot was already departed at the build's source fence.
-pub(super) fn stale(ground: &Ground<'_>, place: u32, sealed: u64, key: &Key) -> Result<bool> {
+pub(super) fn stale(ground: &Ground<'_>, place: u32, written: u64, key: &Key) -> Result<bool> {
     let build = &ground.build;
     let (inside, upto) = build.from.map_or((0, 0), |from| (from.blocks, from.upto));
     Ok(key.as_bytes().is_empty()
         || (build.stale
             && departed_at(ground, key)?.is_some_and(|left| {
-                (place >= inside && sealed < left) || (place < inside && left >= upto)
+                (place >= inside && written < left) || (place < inside && left >= upto)
             })))
 }
 
@@ -674,9 +679,9 @@ pub(in crate::vector) fn put_build(ground: &Ground<'_>, step: &mut Step, mut bui
     step.puts.push((own, build.encode()));
 }
 
-/// When the row of this key last left a sealed slot of the partition through the build's
-/// source view: how many slots had been sealed into the partition's tail by then, `None` when
-/// it never did. A record that disagrees with its partition or view is damage.
+/// When the row of this key last left a slot in a block of the partition through the build's
+/// source view: how many slots had been written to the partition's ungrouped blocks by then,
+/// `None` when it never did. A record that disagrees with its partition or view is damage.
 fn departed_at(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
     let record = VectorRecord::Departed(ground.column.id, ground.partition.number, key);
     let at = |v: &[u8]| decode_departed(ground.read, &ground.partition, v);
@@ -687,7 +692,7 @@ fn departed_at(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
 }
 
 /// A row's last departure and, while a build runs, the last through its source view: each a
-/// sealed position and commit fence, the second zero when unset. A record that is not 32
+/// count of slots written and commit fence, the second zero when unset. A record that is not 32
 /// bytes, or is not bounded by its partition and view, is damage.
 pub(in crate::vector) fn decode_departed(
     read: &dyn Read,
@@ -698,7 +703,7 @@ pub(in crate::vector) fn decode_departed(
         let long = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| v[8 * at + byte]));
         [(long(0), long(1)), (long(2), long(3))]
     });
-    let sound = |&(s, f): &(u64, u64)| s <= p.sealed && f <= read.commit().0;
+    let sound = |&(s, f): &(u64, u64)| s <= p.slots_written && f <= read.commit().0;
     let sound = |pairs: &[(u64, u64); 2]| pairs[0].1 > 0 && pairs.iter().all(sound);
     let damage = Damage::LeftSlot;
     pairs.filter(sound).ok_or_else(|| read.damaged(damage))
@@ -743,7 +748,7 @@ pub(super) fn ivf_of(
 }
 
 /// The last step: writes the IVF's record and has the partition's record name it, and
-/// removes what it replaces: the IVF the build read, the tail blocks it read with their
+/// removes what it replaces: the IVF the build read, the ungrouped blocks it read with their
 /// binary codes, and the records of the build: all of them, or all but its own when some slot
 /// it read was stale, and its own, which stays for [`remove_departed`].
 fn put_in_force(
@@ -756,7 +761,7 @@ fn put_in_force(
     let mut build = copy(ground, step)?;
     let ivf = ivf_of(&build, step, (gap, probes, width))?;
     // The IVF's record, and the list of what is removed: at most a record, the centroids
-    // and two records a block of the IVF the build read, two a tail block, and the
+    // and two records a block of the IVF the build read, two an ungrouped block, and the
     // build's own with one for each block it read.
     let removed = 3 * u64::from(build.blocks()) + build.from.map_or(0, |from| from.groups.into());
     let listed = (removed + 2) * size_of::<VectorRecord<'_>>() as u64;
@@ -769,7 +774,7 @@ fn put_in_force(
         step.removes
             .extend(grouped_blocks::records_of(vector, from, dimension));
     }
-    for block in build.tail.0..build.tail.1 {
+    for block in build.ungrouped.0..build.ungrouped.1 {
         let code = VectorRecord::Binary(vector, number, block);
         step.removes
             .extend([VectorRecord::Block(vector, number, block), code]);
@@ -869,12 +874,12 @@ pub(in crate::vector) struct Build {
     /// The IVF the build reads, the one in force when it began; `None` when there was
     /// none.
     pub from: Option<Grouped>,
-    /// The tail blocks the build reads: from this number up to, not including, the next.
-    pub tail: (u32, u32),
+    /// The ungrouped blocks the build reads: from this number up to, not including, the next.
+    pub ungrouped: (u32, u32),
     /// How many slots those blocks held when the build began.
     pub slots: u64,
-    /// The partition's `sealed` when the build began: the tail slots it reads are the last
-    /// before that count.
+    /// The partition's `slots_written` when the build began: the ungrouped slots it reads are the
+    /// last before that count.
     pub upto: u64,
     /// Whether any of them had been left behind by its row, so that every slot's key is
     /// looked up among the partition's `Departed` records. No row is read.
@@ -906,8 +911,8 @@ impl Build {
     /// The record of the build, every number low byte first. Eight numbers of eight bytes:
     /// `steps`, `needing`, `slots`, `upto`, the `slots` and `upto` of `from`, outside assignments
     /// and sum length. Flags (1: stale; 2: has `from`; 4: kept centroids) and one phase byte,
-    /// counted from zero in the order of [`Phase`]. Then numbers of four bytes: `number`, the
-    /// two of `tail`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
+    /// counted from zero in the order of [`Phase`]. Then numbers of four bytes: `number`, the two
+    /// of `ungrouped`, `groups`, the `number`, `blocks` and `groups` of `from`, nineteen for the
     /// fields of the phase in their order, `reach`, the count of `starts`, `counts`, and the two
     /// numbers of every place of `starts` and `tens`, then the f64 sum. Unfilled fields are zero.
     pub(in crate::vector) fn encode(&self) -> Vec<u8> {
@@ -938,7 +943,7 @@ impl Build {
             | (u8::from(self.reusing) << 2);
         let places = self.starts.iter().chain(&self.tens);
         let places = places.flat_map(|place| [place.block, place.slot]);
-        let head = [self.number, self.tail.0, self.tail.1, self.groups];
+        let head = [self.number, self.ungrouped.0, self.ungrouped.1, self.groups];
         let short = head.into_iter().chain(short).chain(carried);
         let short = short.chain(self.reach).chain([self.starts.len() as u32]);
         let short = short.chain(self.counts.iter().copied()).chain(places);
@@ -1022,7 +1027,7 @@ impl Build {
                 slots: long(4),
                 upto: long(5),
             }),
-            tail: (short(1), short(2)),
+            ungrouped: (short(1), short(2)),
             slots: long(2),
             upto: long(3),
             stale: flags & 1 != 0,
@@ -1038,9 +1043,9 @@ impl Build {
             needing: long(1),
         };
         let (inside, grouped) = build.from.map_or((0, 0), |from| (from.blocks, from.slots));
-        let tail_blocks = build.tail.1.checked_sub(build.tail.0)?;
-        let blocks = tail_blocks.checked_add(inside)?;
-        let tail = build.slots.checked_sub(grouped)?;
+        let ungrouped_blocks = build.ungrouped.1.checked_sub(build.ungrouped.0)?;
+        let blocks = ungrouped_blocks.checked_add(inside)?;
+        let ungrouped = build.slots.checked_sub(grouped)?;
         let packed: u64 = build.counts.iter().map(|&count| u64::from(count)).sum();
         let each = packed.min(10) as usize;
         let questions = build.tens.len().checked_div(each).unwrap_or(0);
@@ -1073,9 +1078,9 @@ impl Build {
         // Removing departed records no longer reads the source. Departures can leave fewer packed slots than groups.
         let source = removing
             || (groups as u64 <= build.slots
-                && build.outside <= tail
-                && tail <= build.upto
-                && tail <= u64::from(tail_blocks) * MAX_SLOTS
+                && build.outside <= ungrouped
+                && ungrouped <= build.upto
+                && ungrouped <= u64::from(ungrouped_blocks) * MAX_SLOTS
                 && (!build.reusing
                     || build
                         .from
@@ -1154,13 +1159,13 @@ impl Build {
         counts.iter().map(|count| u64::from(*count)).sum()
     }
 
-    /// How many blocks the build reads: those of `from`, then its tail blocks.
+    /// How many blocks the build reads: those of `from`, then its ungrouped blocks.
     pub(in crate::vector) fn blocks(&self) -> u32 {
-        self.from.map_or(0, |from| from.blocks) + (self.tail.1 - self.tail.0)
+        self.from.map_or(0, |from| from.blocks) + (self.ungrouped.1 - self.ungrouped.0)
     }
 
     /// The block the build reads at this place, counted from zero: `from`'s blocks in order,
-    /// then the tail blocks of the partition.
+    /// then the ungrouped blocks of the partition.
     pub(in crate::vector) fn block(
         &self,
         vector: VectorId,
@@ -1171,7 +1176,7 @@ impl Build {
             Some(from) if place < from.blocks => VectorRecord::Block(vector, from.number, place),
             from => {
                 let after = place - from.map_or(0, |from| from.blocks);
-                VectorRecord::Block(vector, partition, self.tail.0 + after)
+                VectorRecord::Block(vector, partition, self.ungrouped.0 + after)
             }
         }
     }

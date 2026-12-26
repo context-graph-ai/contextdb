@@ -44,8 +44,8 @@ pub(crate) struct Inspected {
     /// an IVF to be due.
     pub stale: u64,
     pub enough_tombstones: bool,
-    /// Slots in tail blocks: sealed, and in no IVF yet.
-    pub tail: u64,
+    /// Slots in ungrouped blocks: in no IVF yet.
+    pub ungrouped: u64,
     /// The bytes of its slots; and of its IVF's centroids and record, its binary codes and its
     /// mean.
     pub slot_bytes: u64,
@@ -123,8 +123,9 @@ fn inspected(
 ) -> Result<Inspected> {
     let pending = u64::from(p.pending);
     let grouped = p.ivf.map_or(0, |ivf| ivf.slots);
-    let slots = grouped + p.slots;
-    let blocks = u64::from(p.blocks - p.first) + p.ivf.map_or(0, |g| u64::from(g.blocks));
+    let slots = grouped + p.ungrouped_slots;
+    let blocks =
+        u64::from(p.ungrouped_end - p.ungrouped_start) + p.ivf.map_or(0, |g| u64::from(g.blocks));
     if slots * (n + 12) > blocks * super::calculation::block::BLOCK_BYTES as u64 {
         return Err(read.damaged(Damage::BlockSlots));
     }
@@ -132,10 +133,11 @@ fn inspected(
     let (mut groups, mut probes, mut damage) = (0, 0, false);
     if let Some(ivf) = p.ivf {
         (groups, damage) = (ivf.groups, read.committed().marked(column.id, ivf.number));
-        let (g, tail) = (u64::from(groups), p.blocks - p.first);
+        let (g, ungrouped) = (u64::from(groups), p.ungrouped_end - p.ungrouped_start);
         index_bytes += 12 + 8 * (g + 1) + 4 * LEVELS as u64;
         if groups > 1 {
-            let codes = slots * (n.div_ceil(8) + 2) + 4 * (u64::from(ivf.blocks) + u64::from(tail));
+            let codes =
+                slots * (n.div_ceil(8) + 2) + 4 * (u64::from(ivf.blocks) + u64::from(ungrouped));
             index_bytes += 4 * n * (g + 1) + codes;
         }
         match Ivf::read(read, column.id, ivf, held) {
@@ -173,7 +175,7 @@ fn inspected(
         pending,
         stale: (slots + pending).saturating_sub(p.live),
         enough_tombstones: build::enough_tombstones(p, pending, column, vectors),
-        tail: p.slots,
+        ungrouped: p.ungrouped_slots,
         slot_bytes: slots * (8 + n),
         index_bytes,
         groups,
@@ -236,7 +238,10 @@ fn owned(
         .chain(from)
         .flat_map(move |g| super::ivf::grouped_blocks::records_of(id, g, n))
         .chain(written)
-        .chain((p.first..p.blocks).map(move |at| VectorRecord::Block(id, p.number, at)))
+        .chain(
+            (p.ungrouped_start..p.ungrouped_end)
+                .map(move |at| VectorRecord::Block(id, p.number, at)),
+        )
 }
 
 pub(crate) fn owners(

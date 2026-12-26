@@ -14,9 +14,9 @@ use crate::vector::calculation::centroids::{groups_for, nearest_among};
 ///
 /// A slot goes to the group whose centroid is nearest; a build of one group reads no centroid.
 /// A build with stale slots first looks up when the row of the slot's key last left a slot,
-/// and the slot is stale when it was sealed before then: a slot of the IVF the build
-/// reads, all sealed before that IVF's `upto`, when the row left at that count or
-/// later; a tail slot when its own place among the slots ever sealed is below the count.
+/// and the slot is stale when it was written before then: a slot of the IVF the build
+/// reads, all written before that IVF's `upto`, when the row left at that count or
+/// later; an ungrouped slot when its own place among the slots ever written is below the count.
 ///
 /// The step's lease is grown first by the build's record and its copy, the centroids,
 /// and two bytes for each slot of a block.
@@ -36,10 +36,10 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
     };
     let from = build.from.map(|from| (from.blocks, from.slots, from.upto));
     let (inside, grouped, _) = from.unwrap_or_default();
-    // The place of the next tail slot among the slots ever sealed. The build's tail slots are
-    // the last before its `upto`, and the records of the tail blocks whose slots have their
-    // groups say how many came before this step's.
-    let mut sealed = build.upto - (build.slots - grouped);
+    // The place of the next ungrouped slot among the slots ever written. The build's ungrouped
+    // slots are the last before its `upto`, and the records of the ungrouped blocks whose slots
+    // have their groups say how many came before this step's.
+    let mut written = build.upto - (build.slots - grouped);
     if build.stale {
         let given = VectorRecord::Assigned(vector, build.number, inside);
         read.vectors(given, &mut |record, given| {
@@ -48,7 +48,7 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
             if earlier && (given.len() % 2 != 0 || given.len() as u64 / 2 > MAX_SLOTS) {
                 return Err(read.damaged(Damage::BuildGroups));
             }
-            sealed += u64::from(earlier) * given.len() as u64 / 2;
+            written += u64::from(earlier) * given.len() as u64 / 2;
             Ok(earlier)
         })?;
     }
@@ -62,7 +62,7 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
             held.grow(2 * slots)?;
             let mut given = Vec::with_capacity(2 * block.len());
             for at in 0..block.len() {
-                let stale = stale(ground, place, sealed + at as u64, &block.key(at))?;
+                let stale = stale(ground, place, written + at as u64, &block.key(at))?;
                 let here = Place {
                     block: place,
                     slot: at as u32,
@@ -94,7 +94,7 @@ pub(super) fn assign(ground: &Ground<'_>, step: &mut Step, next: u32) -> Result<
             }
             let record = VectorRecord::Assigned(vector, build.number, place);
             step.puts.push((record, given));
-            sealed += if place < inside { 0 } else { slots };
+            written += if place < inside { 0 } else { slots };
             taken += slots;
             Ok(true)
         })?;
