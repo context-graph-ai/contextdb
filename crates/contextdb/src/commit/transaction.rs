@@ -33,12 +33,10 @@ use crate::store::DiskMeasurement;
 use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
 
-impl Draft {
+impl OpenTransaction {
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
-        let Draft {
-            staged,
-            transaction: _count,
-            ..
+        let OpenTransaction {
+            staged, _counted, ..
         } = self;
         // An empty transaction still checks its row guards under the commit lock, without
         // deleting old events as a writing commit would. A writing commit checks the schema and
@@ -57,10 +55,10 @@ impl Draft {
 }
 
 impl<'a> Guard<'a> {
-    pub(crate) fn save_schedule(self, schedule: &str, draft: Draft) -> Result<()> {
-        let next = draft.next.unwrap();
+    pub(crate) fn save_schedule(self, schedule: &str, transaction: OpenTransaction) -> Result<()> {
+        let next = transaction.next.unwrap();
         StagedUnderLock {
-            staged: draft.staged,
+            staged: transaction.staged,
             guard: self,
         }
         .commit(CommitKind::Run { schedule, next })

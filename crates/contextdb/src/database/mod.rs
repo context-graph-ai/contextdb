@@ -1113,7 +1113,7 @@ impl<A> Database<A> {
 /// shared::<contextdb::Transaction<'static>>();
 /// ```
 pub struct Transaction<'db> {
-    staged: RefCell<crate::commit::Draft>,
+    staged: RefCell<crate::commit::OpenTransaction>,
     db: &'db Handle,
 }
 
@@ -1138,12 +1138,12 @@ impl Transaction<'_> {
             let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
             effect = Some(plan.effect());
             let _stage = crate::memory::Place::<0>::take();
-            let draft = &mut *self.staged.borrow_mut();
-            let mark = draft.changes.mark();
+            let transaction = &mut *self.staged.borrow_mut();
+            let mark = transaction.changes.mark();
             let generation = open.generation();
-            let result = draft.run(&open, &plan, (sql, parsing, form), params, generation);
+            let result = transaction.run(&open, &plan, (sql, parsing, form), params, generation);
             if result.is_err() {
-                let work = draft.work();
+                let work = transaction.work();
                 work.changes.rewind(mark);
                 work.partitions.forget();
             }

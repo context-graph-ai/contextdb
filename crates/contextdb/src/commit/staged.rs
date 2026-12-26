@@ -85,13 +85,13 @@ pub(crate) enum CatalogEffect {
 pub(crate) type Detached = Option<Arc<crate::events::ConnectedSink>>;
 
 /// The work of a transaction. A program's own handle counts it until commit or drop.
-pub(crate) struct Draft {
+pub(crate) struct OpenTransaction {
     pub(crate) staged: Staged,
-    pub(super) transaction: Option<Arc<()>>,
+    pub(super) _counted: Option<Arc<()>>,
     pub(super) next: Option<schema::NextDue>,
 }
 
-impl std::ops::Deref for Draft {
+impl std::ops::Deref for OpenTransaction {
     type Target = Staged;
 
     fn deref(&self) -> &Staged {
@@ -99,7 +99,7 @@ impl std::ops::Deref for Draft {
     }
 }
 
-impl Draft {
+impl OpenTransaction {
     /// The parts a statement changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
         self.staged.work()
@@ -134,14 +134,18 @@ impl StagedUnderLock<'_> {
 }
 
 impl OpenStore {
-    pub(crate) fn transaction_stage(&self, reader: &query::Reader, count: bool) -> Result<Draft> {
+    pub(crate) fn transaction_stage(
+        &self,
+        reader: &query::Reader,
+        count: bool,
+    ) -> Result<OpenTransaction> {
         let mut staged = self.begin()?;
         staged.number = self.execution_number(staged.changes.base())?;
         staged.source = CommitSource::User;
         staged.reader = reader.clone();
-        Ok(Draft {
+        Ok(OpenTransaction {
             staged,
-            transaction: count.then(|| self.transactions.clone()),
+            _counted: count.then(|| self.transactions.clone()),
             next: None,
         })
     }

@@ -26,7 +26,7 @@ pub(crate) use observers::{Sent, active};
 use save::ToStore;
 use settings::memory_ceiling;
 pub(crate) use staged::{
-    CatalogEffect, Declaration, Draft, Erasure, Staged, StagedUnderLock, Staging, Work,
+    CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
 };
 pub(crate) use state::Core;
 pub(crate) use transaction::CommitKind;

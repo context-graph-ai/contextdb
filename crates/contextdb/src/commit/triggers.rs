@@ -177,11 +177,11 @@ pub struct InSave<'s> {
 }
 
 pub(crate) enum ScheduleAnswer {
-    Wrote(Box<super::Draft>),
+    Wrote(Box<super::OpenTransaction>),
     Failed(Error),
     Panicked(String),
 }
-impl super::Draft {
+impl super::OpenTransaction {
     pub(crate) fn schedule(
         self,
         gate: Arc<super::Gate>,
@@ -199,9 +199,9 @@ impl super::Draft {
             _here: PhantomData,
         };
         match catch_unwind(AssertUnwindSafe(|| code(&save))) {
-            Ok(Ok(())) => ScheduleAnswer::Wrote(Box::new(super::Draft {
+            Ok(Ok(())) => ScheduleAnswer::Wrote(Box::new(super::OpenTransaction {
                 staged: staged.into_inner(),
-                transaction: None,
+                _counted: None,
                 next: Some(next),
             })),
             Ok(Err(e)) => ScheduleAnswer::Failed(e),
@@ -361,15 +361,15 @@ pub(crate) struct HostRun {
 /// the statement's rows are read one at a time from their notes, as the statement left them,
 /// or, for a DELETE, as the statement found them.
 ///
-/// A trigger that runs a function runs the catalog's plan of it inside the firing transaction,
-/// by the part of `InSave::execute` that runs a planned statement. Only the columns the
-/// statement names are read from the firing row and bound as `$table.column`, each with the
-/// value as the statement left it, or, for a DELETE, as the statement found it. A large value stored outside the row is read only when it is
-/// named. The function's plan is borrowed from the catalog, not copied; its text and the bound
-/// values are charged to the write before the statement runs and let go when it returns. The
-/// statement's answer is thrown away. Its refusal refuses the write with
-/// `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it is.
-/// The rows it wrote fire triggers one level deeper.
+/// A trigger that runs a function runs the catalog's plan of it inside the firing transaction, by
+/// the part of `InSave::execute` that runs a planned statement. Only the columns the statement
+/// names are read from the firing row and bound as `$table.column`, each with the value as the
+/// statement left it, or, for a DELETE, as the statement found it. A large value stored outside
+/// the row is read only when it is named. The function's plan is borrowed from the catalog, not
+/// copied; its text and the bound values are charged to the write before the statement runs and
+/// let go when it returns. The statement's answer is thrown away. Its refusal refuses the write
+/// with `TriggerFunctionFailed`, unless it is `Error::is_engine_error`, which is handed on as it
+/// is. The rows it wrote fire triggers one level deeper.
 pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
     let (changes, catalog) = (&staged.changes, &staged.catalog);
     let fires = |op| {

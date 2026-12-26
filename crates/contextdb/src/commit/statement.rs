@@ -7,7 +7,7 @@ pub(super) type Text<'t> = (&'t str, Lease, Option<Arc<str>>);
 
 pub(super) type Params = HashMap<String, Value>;
 
-impl Draft {
+impl OpenTransaction {
     /// Runs one planned statement in the transaction, through the store that began it.
     pub(crate) fn run(
         &mut self,
