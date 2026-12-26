@@ -1,5 +1,5 @@
 //! One writer at a time. The lock is on the file `lock`, and the operating system gives it back when
-//! a process dies. A read session never keeps it: it only looks (`admit`).
+//! a process dies. A read session never keeps it: it only looks (`admit_session`).
 
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
@@ -21,11 +21,11 @@ use crate::types::{Error, Result};
 /// The stores this process holds or is taking for writing, by the device and file number of
 /// their `lock`, with the one condition variable every change of it wakes. Only the thread an
 /// entry names touches that store's operating-system lock.
-static HERE: Mutex<BTreeMap<(u64, u64), Local>> = Mutex::new(BTreeMap::new());
+static CLAIMS: Mutex<BTreeMap<(u64, u64), Local>> = Mutex::new(BTreeMap::new());
 static CHANGED: Condvar = Condvar::new();
 
 /// What a thread of this process is doing with one store's writer lock.
-enum Local {
+pub(super) enum Local {
     /// Waiting for it, behind a writer in another process.
     Trying(ThreadId),
     /// Holding it; `admitting` is the opening thread until its open has returned.
@@ -34,23 +34,18 @@ enum Local {
 
 /// This process's entry for one store, removed when dropped; held by the store after its lock
 /// files, so the store never reads as free while the lock is still held.
-pub(super) struct Here((u64, u64));
+pub(super) struct Claim((u64, u64));
 
-impl Here {
-    fn set(&self, local: Local) {
-        locked(&HERE).insert(self.0, local);
+impl Claim {
+    pub(super) fn set(&self, local: Local) {
+        locked(&CLAIMS).insert(self.0, local);
         CHANGED.notify_all();
-    }
-
-    /// The open has returned: a later open from its thread is refused as any other here is.
-    pub(super) fn admitted(&self) {
-        self.set(Local::Holding { admitting: None });
     }
 }
 
-impl Drop for Here {
+impl Drop for Claim {
     fn drop(&mut self) {
-        locked(&HERE).remove(&self.0);
+        locked(&CLAIMS).remove(&self.0);
         CHANGED.notify_all();
     }
 }
@@ -58,22 +53,22 @@ impl Drop for Here {
 /// This process's entry for the store whose `lock` is open as `lock`, once no other thread of
 /// it holds the store or waits for it. The map is never held across a wait for the
 /// operating-system lock or a read of the clock.
-fn here(
+fn claim_in_this_process(
     lock: &File,
     folder: &Path,
     options: &WriteOpenOptions,
     clock: &dyn Clock,
-) -> io::Result<Result<Here>> {
+) -> io::Result<Result<Claim>> {
     let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
     let me = std::thread::current().id();
     let path = || folder.to_path_buf();
     let waits = options.deadline.is_some() || options.cancel.is_some();
     loop {
-        let mut map = locked(&HERE);
+        let mut map = locked(&CLAIMS);
         match map.get(&id) {
             None => {
                 map.insert(id, Local::Trying(me));
-                return Ok(Ok(Here(id)));
+                return Ok(Ok(Claim(id)));
             }
             // Host code run by this thread's own open, or an open with nothing to wait with.
             Some(Local::Holding { admitting }) if *admitting == Some(me) || !waits => {
@@ -100,7 +95,7 @@ const SLICE: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Waits for a lock `take` tries, or that `block` takes when the open gives neither a deadline
 /// nor a cancel: `Err(true)` when cancelled, `Err(false)` when the deadline passed.
-pub(super) fn within(
+pub(super) fn wait_for_lock(
     options: &WriteOpenOptions,
     clock: &dyn Clock,
     take: impl Fn() -> std::result::Result<(), TryLockError>,
@@ -118,8 +113,9 @@ pub(super) fn within(
     }
 }
 
-/// The writer's mark held shared, within the open's deadline and cancel.
-fn mark(
+/// Locks the file `writer` shared, within the open's deadline and cancel. While a writer holds it,
+/// no read session can open.
+fn lock_writer_file(
     dir: &Folder,
     options: &WriteOpenOptions,
     clock: &dyn Clock,
@@ -136,18 +132,19 @@ fn holder(file: &File, path: PathBuf) -> Error {
     }
 }
 
-/// Waits for ownership, then marks the writer until it passes the readers gate, and hands back
-/// that gate unlocked and open. Every wait ends at the open's deadline or cancel, and every lock
-/// taken is held by a guard, so no refusal leaves one held.
-pub(super) fn take_lock(
+/// Waits for the lock on `lock`, which makes this the only writer. Then locks the file `writer`, so
+/// that no read session opens, and `readers/`, so that those just opening are done. Hands back the
+/// first two locks held, and `readers/` open and unlocked. Every wait ends at the open's deadline
+/// or cancel, and every lock taken is held by a guard, so no refusal leaves one held.
+pub(super) fn take(
     dir: &Folder,
     folder: &Path,
     options: &WriteOpenOptions,
     clock: &dyn Clock,
-) -> io::Result<Result<(Locked, Locked, Here, File)>> {
+) -> io::Result<Result<(Locked, Locked, Claim, File)>> {
     let lock = dir.open("lock".as_ref(), Opening::Kept)?;
-    let here = match here(&lock, folder, options, clock)? {
-        Ok(here) => here,
+    let claim = match claim_in_this_process(&lock, folder, options, clock)? {
+        Ok(claim) => claim,
         Err(refused) => return Ok(Err(refused)),
     };
     let mut held = Vec::new();
@@ -168,10 +165,11 @@ pub(super) fn take_lock(
                 if !matches!(refused, Error::HeldByReaders { .. }) {
                     return Ok(Err(refused));
                 }
-                // A read session admitted under the mark probes `lock` shared: past the mark, once
+                // A read session that is opening locks `lock` for an instant, while it holds the
+                // file `writer`. Once it has let go of `writer`, `lock` is tried one more time.
                 let _session = match waiting {
                     Some(_) => None,
-                    None => match mark(dir, options, clock)? {
+                    None => match lock_writer_file(dir, options, clock)? {
                         Ok(mark) => Some(mark),
                         Err(_) => return Ok(Err(refused)),
                     },
@@ -184,14 +182,15 @@ pub(super) fn take_lock(
         });
         if waiting.is_none() {
             let me = std::thread::current().id();
-            here.set(Local::Holding {
+            claim.set(Local::Holding {
                 admitting: Some(me),
             });
             let mut lock: &File = held.last().expect("ownership");
             lock.set_len(0)?;
             lock.write_all(std::process::id().to_string().as_bytes())?;
-            // A read session admitted before this open holds the mark across its own
-            waiting = match mark(dir, options, clock)? {
+            // A read session that began to open before this one holds the file `writer` until
+            // it is open.
+            waiting = match lock_writer_file(dir, options, clock)? {
                 Ok(mark) => Some(mark),
                 Err(true) => return Ok(Err(Error::OpenCancelled { path: path() })),
                 Err(false) => return Ok(Err(Error::HeldByReaders { path: path() })),
@@ -209,26 +208,26 @@ pub(super) fn take_lock(
     Ok(Ok((
         lock,
         waiting.expect("writer admission mark"),
-        here,
+        claim,
         gate,
     )))
 }
 
-/// Admission at a reader's open, under the writer's mark held alone, which waits for a writer's
-/// open. `lock` probed shared says whether a writer exists: none, and the mark is answered, kept
-/// across the open so that no writer starts; one past its open holds `data` alone and is read
-/// beside; one between `lock` and its mark is let take the mark first. The thread inside this
-/// process's own writer open is refused, as its second writer open is.
-pub(super) fn admit(folder: &Path, dir: &File, mark: File) -> Stored<Option<Locked>> {
+/// Asks, as a read session opens, whether a writer runs. The session locks the file `writer`
+/// alone, and so waits while a writer opens. If no writer runs, that lock is handed back, to be
+/// kept until the session is open, so that none starts. If one has opened, the answer is `None`,
+/// and the session reads beside it. One that has `lock` and not yet `writer` is let go first.
+/// Refused on the thread that is itself opening this store for writing.
+pub(super) fn admit_session(folder: &Path, dir: &File, mark: File) -> Stored<Option<Locked>> {
     let lock = system::open_in(dir, "lock".as_ref(), Opening::Read, false)?;
     let id = lock.metadata().map(|m| (m.dev(), m.ino()))?;
     let me = Some(std::thread::current().id());
-    if matches!(locked(&HERE).get(&id), Some(Local::Holding { admitting }) if *admitting == me) {
+    if matches!(locked(&CLAIMS).get(&id), Some(Local::Holding { admitting }) if *admitting == me) {
         let path = folder.to_path_buf();
         return Err(Error::DatabaseOpenInThisProcess { path }.into());
     }
     loop {
-        // The copy's lock is the mark's: let go on every return but the one that hands it on
+        // The lock on the file `writer`: let go on every return but the one that hands it on
         let held = Locked::exclusive(mark.try_clone()?)?;
         match lock.try_lock_shared() {
             Ok(()) => {
@@ -247,8 +246,9 @@ pub(super) fn admit(folder: &Path, dir: &File, mark: File) -> Stored<Option<Lock
     }
 }
 
-/// Asks for `data` shared without waiting: a writer holds it alone from owning `lock` to its
-/// close. Writers never race for it, so the probe's instant never refuses one.
+/// Whether a writer runs. It holds `data` alone from its open to its close, so `data` is locked
+/// shared here for an instant, without waiting. A writer that opens in that instant waits for it
+/// and is not refused.
 pub(super) fn writer_running(dir: &File) -> io::Result<bool> {
     let file = match system::open_in(dir, "data".as_ref(), Opening::Read, false) {
         Ok(f) => f,

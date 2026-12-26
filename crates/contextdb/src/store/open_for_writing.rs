@@ -14,7 +14,7 @@ use super::file_lock::Locked;
 use super::readers::oldest_held_commit;
 use super::spill::{Sweep, sweep};
 use super::unfinished_files::{CREATING, DISK_USAGE_CREATING, prepare_open};
-use super::writer_lock::take_lock;
+use super::writer_lock;
 use super::{
     Held, MapCover, Pins, Store, Unnamed, WrapStorage, disk, locked, writer_page_cache_bytes,
 };
@@ -112,8 +112,8 @@ pub(super) fn writing_in(
         Default::default(),
     ));
     let clock = options.clock.cloned().unwrap_or_else(system::machine_clock);
-    let (lock, waiting, here, gate) =
-        take_lock(&dir, folder, options, &*clock).map_err(failed)??;
+    let (lock, waiting, claim, gate) =
+        writer_lock::take(&dir, folder, options, &*clock).map_err(failed)??;
     let gate = Arc::new(gate);
     let mut marked = false;
     let (open, own) = (|name: &str, how| dir.open(name.as_ref(), how), dir.1);
@@ -175,7 +175,7 @@ pub(super) fn writing_in(
         data: Some(data),
         pins,
         _locks,
-        here,
+        claim,
         created,
         marks: Default::default(),
         surplus: Default::default(),

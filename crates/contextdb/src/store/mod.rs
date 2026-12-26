@@ -673,7 +673,7 @@ pub(crate) struct Store {
     pins: Pins,
     _locks: [Locked; 2],
     /// After the locks, so this process's entry goes only once they are let go.
-    here: writer_lock::Here,
+    claim: writer_lock::Claim,
     created: bool,
     dir: crate::system::Folder,
     marks: Marks,
@@ -834,8 +834,9 @@ impl Store {
 
     /// The writer's open has returned: a later open of this store from its thread is refused
     /// at once, as one from any other thread with nothing to wait with is.
-    pub(crate) fn admitted(&self) {
-        self.here.admitted();
+    pub(crate) fn finish_opening(&self) {
+        self.claim
+            .set(writer_lock::Local::Holding { admitting: None });
     }
 
     pub(crate) fn created(&self) -> bool {

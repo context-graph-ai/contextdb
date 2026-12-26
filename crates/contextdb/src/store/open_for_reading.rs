@@ -13,7 +13,7 @@ use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::format::{self, Lines};
 use super::readers::ReadersFolder;
-use super::writer_lock::{self, admit};
+use super::writer_lock::{self, admit_session};
 use super::{
     CACHE_NEEDED, Held, Pages, View, Viewing, WrapStorage, reader_commit_check_bytes,
     reader_page_cache_bytes,
@@ -161,7 +161,7 @@ impl ReadStore {
         let gate = open("readers", Opening::Folder)?;
         let marked = gate.metadata()?.permissions().readonly();
         let (shared, alone) = match (!marked).then(|| open("writer", Opening::Kept)) {
-            Some(Ok(mark)) => (None, admit(folder, dir, mark)?),
+            Some(Ok(mark)) => (None, admit_session(folder, dir, mark)?),
             Some(Err(e)) if !matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => {
                 return Err(e.into());
             }

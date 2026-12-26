@@ -383,7 +383,7 @@ impl Database {
             db.set_disk_limit(limit).map_err(failed)?;
         }
         pending.publish_new_file(&open.store).map_err(failed)?;
-        open.store.admitted();
+        open.store.finish_opening();
         db.opened()?.worker().let_jobs_start();
         Ok(db)
     }

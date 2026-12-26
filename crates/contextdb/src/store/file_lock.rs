@@ -10,7 +10,7 @@ use std::fs::{File, TryLockError};
 use std::io;
 
 use super::open_for_writing::WriteOpenOptions;
-use super::writer_lock::within;
+use super::writer_lock::wait_for_lock;
 use crate::system::Clock;
 
 /// A lock this process took on a file it owns or borrows, made only once the lock is taken.
@@ -62,7 +62,7 @@ impl<F: Borrow<File>> Locked<F> {
         clock: &dyn Clock,
     ) -> io::Result<std::result::Result<Self, (bool, F)>> {
         let at = file.borrow();
-        let waited = within(options, clock, || at.try_lock(), || at.lock())?;
+        let waited = wait_for_lock(options, clock, || at.try_lock(), || at.lock())?;
         Ok(match waited {
             Ok(()) => Ok(Locked(Some(file))),
             Err(cancelled) => Err((cancelled, file)),
@@ -77,7 +77,7 @@ impl<F: Borrow<File>> Locked<F> {
         clock: &dyn Clock,
     ) -> io::Result<std::result::Result<Self, bool>> {
         let at = file.borrow();
-        let waited = within(options, clock, || at.try_lock_shared(), || at.lock_shared())?;
+        let waited = wait_for_lock(options, clock, || at.try_lock_shared(), || at.lock_shared())?;
         Ok(waited.map(|()| Locked(Some(file))))
     }
 
