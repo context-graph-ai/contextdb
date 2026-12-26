@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 pub(crate) use self::alter::{Declared, fill_in_table_of_drop_index};
 pub(crate) use self::define::{
-    Precedence, Step, catalog_with_index, changed_table, declare, declared_object, precedence,
-    standing, step,
+    Precedence, Standing, catalog_with_index, changed_table, declare, declared_object, precedence,
+    standing,
 };
 pub(crate) use self::dependencies::{
     check_declared, check_dependencies, check_statement_dependencies,
