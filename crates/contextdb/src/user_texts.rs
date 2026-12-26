@@ -1118,7 +1118,7 @@ io {
     /// A folder, or something else that is no file, stands where the store keeps its rows.
     #[error("`data` in the store's folder is not a file")]
     DataIsNotAFile,
-    #[error("`room` in the store's folder is not counted: no open for writing has finished \
+    #[error("`disk_usage` in the store's folder is not counted: no open for writing has finished \
              counting it")]
     #[help("open the store for writing, with {}", OpenOption::Write)]
     DiskUsageNotCounted,

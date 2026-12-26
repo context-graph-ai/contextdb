@@ -182,7 +182,7 @@ pub(crate) struct CommittedTables {
     pub(super) versions: ReadOnlyTable<&'static [u8], &'static [u8]>,
     pub(super) commit: TxId,
     pub(super) folder: Arc<Path>,
-    /// The store folder held open, so `work/` and `room` are found in it wherever it moves.
+    /// The store folder held open, so `work/` and `disk_usage` are found in it wherever it moves.
     pub(super) dir: Arc<std::fs::File>,
     pub(super) backend: std::sync::Weak<dyn super::StorageBackend>,
     pub(super) _pin: Option<super::Pin>,

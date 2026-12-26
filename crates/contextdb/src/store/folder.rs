@@ -2,15 +2,16 @@
 //!
 //! # Which files last, and where the folder may live
 //!
-//! `data` is the store: everything committed, and the one file a snapshot copies. `refused_maintenance` is
-//! a note maintenance keeps across restarts; losing it says nothing wrong, and a snapshot does
-//! not copy it. Every other file is local to the processes running now and is made again on a fresh
-//! machine: `lock`, `writer`, `writer.sock`, `readers/`, `room` and `work/`.
+//! `data` is the store: everything committed, and the one file a snapshot copies.
+//! `refused_maintenance` is a note maintenance keeps across restarts; losing it says nothing wrong,
+//! and a snapshot does not copy it. Every other file is local to the processes running now and is
+//! made again on a fresh machine: `lock`, `writer`, `writer.sock`, `readers/`, `disk_usage` and
+//! `work/`.
 //!
 //! A live store folder must be on a filesystem of the one machine whose processes open it: a
 //! local disk, a pod's own volume, or `tmpfs`. Never put it on a network filesystem (NFS, SMB)
 //! that several machines mount: the locks on `lock` and in `readers/`, the socket `writer.sock`,
-//! and the numbers on the mapped page of `room` work only between processes of one operating
+//! and the numbers on the mapped page of `disk_usage` work only between processes of one operating
 //! system. Several machines share a store's data by sync or by snapshots in an object store,
 //! never by mounting one folder.
 

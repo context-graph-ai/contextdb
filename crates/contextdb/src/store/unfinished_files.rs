@@ -47,20 +47,20 @@ impl Drop for Removed {
 
 /// The file a store is created in, moved to `data` once it is whole and synced.
 pub(super) const CREATING: &str = "data.creating";
-/// The `room` page of a store an open creates, private to it until the store is named `data`.
-pub(super) const ROOM_CREATING: &str = "room.creating";
+/// The `disk_usage` page of a store an open creates, private to it until the store is named `data`.
+pub(super) const DISK_USAGE_CREATING: &str = "disk_usage.creating";
 
 /// The files of a store an open creates, under their temporary names, removed if dropped.
 pub(super) struct Creating {
     data: Removed,
-    room: Removed,
+    usage: Removed,
 }
 
 /// Whether the open creates the store, and when there is no `data` to keep, the `CREATING` it
 /// creates it in, removed when the creation fails. A creation a cut left is removed first.
 pub(super) fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Option<Creating>)> {
     drop(system::unlink_in(&dir.0, CREATING.as_ref()));
-    drop(system::unlink_in(&dir.0, ROOM_CREATING.as_ref()));
+    drop(system::unlink_in(&dir.0, DISK_USAGE_CREATING.as_ref()));
     let found = match dir.open("data".as_ref(), Opening::Read) {
         Ok(data) => Some(data.metadata()?.len()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -71,18 +71,18 @@ pub(super) fn prepare_open(dir: &Folder, create: Create) -> io::Result<(bool, Op
         return Ok((found == Some(0), None));
     }
     let data = Removed::within(dir.0.try_clone()?, CREATING.as_ref(), false);
-    let room = Removed::within(dir.0.try_clone()?, ROOM_CREATING.as_ref(), false);
-    Ok((true, Some(Creating { data, room })))
+    let usage = Removed::within(dir.0.try_clone()?, DISK_USAGE_CREATING.as_ref(), false);
+    Ok((true, Some(Creating { data, usage })))
 }
 
-/// Names a created store's file `data` and its page `room`, keeps them, and flushes the folder;
-/// the commits flushed the whole store to disk. The page there is unmarked first, so a kill
+/// Names a created store's file `data` and its page `disk_usage`, keeps them, and flushes the
+/// folder; the commits flushed the whole store to disk. The page there is unmarked first, so a kill
 /// part way leaves readers counting `data` themselves.
 pub(super) fn name_created(dir: &Folder, creating: Creating) -> io::Result<()> {
     SharedDiskUsage::unmark(dir)?;
     system::rename_in(&dir.0, CREATING.as_ref(), "data".as_ref())?;
-    system::rename_in(&dir.0, ROOM_CREATING.as_ref(), "room".as_ref())?;
+    system::rename_in(&dir.0, DISK_USAGE_CREATING.as_ref(), "disk_usage".as_ref())?;
     creating.data.keep();
-    creating.room.keep();
+    creating.usage.keep();
     dir.0.sync_all()
 }

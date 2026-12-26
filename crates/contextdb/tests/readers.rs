@@ -684,7 +684,7 @@ fn a_killed_writer_leaves_its_lock_files_and_the_next_writer_starts_at_once() {
     let held = support::listing(&folder);
     assert_eq!(
         held,
-        ["data", "lock", "readers", "room", "writer"],
+        ["data", "disk_usage", "lock", "readers", "writer"],
         "a writer holds the store through its lock and its mark beside the data and its room"
     );
     writer.kill();

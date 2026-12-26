@@ -640,7 +640,8 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     close(db);
     // The page every program that grows the folder shares: whether it is counted, the limit,
     // and the bytes used.
-    let told = |path: &std::path::Path| std::fs::read(path.join("room")).unwrap()[..24].to_vec();
+    let told =
+        |path: &std::path::Path| std::fs::read(path.join("disk_usage")).unwrap()[..24].to_vec();
     let before = told(&path);
     let mut fresh = DatabaseOpenOptions::default();
     fresh.create = Create::Fresh;
@@ -655,7 +656,7 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
     );
     assert_eq!(told(&path), before, "the page describes the store there");
     assert!(
-        !path.join("room.creating").exists(),
+        !path.join("disk_usage.creating").exists(),
         "its own page is removed"
     );
     // The definition commits to the unnamed file, then the host refuses the
@@ -677,12 +678,12 @@ fn a_refused_fresh_open_leaves_the_folders_disk_count_as_it_was() {
             *host.calls.lock().unwrap(),
             ["before", "after", "before", "failed"]
         );
-        for file in ["room.creating", "data.creating"] {
+        for file in ["disk_usage.creating", "data.creating"] {
             assert!(!dir.join(file).exists(), "{:?}", listing(dir));
         }
     }
     assert!(!absent.join("data").exists());
-    assert!(!absent.join("room").exists());
+    assert!(!absent.join("disk_usage").exists());
     assert_eq!(told(&path), before);
     let db = open(&path);
     assert_eq!(ids(&db, "SELECT id FROM camera_checks"), [1]);

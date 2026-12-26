@@ -13,7 +13,7 @@ use super::failure::{self, Stored};
 use super::file_lock::Locked;
 use super::readers::oldest_held;
 use super::spill::{Sweep, sweep};
-use super::unfinished_files::{CREATING, ROOM_CREATING, prepare_open};
+use super::unfinished_files::{CREATING, DISK_USAGE_CREATING, prepare_open};
 use super::writer_lock::take_lock;
 use super::{
     Held, MapCover, Pins, Store, Unnamed, WrapStorage, disk, locked, writer_page_cache_bytes,
@@ -121,9 +121,9 @@ pub(super) fn writing_in(
         let (created, creating) = prepare_open(&dir, options.create)?;
         let name = if creating.is_some() { CREATING } else { "data" };
         let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &maps)?;
-        // A newer-format refusal never modifies `room`.
+        // A newer-format refusal never modifies `disk_usage`.
         super::format::opened(&backend, folder)?;
-        // A store this open creates counts on its own page, and leaves `room` as it is.
+        // A store this open creates counts on its own page, and leaves `disk_usage` as it is.
         if creating.is_none() {
             marked = SharedDiskUsage::unmark(&dir)?;
         }
@@ -194,8 +194,8 @@ pub(super) fn writing_in(
     let failed = |e| failure::failed(folder, "open", e).past_damage(store.past_damage(), folder);
     super::write::prepare(store.data()).map_err(failed)?;
     // The folder is counted under the readers gate held alone. Everything that can fail is done
-    // with `room` unmarked, so a failure or a kill leaves readers counting `data` itself; a page
-    // that was not marked waits for `data` on disk.
+    // with `disk_usage` unmarked, so a failure or a kill leaves readers counting `data` itself; a
+    // page that was not marked waits for `data` on disk.
     let held = Locked::exclusive_within(&*gate, options, &*clock);
     let held = held
         .map_err(|e| failed(e.into()))?
@@ -208,9 +208,9 @@ pub(super) fn writing_in(
             refused.past_damage(store.past_damage(), folder)
         })?;
     let page = if creating.is_some() {
-        ROOM_CREATING
+        DISK_USAGE_CREATING
     } else {
-        "room"
+        "disk_usage"
     };
     let usage = SharedDiskUsage::uncounted(&store.dir, page).map_err(|e| failed(e.into()))?;
     let flushed = if marked { Ok(()) } else { file.0.sync_data() };

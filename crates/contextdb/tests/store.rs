@@ -41,7 +41,7 @@ fn a_fresh_store_is_one_folder_and_works_with_no_configuration() {
     assert_eq!(support::listing(&around), ["notes"]);
     assert_eq!(
         support::listing(&folder),
-        ["data", "lock", "readers", "room", "writer"],
+        ["data", "disk_usage", "lock", "readers", "writer"],
         "the store is its data, the writer's lock, the readers' files, the folder's two numbers \
          and the writer's mark"
     );

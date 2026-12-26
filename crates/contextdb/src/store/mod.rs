@@ -8,8 +8,8 @@
 //! Two of the things the parts meet at are defined here: [`Read`], the view to read from, and
 //! [`ChangeSet`], the change set to write with.
 //!
-//! How the disk limit is counted across the folder's files, through `room`, and which of those
-//! files last: `folder`. How a statement moves rows larger than memory to a store in `work/`:
+//! How the disk limit is counted across the folder's files, through `disk_usage`, and which of
+//! those files last: `folder`. How a statement moves rows larger than memory to a store in `work/`:
 //! `spill`.
 
 mod changes;
@@ -642,16 +642,17 @@ pub(crate) trait Viewing {
     fn view_on(&self, standing: &Quota, alone: bool) -> Result<View>;
 }
 
-/// The file of a store an open created and its own `room` page, kept under temporary names
-/// until [`Self::publish_new_file`] renames them to `data` and `room`. Dropped before then, both
-/// are removed, and the `data` and `room` that `Create::Fresh` would replace are left as they
-/// are. It holds nothing for a store that was already there.
+/// The file of a store an open created and its own `disk_usage` page, kept under temporary names
+/// until [`Self::publish_new_file`] renames them to `data` and `disk_usage`. Dropped before then,
+/// both are removed, and the `data` and `disk_usage` that `Create::Fresh` would replace are left as
+/// they are. It holds nothing for a store that was already there.
 pub(crate) struct Unnamed(Option<unfinished_files::Creating>);
 
 impl Unnamed {
-    /// Renames the created file to `data` and its own page, counted since the open, to `room`,
-    /// and flushes the folder, while holding the exclusive lock on the `readers` folder so no
-    /// reader opens the store halfway through. Does nothing for a store that was already there.
+    /// Renames the created file to `data` and its own page, counted since the open, to
+    /// `disk_usage`, and flushes the folder, while holding the exclusive lock on the `readers`
+    /// folder so no reader opens the store halfway through. Does nothing for a store that was
+    /// already there.
     pub(crate) fn publish_new_file(self, store: &Store) -> Result<()> {
         let Some(creating) = self.0 else {
             return Ok(());
