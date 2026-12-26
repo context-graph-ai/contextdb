@@ -28,7 +28,7 @@ pub struct Shell<'a> {
     failed: bool,
     stop: bool,
     line_number: u64,
-    start: u64,
+    statement_line_number: u64,
     trace: bool,
     writer: Option<bool>,
 }
@@ -114,7 +114,7 @@ impl<'a> Shell<'a> {
             failed: false,
             stop: stop && !terminal,
             line_number: 0,
-            start: 1,
+            statement_line_number: 1,
             trace: false,
             writer: None,
         }
@@ -155,7 +155,7 @@ impl<'a> Shell<'a> {
     pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
         self.line_number += 1;
         if self.pending.is_empty() {
-            self.start = self.line_number;
+            self.statement_line_number = self.line_number;
             if line.trim().starts_with(['.', '\\']) {
                 let line = line.trim();
                 return match ShellCommand::read(line) {
@@ -177,7 +177,7 @@ impl<'a> Shell<'a> {
                     if self.statement(&text).is_break() {
                         return ControlFlow::Break(());
                     }
-                    self.start += lines;
+                    self.statement_line_number += lines;
                 }
                 Scan::Open => break,
                 Scan::Blank => {
@@ -355,7 +355,8 @@ impl<'a> Shell<'a> {
             Ok(Ok(())) => {}
             Err(e) => {
                 self.refused = true;
-                self.output.error(&e, Some((self.start, sql)));
+                self.output
+                    .error(&e, Some((self.statement_line_number, sql)));
             }
             Ok(Err(e)) => {
                 if e.kind() != io::ErrorKind::BrokenPipe {
