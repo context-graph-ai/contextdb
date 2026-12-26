@@ -669,3 +669,52 @@ fn an_index_of_one_group_under_compaction_none_answers_indexed_with_the_rows_of_
     assert_eq!(lists(&db), Some(1), "COMPACTION NONE keeps the first index");
     same("3,000 times its vectors came since");
 }
+
+#[test]
+fn a_build_refused_memory_for_its_first_step_says_stalled_until_the_limit_has_room() {
+    // 80 vectors in blocks beside an index of 400 make the next one due. Its first step begins the
+    // build, so there is no build yet for a report to find when that step is refused.
+    const WIDE: usize = 512;
+    let (folder, db) = support::built("no-first-step", WIDE, "INDEXING_THRESHOLD 200", 400);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 80");
+    support::load_docs(&db, 401..=480, "a", |n| support::gathered(n, WIDE));
+    assert_eq!((state(&db).0.as_str(), waiting(&db)), ("pending", 0));
+    support::close(db);
+    let floor = support::opening::open_floor() + support::limit_commit_bytes();
+    let told = |folder: &Path, limit: usize| {
+        let db = support::open_limited(folder, limit);
+        // The first cycle finds the build that is due and the second takes its step.
+        support::cycle(&db);
+        support::cycle(&db);
+        support::close(db);
+        let partition = support::the_partition(&support::open(folder));
+        let (state, reason) = state_of(&partition);
+        let help = support::word(&partition, "recovery_action");
+        [state, reason, help]
+    };
+    let stalled = ["stalled", "memory_limit", "raise the memory limit"];
+    let building = ["building", "changes", "none"];
+    let mut refused = Vec::new();
+    // Each limit meets a store of its own, 8 KiB more each time until the first step fits.
+    for room in (0..).step_by(8 << 10) {
+        assert!(room < 64 << 20, "no limit had room for the first step");
+        let copy = support::folder(&format!("no-first-step-{room}"));
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(folder.join("data"), copy.join("data")).unwrap();
+        let shown = told(&copy, floor + room);
+        if shown == building {
+            break;
+        }
+        assert_eq!(
+            shown, stalled,
+            "{room} bytes over the floor: a build is either under way or says what holds it"
+        );
+        refused.push(copy);
+    }
+    let first = refused.first().expect("the floor has no room for a step");
+    assert_eq!(
+        told(first, 64 << 20),
+        building,
+        "the same store goes on once the limit has room"
+    );
+}
