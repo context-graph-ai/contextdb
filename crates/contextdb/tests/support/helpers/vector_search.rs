@@ -447,3 +447,34 @@ pub fn assert_indexed_refused(
         other => panic!("{what}: asked for the index and got {other:?}"),
     }
 }
+
+/// Closed stores of 599 vectors of 512 numbers in two blocks, each in another phase of
+/// building its first index, whose build's record is gone though the partition names the build.
+/// With the phase, as the record had it. Row 8 is deleted, so the build has a stale slot to leave.
+pub fn builds_without_record(name: &str) -> Vec<(u8, PathBuf)> {
+    let folder = folder(name);
+    let db = open(&folder);
+    declare_docs(&db, 512, "INDEXING_THRESHOLD 500");
+    run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    load_docs(&db, 1..=600, "a", |n| gathered(n, 512));
+    run(&db, "DELETE FROM docs WHERE id = 8");
+    let mut stores: Vec<(u8, PathBuf)> = Vec::new();
+    for step in 0..60 {
+        cycle(&db);
+        let copy = folder.join(format!("step-{step}"));
+        db.export_snapshot(&copy).unwrap();
+        let mut records = raw::vector_records(&copy).into_iter();
+        let Some((key, build)) = records.find(|(key, _)| key[0] == 5) else {
+            continue;
+        };
+        // Seven numbers of 8 bytes and the flags come before the phase in a build's record.
+        let phase = build[7 * 8 + 1];
+        if stores.iter().all(|(met, _)| *met != phase) {
+            raw::remove_record(&copy, &key);
+            stores.push((phase, copy));
+        }
+    }
+    assert_eq!(word(&the_partition(&db), "maintenance_state"), "idle");
+    assert!(stores.len() > 4, "a build is met in most of its phases");
+    stores
+}

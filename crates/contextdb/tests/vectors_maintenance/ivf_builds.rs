@@ -738,3 +738,21 @@ fn a_build_takes_every_vector_that_waited_when_it_began() {
     each_found_first(&db, (1..=1100).step_by(100), wide);
     db.verify().unwrap();
 }
+
+#[test]
+fn an_index_build_with_its_record_missing_is_damaged_and_made_again() {
+    for (phase, folder) in support::builds_without_record("missing-build-shown") {
+        let what = format!("a build in phase {phase}");
+        let db = support::open(&folder);
+        assert_eq!(
+            state(&db),
+            ("pending".to_owned(), "damaged".to_owned()),
+            "{what}: the partition names a build of which there is no record"
+        );
+        support::maintenance(&db);
+        assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()), "{what}");
+        assert_eq!(lists(&db), Some(24), "{what}: the index is built again");
+        each_found_first(&db, (1..=600).step_by(100), wide);
+        db.verify().expect("no block of the lost build is left");
+    }
+}
