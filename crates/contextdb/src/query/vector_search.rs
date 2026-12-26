@@ -150,7 +150,7 @@ impl Source for Search<'_> {
         let mut path = asked.choose(&[], &[])?;
         // The find's own reads leave a hidden row out; the row the statement names is decided
         // once, below, by the whole WHERE.
-        let names = std::mem::take(&mut path.one);
+        let names = std::mem::take(&mut path.hidden_is_error);
         let path = &path;
         // A row of the answer passed both filters when it was asked about: now only what is read.
         let mut shown = reserve()?;

@@ -43,7 +43,7 @@ pub(super) struct Path {
     pub(super) reach: Reach,
     /// True when the statement names one row whole, by its key or by every column of a UNIQUE
     /// rule: a row hidden from the reader that the whole filter passes is refused by its rule.
-    pub(super) one: bool,
+    pub(super) hidden_is_error: bool,
     /// The named row when `reach` must still visit every visible row.
     hidden: Option<Reach>,
     /// True when the rows arrive in the order asked for, so that they need no sort.
@@ -451,8 +451,8 @@ impl<'a> Source<'a> {
             && let Some(named) = &reading.named
         {
             let (named, ..) = self.scored(named, None, &[], &[], assigned)?;
-            if named.one {
-                path.one = true;
+            if named.hidden_is_error {
+                path.hidden_is_error = true;
                 path.hidden = Some(named.reach);
             }
         }
@@ -567,7 +567,7 @@ impl<'a> Source<'a> {
         // The find decides a row the statement names once, by its whole WHERE: a partition's
         // path leaves a hidden row out.
         let own = |mut path: Path| {
-            path.one = false;
+            path.hidden_is_error = false;
             path.checks
                 .iter_mut()
                 .for_each(|checks| checks.retain(|at| *at < parts));
@@ -677,7 +677,7 @@ impl<'a> Source<'a> {
             (0, 0, false, 0),
             Path {
                 reach: Reach::Rows(vec![(Bound::Unbounded, Bound::Unbounded)]),
-                one: false,
+                hidden_is_error: false,
                 hidden: None,
                 in_order: asked.as_ref().is_some_and(Vec::is_empty),
                 back: false,
@@ -815,7 +815,7 @@ impl<'a> Source<'a> {
                 .filter(|(_, part)| !proven(part));
             let path = Path {
                 reach,
-                one,
+                hidden_is_error: one,
                 hidden: None,
                 in_order,
                 back,
@@ -972,7 +972,7 @@ impl<'a> Source<'a> {
     /// on a visible row ahead of the search.
     pub(super) fn check_hidden(&self, lease: &mut Lease) -> Result<()> {
         let path = self.choose(&[], &[])?;
-        if path.one {
+        if path.hidden_is_error {
             let reach = path.hidden.as_ref().unwrap_or(&path.reach);
             self.named_rows(reach, |key| {
                 let mut cover = self.cover.borrow_mut();
@@ -1022,7 +1022,7 @@ impl<'a> Source<'a> {
         let table = self.table.id;
         let mut keys = Vec::new();
         let mut held = lease.split(0);
-        if let Some(reach) = path.hidden.as_ref().filter(|_| path.one) {
+        if let Some(reach) = path.hidden.as_ref().filter(|_| path.hidden_is_error) {
             self.named_rows(reach, |key| {
                 held.room(&mut keys, usize::MAX)?;
                 held.grow(key.as_bytes().len() as u64)?;
@@ -1031,7 +1031,7 @@ impl<'a> Source<'a> {
             })?;
         }
         let check = |key: &Key| {
-            if path.one && (path.hidden.is_none() || keys.contains(key)) {
+            if path.hidden_is_error && (path.hidden.is_none() || keys.contains(key)) {
                 Check::Named
             } else {
                 Check::Visible

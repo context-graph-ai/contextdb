@@ -481,7 +481,7 @@ impl Grants<'_> {
             .reading(self.filtered.clone(), &self.filtered);
         let mut path = source.choose(&[], &[])?;
         // A grant row the reader may not see is no grant, however the lookup names it.
-        path.one = false;
+        path.hidden_is_error = false;
         let mut found = false;
         source.walk(&path, self.lease, |_, _, bytes, lease| {
             lease.shrink(bytes);

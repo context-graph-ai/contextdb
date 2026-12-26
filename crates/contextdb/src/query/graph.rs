@@ -606,7 +606,7 @@ impl<'a> Graph<'a> {
         let visible = Visible::new(table, given.gateway, &mut seeing)?;
         let source = Source::new(filter, &ctx, given.read, visible).reading(filtered, &taken);
         let mut path = source.choose(&[], &[])?;
-        path.one = wanted.is_empty();
+        path.hidden_is_error = wanted.is_empty();
         let mut more = true;
         source.walk(&path, lease, |_, row, bytes, lease| {
             more = each(&row, lease)?;

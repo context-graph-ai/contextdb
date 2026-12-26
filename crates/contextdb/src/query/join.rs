@@ -360,7 +360,7 @@ impl Source for Side<'_> {
             Side::Table(table) => {
                 // A joined table is read as a list: a row it hides is left out, named or not.
                 let mut path = table.choose(&[], &[])?;
-                path.one = false;
+                path.hidden_is_error = false;
                 table.walk(&path, lease, |_, row, bytes, lease| each(row, bytes, lease))
             }
             Side::Named(named, given, bound, depth) => {
@@ -444,7 +444,7 @@ impl<'a> Source for Join<'a> {
                     };
                     // A value no path takes reads the right side through, holding none of it.
                     let mut path = table.given(&given, &[], &[])?;
-                    path.one = false;
+                    path.hidden_is_error = false;
                     match path.serves(own) {
                         true => table.walk(&path, lease, |_, right, bytes, lease| {
                             paired(right, bytes, lease)
