@@ -262,7 +262,9 @@ impl OpenStore {
                 }
             }
         }
-        if staged.changes.is_empty() && !(purge && self.last_committed_state()?.view.any_owed()?) {
+        if staged.changes.is_empty()
+            && !(purge && self.last_committed_state()?.view.has_dropped_records()?)
+        {
             return Ok(None);
         }
         self.check(staged, overtaken.as_ref())?;
@@ -369,8 +371,8 @@ impl OpenStore {
             wake = u32::MAX;
         }
         let changes = &mut staged.changes;
-        if changes.versions_owed {
-            wake |= OWED;
+        if changes.versions_dropped {
+            wake |= DROPPED;
         }
         if staged.erasing == Erasure::Purge
             || changes.reclaim.is_some()

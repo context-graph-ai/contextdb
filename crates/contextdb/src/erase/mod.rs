@@ -140,7 +140,7 @@ pub(crate) fn stage(
     }
     // Rounds until one takes nothing: the live children of each key taken, by an equality walk
     // on the values its reference names, then the keys with no row of each table owed a look.
-    let mut owed: BTreeSet<usize> = (0..selections.len()).collect();
+    let mut to_visit: BTreeSet<usize> = (0..selections.len()).collect();
     let mut after = vec![b'F'];
     loop {
         while let Some((id, named, _held)) = changes.next_note(b'F', &mut after, given.quota)? {
@@ -155,9 +155,9 @@ pub(crate) fn stage(
             let (filter, bound) = query::equal(tables[at], &r.columns, &values[1..]);
             let entry = rules.get_mut(&id).unwrap();
             walk(tables[at], Some(&filter), &bound, changes, entry)?;
-            owed.insert(at);
+            to_visit.insert(at);
         }
-        let Some(at) = owed.pop_first() else {
+        let Some(at) = to_visit.pop_first() else {
             break;
         };
         let filter = selections.get(at).map(|s| s.where_clause.as_ref());

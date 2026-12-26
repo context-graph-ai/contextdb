@@ -47,8 +47,8 @@ use crate::sql::ast::{NamedDeclaration, OnConflict};
 use crate::sql::plan::{CreateTablePlan, InsertPlan};
 use crate::sql::{self, Expr, Plan};
 use crate::store::{
-    Cell, ChangeSet, Entry, EntryShape, IndexId, OWED, Read, Record, Row, SCHEDULE, TableId,
-    VectorId, View,
+    Cell, ChangeSet, DROPPED_RANGE, Entry, EntryShape, IndexId, Read, Record, Row, SCHEDULE,
+    TableId, VectorId, View,
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
@@ -668,7 +668,7 @@ impl Catalog {
         )?;
         // A number an owed range names is not given again while it owes.
         for (source, n) in catalog.numbers.iter_mut().enumerate() {
-            let range = [source as u8, source as u8 + 1].map(|at| [OWED, at]);
+            let range = [source as u8, source as u8 + 1].map(|at| [DROPPED_RANGE, at]);
             view.runtime_records(
                 (Included(&range[0][..]), Excluded(&range[1][..])),
                 &mut |key, _| {

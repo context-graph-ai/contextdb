@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use redb::{ReadableTable, Table};
 
-use super::disk::{self, OWED};
+use super::disk::{self, DROPPED_RANGE};
 use super::failure::Stored;
 use super::keys::{self, stored};
 use super::record;
@@ -54,10 +54,10 @@ pub(crate) const BATCH: u64 = 1024;
 
 /// The key of the mark of an owed range.
 pub(super) fn mark(source: u8, named: &[u8]) -> Vec<u8> {
-    [&[OWED, source][..], named].concat()
+    [&[DROPPED_RANGE, source][..], named].concat()
 }
 
-pub(super) struct Owed<'a> {
+pub(super) struct DroppedRange<'a> {
     pub(super) source: u8,
     named: &'a [u8],
     pub(super) bound: u64,
@@ -65,8 +65,8 @@ pub(super) struct Owed<'a> {
 }
 
 /// Reads a mark before it can hide records or supply a range to delete.
-pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<Owed<'a>> {
-    let [OWED, source, named @ ..] = key else {
+pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<DroppedRange<'a>> {
+    let [DROPPED_RANGE, source, named @ ..] = key else {
         return Err(Damage::Record.into());
     };
     let (bound, after) = value.split_first_chunk().ok_or(Damage::Record)?;
@@ -87,7 +87,7 @@ pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<Owed<'a>> 
                     || (after.starts_with(named) && after.len() == named.len() + 8)) => {}
         _ => return Err(Damage::Record.into()),
     }
-    Ok(Owed {
+    Ok(DroppedRange {
         source,
         named,
         bound,
@@ -186,7 +186,7 @@ fn take(
     cover: &mut PeakLease,
     write: &Write,
 ) -> Stored<Option<Vec<u8>>> {
-    let Owed {
+    let DroppedRange {
         source,
         named,
         bound,
@@ -295,12 +295,12 @@ pub(super) fn reclaim(
         held,
     };
     let mut given = given.map(Vec::into_iter);
-    let mut at = vec![OWED];
+    let mut at = vec![DROPPED_RANGE];
     while b.left > 0 {
         let next = match &mut given {
             Some(given) => given.next(),
             None => t[4]
-                .range(at.as_slice()..&[OWED + 1][..])?
+                .range(at.as_slice()..&[DROPPED_RANGE + 1][..])?
                 .next()
                 .transpose()?
                 .map(|(key, value)| (key.value().to_vec(), value.value().to_vec())),
@@ -435,8 +435,8 @@ pub(super) fn write(
     }
     // A PURGE leaves no copy of a value in what is still owed: every owed range goes in its
     // commit, batch after batch.
-    let owed = [&[OWED][..], &[OWED + 1]];
-    while changes.purging && t[4].range(owed[0]..owed[1])?.next().is_some() {
+    let ranges = [&[DROPPED_RANGE][..], &[DROPPED_RANGE + 1]];
+    while changes.purging && t[4].range(ranges[0]..ranges[1])?.next().is_some() {
         let reserved = (&mut changes.reserved, &mut cover);
         reclaim(None, (t, slices), reserved, write)?;
     }

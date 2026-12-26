@@ -185,7 +185,7 @@ impl super::jobs::Jobs {
         counts.vector.remaining_partitions = Some(parts);
         counts.vector.stalled_partitions = Some(stalled);
 
-        counts.dropped_records_remain = Some(view.any_owed()?);
+        counts.dropped_records_remain = Some(view.has_dropped_records()?);
         // A full drive ends only after the worker has found no job ready. One that waits for a
         // reader has work left.
         counts.work_remaining = Some(

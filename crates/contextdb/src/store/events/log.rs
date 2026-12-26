@@ -13,7 +13,7 @@ use crate::types::{Damage, Result, TxId};
 use redb::ReadableTable as _;
 
 #[derive(Default)]
-pub(crate) struct Owed {
+pub(crate) struct Backlog {
     pub deliveries: u64,
     pub bytes: u64,
 }
@@ -49,17 +49,17 @@ impl View {
 
     /// Counts the deliveries and billed bytes for every route to `sink` from `from` on,
     /// including those of `from`.
-    pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<Owed> {
+    pub(crate) fn deliveries_from(&self, sink: &str, from: EventId) -> Result<Backlog> {
         let damaged = || self.damaged(Damage::SinkPosition);
-        let mut owed = Owed::default();
+        let mut backlog = Backlog::default();
         self.events_oldest_first((Included(from), Unbounded), &mut |_, bytes| {
             let count = self.count_routes_to(bytes, sink, None)?;
-            owed.deliveries = owed.deliveries.checked_add(count).ok_or_else(damaged)?;
+            backlog.deliveries = backlog.deliveries.checked_add(count).ok_or_else(damaged)?;
             let bill = event_bill(bytes).checked_mul(count).ok_or_else(damaged)?;
-            owed.bytes = owed.bytes.checked_add(bill).ok_or_else(damaged)?;
+            backlog.bytes = backlog.bytes.checked_add(bill).ok_or_else(damaged)?;
             Ok(true)
         })?;
-        Ok(owed)
+        Ok(backlog)
     }
 
     /// Reads the stored record `bytes` of a saved event. A record that does not read is damage.
@@ -132,8 +132,9 @@ impl View {
         self.walk_events_newest_first(below, lease, |_| Ok(()), each)
     }
 
-    /// Walks the saved events newest first, calling `admit` with the bytes of every traversed record,
-    /// including erased records. The principal's name is held for the duration of the walk.
+    /// Walks the saved events newest first, calling `admit` with the bytes of every traversed
+    /// record, including erased records. The principal's name is held for the duration of the
+    /// walk.
     pub(crate) fn walk_events_newest_first(
         &self,
         below: Option<EventId>,

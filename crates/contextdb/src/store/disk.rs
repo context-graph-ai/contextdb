@@ -67,7 +67,7 @@ pub(crate) const SINK_POS: u8 = 14;
 /// The first byte of the mark of an owed range: what `drop::VECTOR` and the kinds after it
 /// name, then the number of what owes, to the commit or the end place that bounds it in eight
 /// bytes and the key the next batch goes on after. Kinds 15 to 35 are free.
-pub(crate) const OWED: u8 = 36;
+pub(crate) const DROPPED_RANGE: u8 = 36;
 /// The oldest saved event kept, as its commit's number and its index; and the bytes of the
 /// events kept, 13 for each key and the stored value.
 pub(super) const OLDEST_EVENT_COMMIT: u64 = 9 << 32;
@@ -669,7 +669,7 @@ impl View {
     }
 
     /// The bound of the owed range `source` names at `named`, when one is marked.
-    pub(crate) fn owed(&self, source: u8, named: &[u8]) -> Result<Option<u64>> {
+    pub(crate) fn dropped_to(&self, source: u8, named: &[u8]) -> Result<Option<u64>> {
         let key = drop::mark(source, named);
         let bound = || -> Stored<_> {
             let mark = self.tables.vectors.get(key.as_slice())?;
@@ -682,8 +682,8 @@ impl View {
     /// The commit at and below which a version of the stored row `key` of `table` is owed: its
     /// table's mark or its key's, whichever is higher.
     pub(super) fn retired(&self, table: &[u8], key: &[u8]) -> Result<Option<u64>> {
-        let owed = |named| self.owed(drop::VERSIONS, named);
-        Ok(owed(table)?.max(owed(key)?))
+        let dropped = |named| self.dropped_to(drop::VERSIONS, named);
+        Ok(dropped(table)?.max(dropped(key)?))
     }
 
     /// `error`; when it is damage met by the writer's process, [`READING`] is marked.
@@ -807,8 +807,12 @@ impl View {
     }
 
     /// Whether an owed range still has its mark.
-    pub(crate) fn any_owed(&self) -> Result<bool> {
-        let mut marks = self.told(self.tables.vectors.range(&[OWED][..]..&[OWED + 1][..]))?;
+    pub(crate) fn has_dropped_records(&self) -> Result<bool> {
+        let mut marks = self.told(
+            self.tables
+                .vectors
+                .range(&[DROPPED_RANGE][..]..&[DROPPED_RANGE + 1][..]),
+        )?;
         let Some((key, value)) = self.told(marks.next_lent())? else {
             return Ok(false);
         };

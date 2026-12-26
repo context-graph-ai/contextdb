@@ -598,7 +598,7 @@ impl Jobs {
                     }
                     0
                 }
-                Job::DroppedRecords(_) => commit::OWED,
+                Job::DroppedRecords(_) => commit::DROPPED,
                 Job::Compaction(_) => commit::FREED,
                 Job::OldEvents(_) => commit::RETIRE,
                 Job::RefusedWriteCounts(_) => commit::REFUSED,

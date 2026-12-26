@@ -66,7 +66,7 @@ impl DiskJobs {
     fn pending(&self, open: &OpenStore) -> bool {
         self.can_go_on
             || open.signal.work.load(Relaxed)
-                & (OWED | FREED | RETIRE | EXPIRY | ROOM | MAKE_ROOM | SPACE)
+                & (DROPPED | FREED | RETIRE | EXPIRY | ROOM | MAKE_ROOM | SPACE)
                 != 0
     }
 }

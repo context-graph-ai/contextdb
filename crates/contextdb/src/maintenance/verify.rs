@@ -351,9 +351,9 @@ impl<'a> Walk<'a> {
     fn finish(self) -> Result<crate::Owned<VerifyReport>> {
         self.events.finish(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
-            let owed = self.view.deliveries_from(sink, position.next())?;
-            if position.waiting.checked_add(pending) != Some(owed.deliveries)
-                || position.waiting_bytes.checked_add(pending_bytes) != Some(owed.bytes)
+            let backlog = self.view.deliveries_from(sink, position.next())?;
+            if position.waiting.checked_add(pending) != Some(backlog.deliveries)
+                || position.waiting_bytes.checked_add(pending_bytes) != Some(backlog.bytes)
             {
                 return Err(self.view.damaged(Damage::SinkCounts {
                     sink: excerpt(sink),

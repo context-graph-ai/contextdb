@@ -667,7 +667,7 @@ impl SinkChanges {
     }
 
     /// An event can have several routes to the same sink, delivered in stored order.
-    fn owed<'a>(
+    fn undelivered<'a>(
         &self,
         changes: &ChangeSet,
         event: EventId,
@@ -687,8 +687,8 @@ impl SinkChanges {
             event,
             route: route.route,
         };
-        let owed = event >= position.next() && index >= position.route(event) as usize;
-        Ok(owed.then_some((id, position)))
+        let undelivered = event >= position.next() && index >= position.route(event) as usize;
+        Ok(undelivered.then_some((id, position)))
     }
 
     /// Whether the event is protected: a sink for which `holds` answers true has a pending
@@ -701,7 +701,7 @@ impl SinkChanges {
         holds: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
         for (index, route) in record.routes().enumerate() {
-            if holds(route.sink) && self.owed(changes, id, index, route)?.is_some() {
+            if holds(route.sink) && self.undelivered(changes, id, index, route)?.is_some() {
                 return Ok(true);
             }
         }
@@ -727,7 +727,8 @@ impl SinkChanges {
             if overflow.is_some_and(|(sink, _)| route.sink != sink) {
                 continue;
             }
-            let Some((pending_id, mut position)) = self.owed(changes, id, index, route)? else {
+            let Some((pending_id, mut position)) = self.undelivered(changes, id, index, route)?
+            else {
                 continue;
             };
             if overflow.is_none_or(|(_, limit)| position.waiting_bytes > limit) {

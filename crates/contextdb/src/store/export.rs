@@ -3,7 +3,7 @@
 use redb::ReadableTable;
 
 use super::disk::{
-    COMMIT, EVENT, NEXT_PLACE, OWED, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
+    COMMIT, DROPPED_RANGE, EVENT, NEXT_PLACE, Record, SCHEDULE, SINK_POS, SLICE, STORE_ID_HIGH,
     STORE_ID_LOW, check_key, checked_entry, entry_of,
 };
 use super::{
@@ -23,7 +23,7 @@ pub(super) enum Walked {
     Blocks,
     Vectors,
     Events,
-    Owed,
+    DroppedRanges,
     Versions,
     Schema,
     Numbers,
@@ -44,7 +44,7 @@ impl View {
         self.pairs(|kind, key, value| {
             let bytes = (key.len() + value.len()) as u64;
             match kind {
-                Owed => {
+                DroppedRanges => {
                     let mark = self.told(drop::read_mark(key, value))?;
                     if mark.source == drop::SLICES && mark.bound > self.number(NEXT_PLACE)? {
                         return Err(self.damaged(Damage::RemovalPastEnd));
@@ -76,7 +76,7 @@ impl View {
             } else {
                 (key, None)
             };
-            if self.owed(source, id)?.is_some() {
+            if self.dropped_to(source, id)?.is_some() {
                 return Ok(());
             }
             if let Some(commit) = replaced
@@ -147,7 +147,7 @@ impl View {
             let mut records = self.told(table.range(..))?;
             while let Some((key, value)) = self.told(records.next_lent())? {
                 let kind = match (kind, key.first()) {
-                    (Vectors, Some(&OWED)) => Owed,
+                    (Vectors, Some(&DROPPED_RANGE)) => DroppedRanges,
                     (Vectors, Some(&(SCHEDULE | EVENT | SINK_POS))) => Events,
                     _ => kind,
                 };

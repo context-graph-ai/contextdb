@@ -58,7 +58,7 @@ pub use plugin::{CorePlugin, DatabasePlugin, PluginHealth, QueryOutcome};
 
 /// Work a committed change may have left.
 pub(crate) const FREED: u32 = 1;
-pub(crate) const OWED: u32 = 64;
+pub(crate) const DROPPED: u32 = 64;
 pub(crate) const EXPIRY: u32 = 128;
 pub(crate) const MAKE_ROOM: u32 = 256;
 pub(crate) const SPACE: u32 = 512;
