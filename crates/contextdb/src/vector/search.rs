@@ -66,22 +66,6 @@ pub(crate) struct Nearest<'a> {
     pub filtered: bool,
 }
 
-/// One row of an answer.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Hit {
-    pub key: Key,
-    /// The row's distance, as `distance_of` gave it.
-    pub distance: f64,
-}
-
-/// What a search gives.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Outcome {
-    /// The rows, nearest first.
-    pub hits: Vec<Hit>,
-    pub stopped: bool,
-}
-
 /// How one partition of a search is searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -358,10 +342,9 @@ const HELD: usize = 1_024;
 /// next is taken. The walk takes the groups inside the IVF's gap, or the declared `PROBES`, and
 /// goes on past them only while the answer is short of `k` rows and its bound cut nothing; it ends
 /// at the last group. Blocks and binary codes are read in place from the page cache; everything
-/// that grows is taken from `lease` first. When the answer is returned, `lease` holds 32 bytes and
-/// the key's for each of its rows and nothing else of the search but what [`plan`] took. `targets`
-/// are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`, the search ends before
-/// its next distance.
+/// that grows is taken from `lease` first and given back at the end: `lease` then holds what it
+/// held before. `targets` are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`,
+/// the search ends before its next distance.
 ///
 /// The caller may retry index damage as EXACT with its candidate set restored.
 pub(crate) fn search(
@@ -371,7 +354,7 @@ pub(crate) fn search(
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     stop: &Cell<bool>,
-) -> Result<Outcome> {
+) -> Result<()> {
     answer(nearest, read, lease, targets, distance_of, stop).inspect_err(|_| reading(None))
 }
 
@@ -383,12 +366,9 @@ fn answer(
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
     stop: &Cell<bool>,
-) -> Result<Outcome> {
+) -> Result<()> {
     if nearest.k == 0 {
-        return Ok(Outcome {
-            hits: Vec::new(),
-            stopped: false,
-        });
+        return Ok(());
     }
     let before = lease.bytes();
     // The vector at length one that the screen keeps: four bytes a number.
@@ -431,18 +411,9 @@ fn answer(
         found.search_partition(&asked, target, &mut wide, &mut held)?;
     }
     reading(None);
-    drop(held);
-
-    let pairs = found.answer.iter();
-    let pairs = pairs.map(|(_, key)| PAIR + key.as_bytes().len() as u64);
-    let held = before + pairs.sum::<u64>();
-    found.lease.shrink(found.lease.bytes() - held);
-    let hits = found.answer.into_iter();
-    let hits = hits.map(|(Order(distance), key)| Hit { key, distance });
-    Ok(Outcome {
-        hits: hits.collect(),
-        stopped: stop.get(),
-    })
+    drop((held, found));
+    lease.shrink(lease.bytes() - before);
+    Ok(())
 }
 
 impl Found<'_> {
