@@ -99,13 +99,9 @@ pub(crate) fn execute_in_own_transaction(
                     let mut parsed = Some((parsing, form));
                     let stage = |staged: &mut StagedUnderLock<'_>| {
                         // Read again when the statement runs again.
-                        let (parsing, form) = match parsed.take() {
-                            Some(parsed) => parsed,
-                            None => {
-                                let (_, parsing, form) = open.plans().planned(sql, &open.quota)?;
-                                (parsing, form)
-                            }
-                        };
+                        let again = || open.plans().planned(sql, &open.quota);
+                        let again = || again().map(|(_, parsing, form)| (parsing, form));
+                        let (parsing, form) = parsed.take().map_or_else(again, Ok)?;
                         staged.run_without_undo(&plan, (sql, parsing, form), params, generation)
                     };
                     run_in_own_transaction(open, &plan, sql, by, stage, after_purge, code)

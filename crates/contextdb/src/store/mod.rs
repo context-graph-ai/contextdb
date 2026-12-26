@@ -561,8 +561,8 @@ pub(crate) struct View {
     /// The signal of a closing store, when the work that reads this copy ends at it.
     ends: Option<Arc<crate::system::Signal>>,
     /// The reader's file in `readers/` that keeps this moment's pages from being reused, shared
-    /// with this view's clones alone. `None` for a writer's own view but a copy's, and in a read-only folder,
-    /// where the store's lock held shared protects every moment for as long as the reading
+    /// with this view's clones alone. `None` for a writer's own view but a copy's, and in a
+    /// read-only folder, where the store's lock held shared protects every moment for as long as the reading
     /// store is open, which every holder of its views also holds. After the moment, so the
     /// read is let go before its file is.
     hold: Option<Arc<Hold>>,
@@ -946,7 +946,7 @@ impl Store {
         let whole = changes.write.is_none();
         let mut reads = crate::policy::READS_GIVE.into_iter().filter(|_| whole);
         let refused = loop {
-            self.make_room_for(changes.room_to_write());
+            self.refresh_data_size_limit(changes.room_to_write());
             let unfinished = Unfinished(&self.held.state.2.broken);
             let written = write::write(self.data(), changes, &self.surplus);
             std::mem::forget(unfinished);

@@ -7,11 +7,8 @@
 //! commit and its event. If an earlier write was refused for room, the target
 //! also covers the pages it missed.
 //!
-//! When too few pages are free, the reads give way first: temporary files of a sort, then read
-//! sessions and cursors that keep old rows, see `policy::READS_GIVE`. The space is asked for again
-//! after each. What can be read again gives way to saved events, which cannot be made again.
-//!
-//! When still too few pages are free, we delete the oldest events in batches. Each
+//! When too few pages are free, the reads give way first, see `policy::READS_GIVE`. When still too
+//! few are free, we delete the oldest events in batches. Each
 //! batch deletes the events that fill the pages needed. We check the free
 //! space after each batch, and stop when the space is there or no event is
 //! eligible to delete.
@@ -312,14 +309,9 @@ impl OpenStore {
         keep: Ceiling,
         scan: &mut Retention,
     ) -> Result<bool> {
-        let deleted = guard.commit_oldest_events_batch(
-            keep,
-            None,
-            None,
-            DELETE_ROOM_KEYS,
-            DiskShort,
-            scan,
-        )? > 0;
+        let why = DiskShort;
+        let deleted =
+            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, why, scan)? > 0;
         if deleted {
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
@@ -391,15 +383,9 @@ impl OpenStore {
         if saved_before.is_some() && !scan.more() {
             scan.earliest = Earliest::Empty;
         }
-        let keys = DELETE_BATCH_KEYS;
-        let deleted = guard.commit_oldest_events_batch(
-            keep,
-            None,
-            saved_before,
-            keys,
-            PastRetention,
-            &mut scan,
-        )?;
+        let (keys, why) = (DELETE_BATCH_KEYS, PastRetention);
+        let deleted =
+            guard.commit_oldest_events_batch(keep, None, saved_before, keys, why, &mut scan)?;
         let more = deleted > 0 && scan.more();
         // Only a complete pass can rule out an older event beyond this batch.
         if more {
@@ -414,8 +400,8 @@ impl Guard<'_> {
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
     /// kept, the scan moves on to the next `keys` events without writing a commit. The events
-    /// still waiting for a sink that [`keeps`] them are kept. The deletion is a commit of its own, synced so
-    /// that the next write can reuse the pages it freed. Answers the number deleted.
+    /// still waiting for a sink that [`keeps`] them are kept. The deletion is a commit of its own,
+    /// synced so that the next write can reuse the pages it freed. Answers the number deleted.
     ///
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
     /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or

@@ -12,7 +12,7 @@ pub(super) const ERASED: u8 = 2;
 
 impl Store {
     pub(crate) fn through(&self, changes: &mut ChangeSet) {
-        self.refresh_data_size_limit();
+        self.refresh_data_size_limit(0);
         (changes.data, changes.first) = (Some(self.data().clone()), Some(changes.base.clone()));
         changes.disk_usage = Some(self.disk_usage.clone());
     }
@@ -97,12 +97,10 @@ impl ChangeSet {
         2 * self.reserved.bytes() + 8 * super::PAGE_BYTES
     }
     pub(crate) fn put_part(&mut self, rows: bool) -> Result<()> {
-        if let (Some(data), Some(usage)) = (&self.data, &self.disk_usage)
-            && let Some(usage) = usage.get()
-        {
+        let usage = self.disk_usage.as_ref().and_then(|usage| usage.get());
+        if let (Some(data), Some(usage)) = (&self.data, usage) {
             let backend = self.first().tables.backend.upgrade();
-            let need = self.room_to_write();
-            super::disk_usage::limit_data_size(data, usage, backend.as_deref(), need);
+            usage.limit_data(data, backend, self.room_to_write());
         }
         let put = (|| -> Stored<WriteTransaction> {
             let write = self.writing()?;

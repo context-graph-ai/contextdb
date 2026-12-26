@@ -42,7 +42,7 @@ impl Store {
     /// chosen a page to move, and the pages a refused step read.
     pub(crate) fn compaction_step(&self, stop: u64, k: u32) -> (Result<Compacted>, bool, u64) {
         let (data, mut selected, mut read) = (self.data(), false, 0);
-        self.refresh_data_size_limit();
+        self.refresh_data_size_limit(0);
         let mut step = || -> Stored<_> {
             let mut write = data.begin_write()?;
             let (from, moved) = write.compaction_position(false)?;
@@ -77,14 +77,14 @@ impl Store {
 
     /// Whether one look finds a live reader holding back freed pages.
     pub(crate) fn readers_hold(&self) -> Result<bool> {
-        self.refresh_data_size_limit();
+        self.refresh_data_size_limit(0);
         readers_hold(self.data()).map_err(|e| failure::failed(&self.held.folder, "readers_hold", e))
     }
 
     /// With no disk limit, a commit of nothing under the commit lock, so a later transaction
     /// takes the pages the last commit freed; the commit number stays.
     pub(crate) fn commit_to_reclaim_freed_pages(&self) -> Result<()> {
-        self.refresh_data_size_limit();
+        self.refresh_data_size_limit(0);
         let release = super::write::release_freed(self.data());
         release.map_err(|e| failure::failed(&self.held.folder, "release", e))
     }
@@ -97,7 +97,7 @@ impl Store {
         &self,
         f: impl FnOnce(&redb::WriteTransaction) -> Stored<T>,
     ) -> Result<T> {
-        self.refresh_data_size_limit();
+        self.refresh_data_size_limit(0);
         let space = || -> Stored<_> { f(&self.data().begin_write()?) };
         space().map_err(|e| failure::failed(&self.held.folder, "compaction", e))
     }

@@ -114,8 +114,7 @@ impl Hold {
     }
 
     fn sound(len: u64) -> Stored<()> {
-        const ENDED: u64 = self::ENDED as u64;
-        match len {
+        match len as usize {
             0 => Err(Error::AuthoritativeErasure.into()),
             ENDED => Err(Error::ReadEndedForWrite {
                 held: HeldByRead::OldRows,

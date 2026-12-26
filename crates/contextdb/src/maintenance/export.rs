@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::memory::Quota;
-use crate::policy::{Kind, Then, When, gives_way};
+use crate::policy::{IfStopped, Kind, Then, if_stopped};
 use crate::query::ReadProgressObserver;
 use crate::store::{Read, View};
 use crate::types::{Error, Result, StoreId};
@@ -44,7 +44,13 @@ pub(crate) fn export(
         })();
         match copied {
             Err(Error::AuthoritativeErasure)
-                if gives_way(Kind::Copy, When::Erased) == Some(Then::StartsOver) =>
+                if matches!(
+                    if_stopped(Kind::Copy),
+                    IfStopped::CanBeDoneAgain {
+                        erased: Then::StartsOver,
+                        ..
+                    }
+                ) =>
             {
                 started_over += 1;
                 if let Some(observer) = observer {

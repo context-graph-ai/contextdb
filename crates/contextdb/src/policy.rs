@@ -33,16 +33,18 @@ pub(crate) enum Kind {
 pub(crate) enum IfStopped {
     /// What a user changed, and with it his work.
     ChangeLost,
-    /// Nothing: it can be done again. What becomes of it then, for each [`When`].
+    /// Nothing: it can be done again. What becomes of it
     CanBeDoneAgain {
+        /// when a write is short of disk,
         disk_short: Then,
+        /// when a write stands in the line for saving,
         line_for_saving: Then,
+        /// when a `PURGE` erases rows that it read.
         erased: Then,
     },
 }
 
 /// What becomes of work that gives way.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Then {
     GoesOn,
     Waits,
@@ -78,32 +80,6 @@ pub(crate) const fn if_stopped(kind: Kind) -> IfStopped {
             line_for_saving: Waits,
             erased: StartsOver,
         },
-    }
-}
-
-/// When work has to give way.
-#[derive(Clone, Copy)]
-pub(crate) enum When {
-    /// A write is short of disk.
-    DiskShort,
-    /// A write stands in the line for saving.
-    LineForSaving,
-    /// A `PURGE` erases rows that it read.
-    Erased,
-}
-
-/// What becomes of work of this kind then; `None` for work that never gives way.
-pub(crate) const fn gives_way(kind: Kind, when: When) -> Option<Then> {
-    match (if_stopped(kind), when) {
-        (IfStopped::ChangeLost, _) => None,
-        (IfStopped::CanBeDoneAgain { disk_short, .. }, When::DiskShort) => Some(disk_short),
-        (
-            IfStopped::CanBeDoneAgain {
-                line_for_saving, ..
-            },
-            When::LineForSaving,
-        ) => Some(line_for_saving),
-        (IfStopped::CanBeDoneAgain { erased, .. }, When::Erased) => Some(erased),
     }
 }
 

@@ -25,7 +25,7 @@ use super::failure::Failed;
 use super::record::spill_row as row;
 use super::unfinished_files::RemovedUnlessKept;
 use super::*;
-use crate::policy::{Kind, Then, When, gives_way};
+use crate::policy::{IfStopped, Kind, Then, if_stopped};
 use crate::system::{self, Opening};
 use crate::types::Damage;
 use crate::user_texts::HeldByRead;
@@ -72,7 +72,13 @@ impl<'v> StatementSpill<'v> {
         StatementSpill {
             view,
             store: Mutex::new(Weak::new()),
-            gives_way: gives_way(kind, When::DiskShort) == Some(Then::Ends),
+            gives_way: matches!(
+                if_stopped(kind),
+                IfStopped::CanBeDoneAgain {
+                    disk_short: Then::Ends,
+                    ..
+                }
+            ),
         }
     }
 

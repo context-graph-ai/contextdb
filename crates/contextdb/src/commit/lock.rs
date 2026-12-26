@@ -1,7 +1,7 @@
 //! The commit lock. A store commits one write at a time.
 
 use super::*;
-use crate::policy::{Kind, Priority, Then, When, gives_way};
+use crate::policy::{IfStopped, Kind, Priority, Then, if_stopped};
 
 /// Writers and at most one job queue in arrival order. Each departing job lets one more join.
 #[derive(Default)]
@@ -35,7 +35,13 @@ impl Queue {
 impl Lock {
     /// Takes the lock for work of this kind, which goes to the line that `policy` gives it.
     fn acquire(open: &OpenStore, kind: Kind) -> Result<Guard<'_>> {
-        let job = gives_way(kind, When::LineForSaving) == Some(Then::Waits);
+        let job = matches!(
+            if_stopped(kind),
+            IfStopped::CanBeDoneAgain {
+                line_for_saving: Then::Waits,
+                ..
+            }
+        );
         let place = crate::memory::Place::take();
         let this = &open.commit_lock;
         let mut taken = locked(&this.0);

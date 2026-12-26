@@ -9,8 +9,9 @@ use crate::{
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
     policy::{
-        self, Priority,
+        IfStopped, Kind, Priority, Then,
         background::{SINK_RUNS, only_alone},
+        if_stopped,
     },
     schema::Catalog,
     sql::ast::NamedDeclaration,
@@ -342,8 +343,13 @@ impl Job {
         }
     }
     pub(super) fn goes_on_with_full_disk(&self) -> bool {
-        let kind = policy::Kind::Background(self.priority());
-        policy::gives_way(kind, policy::When::DiskShort) == Some(policy::Then::GoesOn)
+        matches!(
+            if_stopped(Kind::Background(self.priority())),
+            IfStopped::CanBeDoneAgain {
+                disk_short: Then::GoesOn,
+                ..
+            }
+        )
     }
 }
 

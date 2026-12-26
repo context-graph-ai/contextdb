@@ -463,8 +463,9 @@ pub(super) struct Decided {
 /// The decision for each of `planned`, from the statement's filter on rows `rest` with the
 /// partition's tuple met last as equalities on the key columns at `key`. With no filter on
 /// rows a partition is walked and decides nothing. A countable filter is direct as [`read_rows`]
-/// says, reading its rows being cheaper while its path reaches no more than the crossing. Rows named by their keys, by which `whole`, the path of the whole filter, reads them,
-/// are read directly whatever the partition's own path costs.
+/// says, reading its rows being cheaper while its path reaches no more than the crossing. Rows
+/// named by their keys, by which `whole`, the path of the whole filter, reads them, are read
+/// directly whatever the partition's own path costs.
 pub(super) fn decide(
     asked: &table::Source,
     whole: &table::Path,

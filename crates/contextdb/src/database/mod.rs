@@ -351,26 +351,15 @@ impl Database {
     /// no room on the disk ends the copy with `ReadEndedForWrite`.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.control("export_snapshot")?;
-        let id = Some(system::new_store_id());
-        maintenance::export(
-            || open.store.view_to_copy(),
-            dest.as_ref(),
-            &open.quota,
-            id,
-            None,
-        )
+        let (newest, id) = (|| open.store.view_to_copy(), system::new_store_id());
+        maintenance::export(newest, dest.as_ref(), &open.quota, Some(id), None)
     }
 
     /// Exports one committed moment as a backup that keeps the source's store id.
     pub fn export_backup(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.control("export_backup")?;
-        maintenance::export(
-            || open.store.view_to_copy(),
-            dest.as_ref(),
-            &open.quota,
-            None,
-            None,
-        )
+        let newest = || open.store.view_to_copy();
+        maintenance::export(newest, dest.as_ref(), &open.quota, None, None)
     }
 
     pub fn page_slack_ratio(&self) -> Option<f64> {
