@@ -277,7 +277,7 @@ fn limits(rule: &Propagation) -> String {
     depth.unwrap_or_default() + abort
 }
 
-/// Columns with the direction of each, as an index or a kept count lists them.
+/// Columns with the direction of each, as an index or a maintained count lists them.
 fn sorted(columns: &[(String, SortDirection)]) -> String {
     list(columns, |(column, direction)| match direction {
         SortDirection::Asc => name(column),
