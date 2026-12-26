@@ -403,7 +403,7 @@ pub(super) fn decode_record(row: &[u8], cover: &mut PeakLease) -> Stored<Row> {
         Some(([WRITTEN, s @ ..], rest)) => (Some(u32::from_le_bytes(*s)), rest),
         _ => (None, row.as_ref()),
     };
-    let (count, bytes) = super::most(cells).ok_or(Damage::Record)?;
+    let (count, bytes) = super::measure_cells(cells).ok_or(Damage::Record)?;
     let bytes = bytes + row.len() as u64 * u64::from(matches!(row, std::borrow::Cow::Owned(_)));
     cover.cover(bytes)?;
     Ok(Row {
@@ -431,7 +431,7 @@ pub(super) fn decode_row(mut row: &[u8], count: usize) -> Stored<Vec<Cell>> {
 }
 
 /// Walks the framing without allocating, bounding the cells and their decoded heap together.
-pub(crate) fn most(mut row: &[u8]) -> Option<(usize, u64)> {
+pub(crate) fn measure_cells(mut row: &[u8]) -> Option<(usize, u64)> {
     let (mut count, mut bytes) = (0, size_of::<Row>() as u64);
     while !row.is_empty() {
         let cell = row;
@@ -666,7 +666,7 @@ fn read_cell(
         return Ok(None);
     }
     let cell = &cell[..cell.len() - rest.len()];
-    let Some((_, bound)) = most(cell) else {
+    let Some((_, bound)) = measure_cells(cell) else {
         return Ok(None);
     };
     admit(cell, bound)?;

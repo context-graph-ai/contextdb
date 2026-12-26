@@ -122,7 +122,7 @@ pub(crate) use open_for_writing::WriteOpenOptions;
 use readers::Hold;
 pub(crate) use readers::Stamp;
 pub(crate) use record::{
-    join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
+    join_cells, measure_cells, put_value, read_value, split_cells, value_len, value_prefix,
 };
 pub(crate) use refused_maintenance::{RefusedMaintenance, fnv};
 pub(crate) use sinks::{
