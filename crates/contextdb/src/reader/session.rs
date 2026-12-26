@@ -17,7 +17,8 @@ use crate::sql::{Effect, Plan};
 use crate::store::{Health, Read, ReadStore, Stamp, View, Viewing, WrapStorage};
 use crate::system::{self, Clock, locked};
 use crate::types::{
-    ContextId, Error, Principal, Result, ScopeLabel, StatusMode, TableMeta, TxId, Value, excerpt,
+    ContextId, Error, MemoryLimit, Principal, Result, ScopeLabel, StatusMode, TableMeta, TxId,
+    Value, excerpt,
 };
 use crate::user_texts::{OpenOption, Quantity};
 
@@ -208,9 +209,17 @@ impl ReadSession {
     pub(crate) fn live(
         open: &Arc<OpenStore>,
         path: &Path,
-        options: ReadSessionOptions,
+        mut options: ReadSessionOptions,
         reader: query::Reader,
     ) -> Result<Self> {
+        let limits = &mut options.limits;
+        if limits.memory.is_default() {
+            let memory = crate::memory::reader_default_beside(open.quota.ceiling());
+            limits.memory = MemoryLimit::Bytes(memory);
+            if memory < crate::memory::READER_DEFAULT_MEMORY {
+                limits.cache_share.get_or_insert(0);
+            }
+        }
         let mut session = Self::open_with_options(path, options)?;
         session.reader = reader;
         let mode = StatusMode::Live {

@@ -33,7 +33,9 @@ pub struct ReadLimits {
     /// Most active time per statement; default 5 seconds. For a request sent to the process that
     /// writes, the most time its answer is waited for.
     pub statement_timeout: Option<Duration>,
-    /// Session memory; default 16 MiB, which `MemoryLimit::Default` also means.
+    /// Session memory; `MemoryLimit::Default` means 16 MiB. A session opened through a `Database`
+    /// whose limit is below 64 MiB gets a quarter of that limit, 4 MiB at least, and then no page
+    /// cache unless `cache_share` asks for one.
     /// A finite limit sizes caches from the limit. The floor is the sum of four terms: the
     /// allowance, the page cache counted with its bookkeeping, the plan cache and the room of one
     /// check, 11,018,240 bytes with no cache share.
@@ -59,7 +61,7 @@ impl Default for ReadLimits {
             caller_checks_metadata: false,
             work: None,
             statement_timeout: Some(Duration::from_secs(5)),
-            memory: MemoryLimit::Bytes(crate::memory::READER_DEFAULT_MEMORY),
+            memory: MemoryLimit::Default,
             cache_share: None,
             cursor_page_rows: 100,
             cursor_page_bytes: 1 << 20,

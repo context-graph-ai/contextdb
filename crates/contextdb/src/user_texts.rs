@@ -1459,7 +1459,7 @@ io {
     ReadStatementTimeoutMs = "--read-statement-timeout-ms",
     #[usage("--read-memory size | unlimited | default")]
     #[does("Limits the memory of the reads of this run; what needs more goes to disk or is refused.")]
-    #[note("16M without it; with --write it comes on top of --memory-limit")]
+    #[note("16M without it, or a quarter of a saved MEMORY_LIMIT under 64M; with --write it comes on top of --memory-limit")]
     ReadMemory = "--read-memory",
     #[usage("--read-cache-share percent")]
     #[does("Says how much of the memory of the reads is kept for what was read before, from 0 to 100 percent.")]
