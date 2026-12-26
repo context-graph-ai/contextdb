@@ -74,7 +74,7 @@ pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, 
             .chain([end])
             .try_for_each(|l| reading.send(l))
     });
-    let ok = interrupt::running(interrupt::Active::Input(lines), || {
+    let ok = interrupt::running(interrupt::Target::Input(lines), || {
         for line in input {
             match line {
                 Ok(line) => {
