@@ -23,6 +23,7 @@ use std::str::FromStr;
 
 pub use super::principal::{Principal, PrincipalRef, Subject};
 use super::{Error, Kind, TxId, Value};
+use crate::byte_reader;
 
 /// Where an event is in the log: its commit's number and its index inside that commit. Ids
 /// sort in the order the events were saved. Prints and parses as `<commit>.<index>`, such as
@@ -388,7 +389,7 @@ impl<'a> NameList<'a> {
     pub(crate) fn take_stored(count: u32, bytes: &mut &'a [u8]) -> Option<Self> {
         let all = *bytes;
         for _ in 0..count {
-            take_text(bytes)?;
+            byte_reader::text_after_u32_le(bytes)?;
         }
         let bytes = &all[..all.len() - bytes.len()];
         Some(Self(Names::Stored { count, bytes }))
@@ -406,7 +407,7 @@ impl<'a> NameList<'a> {
     pub(crate) fn iter(mut self) -> impl Iterator<Item = &'a str> {
         std::iter::from_fn(move || match &mut self.0 {
             Names::Staged(names) => names.split_off_first().map(String::as_str),
-            Names::Stored { bytes, .. } => take_text(bytes),
+            Names::Stored { bytes, .. } => byte_reader::text_after_u32_le(bytes),
         })
     }
 }
@@ -479,17 +480,6 @@ impl<'a> CommitSummary<'a> {
     pub(crate) fn table_count(&self) -> usize {
         self.tables.len()
     }
-}
-
-/// Takes one stored name off the front of `bytes`; `None` when the bytes do not hold one.
-pub(crate) fn take_text<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
-    std::str::from_utf8(take_bytes(bytes)?).ok()
-}
-pub(crate) fn take_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (len, rest) = bytes.split_first_chunk::<4>()?;
-    let (taken, rest) = rest.split_at_checked(usize::try_from(u32::from_le_bytes(*len)).ok()?)?;
-    *bytes = rest;
-    Some(taken)
 }
 
 /// The event a commit answered, and how many reactions separate it from an uncaused commit.

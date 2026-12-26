@@ -9,6 +9,7 @@ use std::io::{Read as _, Write as _};
 
 use super::unfinished_files::RemovedUnlessKept;
 use super::{Store, VectorId, locked};
+use crate::byte_reader;
 use crate::system::{self, Folder, Opening};
 
 /// The compaction retry and the partitions refused for room, as the writer decided them.
@@ -33,16 +34,6 @@ const LIMIT: usize = (16 * crate::types::MIB) as usize;
 pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     let step = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, step)
-}
-
-fn take<'a>(at: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-    let (taken, rest) = at.split_at_checked(n)?;
-    *at = rest;
-    Some(taken)
-}
-
-fn int<const N: usize>(at: &mut &[u8]) -> Option<[u8; N]> {
-    take(at, N)?.try_into().ok()
 }
 
 impl RefusedMaintenance {
@@ -78,21 +69,21 @@ impl RefusedMaintenance {
 
     fn decode(bytes: &[u8]) -> Option<RefusedMaintenance> {
         let (mut at, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
-        if fnv(at).to_le_bytes() != sum || take(&mut at, 1)? != [VERSION] {
+        if fnv(at).to_le_bytes() != sum || byte_reader::array(&mut at)? != [VERSION] {
             return None;
         }
         let mark = (
-            u64::from_le_bytes(int(&mut at)?),
-            u64::from_le_bytes(int(&mut at)?),
+            u64::from_le_bytes(byte_reader::array(&mut at)?),
+            u64::from_le_bytes(byte_reader::array(&mut at)?),
         );
-        let k = u32::from_le_bytes(int(&mut at)?);
-        let retry = (mark, k, take(&mut at, 1)? == [1]);
+        let k = u32::from_le_bytes(byte_reader::array(&mut at)?);
+        let retry = (mark, k, byte_reader::array(&mut at)? == [1]);
         let mut full = Vec::new();
-        for _ in 0..u32::from_le_bytes(int(&mut at)?) {
-            let vector = VectorId(u32::from_le_bytes(int(&mut at)?));
-            let number = u32::from_le_bytes(int(&mut at)?);
-            let stamp = u64::from_le_bytes(int(&mut at)?);
-            full.push((vector, number, stamp, take(&mut at, 1)? == [1]));
+        for _ in 0..u32::from_le_bytes(byte_reader::array(&mut at)?) {
+            let vector = VectorId(u32::from_le_bytes(byte_reader::array(&mut at)?));
+            let number = u32::from_le_bytes(byte_reader::array(&mut at)?);
+            let stamp = u64::from_le_bytes(byte_reader::array(&mut at)?);
+            full.push((vector, number, stamp, byte_reader::array(&mut at)? == [1]));
         }
         Some(RefusedMaintenance { retry, full })
     }

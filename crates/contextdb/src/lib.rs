@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod byte_reader;
 mod commit;
 mod database;
 mod erase;

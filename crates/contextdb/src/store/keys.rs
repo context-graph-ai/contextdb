@@ -12,6 +12,7 @@
 use std::ops::Bound;
 
 use super::{Key, VectorId, VectorRecord};
+use crate::byte_reader;
 use crate::types::{ColumnType, Error, Result, SortDirection, Value};
 
 /// No value's form begins with this byte, turned or not, so a key followed by it sorts after
@@ -167,13 +168,13 @@ pub(super) fn decode(mut key: &[u8]) -> Option<Vec<Value>> {
     let mut values = Vec::new();
     while !key.is_empty() {
         let mut key = cell(&mut key)?;
-        let [tag] = take(&mut key)?;
+        let [tag] = byte_reader::array(&mut key)?;
         values.push(match Tag::of(tag)? {
             Null => Value::Null,
-            Bool => Value::Bool(take::<1>(&mut key)? != [0]),
-            Int64 => Value::Int64(whole(take(&mut key)?)),
+            Bool => Value::Bool(byte_reader::array::<1>(&mut key)? != [0]),
+            Int64 => Value::Int64(whole(byte_reader::array(&mut key)?)),
             Float64 => {
-                let ordered = u64::from_be_bytes(take(&mut key)?);
+                let ordered = u64::from_be_bytes(byte_reader::array(&mut key)?);
                 let bits = if ordered >> 63 == 0 {
                     !ordered
                 } else {
@@ -185,9 +186,13 @@ pub(super) fn decode(mut key: &[u8]) -> Option<Vec<Value>> {
                 let bytes = key[..key.len() - 2].iter().filter(|&&byte| byte != 0xFF);
                 Value::Text(String::from_utf8(bytes.copied().collect()).ok()?)
             }
-            Uuid => Value::Uuid(crate::types::Uuid::from_bytes(take(&mut key)?)),
-            Timestamp => Value::Timestamp(whole(take(&mut key)?)),
-            TxId => Value::TxId(crate::types::TxId(u64::from_be_bytes(take(&mut key)?))),
+            Uuid => Value::Uuid(crate::types::Uuid::from_bytes(byte_reader::array(
+                &mut key,
+            )?)),
+            Timestamp => Value::Timestamp(whole(byte_reader::array(&mut key)?)),
+            TxId => Value::TxId(crate::types::TxId(u64::from_be_bytes(byte_reader::array(
+                &mut key,
+            )?))),
         });
     }
     Some(values)
@@ -196,7 +201,7 @@ pub(super) fn decode(mut key: &[u8]) -> Option<Vec<Value>> {
 /// One complete ascending cell, validating text without allocating decoded values.
 pub(super) fn cell<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {
     let start = *key;
-    let size = match Tag::of(take::<1>(key)?[0])? {
+    let size = match Tag::of(byte_reader::array::<1>(key)?[0])? {
         Null => 0,
         Bool => 1,
         Int64 | Float64 | Timestamp | TxId => 8,
@@ -205,7 +210,7 @@ pub(super) fn cell<'a>(key: &mut &'a [u8]) -> Option<&'a [u8]> {
             let end = key.iter().position(|byte| *byte == 0)?;
             std::str::from_utf8(&key[..end]).ok()?;
             *key = &key[end + 1..];
-            match take(key)? {
+            match byte_reader::array(key)? {
                 [0] => break 0,
                 [0xFF] => {}
                 _ => return None,
@@ -228,13 +233,6 @@ pub(crate) fn cells_end(key: &[u8], turned: impl Fn(usize) -> bool, n: usize) ->
         rest = &rest[size - of.len()..];
     }
     Some(key.len() - rest.len())
-}
-
-/// The next bytes of a key, `None` when it is cut short.
-fn take<const N: usize>(key: &mut &[u8]) -> Option<[u8; N]> {
-    let (taken, rest) = key.split_first_chunk()?;
-    *key = rest;
-    Some(*taken)
 }
 
 /// The span of keys between two bounds. A bound stands for every key that begins with it: an
