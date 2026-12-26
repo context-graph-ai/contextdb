@@ -158,7 +158,7 @@ pub(super) fn use_new_limits_during_save<'a>(
     staged: &Staged,
 ) -> Result<NewLimits<'a>> {
     let raised = (staged.raised_disk_limit).map(|limit| RaisedDiskLimit::new(&open.store, limit));
-    let memory = (staged.memory_limit).map(|limit| open.quota.lowering(limit));
+    let memory = (staged.memory_limit).map(|limit| open.quota.enforce_during_save(limit));
     Ok(NewLimits(memory.transpose()?, raised))
 }
 

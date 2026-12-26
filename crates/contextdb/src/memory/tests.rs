@@ -61,14 +61,14 @@ fn a_limit_below_what_is_in_use_is_refused_and_the_old_one_stays() {
 fn a_lower_limit_holds_leases_while_it_commits_and_shows_the_limit_in_force() {
     let (quota, baseline) = quota_with_room(100);
     let held = quota.lease(60, "result").expect("60 of 100");
-    assert!(quota.lowering(Ceiling::Bytes(baseline + 59)).is_err());
+    assert!(quota.enforce_during_save(Ceiling::Bytes(baseline + 59)).is_err());
     assert!(
         quota.lease(40, "result").is_ok(),
         "a refused hold holds nothing"
     );
     // While a lower limit commits, no lease takes past it and the limit shown is the old one.
     let lowering = quota
-        .lowering(Ceiling::Bytes(baseline + 70))
+        .enforce_during_save(Ceiling::Bytes(baseline + 70))
         .expect("above what is held");
     assert!(quota.lease(11, "result").is_err());
     assert_eq!(quota.ceiling(), Ceiling::Bytes(baseline + 100));
