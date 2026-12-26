@@ -873,7 +873,7 @@ impl Found<'_> {
                 };
                 places.iter().try_for_each(&mut each)
             };
-            grouped_blocks::companions(
+            grouped_blocks::with_verified_block(
                 asked.read,
                 record,
                 asked.dimension,

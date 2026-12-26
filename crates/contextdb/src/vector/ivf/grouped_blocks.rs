@@ -51,7 +51,7 @@ pub(in crate::vector) fn with_block<T>(
 }
 
 /// Validates a block and its companion codes against their partition or build owner.
-pub(in crate::vector) fn companions<T>(
+pub(in crate::vector) fn with_verified_block<T>(
     read: &dyn Read,
     record: VectorRecord<'_>,
     dim: usize,

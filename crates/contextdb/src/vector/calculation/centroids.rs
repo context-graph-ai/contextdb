@@ -87,11 +87,11 @@ pub(in crate::vector) fn nearest_among(
 
 /// Adds the vector a slot keeps, its scale times each code, to `sum`.
 pub(in crate::vector) fn add(sum: &mut [f64], slot: &[u8]) {
-    scaled(sum, slot, 1.0);
+    add_scaled(sum, slot, 1.0);
 }
 
 /// Adds `by` times the vector a slot keeps to `sum`: -1 takes it away.
-pub(in crate::vector) fn scaled(sum: &mut [f64], slot: &[u8], by: f64) {
+pub(in crate::vector) fn add_scaled(sum: &mut [f64], slot: &[u8], by: f64) {
     let scale = by * f64::from(quantized_vector::scale(slot));
     for (sum, code) in sum.iter_mut().zip(&slot[SLOT_HEADER..]) {
         *sum += scale * f64::from(code.cast_signed());

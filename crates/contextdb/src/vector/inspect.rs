@@ -269,7 +269,7 @@ pub(crate) fn owners(
         }
         for record in owned(id, p, b.as_ref(), n) {
             match record {
-                VectorRecord::Block(..) => super::ivf::grouped_blocks::companions(
+                VectorRecord::Block(..) => super::ivf::grouped_blocks::with_verified_block(
                     read,
                     record,
                     n,
@@ -361,7 +361,7 @@ pub(crate) fn verify_record(
                 }
                 Ok(())
             };
-            return grouped_blocks::companions(
+            return grouped_blocks::with_verified_block(
                 read,
                 record,
                 n,

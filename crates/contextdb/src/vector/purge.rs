@@ -184,7 +184,7 @@ fn blank_slots(
                     let starts = &ivf.as_ref().expect("an IVF in force").starts;
                     changed[(starts.partition_point(|s| *s <= place) - 1).min(groups - 1)] = true;
                     if let Some((count, sum)) = &mut total {
-                        centroids::scaled(sum, reader.slot(at), -1.0);
+                        centroids::add_scaled(sum, reader.slot(at), -1.0);
                         *count = count.saturating_sub(1);
                         moved = true;
                     }
