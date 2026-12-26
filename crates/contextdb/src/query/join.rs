@@ -496,7 +496,9 @@ impl<'a> Source for Join<'a> {
                 .map(|&(column, at)| (column, Some(&left[at])))
                 .collect();
             let mut read = Vec::new();
-            if !self.casts.is_empty() {
+            // Asked before a cast is read.
+            let out = !self.before[0].is_empty() && self.left_out(false, &left)?;
+            if !out && !self.casts.is_empty() {
                 let one = |cast: &(_, &'a Expr)| eval(cast.1, &self.scope, &left, self.ctx);
                 match cast_read(self.casts.iter().map(one).collect::<Result<Vec<_>>>())? {
                     Some(values) => read = values,
@@ -507,9 +509,7 @@ impl<'a> Source for Join<'a> {
                 given.extend(casts.map(|(cast, value)| (cast.0, Some(&**value))));
             }
             // Nothing equals NULL: such a left row has no partner, and reads none.
-            if given.iter().all(|(_, value)| *value != Some(&Value::Null))
-                && (self.before[0].is_empty() || !self.left_out(false, &left)?)
-            {
+            if !out && given.iter().all(|(_, value)| *value != Some(&Value::Null)) {
                 if let Some((table, own)) = served {
                     let mut paired = |right: Vec<Value>, bytes, lease: &mut Lease| {
                         more = pair(&right, self.on, lease)?;
