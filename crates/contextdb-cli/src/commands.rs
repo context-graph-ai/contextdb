@@ -1,3 +1,4 @@
+//! What `contextdb` does when a command stands behind its name, as in `contextdb doctor ./notes`.
 use crate::output::{Outcome, Output};
 use crate::user_texts::{Notice, Refusal};
 use crate::{Args, Command, Inspect, Snapshot, open_for_reading, open_for_writing};
@@ -7,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refusal> {
+    // ONE of these
     let printed = match command {
         Command::Snapshot {
             command: Snapshot::Export { store, copy },
@@ -37,6 +39,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
     Ok(printed.is_ok())
 }
 
+/// What `--key-json` holds: the first column of the key, its value, and the others.
 #[derive(Deserialize)]
 struct Key {
     column: String,
