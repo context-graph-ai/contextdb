@@ -200,7 +200,7 @@ impl OpenStore {
         guard: &Guard<'_>,
         mut scan: Retention,
     ) -> Result<DeletedForRoom> {
-        let need = self.extra_room_target.load(Relaxed).max(ROOM_PAGES);
+        let need = self.free_pages_target.load(Relaxed).max(ROOM_PAGES);
         let filling = crate::store::events_filling(need);
         let mut deleted_bytes = 0;
         loop {
@@ -214,7 +214,7 @@ impl OpenStore {
                 _ => RoomStep::Deleted(self.delete_oldest_events(guard, filling, &mut scan)?),
             };
             match step {
-                RoomStep::Deleted(0) | RoomStep::Done => self.extra_room_target.store(0, Relaxed),
+                RoomStep::Deleted(0) | RoomStep::Done => self.free_pages_target.store(0, Relaxed),
                 RoomStep::WaitForReaders => {}
                 RoomStep::Deleted(bytes) => {
                     deleted_bytes += bytes;
@@ -257,7 +257,7 @@ impl OpenStore {
             let mut scan = Retention::default();
             let deleted_bytes =
                 self.delete_oldest_events(guard, crate::store::events_filling(target), &mut scan)?;
-            self.extra_room_target.fetch_max(target, Relaxed);
+            self.free_pages_target.fetch_max(target, Relaxed);
             if self.delete_old_events_until_room(guard, scan)?.deleted_any || deleted_bytes > 0 {
                 *help = DiskHelp::RunAgain;
             }
