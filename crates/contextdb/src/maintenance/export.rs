@@ -40,8 +40,7 @@ pub(crate) fn export(
             let catalog = crate::schema::Catalog::load(&view, &quota)?;
             super::verify(&view, &catalog, &quota)?;
             let id = id.map_or_else(|| view.store_id(), Ok)?;
-            let (records, bytes) =
-                crate::store::Store::copy_view(&view, dest, &quota, id, &newest)?;
+            let (records, bytes) = crate::store::Store::copy_view(&view, dest, &quota, id)?;
             Ok((view.commit(), records, bytes))
         })();
         match copied {

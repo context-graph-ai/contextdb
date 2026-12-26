@@ -798,15 +798,6 @@ impl View {
         self.number(PURGE_UNFINISHED).map(|n| n != 0)
     }
 
-    /// Refused when a `PURGE` saved after this moment, as `newest` shows, has not cut off every
-    /// reader yet.
-    pub(crate) fn check_purge_finished(&self, newest: &View) -> Result<()> {
-        if newest.commit() > self.commit() && newest.purge_unfinished()? {
-            return Err(Error::AuthoritativeErasure);
-        }
-        Ok(())
-    }
-
     pub(crate) fn runtime_record<'a>(&self, key: &'a [u8], value: &'a [u8]) -> Result<Record<'a>> {
         if key.first() == Some(&SINK_POS) {
             return Ok(Record::Sink(key, value));

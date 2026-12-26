@@ -8,13 +8,12 @@ use super::disk::{
     row_count_key, store_id,
 };
 use super::export::Walked::*;
-use super::failure::{Stored, failed};
+use super::failure::Stored;
 use super::keys::{self, stored};
 use super::{
-    Beside, ChangeSet, Folder, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
+    Beside, ChangeSet, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
 };
 use crate::memory::PeakLease;
-use crate::system;
 use crate::types::{Damage, Error, Result};
 
 const NEXT_TABLE: u64 = 6 << 32;
@@ -161,6 +160,7 @@ pub(super) fn write(
     data: &redb::Database,
     changes: &mut ChangeSet,
     surplus: &std::sync::Mutex<Option<u64>>,
+    cut_off_readers: impl FnOnce() -> Result<(Locked, u64)>,
 ) -> Stored<u64> {
     // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
     // kill skip its repair. It is not used: with it every commit rewrites the library's whole
@@ -198,14 +198,10 @@ pub(super) fn write(
     if number(&write.open_table(NUMBERS)?, PURGE_UNFINISHED)? != 0 {
         write.reserve(128)?;
     }
-    let readers = || system::open_in(&changes.base.tables.dir, "readers".as_ref(), Folder, true);
-    let no_readers = (changes.purging).then(|| Locked::exclusive(readers()?));
-    let folder = &changes.base.tables.folder;
-    let no_readers = no_readers
-        .transpose()
-        .map_err(|e| failed(folder, "purge", e))?;
+    // Before it is saved: a reader ended for nothing reads again, a copy of an erased row stays.
+    let purge = changes.purging.then(cut_off_readers).transpose()?;
     write.commit()?;
-    changes.no_readers = no_readers;
+    changes.purged = purge.map(|(_, last)| last);
     Ok(changes.commit_number().0)
 }
 

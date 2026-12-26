@@ -899,27 +899,37 @@ impl Store {
         self.held.view(&self.held.quota, held_read)
     }
 
-    /// Cuts off every reader of a state from before `before`. `saved` is the PURGE when it was saved
-    /// just now: it holds `readers/` alone already.
-    pub(crate) fn cut_off(&self, before: &View, saved: Option<&mut ChangeSet>) -> Result<()> {
-        let before = before.tables.physical;
-        for (_, pin) in locked(&self.pins).range(..before) {
+    /// Cuts off every reader with a file in `readers/`, of any program, for a `PURGE` about to be
+    /// saved. Answers that folder, held alone so that none begins before the save is over, and the
+    /// newest moment.
+    fn cut_off_readers(&self) -> Result<(Locked, u64)> {
+        let cut_off = || -> Stored<_> {
+            let gate = Locked::exclusive(self.dir.open("readers".as_ref(), Folder)?)?;
+            let newest = redb::ReadableDatabase::begin_read(&**self.data())?.commit_id();
+            readers::cut_off(&gate, self.dir.1)?;
+            Ok((gate, newest))
+        };
+        cut_off().map_err(|e| failure::failed(&self.held.folder, "purge", e))
+    }
+
+    /// Cuts off the views that this program has of the moments up to `last`. It cannot fail.
+    pub(crate) fn cut_off_views(&self, last: u64) {
+        for (_, pin) in locked(&self.pins).range(..=last) {
             if let Some(pin) = pin.upgrade() {
                 pin.store(true, AtomicOrdering::Release);
             }
         }
-        let failed = |e| failure::failed(&self.held.folder, "purge", e);
-        let gate = match saved.and_then(|saved| saved.no_readers.take()) {
-            Some(gate) => gate,
-            None => (self.dir.open("readers".as_ref(), Folder))
-                .and_then(Locked::exclusive)
-                .map_err(failed)?,
+    }
+
+    /// Cuts to no bytes the temporary files of the statements on a moment before `before`.
+    pub(crate) fn cut_temporary_files(&self, before: &View) -> Result<()> {
+        let cut = || {
+            let gate = Locked::exclusive(self.dir.open("readers".as_ref(), Folder)?)?;
+            let how = spill::Sweep::Before(before.tables.physical);
+            spill::sweep(&self.dir.0, self.disk_usage.get(), how)?;
+            gate.release()
         };
-        let result = readers::cut_off(&gate, self.dir.1, before);
-        let usage = self.disk_usage.get();
-        let result =
-            result.and_then(|()| spill::sweep(&self.dir.0, usage, spill::Sweep::Before(before)));
-        result.and(gate.release()).map_err(failed)
+        cut().map_err(|e| failure::failed(&self.held.folder, "purge", e))
     }
 
     /// Writes a change set as one commit and waits for the disk.
@@ -949,7 +959,9 @@ impl Store {
         }
         self.refresh_data_size_limit();
         let unfinished = Unfinished(&self.held.state.2.broken);
-        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
+        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus, || {
+            self.cut_off_readers()
+        });
         std::mem::forget(unfinished);
         match written {
             Ok(commit) => Ok(TxId(commit)),

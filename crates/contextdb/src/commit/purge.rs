@@ -13,16 +13,11 @@ impl OpenStore {
         changes.set_purge_unfinished(true)
     }
 
-    /// Finishes a `PURGE` that is not finished yet. A `PURGE` commit leaves a mark that readers
-    /// of older states must still be cut off. This cuts off every reader still on a state from
-    /// before the purge, so none can read the rows it erased, then writes an empty commit that
-    /// clears the mark. Does nothing when no mark is set. `saved` is the `PURGE` when it was saved
-    /// just now.
-    pub(super) fn finish_purge(
-        &self,
-        _guard: &Guard<'_>,
-        saved: Option<&mut ChangeSet>,
-    ) -> Result<()> {
+    /// Finishes a `PURGE` that is not finished yet. Every reader of an older state is cut off by
+    /// now. A `PURGE` commit leaves a mark that the rows it erased may still be in temporary files.
+    /// This empties those, then writes an empty commit that clears the mark. Does nothing when no
+    /// mark is set.
+    pub(super) fn finish_purge(&self, _guard: &Guard<'_>) -> Result<()> {
         let CommittedState {
             view: cutoff,
             catalog,
@@ -30,7 +25,7 @@ impl OpenStore {
         if !cutoff.purge_unfinished()? {
             return Ok(());
         }
-        self.store.cut_off(&cutoff, saved)?;
+        self.store.cut_temporary_files(&cutoff)?;
         let mut empty = ChangeSet::new(cutoff, &self.quota)?;
         empty.set_purge_unfinished(false)?;
         let after = self.store.commit(&mut empty)?;

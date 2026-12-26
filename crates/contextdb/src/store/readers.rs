@@ -74,7 +74,8 @@ impl ReadersFolder {
     ) -> Stored<HeldRead> {
         let commit = read.commit_id();
         let hold = match held.upgrade() {
-            Some(hold) if hold.commit == commit && !alone => hold,
+            // One cut off for a PURGE that then failed names the newest commit still.
+            Some(hold) if hold.commit == commit && !alone && hold.valid().is_ok() => hold,
             _ => {
                 let hold = Arc::new(Hold::take(readers, commit)?);
                 if !alone {
@@ -239,13 +240,13 @@ pub(super) fn remove_stale_readers(readers: &File, own: bool, now: u64) -> io::R
     }
 }
 
-/// Empties the file of every reader of a commit before `before`: its next read is refused, and its
-/// pages stay until it lets go. An idle cursor needs no page kept, so its file goes.
-pub(super) fn cut_off(readers: &File, own: bool, before: u64) -> io::Result<()> {
+/// Empties the file of every reader: its next read is refused, and its pages stay until it lets go.
+/// An idle cursor needs no page kept, so its file goes.
+pub(super) fn cut_off(readers: &File, own: bool) -> io::Result<()> {
     while each_reader_file(readers, own, |file, remove| {
-        let (text, commit, deadline) = read_file(file)?;
+        let (text, _, deadline) = read_file(file)?;
         // A cursor that the writer let go is told that it expired, not that rows were erased.
-        if text != "!" && commit < before {
+        if text != "!" {
             file.set_len(0)?;
             if deadline.is_some() {
                 remove();

@@ -310,6 +310,9 @@ fn save(
         open.sink_calls.make_void(sink);
     }
     let before = open.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
+    if let Some(last) = staged.changes.purged {
+        open.store.cut_off_views(last);
+    }
     *locked(&open.old_event_scan) = events.scan;
     open.void_calls_of_changed_declarations(staged, &before);
     events.event.commit = commit;
@@ -328,7 +331,7 @@ impl SavedUnderLock<'_> {
         // Whatever ends this early, the work is let go before the commit lock.
         let SavedUnderLock {
             guard,
-            mut staged,
+            staged,
             written,
         } = self;
         let open = guard.open;
@@ -342,7 +345,7 @@ impl SavedUnderLock<'_> {
             return Ok(None);
         };
         let purged = match purge {
-            true => open.finish_purge(&guard, Some(&mut staged.changes)),
+            true => open.finish_purge(&guard),
             false => Ok(()),
         };
         if wake != 0 {

@@ -34,13 +34,16 @@ pub(super) fn check_still_readable(
     view.valid()
 }
 
-/// `AuthoritativeErasure` when a `PURGE` was saved after `view` and has not cut off every reader
-/// yet. Only a later commit is read, so a store that nobody wrote to since costs no second view.
+/// `AuthoritativeErasure` when a `PURGE` was saved after `view` and is not finished yet. Only a later commit is read, so a store that nobody wrote to since costs no second view.
 pub(super) fn check_purge_finished(store: &ReadStore, view: &View) -> Result<()> {
     if !store.past(view)? {
         return Ok(());
     }
-    view.check_purge_finished(&store.view()?)
+    let newest = store.view()?;
+    if newest.commit() > view.commit() && newest.purge_unfinished()? {
+        return Err(Error::AuthoritativeErasure);
+    }
+    Ok(())
 }
 
 /// Options for a file reader. Start from the default and assign the fields to change.

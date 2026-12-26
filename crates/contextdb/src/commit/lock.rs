@@ -139,7 +139,7 @@ impl OpenStore {
     /// Takes the commit lock, first finishing a `PURGE` that is not finished yet.
     pub(crate) fn acquire_commit_lock(&self) -> Result<Guard<'_>> {
         let guard = Lock::acquire(self, Kind::Write)?;
-        self.finish_purge(&guard, None)?;
+        self.finish_purge(&guard)?;
         Ok(guard)
     }
 
@@ -159,7 +159,7 @@ impl OpenStore {
 
     pub(crate) fn acquire_commit_lock_for_job(&self, priority: Priority) -> Result<Guard<'_>> {
         let guard = Lock::acquire(self, Kind::Background(priority))?;
-        self.finish_purge(&guard, None)?;
+        self.finish_purge(&guard)?;
         Ok(guard)
     }
 }
