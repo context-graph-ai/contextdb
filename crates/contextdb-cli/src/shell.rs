@@ -27,7 +27,7 @@ pub struct Shell<'a> {
     refused: bool,
     failed: bool,
     stop: bool,
-    line: u64,
+    line_number: u64,
     start: u64,
     trace: bool,
     writer: Option<bool>,
@@ -88,7 +88,7 @@ pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, 
                     return false;
                 }
                 Err(e) => {
-                    let (line, reason) = (s.line + 1, e.to_string());
+                    let (line, reason) = (s.line_number + 1, e.to_string());
                     s.output
                         .error(&Refusal::InputNotText { line, reason }, None);
                     return false;
@@ -113,7 +113,7 @@ impl<'a> Shell<'a> {
             refused: false,
             failed: false,
             stop: stop && !terminal,
-            line: 0,
+            line_number: 0,
             start: 1,
             trace: false,
             writer: None,
@@ -153,9 +153,9 @@ impl<'a> Shell<'a> {
         self.failed = true;
     }
     pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
-        self.line += 1;
+        self.line_number += 1;
         if self.pending.is_empty() {
-            self.start = self.line;
+            self.start = self.line_number;
             if line.trim().starts_with(['.', '\\']) {
                 let line = line.trim();
                 return match ShellCommand::read(line) {
