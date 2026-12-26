@@ -412,8 +412,8 @@ pub(crate) fn vector_numbers(text: &str) -> Option<impl Iterator<Item = Option<f
 /// Brings a value to its column's type, or refuses it with `ColumnTypeMismatch`.
 ///
 /// NULL fits every type here; whether the column takes it is the NOT NULL rule's business. The
-/// only conversions are quoted text into a UUID, TIMESTAMP, JSON or VECTOR column and an INTEGER
-/// into a REAL column. A vector of the column's length with a number that is not finite is
+/// only conversions are quoted text into a UUID, TIMESTAMP, JSON or VECTOR column, a UUID into a
+/// TEXT column, as its 36 characters, and an INTEGER into a REAL column. A vector of the column's length with a number that is not finite is
 /// refused with `InvalidVectorValue`, however it was written: no search could measure it.
 pub(crate) fn typed(table: &str, column: &ColumnDef, value: Value) -> Result<Value> {
     let converted = match (column.column_type, &value) {
@@ -430,6 +430,7 @@ pub(crate) fn typed(table: &str, column: &ColumnDef, value: Value) -> Result<Val
             return finite(table, column, value);
         }
         (ColumnType::Real, Value::Int64(whole)) => Some(Value::Float64(*whole as f64)),
+        (ColumnType::Text, Value::Uuid(id)) => Some(Value::Text(id.to_string())),
         (ColumnType::Uuid, Value::Text(text)) => Uuid::parse_str(text).ok().map(Value::Uuid),
         (ColumnType::Timestamp, Value::Text(text)) => timestamp_millis(text).map(Value::Timestamp),
         (ColumnType::Json, Value::Text(text)) => parse_json(text).map(Value::Json),

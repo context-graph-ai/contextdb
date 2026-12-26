@@ -430,8 +430,8 @@ macro_rules! user_texts {
     #[help("declare it with CREATE SINK")]
     SinkNotDeclared { sink_name: String },
     /// An INSERT or UPDATE wrote a value that is not of its column's type. The only
-    /// conversions are quoted text into a UUID, TIMESTAMP, JSON or VECTOR column and an INTEGER
-    /// into a REAL column; text that does not read as the column's type, and a vector whose
+    /// conversions are quoted text into a UUID, TIMESTAMP, JSON or VECTOR column, a UUID into a
+    /// TEXT column and an INTEGER into a REAL column; text that does not read as the column's type, and a vector whose
     /// length is not the declared dimension, are refused. `expected` is the column's SQL type
     /// and `actual` what was given.
     #[error("column type mismatch: {} expected {expected}, got {actual}",
