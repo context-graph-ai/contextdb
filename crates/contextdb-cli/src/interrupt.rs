@@ -7,10 +7,10 @@ pub enum Target {
     Writer(Database),
     Input(Sender<std::io::Result<String>>),
 }
-static ACTIVE: Mutex<Option<Target>> = Mutex::new(None);
+static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 pub static FIRED: AtomicBool = AtomicBool::new(false);
 fn active() -> MutexGuard<'static, Option<Target>> {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+    TARGET.lock().unwrap_or_else(|e| e.into_inner())
 }
 pub fn install() -> Result<(), ctrlc::Error> {
     ctrlc::set_handler(fire)
