@@ -315,7 +315,7 @@ fn a_cleanup_goes_in_batches_that_each_leave_the_store_whole() {
 }
 
 #[test]
-fn row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_version_beyond_the_limit()
+fn row_versions_refuses_a_wrong_key_and_values_past_the_memory_limit_and_leaves_out_a_hidden_version()
  {
     let folder = support::folder("history-refusals");
     let db = support::open(&folder);
@@ -370,10 +370,24 @@ fn row_versions_refuses_a_wrong_key_values_past_the_memory_limit_and_a_hidden_ve
         db.row_versions("seen", &key, 2).unwrap().more,
         "a handle that sees every version is told there are more"
     );
-    assert!(
-        one.row_versions("seen", &key, 2).is_err(),
-        "the hidden version beyond the limit refuses the call, and is never shown as more"
-    );
+    for (limit, wanted, more) in [
+        (1, &[2_i64][..], true),
+        (2, &[2, 1], false),
+        (8, &[2, 1], false),
+    ] {
+        let shown = one.row_versions("seen", &key, limit).unwrap();
+        let rows = shown.rows.rows().iter().map(|row| row[2].clone());
+        let wanted: Vec<_> = wanted.iter().map(|n| Value::Int64(*n)).collect();
+        assert_eq!(
+            rows.collect::<Vec<_>>(),
+            wanted,
+            "limit {limit}: the versions it may see"
+        );
+        assert_eq!(
+            shown.more, more,
+            "limit {limit}: `more` speaks only of versions the handle may see"
+        );
+    }
 }
 
 /// A PURGE of kept versions of rows deleted earlier loads only the columns it tests and writes
