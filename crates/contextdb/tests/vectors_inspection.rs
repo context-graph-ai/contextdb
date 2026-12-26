@@ -7,7 +7,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef};
+use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef, params};
 
 use support::{Run, Shown};
 
@@ -749,4 +749,38 @@ fn explain_says_exact_when_the_rows_are_read_directly_past_an_index() {
     );
     let explained = db.explain(&searched(None, "AUTO")).expect("explain");
     assert_lines(&explained, &["route: indexed", "lists: 24"]);
+}
+
+#[test]
+fn explain_says_exact_for_a_row_named_by_a_key_that_is_the_partition_key_too() {
+    let db = support::open(&support::folder("explain-key-is-partition"));
+    support::run(
+        &db,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY,
+         v VECTOR(16) PARTITION_KEY (id) INDEXING_THRESHOLD 1 COMPACTION NONE)",
+    );
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 1");
+    // One row, written four times, so its partition's blocks have four slots.
+    let row = |n| params! { "v" => support::gathered(n, 16) };
+    db.execute("INSERT INTO docs VALUES (1, $v)", &row(1))
+        .unwrap();
+    for n in 2..=4 {
+        db.execute("UPDATE docs SET v = $v WHERE id = 1", &row(n))
+            .unwrap();
+    }
+    support::index_all(&db);
+    let partition = support::the_partition(&db);
+    assert_eq!(
+        support::whole(&partition, "lists"),
+        2,
+        "the index has groups"
+    );
+    let named = support::by_mode(Some("id = 1"), "AUTO", 1);
+    assert_lines(&db.explain(&named).expect("explain"), &["route: exact"]);
+    let result = support::answer(&db, &named, &support::gathered(4, 16));
+    assert_eq!(
+        result.distance_evaluations(),
+        1,
+        "the named row is compared, and no group"
+    );
 }
