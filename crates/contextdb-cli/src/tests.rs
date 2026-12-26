@@ -263,7 +263,7 @@ fn interrupted(name: &str, terminal: bool, lines: [&[&str]; 3]) -> (bool, bool, 
         unreachable!()
     };
     let goes_on =
-        |shell: &mut Shell, line: &&str| assert!(shell.line(line).is_continue(), "{line}");
+        |shell: &mut Shell, line: &&str| assert!(shell.accept_line(line).is_continue(), "{line}");
     before.iter().for_each(|line| goes_on(&mut shell, line));
     armed.store(true, SeqCst);
     let (flow, fired) = std::thread::scope(|scope| {
@@ -273,7 +273,7 @@ fn interrupted(name: &str, terminal: bool, lines: [&[&str]; 3]) -> (bool, bool, 
                 go.send(()).is_ok()
             }
         });
-        let flow = shell.line(held);
+        let flow = shell.accept_line(held);
         let _ = ended.send(false); // nothing waits on it once the read was held
         (flow, firing.join().unwrap())
     });

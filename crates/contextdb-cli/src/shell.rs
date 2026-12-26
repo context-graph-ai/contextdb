@@ -78,7 +78,7 @@ pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, 
         for line in input {
             match line {
                 Ok(line) => {
-                    if s.line(&line).is_break() {
+                    if s.accept_line(&line).is_break() {
                         return succeeded(false, s.refused, s.failed);
                     }
                 }
@@ -130,7 +130,7 @@ impl<'a> Shell<'a> {
             match editor.readline(prompt(writer, !self.pending.is_empty())) {
                 Ok(line) => {
                     let _ = editor.add_history_entry(line.trim());
-                    if self.line(&line).is_break() {
+                    if self.accept_line(&line).is_break() {
                         break;
                     }
                 }
@@ -152,7 +152,7 @@ impl<'a> Shell<'a> {
         self.output.error(&Refusal::TerminalFailed { reason }, None);
         self.failed = true;
     }
-    pub fn line(&mut self, line: &str) -> ControlFlow<()> {
+    pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
         self.line += 1;
         if self.pending.is_empty() {
             self.start = self.line;
