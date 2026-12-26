@@ -472,7 +472,7 @@ impl<'a> Rules<'a> {
         }
         // A statement that stores no row stages no count change, not even one of zero.
         if stored > 0 {
-            changes.add_count(table.id, stored)?;
+            changes.add_to_row_count(table.id, stored)?;
         }
         Ok(stored as u64 + updated)
     }
@@ -770,7 +770,7 @@ impl<'a> Rules<'a> {
         })?;
         // A statement that finds no row stages nothing, not even a count change of zero.
         if count > 0 {
-            changes.add_count(table.id, -count)?;
+            changes.add_to_row_count(table.id, -count)?;
         }
         Ok((count as u64, deferred))
     }

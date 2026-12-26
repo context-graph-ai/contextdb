@@ -108,7 +108,7 @@ pub(crate) fn stage(
                 None
             };
             rules.remove(changes, None, &mut visible, &key, cells)?;
-            changes.add_count(table.id, -1)?;
+            changes.add_to_row_count(table.id, -1)?;
             if let Some((row, _held)) = copy {
                 take(changes, &given, table, &key, &row, b'N')?;
                 if history {

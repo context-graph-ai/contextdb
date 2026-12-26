@@ -88,7 +88,7 @@ fn a_json_literal_is_read_once_for_one_statement() {
     // Both counts start at one. Make their stored values exceed SQL INTEGER by one.
     let mut changes = ChangeSet::new(view, &quota).unwrap();
     let key = Key::from_values(&[Value::Int64(1)], &[]).unwrap();
-    changes.add_count(table.id, i64::MAX).unwrap();
+    changes.add_to_row_count(table.id, i64::MAX).unwrap();
     changes
         .add_to_maintained_count(table.rules.counts[0].id, key, i64::MAX)
         .unwrap();

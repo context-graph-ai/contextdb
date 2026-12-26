@@ -500,7 +500,7 @@ impl ChangeSet {
     }
 
     /// Stages a change to a table's kept row count.
-    pub(crate) fn add_count(&mut self, table: TableId, delta: i64) -> Result<()> {
+    pub(crate) fn add_to_row_count(&mut self, table: TableId, delta: i64) -> Result<()> {
         self.write_room(STAGED_BYTES)?;
         let before = self.counts.get(&table.0).copied();
         *self.counts.entry(table.0).or_default() += delta;
