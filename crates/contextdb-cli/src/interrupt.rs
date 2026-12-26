@@ -9,7 +9,7 @@ pub enum Target {
 }
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 pub static FIRED: AtomicBool = AtomicBool::new(false);
-fn active() -> MutexGuard<'static, Option<Target>> {
+fn target() -> MutexGuard<'static, Option<Target>> {
     TARGET.lock().unwrap_or_else(|e| e.into_inner())
 }
 pub fn install() -> Result<(), ctrlc::Error> {
@@ -17,7 +17,7 @@ pub fn install() -> Result<(), ctrlc::Error> {
 }
 pub fn fire() {
     FIRED.store(true, SeqCst);
-    match &*active() {
+    match &*target() {
         Some(Target::Reader(reader)) => reader.cancel(),
         Some(Target::Writer(db)) => db.cancel(),
         Some(Target::Input(wake)) => drop(wake.send(Err(std::io::ErrorKind::Interrupted.into()))),
@@ -29,12 +29,12 @@ pub fn fire() {
 struct Restore(Option<Target>);
 impl Drop for Restore {
     fn drop(&mut self) {
-        let displaced = std::mem::replace(&mut *active(), self.0.take());
+        let displaced = std::mem::replace(&mut *target(), self.0.take());
         drop(displaced);
     }
 }
 pub fn running<T>(now: Target, call: impl FnOnce() -> T) -> T {
-    let _restore = Restore(active().replace(now));
+    let _restore = Restore(target().replace(now));
     call()
 }
 pub fn reading<T>(reader: &Arc<ReadSession>, call: impl FnOnce() -> T) -> T {
