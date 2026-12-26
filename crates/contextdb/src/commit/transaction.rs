@@ -276,7 +276,7 @@ impl OpenStore {
         };
         drop(overtaken);
         self.stamp_declared_retention(staged)?;
-        let vectors = self.run_vector_passes(staged)?;
+        let vectors = self.stage_records_for_changed_rows(staged)?;
         self.stage_erasure(staged)?;
         let mut saved = self.stage_events(staged, kind, cause)?;
         if saved.summary_saved {

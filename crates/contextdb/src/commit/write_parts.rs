@@ -23,7 +23,10 @@ impl OpenStore {
 
     /// Gives the commit its number and runs the vector passes over its rows. Returns the
     /// passes' totals.
-    pub(super) fn run_vector_passes(&self, staged: &mut Staged) -> Result<vector::Committed> {
+    pub(super) fn stage_records_for_changed_rows(
+        &self,
+        staged: &mut Staged,
+    ) -> Result<vector::Committed> {
         let (changes, catalog, quota) = (&mut staged.changes, &staged.catalog, &staged.quota);
         changes.set_number(staged.number);
         self.passes(changes, catalog, quota, &mut staged.passes)?;
