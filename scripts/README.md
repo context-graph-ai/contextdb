@@ -12,6 +12,25 @@ workflow installs. It is meant for a developer machine.
 python3 scripts/ci-local.py
 ```
 
+## `test_statement_cost.py`
+
+Tests the comparison of statement costs in the workflow: which commit it compares with, and what
+it refuses. It needs Git and Python 3 with PyYAML. The lint job runs it.
+
+```sh
+python3 scripts/test_statement_cost.py
+```
+
+## `test_measure_writes.py`
+
+Tests that the two write workloads of the `measure` example commit each row by itself and deliver
+each event. The Linux test job runs it.
+
+```sh
+cargo build --workspace --locked --example measure --bin contextdb
+python3 scripts/test_measure_writes.py
+```
+
 ## `fork-entry-points.sh`
 
 Lists the public items contextdb-redb adds over the published redb, and fails when the library's

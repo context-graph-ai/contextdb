@@ -42,6 +42,8 @@
 //!   sightings <rows>` built, beside the same find without it (see `bound`).
 //! - `measure spill <folder>`: statements that move their rows to `work/` because a read
 //!   session's memory cannot hold them (see `spill`).
+//! - `measure sinks <count> <slow 0|1> <events> <seconds> <folder>`: the events a second that
+//!   reach connected sinks, and the time of an INSERT beside them (see `sinks`).
 //!
 //! The store's folder must be missing or empty. A store's size is the bytes of every file in
 //! its folder after it was closed.
@@ -57,6 +59,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::time::Duration;
 
 use contextdb::{CloseError, Database, DatabaseOpenOptions, Result, Uuid, Value, params};
 use sightings::{DIMENSIONS, Random, Sightings};
@@ -665,10 +668,10 @@ impl contextdb::Clock for ExpiryClock {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(100)
     }
 }
-fn statement_options(parent: bool) -> DatabaseOpenOptions {
+fn statement_options(fixed_clock: bool) -> DatabaseOpenOptions {
     let mut options = DatabaseOpenOptions::default();
     options.hold_background_work();
-    options.clock = parent.then_some(std::sync::Arc::new(ExpiryClock));
+    options.clock = fixed_clock.then_some(std::sync::Arc::new(ExpiryClock));
     options
 }
 
@@ -719,6 +722,15 @@ fn statement_store(folder: &Path) -> Fallible<()> {
     }
     db.execute("ALTER TABLE event_search_passages SET MAINTAIN COUNT (context_id, generation_id, is_current)", &params! {})?;
     db.close().map_err(CloseError::into_error)?;
+    for name in ["insert_one", "event_delivered"] {
+        let db = Database::open_with_options(folder.join(name), statement_options(true))?;
+        notes(&db, -10_000..0)?;
+        if name == "event_delivered" {
+            route(&db, 1)?;
+        }
+        db.finish_background_work()?;
+        db.close().map_err(CloseError::into_error)?;
+    }
     for (name, rows) in [
         ("vector_purge_small", 2_048),
         ("vector_purge_large", 4_096),
@@ -749,14 +761,53 @@ fn statement_store(folder: &Path) -> Fallible<()> {
     Ok(())
 }
 
+/// A table of small notes, with the rows of `ids` in one commit.
+fn notes(db: &Database, ids: std::ops::Range<i64>) -> Result<()> {
+    db.execute(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+        &params! {},
+    )?;
+    let tx = db.transaction()?;
+    for id in ids {
+        tx.execute(INSERT_NOTE, &note(id))?;
+    }
+    tx.commit()
+}
+
+const INSERT_NOTE: &str = "INSERT INTO notes VALUES ($id, $body)";
+fn note(id: i64) -> Values {
+    params! { "id" => id, "body" => "a note of some forty bytes, always the same" }
+}
+
+/// Routes the event of every new note to each of the sinks `s0`, `s1` and on.
+fn route(db: &Database, sinks: usize) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("CREATE EVENT TYPE made WHEN INSERT ON notes", &params! {})?;
+    for n in 0..sinks {
+        tx.execute(&format!("CREATE SINK s{n} TYPE callback"), &params! {})?;
+        let route = format!("CREATE ROUTE r{n} EVENT made TO s{n}");
+        tx.execute(&route, &params! {})?;
+    }
+    tx.commit()
+}
+
+/// Connects code to sink `s<n>` that runs `each` for an event and answers `success`.
+fn connect(db: &Database, n: usize, each: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    let code = move |_, _, response: contextdb::SinkResponse| {
+        each();
+        response.success();
+    };
+    db.connect_sink(&format!("s{n}"), None, code).map(drop)
+}
+
 /// Open once: a destructive workload runs zero or once, other statements zero or 200 times.
 fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
     let removal = which.starts_with("vector_purge") || which.starts_with("parent_expiry");
-    let folder = folder.join(if removal { which } else { "." });
-    let db = Database::open_with_options(
-        folder,
-        statement_options(which.starts_with("parent_expiry")),
-    )?;
+    let writes = matches!(which, "insert_one" | "event_delivered");
+    let folder = folder.join(if removal || writes { which } else { "." });
+    // Under a fixed clock no job comes due by time in the middle of a count.
+    let fixed_clock = writes || which.starts_with("parent_expiry");
+    let db = Database::open_with_options(folder, statement_options(fixed_clock))?;
     let narrowed = db.scoped_with_constraints(
         Some([contextdb::ContextId(Uuid::from_u128(1))].into()),
         None,
@@ -773,6 +824,23 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
             };
             for _ in 0..count {
                 assert_eq!(db.finish_background_work()?.expired_rows, Some(expected));
+            }
+            return Ok(());
+        }
+        "insert_one" | "event_delivered" => {
+            let delivered = which == "event_delivered";
+            if delivered {
+                connect(&db, 0, || ())?;
+                // The first run of every job, which an open asks for, is in a run of 0 too.
+                db.finish_background_work()?;
+            }
+            // Every row is a commit of its own, so ids from here on are new in each run.
+            let first = db.committed_watermark()?.get() as i64;
+            for id in first..first + count as i64 {
+                db.execute(INSERT_NOTE, &note(id))?;
+                if delivered {
+                    assert_eq!(db.finish_background_work()?.delivered, Some(1));
+                }
             }
             return Ok(());
         }
@@ -798,6 +866,64 @@ fn statements(which: &str, folder: &Path, count: usize) -> Fallible<()> {
             db.execute(sql, &values)
         };
         std::hint::black_box(answer?);
+    }
+    Ok(())
+}
+
+/// Keeps a pace: waits out `time` on a channel that nobody sends to.
+fn pause(time: Duration) {
+    let (_keep, idle) = std::sync::mpsc::channel::<()>();
+    let _ = idle.recv_timeout(time);
+}
+
+/// The two measurements of `count` connected sinks, the first taking 100 ms an event when `slow`:
+/// a backlog of `events` events for each, then `seconds` of INSERTs beside them.
+fn sinks(count: usize, slow: bool, events: i64, seconds: u64, folder: &Path) -> Fallible<()> {
+    let db = Database::open(folder)?;
+    notes(&db, 0..0)?;
+    route(&db, count)?;
+    for id in 0..events {
+        db.execute(INSERT_NOTE, &note(id))?;
+    }
+    let name = format!("sinks_{count}{}", if slow { "_one_slow" } else { "" });
+    backlog_rate(&db, &name, count, slow, events)?;
+    insert_times(&db, &name, events..events + 100 * seconds as i64)?;
+    Ok(db.close()?)
+}
+
+/// Connects the sinks and prints the events a second of the backlog that reach the quick ones.
+fn backlog_rate(db: &Database, name: &str, count: usize, slow: bool, events: i64) -> Result<()> {
+    let (sender, received) = std::sync::mpsc::channel();
+    let quick = (count - usize::from(slow)) * events as usize;
+    let (connected, drain) = timed(|| -> Result<()> {
+        for n in 0..count {
+            let sender = sender.clone();
+            connect(db, n, move || match slow && n == 0 {
+                true => pause(Duration::from_millis(100)),
+                false => drop(sender.send(())),
+            })?;
+        }
+        received.iter().take(quick).for_each(drop);
+        Ok(())
+    });
+    connected?;
+    let rate = quick as f64 / drain.as_secs_f64();
+    line(&format!("{name}_events"), format!("{rate:.0}"), "events/s");
+    Ok(())
+}
+
+/// Prints the time of one INSERT every 10 ms, one for each of `ids`.
+fn insert_times(db: &Database, name: &str, ids: std::ops::Range<i64>) -> Result<()> {
+    let mut inserts = Vec::new();
+    for id in ids {
+        let (done, time) = timed(|| db.execute(INSERT_NOTE, &note(id)));
+        done?;
+        inserts.push(time);
+        pause(Duration::from_millis(10).saturating_sub(time));
+    }
+    for (at, share) in [("p50", 0.5), ("p95", 0.95)] {
+        let value = milliseconds(percentile(&inserts, share));
+        line(&format!("{name}_insert_{at}"), value, "ms");
     }
     Ok(())
 }
@@ -958,7 +1084,6 @@ fn ticks() -> Fallible<(u64, u64)> {
 /// behind its second, and the share of a core the threads other than the writer's were busy.
 fn camera(rate: usize, seconds: u64, period: Option<u64>, folder: &Path) -> Fallible<()> {
     use std::sync::mpsc::channel;
-    use std::time::Duration;
     let turnover = (seconds / 8).max(1);
     let period = 1000 * period.unwrap_or(turnover).max(1) as i64;
     let live = rate * turnover as usize;
@@ -1210,6 +1335,7 @@ fn usage() -> ! {
          measure synthetic|sightings <rows> <folder> | sightings <rows> --contexts <n> <folder>\n       \
          measure statements build <folder> | <which> <folder> <n>\n       \
          measure rebuild <rows> <folder> | commits <count> <folder> | opens <size> <folder> | bound <rows> <store>\n       \
+         measure sinks <count> <slow 0|1> <events> <seconds> <folder>\n       \
          measure camera <rows a second> <seconds> [period seconds] <folder>"
     );
     std::process::exit(2);
@@ -1258,6 +1384,10 @@ fn main() -> Fallible<()> {
         },
         ["rebuild", rows, _] => rebuild_case(rows.parse()?, create(folder)?)?,
         ["commits", count, _] => commits(count.parse()?, create(folder)?)?,
+        ["sinks", count, slow, events, seconds, _] => {
+            let (events, seconds) = (events.parse()?, seconds.parse()?);
+            sinks(count.parse()?, *slow == "1", events, seconds, folder)?;
+        }
         ["spill", _] => spill(create(folder)?)?,
         ["opens", size, _] => opens(contextdb::parse_size(size)? as u64, create(folder)?)?,
         ["camera", rate, seconds, _] => {

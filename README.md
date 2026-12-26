@@ -55,14 +55,25 @@ which no hosted job runs; run those with `--cargo-profile release --profile rele
 manually dispatched run adds 16 mutation shards. The default command alone does not exercise
 these jobs. Read `.config/nextest.toml` and the `release` job for their exact filters.
 
-The pull-request release job also compares instructions per consumer statement between
-the merge base and head, using each revision's own `measure` example. Removing a workload
-fails. A rise above 2% fails unless a commit subject or body contains a line beginning
-`cost: <workload> +<change>% <reason>`, where `<change>` is the measured percentage to
-one decimal place and the space after `%` is required. Use the measured workload name
-and explain the cause; the line records an accepted cost, not a fabricated allowance.
-The complete base/head measurement procedure is the `release` job in
-[the workflow](.github/workflows/check.yml); run it when changing statement cost.
+On each push to `dev`, `main` or `v2` and on each pull request, the `release` job also
+compares instructions per consumer statement, using each revision's own `measure` example. A
+pull request is compared with its merge base. A push is compared with the newest commit
+beneath it whose own push passed the whole check, so a refused rise stays refused in the
+next push. When none passed, it is compared with the commit that stood on the branch before,
+and a new branch with the commit where it left `dev`. When that is the pushed commit itself,
+the job says `nothing to compare with` and fails. A push to another branch is compared once
+it has a pull request. A workload that the base does not have, or a base without the
+`measure` example, cannot be compared: the job names those workloads and passes them. To see
+how far two counts of one commit differ, run `python3 scripts/ci-local.py --only release
+--base HEAD`. Removing a workload fails. A rise above 2% fails unless a commit subject or
+body contains a line beginning `cost: <workload> +<change>% <reason>`, where `<change>` is
+within one percentage point of the measured change, either way, because two counts of one
+commit differ a little: for a measured 4.3%, `+4.5%` is accepted and `+3.0%` is not. Use the
+measured workload name and explain the cause; the line records an accepted cost, not a
+fabricated allowance. The complete base/head measurement procedure is the `release` job in
+[the workflow](.github/workflows/check.yml); run it when changing statement cost. Two
+scripts test the comparison, and the workflow runs both: `scripts/test_statement_cost.py`
+its base and its verdict, `scripts/test_measure_writes.py` the two workloads that write.
 Each job has its own timeout; the workflow does not promise a total duration.
 
 ## One test

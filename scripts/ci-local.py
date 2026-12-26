@@ -670,6 +670,8 @@ class LocalRun:
                    GITHUB_JOB=box.jobid, GITHUB_BASE_REF='dev', GITHUB_HEAD_REF='local', RUNNER_OS='Linux',
                    RUNNER_ARCH='X64', RUNNER_ENVIRONMENT='self-hosted', RUNNER_TEMP=str(box.runner_temp),
                    TMPDIR=str(box.tmp / 'tmp'))
+        if self.a.base and self.git('rev-parse', f'{self.a.base}^{{commit}}') == self.sha:
+            env['COMPARE_WITH_ITSELF'] = '1'
         return env
 
     # -- checkout and artifacts
@@ -1015,6 +1017,9 @@ class LocalRun:
         if self.interrupted:
             line = f'INTERRUPTED jobs={len(rows)} finished={sum(r[2] != "interrupted" for r in rows)}'
             code = 130
+        elif self.only and not rows:
+            line = f'FAIL no job is named {self.only.pattern}'
+            code = 1
         elif self.drift:
             line = f'DRIFT {self.drift}'
             code = 3
@@ -1154,7 +1159,7 @@ def main():
     p.add_argument('--out', help='report directory (default: <work>/<run>/report)')
     p.add_argument('--boxes', type=int, help='job boxes running at once (default: what available memory holds, at most 8)')
     p.add_argument('--only', help='run only job instances whose name or job id matches this regex')
-    p.add_argument('--base', help='pull-request base commit (default: merge-base with origin/dev)')
+    p.add_argument('--base', help='pull-request base commit (default: merge-base with origin/dev); HEAD compares the commit with itself')
     p.add_argument('--disk-budget', type=int, help='bytes a box may add after checkout (default: hosted figure)')
     p.add_argument('--host-memory', type=int, help='memory cap of the parent slice of all boxes, bytes')
     p.add_argument('--launcher', default='build-any', help='admission wrapper for compiling steps, if on PATH')

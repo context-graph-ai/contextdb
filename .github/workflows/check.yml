@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.event.pull_request.number || github.sha }}
+  group: check-${{ github.ref }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 env:
@@ -40,6 +40,9 @@ jobs:
           cargo install --git https://github.com/context-graph-ai/cargo-strata --branch main --locked --root "$RUNNER_TEMP/strata" cargo-strata
           grep -oE 'cargo-strata [^ ]+ \(git\+[^)]+\)' "$RUNNER_TEMP/strata/.crates2.json"
           PATH="$RUNNER_TEMP/strata/bin:$PATH" cargo strata check --config .config/strata.toml
+      - run: sudo apt-get update && sudo apt-get install -y python3-yaml
+      - name: The comparison of statement costs picks its base and refuses a rise
+        run: python3 scripts/test_statement_cost.py
       # Printed for whoever reads the change. No size refuses one.
       - name: Lines of shipped code
         run: find crates/contextdb/src crates/contextdb-cli/src \( -name '*.rs' -o -name '*.pest' \) ! -name tests.rs -exec cat {} + | grep -cvE '^[[:space:]]*(//|$)'
@@ -82,6 +85,10 @@ jobs:
         with:
           tool: cargo-nextest@0.9.138
       - run: cargo nextest run --workspace --locked --no-tests=pass
+      # Uses the measure example and the shell that the step before built.
+      - name: The write workloads commit each row and deliver each event
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 scripts/test_measure_writes.py
       - run: cargo test --workspace --locked --doc
       # A host that turns on serde_json's preserve_order turns it on for the engine too, and JSON
       # objects become IndexMaps: the engine's own tests hold under that map as well.
@@ -117,9 +124,12 @@ jobs:
       - run: cargo +1.90 check --workspace --locked
 
   release:
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # the comparison asks which pushes passed
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -131,8 +141,33 @@ jobs:
       - name: Compare the same consumer statements at base and head
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          base=$(git merge-base "$BASE_SHA" HEAD)
+          # A pull request is compared with where it left its base. A push is compared with the newest
+          # commit beneath it whose own push passed this workflow, so a refused rise is refused
+          # again until it is gone or accepted. When none passed, it is the commit that stood on
+          # the branch before (GitHub gives it by its id also after a rewrite), and for a new
+          # branch where it left dev.
+          head=$(git rev-parse HEAD)
+          base=
+          if test -n "$BASE_SHA"; then
+            base=$(git merge-base "$BASE_SHA" HEAD)
+          else
+            passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow check.yml --branch "$GITHUB_REF_NAME" --event push --status success --limit 100 --json headSha --jq '.[].headSha')
+            for commit in $passed; do
+              if test "$commit" != "$head" && git merge-base --is-ancestor "$commit" HEAD 2>/dev/null; then base=$commit; break; fi
+            done
+            if test -z "$base"; then
+              if git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null || git fetch origin "$BEFORE_SHA"; then
+                base=$(git rev-parse "$BEFORE_SHA")
+              else
+                base=$(git merge-base origin/dev HEAD)
+              fi
+            fi
+          fi
+          # Only scripts/ci-local.py sets COMPARE_WITH_ITSELF, to measure how far equal code differs.
+          if test "$base" = "$head" && test -z "${COMPARE_WITH_ITSELF:-}"; then echo "nothing to compare with: the base is the pushed commit itself, $base"; exit 1; fi
           export CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target"
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
           for tree in base head; do
@@ -161,11 +196,13 @@ jobs:
           done
           comm -23 "$RUNNER_TEMP/base-workloads" "$RUNNER_TEMP/head-workloads" > "$RUNNER_TEMP/dropped-workloads"
           if test -s "$RUNNER_TEMP/dropped-workloads"; then echo "Dropped workloads:"; cat "$RUNNER_TEMP/dropped-workloads"; exit 1; fi
+          comm -13 "$RUNNER_TEMP/base-workloads" "$RUNNER_TEMP/head-workloads" > "$RUNNER_TEMP/new-workloads"
+          if test -s "$RUNNER_TEMP/new-workloads"; then echo "Not compared, because the base does not measure them:"; cat "$RUNNER_TEMP/new-workloads"; fi
           git log --format=%B "$base..HEAD" > "$RUNNER_TEMP/cost-messages.txt"
           failed=0
           while IFS= read -r which; do
             repetitions=200; case "$which" in vector_purge_*|parent_expiry_*) repetitions=1;; esac
-            head_count=$(sed -n 's/^summary: //p' "$RUNNER_TEMP/head-$which-0.cg" "$RUNNER_TEMP/head-$which-$repetitions.cg" | awk -v n="$repetitions" 'NR == 1 {zero=$1} NR == 2 {print ($1-zero)/n}')
+            head_count=$(sed -n 's/^summary: //p' "$RUNNER_TEMP/head-$which-0.cg" "$RUNNER_TEMP/head-$which-$repetitions.cg" | awk -v OFMT=%.15g -v n="$repetitions" 'NR == 1 {zero=$1} NR == 2 {print ($1-zero)/n}')
             printf '%s\n' "$head_count" > "$RUNNER_TEMP/$which.ir"
             case "$which" in keyed_find) ceiling=180000 ;; json_filter) ceiling=2040000 ;; *) ceiling=0 ;; esac
             if test "$ceiling" -gt 0; then awk -v count="$head_count" -v cap="$ceiling" 'BEGIN {exit !(count > 0 && count <= cap)}'; fi
@@ -176,11 +213,13 @@ jobs:
             fi
             counts=()
             for tree in base head; do
-              counts+=("$(sed -n 's/^summary: //p' "$RUNNER_TEMP/$tree-$which-0.cg" "$RUNNER_TEMP/$tree-$which-$repetitions.cg" | awk -v n="$repetitions" 'NR == 1 {zero=$1} NR == 2 {print ($1-zero)/n}')")
+              counts+=("$(sed -n 's/^summary: //p' "$RUNNER_TEMP/$tree-$which-0.cg" "$RUNNER_TEMP/$tree-$which-$repetitions.cg" | awk -v OFMT=%.15g -v n="$repetitions" 'NR == 1 {zero=$1} NR == 2 {print ($1-zero)/n}')")
             done
             change=$(awk -v base="${counts[0]}" -v head="${counts[1]}" 'BEGIN {if (base <= 0 || head <= 0) exit 1; printf "%.1f", 100*(head/base-1)}')
             echo "$which: ${counts[1]} instructions per statement against ${counts[0]} at base ($change%, limit 2%)"
-            if awk -v base="${counts[0]}" -v head="${counts[1]}" 'BEGIN {exit !(head > base*1.02)}' && ! grep -qE "^cost: $which \\+$change% " "$RUNNER_TEMP/cost-messages.txt"; then failed=1; fi
+            # Two counts of one commit differ, so a cost line holds within one percentage point of the
+            # measured change. The last digits of a decimal difference are not exact: hence 1.001.
+            if awk -v base="${counts[0]}" -v head="${counts[1]}" 'BEGIN {exit !(head > base*1.02)}' && ! awk -v which="$which" -v change="$change" '/^cost: / && $2 == which && $3 ~ /^\+[0-9]+(\.[0-9]+)?%$/ && NF > 3 {off = $3 - change; if (off < 1.001 && off > -1.001) found=1} END {exit !found}' "$RUNNER_TEMP/cost-messages.txt"; then failed=1; fi
           done < "$RUNNER_TEMP/head-workloads"
           for pair in vector_purge parent_expiry; do
             awk 'NR == 1 {small=$1} NR == 2 {exit !(small > 0 && $1 > 0 && $1 <= 2.5*small)}' "$RUNNER_TEMP/${pair}_small.ir" "$RUNNER_TEMP/${pair}_large.ir"
@@ -188,6 +227,7 @@ jobs:
           test "$failed" -eq 0
 
       - name: Recorded scale work, the million-row memory ceiling and consumer performance bars in release
+        if: github.event_name == 'pull_request'
         run: |
           CARGO_TARGET_DIR="$RUNNER_TEMP/statement-target" RUSTFLAGS="--remap-path-prefix=$PWD=/contextdb" cargo nextest run --locked --cargo-profile release --profile release --lib --test find_at_scale --test memory_ceiling --test performance_bars --test crash --test counted_work --test vectors_maintenance --test bound_find --test vectors_index --test event_retention -E 'test(=a_hundred_thousand_sightings_are_found_with_the_recorded_work_recall_and_length) | test(=a_million_rows_load_and_scan_under_64_mib) | binary(=performance_bars) | test(=a_killed_open_reads_the_log_and_last_commit_pages) | test(streaming::) | test(=removal_membership_agrees_with_the_in_memory_evaluator_for_every_kind) | test(=purge::a_purge_leaves_no_copy_in_either_commit_slot) | test(=a_kill_in_any_step_of_a_build_leaves_every_vector_found) | test(=a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together) | test(=the_same_rows_in_more_commits_end_at_the_same_size) | test(=store::tests::every_damaged_record_is_told_as_damage_by_each_path_that_meets_it) | test(=schema::tests::every_damaged_schema_record_is_told_as_damage_or_read_as_tables_that_print) | test(=a_bound_finds_what_is_stored_and_nothing_for_a_face_never_stored) | test(=a_bound_over_sightings_answers_rows_inside_it_however_asked_or_written) | test(=auto_over_ten_thousand_vectors_in_one_partition_does_fewer_evaluations_than_exact) | test(at_the_cap::)'
 

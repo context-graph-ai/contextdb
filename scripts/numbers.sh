@@ -101,6 +101,15 @@ rm -rf -- "$scratch/opens"
 example measure -- camera 500 "${CAMERA_SECONDS:-86400}" "$scratch/camera" || echo "camera_measurements unavailable -"
 rm -rf -- "$scratch/camera"
 
+# Events delivered to connected sinks, and an INSERT every 10 ms for 5 s beside them: one sink,
+# 100, 1,000, and 100 of which one takes 100 ms an event.
+for sinks in "1 0 3000" "100 0 50" "1000 0 5" "100 1 50"; do
+  read -r count slow events <<< "$sinks"
+  example measure -- sinks "$count" "$slow" "$events" 5 "$scratch/sinks" ||
+    echo "sinks_${count}_measurements unavailable -"
+  rm -rf -- "$scratch/sinks"
+done
+
 # Text files, one row a line: what was put in beside what the store takes.
 if [ -n "${SESSIONS:-}" ]; then
   IFS=: read -r corpus list count <<< "$SESSIONS"
