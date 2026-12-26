@@ -175,7 +175,6 @@ impl<'a> StagedUnderLock<'a> {
         to_store: ToStore,
     ) -> std::result::Result<(T, SavedUnderLock<'a>), Refusal> {
         let (open, staged) = (self.guard.open, &mut self.staged);
-        // Declared here, so that work refused by a trigger is rolled back before it goes.
         let mut overtaken = None;
         let saved = staging_result.map(|value| {
             let written = settle_rows(open, staged, &mut overtaken).and_then(|()| {
@@ -207,6 +206,8 @@ impl<'a> StagedUnderLock<'a> {
         let missing_pages =
             roll_back(staged).filter(|_| matches!(error, Error::DiskLimitExceeded { .. }));
         let deleted = missing_pages.map(|pages| open.delete_old_events_for_room(&guard, pages));
+        // After the rollback, and before the commit lock: the next writer must find its memory free.
+        drop(overtaken);
         Err(Refusal::new(error, deleted))
     }
 }
