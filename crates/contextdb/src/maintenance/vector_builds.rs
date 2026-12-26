@@ -99,7 +99,7 @@ impl EngineJob for IndexBuild {
         let view = view.until(&open.signal);
         let vectors = ordered(&open.live).live(work.vector);
         let base = view.commit();
-        let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
+        let prepare = || vector::prepare_step(work, &view, &catalog, &open.quota, vectors);
         let scoped = || {
             let _stack = open.quota.lease(STACK, "background work")?;
             system::prepare_index(STACK as usize, || {
@@ -139,7 +139,13 @@ impl EngineJob for IndexBuild {
             ) => {
                 let mut staged = open.turn_for_job()?.begin()?;
                 let s = staged.work();
-                vector::stage_refusal(work, requested_bytes, s.changes, s.catalog, step.memory)?;
+                vector::stage_memory_refusal(
+                    work,
+                    requested_bytes,
+                    s.changes,
+                    s.catalog,
+                    step.memory,
+                )?;
                 staged.commit(Bookkeeping)?;
                 Err(e)
             }

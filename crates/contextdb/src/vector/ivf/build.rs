@@ -285,7 +285,7 @@ pub(crate) fn unindexed_work(
 /// is due, or the next step of the one under way. `None` when the partition has no work left.
 /// It reads and works out only, and holds what it made through a lease named
 /// `maintenance`; a refusal for memory is the step's answer, with nothing changed.
-pub(crate) fn prepare(
+pub(crate) fn prepare_step(
     work: &Work,
     read: &dyn Read,
     catalog: &Catalog,
@@ -588,7 +588,7 @@ fn discard_damaged_build(
 /// Records, in a commit of its own, that the next step of a partition's build was refused
 /// for memory and how many bytes it needed, so that every reader's inspection can say so.
 /// Stages nothing when the build's record says so already.
-pub(crate) fn stage_refusal(
+pub(crate) fn stage_memory_refusal(
     work: &Work,
     needed: u64,
     changes: &mut ChangeSet,

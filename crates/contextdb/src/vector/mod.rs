@@ -43,7 +43,8 @@ mod write;
 pub(crate) use calculation::quantized_vector::{Reduced, distance};
 pub(crate) use inspect::{Inspected, Owners, State, owners, partitions, stamp, verify_record};
 pub(crate) use ivf::build::{
-    Step, Work, pending_count, prepare, progress, stage_refusal, stage_step, unindexed_work,
+    Step, Work, pending_count, prepare_step, progress, stage_memory_refusal, stage_step,
+    unindexed_work,
 };
 pub(crate) use partition_limit::PartitionLimit;
 pub(crate) use purge::{erase, for_each_departed_key};
