@@ -222,6 +222,8 @@ impl Database {
             Ok((open, unnamed))
         };
         let (open, unnamed) = ready().map_err(failed)?;
+        // The texts go with the lease that paid for them.
+        drop(given);
 
         // The background worker and the handle.
         let folder = crate::store::canonical(path).map_err(failed)?;
