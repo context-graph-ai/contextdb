@@ -16,10 +16,21 @@ use std::cmp::Ordering;
 
 use super::calculation::block::BLOCK_BYTES;
 use super::calculation::quantized_vector::summed;
-use super::partition::{Grouped, kept};
+use super::partition::{Grouped, Partition, kept};
 use crate::memory::Lease;
 use crate::store::{ChangeSet, Read, VectorId, VectorRecord};
-use crate::types::{Damage, Result};
+use crate::types::{Damage, Error, Result};
+
+/// How the IVF of a partition, or its build under way, stands. Whatever has to know asks [`Ivf::of`] and
+/// `Build::of`: SHOW, PURGE, DELETE, a search, and the maintenance that mends it.
+pub(in crate::vector) enum Condition<T> {
+    /// The partition names none, and there is no record of one.
+    None,
+    Sound(T),
+    /// The partition names one whose record is missing, cannot be read or is of another, or one
+    /// that damage was met in.
+    Damaged,
+}
 
 /// A slot of an IVF: the block it is in and its place in that block, both from zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -157,6 +168,23 @@ impl Ivf {
         .transpose()?;
         let damage = Damage::Ivf;
         found.flatten().ok_or_else(|| read.damaged(damage))
+    }
+
+    /// The IVF in force of a partition of `vector`.
+    pub(in crate::vector) fn of(
+        read: &dyn Read,
+        vector: VectorId,
+        partition: &Partition,
+        held: &mut Lease,
+    ) -> Result<Condition<Ivf>> {
+        let Some(grouped) = partition.ivf else {
+            return Ok(Condition::None);
+        };
+        match Ivf::read(read, vector, grouped, held) {
+            Err(Error::StoreCorrupted { .. }) => Ok(Condition::Damaged),
+            Ok(_) if read.committed().marked(vector, grouped.number) => Ok(Condition::Damaged),
+            ivf => ivf.map(Condition::Sound),
+        }
     }
 }
 

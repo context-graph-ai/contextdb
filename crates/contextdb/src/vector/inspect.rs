@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::ivf::build::{self, Build, Phase};
-use super::ivf::{Ivf, record_bytes};
+use super::ivf::{Condition, Ivf, record_bytes};
 use super::partition::{self, Partition};
 use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
-use crate::types::{Damage, Error, Result, Value};
+use crate::types::{Damage, Result, Value};
 use crate::user_texts::AvailabilityReason;
 
 /// What a partition is doing about its IVF, in the order a column's state is taken: the
@@ -134,19 +134,21 @@ fn inspected(
     let mut index_bytes = 0;
     let (mut groups, mut probes, mut damage) = (0, 0, false);
     if let Some(ivf) = p.ivf {
-        (groups, damage) = (ivf.groups, read.committed().marked(column.id, ivf.number));
+        groups = ivf.groups;
         index_bytes = record_bytes(groups, n as usize);
         if groups > 1 {
             index_bytes += slots * (n.div_ceil(8) + 2) + 4 * blocks;
         }
-        match Ivf::read(read, column.id, ivf, held) {
-            Ok(ivf) => probes = ivf.probes,
-            Err(Error::StoreCorrupted { .. }) => damage = true,
-            Err(other) => return Err(other),
-        }
     }
-    let (build, damaged_build) =
-        Build::read_unless_damaged(read, column.id, p.number, n as usize, held)?;
+    match Ivf::of(read, column.id, p, held)? {
+        Condition::None => (),
+        Condition::Sound(ivf) => probes = ivf.probes,
+        Condition::Damaged => damage = true,
+    }
+    let (build, damaged_build) = match Build::of(read, column.id, p, n as usize, held)? {
+        Condition::Sound(build) => (Some(build), false),
+        build => (None, matches!(build, Condition::Damaged)),
+    };
     let refused = if full.is_empty() {
         None
     } else {
@@ -183,10 +185,7 @@ fn inspected(
         index_bytes,
         groups,
         probes,
-        availability_reason: match damage {
-            true => Some(AvailabilityReason::Damaged),
-            false => build::availability_reason(read, p, pending, column),
-        },
+        availability_reason: build::availability_reason(p, damage, pending, column),
         state,
         total,
         done,
@@ -225,7 +224,10 @@ pub(crate) fn partition_state_hash(
         return Ok(None);
     };
     let n = table.dimension(column).get();
-    let (build, _) = Build::read_unless_damaged(read, vector, p.number, n, held)?;
+    let build = match Build::of(read, vector, &p, n, held)? {
+        Condition::Sound(build) => Some(build),
+        _ => None,
+    };
     Ok(Some(state_hash(&p, build.as_ref())))
 }
 

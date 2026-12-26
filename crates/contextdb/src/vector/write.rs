@@ -23,7 +23,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use super::calculation::quantized_vector::{quantized_len, write_quantized};
 use super::ivf::build::{self, Build};
-use super::ivf::grouped_blocks;
+use super::ivf::{Condition, grouped_blocks};
 use super::partition::{self, Partition};
 use super::partition_limit::{position, tuples};
 use super::ungrouped_blocks;
@@ -597,16 +597,17 @@ pub(super) fn abandon_build(
     held: &mut Lease,
 ) -> Result<()> {
     let number = partition.number;
-    let (build, damaged) = Build::read_unless_damaged(&*changes, vector, number, dimension, held)?;
-    if damaged {
-        build::discard_damaged_build(changes, vector, partition)?;
-        changes.delete_vector(VectorRecord::Build(vector, number))?;
-    }
-    let records = build
-        .iter()
-        .flat_map(|build| build.written(vector, number, dimension));
-    for record in records {
-        changes.delete_vector(record)?;
+    match Build::of(&*changes, vector, partition, dimension, held)? {
+        Condition::None => (),
+        Condition::Sound(build) => {
+            for record in build.written(vector, number, dimension) {
+                changes.delete_vector(record)?;
+            }
+        }
+        Condition::Damaged => {
+            build::discard_damaged_build(changes, vector, partition)?;
+            changes.delete_vector(VectorRecord::Build(vector, number))?;
+        }
     }
     partition.building = None;
     Ok(())

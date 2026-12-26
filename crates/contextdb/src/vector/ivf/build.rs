@@ -37,7 +37,7 @@ use crate::types::{Damage, Result, VectorSearchMode};
 use crate::user_texts::AvailabilityReason;
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
 use crate::vector::calculation::centroids::{ROUNDS, groups_for};
-use crate::vector::ivf::{self, Ivf, LEVELS, Place, centroids_per_record};
+use crate::vector::ivf::{self, Condition, Ivf, LEVELS, Place, centroids_per_record};
 use crate::vector::partition::{self, Grouped, Partition, kept};
 use crate::vector::ungrouped_blocks;
 
@@ -235,19 +235,20 @@ fn sized(column: &VectorColumn, vectors: u64) -> bool {
 /// vectors outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes an
 /// IVF due. A partition with no IVF, or with one of one group, is searched whole, and so while the
 /// vectors outside its IVF are fewer than twice the column's INDEXING_THRESHOLD in force. Under
-/// `COMPACTION NONE` an IVF may be searched unless it is marked damaged.
+/// `COMPACTION NONE` an IVF may be searched however many are outside it, and one [`Ivf::of`] finds
+/// `damaged` never may.
 pub(in crate::vector) fn availability_reason(
-    read: &dyn Read,
     p: &Partition,
+    damaged: bool,
     pending: u64,
     column: &VectorColumn,
 ) -> Option<AvailabilityReason> {
+    if damaged {
+        return Some(AvailabilityReason::Damaged);
+    }
     let out = p.ungrouped_slots + pending;
     let kept_for_good = column.effective_compaction().is_none();
     let (unavailable, reason) = match p.ivf.filter(|ivf| ivf.groups > 1 || kept_for_good) {
-        Some(ivf) if read.committed().marked(column.id, ivf.number) => {
-            (true, AvailabilityReason::Damaged)
-        }
         None => {
             let most = column.effective_indexing_threshold().saturating_mul(2);
             (out >= most, AvailabilityReason::NotBuilt)
@@ -281,16 +282,10 @@ fn ivf_is_damaged(
     partition: &Partition,
     held: &mut Lease,
 ) -> Result<bool> {
-    let Some(grouped) = partition.ivf else {
-        return Ok(false);
-    };
     let before = held.bytes();
-    let found = ivf::Ivf::read(read, vector, grouped, held);
+    let found = Ivf::of(read, vector, partition, held)?;
     held.shrink(held.bytes() - before);
-    match found {
-        Err(crate::types::Error::StoreCorrupted { .. }) => Ok(true),
-        found => found.map(|_| read.committed().marked(vector, grouped.number)),
-    }
+    Ok(matches!(found, Condition::Damaged))
 }
 
 /// Partitions of a column with a build, a due or damaged index, or waiting vectors.
@@ -369,16 +364,16 @@ pub(crate) fn prepare_step(
         held: quota.lease(0, "maintenance")?,
     };
     let dimension = dimension.get();
-    let found = Build::read(read, vector, partition.number, dimension, &mut step.held);
-    // A build record that does not decode is damage the index job repairs, as a damaged IVF is.
-    let Some(build) = (match found {
-        Err(crate::types::Error::StoreCorrupted { .. }) => return Ok(Some(step)),
-        found => found?,
-    }) else {
-        let pending = u64::from(partition.pending);
-        let due = due(&partition, pending, column, vectors)
-            || ivf_is_damaged(read, vector, &partition, &mut step.held)?;
-        return Ok(due.then_some(step));
+    let build = match Build::of(read, vector, &partition, dimension, &mut step.held)? {
+        Condition::Sound(build) => build,
+        // The step that begins a build throws the damaged one away.
+        Condition::Damaged => return Ok(Some(step)),
+        Condition::None => {
+            let pending = u64::from(partition.pending);
+            let due = due(&partition, pending, column, vectors)
+                || ivf_is_damaged(read, vector, &partition, &mut step.held)?;
+            return Ok(due.then_some(step));
+        }
     };
     step.at.1 = Some((build.number, build.steps));
     let ground = Ground {
@@ -427,13 +422,14 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     let entry = VectorRecord::Partition(vector, tuple);
     let own = VectorRecord::Build(vector, partition.number);
     let mut held = step.held;
-    let build = match Build::read(&*changes, vector, partition.number, dimension, &mut held) {
-        Err(crate::types::Error::StoreCorrupted { .. }) if step.at.1.is_none() => {
+    let build = match Build::of(&*changes, vector, &partition, dimension, &mut held)? {
+        Condition::Damaged if step.at.1.is_none() => {
             let removing = discard_damaged_build(changes, vector, &mut partition)?;
             changes.put_vector(entry, partition.encode())?;
             removing
         }
-        build => build?,
+        Condition::Sound(build) => Some(build),
+        _ => None,
     };
     // The step begins a build.
     let Some((number, steps)) = step.at.1 else {
@@ -510,8 +506,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         return Ok(0);
     };
     // The step goes on with the build it was worked out for.
-    let build = build.filter(|build| (build.number, build.steps) == (number, steps));
-    let Some(build) = build.filter(|_| partition.building.map(|(n, _)| n) == Some(number)) else {
+    let Some(build) = build.filter(|build| (build.number, build.steps) == (number, steps)) else {
         return Ok(0);
     };
     let was = partition;
@@ -577,7 +572,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     Ok(step.done)
 }
 
-/// Stages the removal of a build whose record does not decode: the record and every record
+/// Stages the removal of a build [`Build::of`] finds damaged: the record and every record
 /// numbered for the build, found by scanning; the partition then builds none, and the notes
 /// of slots in the build's blocks are let go of as the next build writes their rows. A build
 /// whose IVF is in force has departed records to remove yet: it is answered with their removal
@@ -673,20 +668,20 @@ pub(crate) fn progress(
         return Ok((0, 0, 0));
     };
     let dimension = table.dimension(column).get();
-    let (build, damaged) =
-        Build::read_unless_damaged(read, work.vector, partition.number, dimension, held)?;
-    match build {
-        Some(_) if partition.needing > 0 => Ok((0, 1, 1)),
-        Some(build) => Ok((build.left_to_group(), 1, 0)),
-        None if damaged
-            || due(&partition, u64::from(partition.pending), column, vectors)
-            || ivf_is_damaged(read, work.vector, &partition, held)? =>
+    match Build::of(read, work.vector, &partition, dimension, held)? {
+        Condition::Sound(_) if partition.needing > 0 => Ok((0, 1, 1)),
+        Condition::Sound(build) => Ok((build.left_to_group(), 1, 0)),
+        Condition::None
+            if !due(&partition, u64::from(partition.pending), column, vectors)
+                && !ivf_is_damaged(read, work.vector, &partition, held)? =>
         {
+            Ok((0, 0, 0))
+        }
+        _ => {
             let slots = partition.ungrouped_slots + partition.ivf.map_or(0, |g| g.slots);
             let refused = partition.needing > 0;
             Ok((if refused { 0 } else { slots }, 1, u64::from(refused)))
         }
-        None => Ok((0, 0, 0)),
     }
 }
 
@@ -1158,18 +1153,24 @@ impl Build {
             .transpose()
     }
 
-    /// As `read`, but a damaged record is answered as no build and `true`.
-    pub fn read_unless_damaged(
+    /// The build under way of a partition of `id`.
+    pub(in crate::vector) fn of(
         read: &dyn Read,
         id: VectorId,
-        at: u32,
+        partition: &Partition,
         n: usize,
         held: &mut Lease,
-    ) -> Result<(Option<Build>, bool)> {
-        match Build::read(read, id, at, n, held) {
-            Err(crate::types::Error::StoreCorrupted { .. }) => Ok((None, true)),
-            build => Ok((build?, false)),
-        }
+    ) -> Result<Condition<Build>> {
+        let build = match Build::read(read, id, partition.number, n, held) {
+            Err(crate::types::Error::StoreCorrupted { .. }) => return Ok(Condition::Damaged),
+            build => build?,
+        };
+        let named = partition.building.map(|(number, _)| number);
+        Ok(match build {
+            build if build.as_ref().map(|build| build.number) != named => Condition::Damaged,
+            Some(build) => Condition::Sound(build),
+            None => Condition::None,
+        })
     }
 
     /// Every record the build has written so far, for the commit that removes them: its own

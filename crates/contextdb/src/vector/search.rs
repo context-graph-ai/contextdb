@@ -27,12 +27,12 @@ use super::calculation::centroids;
 use super::calculation::quantized_vector::{Screen, quantized_len, summed, valid_quantized};
 use super::ivf::build::availability_reason;
 use super::ivf::grouped_blocks;
-use super::ivf::{self, Ivf, LEVELS, Place, level};
+use super::ivf::{self, Condition, Ivf, LEVELS, Place, level};
 use super::partition::{self, Grouped, Partition};
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
-use crate::types::{Damage, Error, Result, VectorSearchMode};
+use crate::types::{Damage, Result, VectorSearchMode};
 use crate::user_texts::AvailabilityReason;
 
 /// What a search is asked for.
@@ -143,20 +143,19 @@ pub(crate) fn plan(
         mode => mode,
     };
     let mut targets = Vec::with_capacity(partitions.len());
-    // The places of an IVF's record, eight bytes a group and one more, are taken first.
-    let mut record_of = |grouped: Grouped| Ivf::read(read, nearest.vector, grouped, lease);
     for (tuple, partition) in partitions {
         let pending = u64::from(partition.pending);
-        let availability_reason = availability_reason(read, &partition, pending, nearest.column);
-        let grouped = partition.ivf.filter(|grouped| grouped.groups > 1);
-        // AUTO searches a partition whose IVF record is damaged exactly.
-        let ivf = match (mode, grouped) {
-            (VectorSearchMode::Indexed, Some(grouped)) => Some(record_of(grouped)?),
-            (VectorSearchMode::Auto, Some(grouped)) if availability_reason.is_none() => {
-                match record_of(grouped) {
-                    Err(Error::StoreCorrupted { .. }) => None,
-                    found => Some(found?),
-                }
+        let found = match mode {
+            VectorSearchMode::Exact => Condition::None,
+            _ => Ivf::of(read, nearest.vector, &partition, lease)?,
+        };
+        let damaged = matches!(found, Condition::Damaged);
+        let availability_reason = availability_reason(&partition, damaged, pending, nearest.column);
+        // AUTO searches a partition that is not available exactly.
+        let searched = mode == VectorSearchMode::Indexed || availability_reason.is_none();
+        let ivf = match found {
+            Condition::Sound(ivf) if searched && partition.ivf.is_some_and(|g| g.groups > 1) => {
+                Some(ivf)
             }
             _ => None,
         };
