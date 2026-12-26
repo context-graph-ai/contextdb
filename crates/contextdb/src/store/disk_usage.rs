@@ -192,16 +192,6 @@ impl SharedDiskUsage {
     }
 }
 
-/// The disk limit of the store in `folder`, and what is free on the disk `data` is on, read once
-/// for the refusal of a growth that this disk had no room for.
-pub(super) fn limit_and_free_bytes(folder: &std::path::Path) -> io::Result<(Option<u64>, u64)> {
-    let dir = File::open(folder)?;
-    // A link may lead from `data` to another disk.
-    let data = system::open_in(&dir, "data".as_ref(), Opening::Read, false)?;
-    let (_, limit) = SharedDiskUsage::open_for_spill(&dir)?.numbers();
-    Ok((limit.bytes(), system::free_bytes(&data)?))
-}
-
 impl Store {
     /// Puts a disk limit in force: on the folder's page, for every program that grows the
     /// folder, and in the storage library.

@@ -1,6 +1,7 @@
 //! The file `data`: everything the store has committed. It is read and written through the program's
 //! own storage when it gives one.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -10,7 +11,13 @@ use std::sync::{Arc, OnceLock};
 use super::disk_usage::SharedDiskUsage;
 use super::{DataFileState, StorageBackend, WrapStorage};
 use crate::system;
-use crate::types::Error;
+use crate::types::{Ceiling, Error};
+
+thread_local! {
+    /// The disk limit, and what the disk had left, when it last had no room for a growth on this
+    /// thread: the storage library hands the engine only two numbers of the refusal.
+    pub(super) static DISK_LEFT: Cell<(Option<u64>, u64)> = const { Cell::new((None, 0)) };
+}
 
 /// The data file as the storage library reads and writes it: through the host's wrapper when
 /// it gave one, plainly otherwise.
@@ -19,6 +26,8 @@ pub(super) struct DataFile(
     pub(super) Arc<dyn StorageBackend>,
     pub(super) super::DataFileState,
     pub(super) Arc<OnceLock<SharedDiskUsage>>,
+    /// The file itself, for what is free on the disk it is on.
+    pub(super) Arc<File>,
 );
 impl std::fmt::Debug for DataFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +45,7 @@ impl DataFile {
         if !file.metadata()?.is_file() {
             return Err(io::Error::other(Error::DataIsNotAFile));
         }
+        let same = file.try_clone()?;
         let backend: Box<dyn StorageBackend> = match storage {
             Some(wrap) => wrap(file)?,
             None => Box::new(Plain(file, true)),
@@ -44,6 +54,7 @@ impl DataFile {
             Arc::from(backend),
             state.clone(),
             Default::default(),
+            Arc::new(same),
         ))
     }
 
@@ -131,7 +142,9 @@ impl redb::StorageBackend for DataFile {
             sound(&self.1)?;
         }
         if old < len && done.as_ref().is_err_and(full) {
-            let used = usage.map_or(old, |r| r.numbers().0);
+            let (used, limit) = usage.map_or((old, Ceiling::Unlimited), SharedDiskUsage::numbers);
+            let free = system::free_bytes(&self.3).unwrap_or(0);
+            DISK_LEFT.set((limit.bytes(), free));
             let full = redb::FileSizeLimit(used, super::failure::DISK_FULL);
             return Err(redb::BackendError::Io(io::Error::other(full)));
         }

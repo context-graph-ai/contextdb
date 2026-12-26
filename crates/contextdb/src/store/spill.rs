@@ -222,10 +222,11 @@ impl Store {
             if !gives_way {
                 std::io::Write::write_all(&mut &*lock, b"!")?;
             }
-            let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
+            let data = at(&made, "data", Opening::Private)?;
+            let plain = Arc::new(Plain(data.try_clone()?, false));
             lease.grow(CACHE)?;
             let state = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
-            let file = DataFile(plain, state, Arc::new(usage.into()));
+            let file = DataFile(plain, state, Arc::new(usage.into()), Arc::new(data));
             let opened = (|| -> Stored<_> {
                 let mut data = redb::Builder::new();
                 let data = data.set_cache_size(super::bytes_left_for_pages(CACHE));
