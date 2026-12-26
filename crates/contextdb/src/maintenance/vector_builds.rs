@@ -76,28 +76,14 @@ impl EngineJob for WaitingVectors {
         Ok(step.go_on(Saved::Yes, n))
     }
 }
-fn save_step(mut step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
+fn save_step(step: vector::Step, store: &OpenStore) -> Result<(Saved, u64)> {
+    let mut staged = store.turn_for_job()?.begin()?;
     ordered(&store.work).vectors_compared += step.compared;
-    let mut waited = 0;
-    // What waited goes into blocks, one in each commit, and the build begins in that of the last.
-    let mut staged = loop {
-        let mut staged = store.turn_for_job()?.begin()?;
-        if staged.catalog.vector(step.work.vector).is_none() {
-            return Ok((Saved::Overtaken, 0));
-        }
-        let vectors = ordered(&store.live).live(step.work.vector);
-        let (n, more) = vector::write_waited(&mut step, staged.work().changes, vectors)?;
-        waited += n;
-        if !more {
-            break staged;
-        }
-        staged.commit(Bookkeeping)?;
-        if store.signal.stopped() {
-            return Ok((Saved::Yes, waited));
-        }
-    };
+    if staged.catalog.vector(step.work.vector).is_none() {
+        return Ok((Saved::Overtaken, 0));
+    }
     let vectors = ordered(&store.live).live(step.work.vector);
-    let done = waited + vector::stage_step(step, staged.work().changes, vectors)?;
+    let done = vector::stage_step(step, staged.work().changes, vectors)?;
     if staged.changes.is_empty() {
         return Ok((Saved::Overtaken, 0));
     }
