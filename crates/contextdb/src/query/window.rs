@@ -137,6 +137,7 @@ impl Source for Numbers<'_, '_> {
             order: &window.keys,
             ctx,
             most: usize::MAX,
+            made: Vec::new(),
         };
         let input: &dyn Source = if *in_order { &**input } else { &sorted };
         let partition = &window.keys[..window.partition];

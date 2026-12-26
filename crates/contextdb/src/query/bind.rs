@@ -110,8 +110,14 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
                 None | Some(ColumnType::Text | Uuid) => {}
                 Some(from) => return Err(Error::CannotCast { from, to: *to }),
             }
-            // A constant is read here, so that a text that is no UUID needs no row to be refused.
-            if let Some(value) = constant(expr, params).filter(|_| !unknown_text(expr)) {
+            // What hangs on no row is read here, so that a text that is no UUID needs none.
+            let args = match &**expr {
+                Expr::FunctionCall { args, .. } => args,
+                expr => std::slice::from_ref(expr),
+            };
+            let known = |arg| constant(arg, params).filter(|_| !unknown_text(arg));
+            let first = args.iter().map(known).find(|v| *v != Some(&Value::Null));
+            if let Some(value) = first.flatten() {
                 cast(value, *to)?;
             }
             Some(*to)
@@ -143,6 +149,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             let scalar = scalar(name).ok_or_else(|| refused(name))?;
             let args = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
             match scalar {
+                Scalar::Now | Scalar::Uuidv7 if !args.is_empty() => return Err(refused(name)),
                 Scalar::Now => Some(ColumnType::Timestamp),
                 Scalar::Uuidv7 => Some(ColumnType::Uuid),
                 _ if args.contains(&Deferred) => return Ok(Deferred),

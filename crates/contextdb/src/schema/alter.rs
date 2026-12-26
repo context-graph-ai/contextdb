@@ -73,18 +73,15 @@ pub(super) fn declare(
     };
     let _working = quota.lease(64 * u64::from(old.stored), "altering a declaration")?;
     let table = match plan {
-        Plan::AlterTable(alter) => {
-            let action = &alter.action;
-            Some(altered(
-                old,
-                action,
-                catalog,
-                changes,
-                now,
-                &mut declared,
-                quota,
-            )?)
-        }
+        Plan::AlterTable(alter) => Some(altered(
+            old,
+            alter,
+            catalog,
+            changes,
+            now,
+            &mut declared,
+            quota,
+        )?),
         Plan::DropIndex(drop) => {
             let Some(index) = old.meta.indexes.iter().find(|i| made(i, &drop.name)) else {
                 return match drop.if_exists {
@@ -174,7 +171,7 @@ pub(super) fn declare(
 /// reference follows a renamed column.
 fn altered(
     old: &Table,
-    action: &AlterAction,
+    alter: &sql::ast::AlterTable,
     catalog: &Catalog,
     changes: &mut ChangeSet,
     now: i64,
@@ -215,7 +212,7 @@ fn altered(
             error
         })
     };
-    match action {
+    match &alter.action {
         AlterAction::AddColumn(column) => {
             let named = || (excerpt(name), excerpt(&column.name));
             if column.primary_key {
@@ -255,6 +252,7 @@ fn altered(
                         }
                         changes.stage_drop(Dropped::Added {
                             table: old.id,
+                            ids: alter.ids.clone(),
                             at: now,
                             text: added.column_type == ColumnType::Text,
                             missing: old.missing.clone(),

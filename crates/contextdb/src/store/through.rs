@@ -113,12 +113,13 @@ impl ChangeSet {
             self.counts.clear();
             self.kept.clear();
             self.schema.clear();
-            self.dropped = Vec::new();
+            self.dropped_before.append(&mut self.dropped);
             self.copied = Vec::new();
             self.calls.clear();
             let held_drain = if self.drain { DRAIN_BYTES as u64 } else { 0 };
+            let kept = held_drain + self.dropped_before.iter().map(Dropped::bytes).sum::<u64>();
             self.reserved
-                .shrink(self.reserved.bytes().saturating_sub(held_drain));
+                .shrink(self.reserved.bytes().saturating_sub(kept));
         }
         let first = &self.first().tables;
         let moment = CommittedTables::open(

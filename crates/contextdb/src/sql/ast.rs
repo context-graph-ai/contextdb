@@ -192,8 +192,8 @@ impl SelectColumn {
             }
             (None, Expr::RowNumber { .. }) => "row_number".to_owned(),
             (None, Expr::Subquery(query)) => match query.columns.as_slice() {
-                [item] if item.name() != "*" => item.name(),
-                _ => "?column?".to_owned(),
+                [item] if !["*", "?column?"].contains(&item.name().as_str()) => item.name(),
+                _ => unnamed,
             },
             _ => unnamed,
         }
@@ -484,6 +484,9 @@ pub struct CreateIndex {
 pub struct AlterTable {
     pub table: String,
     pub action: AlterAction,
+    /// What the ids of an added column are made from: this statement's own, also when a commit
+    /// runs it again.
+    pub ids: crate::system::RowIds,
 }
 
 /// The one thing an ALTER TABLE changes, as it was written.
