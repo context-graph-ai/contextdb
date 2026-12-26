@@ -192,8 +192,8 @@ impl SelectColumn {
             }
             (None, Expr::RowNumber { .. }) => "row_number".to_owned(),
             (None, Expr::Subquery(query)) => match query.columns.as_slice() {
-                [item] if item.name() != "*" => item.name(),
-                _ => "?column?".to_owned(),
+                [item] if !["*", "?column?"].contains(&item.name().as_str()) => item.name(),
+                _ => unnamed,
             },
             _ => unnamed,
         }
