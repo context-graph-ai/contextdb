@@ -440,16 +440,8 @@ fn a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects() {
         drop(narrowed);
         let db = reopen(db, &folder);
         let all = snapshot(&db, &folder.join("export"));
-        let names = |id| {
-            let left = all
-                .keys()
-                .any(|k| [9, 37].contains(&k[0]) && k.ends_with(&key_of(id)));
-            let blocks = all.iter().filter(|(k, _)| k[0] == 0);
-            left || blocks
-                .flat_map(|(_, v)| slots(v))
-                .any(|(k, _)| k == key_of(id))
-        };
-        assert_eq!([1, 2, 3].map(names), kept, "{name}: vectors left behind");
+        let left = [1, 2, 3].map(|id| vectors_under(&all, id) > 0);
+        assert_eq!(left, kept, "{name}: vectors left behind");
         let sent = delivered(&db, |row| format!("{:?}", row["tag"]));
         let gone: Vec<_> = sent.iter().filter(|(id, _)| *id <= 3).cloned().collect();
         let wanted: Vec<_> = gone_sent
@@ -463,6 +455,471 @@ fn a_purge_erases_what_rows_deleted_earlier_left_behind_that_it_selects() {
             "{name}: deliveries of rows there"
         );
     }
+}
+
+/// The vectors kept under the key `id` of a store with one table of vectors: its slots in blocks,
+/// or the places noted of such slots when those are more, its waiting vectors and the records of
+/// rows that left one.
+fn vectors_under(all: &Records, id: i64) -> usize {
+    let key = key_of(id);
+    let blocks = all.iter().filter(|(k, _)| k[0] == 0);
+    let kept = blocks
+        .flat_map(|(_, v)| slots(v))
+        .filter(|(k, _)| *k == key);
+    let key = &key;
+    let under = |kind| {
+        all.iter()
+            .filter(move |(k, _)| k[0] == kind && k.ends_with(key))
+    };
+    let noted: usize = under(37).map(|(_, places)| places.len() / 12).sum();
+    kept.count().max(noted) + under(2).count() + under(9).count()
+}
+
+/// How many saved events have `name` anywhere in what `SHOW EVENTS` says of them.
+fn events_naming(db: &Database, name: &str) -> usize {
+    rows(db, "SHOW EVENTS LIMIT 10000")
+        .iter()
+        .filter(|event| format!("{event:?}").contains(name))
+        .count()
+}
+
+/// How a store of `people` is written before the PURGE: how it keeps history when Ann is written,
+/// what changes that before Bob comes, whether the one transaction that deletes her inserts him,
+/// and whether vectors wait, are in blocks or are grouped.
+#[derive(Clone, Copy, Debug)]
+struct Written {
+    clause: &'static str,
+    altered: &'static str,
+    together: bool,
+    vectors: &'static str,
+}
+
+const ANN: i64 = 700;
+const BOB: i64 = 900;
+
+/// The note, the large text and the vector of the version `of` a person.
+fn personal(of: i64) -> [Value; 3] {
+    [
+        Value::Text(letters(of, 90).into()),
+        Value::Text(large_text(Kind::Scattered, of, 3000).into()),
+        Value::Vector(gathered(of, DIM).into()),
+    ]
+}
+
+/// Ann is 17, is changed until nothing of her first values is in her row, and is deleted; Bob
+/// takes 17. 18 is Cid, deleted too, who no PURGE of Ann means.
+fn ann_then_bob(db: &Database, how: Written) {
+    let threshold = if how.vectors == "grouped" { 100 } else { 1000 };
+    run(
+        db,
+        &format!(
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, seen INTEGER, note TEXT, \
+             big TEXT, v VECTOR({DIM}) INDEXING_THRESHOLD {threshold} COMPACTION NONE) {} SYNC OFF",
+            how.clause
+        ),
+    );
+    run(db, "CREATE INDEX by_note ON people (note)");
+    run(db, "CREATE SINK absent TYPE callback");
+    route_to_absent(db, "came", "INSERT ON people");
+    route_to_absent(db, "changed", "UPDATE ON people");
+    route_to_absent(db, "left", "DELETE ON people");
+    fn given(id: i64, name: &str, of: i64) -> std::collections::HashMap<String, Value> {
+        let [note, big, v] = personal(of);
+        params! { "id" => id, "name" => name, "note" => note, "big" => big, "v" => v }
+    }
+    let insert = "INSERT INTO people VALUES ($id, $name, 0, $note, $big, $v)";
+    let settle = |db: &Database| {
+        if how.vectors != "waiting" {
+            seal_all(db);
+        }
+    };
+    let tx = db.transaction().unwrap();
+    for id in (1..=200).filter(|id| *id != 17) {
+        let name = if id == 18 { "Cid" } else { "other" };
+        let v = gathered(id, DIM);
+        tx.execute(
+            "INSERT INTO people (id, name, seen, v) VALUES ($id, $name, 0, $v)",
+            &params! { "id" => id, "name" => name, "v" => v },
+        )
+        .unwrap();
+    }
+    tx.execute(insert, &given(17, "Ann", ANN)).unwrap();
+    tx.commit().unwrap();
+    settle(db);
+    let change = "UPDATE people SET note = $note, big = $big, v = $v, name = $name WHERE id = $id";
+    db.execute(change, &given(17, "Ann", ANN + 1)).unwrap();
+    settle(db);
+    run(db, "DELETE FROM people WHERE id = 18");
+    if how.together {
+        run_some(db, how.altered);
+        let tx = db.transaction().unwrap();
+        run(&tx, "DELETE FROM people WHERE id = 17");
+        tx.execute(insert, &given(17, "Bob", BOB)).unwrap();
+        tx.commit().unwrap();
+    } else {
+        run(db, "DELETE FROM people WHERE id = 17");
+        run_some(db, how.altered);
+        db.execute(insert, &given(17, "Bob", BOB)).unwrap();
+    }
+    settle(db);
+    run(db, "UPDATE people SET seen = 1 WHERE id = 17");
+}
+
+fn run_some(db: &Database, sql: &str) {
+    if !sql.is_empty() {
+        run(db, sql);
+    }
+}
+
+/// The versions `row_versions` gives of the key `id`, as the names they hold.
+fn versions_of(db: &Database, id: i64) -> Vec<Value> {
+    let kept = db.row_versions("people", &[Value::Int64(id)], 100).unwrap();
+    assert!(!kept.more);
+    let rows = kept.rows.rows().iter();
+    rows.map(|row| row[2].clone()).collect()
+}
+
+fn named(versions: &[Value], name: &str) -> usize {
+    versions.iter().filter(|kept| **kept == text(name)).count()
+}
+
+/// Whether the exported store at `copy` holds bytes of the values of the version `of` a person:
+/// its note, its large text and its vector.
+fn holds(copy: &Path, of: i64) -> [bool; 3] {
+    let bytes = fs::read(copy.join("data")).unwrap();
+    personal(of).map(|value| {
+        let wanted = match value {
+            Value::Text(text) => text.as_bytes()[20..60].to_vec(),
+            Value::Vector(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            other => panic!("{other:?}"),
+        };
+        bytes.windows(wanted.len()).any(|w| w == wanted)
+    })
+}
+
+/// What is there of Ann: her versions, her saved events, vectors under 17 that are not Bob's one,
+/// and whether an export made now holds any of her values.
+fn left_of_ann(db: &Database, copy: &Path) -> (usize, usize, usize, bool) {
+    let versions = named(&versions_of(db, 17), "Ann");
+    db.export_snapshot(copy).unwrap();
+    let under = vectors_under(&support::vector_records(copy), 17);
+    let bytes = [ANN, ANN + 1].map(|of| holds(copy, of).contains(&true));
+    (
+        versions,
+        events_naming(db, "Ann"),
+        under.checked_sub(1).expect("Bob has a vector"),
+        bytes.contains(&true),
+    )
+}
+
+/// Asserts that Bob's row, version, events, large text and vector are as he left them, and that a
+/// search by his vector and a look-up by his note find him.
+fn assert_bob_is_whole(db: &Database, copy: &Path, versions: usize, what: &str) {
+    let [note, big, v] = personal(BOB);
+    let row = "SELECT name, seen, note, big, v FROM people WHERE id = 17";
+    let his = [text("Bob"), Value::Int64(1), note.clone(), big, v.clone()];
+    assert_eq!(rows(db, row), [his], "{what}: Bob's row stays as it is");
+    assert_eq!(
+        named(&versions_of(db, 17), "Bob"),
+        versions,
+        "{what}: the version Bob's UPDATE left is his own"
+    );
+    assert_eq!(
+        events_naming(db, "Bob"),
+        2,
+        "{what}: the events of Bob's INSERT and UPDATE stay"
+    );
+    assert_eq!(holds(copy, BOB), [true; 3], "{what}: an export has Bob");
+    for (sql, by) in [
+        ("SELECT id, name FROM people WHERE note = $by", note),
+        ("SELECT id, name FROM people ORDER BY v <=> $by LIMIT 1", v),
+    ] {
+        let found = db.execute(sql, &params! { "by" => by }).unwrap();
+        assert_eq!(
+            found.rows(),
+            [[Value::Int64(17), text("Bob")]],
+            "{what}: Bob is found by {sql}"
+        );
+    }
+    db.verify().expect("the store agrees with itself");
+}
+
+/// Ann is deleted, Bob takes her id, and a PURGE names her: nothing of Ann is left, in her
+/// versions, saved events, vectors, large texts or an export, and Bob keeps all that is his,
+/// however the table keeps history, before and after a change of that, and wherever vectors are.
+#[test]
+fn a_purge_erases_the_earlier_row_of_a_key_in_use_and_nothing_of_the_new_one() {
+    const CURRENT: &str = "HISTORY CURRENT ONLY";
+    const RETAIN: &str = "RETAIN 30 DAYS";
+    let histories = [
+        ("", ""),
+        (CURRENT, ""),
+        (RETAIN, ""),
+        ("", "ALTER TABLE people SET HISTORY CURRENT ONLY"),
+        (CURRENT, "ALTER TABLE people SET HISTORY ALL"),
+        (RETAIN, "ALTER TABLE people DROP RETAIN"),
+    ];
+    for (clause, altered) in histories {
+        for vectors in ["waiting", "in blocks", "grouped"] {
+            for together in [false, true] {
+                let how = Written {
+                    clause,
+                    altered,
+                    together,
+                    vectors,
+                };
+                let what = format!("{how:?}");
+                let name = what.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+                let folder = support::folder(&name);
+                let db = open(&folder);
+                ann_then_bob(&db, how);
+                // A version is kept of a changed row unless the table keeps current rows alone.
+                let current =
+                    altered.ends_with("ONLY") || (clause == CURRENT && altered.is_empty());
+                let versions = usize::from(!current);
+                let before = folder.join("before");
+                let left = left_of_ann(&db, &before);
+                assert!(
+                    left.1 > 0 && left.3,
+                    "{what}: Ann's events and values are there to erase"
+                );
+                assert_bob_is_whole(&db, &before, versions, &what);
+                let cid = (versions_of(&db, 18), events_naming(&db, "Cid"));
+
+                let purge = "PURGE FROM people WHERE name = 'Ann'";
+                assert_eq!(
+                    run(&db, purge).rows_affected(),
+                    1,
+                    "{what}: one person of that name was there, before Bob"
+                );
+                let after = folder.join("after");
+                assert_eq!(
+                    left_of_ann(&db, &after),
+                    (0, 0, 0, false),
+                    "{what}: a PURGE that names Ann leaves no version, event, vector or byte of her"
+                );
+                assert_bob_is_whole(&db, &after, versions, &what);
+                assert_derived(&support::vector_records(&after));
+                assert_eq!(
+                    (versions_of(&db, 18), events_naming(&db, "Cid")),
+                    cid,
+                    "{what}: what a person of another name left stays"
+                );
+                let found = db
+                    .execute(
+                        "SELECT id FROM people WHERE note = $by",
+                        &params! { "by" => personal(ANN + 1)[0].clone() },
+                    )
+                    .unwrap();
+                assert!(found.rows().is_empty(), "{what}: no index entry of hers");
+                assert_eq!(run(&db, purge).rows_affected(), 0, "{what}: she is gone");
+                let sent = delivered(&db, |row| row["name"].clone());
+                let of = |name: &str| sent.iter().filter(|(_, n)| *n == text(name)).count();
+                assert_eq!(
+                    (of("Ann"), of("Bob")),
+                    (0, 2),
+                    "{what}: a sink is never sent Ann, and is sent Bob's two events"
+                );
+            }
+        }
+    }
+}
+
+/// An earlier row that two of a statement's conditions mean is one erased row, beside the person
+/// its reference names, and an event that leaves the name out does not keep her there.
+#[test]
+fn a_purge_counts_an_earlier_row_once_and_erases_events_that_leave_the_name_out() {
+    let db = open(&support::folder("purge-earlier-guards"));
+    db.run_all(&[
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE photos (id INTEGER PRIMARY KEY, name TEXT, \
+         person INTEGER REFERENCES people(id) FOLLOWS PARENT PURGE)",
+        "INSERT INTO people VALUES (17, 'Ann'), (18, 'Cid')",
+        "INSERT INTO photos VALUES (5, 'x', 17)",
+        "DELETE FROM photos WHERE id = 5",
+        "DELETE FROM people WHERE id = 17",
+        "INSERT INTO photos VALUES (5, 'y', 18)",
+    ]);
+    let purge = "PURGE FROM photos WHERE name = 'x', people WHERE name = 'Ann'";
+    assert_eq!(
+        run(&db, purge).rows_affected(),
+        2,
+        "Ann and her photo, which its name and its person both mean"
+    );
+    let photo = db.row_versions("photos", &[Value::Int64(5)], 10).unwrap();
+    assert!(
+        photo.rows.rows().is_empty(),
+        "the photo of Ann leaves no version under the new photo's key"
+    );
+    assert_eq!(
+        rows(&db, "SELECT name, person FROM photos"),
+        [[text("y"), Value::Int64(18)]],
+        "the new photo stays"
+    );
+
+    db.run_all(&[
+        "CREATE TABLE quiet (id INTEGER PRIMARY KEY, name TEXT NOT IN EVENTS, mark TEXT) \
+         HISTORY CURRENT ONLY SYNC OFF",
+        "CREATE SINK absent TYPE callback",
+    ]);
+    route_to_absent(&db, "said", "INSERT ON quiet");
+    db.run_all(&[
+        "INSERT INTO quiet VALUES (17, 'Ann', 'first')",
+        "DELETE FROM quiet WHERE id = 17",
+        "INSERT INTO quiet VALUES (17, 'Bob', 'second')",
+        "PURGE FROM quiet WHERE name = 'Ann'",
+    ]);
+    assert_eq!(
+        ["first", "second"].map(|mark| events_naming(&db, mark)),
+        [0, 1],
+        "the event of the row before Bob goes, though it does not tell a name; Bob's stays"
+    );
+    db.verify().expect("the store agrees with itself");
+}
+
+/// The same PURGE killed at each write it makes: the next open has all of what Ann left or none of
+/// it, none once the PURGE had returned, and Bob whole; a PURGE after it leaves nothing of her.
+#[test]
+fn a_kill_during_a_purge_of_an_earlier_row_keeps_or_erases_it_whole() {
+    let purge = "PURGE FROM people WHERE name = 'Ann'";
+    if let Some(role) = role() {
+        let (db, calls) = open_stopping(&role);
+        say(format!("purging {}", calls.load(Ordering::SeqCst)));
+        run(&db, purge);
+        say("purged");
+        close(db);
+        say(format!("calls {}", calls.load(Ordering::SeqCst)));
+        return;
+    }
+    let test = "purge::a_kill_during_a_purge_of_an_earlier_row_keeps_or_erases_it_whole";
+    for (name, clause, versions) in [("all", "", 1), ("current", "HISTORY CURRENT ONLY", 0)] {
+        let how = Written {
+            clause,
+            altered: "",
+            together: false,
+            vectors: "in blocks",
+        };
+        let store = support::folder(&format!("purge-earlier-kill-{name}"));
+        let db = open(&store);
+        ann_then_bob(&db, how);
+        let whole = left_of_ann(&db, &store.join("before"));
+        assert!(whole.1 > 0 && whole.2 > 0, "{name}: {whole:?}");
+        close(db);
+        let counted = support::folder(&format!("purge-earlier-count-{name}"));
+        fs::copy(store.join("data"), counted.join("data")).unwrap();
+        let (begins, calls, _) = learned(test, name, &counted, Some("purging"));
+        assert!(calls > begins, "the PURGE writes");
+        for_each_stop(
+            test,
+            name,
+            begins + 1..=calls,
+            store,
+            |k, folder, before| {
+                let what = format!("{name}, killed at storage call {k}");
+                let db = open(folder);
+                let copy = folder.join("opened");
+                let left = left_of_ann(&db, &copy);
+                let purged = before.iter().any(|line| line == "purged");
+                assert!(
+                    left == (0, 0, 0, false) || (left == whole && !purged),
+                    "{what}: all of Ann or nothing, and nothing once the PURGE returned: {left:?}"
+                );
+                assert_bob_is_whole(&db, &copy, versions, &what);
+                run(&db, purge);
+                let copy = folder.join("again");
+                assert_eq!(
+                    left_of_ann(&db, &copy),
+                    (0, 0, 0, false),
+                    "{what}: a PURGE after the kill leaves nothing of Ann"
+                );
+                assert_bob_is_whole(&db, &copy, versions, &what);
+            },
+        );
+    }
+}
+
+/// Rows deleted from a table that keeps no version of them and saves no event leave a vector in
+/// the index alone. A handle for one context erases it by the row's key, and by the parent the
+/// row named, and never that of a row it may not see or of a row the PURGE does not mean.
+#[test]
+fn a_purge_for_one_context_erases_the_index_vectors_of_its_own_deleted_rows() {
+    const VECTOR: &str = "VECTOR(16) INDEXING_THRESHOLD 1000 COMPACTION NONE";
+    let left = |db: &Database, copy: &Path, ids: [i64; 3]| {
+        let all = snapshot(db, copy);
+        ids.map(|id| vectors_under(&all, id) > 0)
+    };
+    for (name, keeps) in [
+        ("current", "HISTORY CURRENT ONLY SYNC OFF"),
+        ("retain", "RETAIN 7 DAYS"),
+    ] {
+        let folder = support::folder(&format!("purge-own-vectors-{name}"));
+        let db = open(&folder);
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE docs (id INTEGER PRIMARY KEY, cx UUID CONTEXT_ID, v {VECTOR}) {keeps}"
+            ),
+        );
+        for id in 1..=20 {
+            let cx = context(if id == 3 { 2 } else { 1 });
+            let given = params! { "id" => id, "cx" => cx, "v" => gathered(id, DIM) };
+            db.execute("INSERT INTO docs VALUES ($id, $cx, $v)", &given)
+                .unwrap();
+        }
+        seal_all(&db);
+        run(&db, "DELETE FROM docs WHERE id IN (1, 2, 3)");
+        assert_eq!(
+            left(&db, &folder.join("deleted"), [1, 2, 3]),
+            [true; 3],
+            "{name}: the index holds the vectors until it is built anew"
+        );
+        let blue = in_contexts(&db, &[1]);
+        run(&blue, "PURGE FROM docs WHERE id = 1");
+        run(&blue, "PURGE FROM docs WHERE id = 3");
+        assert_eq!(
+            left(&db, &folder.join("purged"), [1, 2, 3]),
+            [false, true, true],
+            "{name}: 1 is erased, 2 was not named, and 3 is in a context this handle may not see"
+        );
+        assert_eq!(int(&db, "SELECT COUNT(*) FROM docs"), 17, "{name}");
+    }
+
+    let folder = support::folder("purge-own-photos");
+    let db = open(&folder);
+    db.run_all(&[
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, cx UUID CONTEXT_ID) HISTORY CURRENT ONLY SYNC OFF",
+        "CREATE TABLE photos (id INTEGER PRIMARY KEY, \
+         person INTEGER NOT NULL REFERENCES people(id) FOLLOWS PARENT PURGE, cx UUID CONTEXT_ID, \
+         v VECTOR(16) PARTITION_KEY (person) INDEXING_THRESHOLD 1000 COMPACTION NONE) \
+         HISTORY CURRENT ONLY SYNC OFF",
+    ]);
+    for id in [17i64, 18] {
+        let given = params! { "id" => id, "cx" => context(1) };
+        db.execute("INSERT INTO people VALUES ($id, $cx)", &given)
+            .unwrap();
+    }
+    for (id, person) in [(1i64, 17i64), (2, 18), (3, 18), (4, 17)] {
+        let given = params! {
+            "id" => id, "person" => person, "cx" => context(1), "v" => gathered(id, DIM)
+        };
+        db.execute("INSERT INTO photos VALUES ($id, $person, $cx, $v)", &given)
+            .unwrap();
+    }
+    seal_all(&db);
+    run(&db, "DELETE FROM photos WHERE id IN (1, 2)");
+    let blue = in_contexts(&db, &[1]);
+    assert_eq!(
+        left(&db, &folder.join("deleted"), [1, 2, 3]),
+        [true; 3],
+        "the index holds the vectors of both deleted photos"
+    );
+    run(&blue, "PURGE FROM people WHERE id = 17");
+    assert_eq!(
+        left(&db, &folder.join("purged"), [1, 2, 3]),
+        [false, true, true],
+        "the deleted photo of 17 goes with 17; those of 18, who is still there, stay"
+    );
+    assert_eq!(ids(&db, "SELECT id FROM people"), [18]);
 }
 
 /// A PURGE follows every generation that follows a parent's erase, through live rows, kept
