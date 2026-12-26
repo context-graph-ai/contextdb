@@ -579,16 +579,8 @@ impl OpenStore {
         // On failure, discard the temporary files before giving up writer ownership.
         let pending = unnamed;
         drop(open.acquire_commit_lock()?);
-        if !definitions.is_empty() && open.rehearse(&listed)? {
-            // Only a raise can help these definitions fit. It takes the commit lock immediately.
-            if let Some(limit) = options.disk_limit.map(Declared::from)
-                && crate::settings::disk_ceiling(limit) > disk_started_under
-            {
-                open.set_and_delete_old_events(DiskLimit, limit, false)?;
-            }
-            // Jobs start only after the definitions are committed.
-            let guard = open.acquire_commit_lock()?.make_room_without_waiting()?;
-            open.define(guard, listed)?;
+        if !definitions.is_empty() {
+            open.apply_definitions_at_open(&listed, options.disk_limit)?;
         }
         if open.store.recovery_state()?.finding.is_some() {
             open.maintenance_signal.wake();

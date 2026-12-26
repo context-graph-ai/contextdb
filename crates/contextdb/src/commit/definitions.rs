@@ -1,18 +1,19 @@
-//! Applies the definitions a program gives when it opens a store for writing: all of them in
-//! one commit, or none. They are read and rehearsed before the commit lock is taken, so a
-//! refused definition deletes no old event to make room, and a store the open creates gets its
-//! name `data` only after the commit.
+//! The SQL a program gives when it opens a store: all of it in one commit, or none. It is tried
+//! out first with nothing locked, so that a refused definition deletes no old event for room. A
+//! store the open creates gets its name `data` only after the commit.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{CommitKind, Guard, OpenStore, Staged};
+use super::{CommitKind, OpenStore, Staged};
 use crate::memory::{Lease, Quota};
 use crate::query::QueryResult;
 use crate::query::Reader;
-use crate::schema::{self, Precedence, Step};
+use crate::schema::{self, Precedence, Standing};
+use crate::settings::{Declared, DiskLimit, disk_ceiling};
 use crate::sql::ast::{IfDeclared, NamedDeclaration};
 use crate::sql::{self, DefinitionStatement, Plan};
+use crate::system::locked;
 use crate::types::{Definition, Error, Kind, Result};
 
 /// The statements of the definitions, in the order given, and the memory lease, held under the
@@ -66,9 +67,10 @@ impl ReadStatement<'_> {
 }
 
 impl OpenStore {
-    /// Reads every definition into its statements, and finds for each whether a later
-    /// definition declares the same thing. The text and plans are held under `quota`, the limit
-    /// the store remembers, before the commit lock is taken.
+    /// Reads the SQL files. A syntax error stops here, before anything is touched.
+    ///
+    /// Finds for each statement whether a later definition declares the same thing. The text and
+    /// plans are held under `quota`, the limit the store remembers.
     pub(super) fn read_definitions<'t>(
         definitions: &'t [Definition],
         quota: &Quota,
@@ -96,34 +98,38 @@ impl OpenStore {
         })
     }
 
-    /// Runs the definitions once on work that is thrown away, without the commit lock and
-    /// without writing to the disk. The plug-in hears each statement here, and every refusal a
-    /// statement can meet comes here, before the lock is taken, so it deletes no old event to
-    /// make room. An index on a table the store holds is compared with the store but not
-    /// filled: the commit fills it, writing to the disk. Answers whether anything is to be
-    /// declared.
-    pub(super) fn rehearse(&self, definitions: &ReadDefinitions<'_>) -> Result<bool> {
-        let mut staged = Staged::on_last_committed_state(self)?;
-        let changed = self.stage_definitions(definitions, &mut staged, true)?;
-        self.triggers.check_callbacks(&staged.catalog)?;
+    /// Tries all of them out, then saves them in one commit. If one is refused, none is saved. If
+    /// the store already has all of them, nothing is written.
+    ///
+    /// The commit is a user's, with the host as its principal. A higher `disk_limit` given at
+    /// this open is saved first, so that the definitions fit.
+    pub(super) fn apply_definitions_at_open(
+        &self,
+        definitions: &ReadDefinitions<'_>,
+        disk_limit: Option<crate::types::DiskLimit>,
+    ) -> Result<()> {
+        let mut rehearsed = Staged::on_last_committed_state(self)?;
+        let changed = self.stage_definitions(definitions, &mut rehearsed, true)?;
+        self.triggers.check_callbacks(&rehearsed.catalog)?;
         if !changed {
-            return Ok(false);
+            return Ok(());
         }
-        self.ask_plug_in_about_commit(&staged)
-            .inspect_err(|error| self.tell_plug_in_commit_failed(&staged, error))?;
-        Ok(true)
-    }
-
-    /// Applies the definitions under the commit lock, in one transaction written through to
-    /// the disk and committed as a user's commit with the host as its principal. They were
-    /// rehearsed, so only a refusal for memory, for the disk or by a cancel is left to meet.
-    pub(super) fn define(&self, guard: Guard<'_>, definitions: ReadDefinitions<'_>) -> Result<()> {
-        let mut stage = guard.begin_writing_in_parts(&Reader::admin())?;
-        stage.staged.plug_in_approved = true;
-        let result = self.stage_definitions(&definitions, &mut stage.staged, false);
-        stage
-            .commit_or_roll_back(result.map(drop), CommitKind::User)
-            .map_err(|r| r.into_error())
+        self.ask_plug_in_about_commit(&rehearsed)
+            .inspect_err(|error| self.tell_plug_in_commit_failed(&rehearsed, error))?;
+        drop(rehearsed);
+        let raised = |limit: &Declared| disk_ceiling(*limit) > *locked(&self.disk_limit);
+        if let Some(limit) = disk_limit.map(Declared::from).filter(raised) {
+            self.set_and_delete_old_events(DiskLimit, limit, false)?;
+        }
+        // Jobs start only after the definitions are committed.
+        let guard = self.acquire_commit_lock()?.make_room_without_waiting()?;
+        let mut under_lock = guard.begin_writing_in_parts(&Reader::admin())?;
+        under_lock.staged.plug_in_approved = true;
+        // Tried out, so only a refusal for memory, for the disk or by a cancel is left to meet.
+        let staging_result = self.stage_definitions(definitions, &mut under_lock.staged, false);
+        under_lock
+            .commit_or_roll_back(staging_result.map(drop), CommitKind::User)
+            .map_err(|refusal| refusal.into_error())
     }
 
     /// Declares into `staged` each statement that differs from the catalog as staged so far, as
@@ -172,16 +178,16 @@ impl OpenStore {
             }
             let plan = &stmt.statement.plan;
             let standing = schema::standing(plan, &staged.catalog, &staged.quota);
-            let plan = match schema::step(stmt.precedence, standing.map_err(|e| stmt.refused(e))?) {
-                Step::Skip => continue,
-                // A named declaration runs as a replacing one, so that the whole write is
-                // judged together at its end and not each statement alone.
-                Step::Declare | Step::Replace => match plan.clone() {
-                    Plan::DeclareNamed(declared, _) => {
-                        Plan::DeclareNamed(declared, IfDeclared::Replace)
-                    }
-                    other => other,
-                },
+            if standing.map_err(|e| stmt.refused(e))? == Standing::Same {
+                continue;
+            }
+            // A named declaration runs as a replacing one, so that the whole write is judged
+            // together at its end and not each statement alone.
+            let plan = match plan.clone() {
+                Plan::DeclareNamed(declared, _) => {
+                    Plan::DeclareNamed(declared, IfDeclared::Replace)
+                }
+                other => other,
             };
             let on_stored = schema::changed_table(&plan).is_some_and(|t| stored.table(t).is_some());
             let text = stmt.statement.text;
