@@ -73,7 +73,7 @@ impl View {
                 .ok_or_else(|| m.damaged(Damage::KeyOwner))?;
             let source = match kind {
                 Index => drop::INDEX,
-                Counts => drop::KEPT,
+                Counts => drop::MAINTAINED_COUNT,
                 Blocks | Vectors => drop::VECTOR,
                 _ => drop::ROWS,
             };

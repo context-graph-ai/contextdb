@@ -55,7 +55,7 @@ pub(crate) enum Dropped {
 /// row's stored key), and the slices of a large value from a place to the end the mark holds.
 pub(crate) const VECTOR: u8 = 0;
 pub(crate) const INDEX: u8 = 1;
-pub(crate) const KEPT: u8 = 2;
+pub(crate) const MAINTAINED_COUNT: u8 = 2;
 pub(crate) const ROWS: u8 = 3;
 pub(crate) const VERSIONS: u8 = 4;
 pub(crate) const SLICES: u8 = 5;
@@ -88,7 +88,7 @@ pub(super) fn read_mark<'a>(key: &'a [u8], value: &'a [u8]) -> Stored<DroppedRan
             if start
                 .try_into()
                 .is_ok_and(|start| u64::from_be_bytes(start) <= bound) => {}
-        (VECTOR | INDEX | KEPT, [_, _, _, _], []) if named != [0xFF; 4] => {}
+        (VECTOR | INDEX | MAINTAINED_COUNT, [_, _, _, _], []) if named != [0xFF; 4] => {}
         (ROWS | VERSIONS, [_, _, _, _], []) => {}
         (VERSIONS, [_, _, _, _], [_, _, _, _, first, ..])
             if after.starts_with(named) && after.len() >= 12 && *first != 0xFF => {}
@@ -225,7 +225,9 @@ fn take(
                 done &= b.clear(t[table], range.into(), |_| Ok(()), write)?;
             }
         }
-        INDEX | KEPT => done = b.clear(t[usize::from(source)], all(id), |_| Ok(()), write)?,
+        INDEX | MAINTAINED_COUNT => {
+            done = b.clear(t[usize::from(source)], all(id), |_| Ok(()), write)?
+        }
         _ => {
             let (from, end) = match named.len() {
                 4 => all(id),
@@ -390,7 +392,7 @@ pub(super) fn write(
                 (ROWS, table.0)
             }
             &Dropped::Index(id) => (INDEX, id.0),
-            &Dropped::MaintainedCount(id) => (KEPT, id.0),
+            &Dropped::MaintainedCount(id) => (MAINTAINED_COUNT, id.0),
             &Dropped::Versions(table) => (VERSIONS, table.0),
             &Dropped::Vectors(column, pending) => {
                 let unindexed = disk::vector_number_at(VectorNumber::Pending);
