@@ -1,6 +1,6 @@
 //! The events a commit saves, and the old ones it deletes.
 
-use super::disk_control::retention_size_ceiling;
+use super::disk_control::resolve_retention_size;
 use super::*;
 use crate::events;
 use crate::settings::{EventInlineLimit, EventRetentionAge, EventRetentionSize};
@@ -100,7 +100,7 @@ impl OpenStore {
             changes.more_retention = Some(0);
             return Ok(());
         }
-        let keep = retention_size_ceiling(changes)?;
+        let keep = resolve_retention_size(changes)?;
         let holds = |name: &str| {
             let sink = catalog.sink(name);
             sink.is_some_and(|(_, sink)| sink.holds_events_past_retention())

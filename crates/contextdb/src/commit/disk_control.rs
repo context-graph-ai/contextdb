@@ -75,7 +75,7 @@ impl DiskJobs {
 /// event, which take 5 pages typically and 8 at the most.
 const ROOM_PAGES: u64 = 8;
 
-pub(super) fn retention_size_ceiling(read: &impl Read) -> Result<Ceiling> {
+pub(super) fn resolve_retention_size(read: &impl Read) -> Result<Ceiling> {
     Ok(read
         .effective(EventRetentionSize)?
         .map_or(Ceiling::Unlimited, Ceiling::Bytes))
@@ -313,7 +313,7 @@ impl OpenStore {
         while left > 0 {
             // The lock of a writer, which waits behind at most one job.
             let guard = self.acquire_commit_lock()?;
-            let keep = retention_size_ceiling(&self.last_committed_state()?.view)?;
+            let keep = resolve_retention_size(&self.last_committed_state()?.view)?;
             // A failed batch leaves the cache empty, so the job starts at the oldest event.
             let mut scan = std::mem::take(&mut *locked(&self.retention));
             // Each batch needs a sync.
@@ -334,7 +334,7 @@ impl OpenStore {
     pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
         let guard = self.acquire_commit_lock_for_job()?;
         let view = self.last_committed_state()?.view;
-        let keep = retention_size_ceiling(&view)?;
+        let keep = resolve_retention_size(&view)?;
         let saved_before = view
             .effective(EventRetentionAge)?
             .map(|age| system::now_millis(&*self.clock).saturating_sub_unsigned(age));
