@@ -410,7 +410,8 @@ impl OpenStore {
 
 impl Guard<'_> {
     /// Ends the reads that hold disk this work is short of, the first of `READS_GIVE` that has any,
-    /// and says whether that gave room. With `wait` it waits for those at work.
+    /// gives back all that came free, and says whether that gave room. With `wait` it waits for
+    /// those at work.
     fn end_reads(&self, wait: bool) -> Result<bool> {
         let until = wait.then(|| *self.waits_until.get_or_init(|| self.after_callback_wait()));
         for held in READS_GIVE {

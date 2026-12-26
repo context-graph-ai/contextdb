@@ -334,7 +334,8 @@ impl Store {
 
     /// Copies records through bounded commits into a folder of its own beside `dest`, closes
     /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. Only that step
-    /// holds a `PURGE` back: a view that one cut off before it is refused, so no copy of erased
+    /// holds a `PURGE` back, before it is saved, so the copy is there before the `PURGE` or not at
+    /// all: a view that one cut off before it is refused, so no copy of erased
     /// rows appears after the `PURGE` has returned. So is one that a later `PURGE` in the `newest`
     /// moment had no time to cut off before its writer died. A failure leaves nothing behind.
     pub(crate) fn copy_view(

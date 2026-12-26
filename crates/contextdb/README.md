@@ -2152,7 +2152,8 @@ the lines, the form with the most rows examined plus distances compared first (f
 `unused_index`. `rows` is the rows a form gave or changed, added over its calls; `most_...` is
 the most in one call; `unused_index` names an index the last call could have used and did not,
 with the reason `EXPLAIN` gives, or is NULL. A cursor is one call, and each fetch adds its counts to it; a cursor records counts but never an
-`unused_index` line.
+`unused_index` line. A statement that ran again after reads gave way to it is one call, with the
+counts of its last run.
 `RESET STATEMENT_STATISTICS` empties the record. `SET STATEMENT_STATISTICS_LIMIT n` keeps at most
 `n` forms (1024 by default; `0` keeps none), dropping the form with the fewest calls when the
 record is full, and keeps the first 2,048 bytes of a form's text. The record is held in memory,
@@ -2258,7 +2259,8 @@ switch on or off, so a store of long text is usually smaller than the text. Whil
 folder: copy it, move it or delete it with ordinary tools. Do not copy it while a writer is
 running; `Database::export_snapshot(dest)` copies one committed moment of every record kind to a
 new folder beside a live writer, refusing an existing destination, leaving out `identity.key`
-and giving the copy a new store id. Writes and a `PURGE` do not wait for a copy. When a `PURGE`
+and giving the copy a new store id. Writes do not wait for a copy, and a
+`PURGE` waits only while a finished copy is moved to its destination. When a `PURGE`
 erases rows during a copy, the copy starts over from the newest commit, so that it holds none of
 them; `ExportReport::started_over` counts the times, a read session's observer is told of each
 through `ReadProgressObserver::copy_starts_over`, and the shell prints a line. A copy that keeps
@@ -2504,6 +2506,7 @@ Before a write is refused for the disk, reads give way to it, because a read can
 2. Read sessions held at one moment, cursors and copies that keep old versions of rows are ended.
    One that is idle is ended at once. One that is at work ends at its next look, at the latest after
    1,024 rows; the write waits for it, one minute unless `DatabaseOpenOptions::callback_wait` is set.
+   If it has not ended by then and the write is refused, it still ends at that look.
 3. Under a disk limit, the oldest saved events are deleted, but not where a sink is declared to
    refuse writes. When the disk itself is full below the limit, no event is deleted.
 

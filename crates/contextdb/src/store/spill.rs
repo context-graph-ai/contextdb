@@ -582,9 +582,9 @@ pub(super) enum Sweep<'a> {
 }
 
 /// Under the readers gate held alone, but to measure or to tell, does `how` to each folder in
-/// `spill/` named as a store is, and to no other; gives the bytes taken off to `usage`, if any. Answers the
-/// bytes of the folders left. With `usage` and no writer growing `data`, `used` is counted again
-/// from the files, so a growth a dead sort asked for and never made is let go too.
+/// `spill/` named as a store is, and to no other; gives the bytes taken off to `usage`, if any.
+/// Answers the bytes of the folders left. With `usage` and no writer growing `data`, `used` is
+/// counted again from the files, so a growth a dead sort asked for and never made is let go too.
 pub(super) fn sweep(
     dir: &File,
     usage: Option<&SharedDiskUsage>,
