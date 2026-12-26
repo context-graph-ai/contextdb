@@ -626,35 +626,134 @@ fn a_purge_that_an_event_answers_takes_the_children_of_its_row() {
 }
 
 /// Ann was deleted while the table kept no version, Bob under her key once it did. A PURGE of Bob
-/// takes what is his, and Ann's saved event, which tells her name, stays.
+/// takes what is his, and Ann's saved event, which tells her name, stays: also when hers is the
+/// only event of the key that a route saved, so that no other shows where one row ended and the
+/// next began.
 #[test]
 fn a_purge_leaves_the_event_of_a_row_deleted_before_the_table_kept_versions() {
-    let db = open(&folder("purge-event-before-history"));
-    db.run_all(&[
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT) HISTORY CURRENT ONLY SYNC OFF",
-        "CREATE SINK pending TYPE callback",
-    ]);
-    route_to_pending(&db, "removed", "DELETE ON t");
-    db.run_all(&[
-        "INSERT INTO t VALUES (17, 'Ann')",
-        "DELETE FROM t WHERE id = 17",
-        "ALTER TABLE t SET HISTORY ALL",
-        "INSERT INTO t VALUES (17, 'Bob')",
-        "DELETE FROM t WHERE id = 17",
-        "INSERT INTO t VALUES (17, 'Cid')",
-    ]);
-    assert_eq!(names_told(&db, "t"), ["Bob", "Ann"].map(support::text));
-    assert_eq!(
-        run(&db, "PURGE FROM t WHERE name = 'Bob'").rows_affected(),
-        1
-    );
-    assert_eq!(
-        names_told(&db, "t"),
-        [support::text("Ann")],
-        "Bob's event goes, and Ann's stays: she is not Bob"
-    );
-    assert!(kept_names(&db, "t", 17).is_empty(), "Bob's version goes");
-    assert_eq!(rows(&db, "SELECT name FROM t"), [[support::text("Cid")]]);
+    for (when, told) in [
+        ("DELETE", &["Bob", "Ann"][..]),
+        ("INSERT", &["Cid", "Bob", "Ann"]),
+        ("INSERT", &["Ann"]),
+    ] {
+        let db = open(&folder(&format!(
+            "purge-event-before-{when}-{}",
+            told.len()
+        )));
+        let filter = match told {
+            ["Ann"] => " WHERE name IN ('Ann')",
+            _ => "",
+        };
+        db.run_all(&[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT) HISTORY CURRENT ONLY SYNC OFF",
+            "CREATE SINK pending TYPE callback",
+            &format!("CREATE EVENT TYPE saved WHEN {when} ON t"),
+            &format!("CREATE ROUTE to_pending EVENT saved TO pending{filter}"),
+            "INSERT INTO t VALUES (17, 'Ann')",
+            "DELETE FROM t WHERE id = 17",
+            "ALTER TABLE t SET HISTORY ALL",
+            "INSERT INTO t VALUES (17, 'Bob')",
+            "DELETE FROM t WHERE id = 17",
+            "INSERT INTO t VALUES (17, 'Cid')",
+        ]);
+        let names = |names: &[&str]| names.iter().copied().map(support::text).collect::<Vec<_>>();
+        assert_eq!(names_told(&db, "t"), names(told));
+        let purged = run(&db, "PURGE FROM t WHERE name = 'Bob'").rows_affected();
+        assert_eq!(purged, 1, "one Bob was there");
+        let others: Vec<_> = told.iter().copied().filter(|name| *name != "Bob").collect();
+        assert_eq!(
+            names_told(&db, "t"),
+            names(&others),
+            "{when}, saved of {told:?}: Bob's event goes, and Ann's stays: she is not Bob"
+        );
+        assert!(kept_names(&db, "t", 17).is_empty(), "Bob's version goes");
+        assert_eq!(rows(&db, "SELECT name FROM t"), [[support::text("Cid")]]);
+    }
+}
+
+/// Child 10 was Ann's and is deleted; all it left is its vectors in the index, which a PURGE clears
+/// and nobody reads. So nothing is followed from them: grandchild 100, deleted too, is named by no
+/// statement here and keeps its version and its event: whether Ann lives with another child, or is
+/// gone and Bob has her key or nobody; in whichever order the vector columns stand; and when child
+/// 10 itself is purged by its key.
+#[test]
+fn a_purge_follows_nothing_from_the_vectors_a_deleted_child_left() {
+    let told = "w VECTOR(2) PARTITION_KEY (p) INDEXING_THRESHOLD 1000 COMPACTION NONE";
+    let plain = "v VECTOR(2) INDEXING_THRESHOLD 1000 COMPACTION NONE";
+    for (order, vectors) in [("told first", [told, plain]), ("told last", [plain, told])] {
+        for parent in ["key is free", "key is Bob's", "Ann lives"] {
+            let what = format!("{order}, {parent}");
+            let name = what.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+            let db = open(&folder(&format!("purge-left-child-{name}")));
+            let vectors = vectors.join(", ");
+            db.run_all(&[
+                "SET UNINDEXED_VECTOR_LIMIT 1",
+                "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT)",
+                &format!(
+                    "CREATE TABLE c (id INTEGER PRIMARY KEY, {vectors}, \
+                     p INTEGER NOT NULL REFERENCES p(id) FOLLOWS PARENT PURGE) HISTORY CURRENT ONLY SYNC OFF"
+                ),
+                "CREATE TABLE g (id INTEGER PRIMARY KEY, name TEXT, \
+                 c INTEGER REFERENCES c(id) FOLLOWS PARENT PURGE)",
+                "CREATE SINK pending TYPE callback",
+            ]);
+            route_to_pending(&db, "g_made", "INSERT ON g");
+            db.run_all(&[
+                "INSERT INTO p VALUES (1, 'Ann'), (2, 'Lee')",
+                "INSERT INTO c (id, p, v, w) VALUES (10, 1, [1.0, 0.0], [1.0, 0.0])",
+                "INSERT INTO c (id, p, v, w) VALUES (11, 2, [0.0, 1.0], [0.0, 1.0])",
+                "INSERT INTO g VALUES (100, 'of 10', 10), (101, 'of 11', 11)",
+            ]);
+            let lives = parent == "Ann lives";
+            if lives {
+                run(
+                    &db,
+                    "INSERT INTO c (id, p, v, w) VALUES (12, 1, [1.0, 1.0], [1.0, 1.0])",
+                );
+            }
+            db.finish_background_work().unwrap();
+            db.run_all(&[
+                "DELETE FROM g WHERE id = 100",
+                "DELETE FROM c WHERE id = 10",
+            ]);
+            if !lives {
+                run(&db, "DELETE FROM p WHERE id = 1");
+            }
+            if parent == "key is Bob's" {
+                run(&db, "INSERT INTO p VALUES (1, 'Bob')");
+            }
+            for (purge, purged) in [
+                ("PURGE FROM p WHERE name = 'Ann'", 1 + u64::from(lives)),
+                ("PURGE FROM c WHERE id = 10", 0),
+            ] {
+                let affected = run(&db, purge).rows_affected();
+                assert_eq!(
+                    affected, purged,
+                    "{what}: {purge} counts Ann and her living child, and no leftover vector"
+                );
+                assert_eq!(
+                    kept_names(&db, "g", 100),
+                    [support::text("of 10")],
+                    "{what}: {purge} names nothing of grandchild 100"
+                );
+                assert_eq!(
+                    names_told(&db, "g"),
+                    ["of 11", "of 10"].map(support::text),
+                    "{what}: {purge} leaves the events of both grandchildren"
+                );
+            }
+            assert_eq!(ids(&db, "SELECT id FROM c"), [11], "{what}");
+            assert_eq!(ids(&db, "SELECT id FROM g"), [101], "{what}");
+            for column in ["v", "w"] {
+                let nearest = format!("SELECT id FROM c ORDER BY {column} <=> [1.0, 0.0] LIMIT 5");
+                assert_eq!(
+                    ids(&db, &nearest),
+                    [11],
+                    "{what}: the living child is found"
+                );
+            }
+        }
+    }
 }
 
 /// A PURGE route is told of each erased row, one that another deleted row followed under its key
@@ -710,8 +809,9 @@ struct Life {
     events: usize,
 }
 
-/// `p`, its children `c`, which have a vector and save no event, and their children `g`, whose
-/// keys are used again and again. Each table is kept in the engine and as a list of lives.
+/// `p`, its children `c`, which have two vectors and save no event, and their children `g`, whose
+/// keys are used again and again. One vector tells the parent by its `PARTITION_KEY`; it is
+/// declared first for every other seed. Each table is kept in the engine and as a list of lives.
 struct Family {
     db: Database,
     random: support::Fixed,
@@ -725,11 +825,21 @@ const TABLES: [&str; 3] = ["p", "c", "g"];
 impl Family {
     fn new(seed: i64) -> Family {
         let db = open(&folder(&format!("purge-model-{seed}")));
+        // No step builds the index anew, so what a deleted child left in it stays there.
+        let until = "INDEXING_THRESHOLD 1000 COMPACTION NONE";
+        let plain = format!("v VECTOR(2) {until}");
+        let told = format!("w VECTOR(2) PARTITION_KEY (p) {until}");
+        let vectors = match seed % 2 {
+            0 => format!("{plain}, {told}"),
+            _ => format!("{told}, {plain}"),
+        };
         db.run_all(&[
             "SET UNINDEXED_VECTOR_LIMIT 1",
             "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, n INTEGER) SYNC OFF",
-            "CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT, n INTEGER, v VECTOR(2), \
-             p INTEGER REFERENCES p(id) FOLLOWS PARENT PURGE) HISTORY CURRENT ONLY SYNC OFF",
+            &format!(
+                "CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT, n INTEGER, {vectors}, \
+                 p INTEGER NOT NULL REFERENCES p(id) FOLLOWS PARENT PURGE) HISTORY CURRENT ONLY SYNC OFF"
+            ),
             "CREATE TABLE g (id INTEGER PRIMARY KEY, name TEXT, n INTEGER, \
              c INTEGER REFERENCES c(id) FOLLOWS PARENT PURGE) SYNC OFF",
             "CREATE SINK pending TYPE callback",
@@ -770,10 +880,10 @@ impl Family {
 
     fn insert(&mut self, table: usize) {
         let next = self.lives.len();
-        let id = if table == 2 {
-            self.below(2) as i64
-        } else {
+        let id = if table == 1 {
             next as i64
+        } else {
+            self.below(2) as i64
         };
         if (self.lives.iter()).any(|life| life.living && (life.table, life.id) == (table, id)) {
             return;
@@ -789,7 +899,10 @@ impl Family {
         let reference = parent.map(|at| self.lives[at].id).unwrap_or_default();
         self.run(match table {
             0 => format!("INSERT INTO p VALUES ({id}, '{name}', 0)"),
-            1 => format!("INSERT INTO c VALUES ({id}, '{name}', 0, [1.0, {next}.0], {reference})"),
+            1 => format!(
+                "INSERT INTO c (id, name, n, v, w, p) \
+                 VALUES ({id}, '{name}', 0, [1.0, {next}.0], [{next}.0, 1.0], {reference})"
+            ),
             _ => format!("INSERT INTO g VALUES ({id}, '{name}', 0, {reference})"),
         });
         self.lives.push(Life {
@@ -817,7 +930,8 @@ impl Family {
         self.run(if delete {
             format!("DELETE FROM {name} WHERE id = {id}")
         } else {
-            format!("UPDATE {name} SET n = n + 1 WHERE id = {id}")
+            let vector = if table == 1 { ", v = [2.0, 3.0]" } else { "" };
+            format!("UPDATE {name} SET n = n + 1{vector} WHERE id = {id}")
         });
         let life = &mut self.lives[at];
         life.living = !delete;
@@ -856,25 +970,29 @@ impl Family {
             .collect()
     }
 
-    /// A PURGE by the name of one life, or by a name no row ever had. It takes that life, if a
-    /// row, a version or an event of it is there, and all that name what it takes. A deleted child
-    /// that left its vector alone tells no name and no parent: no such PURGE means it for certain,
-    /// and so nothing goes for its sake.
+    /// A PURGE by the name of one life or, where no other had it, its key; or by a name no row ever
+    /// had. It takes that life, if a row, a version or an event of it is there, and all that name
+    /// what it takes. A deleted child that left its vectors alone is not there: nothing goes for
+    /// its sake.
     fn purge(&mut self) {
         let there = |life: &Life| life.living || life.versions + life.events > 0;
-        let picked = match self.below(8) {
+        let picked = match self.below(12) {
             0 => self.one(|all, at| all[at].living),
             1..5 => self.one(|all, at| there(&all[at]) && !all[at].living),
+            5..8 => self.one(|all, at| all[at].table == 1 && !there(&all[at])),
             _ => None,
         };
         let table = match picked {
             Some(at) => self.lives[at].table,
             None => [0, 0, 1, 2][self.below(4)],
         };
-        let name = match picked {
-            Some(at) => self.lives[at].name.clone(),
-            None => "nobody".into(),
+        let by_key = table == 1 && self.below(4) > 0;
+        let condition = match picked {
+            Some(at) if by_key => format!("id = {}", self.lives[at].id),
+            Some(at) => format!("name = '{}'", self.lives[at].name),
+            None => "name = 'nobody'".into(),
         };
+        let picked = picked.filter(|at| there(&self.lives[*at]));
         let mut selected: Vec<usize> = picked.into_iter().collect();
         let mut next = 0;
         while let Some(&at) = selected.get(next) {
@@ -887,10 +1005,7 @@ impl Family {
         let taken: Vec<usize> = selected.iter().flat_map(|at| self.under_key(*at)).collect();
 
         let told = purge_notices(&self.db, "g");
-        let erased = self.run(format!(
-            "PURGE FROM {} WHERE name = '{name}'",
-            TABLES[table]
-        ));
+        let erased = self.run(format!("PURGE FROM {} WHERE {condition}", TABLES[table]));
         if table == 2 {
             let what = &self.what;
             assert_eq!(erased, selected.len() as u64, "{what}rows erased, by name");
@@ -930,6 +1045,18 @@ impl Family {
             };
             sorted(names.into_iter().map(name).collect())
         };
+        for column in ["v", "w"] {
+            let sql = format!("SELECT name FROM c ORDER BY {column} <=> [1.0, 1.0] LIMIT 1000");
+            let of = self
+                .lives
+                .iter()
+                .filter(|life| life.table == 1 && life.living);
+            assert_eq!(
+                read(rows(&self.db, &sql).concat()),
+                sorted(of.map(|life| life.name.clone()).collect()),
+                "{what}rows of c that a search by {column} finds"
+            );
+        }
         for (table, called) in TABLES.into_iter().enumerate() {
             let expected = |count: &dyn Fn(&Life) -> usize| {
                 let of = self.lives.iter().filter(|life| life.table == table);
@@ -964,8 +1091,9 @@ impl Family {
 }
 
 /// After random inserts, updates, deletes, changes of history and steps of the index, over keys
-/// used again, each PURGE by a name takes the row of that name and the rows under it: every other
-/// row, version and event is there, as a plain list of the rows that were tells it.
+/// used again, each PURGE by a name or a key takes the row it names and the rows under it: every
+/// other row, version, event and living vector is there, as a plain list of the rows that were
+/// tells it.
 #[test]
 fn a_purge_takes_what_a_plain_list_of_rows_says_it_takes() {
     for seed in 1..=60 {
