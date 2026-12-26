@@ -356,11 +356,6 @@ pub(super) fn prepare_single<'a>(
         one.set(Some(one.get() != Some(false) && one_type));
     }
     let disk = ctx.disk.filter(|_| distinct && one_type);
-    let leave = |input: Box<dyn Source + 'a>| match distinct {
-        true => cut(Box::new(Distinct { input, disk })),
-        false => cut(input),
-    };
-
     // What FROM names, and whether its rows arrive in the order asked for: the order of the
     // window when there is one, and none for rows that are grouped.
     let order = match groups {
@@ -432,68 +427,76 @@ pub(super) fn prepare_single<'a>(
         });
     }
     let say_sort = || ctx.say(|| "Sort".into());
-    if let Some(groups) = groups {
-        if !select.order_by.is_empty() {
-            say_sort();
+    // What is made of the rows: grouped, numbered by a window, or sorted if they do not arrive in
+    // order. Each works out ORDER BY and the select list.
+    rows = match (groups, window) {
+        (Some(groups), _) => {
+            if !select.order_by.is_empty() {
+                say_sort();
+            }
+            Box::new(Grouped {
+                input: rows,
+                scope,
+                groups,
+                ctx,
+                read: given.read,
+                breaker: given.gateway.breaker(),
+                counted,
+                kept,
+                most,
+            })
         }
-        let grouped = Grouped {
-            input: rows,
-            scope,
-            groups,
-            ctx,
-            read: given.read,
-            breaker: given.gateway.breaker(),
-            counted,
-            kept,
-            most,
-        };
-        return Ok((columns, leave(Box::new(grouped))));
-    }
-    if !in_order {
-        say_sort();
-    }
-    if let Some(window) = window {
-        if !select.order_by.is_empty() {
-            say_sort();
+        (None, Some(window)) => {
+            if !in_order {
+                say_sort();
+            }
+            if !select.order_by.is_empty() {
+                say_sort();
+            }
+            Box::new(Numbered {
+                input: rows,
+                scope,
+                window,
+                ctx,
+                in_order,
+                most,
+            })
         }
-        let numbered = Numbered {
-            input: rows,
-            scope,
-            window,
-            ctx,
-            in_order,
-            most,
-        };
-        return Ok((columns, leave(Box::new(numbered))));
-    }
-    if !in_order {
-        rows = Box::new(Sort {
-            input: rows,
-            scope: scope.clone(),
-            order,
-            ctx,
-            most,
-        });
-    }
-    let mut moved = moved(list, &scope);
-    carried.into_iter().for_each(|at| moved[at] = Some(width));
-    let listed = |input| -> Box<dyn Source + 'a> {
-        Box::new(Project {
-            input,
-            scope,
-            columns: list,
-            moved,
-            ctx,
-        })
+        (None, None) => {
+            if !in_order {
+                say_sort();
+                rows = Box::new(Sort {
+                    input: rows,
+                    scope: scope.clone(),
+                    order,
+                    ctx,
+                    most,
+                });
+            }
+            // Without DISTINCT the list is worked out for the rows that leave, and for no other.
+            if !distinct {
+                rows = cut(rows);
+            }
+            let mut moved = moved(list, &scope);
+            carried.into_iter().for_each(|at| moved[at] = Some(width));
+            let listed = Box::new(Project {
+                input: rows,
+                scope,
+                columns: list,
+                moved,
+                ctx,
+            });
+            if !distinct {
+                return Ok((columns, listed));
+            }
+            listed
+        }
     };
-    let rows = match distinct {
-        true => cut(Box::new(Distinct {
-            input: listed(rows),
-            disk,
-        })),
-        false => listed(cut(rows)),
-    };
-    Ok((columns, rows))
+    // Which rows leave: each once under DISTINCT, then OFFSET and LIMIT.
+    if distinct {
+        rows = Box::new(Distinct { input: rows, disk });
+    }
+    Ok((columns, cut(rows)))
 }
 
 /// Whether `select` is the one inside IN or NOT IN whose DISTINCT and ORDER BY no answer can show:
