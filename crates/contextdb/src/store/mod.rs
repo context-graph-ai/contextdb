@@ -16,6 +16,7 @@ mod changes;
 mod counts;
 mod data;
 mod disk;
+mod disk_usage;
 mod events;
 mod export;
 mod file_lock;
@@ -669,7 +670,7 @@ pub(crate) struct Store {
     /// The writer's copy of the folder's `space` file, and whether the file holds it.
     space: Mutex<(Space, bool)>,
     /// The folder's two numbers, once counted.
-    room: Arc<std::sync::OnceLock<folder::Room>>,
+    room: Arc<std::sync::OnceLock<disk_usage::Room>>,
     held: Held,
 }
 
@@ -972,7 +973,7 @@ impl Store {
                     limit_bytes,
                     ..
                 } = &mut error
-                    && let Some((used, limit)) = self.room.get().map(folder::Room::numbers)
+                    && let Some((used, limit)) = self.room.get().map(disk_usage::Room::numbers)
                 {
                     *current_bytes = used;
                     if let crate::types::Ceiling::Bytes(limit) = limit {
@@ -982,27 +983,5 @@ impl Store {
                 Err(error)
             }
         }
-    }
-
-    /// The folder's live atomic `used` counter from `room`, or `None` for an in-memory store.
-    pub(crate) fn room_atomic(&self) -> Option<u64> {
-        self.room.get().map(|room| room.numbers().0)
-    }
-
-    /// Under the readers gate held alone, removes dead `work/` folders, measures active backend
-    /// `data` plus live `work/`, publishes that exact count into `room`, and returns the count
-    /// with the held gate so no spill can reserve or release bytes while `SET DISK_LIMIT` commits.
-    pub(crate) fn reconcile_room(&self) -> Result<Option<(u64, impl Drop)>> {
-        let (Some(room), Some(backend)) = (self.room.get(), self.held.backend.upgrade()) else {
-            return Ok(None);
-        };
-        let fail = |e| failure::failed(&self.held.folder, "read", e);
-        let gate = self.dir.open("readers".as_ref(), Folder).map_err(fail)?;
-        let alone = Locked::exclusive(gate).map_err(fail)?;
-        let work = spill::sweep(&self.dir.0, None, spill::Sweep::Dead(None)).map_err(fail)?;
-        let data = backend.len().map_err(fail)?;
-        let total = data + work;
-        room.counted(total);
-        Ok(Some((total, alone)))
     }
 }

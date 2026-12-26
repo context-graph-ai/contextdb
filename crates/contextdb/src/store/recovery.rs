@@ -1,10 +1,8 @@
 use super::{Store, failure};
-use super::{folder::Locked, spill::Sweep, spill::sweep};
-use crate::system::Opening::Folder;
 use crate::types::{Ceiling, Result};
 
 /// Recovery's own disk reserve, applied only during active recovery under a finite disk limit
-/// and separate from the spill write reserve in `store/folder.rs`:
+/// and separate from the spill write reserve in `store/disk_usage.rs`:
 /// `min(limit, max(limit / 100, 64 MiB))`. `RECOVERY_FREE_MIN` (4 KiB) is the admission check,
 /// and `RECOVERY_PROBE_PAGES` (16) is a probe budget with no guarantee that freed pages are found.
 const RECOVERY_RESERVE_DIVISOR: u64 = 100;
@@ -61,7 +59,7 @@ impl Store {
         Ok(DiskState {
             finding,
             used_bytes,
-            limit: super::folder::ceiling(limit),
+            limit: super::disk_usage::ceiling(limit),
         })
     }
 
@@ -109,64 +107,5 @@ impl Store {
             wait_usage: wait.then_some(usage),
             below_target: below,
         })
-    }
-
-    /// Puts a disk limit in force: on the folder's page, for every program that grows the
-    /// folder, and in the storage library.
-    pub(crate) fn set_disk_ceiling(&self, ceiling: crate::types::Ceiling) {
-        if let Some(room) = self.room.get() {
-            room.limit(ceiling.bytes());
-        }
-        self.fit();
-    }
-
-    /// Puts a higher disk limit in force for this writer's growth of `data` alone, never on the
-    /// folder's page that other programs read, while the commit that saves it runs; `None` takes
-    /// it away. Other programs, and this writer's stores in `work/`, keep the saved limit.
-    pub(crate) fn raise_disk_ceiling_for_commit(&self, ceiling: Option<crate::types::Ceiling>) {
-        if let Some(room) = self.room.get() {
-            room.raise(ceiling);
-        }
-        self.fit();
-    }
-
-    /// With no step of any sort running, removes what dead sorts left and counts `used` again
-    /// from the files, so a growth a dead sort asked for and never made is let go. A count it
-    /// cannot make leaves the one there.
-    fn recount(&self) {
-        let Some((room, backend)) = self.room.get().zip(self.held.backend.upgrade()) else {
-            return;
-        };
-        if !backend.len().is_ok_and(|len| len != room.numbers().0) {
-            return;
-        }
-        if let Ok(gate) = self.dir.open("readers".as_ref(), Folder)
-            && let Ok(Ok(alone)) = Locked::try_exclusive(&gate)
-        {
-            if let Ok(left) = sweep(&self.dir.0, Some(room), Sweep::Dead(Some(&*backend)))
-                && let Ok(now) = backend.len()
-            {
-                room.counted(now + left);
-            }
-            let _ = alone.release();
-        }
-    }
-
-    /// Puts in the storage library, as each write begins, the length of `data` and the room the
-    /// folder has left, never above the limit: bytes a sort in `work/` gave back are usable again.
-    pub(super) fn fit(&self) {
-        let Some((used, limit)) = self.room.get().map(super::folder::Room::numbers) else {
-            return;
-        };
-        let len = self
-            .held
-            .backend
-            .upgrade()
-            .and_then(|b| b.len().ok())
-            .unwrap_or(used);
-        let left = limit
-            .bytes()
-            .map(|limit| limit - used.min(limit).saturating_sub(len));
-        self.data().set_file_size_limit(left);
     }
 }

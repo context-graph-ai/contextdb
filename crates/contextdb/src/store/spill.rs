@@ -18,9 +18,11 @@
 #[cfg(test)]
 mod tests;
 
+use super::data::{DataFile, Plain};
+use super::disk_usage::Room;
 use super::failure::Failed;
-use super::folder::{DataFile, Plain, Room};
 use super::record::spill_row as row;
+use super::unfinished_files::Removed;
 use super::*;
 use crate::system::{self, Opening};
 use crate::types::Damage;
@@ -68,7 +70,7 @@ impl<'v> StatementSpill<'v> {
     /// Whether a streaming write may try an early `IN`-list spill: permitted when the disk limit
     /// is unlimited or unreadable, or when a known finite limit has at least `WRITE_RESERVE_CAP`
     /// (16 MiB) remaining (declined if usage cannot be measured). Distinct from
-    /// `folder::write_reserve` (`min(limit / 10, cap)`): on a 40 MiB limit the write reserve is
+    /// `disk_usage::write_reserve` (`min(limit / 10, cap)`): on a 40 MiB limit the write reserve is
     /// 4 MiB while this heuristic still asks for 16 MiB remaining. Neither check guarantees that
     /// the next commit fits.
     pub(crate) fn ample_room(&self) -> bool {
@@ -81,7 +83,7 @@ impl<'v> StatementSpill<'v> {
         };
         self.view
             .folder_bytes()
-            .is_ok_and(|used| limit.saturating_sub(used) >= super::folder::WRITE_RESERVE_CAP)
+            .is_ok_and(|used| limit.saturating_sub(used) >= super::disk_usage::WRITE_RESERVE_CAP)
     }
 
     /// What a holder needs free to move: a store's opening, or once it is open, a batch.
