@@ -38,6 +38,7 @@ pub(crate) fn waiting_partition(read: &dyn Read, column: &VectorColumn) -> Resul
     })?;
     Ok(due)
 }
+
 pub(crate) fn write_waiting(
     changes: &mut ChangeSet,
     catalog: &Catalog,

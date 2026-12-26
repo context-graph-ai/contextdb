@@ -11,7 +11,6 @@ use super::ivf::build::{self, Build};
 use super::ivf::grouped_blocks;
 use super::partition::{self, Partition};
 use super::partition_limit::{position, tuples};
-use super::purge::erased_from;
 use super::ungrouped_blocks;
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table, VectorColumn};
@@ -433,8 +432,34 @@ fn remove_emptied_partition(
     }
     let mut held = quota.lease(0, "empty partition")?;
     abandon_build(changes, vector, emptied, dimension, &mut held)?;
-    departed(changes, (vector, number), None, quota, None)?;
+    // Every row has left the partition and its blocks are gone, so for each row the note that it
+    // left goes, and the list of where its slots are.
+    let _keys = quota.lease(3 * crate::store::KEY_LIMIT as u64, "departed keys")?;
+    let mut cursor = Key::from_bytes(&[]);
+    while let Some(key) = next_departed_key(&*changes, (vector, number), &cursor)? {
+        changes.delete_vector(VectorRecord::Departed(vector, number, &key))?;
+        changes.delete_vector(VectorRecord::SlotPlaces(vector, number, &key))?;
+        cursor = key;
+    }
     Ok(())
+}
+
+/// The first key from `from` on whose row has departed from a slot in a block of this partition.
+pub(super) fn next_departed_key(
+    read: &dyn Read,
+    (vector, partition): (VectorId, u32),
+    from: &Key,
+) -> Result<Option<Key>> {
+    let mut next = None;
+    let from = VectorRecord::Departed(vector, partition, from);
+    read.vectors(from, &mut |record, _| {
+        next = match record {
+            VectorRecord::Departed(v, p, key) if (v, p) == (vector, partition) => Some(key.clone()),
+            _ => None,
+        };
+        Ok(false)
+    })?;
+    Ok(next)
 }
 
 /// The staged rows whose vector leaves a key tuple or arrives under one, in the order of
@@ -566,53 +591,4 @@ pub(super) fn abandon_build(
         }
     }
     Ok(())
-}
-
-/// Deletes a partition's `Departed` records of noted rows, leapfrogging the two sorted runs
-/// through the store's typed lower-bound note seek, with every one, and its `SlotPlaces` record,
-/// when `table` is `None`.
-/// With `into`, keeps each deleted key there and stops at [`build::STEP_SLOTS`] of them: true
-/// when it stopped there, so that a call again goes on after them.
-pub(super) fn departed(
-    changes: &mut ChangeSet,
-    (id, partition): (VectorId, u32),
-    table: Option<crate::store::TableId>,
-    quota: &Quota,
-    mut into: Option<(&mut Vec<Key>, &mut Lease)>,
-) -> Result<bool> {
-    let _keys = quota.lease(3 * crate::store::KEY_LIMIT as u64, "departed keys")?;
-    let mut cursor = Key::from_bytes(&[]);
-    loop {
-        let (mut next, from) = (None, VectorRecord::Departed(id, partition, &cursor));
-        changes.vectors(from, &mut |record, _| {
-            next = match record {
-                VectorRecord::Departed(v, p, key) if (v, p) == (id, partition) => Some(key.clone()),
-                _ => None,
-            };
-            Ok(false)
-        })?;
-        let Some(key) = next else { return Ok(false) };
-        let chosen = match table {
-            Some(table) => erased_from(changes, table, &key, quota)?,
-            None => Some(key.clone()),
-        };
-        let Some(chosen) = chosen else {
-            return Ok(false);
-        };
-        if chosen == key {
-            changes.delete_vector(VectorRecord::Departed(id, partition, &key))?;
-            if table.is_none() {
-                changes.delete_vector(VectorRecord::SlotPlaces(id, partition, &key))?;
-            }
-            if let Some((keys, held)) = into.as_mut() {
-                held.room(&mut **keys, usize::MAX)?;
-                held.grow(key.as_bytes().len() as u64)?;
-                keys.push(key.clone());
-                if keys.len() as u64 == build::STEP_SLOTS {
-                    return Ok(true);
-                }
-            }
-        }
-        cursor = chosen;
-    }
 }

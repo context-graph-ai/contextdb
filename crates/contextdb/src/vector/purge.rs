@@ -5,18 +5,19 @@ use super::calculation::binary_code::{code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockWriter};
 use super::calculation::centroids;
 use super::calculation::quantized_vector::quantized_len;
+use super::ivf::build;
 use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, Place};
 use super::partition::{self, Grouped, Partition};
 use super::ungrouped_blocks;
-use super::write::{abandon_build, departed};
+use super::write::{abandon_build, next_departed_key};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
-use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
+use crate::store::{ChangeSet, KEY_LIMIT, Key, Read, TableId, VectorId, VectorRecord};
 use crate::types::{Damage, Error, Result};
 
-/// Hands `each` the key of every `Departed` record of `table`'s vectors, or with `only` that key's
-/// for each record of it: the rows deleted earlier whose vectors are still kept in blocks.
+/// Hands `each` the key of every `Departed` record of `table`'s vectors: the rows deleted earlier
+/// whose vectors are still kept in blocks.
 pub(crate) fn for_each_departed_key(
     read: &dyn Read,
     table: &Table,
@@ -25,27 +26,12 @@ pub(crate) fn for_each_departed_key(
     for column in &table.vectors {
         partition::for_each(read, column, None, &mut |_, p| {
             let mut cursor = Key::from_bytes(&[]);
-            loop {
-                let mut next = None;
-                let from = VectorRecord::Departed(column.id, p.number, &cursor);
-                read.vectors(from, &mut |record, _| {
-                    next = match record {
-                        VectorRecord::Departed(v, n, key) if (v, n) == (column.id, p.number) => {
-                            Some(key.clone())
-                        }
-                        _ => None,
-                    };
-                    Ok(false)
-                })?;
-                match next {
-                    Some(key) => {
-                        each(&key)?;
-                        // The least key past it.
-                        cursor = Key::from_bytes(&[key.as_bytes(), &[0]].concat());
-                    }
-                    None => return Ok(true),
-                }
+            while let Some(key) = next_departed_key(read, (column.id, p.number), &cursor)? {
+                each(&key)?;
+                // The least key past it.
+                cursor = Key::from_bytes(&[key.as_bytes(), &[0]].concat());
             }
+            Ok(true)
         })?;
     }
     Ok(())
@@ -83,8 +69,8 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
                     let mut room = quota.lease(0, "purge partition")?;
                     let (mut keys, mut more) = (Vec::new(), true);
                     while more {
-                        let into = Some((&mut keys, &mut room));
-                        more = departed(changes, (id, p.number), Some(table.id), quota, into)?;
+                        let (at, into) = ((id, p.number), (&mut keys, &mut room));
+                        more = take_departed_keys(changes, at, table.id, quota, into)?;
                         if keys.is_empty() {
                             break;
                         }
@@ -105,11 +91,42 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
     Ok(())
 }
 
+/// Deletes the partition's `Departed` records of the rows this erase takes, and adds their keys
+/// to `keys`, whose bytes `held` takes. It stops at [`build::STEP_SLOTS`] keys and answers true
+/// then: what it took is gone, so a call again finds the rest. It leaps between the partition's
+/// sorted keys and the erase's.
+fn take_departed_keys(
+    changes: &mut ChangeSet,
+    (id, partition): (VectorId, u32),
+    table: TableId,
+    quota: &Quota,
+    (keys, held): (&mut Vec<Key>, &mut Lease),
+) -> Result<bool> {
+    let _keys = quota.lease(3 * KEY_LIMIT as u64, "departed keys")?;
+    let mut cursor = Key::from_bytes(&[]);
+    while let Some(key) = next_departed_key(&*changes, (id, partition), &cursor)? {
+        let Some(chosen) = erased_from(changes, table, &key, quota)? else {
+            break;
+        };
+        if chosen == key {
+            changes.delete_vector(VectorRecord::Departed(id, partition, &key))?;
+            held.room(keys, usize::MAX)?;
+            held.grow(key.as_bytes().len() as u64)?;
+            keys.push(key);
+            if keys.len() as u64 == build::STEP_SLOTS {
+                return Ok(true);
+            }
+        }
+        cursor = chosen;
+    }
+    Ok(false)
+}
+
 /// The first key from `from` whose vectors this erase takes: one it took, or one whose row
 /// was deleted earlier and whose vectors left behind it selected.
-pub(super) fn erased_from(
+fn erased_from(
     changes: &ChangeSet,
-    table: crate::store::TableId,
+    table: TableId,
     from: &Key,
     quota: &Quota,
 ) -> Result<Option<Key>> {
