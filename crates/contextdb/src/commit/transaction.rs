@@ -205,7 +205,7 @@ impl OpenStore {
     /// Brings the write's rows up to the newest commit and fires its triggers.
     ///
     /// 1. If another commit overtook the write, the write is laid over the newest moment and
-    ///    its declarations run again (`rebase`).
+    ///    its declarations run again (`move_onto_last_committed_state`).
     /// 2. A long write, written through in parts, ends its current part, so its triggers read
     ///    every note it made.
     /// 3. The triggers fire.
@@ -222,7 +222,7 @@ impl OpenStore {
             let (changes, passes) = (&mut staged.changes, &mut staged.passes);
             self.part(changes, &staged.catalog, &staged.quota, passes)
         };
-        let rebased = self.rebase(&mut staged);
+        let rebased = self.move_onto_last_committed_state(&mut staged);
         let overtaken = match rebased.and_then(|overtaken| part(&mut staged).map(|()| overtaken)) {
             Ok(overtaken) => overtaken,
             Err(error) => return Err(self.refuse_write_and_delete_old_events(guard, staged, error)),

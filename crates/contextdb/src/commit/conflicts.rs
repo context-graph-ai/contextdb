@@ -14,7 +14,10 @@ impl OpenStore {
     ///   A refusal of that second run refuses the commit.
     /// - Every row it changed or guarded must be as it was when the transaction began. If a
     ///   commit since changed one, the commit is refused as a conflict.
-    pub(crate) fn rebase(&self, staged: &mut Staged) -> Result<Option<View>> {
+    pub(crate) fn move_onto_last_committed_state(
+        &self,
+        staged: &mut Staged,
+    ) -> Result<Option<View>> {
         let CommittedState {
             view,
             catalog: tables,
