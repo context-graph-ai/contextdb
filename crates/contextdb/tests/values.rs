@@ -269,7 +269,9 @@ fn each_row_gets_an_id_of_its_own() {
 
 #[test]
 fn ids_rise_in_the_order_of_the_rows() {
-    const START: u64 = 1_700_000_000_123;
+    // In the year 2100: ids rise through the whole process, so a test beside this one that makes
+    // ids by the machine's clock must not be ahead of this one's.
+    const START: u64 = 4_102_444_800_123;
     let now = Arc::new(AtomicU64::new(START));
     let options = support::clock_options(Arc::new(support::Millis(now.clone())));
     let db = support::open_with(&support::folder("rising-ids"), options).expect("open the store");
