@@ -253,11 +253,11 @@ pub(crate) enum VectorRecord<'a> {
     /// A row that had a sealed slot in a partition has left it: the partition's number and the
     /// row's key. The value is how many slots had been sealed into the partition's tail by
     /// then, so every slot of that key sealed earlier is stale.
-    Left(VectorId, u32, &'a Key),
+    Departed(VectorId, u32, &'a Key),
     /// The slots a row's key holds in a partition: the partition's number and the row's key. The
     /// value is the number each slot's block is kept under, the block's and the slot's, four
     /// bytes each, low byte first, so an erasure reaches exactly the blocks that hold the key.
-    Slot(VectorId, u32, &'a Key),
+    SlotPlaces(VectorId, u32, &'a Key),
 }
 
 /// A number the store keeps for the vector part.

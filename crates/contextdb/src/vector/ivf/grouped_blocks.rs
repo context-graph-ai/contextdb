@@ -246,7 +246,7 @@ pub(in crate::vector) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) 
         writer.push_slot(key, &slots[*at as usize * len..][..len]);
         step.held
             .grow((key.as_bytes().len() + size_of::<(Key, [u32; 3])>()) as u64)?;
-        step.slots
+        step.slot_places
             .push((key.clone(), Some([build.number, place.block, place.slot])));
         build.counts[*to as usize] += 1;
         left -= 1;

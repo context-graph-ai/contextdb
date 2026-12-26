@@ -119,7 +119,7 @@ struct Count {
 /// For every staged row of a table with a VECTOR column, the row as the change set's committed
 /// moment has it is compared with the row as staged. A vector that is new, changed, or under
 /// other partition key values goes on its partition's pending list; the list it was on, if it
-/// was on one, lets it go, and a vector that was on none leaves a sealed slot, which a `Left`
+/// was on one, lets it go, and a vector that was on none leaves a sealed slot, which a `Departed`
 /// record says from then on. A partition is made when its first vector arrives and removed,
 /// with every record kept for it, when its last one leaves. A row whose vector and partition
 /// key values are as they were stages nothing.
@@ -254,10 +254,10 @@ fn apply_moves<S: AsRef<[u8]>>(
             // The row leaves a sealed slot: every slot of its key sealed so far is stale. A
             // running build keeps the departure in force at its source view.
             let fence = changes.base().commit().0 + 1;
-            let record = VectorRecord::Left(moved.vector, left.number, &moved.row);
+            let record = VectorRecord::Departed(moved.vector, left.number, &moved.row);
             let mut through = (0, 0);
             if let Some((_, source)) = left.building {
-                let at = |v: &[u8]| build::left_at(&*changes, left, v);
+                let at = |v: &[u8]| build::decode_departed(&*changes, left, v);
                 if let Some([last, before]) = partition::kept(&*changes, record, at)?.transpose()? {
                     through = if last.1 <= source { last } else { before };
                 }
@@ -567,8 +567,8 @@ pub(super) fn abandon(
     Ok(())
 }
 
-/// Deletes a partition's `Left` records of noted rows, leapfrogging the two sorted runs
-/// through the store's typed lower-bound note seek, with every one, and its `Slot` record,
+/// Deletes a partition's `Departed` records of noted rows, leapfrogging the two sorted runs
+/// through the store's typed lower-bound note seek, with every one, and its `SlotPlaces` record,
 /// when `table` is `None`.
 /// With `into`, keeps each deleted key there and stops at [`build::STEP_SLOTS`] of them: true
 /// when it stopped there, so that a call again goes on after them.
@@ -582,10 +582,10 @@ pub(super) fn departed(
     let _keys = quota.lease(3 * crate::store::KEY_LIMIT as u64, "departed keys")?;
     let mut cursor = Key::from_bytes(&[]);
     loop {
-        let (mut next, from) = (None, VectorRecord::Left(id, partition, &cursor));
+        let (mut next, from) = (None, VectorRecord::Departed(id, partition, &cursor));
         changes.vectors(from, &mut |record, _| {
             next = match record {
-                VectorRecord::Left(v, p, key) if (v, p) == (id, partition) => Some(key.clone()),
+                VectorRecord::Departed(v, p, key) if (v, p) == (id, partition) => Some(key.clone()),
                 _ => None,
             };
             Ok(false)
@@ -599,9 +599,9 @@ pub(super) fn departed(
             return Ok(false);
         };
         if chosen == key {
-            changes.delete_vector(VectorRecord::Left(id, partition, &key))?;
+            changes.delete_vector(VectorRecord::Departed(id, partition, &key))?;
             if table.is_none() {
-                changes.delete_vector(VectorRecord::Slot(id, partition, &key))?;
+                changes.delete_vector(VectorRecord::SlotPlaces(id, partition, &key))?;
             }
             if let Some((keys, held)) = into.as_mut() {
                 held.room(&mut **keys, usize::MAX)?;

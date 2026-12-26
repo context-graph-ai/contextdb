@@ -187,8 +187,8 @@ pub(super) fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
         | VectorRecord::Assigned(column, ..)
         | VectorRecord::Binary(column, ..)
         | VectorRecord::Mean(column, _)
-        | VectorRecord::Left(column, ..)
-        | VectorRecord::Slot(column, ..) => column,
+        | VectorRecord::Departed(column, ..)
+        | VectorRecord::SlotPlaces(column, ..) => column,
     };
     let mut count = 0;
     view.vectors(from, &mut |record, _| {
@@ -201,24 +201,25 @@ pub(super) fn records_from(view: &View, from: VectorRecord<'_>) -> usize {
     count
 }
 
-/// Closes the store: how many slots its `Slot` records note in blocks the partition keeps
-/// no more, and how many `Left` records the column keeps.
+/// Closes the store: how many slots its `SlotPlaces` records note in blocks the partition keeps
+/// no more, and how many `Departed` records the column keeps.
 fn loose(folder: &Path, db: Database) -> (usize, usize) {
     let (store, _, column, p) = beneath(folder, db);
     let (view, none, mut loose) = (store.view().unwrap(), Key::from_bytes(&[]), 0);
     let live = |&[under, block, _]: &[u32; 3]| {
         (under == p.number && block >= p.first) || p.ivf.is_some_and(|g| g.number == under)
     };
-    let slots = VectorRecord::Slot(column, p.number, &none);
-    let ours = |r: &VectorRecord| matches!(r, VectorRecord::Slot(c, n, _) if (*c, *n) == (column, p.number));
+    let slots = VectorRecord::SlotPlaces(column, p.number, &none);
+    let ours = |r: &VectorRecord| matches!(r, VectorRecord::SlotPlaces(c, n, _) if (*c, *n) == (column, p.number));
     view.vectors(slots, &mut |record, value| {
-        loose += usize::from(ours(&record)) * partition::slots(value).filter(|s| !live(s)).count();
+        loose +=
+            usize::from(ours(&record)) * partition::slot_places(value).filter(|s| !live(s)).count();
         Ok(ours(&record))
     })
     .unwrap();
     (
         loose,
-        records_from(&view, VectorRecord::Left(column, 0, &none)),
+        records_from(&view, VectorRecord::Departed(column, 0, &none)),
     )
 }
 
@@ -584,7 +585,7 @@ pub(super) fn met(test: &str, damage: Damage, saved: &HashMap<&str, Vec<u8>>) ->
                 }
                 Damage::Left(_, bytes) => {
                     let key = Key::from_values(&[Value::Int64(1)], &[]).expect("the stale row");
-                    let record = VectorRecord::Left(column, entry.number, &key);
+                    let record = VectorRecord::Departed(column, entry.number, &key);
                     put(&store, &quota, record, vec![0; bytes]);
                 }
                 _ => unreachable!(),

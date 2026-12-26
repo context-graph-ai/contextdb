@@ -656,7 +656,7 @@ fn a_partition_that_empties_leaves_no_record_of_its_ivf_or_its_build() {
                 VectorRecord::Assigned(column, 0, 0),
                 VectorRecord::Binary(column, 0, 0),
                 VectorRecord::Mean(column, 0),
-                VectorRecord::Left(column, 0, &none),
+                VectorRecord::Departed(column, 0, &none),
             ];
             kinds.map(|from| records_from(&view, from)).to_vec()
         };

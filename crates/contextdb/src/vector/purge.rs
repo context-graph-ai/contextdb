@@ -15,7 +15,7 @@ use crate::schema::{Catalog, Table};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Error, Result};
 
-/// Hands `each` the key of every `Left` record of `table`'s vectors, or with `only` that key's
+/// Hands `each` the key of every `Departed` record of `table`'s vectors, or with `only` that key's
 /// for each record of it: the rows deleted earlier whose sealed vectors are still kept.
 pub(crate) fn left_behind(
     read: &dyn Read,
@@ -27,10 +27,10 @@ pub(crate) fn left_behind(
             let mut cursor = Key::from_bytes(&[]);
             loop {
                 let mut next = None;
-                let from = VectorRecord::Left(column.id, p.number, &cursor);
+                let from = VectorRecord::Departed(column.id, p.number, &cursor);
                 read.vectors(from, &mut |record, _| {
                     next = match record {
-                        VectorRecord::Left(v, n, key) if (v, n) == (column.id, p.number) => {
+                        VectorRecord::Departed(v, n, key) if (v, n) == (column.id, p.number) => {
                             Some(key.clone())
                         }
                         _ => None,
@@ -52,7 +52,7 @@ pub(crate) fn left_behind(
 }
 
 /// Erasure repairs vector-derived records before the commit, including in Caller mode: each
-/// erased row's slots are found through its `Slot` record and blanked, and only what they
+/// erased row's slots are found through its `SlotPlaces` record and blanked, and only what they
 /// touched is worked out again.
 pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -> Result<()> {
     let changed = changes
@@ -121,7 +121,7 @@ pub(super) fn erased_from(
     })
 }
 
-/// Blanks the slots of `keys`, erased rows of partition `p`, in the blocks their `Slot`
+/// Blanks the slots of `keys`, erased rows of partition `p`, in the blocks their `SlotPlaces`
 /// records name, and works out again what those slots touched: the IVF's total and the
 /// centroids and codes of the groups that lost one, and the codes of the tail blocks blanked,
 /// or of every tail block when the mean moved.
@@ -136,9 +136,9 @@ fn repair(
     // record and charged at its exact capacity before the list grows; grouped by block.
     let mut slots: Vec<(u32, u32, u32, usize)> = Vec::new();
     for (at, key) in keys.iter().enumerate() {
-        let record = VectorRecord::Slot(id, p.number, key);
+        let record = VectorRecord::SlotPlaces(id, p.number, key);
         let held = partition::kept(&*changes, record, |v| {
-            for [under, block, slot] in partition::slots(v) {
+            for [under, block, slot] in partition::slot_places(v) {
                 room.room(&mut slots, usize::MAX)?;
                 slots.push((under, block, slot, at));
             }

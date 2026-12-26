@@ -275,8 +275,8 @@ enum Kind {
     Assigned = 6,
     Binary = 7,
     Mean = 8,
-    Left = 9,
-    Slot = 37,
+    Departed = 9,
+    SlotPlaces = 37,
 }
 
 impl Kind {
@@ -284,7 +284,8 @@ impl Kind {
     const ALL: [Kind; 11] = {
         use Kind::*;
         [
-            Block, Partition, Pending, Ivf, Centroids, Build, Assigned, Binary, Mean, Left, Slot,
+            Block, Partition, Pending, Ivf, Centroids, Build, Assigned, Binary, Mean, Departed,
+            SlotPlaces,
         ]
     };
 
@@ -348,11 +349,12 @@ pub(super) fn vector(record: VectorRecord<'_>) -> Vec<u8> {
             let numbers = [number(column.0), number(partition)];
             [&[Kind::Mean as u8][..], numbers.as_flattened()].concat()
         }
-        VectorRecord::Left(column, partition, row) | VectorRecord::Slot(column, partition, row) => {
-            let kind = if matches!(record, VectorRecord::Left(..)) {
-                Kind::Left
+        VectorRecord::Departed(column, partition, row)
+        | VectorRecord::SlotPlaces(column, partition, row) => {
+            let kind = if matches!(record, VectorRecord::Departed(..)) {
+                Kind::Departed
             } else {
-                Kind::Slot
+                Kind::SlotPlaces
             } as u8;
             let numbers = [number(column.0), number(partition)];
             [&[kind][..], numbers.as_flattened(), &row.0].concat()
@@ -384,12 +386,12 @@ pub(super) fn vector_of<'a>(stored: &[u8], key: &'a mut Key) -> Option<VectorRec
         Kind::Assigned => VectorRecord::Assigned(column, number(5)?, number(9)?),
         Kind::Binary => VectorRecord::Binary(column, number(5)?, number(9)?),
         Kind::Mean => VectorRecord::Mean(column, number(5)?),
-        Kind::Left | Kind::Slot => {
+        Kind::Departed | Kind::SlotPlaces => {
             let partition = number(5)?;
             key.0.extend_from_slice(&stored[9..]);
             match kind {
-                Kind::Left => VectorRecord::Left(column, partition, key),
-                _ => VectorRecord::Slot(column, partition, key),
+                Kind::Departed => VectorRecord::Departed(column, partition, key),
+                _ => VectorRecord::SlotPlaces(column, partition, key),
             }
         }
     })

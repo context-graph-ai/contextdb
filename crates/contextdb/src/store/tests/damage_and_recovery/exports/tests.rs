@@ -18,7 +18,7 @@ fn each_export_batch_holds_one_drain_and_one_copy_of_each_record() {
         };
         changes.put_event(commit, change).unwrap();
         let row = key(&[text(name)]);
-        let slot = VectorRecord::Slot(VectorId(1), 1, &row);
+        let slot = VectorRecord::SlotPlaces(VectorId(1), 1, &row);
         changes.put_vector(slot, body.as_bytes().to_vec()).unwrap();
         changes.put_schema(name, body.as_bytes().to_vec()).unwrap();
     }

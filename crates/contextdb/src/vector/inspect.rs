@@ -341,18 +341,18 @@ pub(crate) fn verify_record(
                 };
                 for at in 0..len {
                     let key = data.key(at);
-                    // Every slot a row holds is noted in the row's `Slot` record.
+                    // Every slot a row holds is noted in the row's `SlotPlaces` record.
                     let here = [number, block, at as u32];
-                    let noted = |v: &[u8]| partition::slots(v).any(|slot| slot == here);
+                    let noted = |v: &[u8]| partition::slot_places(v).any(|slot| slot == here);
                     if !key.as_bytes().is_empty()
-                        && kept(read, Slot(id, p.number, &key), noted)? != Some(true)
+                        && kept(read, SlotPlaces(id, p.number, &key), noted)? != Some(true)
                     {
                         return Err(damage());
                     }
-                    let at_left = |v: &[u8]| build::left_at(read, p, v);
+                    let at_left = |v: &[u8]| build::decode_departed(read, p, v);
                     if !key.as_bytes().is_empty()
                         && !read.contains(table.id, &key)?
-                        && kept(read, Left(id, p.number, &key), at_left)?
+                        && kept(read, Departed(id, p.number, &key), at_left)?
                             .transpose()?
                             .is_none()
                     {
@@ -384,8 +384,10 @@ pub(crate) fn verify_record(
                     }))
             })?
         }
-        Left(_, number, _) => return build::left_at(read, &owner(number)?.0, bytes).map(drop),
-        Slot(_, number, _) => {
+        Departed(_, number, _) => {
+            return build::decode_departed(read, &owner(number)?.0, bytes).map(drop);
+        }
+        SlotPlaces(_, number, _) => {
             owner(number)?;
             !bytes.is_empty() && bytes.len().is_multiple_of(12)
         }

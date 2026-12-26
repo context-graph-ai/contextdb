@@ -60,7 +60,7 @@ pub(crate) struct Grouped {
     /// How many slots its blocks hold, the slots rows have left behind since among them.
     pub slots: u64,
     /// The partition's `sealed` when the build that made it began. A row that left its slot
-    /// since, a `Left` record of that value or a greater, leaves a slot of this IVF stale.
+    /// since, a `Departed` record of that value or a greater, leaves a slot of this IVF stale.
     pub upto: u64,
 }
 
@@ -266,7 +266,7 @@ pub(super) fn selected(
     Ok(found.into_values().collect())
 }
 
-/// Notes in `key`'s `Slot` record of partition `p` the slot `at` when given: the number its
+/// Notes in `key`'s `SlotPlaces` record of partition `p` the slot `at` when given: the number its
 /// block is kept under, the block's and the slot's. Of the slots noted before, those in no
 /// block of `p` any more are let go: only its tail from `first`, its IVF and the IVF being
 /// built hold blocks. A key left with no slot has no record. The copy is allocated at its exact
@@ -278,7 +278,7 @@ pub(super) fn update_slot_places(
     at: Option<[u32; 3]>,
     held: &mut Lease,
 ) -> Result<()> {
-    let record = VectorRecord::Slot(vector, p.number, key);
+    let record = VectorRecord::SlotPlaces(vector, p.number, key);
     let live = |held: &&[u8]| {
         let [under, block] =
             [0, 4].map(|at| u32::from_le_bytes(held[at..at + 4].try_into().unwrap()));
@@ -308,8 +308,8 @@ pub(super) fn update_slot_places(
     staged
 }
 
-/// The slots a `Slot` record notes.
-pub(super) fn slots(value: &[u8]) -> impl Iterator<Item = [u32; 3]> + '_ {
+/// The slots a `SlotPlaces` record notes.
+pub(super) fn slot_places(value: &[u8]) -> impl Iterator<Item = [u32; 3]> + '_ {
     let number = |at: &[u8]| u32::from_le_bytes(at.try_into().unwrap());
     value
         .chunks_exact(12)

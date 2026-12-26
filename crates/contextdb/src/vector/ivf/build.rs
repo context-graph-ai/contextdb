@@ -33,7 +33,7 @@ pub(in crate::vector) const MEASURED: u32 = 128;
 /// More bytes than the fields of a build's record take besides its lists.
 const FIELDS: u64 = 256;
 
-/// The most `Left` records one step removes.
+/// The most `Departed` records one step removes.
 const SWEPT: usize = 4096;
 
 /// Bytes of a build's record before its lists.
@@ -65,7 +65,7 @@ pub(in crate::vector) enum Phase {
     },
     /// Everything is written: the next step makes the IVF the one in force.
     Switch { gap: u32, probes: u32, width: u8 },
-    /// The IVF is in force. The next steps remove the `Left` records the build applied, then
+    /// The IVF is in force. The next steps remove the `Departed` records the build applied, then
     /// let go of the slots its rows held in what it replaced, from the IVF's block `block` on,
     /// and the last removes the build's record.
     Sweep { block: u32 },
@@ -95,8 +95,8 @@ pub(crate) struct Step {
     /// outlive what they were read from.
     pub(in crate::vector) puts: Vec<(VectorRecord<'static>, Vec<u8>)>,
     pub(in crate::vector) removes: Vec<VectorRecord<'static>>,
-    /// The keys of the partition's `Left` records the step removes.
-    pub(in crate::vector) left: Vec<(Key, u64)>,
+    /// The keys of the partition's `Departed` records the step removes.
+    pub(in crate::vector) departed: Vec<(Key, u64)>,
     /// What the partition's record takes from the step: nothing, or the IVF the step
     /// puts in force.
     pub(in crate::vector) switch: Option<Grouped>,
@@ -104,8 +104,8 @@ pub(crate) struct Step {
     pub(in crate::vector) centroids: Vec<f32>,
     /// The finished packed members' total, staged under this build's number.
     pub(in crate::vector) mean: Option<ivf::Total>,
-    /// The keys whose `Slot` records the step writes again, each with the slot it packed.
-    pub(in crate::vector) slots: Vec<(Key, Option<[u32; 3]>)>,
+    /// The keys whose `SlotPlaces` records the step writes again, each with the slot it packed.
+    pub(in crate::vector) slot_places: Vec<(Key, Option<[u32; 3]>)>,
     /// How many vectors the step finished: those it packed.
     pub(in crate::vector) done: u64,
     /// The comparisons assigning made, apart from `done`.
@@ -310,11 +310,11 @@ pub(crate) fn prepare(
         at: (partition.number, None),
         puts: Vec::new(),
         removes: Vec::new(),
-        left: Vec::new(),
+        departed: Vec::new(),
         switch: None,
         centroids: Vec::new(),
         mean: None,
-        slots: Vec::new(),
+        slot_places: Vec::new(),
         done: 0,
         compared: 0,
         held: quota.lease(0, "maintenance")?,
@@ -469,11 +469,13 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     for record in &step.removes {
         changes.delete_vector(*record)?;
     }
-    for (key, fence) in &step.left {
-        let record = VectorRecord::Left(vector, partition.number, key);
-        if kept(&*changes, record, |v| left_at(&*changes, &partition, v))?
-            .transpose()?
-            .is_some_and(|[(_, now), _]| now == *fence)
+    for (key, fence) in &step.departed {
+        let record = VectorRecord::Departed(vector, partition.number, key);
+        if kept(&*changes, record, |v| {
+            decode_departed(&*changes, &partition, v)
+        })?
+        .transpose()?
+        .is_some_and(|[(_, now), _]| now == *fence)
         {
             changes.delete_vector(record)?;
             // Its stale slots went with the switch: only those still in a block stay noted.
@@ -511,7 +513,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         partition.building = None;
     }
     // After the switch, so that the slots of what it replaced are let go of.
-    for (key, at) in &step.slots {
+    for (key, at) in &step.slot_places {
         partition::update_slot_places(changes, (vector, &partition), key, *at, &mut held)?;
     }
     if partition != was {
@@ -657,7 +659,7 @@ pub(super) fn stale(ground: &Ground<'_>, place: u32, sealed: u64, key: &Key) -> 
     let (inside, upto) = build.from.map_or((0, 0), |from| (from.blocks, from.upto));
     Ok(key.as_bytes().is_empty()
         || (build.stale
-            && left(ground, key)?.is_some_and(|left| {
+            && departed_at(ground, key)?.is_some_and(|left| {
                 (place >= inside && sealed < left) || (place < inside && left >= upto)
             })))
 }
@@ -673,9 +675,9 @@ pub(in crate::vector) fn moved(ground: &Ground<'_>, step: &mut Step, mut build: 
 /// When the row of this key last left a sealed slot of the partition through the build's
 /// source view: how many slots had been sealed into the partition's tail by then, `None` when
 /// it never did. A record that disagrees with its partition or view is damage.
-fn left(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
-    let record = VectorRecord::Left(ground.column.id, ground.partition.number, key);
-    let at = |v: &[u8]| left_at(ground.read, &ground.partition, v);
+fn departed_at(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
+    let record = VectorRecord::Departed(ground.column.id, ground.partition.number, key);
+    let at = |v: &[u8]| decode_departed(ground.read, &ground.partition, v);
     let found = kept(ground.read, record, at)?.transpose()?;
     let source = ground.partition.building.map_or(0, |(_, source)| source);
     let through = |p: [(u64, u64); 2]| p.into_iter().find(|(_, f)| (1..=source).contains(f));
@@ -685,7 +687,7 @@ fn left(ground: &Ground<'_>, key: &Key) -> Result<Option<u64>> {
 /// A row's last departure and, while a build runs, the last through its source view: each a
 /// sealed position and commit fence, the second zero when unset. A record that is not 32
 /// bytes, or is not bounded by its partition and view, is damage.
-pub(in crate::vector) fn left_at(
+pub(in crate::vector) fn decode_departed(
     read: &dyn Read,
     p: &Partition,
     value: &[u8],
@@ -798,13 +800,13 @@ fn release(
     (number, blocks): (u32, u32),
     mut block: u32,
 ) -> Result<u32> {
-    while block < blocks && step.slots.len() < SWEPT {
+    while block < blocks && step.slot_places.len() < SWEPT {
         let record = VectorRecord::Block(step.work.vector, number, block);
         grouped_blocks::with_block(ground.read, record, ground.dimension, &mut |slots| {
             for at in (0..slots.len()).filter(|at| !slots.key(*at).as_bytes().is_empty()) {
                 step.held
                     .grow((slots.key(at).as_bytes().len() + 64) as u64)?;
-                step.slots.push((slots.key(at), None));
+                step.slot_places.push((slots.key(at), None));
             }
             Ok(())
         })?;
@@ -819,16 +821,16 @@ fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
     let (vector, number) = (step.work.vector, ground.partition.number);
     let cutoff = ground.partition.building.map_or(0, |(_, source)| source);
     let first = Key::from_values(&[], &[])?;
-    let (held, left) = (&mut step.held, &mut step.left);
-    let from = VectorRecord::Left(vector, number, &first);
+    let (held, left) = (&mut step.held, &mut step.departed);
+    let from = VectorRecord::Departed(vector, number, &first);
     ground.read.vectors(from, &mut |record, value| {
-        let VectorRecord::Left(column, partition, key) = record else {
+        let VectorRecord::Departed(column, partition, key) = record else {
             return Ok(false);
         };
         if (column, partition) != (vector, number) {
             return Ok(false);
         }
-        let [(_, fence), _] = left_at(ground.read, &ground.partition, value)?;
+        let [(_, fence), _] = decode_departed(ground.read, &ground.partition, value)?;
         if fence <= cutoff {
             held.room(left, SWEPT)?;
             held.grow(key.as_bytes().len() as u64)?;
@@ -841,10 +843,10 @@ fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
         .ivf
         .filter(|g| g.number == ground.build.number);
     let blocks = (ground.build.number, ivf.map_or(0, |g| g.blocks));
-    if step.left.is_empty() {
+    if step.departed.is_empty() {
         block = release(ground, step, blocks, block)?;
     }
-    if step.left.is_empty() && block >= blocks.1 {
+    if step.departed.is_empty() && block >= blocks.1 {
         step.removes.push(VectorRecord::Build(vector, number));
     } else {
         let mut build = copy(ground, step)?;
@@ -873,7 +875,7 @@ pub(in crate::vector) struct Build {
     /// before that count.
     pub upto: u64,
     /// Whether any of them had been left behind by its row, so that every slot's key is
-    /// looked up among the partition's `Left` records. No row is read.
+    /// looked up among the partition's `Departed` records. No row is read.
     pub stale: bool,
     /// Kept centroids, live outside assignments, and the packed members' sum.
     pub reusing: bool,
