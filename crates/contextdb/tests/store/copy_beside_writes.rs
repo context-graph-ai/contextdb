@@ -135,26 +135,31 @@ fn a_purge_while_a_copy_is_filled_does_not_wait_and_the_copy_starts_over() {
     copy_with_two_purges("purge-beside-copy", being_filled);
 }
 
+/// The writing program of the two tests below. It stops as it saves its PURGE of the rows 1 and 2,
+/// before that is on the disk.
+fn purges_when_told(folder: &Path) {
+    let purging = Arc::new(AtomicBool::new(false));
+    let armed = purging.clone();
+    let mut options = contextdb::DatabaseOpenOptions::default();
+    options.storage = Some(support::storage(move |call| {
+        if matches!(call, Call::Sync) && armed.swap(false, SeqCst) {
+            support::say("saving");
+            support::hear();
+        }
+    }));
+    let db = support::open_with(folder, options).unwrap();
+    support::say("open");
+    support::hear();
+    purging.store(true, SeqCst);
+    support::run(&db, "PURGE FROM t WHERE id < 3");
+    support::say("purged");
+}
+
 #[test]
 fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over() {
     const TEST: &str = "copy_beside_writes::a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over";
     if let Some(role) = support::role() {
-        // Stops as it saves the PURGE, before that is on the disk.
-        let purging = Arc::new(AtomicBool::new(false));
-        let armed = purging.clone();
-        let mut options = contextdb::DatabaseOpenOptions::default();
-        options.storage = Some(support::storage(move |call| {
-            if matches!(call, Call::Sync) && armed.swap(false, SeqCst) {
-                support::say("saving");
-                support::hear();
-            }
-        }));
-        let db = support::open_with(&role.folder, options).unwrap();
-        support::say("open");
-        support::hear();
-        purging.store(true, SeqCst);
-        support::run(&db, "PURGE FROM t WHERE id < 3");
-        return support::say("purged");
+        return purges_when_told(&role.folder);
     }
     let around = support::folder("purge-by-a-dead-writer");
     let (folder, dest) = (around.join("store"), around.join("copy"));
@@ -192,6 +197,64 @@ fn a_purge_whose_writer_died_before_it_ended_the_readers_makes_a_copy_start_over
     support::close(copy);
     assert_eq!(report.started_over, 1, "once for the PURGE");
     assert_eq!(*restarts.heard.lock().unwrap(), [1]);
+}
+
+#[test]
+fn a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row() {
+    const TEST: &str = "copy_beside_writes::a_purge_saved_while_a_copy_is_published_leaves_no_copy_with_a_purged_row";
+    if let Some(role) = support::role() {
+        return purges_when_told(&role.folder);
+    }
+    let around = support::folder("purge-beside-publication");
+    let (folder, dest) = (around.join("store"), around.join("copy"));
+    support::close(Arc::into_inner(three_rows(&folder, Default::default())).unwrap());
+    let mut writer = Child::start(TEST, "writer", &folder);
+    writer.expect("open");
+    writer.ask("purge", "saving");
+    let readers = folder.join("readers");
+    let (publishing, published) = mpsc::channel();
+    let (go, held) = mpsc::channel::<()>();
+    let (once, held) = (AtomicBool::new(true), Mutex::new(held));
+    let (watched, gate) = (around.clone(), File::open(&readers).unwrap());
+    // The copy holds this lock while it moves what it filled to its destination.
+    let in_publication =
+        move || being_filled(&watched) && gate.try_lock().map(|()| gate.unlock().unwrap()).is_err();
+    let (session, _restarts) = copying(&folder, in_publication, move || {
+        if once.swap(false, SeqCst) {
+            publishing.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+        }
+    });
+    let there_before = std::thread::scope(|scope| {
+        let copy = scope.spawn(|| session.export_snapshot(&dest));
+        // The copy stops as it is published, or waits for the PURGE, or is there before it is saved.
+        let there_before = loop {
+            if published.try_recv().is_ok() {
+                writer.tell("save");
+                // Once it is saved, the PURGE asks for this lock to end the readers.
+                writer.blocked_on(&readers);
+                writer.kill();
+                go.send(()).unwrap();
+                break false;
+            }
+            let waits = support::blocked_on(std::process::id(), &readers);
+            let there = dest.exists();
+            if waits || there {
+                writer.ask("save", "purged");
+                break there;
+            }
+            std::thread::yield_now();
+        };
+        copy.join().unwrap().expect("a PURGE does not end a copy");
+        there_before
+    });
+    let copy = support::open(&dest);
+    assert_eq!(
+        support::ids(&copy, "SELECT id FROM t ORDER BY id"),
+        if there_before { vec![1, 2, 3] } else { vec![3] },
+        "a copy that appears after the PURGE was saved holds no erased row"
+    );
+    support::close(copy);
 }
 
 #[test]
