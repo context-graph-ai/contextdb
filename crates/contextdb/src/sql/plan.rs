@@ -54,7 +54,7 @@ impl Report {
             Self::VectorIndexes => ("SHOW VECTOR_INDEXES", true, [false; 3]),
             Self::VectorPartitions => ("SHOW VECTOR_PARTITIONS", true, [true, false, true]),
             Self::ContentSize => ("SHOW CONTENT_SIZE", true, [false; 3]),
-            Self::StatementStatistics => ("SHOW STATEMENT_STATISTICS", true, [true, false, true]),
+            Self::StatementStatistics => ("SHOW STATEMENT_STATISTICS", true, [false, false, true]),
             Self::ReadCacheShare => ("SHOW READ_CACHE_SHARE", false, [false; 3]),
             Self::Events => ("SHOW EVENTS", true, [false, true, true]),
             Self::Sinks => ("SHOW SINKS", true, [false; 3]),
