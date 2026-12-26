@@ -16,7 +16,7 @@ use crate::sql::ast::{BinOp, ColumnRef, Select, UnaryOp};
 use crate::sql::{Expr, Plan, holds};
 use crate::types::{
     ColumnDef, ColumnType, Error, Result, Uuid, Value, excerpt, heap_bytes, json_bytes,
-    timestamp_millis, vector_numbers,
+    json_heap_bytes, timestamp_millis, vector_numbers,
 };
 
 #[cfg(test)]
@@ -500,20 +500,12 @@ fn worked<'a>(
         Expr::Cast { expr, to } => cast(&*value(expr)?, *to)?,
         Expr::Field { json, key, as_text } => {
             let (json, key) = (value(json)?, value(key)?);
-            let field = match (json.as_ref(), key.as_ref()) {
-                (Value::Json(json), Value::Text(key)) => json.get(key.as_str()),
-                (Value::Json(json), Value::Int64(at)) => {
-                    usize::try_from(*at).ok().and_then(|at| json.get(at))
-                }
-                _ => None,
-            };
-            match field {
+            match field_of(&json, &key) {
                 None => Value::Null,
                 Some(Json::Null) if *as_text => Value::Null,
                 Some(field) => {
                     if intermediate {
-                        ctx.kept
-                            .cover(heap_bytes(&json) * if *as_text { 18 } else { 1 })?;
+                        ctx.kept.cover(field_bytes(field, *as_text))?;
                     }
                     match (field, as_text) {
                         (Json::String(text), true) => Value::Text(text.clone()),
@@ -718,12 +710,36 @@ pub(crate) fn most_bytes(expr: &Expr, scope: &Scope, row: &[Value], ctx: &EvalCo
             };
             first.map_or(0, heap_bytes)
         }
-        // A field is no larger than the JSON value it is taken from.
-        Expr::Field { json, as_text, .. } => {
-            most_bytes(json, scope, row, ctx).saturating_mul(if *as_text { 18 } else { 1 })
-        }
+        Expr::Field { json, key, as_text } => match (&**json, &**key) {
+            (Expr::Column(column), Expr::Literal(key)) => {
+                let at = scope.find(column).ok();
+                let field = at.and_then(|(at, _)| field_of(row.get(at)?, key));
+                field.map_or(0, |field| field_bytes(field, *as_text))
+            }
+            // A field is no larger than the JSON value it is taken from.
+            _ => most_bytes(json, scope, row, ctx).saturating_mul(if *as_text { 18 } else { 1 }),
+        },
         // Everything else gives a number, a truth, a time or NULL.
         _ => 0,
+    }
+}
+
+/// The part of a JSON value that `->` and `->>` name.
+fn field_of<'v>(json: &'v Value, key: &Value) -> Option<&'v Json> {
+    match (json, key) {
+        (Value::Json(json), Value::Text(key)) => json.get(key.as_str()),
+        (Value::Json(json), Value::Int64(at)) => json.get(usize::try_from(*at).ok()?),
+        _ => None,
+    }
+}
+
+/// The most memory that taking this field out needs: a copy of it, or with `->>` its text. A
+/// byte is written as up to six, and text that grows is there three times over while it moves.
+fn field_bytes(field: &Json, as_text: bool) -> u64 {
+    match field {
+        Json::String(text) if as_text => text.len() as u64,
+        _ if as_text => 18 * (size_of::<Json>() as u64 + json_heap_bytes(field)),
+        _ => json_heap_bytes(field),
     }
 }
 
