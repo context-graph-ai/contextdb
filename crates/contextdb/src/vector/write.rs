@@ -339,7 +339,7 @@ fn apply_moves<S: AsRef<[u8]>>(
     // Cleanup follows arrivals, after the row part and its owned moves have left memory.
     for ((vector, _), Touched { now: emptied, .. }) in &mut touched {
         if emptied.live == 0 {
-            empty(changes, catalog, *vector, emptied, quota)?;
+            remove_emptied_partition(changes, catalog, *vector, emptied, quota)?;
             counts.entry(*vector).or_default().change -= 1;
             *emptied = Partition::default();
         }
@@ -411,7 +411,7 @@ fn apply_moves<S: AsRef<[u8]>>(
 
 /// Removes a partition's tail blocks, codes, mean, IVF, build and departed-row records,
 /// including records staged by this commit; its caller removes the partition entry.
-fn empty(
+fn remove_emptied_partition(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     vector: VectorId,
@@ -431,7 +431,7 @@ fn empty(
         }
     }
     let mut held = quota.lease(0, "empty partition")?;
-    abandon(changes, vector, emptied, dimension, &mut held)?;
+    abandon_build(changes, vector, emptied, dimension, &mut held)?;
     departed(changes, (vector, number), None, quota, None)?;
     Ok(())
 }
@@ -549,7 +549,7 @@ fn touch<'a>(
     })
 }
 
-pub(super) fn abandon(
+pub(super) fn abandon_build(
     changes: &mut ChangeSet,
     vector: VectorId,
     partition: &Partition,

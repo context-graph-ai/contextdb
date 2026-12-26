@@ -226,7 +226,7 @@ pub(crate) fn pending_count(read: &dyn Read, column: &VectorColumn) -> Result<u6
 }
 
 /// Whether the IVF record requires a rebuild. Its temporary bytes are always counted against the quota.
-fn repair(
+fn ivf_is_damaged(
     read: &dyn Read,
     vector: VectorId,
     partition: &Partition,
@@ -256,7 +256,7 @@ pub(crate) fn unindexed_work(
         if partition.building.is_some()
             || partition.unindexed > 0
             || due(&partition, u64::from(partition.unindexed), column, vectors)
-            || repair(read, column.id, &partition, held)?
+            || ivf_is_damaged(read, column.id, &partition, held)?
         {
             held.room(&mut found, usize::MAX)?;
             held.grow(tuple.as_bytes().len() as u64)?;
@@ -328,7 +328,7 @@ pub(crate) fn prepare(
     }) else {
         let pending = u64::from(partition.unindexed);
         let due = due(&partition, pending, column, vectors)
-            || repair(read, vector, &partition, &mut step.held)?;
+            || ivf_is_damaged(read, vector, &partition, &mut step.held)?;
         return Ok(due.then_some(step));
     };
     step.at.1 = Some((build.number, build.steps));
@@ -378,7 +378,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
     let mut held = step.held;
     let build = match Build::read(&*changes, vector, partition.number, dimension, &mut held) {
         Err(crate::types::Error::StoreCorrupted { .. }) if step.at.1.is_none() => {
-            let sweep = discard(changes, vector, &mut partition)?;
+            let sweep = discard_damaged_build(changes, vector, &mut partition)?;
             changes.put_vector(entry, partition.encode())?;
             sweep
         }
@@ -388,7 +388,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
         let pending = u64::from(partition.unindexed);
         if build.is_some()
             || !(due(&partition, pending, &step.column, vectors)
-                || repair(&*changes, vector, &partition, &mut held)?)
+                || ivf_is_damaged(&*changes, vector, &partition, &mut held)?)
         {
             return Ok(0);
         }
@@ -410,7 +410,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
                     < u64::from(g.groups).pow(2)
         });
         if let Some(g) = keep
-            && !repair(&*changes, vector, &partition, &mut held)?
+            && !ivf_is_damaged(&*changes, vector, &partition, &mut held)?
             && kept(&*changes, VectorRecord::Ivf(vector, g.number), |v| {
                 v[v.len() - 8..].iter().any(|byte| *byte != 0)
             })? == Some(true)
@@ -527,7 +527,7 @@ pub(crate) fn stage_step(step: Step, changes: &mut ChangeSet, vectors: u64) -> R
 /// of slots in the build's blocks are let go of as the next build packs their rows. A build
 /// that has switched in its IVF owes its sweep: it is answered with the sweep begun again,
 /// from the IVF's first block, and the rest of its records are the IVF's.
-fn discard(
+fn discard_damaged_build(
     changes: &mut ChangeSet,
     vector: VectorId,
     partition: &mut Partition,
@@ -634,7 +634,7 @@ pub(crate) fn progress(
         Some(build) if build.needing > 0 => Ok((0, 1, 1)),
         Some(build) => Ok((build.unpacked(), 1, 0)),
         None if due(&partition, u64::from(partition.unindexed), column, vectors)
-            || repair(read, work.vector, &partition, held)? =>
+            || ivf_is_damaged(read, work.vector, &partition, held)? =>
         {
             Ok((partition.slots + partition.ivf.map_or(0, |g| g.slots), 1, 0))
         }

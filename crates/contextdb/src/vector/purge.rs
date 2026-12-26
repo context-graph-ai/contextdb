@@ -9,7 +9,7 @@ use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, Place};
 use super::partition::{self, Grouped, Partition};
 use super::ungrouped_blocks;
-use super::write::{abandon, departed};
+use super::write::{abandon_build, departed};
 use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, Table};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorRecord};
@@ -89,11 +89,11 @@ pub(crate) fn erase(changes: &mut ChangeSet, catalog: &Catalog, quota: &Quota) -
                             break;
                         }
                         if p.building.is_some() {
-                            abandon(changes, id, &p, dim, &mut room)?;
+                            abandon_build(changes, id, &p, dim, &mut room)?;
                             p.building = None;
                             changes.put_vector(VectorRecord::Partition(id, &tuple), p.encode())?;
                         }
-                        repair(changes, (id, &p, dim), &keys, &mut room)?;
+                        blank_slots(changes, (id, &p, dim), &keys, &mut room)?;
                         let bytes = keys.iter().map(|key| key.as_bytes().len() as u64).sum();
                         room.shrink(bytes);
                         keys.clear();
@@ -125,7 +125,7 @@ pub(super) fn erased_from(
 /// records name, and works out again what those slots touched: the IVF's total and the
 /// centroids and codes of the groups that lost one, and the codes of the tail blocks blanked,
 /// or of every tail block when the mean moved.
-fn repair(
+fn blank_slots(
     changes: &mut ChangeSet,
     (id, p, dim): (VectorId, &Partition, usize),
     keys: &[Key],
@@ -211,7 +211,7 @@ fn repair(
         room.shrink(3 * BLOCK_BYTES as u64);
     }
     if let (Some(g), Some(ivf)) = (g.filter(|_| many), ivf.as_mut()) {
-        regroup(changes, (id, g, dim), ivf, &changed, room)?;
+        recompute_centroids(changes, (id, g, dim), ivf, &changed, room)?;
     }
     let mean = match &total {
         Some(total) if moved => {
@@ -239,7 +239,7 @@ fn repair(
 /// Works out again, from their blocks as they are now, the centroids of the groups of `ivf`
 /// that lost a slot and the codes of the blocks those groups span; a group left with no slot
 /// is given no place.
-fn regroup(
+fn recompute_centroids(
     changes: &mut ChangeSet,
     (id, g, dim): (VectorId, Grouped, usize),
     ivf: &mut Ivf,
