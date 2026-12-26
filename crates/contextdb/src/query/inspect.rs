@@ -626,7 +626,7 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         Some(Compaction::None) => (text("NONE"), None, None),
         Some(Compaction::Percent { change, tombstone }) => (text("PERCENT"), change, tombstone),
     };
-    let in_force = column.compaction();
+    let in_force = column.effective_compaction();
     let state = parts.iter().map(|part| part.state).max();
     let state = state.unwrap_or(State::Idle);
     let (slot_bytes, index_bytes) = (sum(|part| part.slot_bytes)?, sum(|part| part.index_bytes)?);
@@ -643,11 +643,11 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
         whole(sum(|part| part.live)?),
         whole(slot_bytes.checked_add(index_bytes)?),
         text(&key_columns(column)),
-        optional(column.limit().map(u64::from)),
+        optional(column.effective_max_partitions().map(u64::from)),
         whole(count(|part| part.live > 0)),
-        text(mode_name(column.mode())),
+        text(mode_name(column.effective_search_mode())),
         optional(column.indexing_threshold),
-        whole(column.index_at()),
+        whole(column.effective_indexing_threshold()),
         optional(column.probes.map(u64::from)),
         declared,
         percent(change),
@@ -892,14 +892,17 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let k = search.most.saturating_add(further);
     let (mode, reader) = (&select.use_vector, given.gateway.identity());
     let (bound, filter) = search::bound(select, &given.ctx);
-    let mode = mode.unwrap_or_else(|| vector.mode());
+    let mode = mode.unwrap_or_else(|| vector.effective_search_mode());
     let scope = Scope::new(table, search.qualifier, vector, given);
     // A narrowed handle is told nothing the state of the index decides: no partition is planned.
     let narrowed = !reader.is_admin();
     let mut lines = vec![
         format!("search: {}", table.vector_ref(vector)),
         format!("requested_mode: {}", mode_name(mode)),
-        format!("effective_indexing_threshold: {}", vector.index_at()),
+        format!(
+            "effective_indexing_threshold: {}",
+            vector.effective_indexing_threshold()
+        ),
         format!("partition_key_columns: {}", key_columns(vector)),
     ];
     if let Some(n) = vector.probes {
@@ -946,7 +949,9 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let allowed: u64 = planned.iter().map(|partition| partition.live).sum();
     // AUTO over fewer vectors than the column's size is EXACT, as the search settles it.
     let resolved = match mode {
-        VectorSearchMode::Auto if allowed < vector.index_at() => VectorSearchMode::Exact,
+        VectorSearchMode::Auto if allowed < vector.effective_indexing_threshold() => {
+            VectorSearchMode::Exact
+        }
         mode => mode,
     };
     // A narrowed handle is told no count of vectors or partitions.

@@ -149,7 +149,7 @@ fn column(table: &Table, at: usize) -> String {
         // The limit on partitions refuses writes, so it is printed for every column with a
         // PARTITION_KEY, whether or not it was written. The clauses after it are printed only
         // when they were written.
-        if let Some(limit) = vector.limit() {
+        if let Some(limit) = vector.effective_max_partitions() {
             let key = list(&vector.partition_key, |key| name(key));
             text.push_str(&format!(" PARTITION_KEY ({key}) MAX_PARTITIONS {limit}"));
         }

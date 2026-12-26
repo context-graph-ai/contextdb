@@ -147,7 +147,7 @@ pub(crate) enum Compaction {
 
 /// INDEXING_THRESHOLD of a column that declares none: a comparison of every vector of this many
 /// takes about a hundredth of a second on one core, and past it the IVFs are worth using.
-const DEFAULT_INDEX_AT: u64 = 100_000;
+const DEFAULT_INDEXING_THRESHOLD: u64 = 100_000;
 /// A partition is given its first IVF when it holds this share of INDEXING_THRESHOLD: one in
 /// a hundred, so that the IVFs of a store spread over many partitions are in place before
 /// AUTO begins to use them.
@@ -159,31 +159,32 @@ impl VectorColumn {
     /// The most partitions the column may have: what was declared, 256 when a PARTITION_KEY
     /// was declared with no MAX_PARTITIONS, and `None` for a column with no PARTITION_KEY,
     /// which has its one partition and no limit to meet.
-    pub(crate) fn limit(&self) -> Option<u32> {
+    pub(crate) fn effective_max_partitions(&self) -> Option<u32> {
         let partitioned = !self.partition_key.is_empty();
         partitioned.then(|| self.max_partitions.unwrap_or(DEFAULT_MAX_PARTITIONS))
     }
 
     /// The mode a search of the column runs in when its statement has no USE VECTOR.
-    pub(crate) fn mode(&self) -> VectorSearchMode {
+    pub(crate) fn effective_search_mode(&self) -> VectorSearchMode {
         self.search_mode.unwrap_or_default()
     }
 
     /// INDEXING_THRESHOLD in force: what was declared, else 100,000. The count of vectors in the
     /// selected partitions together from which AUTO uses their IVFs.
-    pub(crate) fn index_at(&self) -> u64 {
-        self.indexing_threshold.unwrap_or(DEFAULT_INDEX_AT)
+    pub(crate) fn effective_indexing_threshold(&self) -> u64 {
+        self.indexing_threshold
+            .unwrap_or(DEFAULT_INDEXING_THRESHOLD)
     }
 
     /// How many slots a partition's ungrouped blocks hold when its first IVF is due: a hundredth
     /// of INDEXING_THRESHOLD in force and one at least, so 1,000 where nothing is declared.
     pub(crate) fn grouped_from(&self) -> u64 {
-        (self.index_at() / GROUPED_SHARE).max(1)
+        (self.effective_indexing_threshold() / GROUPED_SHARE).max(1)
     }
 
     /// CHANGE_PERCENT and TOMBSTONE_PERCENT in force, 20 and 10 where none was declared;
     /// `None` under `COMPACTION NONE`.
-    pub(crate) fn compaction(&self) -> Option<(u8, u8)> {
+    pub(crate) fn effective_compaction(&self) -> Option<(u8, u8)> {
         let (change, tombstone) = DEFAULT_COMPACTION;
         match self.compaction {
             None => Some((change, tombstone)),

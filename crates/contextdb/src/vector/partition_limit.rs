@@ -150,7 +150,7 @@ impl PartitionLimit {
         let began = self.noted.iter().filter(|note| note.began);
         for (table, column) in began.filter_map(|note| catalog.vector(note.place.0)) {
             let partitions = self.partitions.get(&column.id).copied().unwrap_or(0);
-            if let Some(limit) = column.limit()
+            if let Some(limit) = column.effective_max_partitions()
                 && partitions > u64::from(limit)
             {
                 return Err(Error::VectorPartitionLimitExceeded {

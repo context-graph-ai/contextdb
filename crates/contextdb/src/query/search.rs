@@ -171,7 +171,9 @@ impl Source for Search<'_> {
 
         let scope = Scope::new(table, self.qualifier, vector, given);
         let owned = asked.screen_owned(scope.context_leads());
-        let mode = select.use_vector.unwrap_or_else(|| vector.mode());
+        let mode = select
+            .use_vector
+            .unwrap_or_else(|| vector.effective_search_mode());
         check_reader_sees_partitions(mode, owned, table.vector_ref(vector))?;
         let count = |amount| given.gateway.compared(amount);
         let (Some(keys), on_rows) = scope.keys(filter)? else {

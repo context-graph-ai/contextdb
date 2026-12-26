@@ -125,10 +125,10 @@ pub(in crate::vector) struct Ground<'a> {
 
 /// True when an IVF is due for a partition that is building none. `vectors` is how many
 /// rows have a vector in the column, every partition together; the column is at its size when
-/// that is its `index_at` or more, or when it declares `SEARCH_MODE INDEXED`.
+/// that is its `effective_indexing_threshold` or more, or when it declares `SEARCH_MODE INDEXED`.
 ///
 /// In a column at its size: the partition has no IVF and its ungrouped blocks hold at least the
-/// column's `grouped_from` slots (a hundredth of `index_at`, and one at least); or it has a
+/// column's `grouped_from` slots (a hundredth of `effective_indexing_threshold`, and one at least); or it has a
 /// IVF of one group, holds that many slots, and a build now would give it more than one
 /// group, the square root of its slots rounding to two or more, so that a partition whose
 /// IVF already has the groups a new build would give it is never due on its size alone;
@@ -162,7 +162,7 @@ pub(in crate::vector) fn due(
         grows || behind || (out + stale) * 100 >= u64::from(change) * grouped
     };
     // A partition with no slot has nothing to group: its pending rows go into blocks first.
-    slots > 0 && pending < partition.live && column.compaction().is_some_and(reached)
+    slots > 0 && pending < partition.live && column.effective_compaction().is_some_and(reached)
 }
 
 /// True when the slots rows have left behind are alone enough for an IVF to be due: they
@@ -184,19 +184,20 @@ pub(in crate::vector) fn enough_tombstones(
         slots
     };
     let reached = |(_, share): (u8, u8)| stale * 100 >= u64::from(share) * of;
-    stale > 0 && column.compaction().is_some_and(reached)
+    stale > 0 && column.effective_compaction().is_some_and(reached)
 }
 
 /// True when the column is at its size, `vectors` being its rows with a vector.
 fn sized(column: &VectorColumn, vectors: u64) -> bool {
-    vectors >= column.index_at() || column.mode() == VectorSearchMode::Indexed
+    vectors >= column.effective_indexing_threshold()
+        || column.effective_search_mode() == VectorSearchMode::Indexed
 }
 
 /// True while a search of the nearest groups may be given this partition: the vectors
 /// outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes a
 /// IVF due. A partition with no IVF, or with one of one group, is searched whole,
 /// and so while the vectors outside its IVF are fewer than twice the column's
-/// `index_at`. Under `COMPACTION NONE` an IVF of more groups is usable unless it is marked damaged.
+/// `effective_indexing_threshold`. Under `COMPACTION NONE` an IVF of more groups is usable unless it is marked damaged.
 pub(in crate::vector) fn usable(
     read: &dyn Read,
     p: &Partition,
@@ -206,8 +207,8 @@ pub(in crate::vector) fn usable(
     let out = p.ungrouped_slots + pending;
     match p.ivf.filter(|ivf| ivf.groups > 1) {
         Some(ivf) if read.committed().marked(column.id, ivf.number) => false,
-        None => out < column.index_at().saturating_mul(2),
-        Some(ivf) => column.compaction().is_none_or(|(change, _)| {
+        None => out < column.effective_indexing_threshold().saturating_mul(2),
+        Some(ivf) => column.effective_compaction().is_none_or(|(change, _)| {
             let minimum = column.grouped_from().saturating_mul(100);
             let due = minimum.max(u64::from(change) * ivf.slots);
             out.saturating_mul(100) < due.saturating_mul(2)

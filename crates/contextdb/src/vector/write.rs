@@ -80,7 +80,8 @@ impl StagedTotals {
     ) -> Result<()> {
         for column in after.tables().iter().flat_map(|table| &table.vectors) {
             if before.vector(column.id).is_none() {
-                self.wake |= self.totals.load_column(read, column)? >= column.index_at();
+                self.wake |=
+                    self.totals.load_column(read, column)? >= column.effective_indexing_threshold();
             }
         }
         Ok(())
@@ -373,7 +374,7 @@ fn apply_moves<S: AsRef<[u8]>>(
         // A statement over the limit was refused when it ran, so this is the refusal only a
         // commit can see: another transaction made a partition while this one was open.
         if let Some((table, declared)) = catalog.vector(*vector)
-            && let Some(limit) = declared.limit()
+            && let Some(limit) = declared.effective_max_partitions()
             && now > u64::from(limit)
         {
             return Err(Error::VectorPartitionLimitExceeded {
@@ -396,7 +397,8 @@ fn apply_moves<S: AsRef<[u8]>>(
         let old_total = before.live(*vector);
         let total = result.totals.values[vector];
         let was = partition.was.unwrap_or_default();
-        result.wake |= (old_total < column.index_at()) != (total < column.index_at());
+        result.wake |= (old_total < column.effective_indexing_threshold())
+            != (total < column.effective_indexing_threshold());
         result.wake |= partition.now.building.is_none()
             && build::due(
                 &partition.now,

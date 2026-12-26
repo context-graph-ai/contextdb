@@ -139,7 +139,9 @@ pub(crate) fn plan(
         .iter()
         .try_fold(0, |sum, (_, p)| super::write::plus(read, sum, p.live))?;
     let mode = match nearest.mode {
-        VectorSearchMode::Auto if live < nearest.column.index_at() => VectorSearchMode::Exact,
+        VectorSearchMode::Auto if live < nearest.column.effective_indexing_threshold() => {
+            VectorSearchMode::Exact
+        }
         mode => mode,
     };
     let mut targets = Vec::with_capacity(partitions.len());

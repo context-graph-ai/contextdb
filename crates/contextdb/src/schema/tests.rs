@@ -230,9 +230,9 @@ fn the_index_clauses_of_a_vector_column_give_the_numbers_in_force() {
         .iter()
         .map(|vector| {
             (
-                vector.index_at(),
+                vector.effective_indexing_threshold(),
                 vector.grouped_from(),
-                vector.compaction(),
+                vector.effective_compaction(),
             )
         })
         .collect();
