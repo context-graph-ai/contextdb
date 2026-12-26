@@ -1217,3 +1217,48 @@ fn stopped(role: &support::Role) {
     let next = support::search(&reader, &sql, &query).expect("the reader's next search");
     support::say(told(&sealing, &next));
 }
+
+#[test]
+fn vectors_below_the_limit_wait_through_poll_intervals_until_the_limit_is_lowered_to_their_number()
+{
+    let now = Arc::new(AtomicU64::new(1_700_000_000));
+    let (mut options, looks) = announced_looks(&now);
+    let (told, syncs) = mpsc::channel();
+    let test = std::thread::current().id();
+    options.storage = Some(support::storage(move |call| {
+        if matches!(call, support::Call::Sync) && std::thread::current().id() != test {
+            told.send(()).ok();
+        }
+    }));
+    let db = Database::open_with_options(support::folder("forty-wait"), options).unwrap();
+    support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
+    support::run(&db, "SET MAINTENANCE_POLL_INTERVAL 1 SECONDS");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+    support::declare_docs(&db, GROUPED, AT_1000);
+    support::load_docs(&db, 1..=40, "a", gathered);
+    for poll in 1..=3 {
+        let due = now.fetch_add(60, Ordering::SeqCst) + 60;
+        // The first look at the new second starts what a poll starts; by the second that is over.
+        let seen = looks.iter().filter(|second| *second == due).take(2);
+        assert_eq!(seen.count(), 2, "the worker looks for work by itself");
+        for _ in 0..3 {
+            db.finish_background_work().unwrap();
+        }
+        assert_eq!(
+            waiting(&db),
+            40,
+            "time alone puts no vector into a block: after {poll} polls and every step there is, \
+             40 vectors under a limit of 100 still wait"
+        );
+    }
+    // A vector that waits is found like any other.
+    each_found_first(&db, 1..=40, gathered);
+
+    while syncs.try_recv().is_ok() {}
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 40");
+    // The clock stands still from here, so only the SET itself can have woken the worker.
+    until_rested(&db, &syncs, |db| waiting(db) == 0);
+    each_found_first(&db, 1..=40, gathered);
+    db.verify().unwrap();
+    support::close(db);
+}
