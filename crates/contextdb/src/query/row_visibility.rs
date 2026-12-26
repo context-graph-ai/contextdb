@@ -53,6 +53,12 @@ impl Reader {
     }
 }
 
+/// Refuses `statement`, by its name, to a handle that declared a narrowing.
+pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {
+    let statement = statement.filter(|_| !reader.is_admin()).map(str::to_owned);
+    statement.map_or(Ok(()), |statement| Err(Error::AdminRequired { statement }))
+}
+
 /// What every row is reached through: who asks, the declarations its rules are read from, what
 /// stops the read and what it is counted in. It names no view, because a write changes the rows
 /// while a filter made from it lives.

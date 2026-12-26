@@ -44,7 +44,7 @@ pub use result::QueryResult;
 pub(crate) use result::{handed, result_row, row_overhead};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
-pub(crate) use row_visibility::{Gateway, Reader, Visible};
+pub(crate) use row_visibility::{Gateway, Reader, Visible, admin};
 pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
 pub(crate) use select::run;
 pub(crate) use show::{MEMORY_FIELDS, Push, disk_row};
@@ -57,14 +57,8 @@ use std::collections::HashMap;
 use crate::memory::{Lease, Quota};
 use crate::sql::Plan;
 use crate::store::{Read, Working};
-use crate::types::{Error, Result, Value};
+use crate::types::{Result, Value};
 use select::Given;
-
-/// Refuses `statement`, by its name, to a handle that declared a narrowing.
-pub(crate) fn admin(reader: &Reader, statement: Option<&str>) -> Result<()> {
-    let statement = statement.filter(|_| !reader.is_admin()).map(str::to_owned);
-    statement.map_or(Ok(()), |statement| Err(Error::AdminRequired { statement }))
-}
 
 /// What a write reads the SELECTs inside its statement with.
 #[derive(Clone, Copy)]
