@@ -555,6 +555,63 @@ fn a_json_terminal_reports_the_session_and_unfinished_input_as_notices() {
 }
 
 #[test]
+fn a_copy_that_starts_over_prints_a_line_each_time() {
+    use clap::Parser;
+    use std::process::Command;
+    const FOLDER: &str = "CONTEXTDB_TEST_COPY_STARTS_OVER";
+    if let Some(around) = std::env::var_os(FOLDER) {
+        let around = std::path::PathBuf::from(around);
+        let folder = around.join("store");
+        let db = Arc::new(Database::open(&folder).unwrap());
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &params! {})
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1), (2)", &params! {})
+            .unwrap();
+        let args = crate::Args::parse_from(["contextdb", "store"]);
+        let mut options = args.options_for_reading();
+        options.limits.cache_share = Some(0);
+        options.observer = Some(args.printer(OUTPUT));
+        let purged = AtomicBool::new(false);
+        let (purging, beside) = (db.clone(), around.clone());
+        // Row 1 is purged inside the first read made while the folder of the copy is filled.
+        options.storage = Some(report::storage(move |call| {
+            let filled = || {
+                std::fs::read_dir(&beside).unwrap().any(|entry| {
+                    let name = entry.unwrap().file_name();
+                    name.to_string_lossy().starts_with(".contextdb-export-")
+                })
+            };
+            if matches!(call, report::Call::Read) && filled() && !purged.swap(true, SeqCst) {
+                purging
+                    .execute("PURGE FROM t WHERE id = 1", &params! {})
+                    .unwrap();
+            }
+        }));
+        let session = contextdb::ReadSession::open_with_options(&folder, options).unwrap();
+        session.export_snapshot(around.join("copy")).unwrap();
+        return;
+    }
+    let name = format!("contextdb-cli-copy-starts-over-{}", std::process::id());
+    let around = std::env::temp_dir().join(name);
+    std::fs::create_dir(&around).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::a_copy_that_starts_over_prints_a_line_each_time",
+            "--nocapture",
+        ])
+        .env(FOLDER, &around)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{printed}");
+    assert_eq!(
+        printed, "the copy starts over: a PURGE erased rows it was copying (times so far: 1)\n",
+        "one PURGE, one line, so that a copy that takes long says why"
+    );
+}
+
+#[test]
 fn every_rust_option_names_the_call_or_field_that_sets_it() {
     use contextdb::OpenOption::*;
     macro_rules! field {
