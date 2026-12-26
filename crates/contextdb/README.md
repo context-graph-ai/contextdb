@@ -2494,8 +2494,9 @@ A write that would grow the file past its limit is refused with `DiskLimitExceed
 that fits in free pages inside the file still succeeds. A write that would grow the file when the
 disk has no room is refused with `DiskFull`, the file keeps its old length, and the handle stays
 usable; free space on the disk and run the statement again. The error names the disk limit and what
-the store's files take, when there is a limit, and the bytes the disk has left. Both refusals leave
-committed work intact.
+the store's files take, when there is a limit, and the bytes the disk has left. It says that nothing
+was saved, and whether old events had already been deleted to make room under the limit. Both
+refusals leave committed work intact.
 
 Before a write is refused for the disk, reads give way to it, because a read can be run again:
 

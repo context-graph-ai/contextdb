@@ -1154,10 +1154,10 @@ io {
     },
     /// The store's disk limit allowed a file of the store, `data` or a temporary file in `spill/`,
     /// to grow, but the disk it is on had no room. The file is back at its old length, committed
-    /// work is intact, the saved events are kept and the handle stays usable. `limit_bytes` is the
-    /// disk limit, when there is one, `current_bytes` what the store's files hold together, and
-    /// `free_bytes` what this disk had left once the growth was refused.
-    #[error("disk full during {operation}: {}; nothing was saved and nothing was deleted",
+    /// work is intact and the handle stays usable. `limit_bytes` is the disk limit, when there is
+    /// one, `current_bytes` what the store's files hold together, `free_bytes` what this disk had
+    /// left once the growth was refused, and `events` what became of the saved events before it.
+    #[error("disk full during {operation}: {}; nothing was saved and {events}",
             full_disk(&limit_bytes, &current_bytes, &free_bytes))]
     #[help("free space on this disk, then run the statement again")]
     DiskFull {
@@ -1165,6 +1165,7 @@ io {
         current_bytes: u64,
         limit_bytes: Option<u64>,
         free_bytes: u64,
+        events: EventsForRoom,
     },
     /// Memory that grows with data would have passed the declared memory limit. Nothing was
     /// taken, committed work is intact, and the handle stays usable. Returned by an open whose
@@ -2268,6 +2269,16 @@ pub enum DiskHelp {
     RaiseFurther =
         "saving the higher disk limit needs more room than it gives; raise it further or remove \
          data";
+}
+}
+
+user_texts! {
+/// What a write that a full disk refused had deleted before, to make room under `DISK_LIMIT`.
+#[derive(Copy, Eq)]
+#[non_exhaustive]
+pub enum EventsForRoom {
+    Kept = "nothing was deleted";
+    OldestDeleted = "the oldest saved events were deleted to make room under DISK_LIMIT";
 }
 }
 

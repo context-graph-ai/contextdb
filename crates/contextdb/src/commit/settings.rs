@@ -74,7 +74,7 @@ fn stage_setting(
     value: Declared,
 ) -> Result<StagedUnderLock<'_>> {
     let (guard, (memory_limit, raised_disk_limit)) =
-        open.acquire_commit_lock_after_check(&|| {
+        open.acquire_commit_lock_after_check(open.deleted_for_room.load(Relaxed), &|| {
             let checked = check_setting(open, setting, value)?;
             Ok((checked.1.is_some(), checked))
         })?;

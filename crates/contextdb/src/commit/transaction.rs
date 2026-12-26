@@ -88,9 +88,10 @@ pub(super) fn run_in_own_transaction(
         open.deliveries.check_not_in_sink_call(statement)?;
     }
     let mut runs_again = 0..RUNS_AGAIN;
+    let since = open.deleted_for_room.load(Relaxed);
     let (quota, (result, mut saved)) = loop {
-        let guard =
-            open.acquire_commit_lock_with_room(&|| open.check_may_run_on_its_own(plan, &work))?;
+        let guard = open
+            .acquire_commit_lock_with_room(since, &|| open.check_may_run_on_its_own(plan, &work))?;
         let mut staged = begin_statement(guard, plan, reader)?;
         let staging_result = stage(&mut staged);
         // The program's own code runs in the commit. What it did once is not done twice.
@@ -209,6 +210,7 @@ impl<'a> StagedUnderLock<'a> {
             Err(error) => (None, error),
         };
         let StagedUnderLock { staged, guard } = self;
+        let error = guard.telling_deleted_events(error);
         if value.is_some() {
             open.tell_plug_in_commit_failed(&staged, &error);
         }

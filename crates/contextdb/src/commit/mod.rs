@@ -298,6 +298,8 @@ pub(crate) struct OpenStore {
     /// out of room; zero when there is none. It is cleared when enough pages are free, a reader
     /// holds enough pages freed by deleting events, or no saved events remain.
     free_pages_target: std::sync::atomic::AtomicU64,
+    /// How often old events were deleted for a write's room.
+    deleted_for_room: std::sync::atomic::AtomicU64,
     /// Committed retention scan progress. Only the holder of the commit lock exchanges it under
     /// this mutex.
     old_event_scan: Mutex<crate::store::Retention>,
@@ -517,6 +519,7 @@ impl OpenStore {
             held: options.held,
             numbered: Ordered::new(last_committed.commit.0),
             free_pages_target: Default::default(),
+            deleted_for_room: Default::default(),
             cancels_so_far: Default::default(),
             trigger_cancels: Default::default(),
             transactions: Arc::default(),

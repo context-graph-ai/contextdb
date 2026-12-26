@@ -102,6 +102,7 @@ impl Lock {
         Ok(Guard {
             open,
             number: mine,
+            since: open.deleted_for_room.load(Relaxed),
             _place: place,
         })
     }
@@ -112,6 +113,8 @@ impl Lock {
 pub(crate) struct Guard<'a> {
     pub(super) open: &'a OpenStore,
     number: u64,
+    /// `deleted_for_room` as the call began that holds the lock.
+    pub(super) since: u64,
     _place: crate::memory::Place<1>,
 }
 
@@ -142,7 +145,8 @@ impl OpenStore {
         {
             return self.acquire_commit_lock();
         }
-        self.acquire_commit_lock_with_room(&|| self.schema_still_valid(staged))
+        let since = self.deleted_for_room.load(Relaxed);
+        self.acquire_commit_lock_with_room(since, &|| self.schema_still_valid(staged))
     }
 
     pub(crate) fn acquire_commit_lock_for_job(&self, priority: Priority) -> Result<Guard<'_>> {

@@ -58,7 +58,7 @@ use crate::policy::{DeletedFor, DeletedFor::*, Priority, WaitingLimit, keeps_eve
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use crate::types::SinkDecl;
-use crate::user_texts::DiskHelp;
+use crate::user_texts::{DiskHelp, EventsForRoom};
 use std::num::NonZeroU64;
 
 /// Latest assessment of the jobs that can make room for a write.
@@ -118,11 +118,13 @@ impl OpenStore {
     /// oldest saved events, in commits of their own, while the disk is short of room or events
     /// are past retention, and then returns the commit lock to the caller for the write. If there
     /// is still no room, the writer waits outside the commit lock while a job can free space.
+    /// `since` is `deleted_for_room` as the call began.
     pub(super) fn acquire_commit_lock_with_room(
         &self,
+        since: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Guard<'_>> {
-        self.acquire_commit_lock_after_check(&|| Ok((false, check()?)))
+        self.acquire_commit_lock_after_check(since, &|| Ok((false, check()?)))
             .map(|(guard, ())| guard)
     }
 
@@ -130,11 +132,13 @@ impl OpenStore {
     /// immediately so its commit can use the additional room.
     pub(super) fn acquire_commit_lock_after_check<T>(
         &self,
+        since: u64,
         check: &dyn Fn() -> Result<(bool, T)>,
     ) -> Result<(Guard<'_>, T)> {
         let mut asked = false;
         loop {
-            let guard = self.acquire_commit_lock()?;
+            let mut guard = self.acquire_commit_lock()?;
+            guard.since = since;
             let (immediate, checked) = check()?;
             if immediate {
                 return Ok((guard, checked));
@@ -311,8 +315,10 @@ impl OpenStore {
     ) -> Result<bool> {
         let why = DiskShort;
         let deleted =
-            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, why, scan)? > 0;
+            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, why, scan);
+        let deleted = deleted.map_err(|error| guard.telling_deleted_events(error))? > 0;
         if deleted {
+            self.deleted_for_room.fetch_add(1, Relaxed);
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
             *locked(&self.old_event_scan) = Retention::default();
@@ -397,6 +403,16 @@ impl OpenStore {
 }
 
 impl Guard<'_> {
+    /// A refusal by a full disk says so when old events went for room since the call began.
+    pub(super) fn telling_deleted_events(&self, mut error: Error) -> Error {
+        if let Error::DiskFull { events, .. } = &mut error
+            && self.open.deleted_for_room.load(Relaxed) != self.since
+        {
+            *events = EventsForRoom::OldestDeleted;
+        }
+        error
+    }
+
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
     /// kept, the scan moves on to the next `keys` events without writing a commit. The events
