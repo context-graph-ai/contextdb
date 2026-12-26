@@ -276,6 +276,45 @@ fn sealing_advances_only_when_asked_and_in_bounded_cycles() {
     );
 }
 
+/// The vectors of the one partition of `docs` that are in no block yet.
+fn waiting(db: &Database) -> i64 {
+    support::whole(&support::the_partition(db), "unindexed_vectors")
+}
+
+#[test]
+fn a_limit_above_one_block_is_the_number_that_waits() {
+    const WIDE: usize = 512;
+    let db = support::open(&support::folder("limit-above-a-block"));
+    support::declare_docs(&db, WIDE, "");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 600");
+    let insert = |n| {
+        support::insert_doc(&db, n, "a", Some(support::vector(n, WIDE))).expect("a one-row commit");
+        waiting(&db)
+    };
+    for n in 1..=599_i64 {
+        assert_eq!(
+            insert(n),
+            n,
+            "the user set 600, so {n} vectors wait, though one block has no room for more than 491"
+        );
+    }
+    // A block of 262,144 bytes keeps, after a count of 4, a slot of 520 bytes, 4 for where its key
+    // ends and a key of 9 for each vector of 512 numbers: 491 of them.
+    assert_eq!(
+        insert(600),
+        600 - (262_144 - 4) / (520 + 4 + 9),
+        "the 600th vector sends one block of them"
+    );
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 100");
+    let left = insert(601);
+    assert!(
+        left < 100,
+        "after an insert fewer vectors wait than the user's limit of 100: {left}"
+    );
+    each_found_first(&db, (1..=601).step_by(60), |n| support::vector(n, WIDE));
+    db.verify().unwrap();
+}
+
 /// The worker's test opens its stores with the engine's worker, the default, here and not
 /// through `support::open_with`, which gives every other test the caller's cycles. It waits on
 /// the worker's own commits, never on time: the door tells it of each sync made on a thread
