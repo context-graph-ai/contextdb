@@ -226,11 +226,7 @@ impl Source for Search<'_> {
         let asked = table::Source::new(filter, ctx, given.read, visible);
         let asked = asked.named(self.qualifier);
         let asked = asked.reading(self.filtered.clone(), &its);
-        let mut path = asked.choose(&[], &[])?;
-        // The find's own reads leave a hidden row out; the row the statement names is decided
-        // once, below, by the whole WHERE.
-        let names = std::mem::take(&mut path.hidden_is_error);
-        let path = &path;
+        let path = &asked.choose(&[], &[])?;
         // A row of the answer passed both filters when it was asked about: now only what is read.
         let mut shown = reserve()?;
         let shown = Visible::new(table, given.gateway, &mut shown)?;
@@ -285,16 +281,6 @@ impl Source for Search<'_> {
         let mut decided = decide(&asked, path, on, &planned, how)?;
         if let Some(refused) = refusal(mode, &planned, &decided, table.vector_ref(vector)) {
             return Err(refused);
-        }
-        // The row the statement names is asked the whole WHERE, its distance bound too, by its
-        // own path: refused when it is hidden and passes. A handle that hides nothing skips it.
-        if names && !asked.screen_owned(false) {
-            let mut seeing = reserve()?;
-            let visible = Visible::new(table, given.gateway, &mut seeing)?;
-            let whole = table::Source::new(select.filter.as_ref(), ctx, given.read, visible);
-            let whole = whole.named(self.qualifier);
-            let whole = whole.reading(self.filtered.clone(), &self.filtered);
-            whole.check_hidden(&mut kept)?;
         }
         // Rows tied at the LIMIT's cutoff are held only while a partition is walked through its
         // index: a walk of every row reads them again, streamed, when the lookahead pair ties.
