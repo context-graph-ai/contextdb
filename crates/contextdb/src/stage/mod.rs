@@ -23,7 +23,7 @@ mod rules;
 #[cfg(test)]
 mod tests;
 pub(crate) use self::commit::{
-    check_rows_against_others, check_rows_unchanged_since, parent, stage_retention, written,
+    check_rows_against_others, check_rows_unchanged_since, parent, put_expiry_entries, written,
 };
 pub(crate) use self::counts::fill_kept_count;
 

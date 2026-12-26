@@ -13,7 +13,7 @@ use crate::schema::{Catalog, Reference, Table};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, RowGuard, StagedValues, TableId, View};
 use crate::types::{Error, Result, Value, excerpt, listed, shown};
 
-pub(crate) fn stage_retention(
+pub(crate) fn put_expiry_entries(
     changes: &mut ChangeSet,
     catalog: &Catalog,
     now: u32,
