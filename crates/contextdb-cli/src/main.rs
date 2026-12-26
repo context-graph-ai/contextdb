@@ -189,7 +189,7 @@ fn main() -> ExitCode {
     };
     let result = match &args.command {
         Some(command) => commands::run(command, &args, output).map(|ok| u8::from(!ok)),
-        None => run(path.unwrap(), &args, &definitions, output),
+        None => open_and_run_shell(path.unwrap(), &args, &definitions, output),
     };
     ExitCode::from(match result {
         Ok(code) => code,
@@ -292,7 +292,7 @@ fn read_definition_files(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refus
     }
     Ok(read)
 }
-fn run(
+fn open_and_run_shell(
     path: &Path,
     args: &Args,
     definitions: &[DefinitionFile],
