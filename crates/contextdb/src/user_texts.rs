@@ -279,7 +279,7 @@ macro_rules! user_texts {
     TooManyColumnAliases,
     #[error("a SELECT inside an expression gives one column")]
     SubqueryColumnCount,
-    #[error("a SELECT that stands for one value gives one row")]
+    #[error("more than one row returned by a subquery used as an expression")]
     SubqueryRowCount,
     #[error("a subquery has values only where its statement runs it")]
     SubqueryNotRun,
