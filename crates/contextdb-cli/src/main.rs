@@ -162,6 +162,7 @@ impl Args {
         l
     }
 }
+/// Reads what was typed, does it, and ends with the status.
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
@@ -200,6 +201,7 @@ fn main() -> ExitCode {
         Ok(definitions) => definitions,
         Err(refusal) => return output.refuse_command_line(&refusal),
     };
+    // ONE of these two
     let result = match &args.command {
         Some(command) => commands::run(command, &args, output).map(|ok| u8::from(!ok)),
         None => open_and_run_shell(path.unwrap(), &args, &definitions, output),
@@ -284,8 +286,8 @@ struct DefinitionFile {
     text: String,
 }
 
-/// Each definition file, read once. A file that cannot be read is refused; two files of one
-/// name are refused by the open.
+/// Each definition file, read once. A file that cannot be read is refused, and so are two files of
+/// one name.
 fn read_definition_files(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
     let mut read: Vec<DefinitionFile> = Vec::new();
     for file in files {
@@ -305,6 +307,7 @@ fn read_definition_files(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refus
     }
     Ok(read)
 }
+/// Opens the store, runs the shell on it until that ends, closes the store, and gives the status.
 fn open_and_run_shell(
     path: &Path,
     args: &Args,
@@ -339,6 +342,7 @@ fn open_and_run_shell(
         interval_ms: args.read_hydration_notice_ms,
         next: std::sync::atomic::AtomicU64::new(args.read_hydration_notice_ms),
     });
+    // ONE of these two: with --write the reads go through the store that is open already.
     let reader = Arc::new(match &writer {
         Some(db) => db.read_session_with_progress(args.limits_for_reading(), observer)?,
         None => {
@@ -373,6 +377,7 @@ fn open_for_writing(
         opened => (opened.as_ref().err(), false),
     };
     let store_path = path.to_owned();
+    // ONE of these three: another program writes it, others read it, or nobody is in the way.
     let waiting = match refused {
         Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: store_path }),
         Some(Error::HeldByReaders { .. }) if wait_for_readers => {
