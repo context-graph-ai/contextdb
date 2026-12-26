@@ -349,6 +349,44 @@ fn a_reader_given_the_default_memory_has_sixteen_mebibytes() {
 }
 
 #[test]
+fn a_session_of_a_program_with_a_small_limit_has_a_quarter_of_it_and_at_least_four_mebibytes() {
+    // The program's limit and what a session gets, in MiB: past 64 it has the 16 of any reader.
+    for (limit, share) in [(12, 4), (16, 4), (32, 8), (48, 12), (64, 16), (128, 16)] {
+        let folder = support::folder(&format!("session-share-{limit}"));
+        let db = support::open_limited(&folder, limit << 20);
+        support::declare(&db);
+        support::insert(&db, 1..=300);
+        let session = db.read_session(ReadLimits::default()).unwrap();
+        assert_eq!(
+            support::memory_shown(&session, "limit"),
+            Value::Int64(share << 20),
+            "under a limit of {limit} MiB"
+        );
+        let mut sorted = support::ids(&session, "SELECT id FROM t ORDER BY name DESC");
+        sorted.reverse();
+        let every: Vec<i64> = (1..=300).collect();
+        assert_eq!(sorted, every, "a sort of 300 rows has room in {share} MiB");
+        drop(session);
+        support::close(db);
+    }
+}
+
+#[test]
+fn a_session_that_declares_its_memory_has_that_much_under_a_small_limit_of_the_program() {
+    let db = support::open_limited(&support::folder("session-declared-memory"), 32 << 20);
+    let declared = ReadLimits {
+        memory: MemoryLimit::Bytes(12 << 20),
+        ..ReadLimits::default()
+    };
+    let session = db.read_session(declared).unwrap();
+    assert_eq!(
+        support::memory_shown(&session, "limit"),
+        Value::Int64(12 << 20),
+        "what the program asks for is not changed to a quarter, which is 8 MiB"
+    );
+}
+
+#[test]
 fn a_file_sessions_declaration_hides_rows_counts_and_inspection() {
     use contextdb::{ReadSession, ReadSessionOptions};
     let folder = support::folder("file-declared-visibility");

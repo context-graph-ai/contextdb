@@ -7,7 +7,9 @@ mod support;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use contextdb::{ContextId, DatabaseOpenOptions, Error, Uuid, Value, VectorIndexRef, params};
+use contextdb::{
+    ContextId, DatabaseOpenOptions, Error, QueryResult, Uuid, Value, VectorIndexRef, params,
+};
 
 use support::{Run, Shown};
 
@@ -631,6 +633,84 @@ fn a_refused_indexed_search_and_show_give_the_same_reason() {
         let sql = searched(Some(&format!("ctx = '{ctx}'")), "INDEXED");
         let refused = support::search(&db, &sql, &vector(60_001));
         support::assert_indexed_refused(refused, told, ctx);
+    }
+}
+
+/// How a partition is searched: as `EXACT` does, by its index, or not at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    Exactly,
+    Indexed,
+    Refused,
+}
+
+#[test]
+fn a_search_goes_the_way_its_explanation_says_for_every_state_of_an_index() {
+    use Found::*;
+    let clauses = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000";
+    let (folder, db) = support::built("way-of-search", 16, clauses, 1000);
+    let vector = |n| support::gathered(n, 16);
+    support::load_docs(&db, 1001..=2000, "behind", vector);
+    support::load_docs(&db, 2001..=3000, "built", vector);
+    support::load_docs(&db, 3001..=3500, "small", vector);
+    support::load_docs(&db, 3501..=3800, "small behind", vector);
+    support::index_all(&db);
+    support::load_docs(&db, 4001..=4400, "behind", vector);
+    support::load_docs(&db, 4401..=4600, "small behind", vector);
+    support::load_docs(&db, 5001..=7000, "late", vector);
+    support::load_docs(&db, 7001..=8500, "young", vector);
+    support::load_docs(&db, 8501..=8800, "small young", vector);
+    support::close(db);
+    support::raw::damage_binary_block(&folder, 0);
+    let db = support::open(&folder);
+    assert!(matches!(db.verify(), Err(Error::StoreCorrupted { .. })));
+
+    // How each partition is searched under EXACT, AUTO and INDEXED. The index of `a` is damaged.
+    // AUTO searches fewer than 1,000 vectors as EXACT does. The work a search did tells which way
+    // it went: EXACT's own, or less by the index.
+    let partitions = [
+        ("built", [Exactly, Indexed, Indexed]),
+        ("small", [Exactly, Exactly, Indexed]),
+        ("young", [Exactly, Exactly, Exactly]),
+        ("small young", [Exactly, Exactly, Exactly]),
+        ("late", [Exactly, Exactly, Refused]),
+        ("behind", [Exactly, Exactly, Refused]),
+        ("small behind", [Exactly, Exactly, Refused]),
+        ("a", [Exactly, Exactly, Refused]),
+    ];
+    for (ctx, ways) in partitions {
+        let work = |answer: &QueryResult| (answer.rows_examined(), answer.distance_evaluations());
+        let within = format!("ctx = '{ctx}'");
+        let query = vector(60_001);
+        let exact = work(&support::answer(
+            &db,
+            &searched(Some(&within), "EXACT"),
+            &query,
+        ));
+        for (mode, way) in ["EXACT", "AUTO", "INDEXED"].into_iter().zip(ways) {
+            let sql = searched(Some(&within), mode);
+            let explained = db.explain(&sql).expect("explain");
+            let lines = lines_of(&explained);
+            let said = match (
+                lines.contains(&"refusal: none"),
+                lines.contains(&"route: indexed"),
+            ) {
+                (false, _) => Refused,
+                (true, true) => Indexed,
+                (true, false) => Exactly,
+            };
+            let went = match support::search(&db, &sql, &query) {
+                Ok(answer) if work(&answer) == exact => Exactly,
+                Ok(_) => Indexed,
+                Err(Error::VectorIndexedRouteUnavailable { .. }) => Refused,
+                other => panic!("{ctx} under {mode}: {other:?}"),
+            };
+            assert_eq!(
+                (said, went),
+                (way, way),
+                "what EXPLAIN says and what the search does: {ctx} under {mode}\n{explained}"
+            );
+        }
     }
 }
 

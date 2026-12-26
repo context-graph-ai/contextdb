@@ -484,21 +484,14 @@ pub fn assert_format_refusal(error: &Error, says: &[&str]) {
 /// The history of a table that keeps no old version of a row.
 pub const NO_VERSIONS: &str = "HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST";
 
-/// Brings a store to its disk limit while something keeps old rows: 400 rows of `t`, a page each,
-/// are deleted under what `hold` returns, a read of the commit before that is not let go. The
-/// `history` of the table says whether it keeps old versions of its own too: with [`NO_VERSIONS`]
-/// only that read keeps the pages from use. One
-/// more row then takes the free pages left but those the commit of the limit takes for its
-/// setting and its two events. The limit is the file's length and `spare_pages` more.
-pub fn full_beside<T>(
-    db: &Database,
-    folder: &Path,
-    spare_pages: u64,
-    history: &str,
-    hold: impl FnOnce() -> T,
-) -> T {
+/// Declares `t` with 400 rows, a page each. `history` says whether it keeps old versions too:
+/// with [`NO_VERSIONS`] only a read keeps the pages of its deleted rows from use.
+pub fn fill_pages(db: &Database, history: &str) {
     run(db, "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS");
-    run(db, &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT) {history}"));
+    run(
+        db,
+        &format!("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT) {history}"),
+    );
     let tx = db.transaction().unwrap();
     for id in 1..=400 {
         let row = params! { "id" => id, "body" => letters(id, 3000) };
@@ -506,13 +499,32 @@ pub fn full_beside<T>(
             .unwrap();
     }
     tx.commit().unwrap();
-    let held = hold();
+}
+
+/// Deletes the rows of [`fill_pages`] and brings the store to its disk limit. One more row takes
+/// the free pages left but those the commit of the limit takes for its setting and its two events.
+/// The limit is the file's length and `spare_pages` more.
+pub fn delete_to_the_limit(db: &Database, folder: &Path, spare_pages: u64) {
     run(db, "DELETE FROM t");
     let row = params! { "id" => 2, "body" => letters(2, 750) };
     db.execute("INSERT INTO t VALUES ($id, $body)", &row)
         .expect("the free pages left hold one row");
     db.set_disk_limit(data_file(folder) + spare_pages * 4096)
         .unwrap();
+}
+
+/// Brings a store to its disk limit while what `hold` returns keeps the old rows of `t`: it is a
+/// read that began before they were deleted.
+pub fn full_beside<T>(
+    db: &Database,
+    folder: &Path,
+    spare_pages: u64,
+    history: &str,
+    hold: impl FnOnce() -> T,
+) -> T {
+    fill_pages(db, history);
+    let held = hold();
+    delete_to_the_limit(db, folder, spare_pages);
     held
 }
 

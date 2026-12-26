@@ -7,6 +7,9 @@
 use crate::types::SinkOverflowPolicy;
 use crate::user_texts::HeldByRead;
 
+#[cfg(test)]
+mod tests;
+
 /// How soon a kind of background work matters, first to last. Which job is of which is said
 /// beside the jobs.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
