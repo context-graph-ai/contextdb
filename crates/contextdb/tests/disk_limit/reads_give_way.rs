@@ -61,8 +61,10 @@ fn a_write_at_the_disk_limit_ends_a_session_held_at_one_moment_and_goes_in() {
 fn a_write_at_the_disk_limit_ends_an_idle_cursor_and_goes_in() {
     let folder = support::folder("write-ends-idle-cursor");
     let db = support::open(&folder);
-    let mut limits = ReadLimits::default();
-    limits.cursor_page_rows = 1;
+    let limits = ReadLimits {
+        cursor_page_rows: 1,
+        ..ReadLimits::default()
+    };
     let session = db.read_session(limits).unwrap();
     let mut cursor = support::full_beside(&db, &folder, 0, support::NO_VERSIONS, || {
         session
