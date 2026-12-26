@@ -315,7 +315,7 @@ fn apply_moves<S: AsRef<[u8]>>(
                     (column, dimension),
                     (tuple, *entered),
                     &mut held,
-                    entered.fill_a_block(),
+                    usize::MAX,
                     *pending,
                 )?;
                 *entered =

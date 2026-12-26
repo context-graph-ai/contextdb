@@ -80,17 +80,16 @@ impl Partition {
     /// Bytes for slots in the block the next waiting vector goes into, which takes `bytes` there:
     /// the last ungrouped block while it is open and has room for it, or a new one.
     pub(super) fn room(&self, bytes: u64) -> u64 {
-        let room = u64::from(self.ungrouped_room);
-        if self.ungrouped_end > self.closed && room > 0 && room >= bytes {
-            return room;
+        if self.is_open(bytes) {
+            u64::from(self.ungrouped_room)
+        } else {
+            BLOCK_BYTES as u64 - 4
         }
-        BLOCK_BYTES as u64 - 4
     }
 
-    /// How many of the waiting vectors, of which there is one at least, fill that block.
-    pub(super) fn fill_a_block(&self) -> usize {
-        let each = self.pending_bytes / u64::from(self.pending);
-        (self.room(each) / each).max(1) as usize
+    /// Whether the last ungrouped block is open and has room for a vector that takes `bytes` there.
+    pub(super) fn is_open(&self, bytes: u64) -> bool {
+        self.ungrouped_end > self.closed && u64::from(self.ungrouped_room) >= bytes
     }
 
     /// The record of the partition, 113 bytes, every number low byte first: `number`, `live`,

@@ -83,7 +83,7 @@ pub(crate) fn write_waiting(
         (column, dimension),
         (&work.tuple, p),
         &mut held,
-        p.fill_a_block().min(4096),
+        4096,
         pending,
     )
 }
@@ -93,8 +93,9 @@ pub(super) fn bytes(dimension: usize, key: &Key) -> u64 {
     (quantized_len(dimension) + 4 + key.as_bytes().len()) as u64
 }
 
-/// Stages the move into blocks of at most `most` of the waiting vectors of `column`'s `partition`,
-/// which is filed under `tuple`, of the `remaining` that wait over every column. Answers how many.
+/// Stages the move into one block of the waiting vectors of `column`'s `partition`, which is filed
+/// under `tuple`: the first ones in the order they are read, as many as the block takes, and at
+/// most `most`. `remaining` wait over every column. Answers how many it moved.
 pub(super) fn write_pending(
     changes: &mut ChangeSet,
     (column, dimension): (&VectorColumn, usize),
@@ -106,6 +107,7 @@ pub(super) fn write_pending(
     let (vector, number) = (column.id, partition.number);
     let first = Key::from_values(&[], &[])?;
     let (mut keys, mut slots): (Vec<Key>, Vec<u8>) = (Vec::new(), Vec::new());
+    let (mut room, mut moved_bytes) = (0, 0);
     changes.vectors(
         VectorRecord::Pending(vector, number, &first),
         &mut |record, quantized| {
@@ -118,6 +120,14 @@ pub(super) fn write_pending(
             if !valid_quantized(quantized, dimension) {
                 return Err(changes.damaged(Damage::PendingVector));
             }
+            let more = bytes(dimension, key);
+            if keys.is_empty() {
+                room = partition.room(more);
+            }
+            if moved_bytes + more > room {
+                return Ok(false);
+            }
+            moved_bytes += more;
             held.room(&mut keys, most)?;
             held.grow((key.as_bytes().len() + quantized.len()) as u64)?;
             keys.push(key.clone());
@@ -136,21 +146,9 @@ pub(super) fn write_pending(
         .filter(|g| g.groups > 1)
         .map(|g| ivf::mean(&*changes, vector, g.number, dimension, held))
         .transpose()?;
-    // Unlike the writing of groups, this holds BLOCK_BYTES throughout and the change set charges
-    // each staged record.
-    let put = |changes: &mut ChangeSet, held: &mut Lease, block, writer| {
-        let reference = mean.as_deref().map(|mean| move |_| mean);
-        let sink = |record, value| changes.put_vector(record, value);
-        let held = (held, Lease::shrink);
-        let reference = (dimension, reference);
-        put_block((vector, number, block), writer, held, reference, sink)
-    };
-
-    // Its last block is added to while it has room and is not closed. A writer is made, after
-    // the block before it is staged, with room for exactly the slots still to come, which
-    // `left` counts.
-    let open = partition.ungrouped_end > partition.closed && partition.ungrouped_room > 0;
-    let mut block = match partition.ungrouped_end.checked_sub(1) {
+    // Its last block is added to while it is not closed and has room for the first of them.
+    let open = partition.is_open(bytes(dimension, &keys[0]));
+    let block = match partition.ungrouped_end.checked_sub(1) {
         Some(last) if open => last,
         Some(last) => block::next(last).ok_or_else(|| changes.damaged(Damage::Block))?,
         None => 0,
@@ -159,34 +157,32 @@ pub(super) fn write_pending(
         grouped_blocks::block(&*changes, b, dimension)
             .map(|_| BlockWriter::new(dimension, Some(b), &keys))
     };
-    let (mut writer, mut left) = if open {
+    let (mut writer, _) = if open {
         let last = VectorRecord::Block(vector, number, block);
         partition::kept(&*changes, last, begun)?.ok_or_else(|| changes.damaged(Damage::Block))??
     } else {
         BlockWriter::new(dimension, None, &keys)
     };
-    for (done, (key, quantized)) in keys.iter().zip(slots.chunks_exact(len)).enumerate() {
-        if left == 0 {
-            // A block that was full before this call is left as it is.
-            if writer.len() > 0 {
-                put(changes, held, block, writer)?;
-            }
-            block = block::next(block).ok_or_else(|| changes.damaged(Damage::Block))?;
-            (writer, left) = BlockWriter::new(dimension, None, &keys[done..]);
-        }
+    for (key, quantized) in keys.iter().zip(slots.chunks_exact(len)) {
         writer.push_quantized(key, quantized);
         let at = [number, block, writer.len() as u32 - 1];
         partition::update_slot_places(changes, (vector, &partition), key, Some(at), held)?;
-        left -= 1;
         changes.delete_vector(VectorRecord::Pending(vector, number, key))?;
     }
     partition.ungrouped_room = BLOCK_BYTES.saturating_sub(writer.bytes()) as u32;
-    put(changes, held, block, writer)?;
+    // Unlike the writing of groups, this holds BLOCK_BYTES throughout and the change set charges
+    // each staged record.
+    put_block(
+        (vector, number, block),
+        writer,
+        (held, Lease::shrink),
+        (dimension, mean.as_deref().map(|mean| move |_| mean)),
+        |record, value| changes.put_vector(record, value),
+    )?;
     partition.ungrouped_end = block + 1;
     let moved = keys.len() as u64;
     partition.ungrouped_slots += moved;
     partition.slots_written += moved;
-    let moved_bytes: u64 = keys.iter().map(|key| bytes(dimension, key)).sum();
     partition.pending_bytes = partition
         .pending_bytes
         .checked_sub(moved_bytes)
