@@ -39,6 +39,7 @@ enum State<'a> {
 /// Whether the run succeeded, and whether an interrupt ended it.
 pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, bool) {
     let mut s = Shell::new(store, output, stop, terminal);
+    // ONE of these two
     if terminal {
         s.run_at_terminal();
         return (succeeded(true, s.refused, s.failed), false);
@@ -108,6 +109,8 @@ impl<'a> Shell<'a> {
             self.output.notice(&Notice::StatementNotEnded);
         }
     }
+    /// Whether the run succeeded. The lines are read beside the statements, so that Ctrl-C wakes a
+    /// run that waits for one.
     fn run_from_pipe(&mut self) -> bool {
         let (lines, input) = std::sync::mpsc::channel();
         let (end, reading) = (Err(io::ErrorKind::UnexpectedEof.into()), lines.clone());
@@ -142,11 +145,14 @@ impl<'a> Shell<'a> {
                     }
                 }
             }
+            // The last statement of a script needs no `;`.
             let rest = std::mem::take(&mut self.pending);
             let _ = self.run_statement(&rest);
             succeeded(false, self.refused, self.failed)
         })
     }
+    /// One line of input. A command that begins with a dot runs at once where no statement is open;
+    /// a statement runs when its `;` has come.
     pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
         self.line_number += 1;
         if self.pending.is_empty() {
@@ -165,6 +171,7 @@ impl<'a> Shell<'a> {
         self.pending.push_str(line);
         self.pending.push('\n');
         loop {
+            // As often as a whole statement stands there. ONE of these three
             match scan(&self.pending) {
                 Scan::Ends(end) => {
                     let text: String = self.pending.drain(..end).collect();
@@ -219,6 +226,7 @@ impl<'a> Shell<'a> {
     fn execute(&self, sql: &str) -> contextdb::Result<QueryResult> {
         let (params, reader) = (HashMap::new(), &self.store.reader);
         let write = |db: &Database| interrupt::with_writer(db, || db.execute(sql, &params));
+        // ONE of these three
         match (&self.state, &self.store.writer) {
             (State::Transaction(tx), Some(db)) => {
                 interrupt::with_writer(db, || tx.execute(sql, &params))
@@ -227,6 +235,8 @@ impl<'a> Shell<'a> {
             _ => interrupt::with_reader(reader, || reader.execute(sql, &params)),
         }
     }
+    /// Where a statement ends, and a command of the shell but `.quit`: what went wrong is printed,
+    /// and the run goes on or ends.
     fn print_error_and_go_on_or_end(&mut self, answer: Outcome, sql: &str) -> ControlFlow<()> {
         match answer {
             Ok(Ok(())) => {}
@@ -236,6 +246,7 @@ impl<'a> Shell<'a> {
                     .error(&e, Some((self.statement_line_number, sql)));
             }
             Ok(Err(e)) => {
+                // Whoever read the answers has left, as `head` does: nobody is there to be told.
                 if e.kind() != io::ErrorKind::BrokenPipe {
                     self.fail(&e);
                 }
@@ -249,7 +260,7 @@ impl<'a> Shell<'a> {
             ControlFlow::Continue(())
         }
     }
-    /// Ends the run as failed: the terminal, or where the answers go, does not work.
+    /// Says why the terminal, or where the answers go, does not work, and marks the run as failed.
     fn fail(&mut self, error: &impl ToString) {
         let reason = error.to_string();
         self.output.error(&Refusal::TerminalFailed { reason }, None);
