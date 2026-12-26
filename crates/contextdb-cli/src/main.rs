@@ -10,7 +10,7 @@ mod tests;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use contextdb::{
-    Database, DatabaseOpenOptions, DiskLimit, MemoryLimit, ReadLimits, ReadSession,
+    Database, DatabaseOpenOptions, DiskLimit, Error, MemoryLimit, ReadLimits, ReadSession,
     ReadSessionOptions,
 };
 use output::Output;
@@ -27,7 +27,8 @@ use std::{
     name = "contextdb",
     version,
     after_help = "SQL ends at ;. .help lists shell commands. Refusals continue by default and fail piped runs.
-Read sessions create nothing. --write creates a missing store and waits for an existing writer.
+Read sessions create nothing. --write creates a missing store.
+It waits as long as another program writes the store, or a reader keeps it from opening.
 Read statements have no row or byte ceiling unless given; time defaults to 5,000 ms; read memory to 16 MiB.
 Exit: 0 success; 1 refused input or storage failure; 2 invalid arguments; 130 interrupted."
 )]
@@ -254,7 +255,7 @@ fn run(
         for file in definitions {
             options.definition(&file.name, &file.text);
         }
-        let db = open(path, options, output)?;
+        let db = open(path, options, true, output)?;
         if args.disk_limit.is_some() {
             output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
         }
@@ -298,32 +299,54 @@ fn run(
     Ok(if interrupted { 130 } else { u8::from(!ok) })
 }
 /// Opens for writing without the store's code, which the program owns: its schedules wait, and
-/// a write to a table with a trigger is refused.
-fn open(path: &Path, mut options: DatabaseOpenOptions, out: Output) -> contextdb::Result<Database> {
+/// a write to a table with a trigger is refused. It waits for the program that writes the store,
+/// and with `for_readers` also for the programs that read it, which else refuse it at once.
+fn open(
+    path: &Path,
+    mut options: DatabaseOpenOptions,
+    for_readers: bool,
+    out: Output,
+) -> contextdb::Result<Database> {
     options.without_code();
     options.deadline = Some(std::time::UNIX_EPOCH);
-    let db = match Database::open_with_options(path, options.clone()) {
-        Err(contextdb::Error::DatabaseLocked { path }) => {
-            let waiting = format!("waiting for the writer that holds {}", path.display());
+    let first = Database::open_with_options(path, options.clone());
+    let (refused, dropped) = match &first {
+        Err(Error::OpenedPastDamage { error, .. }) => (Some(&**error), true),
+        opened => (opened.as_ref().err(), false),
+    };
+    let holder = match refused {
+        Some(Error::DatabaseLocked { .. }) => Some("the program that writes"),
+        Some(Error::HeldByReaders { .. }) if for_readers => Some("the programs that read"),
+        _ => None,
+    };
+    let db = match holder {
+        Some(holder) => {
+            if dropped {
+                // The next open finds a whole store and tells nothing.
+                opened_past_damage("the commit before it", out);
+            }
+            let waiting = format!("waiting for {holder} {}", path.display());
             out.notice("waiting", &waiting);
             options.deadline = None;
             Database::open_with_options(path, options)
         }
-        opened => opened,
+        None => first,
     }?;
-    opened_past_damage(db.opened_past_damage()?, out);
+    if let Some(n) = db.opened_past_damage()? {
+        opened_past_damage(&format!("commit {}", n.get()), out);
+    }
     Ok(db)
 }
 /// Every read session the shell opens on a store, which tells as a writer's open does.
 fn read(path: &Path, options: ReadSessionOptions, out: Output) -> contextdb::Result<ReadSession> {
     let session = ReadSession::open_with_options(path, options)?;
-    opened_past_damage(session.opened_past_damage()?, out);
+    if let Some(n) = session.opened_past_damage()? {
+        opened_past_damage(&format!("commit {}", n.get()), out);
+    }
     Ok(session)
 }
-/// The notice of an open that dropped a damaged newest commit for the commit `n` before it.
-fn opened_past_damage(n: Option<contextdb::TxId>, out: Output) {
-    if let Some(n) = n {
-        let said = "the newest saved commit was damaged on disk and dropped; the store opened on";
-        out.notice("opened_past_damage", &format!("{said} commit {}", n.get()));
-    }
+/// The notice of an open that dropped a damaged newest commit and stands on `before`.
+fn opened_past_damage(before: &str, out: Output) {
+    let said = "the newest saved commit was damaged on disk and dropped; the store opened on";
+    out.notice("opened_past_damage", &format!("{said} {before}"));
 }

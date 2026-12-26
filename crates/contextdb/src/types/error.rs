@@ -206,7 +206,7 @@ pub enum Error {
     DatabaseOpenInThisProcess { path: PathBuf },
     /// A writer open's deadline passed while readers hold the store.
     HeldByReaders { path: PathBuf },
-    /// The caller cancelled its writer open while a writer holds the store.
+    /// The caller cancelled its writer open while a writer or readers hold the store.
     OpenCancelled { path: PathBuf },
     /// Stored data failed its check when it was read. Never returned for anything else. Any
     /// call that reads the store can return it: an open, an `execute`, a commit.
@@ -448,7 +448,7 @@ fn refused(
         FormatRefusal::NoLine => write!(
             f,
             "cannot open {path}: its data file carries no contextdb store format number, so no \
-             contextdb release made it. Nothing was read or changed. Give the path of a store \
+             contextdb release made it. `data` was not changed. Give the path of a store \
              contextdb made."
         ),
     }
@@ -677,9 +677,11 @@ impl fmt::Display for Error {
                 "readers hold the store at {}; retry in a moment",
                 path.display()
             ),
-            Error::OpenCancelled { path } => {
-                write!(f, "open cancelled while a writer holds {}", path.display())
-            }
+            Error::OpenCancelled { path } => write!(
+                f,
+                "the open was cancelled while the store at {} was held, by a writer or by readers",
+                path.display()
+            ),
             Error::StoreCorrupted { path, reason } => {
 write!(f, "corrupt store at {}: {reason}; preserve it before any reset", path.display())
             }

@@ -293,6 +293,10 @@ fn open_with_worker(
         Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     );
     impl contextdb::Clock for Tick {
+        fn monotonic(&self) -> std::time::Duration {
+            crate::support::elapsed(self)
+        }
+
         fn now(&self) -> std::time::SystemTime {
             let at = self.0.fetch_add(self.1, Ordering::SeqCst);
             if std::thread::current().id() != self.2
@@ -480,6 +484,10 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
         gate: Mutex<Vec<ClockGate>>,
     }
     impl contextdb::Clock for PollClock {
+        fn monotonic(&self) -> std::time::Duration {
+            crate::support::elapsed(self)
+        }
+
         fn now(&self) -> std::time::SystemTime {
             let worker = std::thread::current().id() != self.main;
             if worker || !self.worker_only {
@@ -607,6 +615,10 @@ fn the_worker_runs_cycles_until_nothing_is_left() {
 /// A clock whose second is what `F` answers. `F` runs on the thread that asks for the time.
 struct Asked<F>(F);
 impl<F: Fn() -> u64 + Send + Sync + 'static> contextdb::Clock for Asked<F> {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs((self.0)())
     }
@@ -776,19 +788,35 @@ fn a_writer_at_the_disk_limit_behind_a_reader_is_refused_while_the_jobs_fail() {
 
 #[test]
 fn the_poll_interval_alone_runs_a_failed_job_again_and_clears_its_failure() {
-    // The first thread other than the test's to ask for the time is the worker, which asks once
-    // at each look for jobs. It tells the second it was given.
+    // Each look reads both clocks. Announce just the worker's elapsed reading.
+    struct Poll {
+        clock: support::At,
+        test: std::thread::ThreadId,
+        worker: std::sync::OnceLock<std::thread::ThreadId>,
+        looked: mpsc::Sender<u64>,
+    }
+    impl contextdb::Clock for Poll {
+        fn now(&self) -> std::time::SystemTime {
+            self.clock.now()
+        }
+
+        fn monotonic(&self) -> std::time::Duration {
+            let elapsed = self.clock.monotonic();
+            let asks = std::thread::current().id();
+            if asks != self.test && asks == *self.worker.get_or_init(|| asks) {
+                self.looked.send(elapsed.as_secs()).ok();
+            }
+            elapsed
+        }
+    }
     let now = Arc::new(AtomicU64::new(1_700_000_000));
     let (looked, looks) = mpsc::channel();
-    let (test, worker) = (std::thread::current().id(), std::sync::OnceLock::new());
-    let second = now.clone();
-    let mut options = support::clock_options(Arc::new(Asked(move || {
-        let (asks, now) = (std::thread::current().id(), second.load(Ordering::SeqCst));
-        if asks != test && asks == *worker.get_or_init(|| asks) {
-            looked.send(now).ok();
-        }
-        now
-    })));
+    let mut options = support::clock_options(Arc::new(Poll {
+        clock: support::At(now.clone()),
+        test: std::thread::current().id(),
+        worker: std::sync::OnceLock::new(),
+        looked,
+    }));
     let broken = failing_job_commits(&mut options);
     let folder = support::folder("worker-retry-interval");
     let db = Database::open_with_options(&folder, options).unwrap();

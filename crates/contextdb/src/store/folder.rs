@@ -517,9 +517,54 @@ impl<F: Borrow<File>> Locked<F> {
         Ok(Locked(Some(file)))
     }
 
-    /// A lock the caller has just taken.
-    pub(super) fn taken(file: F) -> Self {
-        Locked(Some(file))
+    /// Takes the file alone when nobody holds it, or hands the file back.
+    pub(super) fn try_exclusive(file: F) -> io::Result<std::result::Result<Self, F>> {
+        let taken = file.borrow().try_lock();
+        Self::tried(taken, file)
+    }
+
+    /// Takes the file shared when nobody holds it alone, or hands the file back.
+    pub(super) fn try_shared(file: F) -> io::Result<std::result::Result<Self, F>> {
+        let taken = file.borrow().try_lock_shared();
+        Self::tried(taken, file)
+    }
+
+    fn tried(
+        taken: std::result::Result<(), TryLockError>,
+        file: F,
+    ) -> io::Result<std::result::Result<Self, F>> {
+        match taken {
+            Ok(()) => Ok(Ok(Locked(Some(file)))),
+            Err(TryLockError::WouldBlock) => Ok(Err(file)),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// Takes the file alone within the open's deadline and cancel. When they end the wait, says
+    /// whether it was cancelled and hands the file back.
+    fn exclusive_within(
+        file: F,
+        options: &WriteOpenOptions,
+        clock: &dyn Clock,
+    ) -> io::Result<std::result::Result<Self, (bool, F)>> {
+        let at = file.borrow();
+        let waited = within(options, clock, || at.try_lock(), || at.lock())?;
+        Ok(match waited {
+            Ok(()) => Ok(Locked(Some(file))),
+            Err(cancelled) => Err((cancelled, file)),
+        })
+    }
+
+    /// Takes the file shared within the open's deadline and cancel, or says whether the wait
+    /// was cancelled.
+    fn shared_within(
+        file: F,
+        options: &WriteOpenOptions,
+        clock: &dyn Clock,
+    ) -> io::Result<std::result::Result<Self, bool>> {
+        let at = file.borrow();
+        let waited = within(options, clock, || at.try_lock_shared(), || at.lock_shared())?;
+        Ok(waited.map(|()| Locked(Some(file))))
     }
 
     /// Lets the lock go and hands the file back, still open.
@@ -778,9 +823,10 @@ fn within(
         Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
         Err(TryLockError::Error(error)) => Err(error),
     };
-    match (options.deadline.map(|at| (at, clock)), options.cancel) {
+    let late = || options.deadline.is_some_and(|at| clock.now() >= at);
+    match (options.deadline, options.cancel) {
         (None, None) => block().map(Ok),
-        (wait, cancel) => system::wait_for(1, wait, cancel, try_lock),
+        (_, cancel) => system::wait_for(1, late, cancel, try_lock),
     }
 }
 
@@ -791,22 +837,15 @@ fn mark(
     clock: &dyn Clock,
 ) -> io::Result<std::result::Result<Locked, bool>> {
     let mark = dir.open("writer".as_ref(), Opening::Kept)?;
-    let waited = within(
-        options,
-        clock,
-        || mark.try_lock_shared(),
-        || mark.lock_shared(),
-    )?;
-    Ok(waited.map(|()| Locked::taken(mark)))
+    Locked::shared_within(mark, options, clock)
 }
 
 /// Who holds `file` past the deadline: a writer holds it alone, readers shared.
 fn holder(file: &File, path: PathBuf) -> Error {
-    match file.try_lock_shared() {
-        Ok(()) => drop(Locked::taken(file)),
-        Err(_) => return Error::DatabaseLocked { path },
+    match Locked::try_shared(file) {
+        Ok(Ok(_)) => Error::HeldByReaders { path },
+        _ => Error::DatabaseLocked { path },
     }
-    Error::HeldByReaders { path }
 }
 
 /// Waits for ownership, then marks the writer until it passes the readers gate, and hands back
@@ -831,27 +870,30 @@ fn take_lock(
     }
     let path = || folder.to_path_buf();
     for file in [lock, dir.open("readers".as_ref(), Opening::Folder)?] {
-        if let Err(cancelled) = within(options, clock, || file.try_lock(), || file.lock())? {
-            let refused = match cancelled {
-                true => Error::OpenCancelled { path: path() },
-                false => holder(&file, path()),
-            };
-            if !matches!(refused, Error::HeldByReaders { .. }) {
-                return Ok(Err(refused));
+        held.push(match Locked::exclusive_within(file, options, clock)? {
+            Ok(locked) => locked,
+            Err((cancelled, file)) => {
+                let refused = match cancelled {
+                    true => Error::OpenCancelled { path: path() },
+                    false => holder(&file, path()),
+                };
+                if !matches!(refused, Error::HeldByReaders { .. }) {
+                    return Ok(Err(refused));
+                }
+                // A read session admitted under the mark probes `lock` shared: past the mark, once
+                let _session = match waiting {
+                    Some(_) => None,
+                    None => match mark(dir, options, clock)? {
+                        Ok(mark) => Some(mark),
+                        Err(_) => return Ok(Err(refused)),
+                    },
+                };
+                match Locked::try_exclusive(file)? {
+                    Ok(locked) => locked,
+                    Err(file) => return Ok(Err(holder(&file, path()))),
+                }
             }
-            // A read session admitted under the mark probes `lock` shared: past the mark, once
-            let _session = match waiting {
-                Some(_) => None,
-                None => match mark(dir, options, clock)? {
-                    Ok(mark) => Some(mark),
-                    Err(_) => return Ok(Err(refused)),
-                },
-            };
-            if file.try_lock().is_err() {
-                return Ok(Err(holder(&file, path())));
-            }
-        }
-        held.push(Locked::taken(file));
+        });
         if waiting.is_none() {
             let me = std::thread::current().id();
             here.set(Local::Holding {
@@ -871,7 +913,7 @@ fn take_lock(
     look_through(
         held.last().expect("the readers gate"),
         dir.1,
-        system::now_millis(clock),
+        system::monotonic_millis(clock),
     )?;
     let gate = held.pop().expect("the readers gate").unlocked()?;
     let lock = held.pop().expect("ownership");
@@ -930,7 +972,7 @@ pub(super) struct Hold {
 pub(crate) enum Stamp {
     Inspect,
     WriteNoDeadline,
-    WriteDeadline(i64),
+    WriteDeadline(u64),
 }
 
 impl Hold {
@@ -939,8 +981,9 @@ impl Hold {
     }
 
     /// Leaves a file naming `commit` under a name no other file has, an earlier process's
-    /// under the same number included. The caller holds the short lock.
-    pub(super) fn leave(readers: &File, commit: u64) -> io::Result<Hold> {
+    /// under the same number included. It is unlocked for a moment, in which only the
+    /// lock on `readers` keeps another program from taking it for left behind.
+    pub(super) fn leave(readers: &Locked<&File>, commit: u64) -> io::Result<Hold> {
         // Two stores read in one process leave two files.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Open `"."` on `readers` for a fresh open file description so concurrent holds never
@@ -986,11 +1029,9 @@ impl Hold {
 /// The oldest commit that a living reader's file names, found under the short lock: the
 /// `readers/` folder open as `gate`, which is also the folder looked through. A file whose
 /// reader is gone is removed.
-fn oldest_held(gate: &File, own: bool, now: i64) -> io::Result<Option<u64>> {
-    let gate = match gate.try_lock() {
-        Ok(()) => Locked::taken(gate),
-        Err(TryLockError::WouldBlock) => return Ok(Some(0)),
-        Err(TryLockError::Error(error)) => return Err(error),
+fn oldest_held(gate: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
+    let Ok(gate) = Locked::try_exclusive(gate)? else {
+        return Ok(Some(0));
     };
     let oldest = look_through(&gate, own, now);
     gate.release()?;
@@ -998,47 +1039,45 @@ fn oldest_held(gate: &File, own: bool, now: i64) -> io::Result<Option<u64>> {
 }
 
 /// A reader file's commit, 0 when unreadable, and an idle cursor's deadline.
-fn parsed(body: &str) -> (u64, Option<i64>) {
+fn parsed(body: &str) -> (u64, Option<u64>) {
     let (commit, at) = body.trim().split_once(' ').unwrap_or((body.trim(), ""));
     (commit.parse().unwrap_or(0), at.parse().ok())
 }
 
 /// Also lets go of an idle cursor, on which no read is in flight, past its deadline at `now`.
 /// Looked through again until a walk removes nothing, since one that removes may pass a name.
-fn look_through(readers: &File, own: bool, now: i64) -> io::Result<Option<u64>> {
+fn look_through(readers: &File, own: bool, now: u64) -> io::Result<Option<u64>> {
     let (mut oldest, mut removed) = (None, true);
     while std::mem::take(&mut removed) {
         oldest = None;
         system::each_name_in(readers, |name| {
             let mut remove = || removed |= system::unlink_in(readers, name).is_ok();
-            let mut file = match system::open_in(readers, name, Opening::Write, own) {
+            let file = match system::open_in(readers, name, Opening::Write, own) {
                 Ok(file) => file,
                 // Its reader let go and removed it since the folder was listed.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
             };
-            match file.try_lock() {
+            match Locked::try_exclusive(&file)? {
                 // Nobody holds it: its reader is gone, and may have removed it already.
-                Ok(()) => {
-                    let locked = Locked::taken(&file);
+                Ok(locked) => {
                     remove();
                     locked.release()
                 }
-                Err(TryLockError::WouldBlock) => {
+                Err(mut held) => {
                     let mut named = String::new();
-                    file.read_to_string(&mut named)?;
+                    held.read_to_string(&mut named)?;
                     let (commit, deadline) = parsed(&named);
                     // A `!` left by a writer that stopped before removing it holds nothing.
                     if named == "!" || deadline.is_some_and(|at| now > at) {
-                        file.write_all_at(b"!", 0)?;
-                        file.set_len(1)?;
+                        held.write_all_at(b"!", 0)?;
+                        held.set_len(1)?;
                         remove();
                         return Ok(());
                     }
                     oldest = Some(oldest.map_or(commit, |oldest: u64| oldest.min(commit)));
                     Ok(())
                 }
-                Err(TryLockError::Error(error)) => Err(error),
             }
         })?;
     }
@@ -1107,13 +1146,9 @@ pub(super) fn writer_running(dir: &File) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    match file.try_lock_shared() {
-        Ok(()) => {
-            Locked::taken(file).release()?;
-            Ok(false)
-        }
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(e)) => Err(e),
+    match Locked::try_shared(file)? {
+        Ok(alone) => alone.release().map(|()| false),
+        Err(_) => Ok(true),
     }
 }
 
@@ -1192,7 +1227,7 @@ fn writing_in(
                     let mut pins = locked(&pins);
                     pins.retain(|_, pin| pin.strong_count() != 0);
                     let local = pins.first_key_value().map(|(commit, _)| *commit);
-                    let now = system::now_millis(&*clock);
+                    let now = system::monotonic_millis(&*clock);
                     let external = oldest_held(&gate, own, now).unwrap_or(Some(0));
                     local.into_iter().chain(external).min()
                 }
@@ -1237,16 +1272,17 @@ fn writing_in(
     // The folder is counted under the readers gate held alone. Everything that can fail is done
     // with `room` unmarked, so a failure or a kill leaves readers counting `data` itself; a page
     // that was not marked waits for `data` on disk.
-    if let Err(cancelled) = within(options, &*clock, || gate.try_lock(), || gate.lock())
+    let held = Locked::exclusive_within(&*gate, options, &*clock);
+    let held = held
         .map_err(|e| failed(e.into()))?
-    {
-        let path = folder.to_path_buf();
-        return Err(match cancelled {
-            true => Error::OpenCancelled { path },
-            false => Error::HeldByReaders { path },
-        });
-    }
-    let held = Locked::taken(&*gate);
+        .map_err(|(cancelled, _)| {
+            let path = folder.to_path_buf();
+            let refused = match cancelled {
+                true => Error::OpenCancelled { path },
+                false => Error::HeldByReaders { path },
+            };
+            refused.past_damage(store.past_damage(), folder)
+        })?;
     let page = if creating.is_some() {
         ROOM_CREATING
     } else {

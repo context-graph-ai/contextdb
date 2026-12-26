@@ -12,7 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::Duration;
 
 /// Host code invoked outside database and channel locks.
 pub trait OwnerRequestHandler: Send + Sync + 'static {
@@ -162,7 +162,8 @@ fn io(error: std::io::Error) -> Error {
 fn disconnected(_: std::io::Error) -> Error {
     Error::OwnerDisconnected
 }
-type Wait<'a> = Option<(SystemTime, &'a dyn Clock)>;
+/// When to give up, as the clock's `monotonic` tells it.
+type Wait<'a> = Option<(Duration, &'a dyn Clock)>;
 fn charge(quota: &Quota, bytes: usize) -> Result<Lease> {
     quota.lease(bytes as u64, "writer request channel")
 }
@@ -170,10 +171,11 @@ fn wait_io(n: usize, w: Wait<'_>, f: impl FnMut(usize) -> std::io::Result<usize>
     let canceled = Error::QueryCanceled {
         statement_timeout: true,
     };
-    if w.is_some_and(|(deadline, clock)| clock.now() >= deadline) {
+    let late = || w.is_some_and(|(deadline, clock)| clock.monotonic() >= deadline);
+    if late() {
         return Err(canceled);
     }
-    let waited = system::wait_for(n, w, None, f).map_err(disconnected)?;
+    let waited = system::wait_for(n, late, None, f).map_err(disconnected)?;
     waited.map_err(|_| canceled)
 }
 fn write_frame(stream: &mut UnixStream, bytes: &[u8], wait: Wait<'_>) -> Result<()> {
@@ -632,7 +634,7 @@ fn exchange(
     let clock = system::machine_clock();
     let wait = limits
         .active
-        .and_then(|allowance| clock.now().checked_add(allowance))
+        .and_then(|allowance| clock.monotonic().checked_add(allowance))
         .map(|at| (at, &*clock));
     // A writer can refuse before reading our frames. A failed write must still read
     // its status: orderly closure is distinct from a connection with no reply.

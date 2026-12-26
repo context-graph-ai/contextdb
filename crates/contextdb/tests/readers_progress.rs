@@ -204,3 +204,56 @@ fn a_purge_completes_while_eight_readers_keep_reading() {
         "a read begun after the PURGE saw an erased row"
     );
 }
+
+#[test]
+fn the_time_of_a_read_is_not_the_time_of_day() {
+    #[derive(Default)]
+    struct Jumping(AtomicU64);
+    impl contextdb::Clock for Jumping {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::UNIX_EPOCH + Duration::from_secs(self.0.fetch_add(3600, SeqCst))
+        }
+    }
+    let folder = support::folder("read-jumping-clock");
+    let clock = Arc::new(Jumping::default());
+    let db = support::open_with(&folder, support::clock_options(clock.clone())).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let mut options = contextdb::ReadSessionOptions::default();
+    options.clock = Some(clock);
+    let file = contextdb::ReadSession::open_with_options(&folder, options).unwrap();
+    let handle = db.read_session(ReadLimits::default()).unwrap();
+    for session in [file, handle] {
+        assert_eq!(support::int(&session, "SELECT COUNT(*) FROM t"), 3);
+    }
+}
+
+#[test]
+fn a_read_times_out_even_when_the_time_of_day_stands_still() {
+    struct Still(AtomicU64);
+    impl contextdb::Clock for Still {
+        fn now(&self) -> std::time::SystemTime {
+            std::time::UNIX_EPOCH
+        }
+        fn monotonic(&self) -> Duration {
+            Duration::from_secs(self.0.fetch_add(6, SeqCst))
+        }
+    }
+    let options = support::clock_options(Arc::new(Still(AtomicU64::new(0))));
+    let db = support::open_with(&support::folder("read-still-clock"), options).unwrap();
+    support::declare(&db);
+    support::insert(&db, 1..=3);
+    let session = db.read_session(ReadLimits::default()).unwrap();
+    let error = session
+        .execute("SELECT COUNT(*) FROM t", &params! {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::QueryCanceled {
+                statement_timeout: true
+            }
+        ),
+        "{error:?}"
+    );
+}

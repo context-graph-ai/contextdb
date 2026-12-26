@@ -324,9 +324,10 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Waits until a writer in another process closes.
-    /// [`crate::Error::DatabaseLocked`] when the caller's open deadline passes while waiting,
-    /// and [`crate::Error::OpenCancelled`] when the caller cancels that wait.
+    /// Waits until a writer in another process closes, and until readers let the store go.
+    /// When the caller's open deadline passes while waiting, [`crate::Error::DatabaseLocked`]
+    /// for a writer and [`crate::Error::HeldByReaders`] for readers;
+    /// [`crate::Error::OpenCancelled`] when the caller cancels that wait.
     /// [`crate::Error::DatabaseOpenInThisProcess`] when this process already writes the store
     /// and the open gives neither a deadline nor a cancel: use `clone()` for a second handle.
     /// Returns [`crate::Error::CallbackMissing`] if a stored Rust trigger
@@ -384,9 +385,9 @@ impl Database {
         // A raise needed for definitions is already saved. A lower limit can wait for
         // maintenance now that the worker is running.
         if let Some(limit) = given
-            && limit != db.disk_limit()?
+            && limit != db.disk_limit().map_err(failed)?
         {
-            db.set_disk_limit(limit)?;
+            db.set_disk_limit(limit).map_err(failed)?;
         }
         pending.publish_new_file(&open.store).map_err(failed)?;
         open.store.admitted();

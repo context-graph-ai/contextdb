@@ -329,3 +329,39 @@ fn refused_vector_step_reports_zero_completed_rows() {
     drop((_pinned, reader));
     support::close(db);
 }
+
+#[test]
+fn the_compaction_interval_counts_elapsed_time() {
+    let clock = Arc::new(support::TwoClocks::default());
+    clock.wall.store(7_200_000, Ordering::SeqCst);
+    let options = support::clock_options(clock.clone());
+    let db = support::open_with(&support::folder("compact-wall-clock"), options).unwrap();
+    db.run_all(&[
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT) HISTORY CURRENT ONLY SYNC CONFLICT KEEP LATEST",
+        "SET STORAGE_COMPACTION MIN_INTERVAL 1 HOURS",
+    ]);
+    let tx = db.transaction().unwrap();
+    let body = support::letters(1, 6000);
+    for id in 1..=800_i64 {
+        tx.execute(
+            "INSERT INTO t VALUES ($id, $body)",
+            &params! {"id" => id, "body" => body.clone()},
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    support::run(&db, "DELETE FROM t WHERE id <= 400");
+    support::run(&db, "INSERT INTO t VALUES (0, 'x')");
+    let moved = || db.step_background_work().unwrap().compacted_pages.unwrap();
+    assert_eq!(moved(), 0);
+    clock.wall.store(14_400_000, Ordering::SeqCst);
+    clock.elapsed.store(1_800_000, Ordering::SeqCst);
+    assert_eq!(moved(), 0, "only half the interval has passed");
+    clock.wall.store(16_199_999, Ordering::SeqCst);
+    clock.elapsed.store(3_599_999, Ordering::SeqCst);
+    assert_eq!(moved(), 0, "one millisecond short");
+    // Set the clock back half an hour, still later than when the wait began.
+    clock.wall.store(14_400_001, Ordering::SeqCst);
+    clock.elapsed.store(3_600_000, Ordering::SeqCst);
+    assert!(moved() > 0, "the window ended");
+}

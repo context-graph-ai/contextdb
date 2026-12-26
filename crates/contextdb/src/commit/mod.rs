@@ -136,7 +136,8 @@ pub struct DatabaseOpenOptions {
     /// machine's clock.
     pub clock: Option<Arc<dyn Clock>>,
     /// Stop waiting for ownership at this time on `clock`; `None` waits until free.
-    /// A passed deadline still opens a free store, otherwise returns `DatabaseLocked`.
+    /// A passed deadline still opens a free store. Otherwise the open returns `DatabaseLocked`
+    /// while a writer holds the store, or `HeldByReaders` while readers do.
     pub deadline: Option<SystemTime>,
     /// Stop waiting when set, returning `OpenCancelled`. `None` never cancels.
     pub cancel: Option<Arc<AtomicBool>>,

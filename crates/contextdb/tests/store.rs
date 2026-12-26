@@ -850,45 +850,59 @@ fn every_new_store_carries_its_line_synced_before_redbs_magic() {
     }
 }
 
-/// A store this release did not mark is refused by its format line and left as it was: a file
-/// the storage library made alone and a file too short to
-/// hold a line are no store contextdb made; a store a later release marked names that release and
-/// the step to take. A line whose number changed after its check is no line: the other decides.
 #[test]
-fn a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged() {
-    let around = support::folder("format-refusals");
-    let [stock, short, newer] = ["stock", "short", "newer"].map(|name| around.join(name));
+fn a_folder_that_is_no_store_is_told_its_data_file_was_not_changed() {
+    let around = support::folder("no-store");
+    let [stock, short] = ["stock", "short"].map(|name| around.join(name));
     std::fs::create_dir_all(&stock).unwrap();
     support::raw::stock(&stock.join("data"));
     std::fs::create_dir_all(&short).unwrap();
     std::fs::write(short.join("data"), b"eleven byte").unwrap();
+    for folder in [&stock, &short] {
+        let data = std::fs::read(folder.join("data")).unwrap();
+        let writer = support::open_with(folder, DatabaseOpenOptions::default()).err();
+        let reader = ReadSession::open(folder, Default::default()).err();
+        for error in [writer, reader] {
+            let error = error.expect("the open is refused");
+            assert!(matches!(error, Error::StoreFormat { .. }), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot open {}: its data file carries no contextdb store format number, so no \
+                 contextdb release made it. `data` was not changed. Give the path of a store \
+                 contextdb made.",
+                    folder.display()
+                )
+            );
+        }
+        assert!(std::fs::read(folder.join("data")).unwrap() == data);
+    }
+}
+
+/// A store a later release marked names that release and the step to take.
+/// A line whose number changed after its check is no line: the other decides.
+#[test]
+fn a_store_this_release_did_not_mark_is_refused_by_its_line_and_left_unchanged() {
+    let newer = support::folder("format-refusals").join("newer");
     let db = support::open(&newer);
     support::declare(&db);
     support::insert(&db, 1..=3);
     support::close(db);
     let mut line = support::format_line(2, "9.9.9");
     support::write_format_line(&newer, 1, &line);
-    let no_line: &[&str] = &[
-        "no contextdb release made it",
-        "Nothing was read or changed",
-        "Give the path",
-    ];
     let marked: &[&str] = &[
         "contextdb 9.9.9 marked it with store format 2",
         "not damaged",
         "nothing was changed",
         "Install contextdb 9.9.9 or newer",
     ];
-    for (folder, says) in [(&stock, no_line), (&short, no_line), (&newer, marked)] {
-        let data = std::fs::read(folder.join("data")).unwrap();
-        let writer = support::open_with(folder, DatabaseOpenOptions::default()).err();
-        let reader = contextdb::ReadSession::open(folder, Default::default()).err();
-        for error in [writer, reader] {
-            support::assert_format_refusal(&error.expect("the open is refused"), says);
-        }
-        let after = std::fs::read(folder.join("data")).unwrap();
-        assert!(after == data, "{folder:?}: data is left as it was");
+    let data = std::fs::read(newer.join("data")).unwrap();
+    let writer = support::open_with(&newer, DatabaseOpenOptions::default()).err();
+    let reader = ReadSession::open(&newer, Default::default()).err();
+    for error in [writer, reader] {
+        support::assert_format_refusal(&error.expect("the open is refused"), marked);
     }
+    assert!(std::fs::read(newer.join("data")).unwrap() == data);
     line[23] = b'3'; // the number, changed after its check was written
     support::write_format_line(&newer, 1, &line);
     support::close(support::open(&newer));
@@ -1036,4 +1050,39 @@ fn store_identity_survives_reopen_and_backup_but_export_and_regeneration_are_dis
     support::close(db);
     let reader = ReadSession::open_with_options(&folder, support::reader_options(None)).unwrap();
     assert_eq!(reader.store_id().unwrap(), changed);
+}
+
+#[test]
+fn an_open_refused_while_saving_the_disk_limit_reports_the_dropped_commit() {
+    struct Veto;
+    impl contextdb::DatabasePlugin for Veto {
+        fn before_commit(
+            &self,
+            _: &contextdb::ChangeSet,
+            _: contextdb::CommitSource,
+        ) -> contextdb::Result<()> {
+            Err(Error::PlanError("limit refused".into()))
+        }
+    }
+    let folder = support::folder("disk-limit-past-damage");
+    let live = support::open(&folder.join("live"));
+    support::declare(&live);
+    support::insert(&live, 1..=5);
+    let store = folder.join("store");
+    support::damage::left_damaged(&folder.join("live"), &store);
+    support::close(live);
+    let mut options = DatabaseOpenOptions::default();
+    options.plugin = Some(Arc::new(Veto));
+    options.disk_limit = Some(contextdb::DiskLimit::from_mib(32));
+    let refused = support::open_with(&store, options)
+        .err()
+        .expect("saving the limit is refused");
+    let Error::OpenedPastDamage { path, error } = refused else {
+        panic!("lost the report of the dropped commit: {refused:?}");
+    };
+    assert_eq!(path, store);
+    assert!(
+        matches!(*error, Error::PlanError(ref cause) if cause == "limit refused"),
+        "{error:?}"
+    );
 }

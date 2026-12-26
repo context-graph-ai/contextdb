@@ -180,6 +180,95 @@ fn a_store_opened_past_a_damaged_commit_names_the_commit_once() {
     );
 }
 
+/// The first open has passed the readers gate when it locks data. Hold the gate
+/// across recovery so that this open must give way to the reader at its last check.
+#[cfg(target_os = "linux")]
+fn open_past_damage_with_a_reader(name: &str, args: &[&str], input: &str) -> Run {
+    let (dir, store, _, _) = damaged_store(name);
+    let path = store.join("data");
+    let data = std::fs::File::open(&path).unwrap();
+    data.lock_shared().unwrap();
+    let mut child = piped(&dir, args);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    while !opening::blocked_on(child.id(), &path) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the open ended before recovery"
+        );
+        std::thread::yield_now();
+    }
+    let gate = std::fs::File::open(store.join("readers")).unwrap();
+    gate.lock_shared().unwrap();
+    drop(data);
+    first_diagnostic(child, gate)
+}
+
+/// Hold the reader until the command says whether it waits or refuses the open.
+fn first_diagnostic(mut child: std::process::Child, reader: std::fs::File) -> Run {
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut said = String::new();
+    stderr.read_line(&mut said).unwrap();
+    drop(reader);
+    let output = child.wait_with_output().unwrap();
+    stderr.read_to_string(&mut said).unwrap();
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: said,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn purge_reports_a_dropped_commit_as_an_io_error_when_a_reader_prevents_opening() {
+    let run = open_past_damage_with_a_reader(
+        "purge-damage-reader",
+        &["purge", "./store", "--table", "notes", "--force", "--json"],
+        "",
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stdout, "");
+    let errors = documents(&run.stderr);
+    assert_eq!(errors.len(), 1, "{}", run.stderr);
+    let error = &errors[0]["error"];
+    assert_eq!(error["detail"]["kind"], "opened_past_damage", "{error}");
+    assert_eq!(error["class"], "io", "{error}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_reports_a_dropped_commit_even_when_it_has_to_open_again_for_readers() {
+    let run = open_past_damage_with_a_reader(
+        "damaged-before-reader-wait",
+        &["./store", "--write", "--json"],
+        SELECT_NOTES,
+    )
+    .ok();
+    let said = run.stderr;
+    assert_eq!(
+        said.matches("waiting for the programs that read ./store")
+            .count(),
+        1,
+        "{said}"
+    );
+    assert_eq!(
+        said.matches("damaged on disk and dropped").count(),
+        1,
+        "{said}"
+    );
+    let rows = documents(&run.stdout);
+    assert_eq!(
+        rows[0]["result"]["rows"],
+        json!([{"id":1,"body":"first"}]),
+        "{said}"
+    );
+}
+
 /// Every place the shell opens a store tells the user when it opened past a damaged commit, once
 /// per open: a `purge` does, and writes the step back so no later open repeats it; a read-only
 /// `inspect` on an ordinary folder does not ask (it fails nothing), and on a folder marked
@@ -882,7 +971,7 @@ fn a_read_shell_answers_while_a_writer_holds_the_store() {
     let mut said = String::new();
     stderr.read_line(&mut said).unwrap();
     let notice: Json = serde_json::from_str(&said).unwrap_or_default();
-    let waits = format!("waiting for the writer that holds {}", store.display());
+    let waits = format!("waiting for the program that writes {}", store.display());
     assert_eq!(notice["notice"]["class"], "io", "a notice has a class");
     assert_eq!(
         notice["notice"]["message"], waits,
@@ -1297,4 +1386,94 @@ fn the_memory_limit_option_is_the_sessions_ceiling() {
         run.stdout,
         run.stderr
     );
+}
+
+/// Hold the shared lock a read session keeps when it cannot write a reader file.
+fn reader_lock(store: &Path) -> std::fs::File {
+    let file = std::fs::File::open(store.join("lock")).unwrap();
+    file.lock_shared().unwrap();
+    file
+}
+
+#[test]
+fn purge_and_reset_refuse_a_store_held_by_readers_without_waiting() {
+    let dir = folder("commands-beside-readers");
+    let store = notes_store(&dir, "store", 1);
+    for args in [
+        &["purge", "./store", "--table", "notes", "--force"][..],
+        &["reset", "./store", "--force"],
+    ] {
+        let reader = reader_lock(&store);
+        let run = first_diagnostic(piped(&dir, args), reader);
+        assert_eq!(run.code, Some(1), "{args:?}: {}", run.stderr);
+        assert_eq!(
+            run.stderr.trim_end(),
+            "Error: readers hold the store at ./store; retry in a moment"
+        );
+    }
+    let run = run_json(&dir, &store, "SELECT id FROM notes;\n").ok();
+    assert_eq!(
+        documents(&run.stdout)[0]["result"]["rows"],
+        json!([{"id":1}])
+    );
+}
+
+/// Reset makes a fresh store beside the old file without reading its commits.
+#[test]
+fn reset_refused_by_a_reader_leaves_the_damaged_file_untouched() {
+    let (dir, store, _, _) = damaged_store("reset-damage-reader");
+    let file = store.join("data");
+    let before = std::fs::read(&file).unwrap();
+    std::fs::write(store.join("lock"), "").unwrap();
+    let reader = reader_lock(&store);
+    let child = piped(&dir, &["reset", "./store", "--force", "--json"]);
+    let run = first_diagnostic(child, reader);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let errors = documents(&run.stderr);
+    assert_eq!(errors.len(), 1, "{}", run.stderr);
+    let error = &errors[0]["error"];
+    assert_eq!(error["detail"]["kind"], "held_by_readers", "{error}");
+    assert_eq!(error["class"], "io", "{error}");
+    assert!(std::fs::read(file).unwrap() == before);
+}
+
+#[test]
+fn write_waits_for_the_programs_that_read_the_store() {
+    let (dir, store) = folder_with_store("write-waits-for-readers");
+    run_write(&dir, &store, "CREATE TABLE t (id INT PRIMARY KEY);\n").ok();
+    let reader = reader_lock(&store);
+    let mut child = piped(&dir, &["./store", "--write", "--json"]);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"INSERT INTO t VALUES (1);\n")
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut said = String::new();
+    stderr.read_line(&mut said).unwrap();
+    let notice: Json = serde_json::from_str(&said).unwrap_or_default();
+    let waiting = child.try_wait().unwrap();
+    drop(reader);
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(
+        notice["notice"]["message"], "waiting for the programs that read ./store",
+        "{said}"
+    );
+    assert_eq!(notice["notice"]["class"], "io");
+    assert!(waiting.is_none());
+    assert!(result.status.success(), "{said}");
+    let run = run_json(&dir, &store, "SELECT id FROM t;\n").ok();
+    assert_eq!(
+        documents(&run.stdout)[0]["result"]["rows"],
+        json!([{"id":1}])
+    );
+}
+
+#[test]
+fn write_help_explains_which_readers_can_delay_the_open() {
+    let dir = folder("write-wait-help");
+    let help = shell(&dir, &["--help"], "").ok().stdout;
+    let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("a reader keeps it from opening"), "{help}");
 }

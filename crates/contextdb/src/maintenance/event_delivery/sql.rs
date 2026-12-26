@@ -1,5 +1,6 @@
 //! Run one SQL sink function. Its rows and the sink's place commit together.
 use super::*;
+use std::time::Duration;
 impl EngineJob for SqlSink {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
         let open = step.store;
@@ -91,14 +92,14 @@ impl EngineJob for SqlSink {
         let failure = ReportedFailure::by_refusal(refusal.into_error())?;
         retried();
         // Time the retry from the refusal, even when saving it waits for another writer.
-        let retry = system::now_millis(&*open.clock)
-            .saturating_add_unsigned(open.interval.load(std::sync::atomic::Ordering::Relaxed));
+        let interval = open.interval.load(std::sync::atomic::Ordering::Relaxed);
+        let retry = (open.clock.monotonic()).saturating_add(Duration::from_millis(interval));
         let mut staged = open.turn_for_job()?.begin()?;
         let work = staged.work();
         if let Some(mut at) = current(work.changes, &snapshot, name, place, false)? {
             let state = first.fail(work.changes, &mut at, decl.suspend_after_failures, failure)?;
             staged.commit(failure_commit(name, &at))?;
-            step.counts.retry = Some(retry);
+            step.counts.retry_at = Some(retry);
             Ok(saved(step, name, false, state, at.suspended))
         } else {
             Ok(step.go_on(Saved::Overtaken, 0))

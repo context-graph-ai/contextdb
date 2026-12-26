@@ -20,6 +20,10 @@ impl Hooked {
 }
 
 impl contextdb::Clock for Hooked {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> std::time::SystemTime {
         let ordering = std::sync::atomic::Ordering::SeqCst;
         let left = self
@@ -1077,6 +1081,11 @@ struct AfterRefusal {
 }
 
 impl contextdb::Clock for AfterRefusal {
+    // A SQL sink reads elapsed time to set its retry before it saves the refusal.
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> std::time::SystemTime {
         if self
             .refused

@@ -1321,3 +1321,32 @@ fn a_commit_written_through_numbers_its_events_on_across_its_parts() {
 fn a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary_goes() {
     event_checks::a_commit_deleted_one_event_at_a_time_reads_its_commit_layer_until_its_summary_goes();
 }
+
+#[test]
+fn a_damaged_row_in_a_temporary_file_names_the_store_folder() {
+    let folder = fresh_folder("damaged-temporary-row");
+    let (store, quota) = opened(&folder);
+    store.set_disk_ceiling(Ceiling::Unlimited);
+    let view = store.view().unwrap();
+    let mut lease = quota.lease(0, "sort").unwrap();
+    let mut rows = super::Working::new(&view)
+        .table(&mut lease, (&[false], "sort"))
+        .unwrap();
+    // A truncated row in a two-column sort. SQL cannot write rows of different widths.
+    rows.put(&[Value::Int64(1)], &[Value::Null], 16).unwrap();
+    rows.put(&[Value::Int64(2)], &[Value::Null, Value::Null], 32)
+        .unwrap();
+    rows.flush().unwrap();
+    let error = rows
+        .scan(
+            (Bound::Unbounded, Bound::Unbounded),
+            &mut lease,
+            &mut |_, _, _| Ok(true),
+        )
+        .unwrap_err();
+    let Error::StoreCorrupted { path, reason } = error else {
+        panic!("expected a damaged row: {error:?}");
+    };
+    assert!(reason.contains("sort"), "{reason}");
+    assert_eq!(path, folder);
+}

@@ -1165,6 +1165,97 @@ fn no_wake_is_lost() {
     }
 }
 
+/// Asking for a step wakes every job, even one whose interval has not passed.
+/// Connecting a sink wakes the worker without asking for compaction.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_worker_checks_compaction_on_time_after_the_clock_is_set_back() {
+    let clock = Arc::new(TwoClocks::default());
+    clock.wall.store(100_000, SeqCst);
+    let (_, db) = working("compaction-recheck", clock_options(clock.clone()));
+    run(&db, "SET STORAGE_COMPACTION MIN_INTERVAL 60 SECONDS");
+    feed(&db, &["asked"]);
+    insert_row(&db, "fed", 1);
+    finish(&db);
+    let waiting = || waits_for(&db, &JobName::Compaction);
+    assert_eq!(waiting(), [WaitsFor::Interval { ms: 60_000 }]);
+    clock.wall.store(130_000, SeqCst);
+    clock.elapsed.store(30_000, SeqCst);
+    finish(&db);
+    assert_eq!(waiting(), [WaitsFor::Interval { ms: 30_000 }]);
+
+    // The last thirty seconds pass with a fifteen-second correction in the middle.
+    clock.wall.store(145_000, SeqCst);
+    clock.elapsed.store(60_000, SeqCst);
+    let calls = asking(&db, "asked");
+    let (_, response) = call_for(&calls, 1, "the worker has looked at the jobs");
+    all_others_wait();
+    assert_eq!(
+        waiting(),
+        [WaitsFor::Interval { ms: 60_000 }],
+        "a new interval began"
+    );
+    response.success();
+    finish(&db);
+}
+
+#[test]
+fn a_failed_delivery_waits_one_poll_interval_by_elapsed_time() {
+    let clock = Arc::new(TwoClocks::default());
+    clock.wall.store(100_000, SeqCst);
+    let (_, db) = held("delivery-elapsed", clock_options(clock.clone()));
+    run(&db, "SET MAINTENANCE_POLL_INTERVAL 10 SECONDS");
+    feed(&db, &["asked"]);
+    let calls = asking(&db, "asked");
+    insert_row(&db, "fed", 1);
+    finish(&db);
+    let (_, response) = call_for(&calls, 1, "the only event");
+    response.failure(SinkError::Transient("down".into()));
+    finish(&db);
+    clock.wall.store(109_999, SeqCst);
+    clock.elapsed.store(9_999, SeqCst);
+    finish(&db);
+    assert!(matches!(
+        calls.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    clock.wall.store(105_000, SeqCst);
+    clock.elapsed.store(10_000, SeqCst);
+    finish(&db);
+    let (event, response) = calls.try_recv().expect("the poll interval is over");
+    assert_eq!(id_of(&event), 1);
+    response.success();
+    finish(&db);
+}
+
+#[test]
+fn moving_the_clock_forward_does_not_retry_a_failed_sql_sink_early() {
+    let clock = Arc::new(TwoClocks::default());
+    clock.wall.store(100_000, SeqCst);
+    let (_, db) = held("sql-sink-elapsed", clock_options(clock.clone()));
+    db.run_all(&[
+        "SET MAINTENANCE_POLL_INTERVAL 10 SECONDS",
+        "CREATE TABLE fed (id INT PRIMARY KEY)",
+        "CREATE TABLE copied (id INT PRIMARY KEY)",
+        "INSERT INTO copied VALUES (1)",
+        "CREATE FUNCTION copy AS 'INSERT INTO copied VALUES ($fed.id)'",
+        "CREATE EVENT TYPE added WHEN INSERT ON fed",
+        "CREATE SINK copying FUNCTION copy SUSPEND_AFTER_FAILURES 3",
+        "CREATE ROUTE to_copy EVENT added TO copying",
+        "INSERT INTO fed VALUES (1)",
+    ]);
+    let attempts = || failures(&db, "SINKS", "copying");
+    finish(&db);
+    assert_eq!(attempts(), 1, "the key is already in copied");
+    clock.wall.store(120_000, SeqCst);
+    clock.elapsed.store(9_999, SeqCst);
+    finish(&db);
+    assert_eq!(attempts(), 1, "one millisecond short");
+    clock.elapsed.store(10_000, SeqCst);
+    finish(&db);
+    assert_eq!(attempts(), 2, "the retry is due");
+}
+
 /// The clock stands still after a failure the code reported: a new event leaves the sink to its
 /// interval, and each thing a person does about it lets it go on at once.
 #[test]

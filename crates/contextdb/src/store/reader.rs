@@ -2,7 +2,7 @@
 //! recovery exist on it, and each view it makes is fixed by a reader's file in `readers/`, or in
 //! a read-only folder by the store's lock held shared.
 
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io;
 use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::path::Path;
@@ -51,7 +51,7 @@ impl Fixing {
             if !pinned.valid()? {
                 return Err(Error::AuthoritativeErasure.into());
             }
-            Self::fix(&mut self.hold, &self.gate, read, alone)
+            Self::fix(&mut self.hold, &gate, read, alone)
         })();
         gate.release()?;
         fixed
@@ -60,15 +60,15 @@ impl Fixing {
     /// Leaves a file holding every commit, under the short lock, before a commit is checked.
     fn pin(&self) -> Stored<Hold> {
         let gate = Locked::shared(&self.gate)?;
-        let pinned = Hold::leave(&self.gate, 0);
+        let pinned = Hold::leave(&gate, 0);
         gate.release()?;
         Ok(pinned?)
     }
 
-    /// Makes sure a file names the verified commit. The caller holds the short lock.
+    /// Makes sure a file names the verified commit.
     fn fix(
         held: &mut Weak<Hold>,
-        readers: &File,
+        readers: &Locked<&File>,
         read: redb::ReadTransaction,
         alone: bool,
     ) -> Stored<Fixed> {
@@ -220,14 +220,10 @@ impl ReadStore {
             }
             _ => {
                 let lock = open("lock", Opening::Read)?;
-                match lock.try_lock_shared() {
-                    Err(TryLockError::WouldBlock) => {
-                        let path = folder.to_path_buf();
-                        return Err(Error::DatabaseLocked { path }.into());
-                    }
-                    locked => locked.map_err(io::Error::from)?,
-                }
-                (Some(Locked::taken(lock)), None)
+                let shared = Locked::try_shared(lock)?.map_err(|_| Error::DatabaseLocked {
+                    path: folder.to_path_buf(),
+                })?;
+                (Some(shared), None)
             }
         };
         // Opened once admitted: a creation's or a replace's `data` appears whole, under the mark
@@ -276,7 +272,7 @@ impl View {
         let left = (|| -> Stored<Hold> {
             let gate = Locked::shared(&fixing.gate)?;
             let left: Stored<Hold> = (self.valid().map_err(Into::into))
-                .and_then(|()| Ok(Hold::leave(&fixing.gate, self.tables.physical)?));
+                .and_then(|()| Ok(Hold::leave(&gate, self.tables.physical)?));
             gate.release()?;
             left
         })();

@@ -99,7 +99,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> contextdb::Result<
             } else {
                 Create::Never
             };
-            let db = open(path, options, output)?;
+            let db = open(path, options, false, output)?;
             let answer = if let Command::Purge { table, .. } = command {
                 output
                     .result(&db.execute(&format!("PURGE FROM {}", ident(table)), &HashMap::new())?)

@@ -141,9 +141,8 @@ impl Store {
             return;
         }
         if let Ok(gate) = self.dir.open("readers".as_ref(), Folder)
-            && gate.try_lock().is_ok()
+            && let Ok(Ok(alone)) = Locked::try_exclusive(&gate)
         {
-            let alone = Locked::taken(&gate);
             if let Ok(left) = sweep(&self.dir.0, Some(room), Sweep::Dead(Some(&*backend)))
                 && let Ok(now) = backend.len()
             {

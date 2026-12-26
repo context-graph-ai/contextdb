@@ -279,3 +279,40 @@ fn finished(cursor: &mut contextdb::Cursor, what: &str) {
         assert!(page.rows().is_empty() && !cursor.has_more(), "{what}");
     }
 }
+
+#[test]
+fn a_cursor_does_not_age_by_the_time_of_day() {
+    let folder = support::folder("cursor-time-of-day");
+    let (_db, clock, mut cursor) = support::first_page(&folder);
+    clock.wall.store(3_600_000, SeqCst);
+    assert_eq!(cursor.fetch(None).unwrap().rows(), [support::row(2)]);
+    clock.wall.store(0, SeqCst);
+    clock.elapsed.store(300_001, SeqCst);
+    let error = cursor.fetch(None).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::ReadLimitExceeded {
+                field: "cursor_idle_ms",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_writer_releases_a_cursors_file_by_elapsed_time() {
+    let folder = support::folder("cursor-writer-clock");
+    let (db, clock, mut cursor) = support::first_page(&folder);
+    let held = || {
+        support::run(&db, "UPDATE t SET tag = tag + 1");
+        support::listing(&folder.join("readers")).len()
+    };
+    clock.wall.store(3_600_000, SeqCst);
+    assert_eq!(held(), 1);
+    assert_eq!(cursor.fetch(None).unwrap().rows(), [support::row(2)]);
+    clock.wall.store(0, SeqCst);
+    clock.elapsed.store(300_001, SeqCst);
+    assert_eq!(held(), 0);
+}

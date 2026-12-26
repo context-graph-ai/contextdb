@@ -37,6 +37,10 @@ impl ReadProgressObserver for PurgeOnClock {
     }
 }
 impl Clock for PurgeOnClock {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> SystemTime {
         if std::thread::current().id() == self.test && self.armed.swap(false, Ordering::SeqCst) {
             let db = self.db.lock().unwrap().take().unwrap();

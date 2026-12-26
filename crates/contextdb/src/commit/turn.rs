@@ -98,7 +98,7 @@ impl<'a> CommitKind<'a> {
 
 /// The turn of one open store, held. Work is committed only as a [`Stage`] made from the turn,
 /// which carries it, so a turn of one store never commits the work of another.
-pub(crate) struct Held<'a>(&'a OpenStore, u64, crate::memory::Place<1>);
+pub(crate) struct Held<'a>(pub(super) &'a OpenStore, u64, crate::memory::Place<1>);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
@@ -406,7 +406,7 @@ impl Turn {
             let Some(now) = sampled.take() else {
                 // Sample the host clock unlocked, then recheck who holds the turn.
                 drop(taken);
-                let time = system::sample(&*open.clock);
+                let time = system::sample(&*open.clock, |clock| clock.monotonic());
                 taken = locked(&this.0);
                 match time {
                     Ok(now) => sampled = Some(now),
@@ -419,8 +419,7 @@ impl Turn {
                 }
                 continue;
             };
-            let waited =
-                Duration::from_millis(now.saturating_sub(*first.get_or_insert(now)).max(0) as u64);
+            let waited = now.saturating_sub(*first.get_or_insert(now));
             let Some(left) = open.callback_wait.checked_sub(waited) else {
                 let waited = waited.as_millis();
                 let operation = format!("a write behind callback {callback} for {waited} ms");

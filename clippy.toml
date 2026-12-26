@@ -10,6 +10,7 @@ disallowed-methods = [
     { path = "std::time::Instant::now", reason = "read the time through contextdb::Clock" },
     { path = "std::time::SystemTime::now", reason = "read the time through contextdb::Clock" },
     { path = "uuid::Uuid::new_v4", reason = "generate random store ids only in system::new_store_id and use fixed ids in tests" },
+    { path = "std::time::SystemTime::duration_since", reason = "time that passed is the difference of two readings of Clock::monotonic" },
 ]
 
 disallowed-types = [{ path = "std::collections::LinkedList", reason = "use VecDeque or BTreeMap for indexed, cache-friendly collections" }]

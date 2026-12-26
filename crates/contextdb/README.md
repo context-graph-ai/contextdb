@@ -1885,12 +1885,16 @@ An open of a store this process already writes is refused at once with
 handle. To try once without waiting
 on contention, use `open_with_options` with `deadline` set to the current time of its clock.
 Each writer starts its own background worker.
-The shell says that a writer holds the store, with its path and no process number, and waits too.
-<!-- enforced by: a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_cancel -->
+`contextdb --write` waits as long as another program writes the store, or a reader keeps it from
+opening. It says which of the two, with the store's path and no process number. `contextdb purge`
+and `contextdb reset` wait for a program that writes in the same way, and are refused at once when
+a reader keeps the store from opening.
+<!-- enforced by: a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_cancel, write_waits_for_the_programs_that_read_the_store, purge_and_reset_refuse_a_store_held_by_readers_without_waiting -->
 
 Any number of processes read meanwhile with `ReadSession::open(path, limits)`, which never creates anything.
-Each statement of a reader sees the newest commit. A reader never makes the writer fail, and
-holds it up only for the instant a statement takes to note which commit it reads. A reader keeps
+Each statement of a reader sees the newest commit. A reader holds a running writer up only for
+the instant a statement takes to note which commit it reads. A session whose user may not write in
+the store's folder keeps every writer from opening the store until the session closes. A reader keeps
 answering when the writer stops, is killed or starts again. At reader open there can be a
 short admission wait while a writer starts and checks reader holds; the CLI prints no
 reader-wait status. A second writer waiting for ownership does not block readers.
@@ -1901,10 +1905,12 @@ Read sessions default to 500 result rows, 4 MiB of result bytes, 5,000 active mi
 declares one.
 Equality is accepted; exceeding a result or work limit gives `ReadLimitExceeded` with its
 name, exceeding memory gives `MemoryLimitExceeded`, and time or cancellation gives
-`QueryCanceled` (SQLSTATE 57014). The session remains usable. `ReadSession::cancel()` ends
+`QueryCanceled` (SQLSTATE 57014). The time limit counts the time that passed: a machine's clock
+that is set forward or back neither ends a read nor lets it run on. On Linux the time in which
+the machine sleeps does not count. The session remains usable. `ReadSession::cancel()` ends
 statements already running through it; later statements can run. The shell lifts the result-row
 and result-byte limits, while retaining the time and memory defaults.
-<!-- enforced by: each_read_limit_refuses_by_name, progress_reports_the_read_and_time_or_cancel_ends_only_its_statement -->
+<!-- enforced by: each_read_limit_refuses_by_name, progress_reports_the_read_and_time_or_cancel_ends_only_its_statement, the_time_of_a_read_is_not_the_time_of_day, a_read_times_out_even_when_the_time_of_day_stands_still -->
 
 An embedded reader is opened with `db.read_session(limits)`; use
 `db.read_session_with_progress(limits, Arc::new(observer))` to receive inline `ReadProgress`
@@ -1931,8 +1937,9 @@ cache from a quarter of the limit, so a huge value can fail to open.
 `Cursor::fetch(None)` gives up to `cursor_page_rows` rows (100 by default) and
 `fetch(Some(n))` up to `n`, within `cursor_page_bytes`. A fetch that reaches the end, a time
 limit, a failure or an erasure finishes the cursor, and every later fetch gives an empty page. A cursor has no close: dropping it lets its
-moment go, and a finished cursor already holds nothing.
-<!-- enforced by: a_default_cursor_gives_a_hundred_rows_a_page_and_leaves_nothing -->
+moment go, and a finished cursor already holds nothing. Its idle time and its lifetime count the
+time that passed, as the time limit of a read does.
+<!-- enforced by: a_default_cursor_gives_a_hundred_rows_a_page_and_leaves_nothing, a_cursor_does_not_age_by_the_time_of_day, the_writer_releases_a_cursors_file_by_elapsed_time -->
 To page by a
 unique scalar key, use a first query ordered by that key with `LIMIT`, then
 `WHERE id > $last ORDER BY id LIMIT $page_size`, binding the last key of the preceding page.
@@ -2264,11 +2271,11 @@ before it and says so: `Database::opened_past_damage()` returns that commit's nu
 life of the handle and the shell prints a notice at open.
 A read session answers the same only on a store opened from a folder
 marked read-only; on an ordinary folder it reads the commit before and answers `None`, and the
-report is the writer's. If that open then fails, its error is `OpenedPastDamage`, naming the
-cause. The dropped commit's rows are gone and earlier rows are intact; restore them from a
+report is the writer's. If that open then fails, is cancelled or gives way to a reader, its error
+is `OpenedPastDamage`, naming the cause; no later open tells of the loss. The dropped commit's rows are gone and earlier rows are intact; restore them from a
 backup or the source data if they matter. A cleanly closed store is not checked at open; damage
 there is `StoreCorrupted` when read, and a damaged header slot there refuses the open.
-<!-- enforced by: a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_store_opened_past_a_damaged_commit_names_the_commit_once, an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause, a_two_phase_commit_is_not_read_at_open, a_damaged_two_phase_slot_refuses_the_open -->
+<!-- enforced by: a_store_killed_with_its_newest_commit_damaged_opens_on_the_one_before_and_says_so, a_store_opened_past_a_damaged_commit_names_the_commit_once, an_open_that_fails_after_dropping_a_damaged_commit_says_so_and_names_the_cause, an_open_stopped_by_readers_after_dropping_a_damaged_commit_reports_the_loss, a_two_phase_commit_is_not_read_at_open, a_damaged_two_phase_slot_refuses_the_open -->
 
 A store's `data` carries its store format number, written and flushed to disk (fsync) when the
 store is created; `ReadSession::store_format()` returns it as a `StoreFormat`, the number and the

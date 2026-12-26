@@ -136,6 +136,77 @@ fn ask(holder: &Mutex<Child>, word: &str, answer: &str) {
 }
 
 #[test]
+fn a_cancelled_open_says_the_store_was_held_by_a_writer_or_by_readers() {
+    let folder = support::folder("cancelled-holder");
+    support::close(support::open(&folder));
+    let file = std::fs::File::open(folder.join("lock")).unwrap();
+    for holder in ["writer", "reader"] {
+        match holder {
+            "writer" => file.lock().unwrap(),
+            _ => file.lock_shared().unwrap(),
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let set = cancel.clone();
+        let then = Box::new(move || set.store(true, Ordering::SeqCst));
+        let (outcome, _) = open_waiting(&folder, Some(second(5)), Some(cancel), then);
+        file.unlock().unwrap();
+        let error = outcome.err().expect("a cancelled open");
+        assert!(
+            matches!(&error, Error::OpenCancelled { path } if path == &folder),
+            "{holder}: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the open was cancelled while the store at {} was held, by a writer or by readers",
+                folder.display()
+            ),
+            "{holder}"
+        );
+    }
+}
+
+#[test]
+fn an_open_stopped_by_readers_after_dropping_a_damaged_commit_reports_the_loss() {
+    let dir = support::folder("readers-past-damage");
+    let live = support::open(&dir.join("live"));
+    support::declare(&live);
+    support::insert(&live, 1..=5);
+    for cancelled in [false, true] {
+        let store = dir.join(if cancelled { "cancelled" } else { "deadline" });
+        support::damage::left_damaged(&dir.join("live"), &store);
+        std::fs::create_dir(store.join("readers")).unwrap();
+        let gate = std::fs::File::open(store.join("readers")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let set = cancel.clone();
+        let first = AtomicBool::new(true);
+        let mut options = DatabaseOpenOptions::default();
+        options.deadline = Some(UNIX_EPOCH);
+        options.cancel = Some(cancel);
+        // Take the readers gate after admission, while the open reads the damaged file.
+        options.storage = Some(support::storage(move |call| {
+            if matches!(call, support::Call::Read(..)) && first.swap(false, Ordering::SeqCst) {
+                gate.lock_shared().unwrap();
+                set.store(cancelled, Ordering::SeqCst);
+            }
+        }));
+        let error = support::open_with(&store, options)
+            .err()
+            .expect("the gate is held");
+        let Error::OpenedPastDamage { path, error } = error else {
+            panic!("the dropped commit was not reported: {error:?}");
+        };
+        assert_eq!(path, store);
+        match *error {
+            Error::OpenCancelled { path } if cancelled => assert_eq!(path, store),
+            Error::HeldByReaders { path } if !cancelled => assert_eq!(path, store),
+            other => panic!("wrong cause for cancelled={cancelled}: {other:?}"),
+        }
+    }
+    support::close(live);
+}
+
+#[test]
 fn a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_cancel() {
     const TEST: &str =
         "a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_cancel";
@@ -176,7 +247,9 @@ fn a_second_writer_waits_once_until_the_first_closes_or_the_callers_deadline_or_
     let c = Error::OpenCancelled { path: p() };
     let writer = format!("{w:?}: a writer holds the store at {at}; open a read session to read");
     let readers = format!("{r:?}: readers hold the store at {at}; retry in a moment");
-    let stopped = format!("{c:?}: open cancelled while a writer holds {at}");
+    let stopped = format!(
+        "{c:?}: the open was cancelled while the store at {at} was held, by a writer or by readers"
+    );
     let db = support::open(&folder);
     support::declare(&db);
     let here = Error::DatabaseOpenInThisProcess { path: p() };
@@ -804,6 +877,10 @@ struct Starting {
 
 #[cfg(target_os = "linux")]
 impl Clock for Starting {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> SystemTime {
         let mut session = lock(&self.session);
         let mark = std::fs::File::open(self.folder.join("writer")).unwrap();

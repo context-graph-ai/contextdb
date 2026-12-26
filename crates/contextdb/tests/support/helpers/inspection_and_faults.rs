@@ -117,12 +117,20 @@ pub fn stopped_halfway(test: &str, role: &str, folder: &Path) -> (Vec<String>, C
 /// A controllable clock, shared by retention and maintenance tests.
 pub struct At(pub Arc<AtomicU64>);
 impl contextdb::Clock for At {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.0.load(Ordering::SeqCst))
     }
 }
 pub struct Millis(pub Arc<AtomicU64>);
 impl Clock for Millis {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(self.0.load(SeqCst))
     }
@@ -166,6 +174,10 @@ impl ReadProgressObserver for Bytes {
     }
 }
 impl Clock for Observer {
+    fn monotonic(&self) -> std::time::Duration {
+        crate::support::elapsed(self)
+    }
+
     fn now(&self) -> SystemTime {
         if self.cancel.load(SeqCst) {
             self.session.lock().unwrap().upgrade().unwrap().cancel();
@@ -392,4 +404,44 @@ pub fn assert_log_exhausted(db: &Database, error: Error) {
         "the first refusal comes once every saved event was deleted"
     );
     assert!(saved_events(db).is_empty(), "every saved event was deleted");
+}
+
+/// Move the time of day and elapsed milliseconds independently.
+#[derive(Default)]
+pub struct TwoClocks {
+    pub wall: AtomicU64,
+    pub elapsed: AtomicU64,
+}
+
+impl Clock for TwoClocks {
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(self.wall.load(SeqCst))
+    }
+    fn monotonic(&self) -> Duration {
+        Duration::from_millis(self.elapsed.load(SeqCst))
+    }
+}
+
+/// Test clocks with a single dial use it for both readings, including any action on a tick.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "these test clocks count elapsed time from the epoch"
+)]
+pub fn elapsed(clock: &dyn Clock) -> Duration {
+    clock.now().duration_since(UNIX_EPOCH).unwrap()
+}
+
+/// A cursor with two pages left, on clocks the reader and writer share.
+pub fn first_page(folder: &Path) -> (Database, Arc<TwoClocks>, contextdb::Cursor) {
+    let clock = Arc::new(TwoClocks::default());
+    let db = open_with(folder, clock_options(clock.clone())).unwrap();
+    declare(&db);
+    insert(&db, 1..=3);
+    let mut options = contextdb::ReadSessionOptions::default();
+    options.clock = Some(clock.clone());
+    options.limits.cursor_page_rows = 1;
+    let session = ReadSession::open_with_options(folder, options).unwrap();
+    let mut cursor = session.open_cursor(SCAN, &params! {}).unwrap();
+    assert_eq!(cursor.fetch(None).unwrap().rows(), [row(1)]);
+    (db, clock, cursor)
 }

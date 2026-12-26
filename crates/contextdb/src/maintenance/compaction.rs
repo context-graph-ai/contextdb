@@ -48,13 +48,8 @@ impl EngineJob for Compaction {
             && let Ok(interval) = view.setting(CompactionInterval as usize)
         {
             let delay = interval.number().unwrap_or(CompactionInterval.default());
-            let ms = delay.saturating_sub(
-                open.clock
-                    .now()
-                    .duration_since(at)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            );
+            let passed = open.clock.monotonic().saturating_sub(at);
+            let ms = delay.saturating_sub(passed.as_millis() as u64);
             if ms > 0 {
                 return Ok(JobState::Waits(vec![WaitsFor::Interval { ms }]));
             }
@@ -71,7 +66,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     let at = |at: Setting| settings[at as usize].number().unwrap_or(at.default());
     let (ratio, interval) = (|s| f64::from_bits(at(s)), at(CompactionInterval));
     drop(view);
-    let now = open.clock.now();
+    let now = open.clock.monotonic();
     let held = open.turn_for_job()?;
     let mut window = locked(&state.last_sweep);
     let (free, total, freed, rested) = open.store.compaction_state()?;
@@ -106,10 +101,7 @@ fn compact(step: &mut StepContext<'_>, asked: bool) -> Result<JobState> {
     if !running && !forced {
         // The first window starts at the first look, from nothing.
         let due = window.map_or(interval == 0, |at| {
-            now.duration_since(at).is_err()
-                || now
-                    .duration_since(at)
-                    .is_ok_and(|d| d.as_millis() as u64 >= interval)
+            now.saturating_sub(at).as_millis() as u64 >= interval
         });
         if !due {
             if window.is_none() {

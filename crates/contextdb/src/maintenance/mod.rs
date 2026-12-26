@@ -26,7 +26,7 @@ use std::sync::{Mutex, atomic::AtomicBool};
 /// Work remembered between runs. No job sees the worker's list.
 #[derive(Default)]
 pub(crate) struct State {
-    last_sweep: Mutex<Option<std::time::SystemTime>>,
+    last_sweep: Mutex<Option<std::time::Duration>>,
     expiry: Mutex<std::collections::BTreeMap<crate::store::TableId, expired_rows::Scan>>,
     released: AtomicBool,
     vacuum: Mutex<compaction::Vacuum>,

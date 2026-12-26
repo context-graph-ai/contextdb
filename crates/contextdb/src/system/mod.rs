@@ -8,7 +8,7 @@ use crate::types::{Error, StoreId, Uuid};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Where the engine gets the time of day.
+/// Where the engine gets the time of day, and the time that passes.
 ///
 /// The default is the machine's clock. A host or a test supplies its own through
 /// [`crate::DatabaseOpenOptions::clock`] or [`crate::ReadSessionOptions::clock`], and then
@@ -17,6 +17,22 @@ pub trait Clock: Send + Sync + 'static {
     /// The time of day. The engine stores it as whole milliseconds since the first moment of
     /// 1970, UTC.
     fn now(&self) -> SystemTime;
+
+    /// The time since the machine was started. It only goes forward, whatever the time of day is
+    /// set to, and every program of the machine reads the same. It measures the time limits of a
+    /// read and of a cursor, how long a write waits for a trigger's code, the duration a plug-in
+    /// is told, and `STORAGE_COMPACTION MIN_INTERVAL`. Give your own only to move time by hand
+    /// in a test; then every program that opens the store takes the same one.
+    fn monotonic(&self) -> Duration {
+        let mut at = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `at` is a valid place for the answer, alive for the whole call, which fails
+        // only for another place or a clock the system does not have.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at) };
+        Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
+    }
 }
 
 struct MachineClock;
@@ -38,6 +54,10 @@ pub(crate) fn machine_clock() -> Arc<dyn Clock> {
 
 /// The clock's time of day as a stored timestamp: milliseconds since the first moment of 1970,
 /// UTC. `write` stamps `DEFAULT NOW()` with it and `query` answers `NOW()` with it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a time of day is counted from 1970; time that passed is told by the clock's monotonic"
+)]
 pub(crate) fn now_millis(clock: &dyn Clock) -> i64 {
     match clock.now().duration_since(UNIX_EPOCH) {
         Ok(after) => after.as_millis() as i64,
@@ -45,9 +65,14 @@ pub(crate) fn now_millis(clock: &dyn Clock) -> i64 {
     }
 }
 
-/// [`now_millis`] of a program's clock, whose code may panic.
-pub(crate) fn sample(clock: &dyn Clock) -> std::thread::Result<i64> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| now_millis(clock)))
+/// [`Clock::monotonic`] in whole milliseconds, as a reader's file keeps the end of its cursor.
+pub(crate) fn monotonic_millis(clock: &dyn Clock) -> u64 {
+    clock.monotonic().as_millis() as u64
+}
+
+/// What `read` reads of a program's clock, whose code may panic.
+pub(crate) fn sample<T>(clock: &dyn Clock, read: fn(&dyn Clock) -> T) -> std::thread::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(clock)))
 }
 
 /// Makes a store's id. The one place in the engine that draws a random number.
@@ -69,10 +94,10 @@ pub(crate) fn pause(at_most: Duration) {
     std::thread::sleep(at_most);
 }
 
-/// Completes a possibly partial operation; cancellation wins over an elapsed deadline.
+/// Completes a possibly partial operation; a cancel wins over a wait that `late` ends.
 pub(crate) fn wait_for(
     length: usize,
-    wait: Option<(SystemTime, &dyn Clock)>,
+    late: impl Fn() -> bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut attempt: impl FnMut(usize) -> std::io::Result<usize>,
 ) -> std::io::Result<std::result::Result<(), bool>> {
@@ -90,7 +115,7 @@ pub(crate) fn wait_for(
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
             return Ok(Err(true));
         }
-        if wait.is_some_and(|(deadline, clock)| clock.now() >= deadline) {
+        if late() {
             return Ok(Err(false));
         }
         if at == was {

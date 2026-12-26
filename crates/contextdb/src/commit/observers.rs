@@ -54,11 +54,11 @@ impl OpenStore {
         let Some(_) = &self.plugin else {
             return run();
         };
-        let start = self.clock.now();
+        let start = self.clock.monotonic();
         let result = self
             .host(|plugin| plugin.on_query(sql))
             .and_then(|()| run());
-        let duration = self.clock.now().duration_since(start).unwrap_or_default();
+        let duration = self.clock.monotonic().saturating_sub(start);
         let outcome = match &result {
             Ok(result) => QueryOutcome::Success {
                 row_count: result.rows().len().max(result.rows_affected() as usize),

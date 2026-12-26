@@ -380,6 +380,7 @@ pub(crate) fn class(error: &Error) -> &'static str {
         | Error::OwnerLimitExceeded
         | Error::OwnerDisconnected => "io",
         Error::CursorInvalidStatement => "usage",
+        Error::OpenedPastDamage { error, .. } => class(error),
         _ => "sql",
     }
 }

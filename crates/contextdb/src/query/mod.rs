@@ -53,7 +53,7 @@ use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::{Plan, not_supported};
 use crate::store::{Read, View, Working};
-use crate::system::{self, Clock};
+use crate::system::Clock;
 use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
 use plan::Given;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,7 +158,7 @@ pub(crate) struct Work<'a> {
     clock: &'a dyn Clock,
     stop: &'a AtomicU64,
     generation: u64,
-    started: i64,
+    started: Duration,
     observer: Option<&'a dyn ReadProgressObserver>,
     /// The whole-store check `SHOW CONTENT_SIZE` reports from.
     pub(crate) verify: Verify,
@@ -190,7 +190,7 @@ impl<'a> Work<'a> {
             connected: None,
             status_mode: crate::types::StatusMode::Offline,
             generation: stop.load(Ordering::Relaxed),
-            started: system::now_millis(clock),
+            started: clock.monotonic(),
         }
     }
     /// Counts a cancel that landed after `generation` and before this statement's own reads.
@@ -218,11 +218,7 @@ impl<'a> Work<'a> {
             rows: self.rows.get(),
             bytes: self.bytes.get(),
             work: self.examined.get().saturating_add(self.evaluations.get()),
-            active: Duration::from_millis(
-                system::now_millis(self.clock)
-                    .saturating_sub(self.started)
-                    .max(0) as u64,
-            ),
+            active: self.clock.monotonic().saturating_sub(self.started),
         }
     }
     pub(crate) fn checkpoint(&self, report: bool) -> Result<()> {

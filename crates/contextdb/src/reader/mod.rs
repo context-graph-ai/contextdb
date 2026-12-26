@@ -78,8 +78,8 @@ pub struct ReadSessionOptions {
     /// Who the session reads as, whose grants it uses; None declares no principal. A declared
     /// principal, the host included, is held to its grants.
     pub principal: Option<Principal>,
-    /// Clock for NOW() and active-time admission; None uses the machine clock. An idle cursor
-    /// is let go by the writer's clock.
+    /// Clock for NOW() and the time limits of reads and cursors; None uses the machine clock. An
+    /// idle cursor is let go by the writer's clock.
     pub clock: Option<Arc<dyn Clock>>,
     /// Wraps the opened data file before any store page is read.
     pub storage: Option<WrapStorage>,

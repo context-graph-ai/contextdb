@@ -165,8 +165,7 @@ impl Store {
             let dir = &view.tables.dir;
             let (gate, room) = (at(dir, "readers", Folder)?, Room::shared(dir)?);
             // What programs that died left goes first, when no step of any program is running.
-            if gate.try_lock().is_ok() {
-                let alone = Locked::taken(&gate);
+            if let Ok(Ok(alone)) = Locked::try_exclusive(&gate) {
                 let backend = view.tables.backend.upgrade();
                 sweep(dir, Some(&room), Sweep::Dead(backend.as_deref()))?;
                 alone.release()?;
@@ -379,7 +378,7 @@ impl Perishable {
     /// the bytes are no row.
     fn row(&self, value: &[u8], lease: &mut Lease) -> Result<(Vec<Value>, u64)> {
         row(value, self.width, lease)?.ok_or_else(|| crate::types::Error::StoreCorrupted {
-            path: self.store.view.folder().join("work"),
+            path: self.store.view.folder().to_owned(),
             reason: format!("a row the {} held is damaged", self.operation),
         })
     }
@@ -558,15 +557,19 @@ pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Resu
                 Some(data) => data.set_len(0).map(|()| true)?,
                 None => false,
             },
-            Sweep::Dead(_) => match found(at(&made, "lock", Opening::Read))? {
-                Some(lock) if lock.try_lock().is_err() => false,
-                lock => {
-                    let held = lock.as_ref().map(Locked::taken);
-                    let gone = system::remove_dir_all_in(&work, name).is_ok();
-                    held.map_or(Ok(()), Locked::release)?;
-                    gone
+            Sweep::Dead(_) => {
+                let lock = found(at(&made, "lock", Opening::Read))?;
+                match lock.as_ref().map(Locked::try_exclusive) {
+                    Some(Err(_) | Ok(Err(_))) => false,
+                    held => {
+                        let gone = system::remove_dir_all_in(&work, name).is_ok();
+                        if let Some(Ok(Ok(held))) = held {
+                            held.release()?;
+                        }
+                        gone
+                    }
                 }
-            },
+            }
         };
         match room.filter(|_| gone) {
             Some(room) => room.give(len),
@@ -576,8 +579,7 @@ pub(super) fn sweep(dir: &File, room: Option<&Room>, how: Sweep<'_>) -> io::Resu
     })?;
     if let (Some(room), Sweep::Dead(backend)) = (room, how) {
         let data = system::open_in(dir, "data".as_ref(), Opening::Read, false)?;
-        if data.try_lock_shared().is_ok() {
-            let held = Locked::taken(&data);
+        if let Ok(Ok(held)) = Locked::try_shared(&data) {
             let len = match backend {
                 Some(backend) => backend.len()?,
                 None => data.metadata()?.len(),

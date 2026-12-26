@@ -21,6 +21,10 @@ use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
 };
+use std::time::Duration;
+
+/// The job report is written at most this often.
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 
 /// One row of SHOW MAINTENANCE_JOBS.
 #[derive(Clone, Debug)]
@@ -92,7 +96,10 @@ pub(crate) struct StepCounts {
     pub(crate) overtaken: u32,
     pub(crate) failure: Option<String>,
     pub(crate) start: Option<(std::sync::mpsc::Sender<CallOut>, CallOut)>,
-    pub(crate) retry: Option<i64>,
+    /// The time of day of a failed schedule's next run.
+    pub(crate) due_at: Option<i64>,
+    /// When a failed step is tried again, on the monotonic clock.
+    pub(crate) retry_at: Option<Duration>,
     needed: u64,
 }
 
@@ -229,6 +236,7 @@ impl Job {
         matches!(self, Job::SqlSink(_) | Job::ProgramSink(_))
     }
     #[deny(clippy::wildcard_enum_match_arm)]
+    #[deny(clippy::match_wildcard_for_single_variants)]
     fn name(&self, catalog: &Catalog) -> Option<JobName> {
         use JobName::*;
         let column = |id| {
@@ -290,6 +298,7 @@ impl Job {
         }
     }
     #[deny(clippy::wildcard_enum_match_arm)]
+    #[deny(clippy::match_wildcard_for_single_variants)]
     pub(crate) fn priority(&self) -> Priority {
         match self {
             Job::FreePageRecovery(_) => Priority::AfterCrash,
@@ -361,7 +370,10 @@ struct Standing {
     during: Option<u32>,
     named: bool,
     since: i64,
-    retry_at: i64,
+    /// The time of day of a schedule's next run or a row's expiry.
+    due_at: i64,
+    /// When an interval ends, on the monotonic clock.
+    retry_at: Duration,
     memory: Option<Lease>,
 }
 
@@ -375,7 +387,8 @@ impl Standing {
             during: Some(0),
             named: true,
             since: 0,
-            retry_at: i64::MAX,
+            due_at: i64::MAX,
+            retry_at: Duration::MAX,
             memory: None,
         }
     }
@@ -407,12 +420,14 @@ impl Standing {
         })
     }
 
-    fn ready(&self, now: i64, free: u64, recovered: bool, alone: bool) -> bool {
+    fn ready(&self, now: Now, free: u64, recovered: bool, alone: bool) -> bool {
         if self.running {
             return false;
         }
-        // If the clock went back, reconsider timed waits against the new time.
-        let due = now >= self.retry_at || now < self.since && self.retry_at != i64::MAX;
+        // If the time of day was set back, look again at what is due at a time of day.
+        let due = now.elapsed >= self.retry_at
+            || now.time_of_day >= self.due_at
+            || now.time_of_day < self.since && self.due_at != i64::MAX;
         match &self.state {
             JobState::MoreToDo => true,
             JobState::Done => self.named,
@@ -561,7 +576,7 @@ impl Jobs {
                         s.named |= routed.events.contains(name);
                         if routed.changed.contains(name) {
                             s.named = true;
-                            s.retry_at = i64::MIN;
+                            s.retry_at = Duration::ZERO;
                         }
                     }
                     0
@@ -591,7 +606,7 @@ impl Jobs {
         let Some(open) = self.store.upgrade() else {
             return;
         };
-        let now = system::sample(&*open.clock).unwrap_or_default();
+        let now = system::sample(&*open.clock, Now::read).unwrap_or_default();
         if let JobState::Waits(on) = &state
             && on.iter().any(|w| matches!(w, WaitsFor::Memory { .. }))
         {
@@ -628,29 +643,37 @@ impl Jobs {
                 *request = Vacuum::Answer(state.clone());
             }
         }
-        entry.since = now;
-        let poll = now.saturating_add_unsigned(open.interval.load(SeqCst));
+        entry.since = now.time_of_day;
+        let ends = |ms| now.elapsed.saturating_add(Duration::from_millis(ms));
+        let poll = ends(open.interval.load(SeqCst));
         let mut retry = match &state {
             JobState::Waits(on) => on
                 .iter()
                 .map(|w| match w {
-                    WaitsFor::Time { at_ms } => *at_ms,
-                    WaitsFor::Interval { ms } => now.saturating_add_unsigned(*ms),
+                    WaitsFor::Interval { ms } => ends(*ms),
                     WaitsFor::Memory { .. }
                     | WaitsFor::Readers
                     | WaitsFor::DiskLimit
                     | WaitsFor::DiskFull
                     | WaitsFor::ReferringRows => poll,
-                    _ => i64::MAX,
+                    _ => Duration::MAX,
                 })
                 .min()
-                .unwrap_or(i64::MAX),
+                .unwrap_or(Duration::MAX),
             JobState::Failed(_) => poll,
-            _ => i64::MAX,
+            _ => Duration::MAX,
         };
+        let times = state.waits().iter().filter_map(|w| match w {
+            WaitsFor::Time { at_ms } => Some(*at_ms),
+            _ => None,
+        });
+        entry.due_at = times.min().unwrap_or(i64::MAX);
         if let JobState::Failed(f) = &state {
             entry.counts.failure = Some(f.text());
-            if let Some(next) = entry.counts.retry.take() {
+            if let Some(next) = entry.counts.due_at.take() {
+                entry.due_at = next;
+            }
+            if let Some(next) = entry.counts.retry_at.take() {
                 retry = retry.min(next);
             }
         }
@@ -680,11 +703,20 @@ impl Jobs {
         }
         self.signal.changed();
     }
-    pub(super) fn delay(&self, now: i64, interval: u64) -> u64 {
-        ordered(&self.list)
-            .iter()
-            .filter(|s| !s.running && s.retry_at > now)
-            .fold(interval, |delay, s| delay.min(s.retry_at.abs_diff(now)))
+    /// How long the worker sleeps when nothing wakes it: until the next job is due, at most
+    /// `interval`.
+    pub(super) fn delay(&self, now: Now, interval: Duration) -> Duration {
+        let until = |s: &Standing| {
+            let due = u64::try_from(s.due_at.saturating_sub(now.time_of_day)).ok();
+            let left = [
+                s.retry_at.checked_sub(now.elapsed),
+                due.map(Duration::from_millis),
+            ];
+            left.into_iter().flatten().filter(|d| !d.is_zero()).min()
+        };
+        let list = ordered(&self.list);
+        let idle = list.iter().filter(|s| !s.running);
+        idle.filter_map(until).fold(interval, Duration::min)
     }
 }
 
@@ -698,7 +730,20 @@ impl Failure {
     }
 }
 
-pub(crate) struct Now(pub(crate) i64);
+/// Both readings of a program's clock, for one look at the jobs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Now {
+    time_of_day: i64,
+    elapsed: Duration,
+}
+impl Now {
+    pub(crate) fn read(clock: &dyn system::Clock) -> Now {
+        Now {
+            time_of_day: system::now_millis(clock),
+            elapsed: clock.monotonic(),
+        }
+    }
+}
 pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, alone: bool) -> Vec<Job> {
     let Some(open) = jobs.store.upgrade() else {
         return vec![];
@@ -721,7 +766,7 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, alone: bool) -> Vec<Job> {
     let free = open.quota.free_for_runs();
     let mut found: Vec<_> = list
         .iter()
-        .filter(|s| s.ready(now.0, free, recovered, alone))
+        .filter(|s| s.ready(now, free, recovered, alone))
         .map(|s| s.job.clone())
         .collect();
     let frees = |s: &&Standing| s.job.priority() <= Priority::FreesDisk;
@@ -764,7 +809,7 @@ impl Jobs {
         let waited = entry.memory_wait();
         entry.counts.needed = 0;
         entry.named = false;
-        entry.retry_at = i64::MAX;
+        (entry.due_at, entry.retry_at) = (i64::MAX, Duration::MAX);
         let memory = match memory {
             Ok(m) => m,
             Err(e) => {
@@ -814,6 +859,7 @@ impl Jobs {
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
+#[deny(clippy::match_wildcard_for_single_variants)]
 pub(crate) fn run(job: Job, store: Weak<OpenStore>, jobs: Arc<Jobs>) {
     let purges = jobs.signal.purges.load(SeqCst);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -951,7 +997,7 @@ fn steps(
         }
         saved.needed = counts.needed;
         saved.start = counts.start;
-        saved.retry = counts.retry;
+        (saved.due_at, saved.retry_at) = (counts.due_at, counts.retry_at);
         drop(list);
         if !matches!(state, JobState::MoreToDo)
             || jobs.control.single()
@@ -1097,15 +1143,15 @@ impl Jobs {
             reason: e.to_string(),
         })
     }
-    pub(super) fn publish(self: &Arc<Self>, after: &mut i64, delay: u64) -> u64 {
+    pub(super) fn publish(self: &Arc<Self>, after: &mut Duration, delay: Duration) -> Duration {
         if !self.dirty.load(SeqCst) || self.writing.load(SeqCst) {
             return delay;
         }
-        let now = system::now_millis(&*system::machine_clock());
-        if *after > now && after.abs_diff(now) <= 1000 {
-            return delay.min(after.abs_diff(now));
+        let now = system::machine_clock().monotonic();
+        if now < *after {
+            return delay.min(*after - now);
         }
-        *after = now.saturating_add(1000);
+        *after = now + REPORT_EVERY;
         self.writing.store(true, SeqCst);
         self.dirty.store(false, SeqCst);
         let jobs = self.clone();
@@ -1124,11 +1170,11 @@ impl Jobs {
             self.writing.store(false, SeqCst);
             self.dirty.store(true, SeqCst);
         }
-        delay.min(1000)
+        delay.min(REPORT_EVERY)
     }
 
     pub(super) fn wait(&self, open: &OpenStore, seen: u64) -> Result<()> {
-        self.signal.wait(seen, std::time::Duration::from_secs(60));
+        self.signal.wait(seen, Duration::from_secs(60));
         if self.signal.stopped() {
             return Err(Error::StoreClosed {
                 path: open.path().into(),

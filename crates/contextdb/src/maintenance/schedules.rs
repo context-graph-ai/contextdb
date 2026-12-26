@@ -234,7 +234,7 @@ impl CallbackJob for ScheduleCallback {
             step.counts.failure = Some(failure.to_string());
             JobState::Waits(vec![WaitsFor::Resume])
         } else {
-            step.counts.retry = i64::try_from(next.at_ms).ok();
+            step.counts.due_at = i64::try_from(next.at_ms).ok();
             JobState::Failed(Failure::Reported(failure))
         })
     }

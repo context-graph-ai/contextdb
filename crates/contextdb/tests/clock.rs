@@ -368,3 +368,73 @@ fn each_retained_row_leaves_at_the_second_its_judgement_gives() {
         }
     }
 }
+
+#[test]
+fn a_plug_in_is_told_how_long_a_statement_ran() {
+    #[derive(Default)]
+    struct Timer {
+        clock: Arc<support::TwoClocks>,
+        reported: std::sync::Mutex<Vec<Duration>>,
+    }
+    impl contextdb::DatabasePlugin for Timer {
+        fn on_query(&self, _: &str) -> contextdb::Result<()> {
+            self.clock.wall.fetch_add(3_600_000, Ordering::SeqCst);
+            self.clock.elapsed.fetch_add(17, Ordering::SeqCst);
+            Ok(())
+        }
+        fn post_query(&self, _: &str, elapsed: Duration, _: &contextdb::QueryOutcome) {
+            self.reported.lock().unwrap().push(elapsed);
+        }
+    }
+    let timer = Arc::new(Timer::default());
+    let mut options = support::clock_options(timer.clock.clone());
+    options.plugin = Some(timer.clone());
+    let db = workev::open_with(&support::folder("query-duration"), options).unwrap();
+    support::run(&db, support::TABLE);
+    assert_eq!(*timer.reported.lock().unwrap(), [Duration::from_millis(17)]);
+}
+
+#[test]
+fn a_write_waits_for_a_triggers_code_by_the_time_that_passed() {
+    #[derive(Default)]
+    struct Jumping {
+        hours: AtomicU64,
+        millis: AtomicU64,
+    }
+    impl Clock for Jumping {
+        fn now(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(self.hours.fetch_add(1, Ordering::SeqCst) * 3600)
+        }
+        fn monotonic(&self) -> Duration {
+            Duration::from_millis(self.millis.fetch_add(17, Ordering::SeqCst))
+        }
+    }
+    let mut options = support::clock_options(Arc::new(Jumping::default()));
+    options.callback_wait = Some(Duration::ZERO);
+    let writer = Arc::new(std::sync::Mutex::new(std::sync::Weak::<Database>::new()));
+    let behind = writer.clone();
+    let (send, received) = std::sync::mpsc::channel();
+    options.trigger("derive", move |_, _| {
+        let writer = behind.lock().unwrap().upgrade().unwrap();
+        let error = std::thread::scope(|s| {
+            s.spawn(|| writer.execute("INSERT INTO other VALUES (1)", &params! {}))
+                .join()
+                .unwrap()
+        })
+        .unwrap_err();
+        send.send(error).unwrap();
+        Ok(())
+    });
+    let db = Arc::new(workev::open_with(&support::folder("callback-wait"), options).unwrap());
+    *writer.lock().unwrap() = Arc::downgrade(&db);
+    support::run(&*db, "CREATE TABLE other (id INT PRIMARY KEY)");
+    support::run(&*db, "CREATE TABLE notes (id INT PRIMARY KEY)");
+    support::run(&*db, "CREATE TRIGGER derive ON notes WHEN INSERT");
+    support::run(&*db, "INSERT INTO notes VALUES (1)");
+    let error = received.try_recv().expect("the trigger tried a write");
+    assert!(
+        matches!(&error, contextdb::Error::CallbackActive { operation }
+            if operation.contains("derive") && operation.ends_with(" for 17 ms")),
+        "{error:?}"
+    );
+}

@@ -181,7 +181,7 @@ impl super::jobs::Jobs {
             single
                 && !super::jobs::jobs_with_work(
                     self,
-                    super::jobs::Now(crate::system::now_millis(&*open.clock)),
+                    super::jobs::Now::read(&*open.clock),
                     self.active.load(SeqCst) == 0,
                 )
                 .is_empty(),

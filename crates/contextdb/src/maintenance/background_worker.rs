@@ -61,7 +61,7 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
     let signal: &Signal = &jobs.signal;
     signal.notice.enter(true);
     let mut steps = super::test_util::Steps::default();
-    let mut after = 0;
+    let mut after = Duration::ZERO;
     loop {
         let seen = signal.changes();
         if signal.stopped() {
@@ -74,12 +74,12 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         let Some(open) = jobs.store.upgrade() else {
             break;
         };
-        let interval = open.interval.load(SeqCst);
-        let now = system::sample(&*open.clock).unwrap_or_default();
+        let interval = Duration::from_millis(open.interval.load(SeqCst));
+        let now = system::sample(&*open.clock, Now::read).unwrap_or_default();
         // Read once for the whole look: were a run to end between two reads, a job that gave up
         // its place would start again past those refused memory.
         let mut alone = jobs.active.load(SeqCst) == 0;
-        let mut ready = jobs_with_work(jobs, Now(now), alone);
+        let mut ready = jobs_with_work(jobs, now, alone);
         if !started.load(SeqCst) {
             // Opening with a lower limit may itself have to wait for disk space.
             ready.retain(|j| j.priority() <= super::jobs::Priority::FreesDisk);
@@ -104,7 +104,7 @@ fn listen(jobs: &Arc<Jobs>, started: &AtomicBool) {
         steps.finish(jobs, idle, seen);
         let delay = jobs.publish(&mut after, jobs.delay(now, interval));
         drop(open);
-        signal.wait(seen, Duration::from_millis(delay));
+        signal.wait(seen, delay);
     }
     let _change = crate::memory::Place::<7>::take();
     let mut active = crate::system::locked(&signal.notice.changes);

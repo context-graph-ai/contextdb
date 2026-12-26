@@ -57,11 +57,15 @@ jobs:
             /_for_test|test[-_]seam|feature *= *"test/ { print FILENAME, FNR, $0; exit 1 }
           ' {} +
       - name: Each match on all jobs denies wildcard arms
-        run: test "$(grep -Fc '#[deny(clippy::wildcard_enum_match_arm)]' crates/contextdb/src/maintenance/jobs.rs)" -eq 3
+        run: |
+          # The first lint is silent where a wildcard stands for one job only; the second is not.
+          for lint in wildcard_enum_match_arm match_wildcard_for_single_variants; do
+            test "$(grep -Fc "#[deny(clippy::$lint)]" crates/contextdb/src/maintenance/jobs.rs)" -eq 3
+          done
       - name: No ignored test
         run: test -z "$(grep -rn --include='*.rs' '#\[ignore' crates/contextdb crates/contextdb-cli)"
-      - name: Only the eleven allow attributes that AGENTS.md names, and no expect attribute
-        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' crates/contextdb crates/contextdb-cli | wc -l)" -eq 11 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' crates/contextdb crates/contextdb-cli)"
+      - name: Only the thirteen allow attributes that AGENTS.md names, and no expect attribute
+        run: test "$(grep -rnE --include='*.rs' '#!?\[ *(allow|expect) *\(' crates/contextdb crates/contextdb-cli | wc -l)" -eq 13 && test -z "$(grep -rnE --include='*.rs' '#!?\[ *expect *\(' crates/contextdb crates/contextdb-cli)"
       - name: No old name for the IVF index, its maintenance or its unindexed list
         run: |
           old=$(grep -rnIwiE --exclude-dir=target --exclude=aggregate.rs --exclude=group_by.sql --exclude=query-language.md 'upkeep|sketch|groupings?' docs crates | grep -vE 'joins, grouping|unions, grouping|a sort or a grouping' || true)

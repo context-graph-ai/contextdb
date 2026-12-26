@@ -16,8 +16,8 @@ pub struct Cursor {
     clock: Arc<dyn Clock>,
     stop: Arc<AtomicU64>,
     observer: Option<Arc<dyn ReadProgressObserver>>,
-    opened: i64,
-    touched: i64,
+    opened: u64,
+    touched: u64,
     /// Through a writer, whether its store can still be read.
     writer: Option<Health>,
     /// Through a writer, its connected sinks and its status mode, which says whether it opened
@@ -50,6 +50,7 @@ impl Cursor {
         work.connected = connected.as_ref().map(|c| c as query::Connected<'_>);
         work.status_mode = sinks.status_mode();
         let now = system::now_millis(&*session.clock);
+        let opened = system::monotonic_millis(&*session.clock);
         let mut form = None;
         let (store, quota) = (&session.store, &session.quota);
         let writer = session.writer.as_ref();
@@ -85,8 +86,8 @@ impl Cursor {
         let result = work.finish(result);
         session.statements.ran(form.as_deref(), &work, 0);
         let rows = result?;
-        let touched = system::now_millis(&*session.clock);
-        let (due, _) = Self::deadline(&session.limits, now, touched);
+        let touched = system::monotonic_millis(&*session.clock);
+        let (due, _) = Self::deadline(&session.limits, opened, touched);
         rows.view.stamp(Stamp::WriteDeadline(due))?;
         Ok(Self {
             state: State::Reading {
@@ -102,15 +103,14 @@ impl Cursor {
             clock: session.clock.clone(),
             stop: session.stop.clone(),
             observer: session.observer.clone(),
-            opened: now,
+            opened,
             touched,
         })
     }
-    fn deadline(limits: &ReadLimits, opened: i64, touched: i64) -> (i64, (&'static str, u64)) {
-        let at = |from: i64, field, limit: Option<Duration>| {
+    fn deadline(limits: &ReadLimits, opened: u64, touched: u64) -> (u64, (&'static str, u64)) {
+        let at = |from: u64, field, limit: Option<Duration>| {
             let limit = limit.map_or(u64::MAX, millis);
-            let due = i64::try_from(limit).ok().and_then(|l| from.checked_add(l));
-            (due.unwrap_or(i64::MAX), (field, limit))
+            (from.saturating_add(limit), (field, limit))
         };
         let idle = at(touched, "cursor_idle_ms", limits.cursor_idle);
         idle.min(at(opened, "cursor_lifetime_ms", limits.cursor_lifetime))
@@ -129,7 +129,7 @@ impl Cursor {
         };
         let rows = rows.map_or(self.limits.cursor_page_rows, |rows| rows.get() as u64);
         query::limit("result_rows", rows, self.limits.result_rows)?;
-        let now = system::now_millis(&*self.clock);
+        let now = system::monotonic_millis(&*self.clock);
         let mut work = query::Work::new(
             &self.limits,
             &*self.clock,
@@ -145,12 +145,12 @@ impl Cursor {
             published((store, writer), &at.view)?;
             query::limit(
                 "cursor_idle_ms",
-                now.saturating_sub(self.touched).max(0) as u64,
+                now.saturating_sub(self.touched),
                 self.limits.cursor_idle.map(millis),
             )?;
             query::limit(
                 "cursor_lifetime_ms",
-                now.saturating_sub(self.opened).max(0) as u64,
+                now.saturating_sub(self.opened),
                 self.limits.cursor_lifetime.map(millis),
             )?;
             if !at.view.stamp(Stamp::WriteNoDeadline)? {
@@ -163,7 +163,7 @@ impl Cursor {
         // The host clock is read before the handoff, so an erasure committed meanwhile is
         // refused; then the file holds the next deadline, or none at the end.
         let result = work.finish(result);
-        self.touched = system::now_millis(&*self.clock);
+        self.touched = system::monotonic_millis(&*self.clock);
         let (due, _) = Self::deadline(&self.limits, self.opened, self.touched);
         let result = handoff((store, writer), Some(&at.view), result);
         let next = (result.is_ok() && at.has_more()).then_some(Stamp::WriteDeadline(due));

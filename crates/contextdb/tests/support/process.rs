@@ -288,25 +288,8 @@ pub fn hear() -> Option<String> {
     }
 }
 
-/// Whether a thread of process `pid` now waits for a lock on `path`. A blocked thread cannot
-/// announce it: the kernel's own lock list says so, no time bound.
 #[cfg(target_os = "linux")]
-pub fn blocked_on(pid: u32, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (pid, inode) = (
-        pid.to_string(),
-        format!(":{}", path.metadata().unwrap().ino()),
-    );
-    std::fs::read_to_string("/proc/locks")
-        .unwrap()
-        .lines()
-        .any(|line| {
-            let f: Vec<_> = line.split_whitespace().collect();
-            f.get(1) == Some(&"->")
-                && f.get(5) == Some(&pid.as_str())
-                && f.get(6).is_some_and(|v| v.ends_with(&inode))
-        })
-}
+pub use super::opening::blocked_on;
 
 /// Announces a point and stays there until the parent kills this process. A kill therefore
 /// lands at a point the child named, never after an amount of time.

@@ -291,69 +291,19 @@ impl OpenStore {
     /// deletion. Answers false when there was nothing to delete.
     fn delete_oldest_batch_for_room(
         &self,
-        _held: &turn::Held<'_>,
+        held: &turn::Held<'_>,
         keep: Ceiling,
         scan: &mut Retention,
     ) -> Result<bool> {
         let holds = SinkDecl::holds_events_for_room;
         let deleted =
-            self.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)? > 0;
+            held.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)? > 0;
         if deleted {
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
             *locked(&self.retention) = Retention::default();
         }
         Ok(deleted)
-    }
-
-    /// Deletes the oldest saved events until the events kept take `keep` bytes and are
-    /// within the age limit, or `keys` events have been read. When every event read must be
-    /// kept, the scan moves on to the next `keys` events without writing a commit. When
-    /// `sink_holds` answers true for a sink's declaration, the events that sink is still owed
-    /// are kept. The deletion is a commit of its own, synced so
-    /// that the next write can reuse the pages it freed. Answers the number deleted. The caller
-    /// holds the writer's turn.
-    ///
-    /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
-    /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
-    /// memory starts again from the oldest saved event with half as many keys, down to one.
-    fn commit_oldest_events_batch(
-        &self,
-        keep: Ceiling,
-        last: Option<TxId>,
-        saved_before: Option<i64>,
-        mut keys: u64,
-        sink_holds: fn(&SinkDecl) -> bool,
-        scan: &mut Retention,
-    ) -> Result<u64> {
-        let (view, catalog) = self.newest()?;
-        let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
-        loop {
-            let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
-            scan.cache(&self.quota);
-            let staged =
-                changes.stage_old_events_deletion(keep, keys, scan, last, saved_before, &holds);
-            let count = changes.events_deleted();
-            let done = match staged {
-                Ok(false) if scan.more() => continue,
-                Ok(false) => return Ok(0),
-                Ok(true) => self.store.commit(&mut changes),
-                Err(refused) => Err(refused),
-            };
-            match done {
-                Err(Error::DiskLimitExceeded { .. } | Error::MemoryLimitExceeded { .. })
-                    if keys > 1 =>
-                {
-                    *scan = Retention::default();
-                    keys /= 2;
-                }
-                done => {
-                    self.adopt(done?, catalog, Default::default());
-                    self.signal.name(FREED);
-                    return Ok(count);
-                }
-            }
-        }
     }
 
     /// Once the write `commit` has let the turn go, retires up to `left` more events, as many as
@@ -364,14 +314,14 @@ impl OpenStore {
         let last = Some(TxId(commit.0 - 1));
         while left > 0 {
             // A writer's turn, which waits behind at most one job.
-            let _held = self.turn()?;
+            let held = self.turn()?;
             let keep = retention_size_ceiling(&self.newest()?.0)?;
             // A failed batch leaves the cache empty, so the job starts at the oldest event.
             let mut scan = std::mem::take(&mut *locked(&self.retention));
             // Each batch needs a sync.
             let keys = left.min(1_024);
             let deleted =
-                self.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
+                held.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
             *locked(&self.retention) = scan;
             if deleted == 0 {
                 break;
@@ -384,7 +334,7 @@ impl OpenStore {
     /// Applies the log's size and age limits while holding the writer's turn, in batches that
     /// each read at most `DELETE_BATCH_KEYS` events, kept ones included.
     pub(crate) fn delete_old_events_past_retention(&self) -> Result<bool> {
-        let _held = self.turn_for_job()?;
+        let held = self.turn_for_job()?;
         let (view, _) = self.newest()?;
         let keep = retention_size_ceiling(&view)?;
         let saved_before = view
@@ -418,7 +368,7 @@ impl OpenStore {
         let holds = SinkDecl::holds_events_past_retention;
         let keys = DELETE_BATCH_KEYS;
         let deleted =
-            self.commit_oldest_events_batch(keep, None, saved_before, keys, holds, &mut scan)?;
+            held.commit_oldest_events_batch(keep, None, saved_before, keys, holds, &mut scan)?;
         let more = deleted > 0 && scan.more();
         // Only a complete pass can rule out an older event beyond this batch.
         if more {
@@ -426,6 +376,58 @@ impl OpenStore {
         }
         *locked(&self.retention) = scan;
         Ok(more)
+    }
+}
+
+impl turn::Held<'_> {
+    /// Deletes the oldest saved events until the events kept take `keep` bytes and are
+    /// within the age limit, or `keys` events have been read. When every event read must be
+    /// kept, the scan moves on to the next `keys` events without writing a commit. When
+    /// `sink_holds` answers true for a sink's declaration, the events that sink is still owed
+    /// are kept. The deletion is a commit of its own, synced so
+    /// that the next write can reuse the pages it freed. Answers the number deleted.
+    ///
+    /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
+    /// memory, only a small batch's list of freed pages fits. So a batch refused for disk or
+    /// memory starts again from the oldest saved event with half as many keys, down to one.
+    fn commit_oldest_events_batch(
+        &self,
+        keep: Ceiling,
+        last: Option<TxId>,
+        saved_before: Option<i64>,
+        mut keys: u64,
+        sink_holds: fn(&SinkDecl) -> bool,
+        scan: &mut Retention,
+    ) -> Result<u64> {
+        let open = self.0;
+        let (view, catalog) = open.newest()?;
+        let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
+        loop {
+            let mut changes = ChangeSet::new(view.clone(), &open.quota)?;
+            scan.cache(&open.quota);
+            let staged =
+                changes.stage_old_events_deletion(keep, keys, scan, last, saved_before, &holds);
+            let count = changes.events_deleted();
+            let done = match staged {
+                Ok(false) if scan.more() => continue,
+                Ok(false) => return Ok(0),
+                Ok(true) => open.store.commit(&mut changes),
+                Err(refused) => Err(refused),
+            };
+            match done {
+                Err(Error::DiskLimitExceeded { .. } | Error::MemoryLimitExceeded { .. })
+                    if keys > 1 =>
+                {
+                    *scan = Retention::default();
+                    keys /= 2;
+                }
+                done => {
+                    open.adopt(done?, catalog, Default::default());
+                    open.signal.name(FREED);
+                    return Ok(count);
+                }
+            }
+        }
     }
 }
 
