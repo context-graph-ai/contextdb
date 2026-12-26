@@ -639,15 +639,17 @@ impl View {
             .map_err(|e| failed(self.folder(), "read", e))
     }
 
+    /// The versions of a row that were left at commit `through` or before, the newest first.
     pub(crate) fn versions<'a>(
         &self,
         table: TableId,
         key: &Key,
+        through: TxId,
         cover: &'a mut PeakLease,
     ) -> Result<impl Iterator<Item = Result<(TxId, Row)>> + use<'a>> {
         let span = (
             [&key.0[..], &[0; 8]].concat(),
-            [&key.0[..], &[0xFF; 9]].concat(),
+            [&key.version_key(through).0[..], &[0xFF]].concat(),
         );
         let m = &*self.tables;
         // A version at or below the mark of a dropped range of its table or its key is gone to

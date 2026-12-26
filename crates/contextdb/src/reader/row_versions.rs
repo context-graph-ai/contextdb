@@ -3,7 +3,7 @@
 use crate::memory::Quota;
 use crate::query::{self, QueryResult};
 use crate::store::{Cell, Key, Read, View};
-use crate::types::{Error, Result, Value, excerpt, typed};
+use crate::types::{Error, Result, TxId, Value, excerpt, typed};
 
 /// Older versions of one row, newest first, as [`crate::ReadSession::row_versions`] lists them: the
 /// columns `replaced_by_commit` and then the table's, and whether there are more.
@@ -39,7 +39,7 @@ pub(crate) fn row_versions(
     let mut needed = vec![false; width];
     visible.reads(&mut needed);
     let (mut cover, mut rows, mut more) = (quota.peak_lease("versions")?, Vec::new(), false);
-    for row in view.versions(table.id, &key, &mut cover)? {
+    for row in view.versions(table.id, &key, TxId::MAX, &mut cover)? {
         let (commit, row) = row?;
         gateway.breaker().passed(1, row.bytes)?;
         let mut decoded = held.split(0);

@@ -261,7 +261,11 @@ impl ChangeSet {
         else {
             return Ok(None);
         };
-        let bytes = if kind == b'N' { &key[1..] } else { &value };
+        let bytes = if matches!(kind, b'N' | b'E') {
+            &key[1..]
+        } else {
+            &value
+        };
         let id = TableId(u32::from_be_bytes(bytes[..4].try_into().unwrap()));
         let row = Key::from_bytes(&bytes[4..]);
         *after = key;

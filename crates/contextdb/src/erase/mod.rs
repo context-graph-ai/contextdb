@@ -116,7 +116,7 @@ pub(crate) fn stage(
                 take(changes, &given, table, &key, &row, b'N')?;
                 if history {
                     let mut cover = given.quota.peak_lease("purge version")?;
-                    let versions = first.versions(table.id, &key, &mut cover)?;
+                    let versions = first.versions(table.id, &key, TxId::MAX, &mut cover)?;
                     follow_versions(changes, &given, table, &named, versions)?;
                 }
             }
@@ -270,7 +270,7 @@ fn rowless(
             continue;
         }
         let key: &Key = last.insert(key);
-        let mut versions = first.versions(table.id, key, &mut cover)?;
+        let mut versions = first.versions(table.id, key, TxId::MAX, &mut cover)?;
         let (mut free, mut goes) = (!first.contains(table.id, key)?, false);
         while let Some((commit, row)) = versions.next().transpose()? {
             work.passed(1, 0)?;

@@ -17,7 +17,7 @@ use crate::store::{
 use crate::types::RowOperation::{self, Delete, Insert, Update};
 use crate::types::event::{Commit, EventId};
 use crate::types::{
-    Ceiling, ColumnType, ContextId, Damage, Error, Result, SinkOverflowPolicy, Value, excerpt,
+    Ceiling, ColumnType, ContextId, Damage, Error, Result, SinkOverflowPolicy, TxId, Value, excerpt,
 };
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
@@ -304,8 +304,9 @@ pub(super) fn note_purge(
     changes.put_temp(NOTE, &note, &value)
 }
 
-/// Saves key-only purge events for erased rows and versions, then for keys found only in
-/// saved events. Their notes identify the newest matching copy in the purge's first view.
+/// Saves key-only purge events for erased rows and versions, for keys found only in saved events,
+/// and for each earlier row of a key that no row has: whoever hears that a key is purged drops
+/// the row that has it. Their notes identify the newest matching copy in the purge's first view.
 /// Returns whether to wake delivery.
 pub(crate) fn save_purges(
     changes: &mut ChangeSet,
@@ -324,7 +325,7 @@ pub(crate) fn save_purges(
     let mut held = quota.lease(0, "purge routes")?;
     let mut waiting = BTreeMap::new();
     let mut chosen = Vec::new();
-    for kind in [b'N', b'P'] {
+    for kind in [b'N', b'P', b'E'] {
         let mut after = vec![kind];
         while let Some((id, noted, _note)) = changes.next_note(kind, &mut after, quota)? {
             let Some(table) = catalog.by_id(id) else {
@@ -344,16 +345,26 @@ pub(crate) fn save_purges(
                 let event = put_purged(changes, commit, table, row, &chosen, &mut held.split(0))?;
                 count_routes(&mut waiting, &chosen, event, &mut held)
             };
-            if kind == b'N' {
-                let row = match first.row(id, &noted, &mut cover)? {
+            if kind != b'P' {
+                let (earlier, mut key, mut left) = (kind == b'E', noted, TxId::MAX);
+                if earlier {
+                    let version = key.as_bytes().split_last_chunk().ok_or_else(damaged)?;
+                    left = TxId(u64::from_be_bytes(*version.1));
+                    key = Key::from_bytes(version.0);
+                }
+                let row = match first.row(id, &key, &mut cover)? {
+                    Some(_) if earlier => continue,
                     Some(row) => row,
                     None => {
-                        let mut versions = first.versions(id, &noted, &mut cover)?;
+                        let mut versions = first.versions(id, &key, left, &mut cover)?;
                         versions.next().transpose()?.ok_or_else(damaged)?.1
                     }
                 };
+                if earlier && !row.row_ended {
+                    continue;
+                }
                 let fields = stored_access(&first, table, &row, &mut scratch)?;
-                save(&noted, access(&fields))?;
+                save(&key, access(&fields))?;
             } else {
                 let saved =
                     EventId::from_le_bytes(noted.as_bytes().try_into().map_err(|_| damaged())?);
