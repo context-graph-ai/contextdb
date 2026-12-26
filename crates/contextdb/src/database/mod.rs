@@ -345,17 +345,32 @@ impl Database {
     /// The copy has a new store id and omits `identity.key`. Copy the whole folder with
     /// no writer open to keep `identity.key`.
     /// Refuses an existing destination, damaged source data, or insufficient MEMORY_LIMIT.
+    ///
+    /// Writes go on meanwhile. A `PURGE` makes the copy start over, which
+    /// [`ExportReport::started_over`](crate::ExportReport::started_over) counts. A write that finds
+    /// no room on the disk ends the copy with `ReadEndedForWrite`.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.control("export_snapshot")?;
-        let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.quota, system::new_store_id())
+        let id = Some(system::new_store_id());
+        maintenance::export(
+            || open.store.view_to_copy(),
+            dest.as_ref(),
+            &open.quota,
+            id,
+            None,
+        )
     }
 
     /// Exports one committed moment as a backup that keeps the source's store id.
     pub fn export_backup(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.control("export_backup")?;
-        let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.quota, view.store_id()?)
+        maintenance::export(
+            || open.store.view_to_copy(),
+            dest.as_ref(),
+            &open.quota,
+            None,
+            None,
+        )
     }
 
     pub fn page_slack_ratio(&self) -> Option<f64> {

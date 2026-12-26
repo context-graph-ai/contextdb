@@ -12,10 +12,12 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
     let printed = match command {
         Command::Snapshot {
             command: Snapshot::Export { store, copy },
-        } => output.export_report(
-            "snapshot",
-            open_for_reading(store, args.options_for_reading(), output)?.export_snapshot(copy)?,
-        ),
+        } => {
+            let mut options = args.options_for_reading();
+            options.observer = Some(args.printer(output));
+            let session = open_for_reading(store, options, output)?;
+            output.export_report("snapshot", session.export_snapshot(copy)?)
+        }
         Command::Inspect {
             command:
                 Inspect::Key {

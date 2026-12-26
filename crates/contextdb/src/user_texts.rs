@@ -1530,6 +1530,8 @@ io {
         "a program writes the store again; reading commit {commit}";
     StillReading { ms: u64, rows: u64, bytes: u64, work: u64 } =
         "still reading: {ms} ms, {rows} rows, {bytes} bytes, {work} rows read and vectors compared";
+    CopyStartsOver { times: u64 } =
+        "the copy starts over: a PURGE erased rows it was copying (times so far: {times})";
     StoreAboveDiskLimit = "the store already holds more than this limit. It will not grow.";
     DiskShorterThanLimit { available: u64 } =
         "only {available} bytes more fit on this disk. The store will run out of disk before it \

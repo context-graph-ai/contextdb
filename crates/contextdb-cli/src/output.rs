@@ -162,6 +162,7 @@ impl Output {
             Notice::OpenedPastDamage { .. } | Notice::NewestCommitDropped => "opened_past_damage",
             Notice::WriterStopped { .. } | Notice::WriterBack { .. } => "writer",
             Notice::StillReading { .. } => "statement_progress",
+            Notice::CopyStartsOver { .. } => "copy_starts_over",
             Notice::StoreAboveDiskLimit | Notice::DiskShorterThanLimit { .. } => "disk_limit",
             Notice::AlreadyInTransaction | Notice::NoTransaction => "warning",
             Notice::StatementNotEnded => "statement_not_ended",

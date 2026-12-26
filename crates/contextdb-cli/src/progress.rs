@@ -26,4 +26,7 @@ impl ReadProgressObserver for Printer {
     fn completed(&self, _: ReadProgress) {
         self.next.store(self.interval_ms, Ordering::Relaxed);
     }
+    fn copy_starts_over(&self, times: u64) {
+        self.output.notice(&Notice::CopyStartsOver { times });
+    }
 }

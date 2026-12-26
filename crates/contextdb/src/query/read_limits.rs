@@ -106,6 +106,9 @@ pub trait ReadProgressObserver: Send + Sync {
     fn progress(&self, progress: ReadProgress);
     /// Receives final totals once, including reads shorter than one reporting interval.
     fn completed(&self, _totals: ReadProgress) {}
+    /// A `PURGE` erased rows that `export_snapshot` was copying: the copy starts over on a newer
+    /// commit, now for the `times`th time.
+    fn copy_starts_over(&self, _times: u64) {}
 }
 
 /// What ends a read before its last row.

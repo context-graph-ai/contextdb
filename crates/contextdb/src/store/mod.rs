@@ -561,7 +561,7 @@ pub(crate) struct View {
     /// The signal of a closing store, when the work that reads this copy ends at it.
     ends: Option<Arc<crate::system::Signal>>,
     /// The reader's file in `readers/` that keeps this moment's pages from being reused, shared
-    /// with this view's clones alone. `None` for a writer's own view, and in a read-only folder,
+    /// with this view's clones alone. `None` for a writer's own view but a copy's, and in a read-only folder,
     /// where the store's lock held shared protects every moment for as long as the reading
     /// store is open, which every holder of its views also holds. After the moment, so the
     /// read is let go before its file is.
@@ -877,6 +877,26 @@ impl Store {
     /// The newest committed moment.
     pub(crate) fn view(&self) -> Result<View> {
         self.view_on(&self.held.quota, false)
+    }
+
+    /// The newest committed moment for a copy, which a write short of disk ends and a `PURGE` cuts
+    /// off as it does a read session's: it is kept by a file in `readers/` and not by a pin.
+    pub(crate) fn view_to_copy(&self) -> Result<View> {
+        let held_read = (|| -> Stored<HeldRead> {
+            let readers = self.dir.open("readers".as_ref(), Folder)?;
+            let gate = Locked::shared(&readers)?;
+            let read = self.data().begin_read()?;
+            let hold = Hold::take(&gate, read.commit_id())?;
+            gate.release()?;
+            let pin = (
+                Arc::default(),
+                self.held.state.clone(),
+                self.data().clone(),
+                self.marks.clone(),
+            );
+            Ok((read, Some(Arc::new(hold)), Some(pin)))
+        })();
+        self.held.view(&self.held.quota, held_read)
     }
 
     pub(crate) fn cut_off(&self, before: Option<&View>) -> Result<()> {

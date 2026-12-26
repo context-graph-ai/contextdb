@@ -299,14 +299,16 @@ impl ReadSession {
         result
     }
     /// Copies the newest committed view through the purge-fenced exporter, giving it a new store
-    /// id.
+    /// id. A `PURGE` makes the copy start over: the session's observer is told each time, see
+    /// [`ReadProgressObserver::copy_starts_over`].
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         admin(&self.reader, Some("export_snapshot"))?;
         crate::maintenance::export(
-            &self.store.view()?,
+            || self.store.view_on(&self.quota, true),
             dest.as_ref(),
             &self.quota,
-            system::new_store_id(),
+            Some(system::new_store_id()),
+            self.observer.as_deref(),
         )
     }
     /// The store format its data file's lines name, read now.
