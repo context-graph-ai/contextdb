@@ -128,7 +128,7 @@ pub(super) fn declare(
     let kept = new.map(counts).unwrap_or_default();
     for id in counts(old) {
         if !kept.contains(&id) {
-            changes.stage_drop(Dropped::Kept(id))?;
+            changes.stage_drop(Dropped::MaintainedCount(id))?;
         }
     }
     for vector in &old.vectors {

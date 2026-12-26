@@ -28,7 +28,7 @@ pub(crate) enum Dropped {
     /// Every entry of an index.
     Index(IndexId),
     /// Every record of a kept count.
-    Kept(CountId),
+    MaintainedCount(CountId),
     /// The cell at this position of every row of a table, with the large value it keeps. A row
     /// that has no cell there stays as it is.
     Cell(TableId, usize),
@@ -390,7 +390,7 @@ pub(super) fn write(
                 (ROWS, table.0)
             }
             &Dropped::Index(id) => (INDEX, id.0),
-            &Dropped::Kept(id) => (KEPT, id.0),
+            &Dropped::MaintainedCount(id) => (KEPT, id.0),
             &Dropped::Versions(table) => (VERSIONS, table.0),
             &Dropped::Vectors(column, pending) => {
                 let unindexed = disk::vector_number_at(VectorNumber::Pending);
