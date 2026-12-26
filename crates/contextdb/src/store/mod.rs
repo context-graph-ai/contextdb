@@ -158,14 +158,14 @@ const PAGE_CACHE_BOOKKEEPING_BYTES: u64 = 160;
 
 /// The bytes of pages a page cache of `cache` bytes holds: each 4 KiB page keeps 160 bytes of
 /// bookkeeping inside the cache's bytes, rounded down to whole pages.
-fn pages(cache: u64) -> usize {
+fn bytes_left_for_pages(cache: u64) -> usize {
     (cache / (PAGE_BYTES + PAGE_CACHE_BOOKKEEPING_BYTES) * PAGE_BYTES) as usize
 }
 
 /// A reading store's page cache, kept only to count what it serves.
 #[derive(Clone)]
-pub(crate) struct Pages(Arc<redb::ReadOnlyDatabase>);
-impl Pages {
+pub(crate) struct PageCacheCounts(Arc<redb::ReadOnlyDatabase>);
+impl PageCacheCounts {
     /// Pages found in the cache and pages read from the file, since the store opened.
     pub(crate) fn counts(&self) -> (u64, u64) {
         let stats = self.0.cache_stats();

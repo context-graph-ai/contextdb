@@ -15,7 +15,7 @@ use super::format::{self, Lines};
 use super::readers::ReadersFolder;
 use super::writer_lock::{self, admit_session};
 use super::{
-    CACHE_NEEDED, Held, Pages, View, Viewing, WrapStorage, reader_commit_check_bytes,
+    CACHE_NEEDED, Held, PageCacheCounts, View, Viewing, WrapStorage, reader_commit_check_bytes,
     reader_page_cache_bytes,
 };
 use crate::memory::Quota;
@@ -126,8 +126,8 @@ impl ReadStore {
     }
 
     /// The file's cache.
-    pub(crate) fn pages(&self) -> Pages {
-        Pages(self.data.clone())
+    pub(crate) fn page_cache_counts(&self) -> PageCacheCounts {
+        PageCacheCounts(self.data.clone())
     }
 
     /// Whether this open, alone on the store under its shared lock, dropped a damaged newest
@@ -190,7 +190,7 @@ impl ReadStore {
         let mut data = redb::Builder::new();
         data.set_incremental_recovery(true)
             .set_verify_on_read(true)
-            .set_cache_size(super::pages(cache));
+            .set_cache_size(super::bytes_left_for_pages(cache));
         let backend = DataFile::over(file, storage, state)?;
         if format::opened(&backend, folder)?.is_none() {
             return Ok(None);

@@ -134,7 +134,7 @@ pub(super) fn open(
         let data = redb::Builder::new()
             .set_incremental_recovery(true)
             .set_verify_on_read(true)
-            .set_cache_size(super::pages(bytes))
+            .set_cache_size(super::bytes_left_for_pages(bytes))
             .set_manual_compaction(true)
             // When the files cannot be looked through, every commit counts as held.
             .set_held_commits_callback({
@@ -224,7 +224,7 @@ fn remembered_cache(backend: DataFile) -> Stored<u64> {
     let data = redb::Builder::new()
         .set_incremental_recovery(true)
         .set_verify_on_read(true)
-        .set_cache_size(super::pages(cache))
+        .set_cache_size(super::bytes_left_for_pages(cache))
         .open_alone_with_backend(backend)?;
     match disk::remembered_limit(&data) {
         Ok(limit) => Ok(super::writer_page_cache_bytes(limit)),

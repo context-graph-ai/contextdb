@@ -204,7 +204,7 @@ pub(crate) struct Measurements {
     /// The distances worked out for a vector search.
     evaluations: Cell<u64>,
     /// The pages of a session's cache, with their counts when the statement began.
-    pages: Option<((u64, u64), crate::store::Pages)>,
+    pages: Option<((u64, u64), crate::store::PageCacheCounts)>,
     /// The index the statement's path left unused, with why, for the record of statements.
     unused: Cell<Option<(String, WhyUnused)>>,
 }
@@ -259,7 +259,7 @@ impl<'a> Work<'a> {
         Self::unlimited(&visible::ADMIN, stop)
     }
     /// Counts the pages the reader's cache serves from here on.
-    pub(crate) fn paged(mut self, pages: crate::store::Pages) -> Self {
+    pub(crate) fn paged(mut self, pages: crate::store::PageCacheCounts) -> Self {
         self.measurements.pages = Some((pages.counts(), pages));
         self
     }

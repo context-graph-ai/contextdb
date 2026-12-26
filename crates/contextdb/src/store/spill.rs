@@ -196,7 +196,7 @@ impl Store {
             let file = DataFile(plain, state, Arc::new(usage.into()));
             let opened = (|| -> Stored<_> {
                 let mut data = redb::Builder::new();
-                let data = data.set_cache_size(super::pages(CACHE));
+                let data = data.set_cache_size(super::bytes_left_for_pages(CACHE));
                 let data = data.create_with_backend(file.clone())?;
                 Ok((data.begin_write()?, data))
             })();

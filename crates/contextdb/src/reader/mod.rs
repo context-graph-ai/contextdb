@@ -337,7 +337,7 @@ impl ReadSession {
             query::Stop::from_now(&self.stop),
             self.observer.as_deref(),
         )
-        .paged(self.store.pages());
+        .paged(self.store.page_cache_counts());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
         let reports = query::Reports {

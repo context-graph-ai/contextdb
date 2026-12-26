@@ -147,7 +147,7 @@ impl Cursor {
             query::Stop::from_now(&self.stop),
             self.observer.as_deref(),
         )
-        .paged(store.pages());
+        .paged(store.page_cache_counts());
         let sinks = WriterSinks::new(self.live.as_ref());
         let connected = sinks.connected();
         let reports = sinks.reports(connected.as_ref().map(|c| c as query::Connected<'_>));
