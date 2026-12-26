@@ -242,21 +242,23 @@ fn a_purge_whose_writer_died_as_soon_as_it_was_on_the_disk_is_not_undone_for_a_s
         matches!(read, Err(Error::AuthoritativeErasure)),
         "a session of a living program does not answer with purged rows: {read:?}"
     );
-    // The next writer finds the PURGE there, so a copy published after it must not undo it.
-    let db = support::open(&folder);
-    assert_eq!(support::ids(&db, "SELECT id FROM t"), [3]);
-    support::close(db);
-    if dest.exists() {
-        let copy = support::open(&dest);
-        assert_eq!(
-            support::ids(&copy, "SELECT id FROM t"),
-            [3],
-            "the PURGE was on the disk before the copy was published ({copied:?})"
-        );
-        support::close(copy);
-    } else {
-        copied.expect_err("a copy that is not there is not reported as made");
-    }
+    assert!(
+        matches!(copied, Err(Error::CommitNotFinished { .. })),
+        "nobody can say yet whether the rows are erased: {copied:?}"
+    );
+    assert!(!dest.exists(), "a refused copy leaves nothing");
+    // The next writer finds the PURGE there.
+    support::close(support::open(&folder));
+    session
+        .export_snapshot(&dest)
+        .expect("a copy goes in once the store was open for writing");
+    let copy = support::open(&dest);
+    assert_eq!(
+        support::ids(&copy, "SELECT id FROM t"),
+        [3],
+        "the PURGE was on the disk before the copy was made"
+    );
+    support::close(copy);
 }
 
 #[test]
