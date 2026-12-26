@@ -212,7 +212,7 @@ impl ProgramSink {
         let snapshot = ChangeSet::new(view, &open.quota)?;
         let mut after = position;
         let reply = if let Some((call, answer)) = answer {
-            // The sink was owed nothing before the event that went out, so look from there on.
+            // Nothing waited for the sink before the event that went out, so look from there on.
             let mut place = position;
             if let Some(event) = call.event.filter(|event| *event > place.next()) {
                 place.seek(event);

@@ -41,7 +41,7 @@ pub struct ChangeSet {
     pub(super) keeps: BTreeMap<u32, bool>,
     /// A PURGE or an expiry: a removed row's versions go with it.
     pub(crate) erasing: bool,
-    /// A PURGE: every owed range goes in its commit too.
+    /// A PURGE: every dropped range goes in its commit too.
     pub(crate) purging: bool,
     /// The row guards, in the order they were staged.
     pub(super) guards: Vec<RowGuard>,

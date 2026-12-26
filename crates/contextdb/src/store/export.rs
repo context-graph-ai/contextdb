@@ -13,8 +13,8 @@ use crate::memory::Quota;
 use crate::types::{Damage, Result, StoreId};
 
 /// Where a record walk found a pair, in the walk's order: a table of the store, the vectors table
-/// told apart by a key's first byte into its records, event records and owed marks, then what
-/// an export copies after the walk.
+/// told apart by a key's first byte into its records, event records and the marks of dropped
+/// ranges, then what an export copies after the walk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Walked {
     Rows,
@@ -54,7 +54,7 @@ impl View {
                 Events => return f(self.runtime_record(key, value)?, bytes),
                 _ => {}
             }
-            // A record under an owed range is no table's and is passed by.
+            // A record under a dropped range is no table's and is passed by.
             let vector = matches!(kind, Blocks | Vectors);
             let at = usize::from(vector);
             let id = key

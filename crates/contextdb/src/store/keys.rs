@@ -263,7 +263,7 @@ pub(super) fn stored(id: u32, key: &[u8]) -> Vec<u8> {
 
 /// The first byte of the stored key of a record of the vector part: its kind. Blocks, centroids
 /// and binary codes are kept in a table of their own. The bytes from 10 to 36 begin the event
-/// records and the marks of owed ranges, which are no record of this part.
+/// records and the marks of dropped ranges, which are no record of this part.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Block = 0,

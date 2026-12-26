@@ -91,7 +91,7 @@ pub struct SinkConnection {
 
 impl SinkConnection {
     /// Disconnects the code, unless a later connection has replaced it or the store has closed.
-    /// What the sink is owed stays, for the next code connected to it.
+    /// What waits for the sink stays, for the next code connected to it.
     pub fn disconnect(self) {
         if let Some(deliveries) = self.deliveries.upgrade()
             && deliveries.disconnect(&self.sink, self.generation)

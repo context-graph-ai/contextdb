@@ -54,10 +54,11 @@ pub(super) fn remove_slices(
     Ok(())
 }
 
-/// Frees the large values `before` held that `after` and the newest version of its stored
-/// `key` do not, and owes the key's versions as of `commit`: from it they are gone to every
+/// Frees the large values `before` held that `after` and the newest version of its stored `key`
+/// do not, and marks the key's versions as dropped as of `commit`: from it they are gone to every
 /// reader, and the removal loop frees what they hold. When `erasing`, the key's versions and
-/// every value they hold go in this commit instead, so an erase leaves no copy to give back later.
+/// every value they hold go in this commit instead, so an erase leaves no copy to give back
+/// later.
 fn release(
     (versions, beside, marks): (
         &mut ByteTable<'_>,

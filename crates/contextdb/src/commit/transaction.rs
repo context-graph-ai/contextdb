@@ -249,7 +249,7 @@ impl OpenStore {
         if let CommitKind::Run { schedule, next } = kind {
             staged.work().save_due(schedule, next)?;
         }
-        // A PURGE that matches no row still takes what is owed.
+        // A PURGE that matches no row still removes the dropped records that are left.
         let purge = staged.erasing == Erasure::Purge;
         if purge {
             for (decl, _) in staged.catalog.named_values() {

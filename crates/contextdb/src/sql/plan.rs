@@ -87,10 +87,10 @@ pub(crate) const EVENT_FIELDS: [&str; 9] = [
     "body",
 ];
 
-/// SHOW SINKS lists each sink by name. `type` says callback or function.
-/// `connected` reports a live host connection. `attempts` counts tries on the
-/// oldest pending delivery. With no pending record it is zero. A failed SQL attempt that leaves
-/// the event owed creates that record on the first try. `last_failure` is a category, never SQL.
+/// SHOW SINKS lists each sink by name. `type` says callback or function. `connected` reports a
+/// live host connection. `attempts` counts tries on the oldest pending delivery. With no pending
+/// record it is zero. A failed SQL attempt that leaves the event waiting creates that record on
+/// the first try. `last_failure` is a category, never SQL.
 pub(crate) const SINK_FIELDS: [&str; 19] = [
     "name",
     "type",

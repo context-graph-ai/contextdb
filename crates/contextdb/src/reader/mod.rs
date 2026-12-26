@@ -35,11 +35,11 @@ use crate::types::{
     ContextId, Error, Principal, Result, ScopeLabel, TableMeta, TxId, Value, excerpt, typed,
 };
 
-/// The one way a session's answer reaches its caller. Once the call acquired `view`, an
-/// erasure since then refuses whatever it built, an error included: a newer commit still owed
-/// its purge's publication (a sweep that failed), or `view`'s own protection emptied (a sweep
-/// that finished). With no view acquired, `result` is returned as it is. A session opened
-/// through a writer whose store has failed refuses as that writer does.
+/// The one way a session's answer reaches its caller. Once the call acquired `view`, an erasure
+/// since then refuses whatever it built, an error included: a newer commit whose purge is not
+/// finished (a sweep that failed), or `view`'s own protection emptied (a sweep that finished).
+/// With no view acquired, `result` is returned as it is. A session opened through a writer whose
+/// store has failed refuses as that writer does.
 pub(crate) fn handoff<T>(
     (store, writer): (&ReadStore, Option<&Health>),
     view: Option<&View>,
@@ -52,7 +52,7 @@ pub(crate) fn handoff<T>(
 }
 
 /// `StoreIo` when the writer a session was opened through has failed, and
-/// `AuthoritativeErasure` when a commit after `view`'s still owes its purge's publication.
+/// `AuthoritativeErasure` when a commit after `view`'s has a purge that is not finished.
 /// Only a later commit is read, so a store nobody wrote to since costs no second moment.
 fn published((store, writer): (&ReadStore, Option<&Health>), view: &View) -> Result<()> {
     writer.map_or(Ok(()), Health::valid)?;

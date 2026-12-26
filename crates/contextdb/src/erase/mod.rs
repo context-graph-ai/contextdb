@@ -139,7 +139,7 @@ pub(crate) fn stage(
         return Ok(count.get());
     }
     // Rounds until one takes nothing: the live children of each key taken, by an equality walk
-    // on the values its reference names, then the keys with no row of each table owed a look.
+    // on the values its reference names, then the keys with no row of each table still to look at.
     let mut to_visit: BTreeSet<usize> = (0..selections.len()).collect();
     let mut after = vec![b'F'];
     loop {

@@ -52,7 +52,7 @@ impl OpenStore {
     }
 
     /// Judge a write's declarations together against the catalog they make, but check what
-    /// each sink is owed against the latest committed view, even if the schema didn't change.
+    /// waits for each sink against the latest committed view, even if the schema didn't change.
     pub(super) fn check_declarations(
         &self,
         declared: &[Declaration],

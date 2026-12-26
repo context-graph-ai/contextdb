@@ -6,7 +6,7 @@
 //! the slices of one value are under consecutive places, and its row says how many bytes there
 //! are and which place is the first. The vector part's blocks have a table to themselves.
 //! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), sinks' places in the
-//! log (`SINK_POS`, 14), schedules, and owed ranges, each under its own first byte. Kept counts
+//! log (`SINK_POS`, 14), schedules, and dropped ranges, each under its own first byte. Kept counts
 //! and versions have one table each. `NUMBERS` holds the store id and scalar counters: newest
 //! commit, schema commit, next free place, settings, per-table row counts, vector counters, and
 //! saved-event accounting (oldest event and total event bytes).
@@ -56,7 +56,7 @@ pub(super) const NUMBERS: TableDefinition<u64, u64> = TableDefinition::new("numb
 /// leaf by bytes, so a small record that shared a leaf with a block of 256 KiB would have the
 /// block rewritten every time it changed.
 pub(super) const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vector_blocks");
-/// Vector metadata, events, sink positions, schedules and owed ranges, keyed by record kind.
+/// Vector metadata, events, sink positions, schedules and dropped ranges, keyed by record kind.
 pub(super) const VECTORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("vectors");
 pub(crate) const SCHEDULE: u8 = 11;
 /// The first byte of a saved event, then its commit's number in eight bytes and its index in
@@ -64,9 +64,9 @@ pub(crate) const SCHEDULE: u8 = 11;
 pub(crate) const EVENT: u8 = 13;
 /// The first byte of a sink's place in the saved events and of its pending deliveries.
 pub(crate) const SINK_POS: u8 = 14;
-/// The first byte of the mark of an owed range: what `drop::VECTOR` and the kinds after it
-/// name, then the number of what owes, to the commit or the end place that bounds it in eight
-/// bytes and the key the next batch goes on after. Kinds 15 to 35 are free.
+/// The first byte of the mark of a dropped range: what `drop::VECTOR` and the kinds after it
+/// name, then the number of what was dropped, to the commit or the end place that bounds it in
+/// eight bytes and the key the next batch goes on after. Kinds 15 to 35 are free.
 pub(crate) const DROPPED_RANGE: u8 = 36;
 /// The oldest saved event kept, as its commit's number and its index; and the bytes of the
 /// events kept, 13 for each key and the stored value.
@@ -643,7 +643,8 @@ impl View {
             [&key.0[..], &[0xFF; 9]].concat(),
         );
         let m = &*self.tables;
-        // A version at or below an owed mark of its table or its key is gone to every reader.
+        // A version at or below the mark of a dropped range of its table or its key is gone to
+        // every reader.
         let gone = self.retired(&table.0.to_be_bytes(), &stored(table.0, &key.0))?;
         let gone = gone.unwrap_or(0);
         let read = m.scan(&m.versions, table.0, &span, true, |key, row| {
@@ -668,7 +669,7 @@ impl View {
         })
     }
 
-    /// The bound of the owed range `source` names at `named`, when one is marked.
+    /// The bound of the dropped range `source` names at `named`, when one is marked.
     pub(crate) fn dropped_to(&self, source: u8, named: &[u8]) -> Result<Option<u64>> {
         let key = drop::mark(source, named);
         let bound = || -> Stored<_> {
@@ -679,7 +680,7 @@ impl View {
         self.told(bound())
     }
 
-    /// The commit at and below which a version of the stored row `key` of `table` is owed: its
+    /// The commit at and below which a version of the stored row `key` of `table` is dropped: its
     /// table's mark or its key's, whichever is higher.
     pub(super) fn retired(&self, table: &[u8], key: &[u8]) -> Result<Option<u64>> {
         let dropped = |named| self.dropped_to(drop::VERSIONS, named);
@@ -806,7 +807,7 @@ impl View {
         Ok(Record::Schedule(name, value))
     }
 
-    /// Whether an owed range still has its mark.
+    /// Whether a dropped range still has its mark.
     pub(crate) fn has_dropped_records(&self) -> Result<bool> {
         let mut marks = self.told(
             self.tables

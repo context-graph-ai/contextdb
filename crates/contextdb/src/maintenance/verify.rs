@@ -18,7 +18,7 @@
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
 //! and its count of their bytes, each sink's waiting deliveries and bytes against the pending
-//! records and log entries it is owed, and each table's row count, index
+//! records and the log entries that wait for it, and each table's row count, index
 //! entry counts and kept counts against what the walk met.
 
 use std::collections::BTreeMap;

@@ -19,12 +19,12 @@ pub(crate) use select::triggers_on;
 pub use summary::CommitEvent;
 pub(crate) use summary::summary;
 
-/// Delivery counters for this open, with what the sink is owed read from the committed store.
+/// Delivery counters for this open, with what waits for the sink read from the committed store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct SinkMetrics {
     pub delivered: u64,
-    /// The deliveries the sink is still owed, one for each saved event and route: its
+    /// The deliveries still waiting for the sink, one for each saved event and route: its
     /// `waiting`, which `SHOW SINKS` prints too.
     pub queued: u64,
     /// Bytes retained for waiting deliveries.

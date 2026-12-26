@@ -299,8 +299,8 @@ impl Deliveries {
         Ok((generation, replaced))
     }
 
-    /// Disconnects the sink's code if it is still the connection of `generation`; what it is
-    /// owed stays in the store. The code is let go with no lock held. Answers whether it was.
+    /// Disconnects the sink's code if it is still the connection of `generation`; what waits for
+    /// it stays in the store. The code is let go with no lock held. Answers whether it was.
     pub(crate) fn disconnect(&self, name: &str, generation: u64) -> bool {
         let mut callbacks = ordered(&self.callbacks);
         let current = callbacks
@@ -377,15 +377,16 @@ impl Deliveries {
         }
     }
 
-    /// The sink's metrics: this open's counters, and what the store says it is owed.
+    /// The sink's metrics: this open's counters, and what the store says waits for it.
     pub(crate) fn metrics(&self, quota: &Quota, view: &View, sink: &str) -> Result<SinkMetrics> {
         let mut key = quota.lease(0, "sink metrics")?;
         self.sink_metrics(view, sink, true, &mut key)
     }
 
     /// The sink's metrics: with `live`, this open's counters, and otherwise none; and what the
-    /// store says it is owed: `queued` is its `waiting`, and `uncertain` is at least its pending
-    /// deliveries that may have acted. The key its position is read under is charged to `key`.
+    /// store says waits for it: `queued` is its `waiting`, and `uncertain` is at least its
+    /// pending deliveries that may have acted. The key its position is read under is charged to
+    /// `key`.
     fn sink_metrics(
         &self,
         view: &View,

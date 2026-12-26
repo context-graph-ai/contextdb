@@ -314,7 +314,7 @@ fn jobs(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     Ok(())
 }
 /// One row for each declared sink, by name: whether its code is connected, where it is in the
-/// saved events, and what it is owed. A function sink reads as not connected.
+/// saved events, and what waits for it. A function sink reads as not connected.
 fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;

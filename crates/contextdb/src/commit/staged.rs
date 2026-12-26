@@ -43,8 +43,8 @@ pub(crate) enum Staging {
     Rows,
 }
 
-/// The removal a transaction stages: none, a DELETE, or a PURGE, which takes what is owed even
-/// when it matches no row.
+/// The removal a transaction stages: none, a DELETE, or a PURGE, which removes the dropped
+/// records that are left even when it matches no row.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Erasure {
     Normal,

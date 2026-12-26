@@ -183,7 +183,7 @@ fn count_routes<'a>(
     Ok(())
 }
 
-/// Adds the deliveries owed to each sink and enforces its byte limit. A sink can drop its
+/// Adds the new deliveries of each sink and enforces its byte limit. A sink can drop its
 /// oldest deliveries on any commit. It cannot refuse a PURGE after readers have been cut off.
 /// Returns whether any route selected an event.
 fn save_waiting(

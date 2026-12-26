@@ -429,7 +429,7 @@ pub(super) fn write_or_remove_body_slices(
 /// One destination selected when a row or tick committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EventRoute<'a> {
-    /// The sink that is owed this delivery.
+    /// The sink this delivery waits for.
     pub(crate) sink: &'a str,
     /// The declared event type that matched.
     pub(crate) event_type: &'a str,

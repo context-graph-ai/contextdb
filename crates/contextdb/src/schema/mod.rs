@@ -666,7 +666,7 @@ impl Catalog {
                 Ok(true)
             },
         )?;
-        // A number an owed range names is not given again while it owes.
+        // A number a dropped range names is not given again while its mark is there.
         for (source, n) in catalog.numbers.iter_mut().enumerate() {
             let range = [source as u8, source as u8 + 1].map(|at| [DROPPED_RANGE, at]);
             view.runtime_records(

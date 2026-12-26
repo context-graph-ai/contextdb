@@ -39,13 +39,13 @@
 //!
 //! A write deletes old events over the size limit: a first batch in its own commit and the rest
 //! after it lets the commit lock go, taking it again for each batch. The job deletes any excess
-//! left, events past their age and those past a newly declared limit. A sink is owed an
-//! event while its scan of the log has not yet passed the event, or while a delivery of the
-//! event to it is still pending. Retention never deletes an event owed to a sink that declares
-//! a backlog limit. Deleting events to free disk room keeps an owed event only for a sink whose
-//! backlog limit is set to refuse writes; events owed to any other sink can be deleted, and
-//! that sink records that it missed them. A raised disk limit is saved before the deletion so
-//! that the deletion can use the new space.
+//! left, events past their age and those past a newly declared limit. An event still waits for a
+//! sink while the sink's scan of the log has not yet passed the event, or while a delivery of the
+//! event to it is still pending. Retention never deletes an event waiting for a sink that
+//! declares a backlog limit. Deleting events to free disk room keeps a waiting event only for a
+//! sink whose backlog limit is set to refuse writes; events waiting for any other sink can be
+//! deleted, and that sink records that it missed them. A raised disk limit is saved before the
+//! deletion so that the deletion can use the new space.
 
 use super::*;
 use crate::settings::{EventRetentionAge, EventRetentionSize};
@@ -285,7 +285,7 @@ impl OpenStore {
 
     /// Deletes one batch of the oldest saved events to make room for a write at the disk limit,
     /// as `commit_oldest_events_batch` does, reading at most `DELETE_ROOM_KEYS` events. Only a
-    /// sink that refuses writes past its backlog limit keeps the events it is still owed from
+    /// sink that refuses writes past its backlog limit keeps the events still waiting for it from
     /// deletion. Answers false when there was nothing to delete.
     fn delete_oldest_batch_for_room(
         &self,
@@ -362,7 +362,7 @@ impl OpenStore {
         if saved_before.is_some() && !scan.more() {
             scan.earliest = Earliest::Empty;
         }
-        // Every sink with a backlog limit keeps the events it is still owed.
+        // Every sink with a backlog limit keeps the events still waiting for it.
         let holds = SinkDecl::holds_events_past_retention;
         let keys = DELETE_BATCH_KEYS;
         let deleted =
@@ -381,7 +381,7 @@ impl Guard<'_> {
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
     /// kept, the scan moves on to the next `keys` events without writing a commit. When
-    /// `sink_holds` answers true for a sink's declaration, the events that sink is still owed
+    /// `sink_holds` answers true for a sink's declaration, the events still waiting for that sink
     /// are kept. The deletion is a commit of its own, synced so
     /// that the next write can reuse the pages it freed. Answers the number deleted.
     ///
