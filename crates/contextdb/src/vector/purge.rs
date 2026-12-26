@@ -336,7 +336,7 @@ fn recompute_centroids(
             (0..groups).position(|group| !empty[group] && starts[group] != starts[group + 1]);
         // Keep the final block boundary at starts[groups] even when every group is empty.
         starts[..=first.unwrap_or(groups - 1)].fill(Place::default());
-        let bytes = (12 + 8 * starts.len()) as u64;
+        let bytes = (12 + 8 * starts.len() + 4 * ivf::LEVELS) as u64;
         room.grow(bytes)?;
         let value = ivf.encode();
         room.shrink(bytes);

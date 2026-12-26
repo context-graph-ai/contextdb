@@ -791,7 +791,7 @@ fn put_in_force(
     let removed = 3 * u64::from(build.blocks()) + build.from.map_or(0, |from| from.groups.into());
     let listed = (removed + 2) * size_of::<VectorRecord<'_>>() as u64;
     step.held
-        .grow(12 + 8 * build.starts.len() as u64 + listed)?;
+        .grow((12 + 8 * build.starts.len() + 4 * LEVELS) as u64 + listed)?;
     let record = VectorRecord::Ivf(vector, build.number);
     step.puts.push((record, ivf.encode()));
     step.in_force = Some(packed(&build));
