@@ -70,7 +70,7 @@ struct Walk<'a> {
     /// The rows met of each table.
     row_counts: Vec<u64>,
     indexes: BTreeMap<IndexId, IndexCheck>,
-    counts: BTreeMap<CountId, CountCheck>,
+    maintained_counts: BTreeMap<CountId, CountCheck>,
     /// For each vector column: its table, the column, and the owners of its partitions.
     vectors: BTreeMap<VectorId, (usize, &'a VectorColumn, Owners)>,
     events: EventsMet,
@@ -111,7 +111,7 @@ impl<'a> Walk<'a> {
         let mut held = quota.lease(0, "verify")?;
         let mut answer = quota.lease(0, "verify answer")?;
         let mut report = VerifyReport::default();
-        let (mut indexes, mut counts, mut vectors) =
+        let (mut indexes, mut maintained_counts, mut vectors) =
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for (at, table) in tables.iter().enumerate() {
             answer.room(&mut report.tables, usize::MAX)?;
@@ -138,7 +138,7 @@ impl<'a> Walk<'a> {
                     groups_ended: 0,
                     records: 0,
                 };
-                counts.insert(count.id, check);
+                maintained_counts.insert(count.id, check);
             }
             for column in &table.vectors {
                 held.grow(64)?;
@@ -159,7 +159,7 @@ impl<'a> Walk<'a> {
             cover: quota.peak_lease("verify row")?,
             report,
             indexes,
-            counts,
+            maintained_counts,
             vectors,
             events: EventsMet::default(),
             sinks: BTreeMap::new(),
@@ -175,7 +175,7 @@ impl<'a> Walk<'a> {
             Record::Version(id, row) => self.version(id, &row, bytes, &mut loaded),
             Record::Index(id, joined, at) => self.index(id, &joined, at, bytes, &mut loaded),
             Record::Count(id) => {
-                self.counts
+                self.maintained_counts
                     .get_mut(&id)
                     .ok_or_else(|| undeclared(view))?
                     .records += 1;
@@ -300,7 +300,10 @@ impl<'a> Walk<'a> {
     /// order, so the rows of one group come together. When a new group starts, the group
     /// before it must be kept with its number of rows.
     fn count_entry(&mut self, id: CountId, group: Key) -> Result<()> {
-        let check = self.counts.get_mut(&id).expect("set up for each count");
+        let check = self
+            .maintained_counts
+            .get_mut(&id)
+            .expect("set up for each count");
         if check.group != group {
             if check.group_rows > 0 {
                 check_group_count(self.view, id, &check.group, check.group_rows)?;
@@ -383,7 +386,7 @@ impl<'a> Walk<'a> {
             }
         }
         for count in &table.rules.counts {
-            let check = &self.counts[&count.id];
+            let check = &self.maintained_counts[&count.id];
             if check.group_rows > 0 {
                 check_group_count(view, count.id, &check.group, check.group_rows)?;
             }
