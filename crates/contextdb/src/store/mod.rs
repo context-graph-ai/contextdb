@@ -219,7 +219,7 @@ pub(crate) struct TableId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct IndexId(pub u32);
 
-/// The number of a kept count, given by `schema` like an index's.
+/// The number of a maintained count, given by `schema` like an index's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct CountId(pub u32);
 
@@ -409,7 +409,7 @@ pub(crate) type EntryIter<'a> = Box<dyn Iterator<Item = Result<(Key, Key, Option
 /// One unit for each row or entry counted.
 pub(crate) type UnitIter<'a> = Box<dyn Iterator<Item = Result<()>> + 'a>;
 
-/// The records of a kept count in key order, each with its count.
+/// The records of a maintained count in key order, each with its count.
 pub(crate) type MaintainedCountIter<'a> = Box<dyn Iterator<Item = Result<(Key, u64)>> + 'a>;
 
 /// The rows a change set has staged: table, key, the new row or `None` for a delete, and
@@ -489,7 +489,7 @@ pub(crate) trait Read {
         back: bool,
     ) -> Result<EntryIter<'_>>;
 
-    /// The records of a kept count between two keys, in key order.
+    /// The records of a maintained count between two keys, in key order.
     fn maintained_count_groups(
         &self,
         count: CountId,
@@ -497,7 +497,7 @@ pub(crate) trait Read {
         to: Bound<&Key>,
     ) -> Result<MaintainedCountIter<'_>>;
 
-    /// The rows of the one group of a kept count whose key, a value for each of the count's
+    /// The rows of the one group of a maintained count whose key, a value for each of the count's
     /// columns, is `key`: one lookup; 0 for a group with no record.
     fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64>;
 
