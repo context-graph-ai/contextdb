@@ -88,7 +88,7 @@ fn propagation(pair: Pair<'_>) -> Result<Propagation> {
     })
 }
 
-fn kept_counts(pair: Pair<'_>) -> Result<KeptCounts> {
+fn maintained_counts(pair: Pair<'_>) -> Result<KeptCounts> {
     let mut lists = Vec::new();
     for part in pair.into_inner() {
         if part.as_rule() == Rule::count_word {
@@ -247,8 +247,8 @@ pub(super) fn table_option(part: Pair<'_>, options: &mut TableOptions) -> Result
             });
         }
         Rule::maintain_count => {
-            once(options.kept_counts.is_some(), "MAINTAIN COUNT")?;
-            options.kept_counts = Some(kept_counts(part)?);
+            once(options.maintained_counts.is_some(), "MAINTAIN COUNT")?;
+            options.maintained_counts = Some(maintained_counts(part)?);
         }
         Rule::delivery_manifest => {
             once(!options.delivery_manifest.is_empty(), "DELIVERY MANIFEST")?;

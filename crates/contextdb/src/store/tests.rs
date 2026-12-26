@@ -306,11 +306,15 @@ fn a_kept_count_that_reaches_zero_leaves_no_record() {
     let folder = fresh_folder("kept-count-zero");
     let (count, group) = (CountId(3), key(&[Value::Int64(1)]));
     commit_staged(&folder, |changes| {
-        changes.add_kept(count, group.clone(), 2).expect("stage");
+        changes
+            .add_to_maintained_count(count, group.clone(), 2)
+            .expect("stage");
     });
     assert_eq!(records(&folder, COUNTS).len(), 1);
     commit_staged(&folder, |changes| {
-        changes.add_kept(count, group.clone(), -2).expect("stage");
+        changes
+            .add_to_maintained_count(count, group.clone(), -2)
+            .expect("stage");
         let laid = kept(&*changes, count).expect("read");
         assert!(
             laid.is_empty(),

@@ -216,7 +216,7 @@ impl OpenStore {
         Ok(())
     }
 
-    /// Stages one declaration, with the entries of each index and the records of each kept
+    /// Stages one declaration, with the entries of each index and the records of each maintained
     /// count it makes for the rows already there. Returns the tables as they will be, the names
     /// of the indexes a `DROP COLUMN ... CASCADE` dropped, and what it did to the catalog.
     fn stage_declaration(
@@ -246,7 +246,7 @@ impl OpenStore {
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::changed_table(plan).and_then(|name| catalog.table(name)) {
             let gateway = work.gateway(&catalog);
-            stage::fill_kept_count(&declared.counts, table, gateway, changes, quota)?;
+            stage::fill_maintained_counts(&declared.counts, table, gateway, changes, quota)?;
             let mut made = declared.indexes;
             if let Plan::CreateIndex(_) = plan {
                 made.push(table.index_ids[table.meta.indexes.len() - 1]);

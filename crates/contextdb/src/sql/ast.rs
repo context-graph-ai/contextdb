@@ -402,7 +402,7 @@ pub struct TableOptions {
     /// The tables of `DELIVERY MANIFEST OVER ...`.
     pub delivery_manifest: Vec<String>,
     pub edge_discard: Option<EdgeDiscard>,
-    pub kept_counts: Option<KeptCounts>,
+    pub maintained_counts: Option<KeptCounts>,
 }
 
 #[derive(Debug, Clone)]
@@ -509,7 +509,7 @@ pub enum AlterAction {
     SetSync(SyncDirection),
     SetConflict(ConflictPolicy),
     /// `SET MAINTAIN COUNT ...`; `None` is the word DEFAULT.
-    SetKeptCounts(Option<KeptCounts>),
+    SetMaintainedCounts(Option<KeptCounts>),
     /// `ALTER COLUMN column SET MAX_PARTITIONS n`, the number kept as written.
     SetMaxPartitions {
         column: String,

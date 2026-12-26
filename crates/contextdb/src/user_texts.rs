@@ -477,7 +477,7 @@ macro_rules! user_texts {
     #[error("propagation aborted on {table}: a row that follows cannot be moved to {state}: its \
              table lists no such move from the state the row is in")]
     PropagationAborted { table: String, state: String },
-    /// A write would store a row key, a partition-key tuple or the values of a kept count
+    /// A write would store a row key, a partition-key tuple or the values of a maintained count
     /// longer than the engine keeps: values that identify a row or a group and are kept whole.
     /// `key` is `primary key`, the VECTOR column's name or the count's list as declared. A
     /// value of any length may be indexed: an index is never the reason for this refusal.
@@ -2288,7 +2288,7 @@ pub enum NotASearch {
 }
 
 user_texts! {
-/// Why a plan leaves an index, a kept count or a part of the filter unused.
+/// Why a plan leaves an index, a maintained count or a part of the filter unused.
 #[derive(Copy)]
 pub(crate) enum WhyUnused {
     TooManyAlternatives = "more than 4096 alternatives";

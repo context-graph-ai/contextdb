@@ -28,8 +28,8 @@ impl<A> Database<A> {
         Database::of(Handle {
             writer: self.inner.writer.clone(),
             reader: Reader {
-                contexts: both(&held.contexts, contexts),
-                scope_labels: both(&held.scope_labels, scope_labels),
+                contexts: narrow(&held.contexts, contexts),
+                scope_labels: narrow(&held.scope_labels, scope_labels),
                 principal: held.principal.clone().or_else(|| principal.map(Arc::new)),
                 admin: false,
             },
@@ -43,7 +43,7 @@ impl<A> Database<A> {
 }
 
 /// What a handle that holds `held` is narrowed to when `asked` is asked of it.
-fn both<T: Ord + Clone>(
+fn narrow<T: Ord + Clone>(
     held: &Option<Arc<BTreeSet<T>>>,
     asked: Option<BTreeSet<T>>,
 ) -> Option<Arc<BTreeSet<T>>> {

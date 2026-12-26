@@ -393,7 +393,7 @@ pub(super) fn vector_of<'a>(stored: &[u8], key: &'a mut Key) -> Option<VectorRec
     })
 }
 
-/// The most bytes a row key, a partition-key tuple, a kept count's values or an index entry
+/// The most bytes a row key, a partition-key tuple, a maintained count's values or an index entry
 /// takes.
 pub(crate) const KEY_LIMIT: usize = 2704;
 

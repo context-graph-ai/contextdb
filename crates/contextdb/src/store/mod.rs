@@ -14,17 +14,17 @@
 
 mod changes;
 mod compaction;
-mod counts;
 mod data;
 mod disk;
 mod disk_usage;
 mod events;
 mod export;
 mod file_lock;
-mod layers;
+mod maintained_count;
 mod old_events;
 mod sinks;
 mod spill;
+mod staged_over_stored;
 mod through;
 mod write;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
@@ -113,7 +113,6 @@ pub(crate) use folder::{
     writer_id, writer_sock_directory,
 };
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
-use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
 pub(crate) use open_for_reading::ReadStore;
@@ -130,6 +129,7 @@ pub(crate) use sinks::{
     SinkPosition, SinkRecord, read_record,
 };
 pub(crate) use spill::{SpillTable, StatementSpill, form};
+use staged_over_stored::{overlay, staged_in};
 
 /// A reader's room to check one commit: the storage library's longest list, 8 bytes and a bit a
 /// page. A writer checks only at open, with its cache empty, and sets none aside.
@@ -219,7 +219,7 @@ pub(crate) struct TableId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct IndexId(pub u32);
 
-/// The number of a kept count, given by `schema` like an index's.
+/// The number of a maintained count, given by `schema` like an index's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct CountId(pub u32);
 
@@ -409,8 +409,8 @@ pub(crate) type EntryIter<'a> = Box<dyn Iterator<Item = Result<(Key, Key, Option
 /// One unit for each row or entry counted.
 pub(crate) type UnitIter<'a> = Box<dyn Iterator<Item = Result<()>> + 'a>;
 
-/// The records of a kept count in key order, each with its count.
-pub(crate) type KeptIter<'a> = Box<dyn Iterator<Item = Result<(Key, u64)>> + 'a>;
+/// The records of a maintained count in key order, each with its count.
+pub(crate) type MaintainedCountIter<'a> = Box<dyn Iterator<Item = Result<(Key, u64)>> + 'a>;
 
 /// The rows a change set has staged: table, key, the new row or `None` for a delete, and
 /// whether the transaction found no row at the key when it first staged it. A row is its
@@ -489,15 +489,20 @@ pub(crate) trait Read {
         back: bool,
     ) -> Result<EntryIter<'_>>;
 
-    /// The records of a kept count between two keys, in key order.
-    fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>>;
+    /// The records of a maintained count between two keys, in key order.
+    fn maintained_count_groups(
+        &self,
+        count: CountId,
+        from: Bound<&Key>,
+        to: Bound<&Key>,
+    ) -> Result<MaintainedCountIter<'_>>;
 
-    /// The rows of the one group of a kept count whose key, a value for each of the count's
+    /// The rows of the one group of a maintained count whose key, a value for each of the count's
     /// columns, is `key`: one lookup; 0 for a group with no record.
-    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64>;
+    fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64>;
 
     /// How many rows the table holds at this moment. One small record, never a scan.
-    fn count(&self, table: TableId) -> Result<u64>;
+    fn row_count(&self, table: TableId) -> Result<u64>;
 
     /// Loads a value kept beside its row. Grows `lease` by the bytes stored for the
     /// value first and refuses with `MemoryLimitExceeded` before reading anything if that does

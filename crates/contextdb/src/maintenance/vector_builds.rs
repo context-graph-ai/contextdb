@@ -102,7 +102,7 @@ impl EngineJob for IndexBuild {
         let prepare = || vector::prepare(work, &view, &catalog, &open.quota, vectors);
         let scoped = || {
             let _stack = open.quota.lease(STACK, "background work")?;
-            system::prepare_index(STACK as usize, || {
+            system::run_at_low_priority(STACK as usize, || {
                 open.maintenance_signal.notice.enter(true);
                 prepare()
             })

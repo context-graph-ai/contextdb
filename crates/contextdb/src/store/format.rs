@@ -36,7 +36,7 @@ pub(super) fn mark(file: &dyn StorageBackend) -> io::Result<()> {
 /// The format the store in `file`, at `folder`, is marked with, or `None` for an empty file a
 /// writer may create in; refuses a store this release did not mark or cannot read, and lines
 /// written and failing their checks as damage.
-pub(super) fn opened(file: &DataFile, folder: &Path) -> Stored<Option<StoreFormat>> {
+pub(super) fn read(file: &DataFile, folder: &Path) -> Stored<Option<StoreFormat>> {
     let len = redb::StorageBackend::len(file)?;
     let mut lines = [0; 2 * LINE];
     let lines = (len >= AT + 2 * LINE as u64)
@@ -78,21 +78,21 @@ fn marked(lines: &[u8]) -> Option<StoreFormat> {
 pub(super) struct Lines(pub(super) DataFile, pub(super) Mutex<Option<u64>>);
 
 impl Lines {
-    /// Passes `read`, which the storage library has begun, once the lines read after it allow
+    /// Passes `begun`, a read the storage library has begun, once the lines read after it allow
     /// this release on; an error on a store a later release raised becomes that refusal. They
     /// are read again only for a commit they were not read after: a raise is synced before the
     /// first commit holding anything new.
-    pub(super) fn begun<T>(
+    pub(super) fn confirm_format<T>(
         &self,
-        read: Stored<T>,
+        begun: Stored<T>,
         of: fn(&T) -> &redb::ReadTransaction,
         folder: &Path,
     ) -> Stored<T> {
         let checked = *locked(&self.1);
-        match read {
+        match begun {
             Ok(read) if Some(of(&read).commit_id()) == checked => Ok(read),
-            read => opened(&self.0, folder)
-                .and(read)
+            begun => read(&self.0, folder)
+                .and(begun)
                 .inspect(|read| *locked(&self.1) = Some(of(read).commit_id())),
         }
     }

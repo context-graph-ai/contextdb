@@ -110,8 +110,8 @@ impl ChangeSet {
         if rows {
             self.rows.clear();
             self.index.clear();
-            self.counts.clear();
-            self.kept.clear();
+            self.row_counts.clear();
+            self.maintained_counts.clear();
             self.schema.clear();
             self.dropped_before.append(&mut self.dropped);
             self.copied = Vec::new();
@@ -406,19 +406,27 @@ impl Read for ChangeSet {
         ))
     }
 
-    fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
-        counts::kept(self, count, &keys::span(from, to))
+    fn maintained_count_groups(
+        &self,
+        count: CountId,
+        from: Bound<&Key>,
+        to: Bound<&Key>,
+    ) -> Result<MaintainedCountIter<'_>> {
+        maintained_count::with_staged(self, count, &keys::span(from, to))
     }
 
-    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
-        let staged = self.kept.get(&count.0).and_then(|kept| kept.get(key));
-        let stored = self.base.kept_one(count, key)?;
+    fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64> {
+        let staged = self
+            .maintained_counts
+            .get(&count.0)
+            .and_then(|kept| kept.get(key));
+        let stored = self.base.maintained_count(count, key)?;
         Ok(stored.saturating_add_signed(staged.copied().unwrap_or(0)))
     }
 
-    fn count(&self, table: TableId) -> Result<u64> {
-        let change = self.counts.get(&table.0).copied().unwrap_or(0);
-        Ok(self.base.count(table)?.saturating_add_signed(change))
+    fn row_count(&self, table: TableId) -> Result<u64> {
+        let change = self.row_counts.get(&table.0).copied().unwrap_or(0);
+        Ok(self.base.row_count(table)?.saturating_add_signed(change))
     }
 
     fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {

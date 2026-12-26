@@ -163,11 +163,11 @@ patterns = ["unlock"]
 allow = ["crates/contextdb/src/store/file_lock.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
-# Only the channel reads the process environment; types/format.rs names the release by `env!`.
+# Only the channel reads the process environment; types/store_format.rs names the release by `env!`.
 [[forbid]]
 name = "env-only-in-channel"
 patterns = ["env"]
-allow = ["crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/types/format.rs", "crates/contextdb/src/**/tests.rs"]
+allow = ["crates/contextdb/src/reader/writer_sock.rs", "crates/contextdb/src/types/store_format.rs", "crates/contextdb/src/**/tests.rs"]
 crates = ["contextdb"]
 
 [[forbid]]

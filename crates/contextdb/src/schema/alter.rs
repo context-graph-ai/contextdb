@@ -2,8 +2,8 @@
 //!
 //! An altered table is declared again from its own printed declaration with the change made
 //! to it, so that an ALTER is refused whatever a CREATE TABLE is refused. The table keeps its
-//! number, and every index, kept count and VECTOR column that is still declared keeps its own.
-//! What is no longer declared is staged to leave the store in the same commit.
+//! number, and every index, maintained count and VECTOR column that is still declared keeps its
+//! own. What is no longer declared is staged to leave the store in the same commit.
 
 use super::rules::{self, Count, RankPolicy};
 use super::{Catalog, Kind, RESERVED_PREFIXES, Table, VectorColumn, check, record, render};
@@ -24,7 +24,7 @@ pub(crate) struct Declared {
     pub catalog: Catalog,
     /// The indexes the declaration made on its table, which hold no entry yet.
     pub indexes: Vec<IndexId>,
-    /// The kept counts the declaration made on its table, which hold no record yet.
+    /// The maintained counts the declaration made on its table, which hold no record yet.
     pub counts: Vec<CountId>,
     /// The names of the indexes a `DROP COLUMN ... CASCADE` dropped, in the order they were
     /// made.
@@ -128,7 +128,7 @@ pub(super) fn declare(
     let kept = new.map(counts).unwrap_or_default();
     for id in counts(old) {
         if !kept.contains(&id) {
-            changes.stage_drop(Dropped::Kept(id))?;
+            changes.stage_drop(Dropped::MaintainedCount(id))?;
         }
     }
     for vector in &old.vectors {
@@ -219,7 +219,7 @@ fn altered(
                 let (table, column) = named();
                 return Err(Error::AddedPrimaryKey { table, column });
             }
-            if !column.nullable && column.default.is_none() && changes.count(old.id)? > 0 {
+            if !column.nullable && column.default.is_none() && changes.row_count(old.id)? > 0 {
                 let (table, column) = named();
                 return Err(Error::AddedNotNull { table, column });
             }
@@ -240,7 +240,7 @@ fn altered(
                         let mut rules = table.rules.references.iter();
                         // No parent has an id that is made here.
                         if let Some(of) = rules.find(|r| r.columns == [slot])
-                            && changes.count(old.id)? > 0
+                            && changes.row_count(old.id)? > 0
                         {
                             let (table, columns) = named();
                             return Err(Error::ParentRowMissing {
@@ -414,8 +414,8 @@ fn altered(
         AlterAction::SetConflict(conflict) => {
             option(&|create| create.options.conflict = Some(*conflict))
         }
-        AlterAction::SetKeptCounts(kept) => {
-            option(&|create| create.options.kept_counts.clone_from(kept))
+        AlterAction::SetMaintainedCounts(kept) => {
+            option(&|create| create.options.maintained_counts.clone_from(kept))
         }
         AlterAction::SetMaxPartitions {
             column,
@@ -497,7 +497,7 @@ fn again(
     quota: &Quota,
     edit: impl FnOnce(&mut CreateTablePlan, &mut Vec<(IndexDecl, IndexId)>),
 ) -> Result<Table> {
-    // A kept count may be led by an index of CREATE INDEX, so the counts are settled after
+    // A maintained count may be led by an index of CREATE INDEX, so the counts are settled after
     // those indexes are back.
     let mut bare = old.clone();
     bare.meta.kept_counts = None;
@@ -510,9 +510,12 @@ fn again(
     };
     let indexes = indexes.into_iter().zip(bare.index_ids);
     let (prior, mut made): (Vec<_>, Vec<_>) = indexes.partition(|(index, _)| engine(index));
-    create.options.kept_counts.clone_from(&old.meta.kept_counts);
+    create
+        .options
+        .maintained_counts
+        .clone_from(&old.meta.kept_counts);
     edit(&mut create, &mut made);
-    let kept_counts = create.options.kept_counts.take();
+    let kept_counts = create.options.maintained_counts.take();
 
     let mut table = check::new_table(&create, Some(catalog), quota)?;
     table.id = old.id;

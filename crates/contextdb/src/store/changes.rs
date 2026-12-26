@@ -29,10 +29,10 @@ pub struct ChangeSet {
     /// Staged index entries by index, each entry joined to the key of its row: the length of
     /// the entry and where its first cut value's kept bytes end, or `None` for a removal.
     pub(super) index: Staged<Option<Joined>>,
-    /// The change to each table's kept row count.
-    pub(super) counts: BTreeMap<u32, i64>,
-    /// The change to each record of a kept count, by count and key.
-    pub(super) kept: Staged<i64>,
+    /// The change to each table's row count.
+    pub(super) row_counts: BTreeMap<u32, i64>,
+    /// The change to each record of a maintained count, by count and key.
+    pub(super) maintained_counts: Staged<i64>,
     /// Staged schema records by name: the record, or `None` for a removal.
     pub(super) schema: BTreeMap<String, Option<Vec<u8>>>,
     /// What is to be dropped whole, in the order it was staged.
@@ -79,7 +79,7 @@ pub struct ChangeSet {
     /// `ChangeSet::record_write_shortfall` in `store/old_events.rs` sets it when deleting saved
     /// events can help; `None` when it cannot.
     pub(crate) missing_pages: Option<std::num::NonZeroU64>,
-    /// Stored rows, kept counts and beside slices whose framing must remain unchanged.
+    /// Stored rows, maintained counts and beside slices whose framing must remain unchanged.
     pub(super) copied: Vec<(super::export::Walked, Vec<u8>, Vec<u8>)>,
     /// How many rows of tables that declare no primary key the change set has made.
     pub(super) made: u64,
@@ -211,8 +211,8 @@ enum RowEdit {
 pub(super) enum Undo {
     Row(u32, Key, Option<StagedRow>, Option<RowOperation>),
     Entry(u32, Key, Option<Option<Joined>>),
-    Count(u32, Option<i64>),
-    Kept(u32, Key, Option<i64>),
+    RowCount(u32, Option<i64>),
+    MaintainedCount(u32, Key, Option<i64>),
     Schema(String, Option<Option<Vec<u8>>>),
     Vector(Key, Option<Option<Vec<u8>>>),
     Number(u64, Option<u64>),
@@ -245,8 +245,8 @@ impl ChangeSet {
             queued: 0,
             rows: BTreeMap::new(),
             index: BTreeMap::new(),
-            counts: BTreeMap::new(),
-            kept: BTreeMap::new(),
+            row_counts: BTreeMap::new(),
+            maintained_counts: BTreeMap::new(),
             schema: BTreeMap::new(),
             dropped: Vec::new(),
             dropped_before: Vec::new(),
@@ -339,9 +339,13 @@ impl ChangeSet {
                 Undo::Entry(index, joined, before) => {
                     put_back(self.index.entry(index).or_default(), joined, before);
                 }
-                Undo::Count(table, before) => put_back(&mut self.counts, table, before),
-                Undo::Kept(count, key, before) => {
-                    put_back(self.kept.entry(count).or_default(), key, before);
+                Undo::RowCount(table, before) => put_back(&mut self.row_counts, table, before),
+                Undo::MaintainedCount(count, key, before) => {
+                    put_back(
+                        self.maintained_counts.entry(count).or_default(),
+                        key,
+                        before,
+                    );
                 }
                 Undo::Schema(name, before) => put_back(&mut self.schema, name, before),
                 Undo::Vector(key, before) => put_back(&mut self.vectors, key, before),
@@ -495,12 +499,12 @@ impl ChangeSet {
         Ok(())
     }
 
-    /// Stages a change to a table's kept row count.
-    pub(crate) fn add_count(&mut self, table: TableId, delta: i64) -> Result<()> {
+    /// Stages a change to a table's row count.
+    pub(crate) fn add_to_row_count(&mut self, table: TableId, delta: i64) -> Result<()> {
         self.write_room(STAGED_BYTES)?;
-        let before = self.counts.get(&table.0).copied();
-        *self.counts.entry(table.0).or_default() += delta;
-        self.remember((Undo::Count(table.0, before), STAGED_BYTES))?;
+        let before = self.row_counts.get(&table.0).copied();
+        *self.row_counts.entry(table.0).or_default() += delta;
+        self.remember((Undo::RowCount(table.0, before), STAGED_BYTES))?;
         Ok(())
     }
 

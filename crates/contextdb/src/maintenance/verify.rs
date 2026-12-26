@@ -7,19 +7,19 @@
 //!   large values kept beside it load. Each index it calls for an entry in is counted.
 //! - A version of a row belongs to a declared table and has no undeclared cells either.
 //! - An index entry points at a row that exists, and that row gives back the same entry. A
-//!   kept count over the index checks each of its groups as the index's entries go by.
+//!   maintained count over the index checks each of its groups as the index's entries go by.
 //! - A schedule's cursor belongs to a declared schedule.
-//! - A sink's pending delivery comes before the sink's next event and names a kept event that
+//! - A sink's pending delivery comes before the sink's next event and names a saved event that
 //!   routes to that sink by that route.
 //! - A vector record agrees with its column (`vector::verify_record`).
 //! - The saved events' indexes rise inside a commit and every retained commit ends with its
-//!   summary. Retention can leave gaps between kept events. A purged event's tombstone keeps
-//!   its place. The large body of a kept event loads from its slices.
+//!   summary. Retention can leave gaps between saved events. A purged event's tombstone keeps
+//!   its place. The large body of a saved event loads from its slices.
 //!
 //! After the walk it checks the totals: the saved events against the store's oldest-event mark
 //! and its count of their bytes, each sink's waiting deliveries and bytes against the pending
 //! records and the log entries that wait for it, and each table's row count, index
-//! entry counts and kept counts against what the walk met.
+//! entry counts and maintained counts against what the walk met.
 
 use std::collections::BTreeMap;
 use std::ops::Bound::Included;
@@ -49,12 +49,13 @@ pub(crate) fn verify(
         return Err(view.damaged(Damage::SchemaCommit));
     }
     let mut walk = Walk::start(view, catalog, quota)?;
-    view.records(quota, |record, bytes| walk.meet(record, bytes))?;
-    walk.finish()
+    view.records(quota, |record, bytes| walk.check_record(record, bytes))?;
+    walk.check_totals()?;
+    Ok(crate::Owned::charged(walk.report, walk.answer))
 }
 
 /// What the walk keeps as it goes: the report it answers with, and what each table, index,
-/// kept count and vector column has met so far.
+/// maintained count and vector column has met so far.
 struct Walk<'a> {
     view: &'a View,
     catalog: &'a Catalog,
@@ -69,7 +70,7 @@ struct Walk<'a> {
     /// The rows met of each table.
     row_counts: Vec<u64>,
     indexes: BTreeMap<IndexId, IndexCheck>,
-    counts: BTreeMap<CountId, CountCheck>,
+    maintained_counts: BTreeMap<CountId, CountCheck>,
     /// For each vector column: its table, the column, and the owners of its partitions.
     vectors: BTreeMap<VectorId, (usize, &'a VectorColumn, Owners)>,
     events: EventsMet,
@@ -89,7 +90,7 @@ struct IndexCheck {
     met: u64,
 }
 
-/// What the walk has met of one kept count, whose entries come in key order.
+/// What the walk has met of one maintained count, whose entries come in key order.
 struct CountCheck {
     /// The group being met.
     group: Key,
@@ -103,14 +104,14 @@ struct CountCheck {
 
 impl<'a> Walk<'a> {
     /// Sets up the walk: a line of the report for each table, and a place for what each index,
-    /// kept count and vector column meets. The owners of each vector column's partitions are
+    /// maintained count and vector column meets. The owners of each vector column's partitions are
     /// read first, for its records to be checked against.
     fn start(view: &'a View, catalog: &'a Catalog, quota: &'a Quota) -> Result<Self> {
         let tables = catalog.tables();
         let mut held = quota.lease(0, "verify")?;
         let mut answer = quota.lease(0, "verify answer")?;
         let mut report = VerifyReport::default();
-        let (mut indexes, mut counts, mut vectors) =
+        let (mut indexes, mut maintained_counts, mut vectors) =
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for (at, table) in tables.iter().enumerate() {
             answer.room(&mut report.tables, usize::MAX)?;
@@ -137,7 +138,7 @@ impl<'a> Walk<'a> {
                     groups_ended: 0,
                     records: 0,
                 };
-                counts.insert(count.id, check);
+                maintained_counts.insert(count.id, check);
             }
             for column in &table.vectors {
                 held.grow(64)?;
@@ -158,7 +159,7 @@ impl<'a> Walk<'a> {
             cover: quota.peak_lease("verify row")?,
             report,
             indexes,
-            counts,
+            maintained_counts,
             vectors,
             events: EventsMet::default(),
             sinks: BTreeMap::new(),
@@ -166,7 +167,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Checks one record as the walk meets it, by its kind. `bytes` is what it takes on disk.
-    fn meet(&mut self, record: Record<'_>, bytes: u64) -> Result<()> {
+    fn check_record(&mut self, record: Record<'_>, bytes: u64) -> Result<()> {
         let view = self.view;
         let mut loaded = self.quota.lease(0, "verify record")?;
         match record {
@@ -174,7 +175,7 @@ impl<'a> Walk<'a> {
             Record::Version(id, row) => self.version(id, &row, bytes, &mut loaded),
             Record::Index(id, joined, at) => self.index(id, &joined, at, bytes, &mut loaded),
             Record::Count(id) => {
-                self.counts
+                self.maintained_counts
                     .get_mut(&id)
                     .ok_or_else(|| undeclared(view))?
                     .records += 1;
@@ -196,7 +197,7 @@ impl<'a> Walk<'a> {
                     })),
                 }
             }
-            Record::Event(id, value) => self.events.meet(view, id, value, &mut loaded),
+            Record::Event(id, value) => self.events.check_event(view, id, value, &mut loaded),
             Record::Vector(id, block, record, value) => {
                 self.vector(id, block, record, value, bytes)
             }
@@ -219,7 +220,7 @@ impl<'a> Walk<'a> {
         if row.cells.len() > table.meta.columns.len() {
             return Err(view.damaged(Damage::RowCells));
         }
-        load_beside(view, row, loaded)?;
+        check_large_values(view, row, loaded)?;
         for (index, id) in table.index_ids.iter().enumerate() {
             if index_name(table, index).starts_with("__pk_") {
                 continue;
@@ -242,13 +243,13 @@ impl<'a> Walk<'a> {
         if row.cells.len() > self.tables[at].meta.columns.len() {
             return Err(self.view.damaged(Damage::VersionCells));
         }
-        load_beside(self.view, row, loaded)?;
+        check_large_values(self.view, row, loaded)?;
         self.report.tables[at].versions += bytes;
         Ok(())
     }
 
     /// An index entry: it points at a row that exists, and that row gives back the same entry,
-    /// its key and its cut alike. Each kept count over the index then moves on by the entry.
+    /// its key and its cut alike. Each maintained count over the index then moves on by the entry.
     fn index(
         &mut self,
         id: IndexId,
@@ -295,14 +296,17 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Moves a kept count on by one entry of its index, which is in `group`. Entries come in key
-    /// order, so the rows of one group come together. When a new group starts, the group
+    /// Moves a maintained count on by one entry of its index, which is in `group`. Entries come in
+    /// key order, so the rows of one group come together. When a new group starts, the group
     /// before it must be kept with its number of rows.
     fn count_entry(&mut self, id: CountId, group: Key) -> Result<()> {
-        let check = self.counts.get_mut(&id).expect("set up for each count");
+        let check = self
+            .maintained_counts
+            .get_mut(&id)
+            .expect("set up for each count");
         if check.group != group {
             if check.group_rows > 0 {
-                ended_run(self.view, id, &check.group, check.group_rows)?;
+                check_group_count(self.view, id, &check.group, check.group_rows)?;
                 check.groups_ended += 1;
             }
             self.held.grow(group.as_bytes().len() as u64)?;
@@ -346,10 +350,10 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// After the walk: the saved events agree with the store's counts of them, and each table's
-    /// totals agree with what the walk met.
-    fn finish(self) -> Result<crate::Owned<VerifyReport>> {
-        self.events.finish(self.view)?;
+    /// After the walk: what was met agrees with what the store counts, for the saved events, the
+    /// deliveries that wait for each sink, and each table.
+    fn check_totals(&self) -> Result<()> {
+        self.events.check_totals(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
             let backlog = self.view.deliveries_from(sink, position.next())?;
             if position.waiting.checked_add(pending) != Some(backlog.deliveries)
@@ -363,14 +367,15 @@ impl<'a> Walk<'a> {
         for (at, table) in self.tables.iter().enumerate() {
             self.table_totals(at, table)?;
         }
-        Ok(crate::Owned::charged(self.report, self.answer))
+        Ok(())
     }
 
     /// One table's totals: its row count is the rows met, each index has as many entries as its
-    /// rows call for, and each kept count has a record for every group, the last one included.
+    /// rows call for, and each maintained count has a record for every group, the last one
+    /// included.
     fn table_totals(&self, at: usize, table: &Table) -> Result<()> {
         let view = self.view;
-        if self.row_counts[at] != view.count(table.id)? {
+        if self.row_counts[at] != view.row_count(table.id)? {
             let table = excerpt(&table.name);
             return Err(view.damaged(Damage::RowCount { table }));
         }
@@ -382,9 +387,9 @@ impl<'a> Walk<'a> {
             }
         }
         for count in &table.rules.counts {
-            let check = &self.counts[&count.id];
+            let check = &self.maintained_counts[&count.id];
             if check.group_rows > 0 {
-                ended_run(view, count.id, &check.group, check.group_rows)?;
+                check_group_count(view, count.id, &check.group, check.group_rows)?;
             }
             if check.groups_ended + u64::from(check.group_rows > 0) != check.records {
                 return Err(view.damaged(Damage::KeptCountEmpty { count: count.id.0 }));
@@ -394,7 +399,7 @@ impl<'a> Walk<'a> {
     }
 
     /// A sink's place, met before its pending deliveries: the sink is declared, and each of its
-    /// pending deliveries comes before the next event and names a kept event that routes to the
+    /// pending deliveries comes before the next event and names a saved event that routes to the
     /// sink by its route.
     fn sink(&mut self, record: SinkRecord<'_>) -> Result<()> {
         let view = self.view;
@@ -460,7 +465,7 @@ fn undeclared(view: &View) -> crate::types::Error {
     view.damaged(Damage::Owner)
 }
 
-fn load_beside(view: &View, row: &Row, loaded: &mut Lease) -> Result<()> {
+fn check_large_values(view: &View, row: &Row, loaded: &mut Lease) -> Result<()> {
     let before = loaded.bytes();
     for cell in &row.cells {
         if let Cell::Beside(beside) = cell {
@@ -484,7 +489,13 @@ impl EventsMet {
     /// Checks one saved event: its header and body must read as an event, and it must follow
     /// the event before it. Inside a commit the indexes rise across gaps left by retention.
     /// A retained commit ends with its summary.
-    fn meet(&mut self, view: &View, id: EventId, value: &[u8], lease: &mut Lease) -> Result<()> {
+    fn check_event(
+        &mut self,
+        view: &View,
+        id: EventId,
+        value: &[u8],
+        lease: &mut Lease,
+    ) -> Result<()> {
         let invalid = || view.damaged(Damage::EventRecord);
         if id.commit() == crate::types::TxId(0) || id.commit() > view.commit() {
             return Err(invalid());
@@ -512,9 +523,9 @@ impl EventsMet {
     }
 
     /// Checks the events met against what the store counts of them: the first is the oldest
-    /// kept, the last ends its commit, and their bytes are the bill. With none kept, the bill
+    /// saved, the last ends its commit, and their bytes are the bill. With none saved, the bill
     /// is zero.
-    fn finish(&self, view: &View) -> Result<()> {
+    fn check_totals(&self, view: &View) -> Result<()> {
         let oldest = view.oldest_event_mark()?;
         if oldest.index() == u32::MAX
             || oldest.commit().get() > view.commit().get().saturating_add(1)
@@ -533,9 +544,9 @@ impl EventsMet {
     }
 }
 
-/// Checks that the kept count `id` keeps the group `key` with `rows` rows.
-fn ended_run(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
-    let mut found = view.kept(id, Included(key), Included(key))?;
+/// Checks that the maintained count `id` keeps the group `key` with `rows` rows.
+fn check_group_count(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
+    let mut found = view.maintained_count_groups(id, Included(key), Included(key))?;
     if found.next().transpose()?.is_none_or(|(_, n)| n != rows) {
         return Err(view.damaged(Damage::KeptCountRows { count: id.0 }));
     }

@@ -65,7 +65,7 @@ pub(super) fn new_table(
         history: options.history,
         sync: options.sync,
         conflict: options.conflict,
-        kept_counts: options.kept_counts.clone(),
+        kept_counts: options.maintained_counts.clone(),
         ..Default::default()
     };
     // The index behind the key, then behind each UNIQUE column, then behind each UNIQUE rule.

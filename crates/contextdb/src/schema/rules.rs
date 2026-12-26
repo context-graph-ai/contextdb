@@ -53,7 +53,7 @@ pub(crate) struct Reference {
     pub index: usize,
 }
 
-/// One kept count: its number in the store, and its columns with the direction of each.
+/// One maintained count: its number in the store, and its columns with the direction of each.
 #[derive(Debug, Clone)]
 pub(crate) struct Count {
     pub id: CountId,

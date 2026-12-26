@@ -308,10 +308,10 @@ pub enum CommitSource {
     SyncPull,
 }
 
-mod format;
 pub(crate) mod quantity;
-pub(crate) use format::RELEASE;
-pub use format::StoreFormat;
+mod store_format;
+pub(crate) use store_format::RELEASE;
+pub use store_format::StoreFormat;
 mod limit;
 pub(crate) use limit::{Ceiling, GIB, KIB, MIB};
 pub use limit::{DiskLimit, MemoryLimit};

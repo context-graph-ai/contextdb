@@ -1,9 +1,10 @@
-//! Engine threads and the scoped computation of an index step.
+//! The engine's threads: how one is started, and which are used again.
 use crate::system::locked;
 use crate::types::{Error, Result};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
-/// Starts an engine-owned thread; callers join it before releasing their owner.
+/// Starts a thread of the engine. Whoever keeps the handle can wait for its end; the thread runs
+/// on without it.
 #[allow(clippy::disallowed_methods, reason = "engine workers start only here")]
 pub(crate) fn launch(
     stack: Option<usize>,
@@ -71,8 +72,9 @@ impl Threads {
     }
 }
 
-/// Only this thread lowers its priority. Its caller saves at the usual priority.
-pub(crate) fn prepare_index<T: Send>(
+/// Runs this on a thread of its own at a low priority, and waits for the answer. The caller keeps
+/// its priority, and with it saves what came out.
+pub(crate) fn run_at_low_priority<T: Send>(
     stack: usize,
     run: impl FnOnce() -> Result<T> + Send,
 ) -> Result<T> {

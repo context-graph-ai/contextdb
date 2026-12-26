@@ -23,17 +23,17 @@ use crate::types::{Error, Result, Value, excerpt, heap_bytes};
 use crate::vector::Tally;
 
 /// How many edges from a changed row a rule reaches when it names no `MAX DEPTH`.
-const MAX_DEPTH: u32 = 10;
+const DEFAULT_MAX_DEPTH: u32 = 10;
 
 /// The notes of the steps, under the follower table: reference (0) or edge (1), its place, then
 /// the values that find the rows.
 const STEP: u8 = b'P';
 
 impl Rules<'_> {
-    /// Notes the rows that follow a row of the table which an UPDATE takes from `old` to
-    /// `row`: none unless the row changes its state. `left` holds the row's large values that
-    /// were not read.
-    pub(super) fn moved(
+    /// Queues a step for each rule by which rows follow this row's change from `old` to `row`:
+    /// none unless the row changes its state. `left` holds the row's large values that were not
+    /// read.
+    pub(super) fn queue_propagation(
         &self,
         old: &[Value],
         row: &[Value],
@@ -93,15 +93,19 @@ struct Walk<'a> {
     depth: u32,
 }
 
-/// Follows every change of state the statement made to the rows of its table, and every change
-/// made by following: its steps, queued after `rules.from`, a level at a time, each level the
-/// steps queued while the one before it was followed. Called once the statement's own rows are
-/// written, so the statement finds its rows as they were before any of them was followed.
+/// Sets the state of the rows that follow a change of state the statement made, and of the rows
+/// that follow those in turn. It takes the steps queued after `rules.from` a level at a time,
+/// each level the steps queued while the one before it was taken. Called once the statement's own
+/// rows are written, so the statement finds its rows as they were before any of them was followed.
 ///
 /// # Panics
 ///
 /// When a step names a table that is not in the statement's catalog.
-pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Tally) -> Result<()> {
+pub(super) fn run_queued(
+    rules: &Rules,
+    changes: &mut ChangeSet,
+    partitions: &mut Tally,
+) -> Result<()> {
     if changes.queued == rules.from {
         return Ok(());
     }
@@ -135,11 +139,11 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
             let reference = &table.rules.references[place];
             if let Some(rule) = &reference.on_state {
                 let columns = &reference.columns;
-                walk.shift(table, columns, &values, rule, changes, partitions)?;
+                walk.set_state_where(table, columns, &values, rule, changes, partitions)?;
             }
         } else {
             let edge = &table.rules.propagate_edges[place];
-            walk.along(table, edge, &values[0], changes, partitions)?;
+            walk.set_state_along_edges(table, edge, &values[0], changes, partitions)?;
         }
     }
     Ok(())
@@ -148,13 +152,13 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
 impl Walk<'_> {
     /// True when the rule reaches the rows of the step being followed.
     fn reaches(&self, rule: &Propagation) -> bool {
-        self.depth <= rule.max_depth.unwrap_or(MAX_DEPTH)
+        self.depth <= rule.max_depth.unwrap_or(DEFAULT_MAX_DEPTH)
     }
 
-    /// Moves the rows of `table` that an edge of the declared type joins to the row with this
-    /// id, over every table of edges: OUTGOING follows an edge from its source to its target,
-    /// INCOMING from its target to its source, and BOTH either way.
-    fn along(
+    /// Sets the state of the rows of `table` that an edge of the declared type joins to the row
+    /// with this id, over every table of edges: OUTGOING follows an edge from its source to its
+    /// target, INCOMING from its target to its source, and BOTH either way.
+    fn set_state_along_edges(
         &mut self,
         table: &Table,
         edge: &EdgePropagation,
@@ -188,19 +192,19 @@ impl Walk<'_> {
                 let next = |after: &mut _, read: &ChangeSet| raw.rows(Some(after), read, quota);
                 super::paged(next, changes, self.part, |changes, _, cells| {
                     let other = split(cells).0.swap_remove(ends[far]);
-                    self.shift(table, &key, &[other], &edge.rule, changes, partitions)
+                    self.set_state_where(table, &key, &[other], &edge.rule, changes, partitions)
                 })?;
             }
         }
         Ok(())
     }
 
-    /// Moves to the state `rule` sets every row of `table` that holds `values` in `columns`
-    /// and whose state lists that state as a next one, and notes who follows each. A row
+    /// Sets the state `rule` names on every row of `table` that holds `values` in `columns`
+    /// and whose state lists that state as a next one, and queues who follows each. A row
     /// already in that state is passed by. A row in any other state is left as it is, or,
     /// under `ABORT ON FAILURE`, refuses the statement; so is every row of a table with no
     /// state machine.
-    fn shift(
+    fn set_state_where(
         &mut self,
         table: &Table,
         columns: &[usize],
@@ -262,7 +266,7 @@ impl Walk<'_> {
             cover.cover(bytes + size_of_val(old.as_slice()) as u64 + rule.set.len() as u64)?;
             let mut row = old.clone();
             row[at] = to.clone();
-            rules.moved(&old, &row, &left, changes)?;
+            rules.queue_propagation(&old, &row, &left, changes)?;
             let was = Some((&key, &*old));
             rules.put(changes, partitions, &mut visible, (was, None), row, left)?;
             Ok(())

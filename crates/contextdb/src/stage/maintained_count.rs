@@ -1,9 +1,9 @@
-//! Kept counts: for each list of columns a table declared with MAINTAIN COUNT, the number of
-//! its rows under each set of values of those columns.
+//! Maintained counts: for each list of columns a table declared with MAINTAIN COUNT, the number
+//! of its rows under each set of values of those columns.
 //!
 //! A count changes with the row: where a row is written and where a row is removed, and
 //! nowhere else. It is never worked out by reading rows when a row is written; the rows are
-//! read once, when a count is declared on a table that has them.
+//! read once, when a declaration makes the count for a table that has them.
 
 use std::collections::HashMap;
 
@@ -19,7 +19,7 @@ impl Rules<'_> {
     /// of `row`, the row as it is written, and one fewer under the values of `was`, the row as
     /// it was. A new row has no `was` and a removed row no `row`. A count over columns in
     /// which the two agree is left alone.
-    pub(super) fn count(
+    pub(super) fn change_maintained_counts(
         &self,
         changes: &mut ChangeSet,
         was: Option<&[Value]>,
@@ -61,7 +61,7 @@ impl Rules<'_> {
         };
         let values: Vec<_> = columns.iter().map(|&(at, _)| row[at].clone()).collect();
         let key = self.identity(listed, &values, &ways)?;
-        changes.add_kept(self.table.rules.counts[at].id, key, by)
+        changes.add_to_maintained_count(self.table.rules.counts[at].id, key, by)
     }
 }
 
@@ -69,7 +69,7 @@ impl Rules<'_> {
 /// has: the rows are read once for all of them, a batch at a time, so that what is held here
 /// does not grow with the table. The records are counted against the change set like any
 /// staged change, and counts that do not fit the memory limit are refused there.
-pub(crate) fn fill_kept_count(
+pub(crate) fn fill_maintained_counts(
     counts: &[CountId],
     table: &Table,
     gateway: Gateway<'_>,
@@ -79,8 +79,8 @@ pub(crate) fn fill_kept_count(
     let params = HashMap::new();
     let kept = crate::query::Kept::new(quota.peak_lease("expression evaluation")?);
     let given = Given::engine(&params, gateway, quota, &kept);
-    let kept = table.rules.counts.iter().enumerate();
-    let made = kept.filter(|(_, count)| counts.contains(&count.id));
+    let declared = table.rules.counts.iter().enumerate();
+    let made = declared.filter(|(_, count)| counts.contains(&count.id));
     let made: Vec<usize> = made.map(|(at, _)| at).collect();
     if made.is_empty() {
         return Ok(());

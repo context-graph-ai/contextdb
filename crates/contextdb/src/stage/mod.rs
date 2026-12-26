@@ -12,12 +12,12 @@
 //! is looked at, so a later row is checked against the earlier ones through the change set. The
 //! caller undoes a refused statement by rewinding the change set.
 //!
-//! The values that name a row or a group (a primary key, a kept count's values, a partition
+//! The values that name a row or a group (a primary key, a maintained count's values, a partition
 //! key) are kept whole and refused past `KEY_LIMIT`. An index entry is made by `Table::entry`,
 //! which cuts a long value, so no row is refused for one.
 
 mod commit;
-mod counts;
+mod maintained_count;
 mod propagate;
 mod rules;
 #[cfg(test)]
@@ -25,7 +25,7 @@ mod tests;
 pub(crate) use self::commit::{
     check_rows_against_others, check_rows_unchanged_since, parent, put_expiry_entries, written,
 };
-pub(crate) use self::counts::fill_kept_count;
+pub(crate) use self::maintained_count::fill_maintained_counts;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
@@ -156,7 +156,7 @@ pub(crate) fn apply(
         }
         other => unreachable!("{other:?} writes no rows"),
     };
-    propagate::follow(&rules, changes, partitions)?;
+    propagate::run_queued(&rules, changes, partitions)?;
     partitions.settle(given.gateway.policy())?;
     given.gateway.breaker().last_look()?;
     Ok(rows)
@@ -472,7 +472,7 @@ impl<'a> Rules<'a> {
         }
         // A statement that stores no row stages no count change, not even one of zero.
         if stored > 0 {
-            changes.add_count(table.id, stored)?;
+            changes.add_to_row_count(table.id, stored)?;
         }
         Ok(stored as u64 + updated)
     }
@@ -548,7 +548,7 @@ impl<'a> Rules<'a> {
     /// assignments of `set`, and returns how many rows passed.
     ///
     /// A large value is read only where the statement reads it: in an assignment, in the
-    /// reader's filter, or with an index, a kept count or a partition key that an assigned
+    /// reader's filter, or with an index, a maintained count or a partition key that an assigned
     /// column belongs to. Any other is handed back to the store as the cell it came as.
     fn change(
         &self,
@@ -626,7 +626,7 @@ impl<'a> Rules<'a> {
             let row = assign(&old, &mut cover)?;
             self.transition(state, &old, &row)?;
             left.retain(|(at, _)| !assigned.contains(at));
-            self.moved(&old, &row, &left, changes)?;
+            self.queue_propagation(&old, &row, &left, changes)?;
             let (was, mark) = (Some((&key, &*old)), changes.mark());
             match self.put(changes, partitions, visible, (was, None), row, left) {
                 // Read from the moment the set began at, a moved row is never met again.
@@ -770,13 +770,13 @@ impl<'a> Rules<'a> {
         })?;
         // A statement that finds no row stages nothing, not even a count change of zero.
         if count > 0 {
-            changes.add_count(table.id, -count)?;
+            changes.add_to_row_count(table.id, -count)?;
         }
         Ok((count as u64, deferred))
     }
 
     /// Stages the removal of a row the reader may write, read with the columns of every index
-    /// and kept count, of its entries, and of its place in each count.
+    /// and maintained count, of its entries, and of its place in each count.
     pub(crate) fn remove(
         &self,
         changes: &mut ChangeSet,
@@ -818,7 +818,7 @@ impl<'a> Rules<'a> {
                 None => &*changes,
             },
         )?;
-        self.count(changes, Some(&row), None)?;
+        self.change_maintained_counts(changes, Some(&row), None)?;
         for index in &self.indexes {
             if let Some(entry) = index.entry(&row)? {
                 changes.delete_index(index.id, &entry.key, key)?;
@@ -933,7 +933,7 @@ impl<'a> Rules<'a> {
         if new_key && changes.contains(table.id, &key)? {
             return Err(self.violation(&table.key, &row));
         }
-        self.count(changes, was.map(|(_, old)| old), Some(&row))?;
+        self.change_maintained_counts(changes, was.map(|(_, old)| old), Some(&row))?;
         let own = was.map_or(&key, |(old, _)| old);
         for index in &self.indexes {
             let changed = differs(&index.columns);

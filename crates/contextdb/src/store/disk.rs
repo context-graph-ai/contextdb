@@ -6,10 +6,10 @@
 //! the slices of one value are under consecutive places, and its row says how many bytes there
 //! are and which place is the first. The vector part's blocks have a table to themselves.
 //! `VECTORS` is shared by vector metadata, saved events (`EVENT`, 13), sinks' places in the
-//! log (`SINK_POS`, 14), schedules, and dropped ranges, each under its own first byte. Kept counts
-//! and versions have one table each. `NUMBERS` holds the store id and scalar counters: newest
-//! commit, schema commit, next free place, settings, per-table row counts, vector counters, and
-//! saved-event accounting (oldest event and total event bytes).
+//! log (`SINK_POS`, 14), schedules, and dropped ranges, each under its own first byte. Maintained
+//! counts and versions have one table each. `NUMBERS` holds the store id and scalar counters:
+//! newest commit, schema commit, next free place, settings, per-table row counts, vector counters,
+//! and saved-event accounting (oldest event and total event bytes).
 
 use crate::settings::{Declared, RESET, Setting, UNLIMITED};
 use std::cell::Cell;
@@ -26,11 +26,11 @@ use redb::{
 use super::failure::{Failed, Stored, failed};
 use super::keys::{self, Span, stored};
 use super::{
-    Beside, CountId, EntryIter, IndexId, Joined, KeptIter, Key, Keys, Read, Row, RowIter, TableId,
-    UnitIter, View,
+    Beside, CountId, EntryIter, IndexId, Joined, Key, Keys, MaintainedCountIter, Read, Row,
+    RowIter, TableId, UnitIter, View,
 };
 use super::{VectorId, VectorNumber, VectorRecord};
-use super::{counts, drop, locked, record, split};
+use super::{drop, locked, maintained_count, record, split};
 use crate::memory::{Lease, PeakLease, Quota};
 use crate::types::event::EventId;
 use crate::types::{Damage, Error, MemoryLimit, Result, StoreId, TxId, Value};
@@ -45,7 +45,7 @@ pub(super) const INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("in
 pub(super) const BESIDE: TableDefinition<u64, &[u8]> = TableDefinition::new("beside");
 /// Versions: a row's stored key and the commit that replaced it (eight bytes), to the old row.
 pub(super) const VERSIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("versions");
-/// Kept counts: count number and the group's key, to the count in eight bytes.
+/// Maintained counts: count number and the group's key, to the count in eight bytes.
 pub(super) const COUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("counts");
 /// Schema records by name, as `schema` wrote them.
 pub(super) const SCHEMA: TableDefinition<&str, &[u8]> = TableDefinition::new("schema");
@@ -365,14 +365,14 @@ impl CommittedTables {
         })
     }
 
-    /// The records of a kept count inside a span. One that is not eight bytes is damage.
-    pub(super) fn kept(
+    /// The records of a maintained count inside a span. One that is not eight bytes is damage.
+    pub(super) fn maintained_count_groups(
         &self,
         count: u32,
         span: &Span,
     ) -> Result<impl Iterator<Item = Result<(Key, u64)>> + use<>> {
         self.scan(&self.counts, count, span, false, move |key, record| {
-            let count = counts::read(record).ok_or(Damage::Record)?;
+            let count = maintained_count::read(record).ok_or(Damage::Record)?;
             Ok((Key(key.to_vec()), count))
         })
     }
@@ -491,22 +491,29 @@ impl Read for View {
         Ok(Box::new(joined.map(split)))
     }
 
-    fn kept(&self, count: CountId, from: Bound<&Key>, to: Bound<&Key>) -> Result<KeptIter<'_>> {
-        let kept = self.tables.kept(count.0, &keys::span(from, to))?;
+    fn maintained_count_groups(
+        &self,
+        count: CountId,
+        from: Bound<&Key>,
+        to: Bound<&Key>,
+    ) -> Result<MaintainedCountIter<'_>> {
+        let kept = self
+            .tables
+            .maintained_count_groups(count.0, &keys::span(from, to))?;
         Ok(Box::new(kept))
     }
 
-    fn kept_one(&self, count: CountId, key: &Key) -> Result<u64> {
+    fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64> {
         let found = || -> Stored<u64> {
             let record = self.tables.counts.get(stored(count.0, &key.0).as_slice())?;
             record.map_or(Ok(0), |record| {
-                counts::read(record.value()).ok_or(Damage::Record.into())
+                maintained_count::read(record.value()).ok_or(Damage::Record.into())
             })
         };
         found().map_err(|error| failed(self.folder(), "read", error))
     }
 
-    fn count(&self, table: TableId) -> Result<u64> {
+    fn row_count(&self, table: TableId) -> Result<u64> {
         self.number(row_count_key(table.0))
     }
 

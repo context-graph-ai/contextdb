@@ -114,7 +114,7 @@ pub(super) fn open(
         let name = if creating.is_some() { CREATING } else { "data" };
         let backend = DataFile::over(open(name, Opening::Kept)?, options.storage, &state)?;
         // A newer-format refusal never modifies `disk_usage`.
-        super::format::opened(&backend, folder)?;
+        super::format::read(&backend, folder)?;
         // A store this open creates counts on its own page, and leaves `disk_usage` as it is.
         if creating.is_none() {
             marked = SharedDiskUsage::unmark(&dir)?;
