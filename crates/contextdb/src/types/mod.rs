@@ -824,21 +824,6 @@ impl SinkDecl {
     pub(crate) fn can_run(&self, connected: bool) -> bool {
         connected || self.sink_type.function().is_some()
     }
-
-    /// Whether the sink keeps the events still waiting for it once the log is past its retention
-    /// limits: any sink that declares a backlog limit does.
-    #[must_use]
-    pub(crate) fn holds_events_past_retention(&self) -> bool {
-        self.max_waiting_bytes.is_some()
-    }
-
-    /// Whether the sink keeps the events still waiting for it when a write at the disk limit needs
-    /// room: only a sink with a backlog limit that refuses writes past it does.
-    #[must_use]
-    pub(crate) fn holds_events_for_room(&self) -> bool {
-        self.holds_events_past_retention()
-            && self.overflow_policy == SinkOverflowPolicy::RefuseWrites
-    }
 }
 
 /// What a commit does when more would wait for a sink than its declared byte limit.

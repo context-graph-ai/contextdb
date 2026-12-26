@@ -8,6 +8,7 @@ use crate::{
     commit::{self, CommitKind, CommittedState, OpenStore, ScheduleAnswer},
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
+    policy::Priority,
     schema::Catalog,
     sql::ast::NamedDeclaration,
     store::{JobRow, View},
@@ -244,14 +245,6 @@ pub(crate) enum Job {
     ScheduleTick(ScheduleTick),
     ProgramSink(ProgramSink),
     ScheduleCallback(ScheduleCallback),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) enum Priority {
-    AfterCrash,
-    FreesDisk,
-    UserWork,
-    Speeds,
 }
 
 impl Job {

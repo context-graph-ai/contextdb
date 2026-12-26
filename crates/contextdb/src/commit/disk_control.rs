@@ -48,6 +48,7 @@
 //! deletion so that the deletion can use the new space.
 
 use super::*;
+use crate::policy::{DeletedFor, DeletedFor::*, WaitingLimit, keeps_events};
 use crate::settings::{EventRetentionAge, EventRetentionSize};
 use crate::store::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Earliest, Retention};
 use crate::types::SinkDecl;
@@ -79,6 +80,15 @@ pub(super) fn resolve_retention_size(read: &impl Read) -> Result<Ceiling> {
     Ok(read
         .effective(EventRetentionSize)?
         .map_or(Ceiling::Unlimited, Ceiling::Bytes))
+}
+
+/// Whether `sink` keeps the events still waiting for it when the oldest are deleted.
+pub(super) fn keeps(sink: &SinkDecl, why: DeletedFor) -> bool {
+    let limit = match sink.max_waiting_bytes {
+        Some(_) => WaitingLimit::Set,
+        None => WaitingLimit::NotSet,
+    };
+    keeps_events(limit, sink.overflow_policy, why)
 }
 
 /// What deleting old events for a write's room found: the disk usage when the write must wait
@@ -284,9 +294,14 @@ impl OpenStore {
         keep: Ceiling,
         scan: &mut Retention,
     ) -> Result<bool> {
-        let holds = SinkDecl::holds_events_for_room;
-        let deleted =
-            guard.commit_oldest_events_batch(keep, None, None, DELETE_ROOM_KEYS, holds, scan)? > 0;
+        let deleted = guard.commit_oldest_events_batch(
+            keep,
+            None,
+            None,
+            DELETE_ROOM_KEYS,
+            DiskShort,
+            scan,
+        )? > 0;
         if deleted {
             // Deleting for room can remove events that ordinary retention keeps for a sink, so
             // what the retention cache recorded about them is no longer true.
@@ -299,7 +314,6 @@ impl OpenStore {
     /// it added less those it already deleted. Each batch takes the commit lock behind whoever
     /// waits. The write's own events stay even if they alone exceed the limit.
     pub(super) fn delete_for_write(&self, commit: TxId, mut left: u64) -> Result<()> {
-        let holds = SinkDecl::holds_events_past_retention;
         let last = Some(TxId(commit.0 - 1));
         while left > 0 {
             // The lock of a writer, which waits behind at most one job.
@@ -309,8 +323,14 @@ impl OpenStore {
             let mut scan = std::mem::take(&mut *locked(&self.old_event_scan));
             // Each batch needs a sync.
             let keys = left.min(1_024);
-            let deleted =
-                guard.commit_oldest_events_batch(keep, last, None, keys, holds, &mut scan)?;
+            let deleted = guard.commit_oldest_events_batch(
+                keep,
+                last,
+                None,
+                keys,
+                PastRetention,
+                &mut scan,
+            )?;
             *locked(&self.old_event_scan) = scan;
             if deleted == 0 {
                 break;
@@ -353,11 +373,15 @@ impl OpenStore {
         if saved_before.is_some() && !scan.more() {
             scan.earliest = Earliest::Empty;
         }
-        // Every sink with a backlog limit keeps the events still waiting for it.
-        let holds = SinkDecl::holds_events_past_retention;
         let keys = DELETE_BATCH_KEYS;
-        let deleted =
-            guard.commit_oldest_events_batch(keep, None, saved_before, keys, holds, &mut scan)?;
+        let deleted = guard.commit_oldest_events_batch(
+            keep,
+            None,
+            saved_before,
+            keys,
+            PastRetention,
+            &mut scan,
+        )?;
         let more = deleted > 0 && scan.more();
         // Only a complete pass can rule out an older event beyond this batch.
         if more {
@@ -371,9 +395,8 @@ impl OpenStore {
 impl Guard<'_> {
     /// Deletes the oldest saved events until the events kept take `keep` bytes and are
     /// within the age limit, or `keys` events have been read. When every event read must be
-    /// kept, the scan moves on to the next `keys` events without writing a commit. When
-    /// `sink_holds` answers true for a sink's declaration, the events still waiting for that sink
-    /// are kept. The deletion is a commit of its own, synced so
+    /// kept, the scan moves on to the next `keys` events without writing a commit. The events
+    /// still waiting for a sink that [`keeps`] them are kept. The deletion is a commit of its own, synced so
     /// that the next write can reuse the pages it freed. Answers the number deleted.
     ///
     /// At the disk limit, a batch's own commit may not fit in the pages left. At the smallest
@@ -385,12 +408,12 @@ impl Guard<'_> {
         last: Option<TxId>,
         saved_before: Option<i64>,
         mut keys: u64,
-        sink_holds: fn(&SinkDecl) -> bool,
+        why: DeletedFor,
         scan: &mut Retention,
     ) -> Result<u64> {
         let open = self.open;
         let CommittedState { view, catalog } = open.last_committed_state()?;
-        let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| sink_holds(sink));
+        let holds = |name: &str| catalog.sink(name).is_some_and(|(_, sink)| keeps(sink, why));
         loop {
             let mut changes = ChangeSet::new(view.clone(), &open.quota)?;
             scan.cache(&open.quota);

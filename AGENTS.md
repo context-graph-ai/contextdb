@@ -12,12 +12,13 @@ for the local and hosted checks.
 | `crates/contextdb-cli/` | The `contextdb` program, a SQL shell. Every statement and command goes through the library's public calls; it never opens a store's files itself. |
 | `contextdb-redb` | The storage library: redb 5.0.0 with the changes listed at the top of its `README.md`. It is tested in its own repository, <https://github.com/context-graph-ai/redb>, and `crates/contextdb/Cargo.toml` names it by commit. |
 
-The library is seventeen parts, one folder each under `crates/contextdb/src/` (`user_texts` and `settings` are one file each), listed in order: each part uses only the parts above it in the table.
+The library is eighteen parts, one folder each under `crates/contextdb/src/` (`user_texts`, `policy` and `settings` are one file each), listed in order: each part uses only the parts above it in the table.
 
 | Part | Does | Never |
 |---|---|---|
 | `user_texts` | every text that says to a user what went wrong and what to do about it, each once: the lists of errors, of SQL statements and of options, the macro that writes them as types, and `Diagnostic`, the parts of an error that a program prints | uses anything of the engine; a place that finds an error gives its name and its values, and no sentence |
 | `types` | `Value`, the type `Error` of the list in `user_texts`, ids, table and event descriptions (`types/event.rs`: a saved event, its id of commit and index, its commit layer and its change layer; `types/principal.rs`: who a handle acts as, kept in each commit's summary and printed so that it reads back one way only) | holds behaviour: reads no store, checks no rule of a table, decides no answer; the one refusal it makes is `typed`, which turns away a value that is not of its column's type |
+| `policy` | `policy.rs`: who gives way when the disk runs short, and how a vector search is done, each question a table that does not compile without a line for a new kind | reads a store, or knows a table, a column or a job: it takes kinds and numbers and gives an answer |
 | `memory` | the quota and the leases taken from it | allocates for another part: it counts what they are about to take and says no first |
 | `system` | time through `Clock`, store id generation, and `launch` for engine threads and `Signal` for the worker's wait | implements a maintenance step |
 | `settings` | `settings.rs`: the declared settings, one slot, reader and check for every policy | reads a store: its caller hands it each stored value |
@@ -209,6 +210,7 @@ Every full path in this guide is relative to the repository root.
 | The saved event log, a sink's place in it, delivery and `SHOW EVENTS` | the event types in `crates/contextdb/src/types/event.rs` and the principal in `types/principal.rs`; the records in `store/events.rs`, `store/events/log.rs`, `store/old_events.rs` (retention, room at the disk limit, tombstones) and `store/sinks.rs` (places and pending deliveries); the events a commit saves in `events/`; delivery in `maintenance/event_delivery.rs` and `maintenance/event_delivery/`; `SHOW EVENTS` in `query/show_events.rs` | `crates/contextdb/tests/event_retention.rs`, `saved_events.rs`, `show_events.rs`, `sinks.rs`, `events.rs`, `history.rs` for kept versions, `crates/contextdb/tests/crash/purge.rs` for erasure, `crates/contextdb/tests/sql/events.sql` |
 | Statement plans and memory reporting | `crates/contextdb/src/sql/plan.rs` owns the bounded unbound-plan cache, `memory/` owns charging, `query/` owns result peaks; a narrowed handle gets no peak or running totals | `crates/contextdb/tests/peak_bytes.rs`, `memory.rs`, `counted_work.rs`, `visibility.rs` |
 | A new shell option or dot command | its entry of help in `crates/contextdb/src/user_texts.rs`; `crates/contextdb-cli/src/main.rs` for an option, `crates/contextdb-cli/src/shell.rs` for a command | `crates/contextdb-cli/tests/shell.rs` |
+| A rule of who gives way when the disk runs short, or of how a vector search is done | `crates/contextdb/src/policy.rs`. A rule goes there when more than one part of the engine has to come to the same decision and a user would notice if they did not; a rule that one part alone asks stays beside the function that asks it | a test that walks every line of its table |
 | A new public call | the part that owns it, re-exported in `crates/contextdb/src/lib.rs`, described in `crates/contextdb/README.md` | a Rust test under `crates/contextdb/tests/` |
 
 ## Recipes and package guides

@@ -7,6 +7,7 @@ mod erase;
 mod events;
 mod maintenance;
 mod memory;
+mod policy;
 mod query;
 mod reader;
 mod schema;
