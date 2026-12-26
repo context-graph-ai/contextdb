@@ -100,6 +100,19 @@ impl std::ops::Deref for OpenTransaction {
 }
 
 impl OpenTransaction {
+    /// Begins for `reader`, with a number. `count` counts it as open until its commit or drop.
+    pub(super) fn begin(open: &OpenStore, reader: &query::Reader, count: bool) -> Result<Self> {
+        let mut staged = Staged::on_last_committed_state(open)?;
+        staged.number = open.next_transaction_number(staged.changes.base())?;
+        staged.source = CommitSource::User;
+        staged.reader = reader.clone();
+        Ok(OpenTransaction {
+            staged,
+            _counted: count.then(|| open.transactions.clone()),
+            next: None,
+        })
+    }
+
     /// The parts a statement changes.
     pub(crate) fn work(&mut self) -> Work<'_> {
         self.staged.work()
@@ -133,28 +146,10 @@ impl StagedUnderLock<'_> {
     }
 }
 
-impl OpenStore {
-    pub(crate) fn transaction_stage(
-        &self,
-        reader: &query::Reader,
-        count: bool,
-    ) -> Result<OpenTransaction> {
-        let mut staged = self.begin()?;
-        staged.number = self.next_transaction_number(staged.changes.base())?;
-        staged.source = CommitSource::User;
-        staged.reader = reader.clone();
-        Ok(OpenTransaction {
-            staged,
-            _counted: count.then(|| self.transactions.clone()),
-            next: None,
-        })
-    }
-}
-
 impl<'a> Guard<'a> {
     /// Work begun under the commit lock, numbered at its commit.
     pub(crate) fn begin(self) -> Result<StagedUnderLock<'a>> {
-        let staged = self.open.begin()?;
+        let staged = Staged::on_last_committed_state(self.open)?;
         Ok(StagedUnderLock {
             staged,
             guard: self,
@@ -187,11 +182,11 @@ impl<'a> Guard<'a> {
     }
 }
 
-impl OpenStore {
-    /// An empty transaction over the newest commit.
-    pub(crate) fn begin(&self) -> Result<Staged> {
-        let CommittedState { view, catalog } = self.last_committed_state()?;
-        let quota = self.quota.for_statement();
+impl Staged {
+    /// Nothing staged yet, over the last committed state.
+    pub(crate) fn on_last_committed_state(open: &OpenStore) -> Result<Staged> {
+        let CommittedState { view, catalog } = open.last_committed_state()?;
+        let quota = open.quota.for_statement();
         Ok(Staged {
             kind: Staging::Empty,
             erasing: Erasure::Normal,
@@ -211,9 +206,7 @@ impl OpenStore {
             alone: false,
         })
     }
-}
 
-impl Staged {
     pub(super) fn work(&mut self) -> Work<'_> {
         Work {
             changes: &mut self.changes,

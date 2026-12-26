@@ -33,6 +33,15 @@ use crate::store::DiskMeasurement;
 use crate::types::Principal;
 use crate::types::event::{CommitCause, PrincipalRef};
 
+/// `BEGIN`: a transaction on the last committed state, held in memory until it commits.
+pub(crate) fn begin_transaction(
+    open: &OpenStore,
+    reader: &query::Reader,
+    count: bool,
+) -> Result<OpenTransaction> {
+    OpenTransaction::begin(open, reader, count)
+}
+
 impl OpenTransaction {
     pub(crate) fn commit(self, open: &OpenStore) -> Result<()> {
         let OpenTransaction {

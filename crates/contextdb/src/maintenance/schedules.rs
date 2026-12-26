@@ -6,7 +6,7 @@ use super::{
 use crate::{
     commit::{
         CommitKind::{Bookkeeping, Job},
-        OpenStore, ScheduleAnswer,
+        OpenStore, ScheduleAnswer, begin_transaction,
     },
     events::CallOut,
     query::Reader,
@@ -153,7 +153,7 @@ impl CallbackJob for ScheduleCallback {
         next.failures_in_a_row = 0;
         #[allow(clippy::disallowed_methods, reason = "the schedule's call")]
         let code = open.triggers.schedule_callback(name, code)?;
-        let draft = open.transaction_stage(&Reader::admin(), false)?;
+        let draft = begin_transaction(open, &Reader::admin(), false)?;
         let gate = open.gate.clone();
         let calls = Arc::downgrade(&open.schedule_calls);
         let job = name.clone();

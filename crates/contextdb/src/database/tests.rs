@@ -383,7 +383,7 @@ fn a_declaration_whose_answer_is_refused_keeps_nothing() {
         db.opened().unwrap(),
         Quota::new(Ceiling::Unlimited).unwrap(),
     );
-    let mut staged = open.begin().unwrap();
+    let mut staged = crate::commit::Staged::on_last_committed_state(&open).unwrap();
     let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY)";
     let plan = crate::sql::plan(crate::sql::parse(sql, &free).unwrap().0).unwrap();
     let (before, catalog) = (staged.catalog.clone(), staged.catalog.next(&free).unwrap());

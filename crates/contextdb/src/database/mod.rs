@@ -945,7 +945,7 @@ impl<A> Database<A> {
                 Ok(result.measured(&quota, reader))
             } else {
                 // Check the answer against the view the statement read.
-                let mut staged = open.begin()?;
+                let mut staged = crate::commit::Staged::on_last_committed_state(&open)?;
                 seen = (!writes).then(|| staged.changes.base().clone());
                 let text = (sql, parse, form);
                 open.run(&plan, text, params, &mut staged, reader, generation)
@@ -971,7 +971,8 @@ impl<A> Database<A> {
     /// Returns `ControlInCallback` on the firing thread during trigger dispatch.
     pub fn transaction(&self) -> Result<Transaction<'_>> {
         let open = self.opened()?;
-        let staged = open.transaction_stage(
+        let staged = crate::commit::begin_transaction(
+            &open,
             &self.inner.reader,
             matches!(self.inner.writer, Access::Owner(_)),
         )?;

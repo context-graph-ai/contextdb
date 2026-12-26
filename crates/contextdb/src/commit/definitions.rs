@@ -103,7 +103,7 @@ impl OpenStore {
     /// filled: the commit fills it, writing to the disk. Answers whether anything is to be
     /// declared.
     pub(super) fn rehearse(&self, definitions: &ReadDefinitions<'_>) -> Result<bool> {
-        let mut staged = self.begin()?;
+        let mut staged = Staged::on_last_committed_state(self)?;
         let changed = self.stage_definitions(definitions, &mut staged, true)?;
         self.triggers.check_callbacks(&staged.catalog)?;
         if !changed {
