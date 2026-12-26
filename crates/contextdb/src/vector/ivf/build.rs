@@ -31,10 +31,10 @@
 
 use super::{assign, grouped_blocks, measure_search, train};
 use crate::memory::{Lease, Quota};
+use crate::policy::search::{self, Counts};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result, VectorSearchMode};
-use crate::user_texts::AvailabilityReason;
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
 use crate::vector::calculation::centroids::{ROUNDS, groups_for};
 use crate::vector::ivf::{self, Condition, Ivf, LEVELS, Place, centroids_per_record};
@@ -146,104 +146,33 @@ pub(in crate::vector) struct Ground<'a> {
     pub build: Build,
 }
 
-/// True when an IVF is due for a partition that is building none. `vectors` is how many
-/// rows have a vector in the column, every partition together; the column is at its size when
-/// that is its `effective_indexing_threshold` or more, or when it declares `SEARCH_MODE INDEXED`.
+/// True when an IVF is due for a partition that is building none, as [`search::index_due`] says.
+/// `vectors` is how many rows have a vector in the column, every partition together.
 ///
 /// The vectors outside its IVF are those in ungrouped blocks and those that wait: the step that
 /// begins a build writes the waiting ones into blocks first, so the build takes them all.
-///
-/// In a column at its size: the partition has no IVF and at least the column's `grouped_from`
-/// vectors outside it (a hundredth of `effective_indexing_threshold`, and one at least); or it has
-/// an IVF of one group, holds that many slots, and a build now would give it more than one
-/// group, the square root of its slots rounding to two or more, so that a partition whose
-/// IVF already has the groups a new build would give it is never due on its size alone;
-/// or it has an IVF and the vectors outside it together with
-/// the slots left behind come to `CHANGE_PERCENT` of the IVF's slots, or the slots left behind
-/// alone to `TOMBSTONE_PERCENT`. In any other column only the
-/// slots left behind count, against every slot the partition has: the build then has one
-/// group and writes no centroid and no binary code. Under `COMPACTION NONE` only a first IVF
-/// of a column at its size is ever due. The slots left behind are the slots of the IVF
-/// and the ungrouped blocks less the rows with a vector that are not pending.
 pub(in crate::vector) fn due(partition: &Partition, column: &VectorColumn, vectors: u64) -> bool {
-    let pending = u64::from(partition.pending);
-    let out = partition.ungrouped_slots + pending;
-    let behind = enough_tombstones(partition, pending, column, vectors);
-    if !sized(column, vectors) {
-        return behind;
-    }
-    let Some(ivf) = partition.ivf else {
-        return out >= column.grouped_from();
-    };
-    let slots = ivf.slots + out;
-    let stale = slots.saturating_sub(partition.live);
-    let grows = ivf.groups == 1 && slots >= column.grouped_from() && groups_for(slots) > 1;
-    let reached = |(change, _): (u8, u8)| {
-        grows || behind || (out + stale) * 100 >= u64::from(change) * ivf.slots
-    };
-    column.effective_compaction().is_some_and(reached)
-}
-
-/// True when the slots rows have left behind are alone enough for an IVF to be due: they
-/// come to the column's `TOMBSTONE_PERCENT` of the slots of the IVF in force in a column
-/// at its size, and of every slot of the partition in any other. [`due`] asks it, and
-/// inspection gives it as the reason.
-pub(in crate::vector) fn enough_tombstones(
-    partition: &Partition,
-    pending: u64,
-    column: &VectorColumn,
-    vectors: u64,
-) -> bool {
-    let grouped = partition.ivf.map_or(0, |ivf| ivf.slots);
-    let slots = grouped + partition.ungrouped_slots;
-    let stale = (slots + pending).saturating_sub(partition.live);
-    let of = if sized(column, vectors) {
-        grouped
-    } else {
-        slots
-    };
-    let reached = |(_, share): (u8, u8)| stale * 100 >= u64::from(share) * of;
-    stale > 0 && column.effective_compaction().is_some_and(reached)
+    let counts = counts(partition, column);
+    let slots = counts.index.map_or(0, |(slots, _)| slots) + counts.ungrouped + counts.pending;
+    search::index_due(&counts, sized(column, vectors), groups_for(slots))
 }
 
 /// True when the column is at its size, `vectors` being its rows with a vector.
-fn sized(column: &VectorColumn, vectors: u64) -> bool {
+pub(in crate::vector) fn sized(column: &VectorColumn, vectors: u64) -> bool {
     vectors >= column.effective_indexing_threshold()
         || column.effective_search_mode() == VectorSearchMode::Indexed
 }
 
-/// Why a search of the nearest groups may not be given this partition, `None` while it may: the
-/// vectors outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes an
-/// IVF due. A partition with no IVF, or with one of one group, is searched whole, and so while the
-/// vectors outside its IVF are fewer than twice the column's INDEXING_THRESHOLD in force. Under
-/// `COMPACTION NONE` an IVF may be searched however many are outside it, and one [`Ivf::of`] finds
-/// `damaged` never may.
-pub(in crate::vector) fn availability_reason(
-    p: &Partition,
-    damaged: bool,
-    pending: u64,
-    column: &VectorColumn,
-) -> Option<AvailabilityReason> {
-    if damaged {
-        return Some(AvailabilityReason::Damaged);
+/// The numbers of a partition by which its IVF is used and built again.
+pub(in crate::vector) fn counts(partition: &Partition, column: &VectorColumn) -> Counts {
+    Counts {
+        index: partition.ivf.map(|ivf| (ivf.slots, ivf.groups)),
+        ungrouped: partition.ungrouped_slots,
+        pending: u64::from(partition.pending),
+        live: partition.live,
+        indexing_threshold: column.effective_indexing_threshold(),
+        compaction: column.effective_compaction(),
     }
-    let out = p.ungrouped_slots + pending;
-    let kept_for_good = column.effective_compaction().is_none();
-    let (unavailable, reason) = match p.ivf.filter(|ivf| ivf.groups > 1 || kept_for_good) {
-        None => {
-            let most = column.effective_indexing_threshold().saturating_mul(2);
-            (out >= most, AvailabilityReason::NotBuilt)
-        }
-        Some(ivf) => {
-            let behind = column.effective_compaction().is_some_and(|(change, _)| {
-                let minimum = column.grouped_from().saturating_mul(100);
-                let due = minimum.max(u64::from(change) * ivf.slots);
-                out.saturating_mul(100) >= due.saturating_mul(2)
-            });
-            (behind, AvailabilityReason::BehindWrites)
-        }
-    };
-    unavailable.then_some(reason)
 }
 
 /// The vectors of `column` waiting in every one of its partitions, unindexed.
@@ -283,7 +212,7 @@ pub(crate) fn unindexed_work(
             || due(&partition, column, vectors)
             || ivf_is_damaged(read, column.id, &partition, held)?
         {
-            held.room(&mut found, usize::MAX)?;
+            held.reserve(&mut found)?;
             held.grow(tuple.as_bytes().len() as u64)?;
             found.push((
                 partition.ivf.is_some(),
@@ -872,7 +801,7 @@ fn remove_departed(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Resu
         }
         let [(_, fence), _] = decode_departed(ground.read, &ground.partition, value)?;
         if fence <= cutoff {
-            held.room(left, SWEPT)?;
+            held.reserve_at_most(left, SWEPT)?;
             held.grow(key.as_bytes().len() as u64)?;
             left.push((key.clone(), fence));
         }

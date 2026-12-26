@@ -365,7 +365,7 @@ impl ChangeSet {
     pub(crate) fn stage_drop(&mut self, dropped: Dropped) -> Result<()> {
         let bytes = dropped.bytes();
         self.write_room(bytes)?;
-        self.undo.room(&mut self.dropped, usize::MAX)?;
+        self.undo.reserve(&mut self.dropped)?;
         self.dropped.push(dropped);
         self.calls.push((Undo::Dropped, bytes));
         Ok(())

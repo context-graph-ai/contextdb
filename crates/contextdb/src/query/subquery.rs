@@ -11,6 +11,7 @@ use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
 use super::{Gateway, Visible, aggregate, join, subquery_values::List, union};
 use crate::memory::{Lease, Quota};
+use crate::policy::Kind;
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
@@ -233,7 +234,21 @@ fn frame<R>(
     if !select.union.is_empty() {
         return union::after(select, depth, given, pass, then);
     }
+    own(select, depth, bound, given, pass, keys, then)
+        .map_err(|refused| around(given.outer, select, refused))
+}
 
+/// As [`frame`], for a SELECT that is no UNION, once its WITH names are in reach.
+fn own<R>(
+    select: &SelectPlan,
+    depth: usize,
+    bound: Option<&Expr>,
+    given: &Given<'_>,
+    pass: &mut Pass<'_>,
+    keys: Option<&mut union::Agreement>,
+    then: &mut Then<'_, R>,
+) -> Result<R> {
+    let start = pass.lease.bytes();
     let outer: Vec<_> = relations(select).collect();
     let values = values(&subqueries(select), &outer, depth, given, pass, false)?;
     let taken = pass.lease.bytes() - start;
@@ -338,7 +353,7 @@ pub(super) fn values(
             }
             Ok(found)
         };
-        let mut given = Given { ..*given };
+        let mut given = Given { outer, ..*given };
         given.ctx.membership = (purpose == Purpose::Membership && given.ctx.disk.is_some())
             .then_some((query.at.0, &one));
         let result = {
@@ -358,9 +373,9 @@ pub(super) fn values(
         let found = match result {
             Ok(found) => SubqueryResult::Values(found),
             Err(Error::Raised { message }) => SubqueryResult::Raised { message },
-            Err(refused) => return Err(around(outer, query, refused)),
+            Err(refused) => return Err(refused),
         };
-        pass.lease.room(&mut values, usize::MAX)?;
+        pass.lease.reserve(&mut values)?;
         values.push(Subquery {
             at: query.at.0,
             column_type,
@@ -386,7 +401,7 @@ impl Writing<'_> {
     /// and held in `held`.
     pub(crate) fn written(self, plan: &Plan, read: &dyn Read, held: &mut Lease) -> Result<Values> {
         let mut ctx = EvalContext::new(self.params, self.now, self.kept);
-        let room = StatementSpill::new(read.committed());
+        let room = StatementSpill::of(Kind::Write, read.committed());
         ctx.disk = Some(&room);
         let given = Given {
             params: self.params,
@@ -394,6 +409,7 @@ impl Writing<'_> {
             read,
             quota: self.quota,
             ctx,
+            outer: &[],
             named: None,
             bound: None,
         };
@@ -675,7 +691,7 @@ fn reads(select: &SelectPlan, from: usize, name: &str) -> usize {
     own.count() + inner.map(|select| reads(select, 0, name)).sum::<usize>()
 }
 
-/// The names FROM gives the relations of a SELECT.
+/// The names FROM gives the relations of a SELECT that is no UNION.
 fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
     let items = select.from.iter();
     let items = items.chain(select.joins.iter().map(|join| &join.item));
@@ -685,10 +701,10 @@ fn relations(select: &SelectPlan) -> impl Iterator<Item = &String> {
     })
 }
 
-/// The refusal of a subquery `inner` of a statement whose relations are `outer`: a column it
+/// The refusal of a SELECT `inner` inside a statement whose relations are `outer`: a column it
 /// could not find under a name that only the statement around it gives a relation is a read of
 /// the outer row, which no version does, and is refused by that name.
-fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
+pub(super) fn around(outer: &[&String], inner: &SelectPlan, refused: Error) -> Error {
     match &refused {
         Error::ColumnNotFound { table, .. }
             if outer.contains(&table) && !relations(inner).any(|name| name == table) =>

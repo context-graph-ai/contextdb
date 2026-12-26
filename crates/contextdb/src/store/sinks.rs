@@ -560,7 +560,7 @@ impl ChangeSet {
             cursor.shrink(cursor.bytes());
             for entry in pending.take(PENDING_BATCH) {
                 let (key, mut key_held) = entry?;
-                held.room(&mut keys, PENDING_BATCH)?;
+                held.reserve_at_most(&mut keys, PENDING_BATCH)?;
                 let bytes = key_held.bytes();
                 key_held.give(&mut held, bytes);
                 keys.push(key);

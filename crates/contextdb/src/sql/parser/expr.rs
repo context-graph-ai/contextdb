@@ -71,7 +71,7 @@ fn depth_of(expr: &Expr) -> usize {
 
 /// Joins the operands of a run of ANDs or ORs into a tree as shallow as it can be, keeping
 /// their order, so a long run does not count against the nesting limit.
-fn balanced(operands: Vec<Expr>, op: BinOp) -> Expr {
+pub(crate) fn balanced(operands: Vec<Expr>, op: BinOp) -> Expr {
     fn build(operands: &mut std::vec::IntoIter<Expr>, len: usize, op: BinOp) -> Expr {
         if len == 1 {
             return operands.next().expect("an operand");

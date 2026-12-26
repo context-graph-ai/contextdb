@@ -2,6 +2,7 @@
 use super::jobs::*;
 use crate::{
     commit::{self, CommitKind::Bookkeeping, CommittedState, OpenStore},
+    policy::Priority,
     store::Read,
     system::{self, locked, ordered},
     types::{Error, Result},
@@ -60,7 +61,7 @@ impl EngineJob for WaitingVectors {
         };
         let base = view.commit();
         drop(view);
-        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
         let s = staged.work();
         let n = vector::write_waiting(s.changes, s.catalog, s.quota, &work)?;
         if n == 0 {
@@ -76,8 +77,12 @@ impl EngineJob for WaitingVectors {
         Ok(step.go_on(Saved::Yes, n))
     }
 }
-fn save_step(step: vector::Step, store: &OpenStore, waited: &mut u64) -> Result<(Saved, u64)> {
-    let mut staged = store.acquire_commit_lock_for_job()?.begin()?;
+fn save_step(
+    step: vector::Step,
+    store: &OpenStore,
+    (priority, waited): (Priority, &mut u64),
+) -> Result<(Saved, u64)> {
+    let mut staged = store.acquire_commit_lock_for_job(priority)?.begin()?;
     ordered(&store.work_done).vectors_compared += step.compared;
     if staged.catalog.vector(step.work.vector).is_none() {
         return Ok((Saved::Overtaken, 0));
@@ -121,7 +126,9 @@ impl EngineJob for IndexBuild {
         };
         drop((view, catalog));
         let save = match prepared {
-            Ok(Some(prepared)) => save_step(prepared, open, &mut step.counts.waited),
+            Ok(Some(prepared)) => {
+                save_step(prepared, open, (step.priority, &mut step.counts.waited))
+            }
             Ok(None) => {
                 step.counts.waited = 0;
                 // What waited beside the build may be due for blocks now.
@@ -144,7 +151,7 @@ impl EngineJob for IndexBuild {
                     requested_bytes, ..
                 },
             ) => {
-                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
                 let s = staged.work();
                 vector::stage_memory_refusal(work, requested_bytes, s.changes, s.catalog)?;
                 staged.commit(Bookkeeping)?;

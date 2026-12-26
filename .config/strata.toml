@@ -1,6 +1,6 @@
 # The module order of contextdb, checked by cargo-strata in the lint job. Each module may use only
 # the modules above it:
-# user_texts < byte_reader < types < memory < system < settings < store < sql < schema < vector
+# user_texts < byte_reader < types < policy < memory < system < settings < store < sql < schema < vector
 # < query < events < stage < commit < maintenance < reader < erase < database
 check_dev = true
 
@@ -14,15 +14,19 @@ allow_reexport = ["Uuid", "serde_json"]
 
 [[crate.module]]
 path = "user_texts"
-deny = ["byte_reader", "types", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["byte_reader", "types", "policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "byte_reader"
-deny = ["user_texts", "types", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["user_texts", "types", "policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "types"
-deny = ["memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+deny = ["policy", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
+
+[[crate.module]]
+path = "policy"
+deny = ["byte_reader", "memory", "system", "settings", "store", "sql", "schema", "vector", "query", "events", "stage", "commit", "maintenance", "reader", "erase", "database"]
 
 [[crate.module]]
 path = "memory"
@@ -98,7 +102,7 @@ crates = ["contextdb"]
 [[forbid]]
 name = "lib-root-holds-no-code"
 patterns = ["fn", "impl", "struct", "enum", "trait", "const", "static", "type"]
-allow = ["crates/contextdb/src/*/**", "crates/contextdb/src/byte_reader.rs", "crates/contextdb/src/settings.rs", "crates/contextdb/src/user_texts.rs"]
+allow = ["crates/contextdb/src/*/**", "crates/contextdb/src/byte_reader.rs", "crates/contextdb/src/policy.rs", "crates/contextdb/src/settings.rs", "crates/contextdb/src/user_texts.rs"]
 crates = ["contextdb"]
 
 # Each outside library is named only by the part that owns it, in the engine, its tests and its

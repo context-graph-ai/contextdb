@@ -245,28 +245,30 @@ pub(crate) fn parse_json(text: &str) -> Option<serde_json::Value> {
 
 /// The memory a value takes outside its own cell.
 pub(crate) fn heap_bytes(value: &Value) -> u64 {
-    fn json(value: &serde_json::Value) -> u64 {
-        let cell = size_of::<serde_json::Value>();
-        match value {
-            serde_json::Value::String(text) => text.capacity() as u64,
-            serde_json::Value::Array(items) => {
-                (items.capacity() * cell) as u64 + items.iter().map(json).sum::<u64>()
-            }
-            serde_json::Value::Object(members) => {
-                JSON_OBJECT
-                    + JSON_MEMBER * members.len() as u64
-                    + members
-                        .iter()
-                        .map(|(name, member)| name.capacity() as u64 + json(member))
-                        .sum::<u64>()
-            }
-            _ => 0,
-        }
-    }
     match value {
         Value::Text(text) => text.capacity() as u64,
         Value::Vector(vector) => (vector.capacity() * size_of::<f32>()) as u64,
-        Value::Json(value) => json(value),
+        Value::Json(value) => json_heap_bytes(value),
+        _ => 0,
+    }
+}
+
+/// The memory a JSON value takes outside its own cell.
+pub(crate) fn json_heap_bytes(value: &serde_json::Value) -> u64 {
+    let cell = size_of::<serde_json::Value>();
+    match value {
+        serde_json::Value::String(text) => text.capacity() as u64,
+        serde_json::Value::Array(items) => {
+            (items.capacity() * cell) as u64 + items.iter().map(json_heap_bytes).sum::<u64>()
+        }
+        serde_json::Value::Object(members) => {
+            JSON_OBJECT
+                + JSON_MEMBER * members.len() as u64
+                + members
+                    .iter()
+                    .map(|(name, member)| name.capacity() as u64 + json_heap_bytes(member))
+                    .sum::<u64>()
+        }
         _ => 0,
     }
 }
@@ -824,21 +826,6 @@ impl SinkDecl {
     pub(crate) fn can_run(&self, connected: bool) -> bool {
         connected || self.sink_type.function().is_some()
     }
-
-    /// Whether the sink keeps the events still waiting for it once the log is past its retention
-    /// limits: any sink that declares a backlog limit does.
-    #[must_use]
-    pub(crate) fn holds_events_past_retention(&self) -> bool {
-        self.max_waiting_bytes.is_some()
-    }
-
-    /// Whether the sink keeps the events still waiting for it when a write at the disk limit needs
-    /// room: only a sink with a backlog limit that refuses writes past it does.
-    #[must_use]
-    pub(crate) fn holds_events_for_room(&self) -> bool {
-        self.holds_events_past_retention()
-            && self.overflow_policy == SinkOverflowPolicy::RefuseWrites
-    }
 }
 
 /// What a commit does when more would wait for a sink than its declared byte limit.
@@ -961,7 +948,7 @@ pub enum Quantization {
 
 /// What a schedule does with ticks missed while it could not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissedTickPolicy {
+pub(crate) enum MissedTickPolicy {
     /// Runs once for all the runs that are due.
     Skip,
     /// Runs once for each missed run in the range, the oldest first.

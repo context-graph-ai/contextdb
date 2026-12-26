@@ -144,6 +144,7 @@ impl<'a> Gateway<'a> {
         // A cancel is observed on the next row. Progress is reported every 1024.
         if total / 1024 != before / 1024 {
             self.breaker.report_progress(self.measurements);
+            self.breaker.look()?;
         }
         self.breaker.check_not_canceled()
     }
@@ -172,10 +173,18 @@ impl<'a> Gateway<'a> {
         Ok(())
     }
 
-    /// Keeps the first index a path left unused, with why.
-    pub(super) fn left_unused(self, index: Option<(String, WhyUnused)>) {
+    /// Keeps the first index a path left unused, with why; `index` is asked while none is kept.
+    pub(super) fn left_unused(
+        self,
+        index: impl FnOnce() -> Result<Option<(String, WhyUnused)>>,
+    ) -> Result<()> {
         let unused = &self.measurements.unused;
-        unused.set(unused.take().or(index));
+        if unused.get().is_none()
+            && let Some(index) = index()?
+        {
+            let _ = unused.set(index);
+        }
+        Ok(())
     }
 }
 

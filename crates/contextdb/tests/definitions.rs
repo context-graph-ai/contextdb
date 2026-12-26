@@ -735,6 +735,25 @@ fn a_plug_in_never_hears_a_declaration_the_handle_may_not_run() {
     close(db);
 }
 
+/// Told first to run the statement alone, he would do so and only then learn that he may not.
+#[test]
+fn a_handle_that_may_not_run_a_statement_is_told_so_in_a_transaction_too() {
+    let db = open(&folder("definitions-authority-in-transaction"));
+    let scoped = named(&db, agent("a"));
+    for (sql, named) in [
+        ("DROP SINK s", "DROP SINK"),
+        ("ALTER SINK s SKIP EVENT '1.0'", "ALTER SINK"),
+        ("REGENERATE STORE_ID", "REGENERATE STORE_ID"),
+    ] {
+        let tx = scoped.transaction().unwrap();
+        let denied = tx.execute(sql, &params! {}).map(drop);
+        assert!(
+            matches!(&denied, Err(Error::AdminRequired { statement }) if statement.starts_with(named)),
+            "{sql}: a narrowed handle may not run it, in a transaction or alone: {denied:?}"
+        );
+    }
+}
+
 #[test]
 fn a_reserved_index_name_in_a_file_is_refused_even_when_the_index_matches() {
     let path = folder("definition-reserved-index");

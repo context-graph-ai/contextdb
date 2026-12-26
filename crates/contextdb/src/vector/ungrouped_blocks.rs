@@ -135,7 +135,7 @@ pub(super) fn write_pending(
                 return Ok(false);
             }
             moved_bytes += more;
-            held.room(&mut keys, most)?;
+            held.reserve_at_most(&mut keys, most)?;
             held.grow((key.as_bytes().len() + quantized.len()) as u64)?;
             keys.push(key.clone());
             slots.extend_from_slice(quantized);

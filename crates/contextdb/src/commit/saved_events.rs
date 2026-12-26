@@ -103,7 +103,9 @@ impl OpenStore {
         let keep = resolve_retention_size(changes)?;
         let holds = |name: &str| {
             let sink = catalog.sink(name);
-            sink.is_some_and(|(_, sink)| sink.holds_events_past_retention())
+            sink.is_some_and(|(_, sink)| {
+                super::disk_control::keeps(sink, crate::policy::DeletedFor::PastRetention)
+            })
         };
         scan.cache(&self.quota);
         changes.stage_old_events_deletion(keep, DELETE_BATCH_KEYS, scan, None, None, &holds)?;

@@ -432,11 +432,8 @@ impl Read for View {
             // A writer's own view, or the store's lock held shared: nothing a purge revokes.
             return Ok(());
         };
-        match hold.valid() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::AuthoritativeErasure),
-            Err(error) => Err(failed(self.folder(), "read", error)),
-        }
+        hold.valid()
+            .map_err(|error| failed(self.folder(), "read", error))
     }
     fn commit(&self) -> TxId {
         self.tables.commit
@@ -567,7 +564,12 @@ impl Read for View {
         self.mark(self.tables.damaged(reason))
     }
 }
-thread_local!(static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) });
+thread_local! {
+    static READING: Cell<Option<(VectorId, u32)>> = const { Cell::new(None) };
+    /// The disk limit, and what the disk had left, when it last had no room for a growth on this
+    /// thread: the storage library hands the engine only two numbers of the refusal.
+    pub(super) static DISK_LEFT: Cell<(Option<u64>, u64)> = const { Cell::new((None, 0)) };
+}
 
 /// Marks the vector group this thread reads, so damage met there names it.
 pub(crate) fn set_ivf_being_read(at: Option<(VectorId, u32)>) {
@@ -630,7 +632,7 @@ impl View {
         self.told(store_id(&self.tables.numbers))
     }
 
-    /// `Hold::stamp` on a cursor's own reader file.
+    /// `Hold::stamp` on a reader's own file.
     pub(crate) fn stamp(&self, stamp: super::Stamp) -> Result<bool> {
         let Some(hold) = &self.hold else {
             return Ok(true);

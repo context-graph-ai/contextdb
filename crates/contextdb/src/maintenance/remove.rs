@@ -11,7 +11,7 @@ impl EngineJob for DroppedRecords {
         if !open.last_committed_state()?.view.has_dropped_records()? {
             return Ok(JobState::Done);
         }
-        let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
+        let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
         let asked = Arc::new(Mutex::new(Reclaim::default()));
         staged.work().changes.reclaim = Some(asked.clone());
         staged.commit(CommitKind::Bookkeeping)?;

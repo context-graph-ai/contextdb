@@ -345,17 +345,21 @@ impl Database {
     /// The copy has a new store id and omits `identity.key`. Copy the whole folder with
     /// no writer open to keep `identity.key`.
     /// Refuses an existing destination, damaged source data, or insufficient MEMORY_LIMIT.
+    ///
+    /// Writes go on meanwhile. A `PURGE` makes the copy start over, which
+    /// [`ExportReport::started_over`](crate::ExportReport::started_over) counts. A write that finds
+    /// no room on the disk ends the copy with `ReadEndedForWrite`.
     pub fn export_snapshot(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.control("export_snapshot")?;
-        let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.quota, system::new_store_id())
+        let (newest, id) = (|| open.store.view_to_copy(), system::new_store_id());
+        maintenance::export(newest, dest.as_ref(), &open.quota, Some(id), None)
     }
 
     /// Exports one committed moment as a backup that keeps the source's store id.
     pub fn export_backup(&self, dest: impl AsRef<Path>) -> Result<crate::ExportReport> {
         let open = self.control("export_backup")?;
-        let view = open.store.view()?;
-        maintenance::export(&view, dest.as_ref(), &open.quota, view.store_id()?)
+        let newest = || open.store.view_to_copy();
+        maintenance::export(newest, dest.as_ref(), &open.quota, None, None)
     }
 
     pub fn page_slack_ratio(&self) -> Option<f64> {
@@ -610,7 +614,7 @@ impl<A> Database<A> {
         let erase =
             |staged: &mut StagedUnderLock<'_>,
              plan: &Plan,
-             (parsing, form): (&mut crate::memory::Lease, Option<&str>)| {
+             (parsing, form): (&mut crate::memory::Lease, Option<Arc<str>>)| {
                 let (selections, mode) = match plan {
                     Plan::Purge(selections) => (selections.as_slice(), Erasure::Purge),
                     Plan::Delete(delete) => (std::slice::from_ref(delete), Erasure::Delete),
@@ -620,7 +624,7 @@ impl<A> Database<A> {
                 parsing.grow(sql::planning(sql))?;
                 quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                 let now = system::now_millis(&*open.clock);
-                open.with_work_recorded(form, by.1, (by.0, &quota), |work| {
+                let ran = open.with_work_counted(form, by.1, (by.0, &quota), |work| {
                     let catalog = staged.catalog.clone();
                     let gateway = work.gateway(&catalog);
                     let work = staged.work();
@@ -630,7 +634,8 @@ impl<A> Database<A> {
                     let read = staged.changes.rows_read.get();
                     *staged.work().counted = read;
                     (result, read)
-                })
+                });
+                staged.recorded_once(ran)
             };
         let after_purge = || open.jobs().purge(&open);
         // Each in a commit of its own.

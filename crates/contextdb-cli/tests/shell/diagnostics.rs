@@ -279,6 +279,57 @@ fn a_wrong_schedule_shows_its_own_syntax() {
     assert_eq!(error["usage"], entries[0]["usage"]);
 }
 
+/// A script names the place where a user finds the mistake: the line of his script and the
+/// column in that line, once. The mistake is the one `)` of each script.
+#[test]
+fn a_syntax_error_in_a_script_names_its_line_and_column_once() {
+    let (dir, store) = folder_with_store("script-place");
+    run_write(&dir, &store, "CREATE TABLE notes (id INTEGER PRIMARY KEY);\n").ok();
+    for script in [
+        "SELECT * FROM );\n",
+        "SELECT 1;\n\n-- the notes\nSELECT 'é'; SELECT * FROM );\n",
+        "SELECT 1; SELECT id\n  FROM\n    );\n",
+        "SELECT 1;\n  SELECT 2;   SELECT 3; SELECT * FROM );\n",
+        "SELECT 1;\n.explain SELECT * FROM )\n",
+        "SELECT 1;\nDECLARE c CURSOR FOR SELECT * FROM );\n",
+        "SELECT 1; DECLARE c CURSOR FOR\n SELECT * FROM );\n",
+        // Before the statement: indentation, wide spaces of several bytes, and other `;`.
+        "    SELECT * FROM );\n",
+        "SELECT 1;\n\t SELECT * FROM );\n",
+        "\u{2003}SELECT * FROM );\n",
+        "SELECT 1;\u{3000}\u{3000}SELECT 2; SELECT * FROM );\n",
+        "    ;SELECT * FROM );\n",
+        "SELECT 1;  ;; ; SELECT * FROM );\n",
+        "\u{2003};\u{2003}SELECT * FROM );\n",
+        // Letters of several bytes in the statement, before the mistake.
+        "  SELECT 'é', '日本' FROM );\n",
+        "/* é */ SELECT 1; SELECT * FROM );\n",
+        // A statement of several lines, and one that begins where such a one ends.
+        "\u{2003}SELECT id,\n   'é' FROM );\n",
+        "  SELECT 1,\n   'é';  SELECT * FROM );\n",
+        "\n  \n\u{2003}\n  SELECT id\n  FROM\n);\n",
+        // The shell's own command.
+        "  .explain SELECT * FROM )\n",
+        "\u{2003}.explain   SELECT 'é' FROM );\n",
+        "SELECT 1;\n\t.explain\u{2003}SELECT * FROM )\n",
+        "  DECLARE c CURSOR FOR   SELECT * FROM );\n",
+    ] {
+        let before = &script[..script.find(')').unwrap()];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+        let place = format!("syntax error at line {line}, column {column}, at or near ')'");
+        let run = run_read(&dir, &store, script);
+        assert_eq!(run.code, Some(1), "{script}{}", run.stderr);
+        assert_eq!(
+            run.errors(),
+            [format!("Error: {place}")],
+            "one place, as the script has it:\n{script}"
+        );
+        let error = one_refusal(run_json(&dir, &store, script), 1);
+        assert_eq!(error["message"], place, "{script}");
+    }
+}
+
 #[test]
 fn the_lower_limit_counts_when_a_cursor_and_a_statement_disagree() {
     let dir = folder("paired-limits");

@@ -186,7 +186,7 @@ pub(super) fn show(
             gateway.count_result_row(bytes)?;
         }
         if !setting {
-            assembled.room(&mut rows, usize::MAX)?;
+            assembled.reserve(&mut rows)?;
         }
         rows.push(row);
         Ok(())
@@ -436,6 +436,7 @@ fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()>
         read: from.read,
         quota: from.quota,
         ctx,
+        outer: &[],
         named: None,
         bound: None,
     };
@@ -498,9 +499,9 @@ fn share(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     push(row, None)
 }
 fn runs(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    from.reports
-        .statements
-        .map_or(Ok(()), |kept| kept.rows(show, &mut |row| push(row, None)))
+    from.reports.statements.map_or(Ok(()), |kept| {
+        kept.rows(show, from.held, &mut |row| push(row, None))
+    })
 }
 fn content(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();

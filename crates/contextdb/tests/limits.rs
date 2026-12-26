@@ -3,7 +3,6 @@
 mod support;
 
 use contextdb::{Database, DatabaseOpenOptions, Error, ReadLimits, ReadSession, Value, params};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -120,53 +119,6 @@ fn versions_check_visibility_and_more_before_loading_unused_values() {
             "limit {limit}: `more` tells of a hidden version"
         );
     }
-}
-
-#[test]
-fn event_bus_status_refuses_a_sweep_that_left_its_frozen_reader_file_intact() {
-    let folder = support::folder("limits-frozen-event-status");
-    let aside = folder.join("aside");
-    let fault = Arc::new(Mutex::new(None));
-    let mut options = DatabaseOpenOptions::default();
-    options.storage = Some(support::storage({
-        let (fault, aside) = (fault.clone(), aside.clone());
-        let header_written = AtomicBool::new(false);
-        move |call| {
-            if matches!(call, support::Call::Write(0, _)) && fault.lock().unwrap().is_some() {
-                header_written.store(true, Ordering::SeqCst);
-            }
-            if matches!(call, support::Call::Sync)
-                && header_written.swap(false, Ordering::SeqCst)
-                && let Some(path) = fault.lock().unwrap().take()
-            {
-                // The purge wrote its commit header. Block its sweep at the reader's old name.
-                std::fs::rename(&path, &aside).unwrap();
-                std::fs::create_dir(path).unwrap();
-            }
-        }
-    }));
-    let db = support::open_with(&folder, options).unwrap();
-    support::run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
-    support::run(&db, "INSERT INTO t VALUES (1)");
-    let readers = folder.join("readers");
-    let before = support::listing(&readers);
-    let frozen = support::snapshot_reader(&db);
-    frozen.event_bus_status().unwrap();
-    let own: Vec<_> = support::listing(&readers)
-        .into_iter()
-        .filter(|name| !before.contains(name))
-        .collect();
-    assert_eq!(own.len(), 1);
-
-    let path = readers.join(&own[0]);
-    *fault.lock().unwrap() = Some(path.clone());
-    let purge = db.execute("PURGE FROM t", &params! {});
-    let status = frozen.event_bus_status();
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&aside, &path).unwrap();
-
-    assert!(matches!(purge, Err(Error::StoreIo { .. })));
-    assert!(matches!(status, Err(Error::AuthoritativeErasure)));
 }
 
 #[test]

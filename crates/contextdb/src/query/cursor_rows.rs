@@ -37,7 +37,6 @@ impl CursorRows {
     pub(crate) fn open(
         (plan, parsing): (Plan, Lease),
         params: &HashMap<String, Value>,
-        _text_bytes: usize,
         (view, catalog, quota, now): (View, Arc<Catalog>, Quota, i64),
         (work, reports): (&Work<'_>, &Reports<'_>),
     ) -> Result<Self> {
@@ -139,7 +138,7 @@ impl CursorRows {
                 check_read_limit(OpenOption::CursorPageBytes, charge, Some(bytes))?;
                 gateway.count_result_row(charge)?;
                 published += charge;
-                held.room(&mut page, usize::MAX)?;
+                held.reserve(&mut page)?;
                 page.push(std::mem::take(row));
                 Ok((true, (page.len() as u64) < rows))
             })?;
@@ -160,6 +159,7 @@ impl CursorRows {
             read: &self.view,
             quota: &self.quota,
             ctx,
+            outer: &[],
             named: None,
             bound: None,
         };
@@ -206,7 +206,7 @@ impl CursorRows {
             )?;
             gateway.count_result_row(charge)?;
             published += charge;
-            held.room(&mut page, usize::MAX)?;
+            held.reserve(&mut page)?;
             page.push(row);
             Ok((page.len() as u64) < rows)
         };

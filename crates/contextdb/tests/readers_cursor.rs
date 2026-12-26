@@ -131,7 +131,8 @@ fn a_cursor_page_reads_its_own_rows() {
             // DISTINCT's entries and the answer are both on disk in one store of the statement,
             // the one folder in this store's `spill/`.
             // The open cursor's answer counts against the disk limit: under a limit 8 MiB above
-            // `data`, a write of 2 MiB is refused while it is open and fits once it ends.
+            // `data`, a write of 2 MiB has no room beside it, so it takes the answer's, and the
+            // cursor's next page says so. Once the cursor has ended the write fits.
             let data = support::data_file(&folder);
             assert!(used(&db) > data, "an open cursor's answer is not counted");
             // A purge cuts the open cursor's answer to no bytes without waiting for it, and its
@@ -151,7 +152,22 @@ fn a_cursor_page_reads_its_own_rows() {
             let write =
                 |db: &contextdb::Database| db.execute("UPDATE t SET name = $b WHERE id = 1", &body);
             if end == "drop" {
-                assert!(matches!(write(&db), Err(Error::DiskLimitExceeded { .. })));
+                write(&db).expect("the answer of a read gives way to a write");
+                assert_eq!(
+                    used(&db),
+                    support::data_file(&folder),
+                    "the answer still counts after a write took its room"
+                );
+                let ended = cursor.fetch(None).unwrap_err();
+                assert!(
+                    matches!(
+                        ended,
+                        Error::ReadEndedForWrite {
+                            held: contextdb::HeldByRead::TemporaryFiles
+                        }
+                    ),
+                    "the next page says what became of the answer: {ended:?}"
+                );
             }
             while end == "last page" && cursor.has_more() {
                 read.extend(cursor.fetch(None).unwrap().rows().iter().cloned());
@@ -519,4 +535,33 @@ fn a_fetch_without_a_count_takes_at_most_the_result_row_limit() {
         [vec![Value::Int64(1)], vec![Value::Int64(2)]]
     );
     assert_eq!(cursor.fetch(None).unwrap().rows(), [vec![Value::Int64(3)]]);
+}
+
+#[test]
+fn a_cursor_over_a_report_gives_the_rows_of_the_report() {
+    let folder = support::folder("cursor-over-report");
+    let db = support::open_with_rows(&folder, 1..=3);
+    for file in [false, true] {
+        let limits = support::reader_options(None).limits;
+        let session = support::read_session(&db, &folder, file, limits).unwrap();
+        support::run(&session, "SELECT id FROM t");
+        let paged = |sql: &str| {
+            let mut cursor = session.open_cursor(sql, &params! {}).unwrap();
+            let page = cursor.fetch(None).unwrap();
+            (page.columns().to_vec(), page.rows().to_vec())
+        };
+        let (columns, rows) = paged("SHOW STATEMENT_STATISTICS");
+        let at = columns.iter().position(|name| name == "statement").unwrap();
+        assert!(
+            rows.iter().any(|row| row[at] == "SELECT id FROM t".into()),
+            "the statement this session ran has its line, by a cursor too: {rows:?}"
+        );
+        let sql = "SHOW READ_CACHE_SHARE";
+        let whole = support::rows(&session, sql);
+        assert!(
+            whole[0].iter().any(|value| *value != Value::Null),
+            "the report has figures: {whole:?}"
+        );
+        assert_eq!(paged(sql).1, whole, "a cursor gives what execute gives");
+    }
 }

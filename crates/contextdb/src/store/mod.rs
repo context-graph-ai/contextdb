@@ -91,7 +91,7 @@ use crate::system::{Opening::Folder, locked};
 use crate::types::{
     Damage, Error, Result, RowOperation, SortDirection, StoreId, TxId, Value, heap_bytes,
 };
-use crate::user_texts::MemoryHelp;
+use crate::user_texts::{HeldByRead, MemoryHelp};
 pub use changes::ChangeSet;
 pub(crate) use changes::ChangedTable;
 pub(crate) use changes::RowGuard;
@@ -561,8 +561,8 @@ pub(crate) struct View {
     /// The signal of a closing store, when the work that reads this copy ends at it.
     ends: Option<Arc<crate::system::Signal>>,
     /// The reader's file in `readers/` that keeps this moment's pages from being reused, shared
-    /// with this view's clones alone. `None` for a writer's own view, and in a read-only folder,
-    /// where the store's lock held shared protects every moment for as long as the reading
+    /// with this view's clones alone. `None` for a writer's own view but a copy's, and in a
+    /// read-only folder, where the store's lock held shared protects every moment for as long as the reading
     /// store is open, which every holder of its views also holds. After the moment, so the
     /// read is let go before its file is.
     hold: Option<Arc<Hold>>,
@@ -879,21 +879,57 @@ impl Store {
         self.view_on(&self.held.quota, false)
     }
 
-    pub(crate) fn cut_off(&self, before: Option<&View>) -> Result<()> {
-        let before = before.map_or(0, |view| view.tables.physical);
-        for (_, pin) in locked(&self.pins).range(..before) {
+    /// The newest committed moment for a copy, which a write short of disk ends and a `PURGE` cuts
+    /// off as it does a read session's: it is kept by a file in `readers/` and not by a pin.
+    pub(crate) fn view_to_copy(&self) -> Result<View> {
+        let held_read = (|| -> Stored<HeldRead> {
+            let readers = self.dir.open("readers".as_ref(), Folder)?;
+            let gate = Locked::shared(&readers)?;
+            let read = self.data().begin_read()?;
+            let hold = Hold::take(&gate, read.commit_id())?;
+            gate.release()?;
+            let pin = (
+                Arc::default(),
+                self.held.state.clone(),
+                self.data().clone(),
+                self.marks.clone(),
+            );
+            Ok((read, Some(Arc::new(hold)), Some(pin)))
+        })();
+        self.held.view(&self.held.quota, held_read)
+    }
+
+    /// Cuts off every reader with a file in `readers/`, of any program, for a `PURGE` about to be
+    /// saved. Answers that folder, held alone so that none begins before the save is over, and the
+    /// newest moment.
+    fn cut_off_readers(&self) -> Result<(Locked, u64)> {
+        let cut_off = || -> Stored<_> {
+            let gate = Locked::exclusive(self.dir.open("readers".as_ref(), Folder)?)?;
+            let newest = redb::ReadableDatabase::begin_read(&**self.data())?.commit_id();
+            readers::cut_off(&gate, self.dir.1, u64::MAX)?;
+            Ok((gate, newest))
+        };
+        cut_off().map_err(|e| failure::failed(&self.held.folder, "purge", e))
+    }
+
+    /// Cuts off the views that this program has of the moments up to `last`. It cannot fail.
+    pub(crate) fn cut_off_views(&self, last: u64) {
+        for (_, pin) in locked(&self.pins).range(..=last) {
             if let Some(pin) = pin.upgrade() {
                 pin.store(true, AtomicOrdering::Release);
             }
         }
-        let failed = |e| failure::failed(&self.held.folder, "purge", e);
-        let readers = self.dir.open("readers".as_ref(), Folder);
-        let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
-        let result = readers::cut_off(&gate, self.dir.1, before);
-        let usage = self.disk_usage.get();
-        let result =
-            result.and_then(|()| spill::sweep(&self.dir.0, usage, spill::Sweep::Before(before)));
-        result.and(gate.release()).map_err(failed)
+    }
+
+    /// Cuts to no bytes the temporary files of the statements on a moment before `before`.
+    pub(crate) fn cut_temporary_files(&self, before: &View) -> Result<()> {
+        let cut = || {
+            let gate = Locked::exclusive(self.dir.open("readers".as_ref(), Folder)?)?;
+            let how = spill::Sweep::Before(before.tables.physical);
+            spill::sweep(&self.dir.0, self.disk_usage.get(), how)?;
+            gate.release()
+        };
+        cut().map_err(|e| failure::failed(&self.held.folder, "purge", e))
     }
 
     /// Writes a change set as one commit and waits for the disk.
@@ -923,7 +959,9 @@ impl Store {
         }
         self.refresh_data_size_limit();
         let unfinished = Unfinished(&self.held.state.2.broken);
-        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus);
+        let written = write::write(self.data(), changes.borrow_mut(), &self.surplus, || {
+            self.cut_off_readers()
+        });
         std::mem::forget(unfinished);
         match written {
             Ok(commit) => Ok(TxId(commit)),
@@ -950,5 +988,74 @@ impl Store {
                 Err(error)
             }
         }
+    }
+
+    /// Ends the reads, of any program, that hold what `held` says of the disk a write is short of,
+    /// and says whether any of it came free: the temporary files of all of them, or the old rows
+    /// of the read sessions and cursors that alone keep freed pages. The next read of each is
+    /// refused.
+    ///
+    /// The caller holds the commit lock and has begun nothing in storage. With a `deadline` it
+    /// waits until then for the lock on `readers/` and for each reader at work, which looks every
+    /// 64 KiB it reads. Without one, whoever is at work is passed by. What runs on this writer
+    /// itself is not ended.
+    pub(crate) fn end_reads(
+        &self,
+        held: HeldByRead,
+        deadline: Option<std::time::SystemTime>,
+    ) -> Result<bool> {
+        let clock = crate::system::machine_clock();
+        let within = WriteOpenOptions {
+            deadline: deadline.or(Some(std::time::UNIX_EPOCH)),
+            ..Default::default()
+        };
+        let alone = |file| Locked::exclusive_within(file, &within, &*clock).map(|taken| taken.ok());
+        let ended = || -> Stored<bool> {
+            if !match held {
+                HeldByRead::TemporaryFiles => self.temporary_files(),
+                HeldByRead::OldRows => self.readers_hold()?,
+            } {
+                return Ok(false);
+            }
+            let readers = self.dir.open("readers".as_ref(), Folder)?;
+            let gate = alone(readers.try_clone()?)?;
+            // Someone was stopped with it: those at work are told all the same.
+            if gate.is_none() && deadline.is_none() {
+                return Ok(false);
+            }
+            let (mut gone, told) = match held {
+                HeldByRead::TemporaryFiles => {
+                    let counted = self.used_bytes_counted();
+                    let how = spill::Sweep::Reads {
+                        cuts: gate.is_some(),
+                    };
+                    spill::sweep(&self.dir.0, self.disk_usage.get(), how)?;
+                    (self.used_bytes_counted() < counted, Vec::new())
+                }
+                HeldByRead::OldRows => {
+                    // A page freed after the oldest moment this writer still reads stays all the
+                    // same.
+                    let newest = redb::ReadableDatabase::begin_read(&**self.data())?.commit_id();
+                    let pinned = locked(&self.pins);
+                    let oldest = pinned.iter().find(|(_, pin)| pin.strong_count() > 0);
+                    let before = oldest.map_or(newest, |(&at, _)| at.min(newest));
+                    drop(pinned);
+                    let readers = (&readers, gate.is_some());
+                    readers::end_older(readers, self.dir.1, before, deadline.is_some())?
+                }
+            };
+            gate.map_or(Ok(()), Locked::release)?;
+            for file in told {
+                gone |= alone(file)?.is_some();
+            }
+            Ok(gone)
+        };
+        ended().map_err(|e| failure::failed(&self.held.folder, "write", e))
+    }
+
+    /// Whether there are temporary files in `spill/`, of reads or of statements that write.
+    pub(crate) fn temporary_files(&self) -> bool {
+        let data = self.held.backend.upgrade().and_then(|data| data.len().ok());
+        self.used_bytes_counted() > data
     }
 }

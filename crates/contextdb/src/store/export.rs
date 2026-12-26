@@ -219,7 +219,7 @@ impl View {
                 )?,
                 _ => {
                     changes.write_room(bytes)?;
-                    changes.reserved.room(&mut changes.copied, usize::MAX)?;
+                    changes.reserved.reserve(&mut changes.copied)?;
                     changes.copied.push((kind, k.to_vec(), v.to_vec()));
                 }
             }
@@ -333,8 +333,10 @@ impl Store {
     }
 
     /// Copies records through bounded commits into a folder of its own beside `dest`, closes
-    /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. The source's
-    /// purges wait for the move; a failure before it leaves nothing behind.
+    /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. Only that step
+    /// holds a `PURGE` back. A `PURGE` cuts `view` off before it is saved, and that step refuses a
+    /// view cut off, so the copy is there before the `PURGE` or not at all. A failure leaves nothing
+    /// behind.
     pub(crate) fn copy_view(
         view: &View,
         dest: &Path,
@@ -344,25 +346,14 @@ impl Store {
         let failed = |e| failure::failed(dest, "export", e);
         let temp = Export::beside(dest).map_err(failed)?;
         let store = temp.writer(quota, &Default::default())?;
-        let readers = crate::system::open_in(
-            &view.tables.dir,
-            "readers".as_ref(),
-            crate::system::Opening::Folder,
-            true,
-        );
-        let gate = readers.and_then(Locked::shared);
-        let gate = gate.map_err(failed)?;
-        view.valid()?;
-        let published = match view.copy_to(&store, quota, id) {
-            // The copy's page is counted and holds its limit before a reader can find it.
-            Ok(records) => view
-                .setting(crate::settings::DiskLimit as usize)
-                .map(|limit| store.put_disk_limit_in_force(crate::settings::disk_ceiling(limit)))
-                .and_then(|()| store.publish(temp, dest))
-                .map(|bytes| (records, bytes)),
-            Err(error) => Err(error),
-        };
+        let records = view.copy_to(&store, quota, id)?;
+        // The copy's page is counted and holds its limit before a reader can find it.
+        let limit = view.setting(crate::settings::DiskLimit as usize)?;
+        store.put_disk_limit_in_force(crate::settings::disk_ceiling(limit));
+        let readers = system::open_in(&view.tables.dir, "readers".as_ref(), Opening::Folder, true);
+        let gate = readers.and_then(Locked::shared).map_err(failed)?;
+        let published = view.valid().and_then(|()| store.publish(temp, dest));
         gate.release().map_err(failed)?;
-        published
+        published.map(|bytes| (records, bytes))
     }
 }

@@ -137,6 +137,19 @@ pub(crate) const fn reader_ceiling(limit: MemoryLimit) -> Ceiling {
     }
 }
 
+/// The least memory a read session gets when it asks for [`MemoryLimit::Default`]: enough to open
+/// and sort on the disk without a page cache.
+const READER_LEAST_MEMORY: u64 = 4 * MIB;
+
+/// The memory limit of a read session that a writer opens with [`MemoryLimit::Default`]: 16 MiB,
+/// and a quarter of the writer's limit where that is less, so that a small program keeps most of
+/// its memory for its writes.
+pub(crate) fn reader_default_beside(writer: Ceiling) -> u64 {
+    writer.bytes().map_or(READER_DEFAULT_MEMORY, |limit| {
+        (limit / 4).clamp(READER_LEAST_MEMORY, READER_DEFAULT_MEMORY)
+    })
+}
+
 /// Turns a writer's [`MemoryLimit`] into the bytes it may use, or unlimited. `Default` (nothing
 /// given at open and nothing remembered by the store) means the machine default, which
 /// `machine_default` works out only when it is needed.
@@ -535,11 +548,19 @@ impl Lease {
         PeakLease(self.quota.lease(0, self.operation).unwrap())
     }
 
-    /// Makes room for one more entry in a list that has no place left: the list is made again
-    /// with as many more, and never past `most` entries, the bytes of the new one taken from
-    /// `self` before it is made and those of the old one given back once it is gone. What an
-    /// entry points at is the caller's to take.
-    pub(crate) fn room<T>(&mut self, list: &mut impl Grows<T>, most: usize) -> Result<()> {
+    /// Reserves a place for one more entry in a list that has none left: the list is made again
+    /// with as many more, the bytes of the new one taken from `self` before it is made and those
+    /// of the old one given back once it is gone. What an entry points at is the caller's to take.
+    pub(crate) fn reserve<T>(&mut self, list: &mut impl Grows<T>) -> Result<()> {
+        self.reserve_at_most(list, usize::MAX)
+    }
+
+    /// As [`Lease::reserve`] for a list that never holds more than `most` entries.
+    pub(crate) fn reserve_at_most<T>(
+        &mut self,
+        list: &mut impl Grows<T>,
+        most: usize,
+    ) -> Result<()> {
         if list.len() == list.capacity() {
             let more = list.capacity().max(4).min(most - list.len());
             self.grow(((list.len() + more) * size_of::<T>()) as u64)?;

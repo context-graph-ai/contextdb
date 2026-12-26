@@ -107,6 +107,7 @@ impl ChangeSet {
         self.derived = 0;
         self.vectors.clear();
         self.numbers.clear();
+        (self.erased_event_bytes, self.deleting_old_events) = (0, None);
         if rows {
             self.rows.clear();
             self.index.clear();

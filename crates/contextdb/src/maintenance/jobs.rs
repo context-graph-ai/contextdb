@@ -8,6 +8,11 @@ use crate::{
     commit::{self, CommitKind, CommittedState, OpenStore, ScheduleAnswer},
     events::{CallOut, Calls, SinkAnswer},
     memory::Lease,
+    policy::{
+        IfStopped, Kind, Priority, Then,
+        background::{SINK_RUNS, only_alone},
+        if_stopped,
+    },
     schema::Catalog,
     sql::ast::NamedDeclaration,
     store::{JobRow, View},
@@ -114,6 +119,7 @@ pub(crate) struct StepContext<'a> {
     pub(crate) memory: &'a mut Lease,
     pub(crate) state: &'a State,
     pub(crate) counts: &'a mut StepCounts,
+    pub(crate) priority: Priority,
     /// What runs held when the step began.
     held: u64,
 }
@@ -246,14 +252,6 @@ pub(crate) enum Job {
     ScheduleCallback(ScheduleCallback),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) enum Priority {
-    AfterCrash,
-    FreesDisk,
-    UserWork,
-    Speeds,
-}
-
 impl Job {
     pub(super) fn is_sink(&self) -> bool {
         matches!(self, Job::SqlSink(_) | Job::ProgramSink(_))
@@ -344,6 +342,15 @@ impl Job {
             Job::DueIndexes(_) | Job::WaitingVectors(_) | Job::IndexBuild(_) => Priority::Speeds,
         }
     }
+    pub(super) fn goes_on_with_full_disk(&self) -> bool {
+        matches!(
+            if_stopped(Kind::Background(self.priority())),
+            IfStopped::CanBeDoneAgain {
+                disk_short: Then::GoesOn,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,7 +360,7 @@ pub(crate) struct RefusedWriteCounts;
 
 impl EngineJob for OldEvents {
     fn run_step(&self, step: &mut StepContext<'_>) -> Result<JobState> {
-        if step.store.delete_old_events_past_retention()? {
+        if step.store.delete_old_events_past_retention(step.priority)? {
             return Ok(step.go_on(Saved::Yes, 1));
         }
         let ms = step.store.interval.load(SeqCst);
@@ -368,7 +375,7 @@ impl EngineJob for RefusedWriteCounts {
         let more = open
             .access_denials
             .save_refused_write_counts(&mut |principal, counts| {
-                let mut staged = open.acquire_commit_lock_for_job()?.begin()?;
+                let mut staged = open.acquire_commit_lock_for_job(step.priority)?.begin()?;
                 let changes = staged.work().changes;
                 let commit = Commit::new(changes.commit_number(), 0, principal, None);
                 for denial in counts {
@@ -778,14 +785,13 @@ impl Now {
         }
     }
 }
-/// The job that gets on only if it runs alone: it needs more than runs may take side by side, or
-/// all that run go before it in the order and would always take the room first.
+/// The first job refused memory beside others that gets on only if it runs alone.
 fn next_alone<'a>(list: &'a [Standing], quota: &crate::memory::Quota) -> Option<&'a Standing> {
     let share = quota.share(true).saturating_sub(quota.share(false));
     let last = list.iter().filter(|s| s.running).map(|s| s.job.priority());
     let last = last.max();
     list.iter().find(|s| {
-        let stuck = s.asks(false) > share || last < Some(s.job.priority());
+        let stuck = only_alone(s.asks(false), share, last < Some(s.job.priority()));
         s.memory_wait() && s.counts.beside && stuck
     })
 }
@@ -824,7 +830,7 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, running: usize) -> Vec<Job> 
     if let Some(s) = next_alone(&list, &open.quota) {
         found.retain(|job| running == 0 && *job == s.job);
     }
-    let frees = |s: &&Standing| s.job.priority() <= Priority::FreesDisk;
+    let frees = |s: &&Standing| s.job.goes_on_with_full_disk();
     let busy = list
         .iter()
         .filter(frees)
@@ -851,9 +857,6 @@ pub(crate) fn jobs_with_work(jobs: &Jobs, now: Now, running: usize) -> Vec<Job> 
 
 /// Stacks are leased before launch. The final share remains available to statements.
 pub(super) const STACK: u64 = 2 << 20;
-/// The most runs of sinks at one time. Each reads one moment of the store, whose pages no write
-/// uses again until the run lets it go, and only one of them can save at a time.
-const SINK_RUNS: usize = 2;
 impl Jobs {
     /// The first stack fits in the opening allowance, even at the smallest limit.
     pub(super) fn start(self: &Arc<Self>, job: Job, open: &OpenStore, alone: bool) -> bool {
@@ -1017,6 +1020,7 @@ fn steps(
             memory: &mut memory,
             state: &jobs.state,
             counts: &mut counts,
+            priority,
             held: jobs.signal.notice.own.load(SeqCst),
         };
         let state = one(&mut step).unwrap_or_else(|error| step.stopped_by(error));
@@ -1156,7 +1160,7 @@ impl Jobs {
         let CommittedState { view, catalog } = open.last_committed_state()?;
         let mut rows = vec![];
         for s in ordered(&self.list).iter() {
-            held.room(&mut rows, usize::MAX)?;
+            held.reserve(&mut rows)?;
             held.grow(s.counts.failure.as_ref().map_or(0, |t| t.len() as u64 * 2) + 128)?;
             if let Some(job) = s.job.name(&view, &catalog) {
                 rows.push(MaintenanceJob {

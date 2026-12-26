@@ -199,6 +199,7 @@ pub(super) fn open(
             };
             refused.past_damage(store.past_damage(), folder)
         })?;
+    end_older_readers(&store, &held).map_err(failed)?;
     let page = if creating.is_some() {
         DISK_USAGE_CREATING
     } else {
@@ -213,6 +214,16 @@ pub(super) fn open(
     drop((held, file.2.set(usage)));
     drop(waiting);
     Ok((store, Unnamed(creating)))
+}
+
+/// Ends every reader of an older moment where the open finds a `PURGE` that is not finished: its
+/// writer may have died before other programs saw it, and a reader have begun on the old rows since.
+fn end_older_readers(store: &Store, gate: &Locked<&File>) -> Stored<()> {
+    let read = redb::ReadableDatabase::begin_read(&**store.data())?;
+    if disk::number(&read.open_table(disk::NUMBERS)?, disk::PURGE_UNFINISHED)? != 0 {
+        super::readers::cut_off(gate, store.dir.1, read.commit_id())?;
+    }
+    Ok(())
 }
 
 /// The page cache the limit a store remembers calls for, read from its data file.

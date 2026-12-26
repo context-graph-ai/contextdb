@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use crate::types::{Damage, Error, excerpt};
-use crate::user_texts::DiskHelp;
+use crate::user_texts::{DiskHelp, EventsForRoom};
 
 /// What a call into the storage library gives, before it is told as the engine tells it.
 pub(super) type Stored<T> = std::result::Result<T, Failed>;
@@ -63,9 +63,13 @@ pub(super) fn failed(folder: &Path, operation: &'static str, error: impl Into<Fa
                 .downcast_ref::<redb::FileSizeLimit>()
                 .unwrap();
             if limit_bytes == DISK_FULL {
+                let (limit_bytes, free_bytes) = super::disk::DISK_LEFT.get();
                 return Error::DiskFull {
                     operation,
                     current_bytes,
+                    limit_bytes,
+                    free_bytes,
+                    events: EventsForRoom::Kept,
                 };
             }
             Error::DiskLimitExceeded {

@@ -1,7 +1,7 @@
 //! What one read may take: `ReadLimits { result_rows, work, .. }`, what stops it, and what it has
 //! cost.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,7 @@ use super::row_visibility::{self, Reader};
 use super::{QueryResult, Statements};
 use crate::memory::{Owned, Quota};
 use crate::schema::Catalog;
-use crate::store::View;
+use crate::store::{Read as _, View};
 use crate::system::{Clock, MachineClock, Signal};
 use crate::types::{Error, MemoryLimit, Result, VerifyReport};
 use crate::user_texts::{OpenOption, WhyUnused};
@@ -33,7 +33,9 @@ pub struct ReadLimits {
     /// Most active time per statement; default 5 seconds. For a request sent to the process that
     /// writes, the most time its answer is waited for.
     pub statement_timeout: Option<Duration>,
-    /// Session memory; default 16 MiB, which `MemoryLimit::Default` also means.
+    /// Session memory; `MemoryLimit::Default` means 16 MiB. A session opened through a `Database`
+    /// whose limit is below 64 MiB gets a quarter of that limit, 4 MiB at least, and then no page
+    /// cache unless `cache_share` asks for one.
     /// A finite limit sizes caches from the limit. The floor is the sum of four terms: the
     /// allowance, the page cache counted with its bookkeeping, the plan cache and the room of one
     /// check, 11,018,240 bytes with no cache share.
@@ -59,7 +61,7 @@ impl Default for ReadLimits {
             caller_checks_metadata: false,
             work: None,
             statement_timeout: Some(Duration::from_secs(5)),
-            memory: MemoryLimit::Bytes(crate::memory::READER_DEFAULT_MEMORY),
+            memory: MemoryLimit::Default,
             cache_share: None,
             cursor_page_rows: 100,
             cursor_page_bytes: 1 << 20,
@@ -106,6 +108,9 @@ pub trait ReadProgressObserver: Send + Sync {
     fn progress(&self, progress: ReadProgress);
     /// Receives final totals once, including reads shorter than one reporting interval.
     fn completed(&self, _totals: ReadProgress) {}
+    /// A `PURGE` erased rows that `export_snapshot` was copying: the copy starts over on a newer
+    /// commit, now for the `times`th time.
+    fn copy_starts_over(&self, _times: u64) {}
 }
 
 /// What ends a read before its last row.
@@ -142,6 +147,8 @@ pub(crate) struct Breaker<'a> {
     pub(super) limits: &'a ReadLimits,
     clock: &'a dyn Clock,
     stop: Stop<'a>,
+    /// What a session's statement reads, once it has it: a write can end it.
+    view: Option<&'a OnceCell<View>>,
     /// The bytes read since the last look at the stop.
     unlooked: Cell<u64>,
     started: Duration,
@@ -163,7 +170,7 @@ pub(crate) struct Measurements {
     /// The pages of a session's cache, with their counts when the statement began.
     pages: Option<((u64, u64), crate::store::PageCacheCounts)>,
     /// The index the statement's path left unused, with why, for the record of statements.
-    pub(super) unused: Cell<Option<(String, WhyUnused)>>,
+    pub(super) unused: OnceCell<(String, WhyUnused)>,
 }
 
 /// What a `SHOW` or a `RESET` is answered from beside the store.
@@ -197,6 +204,7 @@ impl<'a> Work<'a> {
             limits,
             clock,
             stop,
+            view: None,
             unlooked: Cell::new(0),
             started,
             observer,
@@ -218,6 +226,11 @@ impl<'a> Work<'a> {
     /// Counts the pages the reader's cache serves from here on.
     pub(crate) fn paged(mut self, pages: crate::store::PageCacheCounts) -> Self {
         self.measurements.pages = Some((pages.counts(), pages));
+        self
+    }
+    /// Looks from time to time whether the view that will stand here still holds.
+    pub(crate) fn of(mut self, view: &'a OnceCell<View>) -> Self {
+        self.breaker.view = Some(view);
         self
     }
     /// The last look at the stop of a session's statement, whose observer is given its totals.
@@ -322,8 +335,15 @@ impl Breaker<'_> {
         self.unlooked.set(self.unlooked.get() + rows * ROW + bytes);
         match self.unlooked.get() < LOOK {
             true => Ok(()),
-            false => self.check_not_canceled(),
+            false => self.look(),
         }
+    }
+    /// Refuses as `check_not_canceled` does, and a statement whose view a `PURGE` or a write has
+    /// ended. Asked every 1,024 rows or 64 KiB, for it asks the system.
+    pub(super) fn look(&self) -> Result<()> {
+        self.check_not_canceled()?;
+        let view = self.view.and_then(OnceCell::get);
+        view.map_or(Ok(()), |view| view.valid())
     }
     /// Looks once more when something was read since the last look.
     pub(crate) fn last_look(&self) -> Result<()> {

@@ -10,7 +10,9 @@ use super::disk::{
 use super::export::Walked::*;
 use super::failure::Stored;
 use super::keys::{self, stored};
-use super::{Beside, ChangeSet, NOTE, Row, TableId, drop, locked, maintained_count, record};
+use super::{
+    Beside, ChangeSet, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
+};
 use crate::memory::PeakLease;
 use crate::types::{Damage, Error, Result};
 
@@ -158,6 +160,7 @@ pub(super) fn write(
     data: &redb::Database,
     changes: &mut ChangeSet,
     surplus: &std::sync::Mutex<Option<u64>>,
+    cut_off_readers: impl FnOnce() -> Result<(Locked, u64)>,
 ) -> Stored<u64> {
     // The storage library has a commit option, `set_quick_repair`, that lets reopening after a
     // kill skip its repair. It is not used: with it every commit rewrites the library's whole
@@ -195,7 +198,10 @@ pub(super) fn write(
     if number(&write.open_table(NUMBERS)?, PURGE_UNFINISHED)? != 0 {
         write.reserve(128)?;
     }
+    // Before it is saved: a reader ended for nothing reads again, a copy of an erased row stays.
+    let purge = changes.purging.then(cut_off_readers).transpose()?;
     write.commit()?;
+    changes.purged = purge.map(|(_, last)| last);
     Ok(changes.commit_number().0)
 }
 

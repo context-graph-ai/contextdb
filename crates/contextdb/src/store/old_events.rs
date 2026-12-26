@@ -175,7 +175,7 @@ impl Retention {
             && let Some(held) = &mut self.held
             && growth_peak(&self.pinned, self.pinned.len() + 1)
                 <= held.free().saturating_sub(staging_room)
-            && held.room(&mut self.pinned, usize::MAX).is_ok()
+            && held.reserve(&mut self.pinned).is_ok()
         {
             let after = *cursor;
             self.pinned.insert(
@@ -278,7 +278,7 @@ impl DeletingOldEvents {
         {
             return Ok(false);
         }
-        match self.kept_lease.room(&mut self.kept, usize::MAX) {
+        match self.kept_lease.reserve(&mut self.kept) {
             Err(Error::MemoryLimitExceeded { .. }) => return Ok(false),
             room => room?,
         }
@@ -316,7 +316,7 @@ impl Released {
 
     pub(crate) fn record(&mut self, event: EventId) -> Result<()> {
         if self.events.last() != Some(&event) {
-            self.held.room(&mut self.events, usize::MAX)?;
+            self.held.reserve(&mut self.events)?;
             self.events.push(event);
         }
         Ok(())
@@ -596,7 +596,7 @@ struct SinkChanges {
     held: Lease,
 }
 
-/// The peak additional charge from repeated `Lease::room` calls, including the old
+/// The peak additional charge from repeated `Lease::reserve` calls, including the old
 /// allocation still held when the replacement is charged.
 fn growth_peak<T>(list: &impl Grows<T>, needed: usize) -> u64 {
     let initial = list.capacity();
@@ -735,7 +735,7 @@ impl SinkChanges {
                 if let Some(delivery) = changes.staged_pending(pending_id)? {
                     let names = (route.sink.len() + route.route.len()) as u64;
                     self.held.grow(names)?;
-                    self.held.room(&mut self.pending, usize::MAX)?;
+                    self.held.reserve(&mut self.pending)?;
                     let erased = !missed && delivery.state == PendingState::InFlight;
                     self.pending.push((pending_id.owned(), erased));
                     self.staged_bytes += Self::pending_bytes(names, false);

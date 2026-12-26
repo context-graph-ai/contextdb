@@ -440,16 +440,18 @@ impl<'a> Source<'a> {
         // The statement's record names an index EXPLAIN lists as considered whose first column a
         // kept part reads, else one that gives the order not given.
         if self.gateway.is_callers(self.purpose, true) {
-            let chosen = tried.first().filter(|tried| walked(tried));
-            let mut others = tried.iter().skip(usize::from(chosen.is_some()));
-            let lost = |other: &&Tried| self.lost(reading, other).is_some();
-            let ordered = |other: &&Tried| other.3 > 0 && !path.in_order;
-            let other = (others.clone().find(lost)).or_else(|| others.find(ordered));
-            let note = other.map(|other| {
+            self.gateway.left_unused(|| {
+                let chosen = tried.first().filter(|tried| walked(tried));
+                let mut others = tried.iter().skip(usize::from(chosen.is_some()));
+                let lost = |other: &&Tried| self.lost(reading, other).is_some();
+                let ordered = |other: &&Tried| other.3 > 0 && !path.in_order;
+                let other = (others.clone().find(lost)).or_else(|| others.find(ordered));
+                let Some(other) = other else { return Ok(None) };
+                let name = self.index_name(other.0.index);
+                self.ctx.kept.keep(name.len() as u64)?;
                 let why = self.why_unused(reading, other, &path, chosen);
-                (self.index_name(other.0.index).to_owned(), why)
-            });
-            self.gateway.left_unused(note);
+                Ok(Some((name.to_owned(), why)))
+            })?;
         }
         Ok(path)
     }

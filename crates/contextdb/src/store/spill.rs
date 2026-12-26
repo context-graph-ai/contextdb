@@ -12,7 +12,8 @@
 //!
 //! The store lives in `spill/<commit>-<pid>-<seq>/`. The sequence counts stores in this process.
 //! A live store holds its `lock`; open and spill sweep folders without a live owner. A PURGE
-//! truncates older stores under the readers gate, which each step holds shared.
+//! truncates older stores under the readers gate, which each step holds shared, and so does a
+//! write that is short of disk with the stores of reads.
 //! Nothing is synced or recovered. The last holder drops the store and gives back its room.
 //! The disk limit counts `data` and `spill/` together.
 #[cfg(test)]
@@ -24,9 +25,12 @@ use super::failure::Failed;
 use super::record::spill_row as row;
 use super::unfinished_files::RemovedUnlessKept;
 use super::*;
+use crate::policy::{IfStopped, Kind, Then, if_stopped};
 use crate::system::{self, Opening};
 use crate::types::Damage;
+use crate::user_texts::HeldByRead;
 use redb::ReadableTable as _;
+use std::os::unix::fs::FileExt as _;
 use std::sync::{PoisonError, atomic::AtomicU32};
 
 /// Page-cache budget (256 KiB, one per statement spill store) and flush/scan batch target
@@ -53,14 +57,30 @@ fn at(dir: &File, name: impl AsRef<std::ffi::OsStr>, how: Opening) -> io::Result
 pub(crate) struct StatementSpill<'v> {
     view: &'v View,
     store: Mutex<Weak<Store>>,
+    /// Whether it ends when a write is short of disk, as `policy` says of whose it is.
+    gives_way: bool,
 }
 
 impl<'v> StatementSpill<'v> {
     pub(crate) const OPENING: u64 = OPENING;
 
+    /// The room of a statement that reads.
     pub(crate) fn new(view: &'v View) -> Self {
-        let store = Mutex::new(Weak::new());
-        StatementSpill { view, store }
+        Self::of(Kind::Read, view)
+    }
+
+    pub(crate) fn of(kind: Kind, view: &'v View) -> Self {
+        StatementSpill {
+            view,
+            store: Mutex::new(Weak::new()),
+            gives_way: matches!(
+                if_stopped(kind),
+                IfStopped::CanBeDoneAgain {
+                    disk_short: Then::Ends,
+                    ..
+                }
+            ),
+        }
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Weak<Store>> {
@@ -101,7 +121,7 @@ impl<'v> StatementSpill<'v> {
         let mut open = self.store();
         let store = match open.upgrade() {
             Some(store) => store,
-            None => Arc::new(Store::open(self.view, lease, operation)?),
+            None => Arc::new(Store::open(self.view, self.gives_way, lease, operation)?),
         };
         *open = Arc::downgrade(&store);
         // A gate of its own: a table's step may run inside another's, whose lock it must keep.
@@ -117,11 +137,16 @@ impl<'v> StatementSpill<'v> {
             descending: descending.to_vec(),
             lease: lease.split(0),
             batch: (Vec::new(), 0),
-            forms: Vec::new(),
             width: 0,
         })
     }
 }
+
+/// The one byte in a store's `lock` file, there from the start, since a full disk has no room for
+/// it later: whether the store gives way to a write short of disk, and that it did.
+const STAYS: [u8; 1] = *b"!";
+const GIVES_WAY: [u8; 1] = *b".";
+const ENDED: [u8; 1] = *b"x";
 
 /// A statement's store in `spill/`. Dropped, it removes its folder.
 struct Store {
@@ -132,7 +157,7 @@ struct Store {
     folder: (File, String),
     gate: File,
     view: View,
-    _lock: Locked,
+    lock: Locked,
     /// The page cache.
     _cache: Lease,
     /// How many tables were given out.
@@ -151,9 +176,7 @@ pub(crate) struct SpillTable {
     /// remove once it is written.
     lease: Lease,
     batch: (Vec<u8>, u64),
-    /// The form each place of a key written or looked for has held, 0 for none yet; a row's
-    /// values.
-    forms: Vec<u8>,
+    /// A row's values.
     width: usize,
 }
 
@@ -161,7 +184,12 @@ impl Store {
     /// A store of its own in `spill/` of the folder `view` holds open, made under the readers
     /// gate held shared. Its page cache, and the page maps of its first 4 GiB (768 KiB), are
     /// charged to `lease`'s quota. A refusal names `operation`.
-    fn open(view: &View, lease: &mut Lease, operation: &'static str) -> Result<Store> {
+    fn open(
+        view: &View,
+        gives_way: bool,
+        lease: &mut Lease,
+        operation: &'static str,
+    ) -> Result<Store> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut lease = lease.split(0);
         let made = (|| -> Stored<Store> {
@@ -189,11 +217,13 @@ impl Store {
             system::create_dir_in(&spill, name.as_ref(), 0o700)?;
             let removed = RemovedUnlessKept::within(spill.try_clone()?, name.as_ref(), true);
             let made = at(&spill, &name, Folder)?;
-            let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
-            let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
+            let lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
+            lock.write_all_at(if gives_way { &GIVES_WAY } else { &STAYS }, 0)?;
+            let data = at(&made, "data", Opening::Private)?;
+            let plain = Arc::new(Plain(data.try_clone()?, false));
             lease.grow(CACHE)?;
             let state = Arc::new((Mutex::new(lease.peak_lease()), false.into(), <_>::default()));
-            let file = DataFile(plain, state, Arc::new(usage.into()));
+            let file = DataFile(plain, state, Arc::new(usage.into()), Arc::new(data));
             let opened = (|| -> Stored<_> {
                 let mut data = redb::Builder::new();
                 let data = data.set_cache_size(super::bytes_left_for_pages(CACHE));
@@ -211,18 +241,32 @@ impl Store {
                 folder,
                 gate,
                 view,
-                _lock,
+                lock,
                 _cache,
                 tables,
             })
         })();
         made.map_err(|e| failure::failed(view.folder(), operation, e))
     }
+
+    /// Whether it may go on: refused, and closed to writes, once a `PURGE` or a write short of
+    /// disk has ended it. The caller holds the readers gate.
+    fn valid(&self) -> Result<()> {
+        let mut mark = [0];
+        let read = |()| match self.lock.read_exact_at(&mut mark, 0) {
+            Ok(()) if mark == ENDED => Err(crate::types::Error::ReadEndedForWrite {
+                held: HeldByRead::TemporaryFiles,
+            }),
+            Ok(_) => Ok(()),
+            Err(e) => Err(failure::failed(self.view.folder(), "read", e)),
+        };
+        let whole = self.view.valid().and_then(read);
+        whole.inspect_err(|_| self.file.1.1.store(true, AtomicOrdering::Release))
+    }
 }
 
 impl SpillTable {
-    /// Puts `row` under `key`, `bytes` being what the statement counts for it. Refused, with
-    /// nothing put, for a key whose bytes do not find what SQL calls equal (see `mixes`).
+    /// Puts `row` under `key`, `bytes` being what the statement counts for it.
     pub(crate) fn put(&mut self, key: &[Value], row: &[Value], bytes: u64) -> Result<()> {
         self.batched(key, row, bytes)?;
         match self.batch.0.len() >= WRITE {
@@ -233,7 +277,6 @@ impl SpillTable {
 
     /// Adds `row` under `key` to the batch, as `put` does, writing nothing.
     fn batched(&mut self, key: &[Value], row: &[Value], bytes: u64) -> Result<()> {
-        self.note(key)?;
         // The batch is given 64 KiB once and grows only for a row larger than what is left.
         let (batch, width) = (&mut self.batch.0, row.len());
         let (at, cells) = (batch.len(), row.iter().map(value_len).sum::<usize>() + 8);
@@ -247,12 +290,8 @@ impl SpillTable {
         let mut sorting = self.lease.split(0);
         sorting.grow(scratch as u64)?;
         batch.extend([0; LENGTH_BYTES]);
-        let ordered = working(batch, key, &self.descending);
+        working(batch, key, &self.descending);
         drop(sorting);
-        if !ordered {
-            batch.truncate(at);
-            return Err(unordered());
-        }
         let start = at + LENGTH_BYTES;
         let len = batch_length(batch.len() - start);
         batch[at..start].copy_from_slice(&len);
@@ -300,32 +339,13 @@ impl SpillTable {
         new
     }
 
-    /// Whether a row is under `key`, its row not read, once the batch is written; refused for
-    /// a key as `put` refuses it.
+    /// Whether a row is under `key`, its row not read, once the batch is written.
     pub(crate) fn has<'v>(
         &self,
         key: impl IntoIterator<Item = &'v Value> + Clone,
         lease: &mut Lease,
     ) -> Result<bool> {
         self.found(key, lease, |rows, key, _| Ok(rows.get(key)?.is_some()))
-    }
-
-    /// Whether a value of `key` has a form other than the one its place has held: bytes of
-    /// one form find what SQL calls equal, and those of two forms may not.
-    fn mixes<'v>(&self, key: impl IntoIterator<Item = &'v Value>) -> bool {
-        let had = |at: usize| self.forms.get(at).copied().unwrap_or(0);
-        let two = |(at, value)| matches!((had(at), form(value)), (had, now) if had * now != 0 && had != now);
-        key.into_iter().enumerate().any(two)
-    }
-
-    /// Notes the forms of `key`'s values, refused with nothing noted when it mixes.
-    fn note(&mut self, key: &[Value]) -> Result<()> {
-        if self.mixes(key) {
-            return Err(unordered());
-        }
-        self.forms.resize(self.forms.len().max(key.len()), 0);
-        (key.iter().zip(&mut self.forms)).for_each(|(value, had)| *had = (*had).max(form(value)));
-        Ok(())
     }
 
     /// Writes under `key`, in one step, the row and bytes `change` answers when handed the row
@@ -336,7 +356,6 @@ impl SpillTable {
         lease: &mut Lease,
         change: impl FnOnce(Option<(Vec<Value>, u64)>, &mut Lease) -> Result<(Vec<Value>, u64)>,
     ) -> Result<()> {
-        self.note(key)?;
         let mut width = self.width;
         self.found(key, lease, |rows, key, lease| {
             let found = rows.get(key)?.map(|row| self.row(row.value(), lease));
@@ -365,19 +384,16 @@ impl SpillTable {
         let [form, scratch] = keys::working_len(key.clone());
         let mut keyed = lease.split(0);
         keyed.grow((form + scratch) as u64)?;
-        let key = self.key(key)?;
+        let key = self.key(key);
         keyed.shrink(scratch as u64);
         self.step(|rows| then(rows, &key, lease))
     }
 
-    /// `values` as a key is written, to be looked for, refused as `put` refuses it: a key of
-    /// another form, or one the bytes do not order, would pass over what SQL finds.
-    fn key<'v>(&self, values: impl IntoIterator<Item = &'v Value> + Clone) -> Result<Vec<u8>> {
+    /// `values` as a key is written, to be looked for.
+    fn key<'v>(&self, values: impl IntoIterator<Item = &'v Value>) -> Vec<u8> {
         let mut key = Vec::new();
-        match !self.mixes(values.clone()) && working(&mut key, values, &self.descending) {
-            true => Ok(key),
-            false => Err(unordered()),
-        }
+        working(&mut key, values, &self.descending);
+        key
     }
 
     /// A row as it was put and its bytes, charged to `lease`; refused as `StoreCorrupted` when
@@ -409,13 +425,8 @@ impl SpillTable {
         });
         let mut bounds = lease.split(0);
         bounds.grow(ends.iter().sum())?;
-        let written = |end: Bound<&[Value]>| match end {
-            Included(key) => self.key(key).map(Included),
-            Excluded(key) => self.key(key).map(Excluded),
-            Unbounded => Ok(Unbounded),
-        };
-        let (mut after, mut resume) = (written(from)?, lease.split(0));
-        let to = written(to)?;
+        let (mut after, mut resume) = (from.map(|key| self.key(key)), lease.split(0));
+        let to = to.map(|key| self.key(key));
         loop {
             let (mut read, mut size) = (lease.split(0), 0);
             let mut rows = self.step(|rows| {
@@ -452,10 +463,7 @@ impl SpillTable {
         let (store, table) = (&*self.store, TableDefinition::new(&self.table));
         let failed = |e: Failed| failure::failed(store.view.folder(), self.operation, e);
         let _gate = Locked::shared(&self.gate).map_err(|e| failed(e.into()))?;
-        if let Err(cut) = store.view.valid() {
-            store.file.1.1.store(true, AtomicOrdering::Release);
-            return Err(cut);
-        }
+        store.valid()?;
         let write = &store.store.as_ref().expect("open until dropped").0;
         (|| work(&mut write.open_table(table)?))().map_err(failed)
     }
@@ -477,11 +485,6 @@ pub(crate) fn form(value: &Value) -> u8 {
     }
 }
 
-/// The refusal of a key whose bytes do not find what SQL calls equal.
-fn unordered() -> crate::types::Error {
-    crate::types::Error::MixedKeyNotSupported
-}
-
 impl Drop for SpillTable {
     /// Removes the holder's table, its pages free for the statement's other tables; the last
     /// table goes with its store, which is removed whole.
@@ -498,7 +501,7 @@ impl Drop for SpillTable {
             return;
         };
         if let Ok(_gate) = Locked::shared(&self.gate)
-            && store.view.valid().is_ok()
+            && store.valid().is_ok()
         {
             let _ = write.delete_table(table);
         }
@@ -531,14 +534,17 @@ pub(super) enum Sweep<'a> {
     Dead(Option<&'a dyn StorageBackend>),
     /// Cuts to no bytes the `data` of those made at a commit older than this one.
     Before(u64),
+    /// Tells those that give way to a write that they are ended, and with `cuts` cuts their `data`
+    /// to no bytes. One that does not cut needs no gate.
+    Reads { cuts: bool },
     /// Changes nothing, and passes over one that goes while it looks.
     Measure,
 }
 
-/// Under the readers gate held alone, but to measure, does `how` to each folder in `spill/` named
-/// as a store is, and to no other; gives the bytes taken off to `usage`, if any. Answers the
-/// bytes of the folders left. With `usage` and no writer growing `data`, `used` is counted again
-/// from the files, so a growth a dead sort asked for and never made is let go too.
+/// Under the readers gate held alone, but to measure or to tell, does `how` to each folder in
+/// `spill/` named as a store is, and to no other; gives the bytes taken off to `usage`, if any.
+/// Answers the bytes of the folders left. With `usage` and no writer growing `data`, `used` is
+/// counted again from the files, so a growth a dead sort asked for and never made is let go too.
 pub(super) fn sweep(
     dir: &File,
     usage: Option<&SharedDiskUsage>,
@@ -556,7 +562,8 @@ pub(super) fn sweep(
         else {
             return Ok(());
         };
-        let mode = [Opening::Read, Opening::Write][usize::from(matches!(how, Sweep::Before(_)))];
+        let cuts = matches!(how, Sweep::Before(_) | Sweep::Reads { .. });
+        let mode = [Opening::Read, Opening::Write][usize::from(cuts)];
         let data = found(at(&made, "data", mode))?;
         let len = data
             .as_ref()
@@ -567,6 +574,17 @@ pub(super) fn sweep(
                 Some(data) => data.set_len(0).map(|()| true)?,
                 None => false,
             },
+            Sweep::Reads { cuts } => {
+                // `lock` says whose it is before there is a `data`.
+                let (lock, mut mark) = (found(at(&made, "lock", Opening::Write))?, STAYS);
+                match data.zip(lock) {
+                    Some((data, lock)) if lock.read_at(&mut mark, 0)? == 1 && mark != STAYS => {
+                        lock.write_all_at(&ENDED, 0)?;
+                        cuts && data.set_len(0).map(|()| true)?
+                    }
+                    _ => false,
+                }
+            }
             Sweep::Dead(_) => {
                 let lock = found(at(&made, "lock", Opening::Read))?;
                 match lock.as_ref().map(Locked::try_exclusive) {
