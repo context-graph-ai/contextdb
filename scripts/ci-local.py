@@ -4,54 +4,43 @@
     python3 scripts/ci-local.py [--workflow FILE] [--tree DIR] [--work DIR] [--tmp DIR] [--out DIR]
                                 [--boxes N] [--only REGEX] [--base SHA] [--path-prepend DIR ...]
 
-The job graph, matrices, `if:` conditions, `env:` blocks, outputs and `run:` steps are read from
-the workflow (.github/workflows/check.yml) at run time and executed the way a GitHub-hosted runner executes them for a
-pull_request event: jobs start when their `needs` finish, matrix legs run concurrently, step
-outputs, GITHUB_ENV and GITHUB_PATH flow between steps, `continue-on-error` and step outcomes behave
-as on GitHub. A workflow construct this script does not model (an unknown action, expression
-function or context) stops the run with exit 3 instead of silently running less than GitHub does.
+The jobs, matrices, `if:` conditions, `env:` blocks and `run:` steps are read from the workflow
+(.github/workflows/check.yml) at run time and executed the way a GitHub-hosted runner executes them
+for a pull_request event, so a push runs less than this does: the tests that need release mode run
+in the check of a pull request, and after a push in nightly-perf.yml. The base that costs are
+compared with is where this work left dev, main or v2, whichever is nearest, unless --base says it.
+A workflow construct this script does not model (an unknown action, expression function or context)
+stops the run with exit 3 instead of silently running less than GitHub does.
 
 Each job runs in its own box:
   * a fresh clone of the tree at HEAD (tracked uncommitted changes are applied on top), with the
     Cargo target inside it, as on a hosted runner (CARGO_TARGET_DIR is not set);
-  * test binaries compiled by a shared-build job name that job's checkout (CARGO_MANIFEST_DIR,
-    CARGO_TARGET_TMPDIR); on GitHub every job's checkout is at that same path. Here boxes cannot
-    share one path without root (a user namespace shows root-owned paths as uid 65534, which the
-    engine refuses), so a box that packed a shared build keeps its checkout until the run ends and
-    those paths keep resolving to the same sources. Residual difference: a shared-build test that
-    writes under CARGO_TARGET_TMPDIR writes into that one build checkout for every job using it;
   * every step is one transient `systemd-run --user` service on 4 whole CPUs of the set the
-    build-host admission chose, held by no other box step; a step waits until four are free
-    (--cpu-model cores; `quota` instead
-    spreads CPUQuota=400% over that set, which stalls bursts for most of each 100 ms period),
+    build-host admission chose, held by no other box step; a step waits until four are free,
     MemoryMax=16G, MemorySwapMax=0 and RuntimeMaxSec set to what is left of the job's
     timeout-minutes, so a step that would be OOM-killed or time out on GitHub is killed here
     (OOMPolicy=continue: the kernel kills the offending process and the step carries on, as on
     the hosted VM; the kill is reported as the job's cause);
-  * the disk budget is the free space a hosted runner reports after the workflow's cleanup step
-    (minus the toolchain and crate sources it then installs), enforced by measuring the box's
-    usage and killing the step at the limit (an exact quota would need root);
+  * the disk budget is the free space a hosted runner reports (minus the toolchain and crate
+    sources it then installs), enforced by measuring the box's usage and killing the step at the limit (an exact quota would need root);
   * RUNNER_TEMP and TMPDIR are on disk under --tmp, CI=true, RUNNER_OS=Linux and the GitHub
     variables are set, and the environment is otherwise clean.
 Boxes share one parent slice capped below the host's available memory. A step killed while that
 parent slice hit its own cap is reported INCONCLUSIVE, never as the job's verdict.
 
-Artifacts are kept by name under --work, so the shared-build jobs pack their target once and the
-test jobs restore it, as on GitHub. Hosted chores that need root (`sudo`, apt) are skipped and
-listed; the tools they install must already be on PATH, and so must each tool the tool-install
-action names (its version is not checked). The build cache action restores nothing
-here, so a job GitHub serves from a warm cache compiles cold here.
+Hosted chores that need root (`sudo`, apt) are skipped and listed; the tools they install must
+already be on PATH, and so must each tool the tool-install action names: one of another version is
+listed in not-run.tsv. Jobs for macOS and for Linux on ARM do not run here; the last line names them.
 
 When `build-any` is on PATH every box step is admitted through it (the shared build-host
 contract), and the box keeps the CPU set that admission chose.
 
 Output in --out: jobs.tsv (job, name, result, cause, minutes in the box, peak memory, peak disk),
-steps.tsv, logs/, not-run.tsv and result.txt. Exit status 0 when the final required job passed,
-1 when it did not (a workflow without a `required` job: when every job passed), 3 on workflow drift, 130 when stopped by SIGINT/SIGTERM (the report is still
-written; unfinished jobs are marked interrupted).
+steps.tsv, logs/, not-run.tsv and result.txt. Exit status 0 when every job passed, 1 when
+one did not, 3 on workflow drift, 130 when stopped by SIGINT/SIGTERM (the report is still written;
+unfinished jobs are marked interrupted).
 """
 import argparse
-import fnmatch
 import hashlib
 import json
 import math
@@ -71,21 +60,13 @@ import yaml
 BOX_CPUS = 4
 # Free memory the shared parent slice must have before another box step starts.
 STEP_HEADROOM = 8 * 1024 ** 3
-BOX_CPU_QUOTA = '400%'
 BOX_MEMORY = 16 * 1024 ** 3
-# Free bytes the workflow's cleanup step reported on hosted ubuntu-latest runners (November 2026,
-# cleanup skipped because at least NORMAL_CLEANUP_MIN_FREE_BYTES were free).
-HOSTED_FREE_AFTER_CLEANUP = 92_027_510_784
+# Free bytes on hosted ubuntu-latest runners (November 2026).
+HOSTED_FREE = 92_027_510_784
 DISK_POLL_SECONDS = 20
 SLICE = 'cilocal.slice'
-KNOWN_ACTIONS = ('actions/checkout', 'actions-rust-lang/setup-rust-toolchain', 'Swatinem/rust-cache',
-                 'actions/upload-artifact', 'actions/download-artifact', 'taiki-e/install-action')
 # Hosted-runner chores that need root; the tools they install must already be present here.
 ROOT_CHORE = re.compile(r'\bsudo\b|\bapt-get\b')
-# Commands that never compile; every other step is admitted through the build-host wrapper.
-NO_COMPILE = re.compile(r'^\s*(python3 (-B )?scripts/ci-(inventory|impact|required|integration\.py (plan|normal-required))'
-                        r'|bash scripts/ci-(free-disk|shared-build|cache-post-cleanup)\.sh|cat > )', re.M)
-
 
 class Drift(Exception):
     """A workflow construct this script does not model."""
@@ -247,25 +228,6 @@ class Expr:
             return status.get('success', True)
         if n == 'failure':
             return status.get('failure', False)
-        if n == 'contains':
-            if isinstance(a[0], list):
-                return any(loose_eq(x, a[1]) for x in a[0])
-            return to_str(a[1]).lower() in to_str(a[0]).lower()
-        if n == 'startswith':
-            return to_str(a[0]).lower().startswith(to_str(a[1]).lower())
-        if n == 'endswith':
-            return to_str(a[0]).lower().endswith(to_str(a[1]).lower())
-        if n == 'tojson':
-            return json.dumps(a[0], indent=2)
-        if n == 'fromjson':
-            return json.loads(a[0]) if isinstance(a[0], str) else a[0]
-        if n == 'format':
-            out = to_str(a[0])
-            for k, v in enumerate(a[1:]):
-                out = out.replace('{%d}' % k, to_str(v))
-            return out
-        if n == 'hashfiles':
-            return hash_files(self.ctx['_workspace'], [to_str(x) for x in a])
         raise Drift(f'unsupported expression function {name}() in {self.text!r}')
 
     def lookup(self, dotted):
@@ -314,16 +276,6 @@ def condition(value, ctx):
     return truthy(Expr(expr, ctx).parse())
 
 
-def hash_files(root, patterns):
-    files = sorted({p for pat in patterns for p in Path(root).glob(pat) if p.is_file()})
-    if not files:
-        return ''
-    outer = hashlib.sha256()
-    for f in files:
-        outer.update(hashlib.sha256(f.read_bytes()).digest())
-    return outer.hexdigest()
-
-
 def parse_kv(text):
     out, lines, i = {}, text.split('\n'), 0
     while i < len(lines):
@@ -341,13 +293,6 @@ def parse_kv(text):
             out[k] = v
         i += 1
     return out
-
-
-def link_or_copy(src, dst):
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
 
 
 def du_bytes(*paths):
@@ -403,7 +348,7 @@ class Box:
         self.env, self.path, self.steps = {}, [], {}
         self.failed = self.cancelled = False
         self.cause, self.used, self.peak_mem, self.peak_disk, self.base_disk = '', 0.0, 0, 0, 0
-        self.unit, self.disk_killed, self.inconclusive, self.keep = None, False, False, False
+        self.unit, self.disk_killed, self.inconclusive = None, False, False
         self.done = threading.Event()
         self.ctx = run.context(self)
         self.name = self.display_name()
@@ -472,8 +417,6 @@ class Box:
     # -- actions
     def action(self, step, name):
         uses = step['uses']
-        if not uses.startswith(KNOWN_ACTIONS):
-            raise Drift(f'unsupported action {uses!r} in {self.jobid}')
         w = {k: interp(v, self.ctx) for k, v in (step.get('with') or {}).items()}
         action = uses.split('@')[0]
         if action == 'actions/checkout':
@@ -485,29 +428,18 @@ class Box:
             self.used += time.time() - t0
             self.base_disk = du_bytes(self.root, self.tmp)
             return ok
-        if action == 'actions-rust-lang/setup-rust-toolchain':
-            self.env.update(CARGO_INCREMENTAL='0', RUST_BACKTRACE='short', CARGO_TERM_COLOR='always',
-                            RUSTFLAGS=to_str(w['rustflags']) if 'rustflags' in w else '-D warnings')
-            target = to_str(w.get('target') or '')
-            if target:
-                have = subprocess.run(['rustup', 'target', 'list', '--installed'], cwd=self.ws,
-                                      capture_output=True, text=True).stdout.split()
-                if target not in have:
-                    self.run.note(self, name, f'Rust target {target} is not installed (rustup target add {target})')
-                    return False
-            return True
-        if action == 'Swatinem/rust-cache':
-            self.run.not_run(self, step, 'build cache: nothing is restored here (a warm hosted cache is not reproduced)', name)
-            return True
-        if action == 'actions/upload-artifact':
-            return self.run.upload(self, to_str(w.get('name')), to_str(w.get('path')),
-                                   to_str(w.get('if-no-files-found') or 'warn'), name)
-        if action == 'actions/download-artifact':
-            return self.run.download(self, to_str(w.get('name') or ''), to_str(w.get('pattern') or ''),
-                                     to_str(w.get('path') or '.'), name)
         if action == 'taiki-e/install-action':
             path = self.run.base_env(self)['PATH']
-            missing = [t for t in re.split(r'[,\s]+', to_str(w.get('tool'))) if t and not shutil.which(t.split('@')[0], path=path)]
+            missing = []
+            for tool in re.findall(r'[^,\s]+', to_str(w.get('tool'))):
+                program, _, version = tool.partition('@')
+                if not shutil.which(program, path=path):
+                    missing.append(tool)
+                    continue
+                asked = [program, program.removeprefix('cargo-'), '--version'] if program.startswith('cargo-') else [program, '--version']
+                here = subprocess.run(asked, capture_output=True, text=True, env=dict(os.environ, PATH=path)).stdout
+                if version not in here.split():
+                    self.run.note(self, name, f'the workflow uses {tool}, here is {here.splitlines()[:1]}')
             self.run.note(self, name, f'tools missing from PATH: {missing}' if missing else 'tools taken from PATH')
             return not missing
         raise Drift(f'unsupported action {uses!r}')
@@ -541,11 +473,10 @@ class Box:
             return False
         unit = f'cilocal-{r.run_id}-{seq:04d}.service'
         argv = [sys.executable, str(Path(__file__).resolve()), '_box', '--unit', unit, '--runtime', str(remaining),
-                '--cwd', str(cwd), '--cpu-model', r.a.cpu_model, '--cpu-pool', str(r.work / 'cpu-pool.json'),
+                '--cwd', str(cwd), '--cpu-pool', str(r.work / 'cpu-pool.json'),
                 '--env-file', str(files['env']), '--stamp', str(files['start']), '--stop-file', str(r.stop_file),
                 str(files['sh'])]
-        compile_step = not NO_COMPILE.search(run)
-        if compile_step and r.launcher:
+        if r.launcher:
             argv = [r.launcher] + argv
         r.wait_for_step_headroom(self, unit)   # admission, not box time: the box clock starts with the step
         oom_before = r.slice_oom()
@@ -607,7 +538,9 @@ class LocalRun:
         self.work = Path(a.work).resolve() / self.run_id
         self.tmp = Path(a.tmp).resolve() / self.run_id
         self.out = Path(a.out).resolve() if a.out else self.work / 'report'
-        self.base = a.base or self.git('merge-base', 'HEAD', 'origin/dev') or self.git('rev-parse', 'HEAD^')
+        self.base = self.git('rev-parse', '--verify', f'{a.base}^{{commit}}') if a.base else self.nearest_base()
+        if not self.base:
+            raise SystemExit(f'there is no commit {a.base or "to compare with"} here')
         self.launcher = shutil.which(a.launcher) if a.launcher else None
         self.only = re.compile(a.only) if a.only else None
         self.lock = threading.Lock()
@@ -619,13 +552,18 @@ class LocalRun:
         self.interrupted = False
         self.stop_file = self.work / 'STOP'
         self.t0 = time.time()
-        self.artifacts = self.work / 'artifacts'
         self.doc = yaml.safe_load((self.tree / a.workflow).read_text())
         self.default_shell = ((self.doc.get('defaults') or {}).get('run') or {}).get('shell', 'bash')
 
     def git(self, *args, cwd=None):
         r = subprocess.run(['git', *args], cwd=cwd or self.tree, capture_output=True, text=True)
         return r.stdout.strip() if r.returncode == 0 else ''
+
+    def nearest_base(self):
+        """Where this work left dev, main or v2, whichever is nearest; without work of its own, the commit before."""
+        left = {self.git('merge-base', 'HEAD', f'origin/{branch}') for branch in ('dev', 'main', 'v2')} - {''}
+        nearest = min(left, key=lambda base: int(self.git('rev-list', '--count', f'{base}..HEAD')), default=self.sha)
+        return self.git('rev-parse', 'HEAD^') if nearest == self.sha else nearest
 
     def say(self, msg):
         with self.lock:
@@ -670,11 +608,11 @@ class LocalRun:
                    GITHUB_JOB=box.jobid, GITHUB_BASE_REF='dev', GITHUB_HEAD_REF='local', RUNNER_OS='Linux',
                    RUNNER_ARCH='X64', RUNNER_ENVIRONMENT='self-hosted', RUNNER_TEMP=str(box.runner_temp),
                    TMPDIR=str(box.tmp / 'tmp'))
-        if self.a.base and self.git('rev-parse', f'{self.a.base}^{{commit}}') == self.sha:
+        if self.base == self.sha:
             env['COMPARE_WITH_ITSELF'] = '1'
         return env
 
-    # -- checkout and artifacts
+    # -- checkout
     def checkout(self, box):
         box.root.mkdir(parents=True, exist_ok=True)
         for d in (box.runner_temp, box.tmp / 'tmp'):
@@ -693,37 +631,6 @@ class LocalRun:
                 if subprocess.run(['git', '-C', str(box.ws), 'apply', '--whitespace=nowarn'], input=diff,
                                   stdout=lf, stderr=subprocess.STDOUT).returncode:
                     return False
-        return True
-
-    def upload(self, box, name, path, if_missing, step_name):
-        src = Path(path) if Path(path).is_absolute() else box.ws / path
-        dst = self.artifacts / name
-        if not src.exists() or (src.is_dir() and not any(src.iterdir())):
-            self.note(box, step_name, f'artifact {name}: nothing at {src}')
-            return if_missing != 'error'
-        with self.lock:
-            if dst.exists():
-                shutil.rmtree(dst)
-            dst.mkdir(parents=True)
-        if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=link_or_copy)
-        else:
-            link_or_copy(src, dst / src.name)
-            box.keep = True   # a packed build: its compiled paths name this checkout
-        self.note(box, step_name, f'artifact {name} <- {src}')
-        return True
-
-    def download(self, box, name, pattern, path, step_name):
-        dest = Path(path) if Path(path).is_absolute() else box.ws / path
-        names = [name] if name else sorted(p.name for p in self.artifacts.glob('*') if fnmatch.fnmatch(p.name, pattern or '*'))
-        if name and not (self.artifacts / name).is_dir():
-            self.note(box, step_name, f'artifact {name} not found')
-            return False
-        for nm in names:
-            target = dest if name else dest / nm
-            target.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(self.artifacts / nm, target, dirs_exist_ok=True, copy_function=link_or_copy)
-        self.note(box, step_name, f'artifacts {names} -> {dest}')
         return True
 
     # -- records
@@ -798,8 +705,8 @@ class LocalRun:
         dirs = [d for n, v in pkgs for d in registry.glob(f'src/*/{n}-{v}')]
         dirs += [d for n, v in pkgs for d in registry.glob(f'cache/*/{n}-{v}.crate')]
         crates = du_bytes(*dirs) if dirs else 0
-        return HOSTED_FREE_AFTER_CLEANUP - toolchain - crates, (
-            f'{HOSTED_FREE_AFTER_CLEANUP} hosted free after cleanup - {toolchain} toolchain - {crates} crate sources')
+        return HOSTED_FREE - toolchain - crates, (
+            f'{HOSTED_FREE} hosted free - {toolchain} toolchain - {crates} crate sources')
 
     def watch_disk(self, stop):
         while not stop.wait(DISK_POLL_SECONDS):
@@ -898,7 +805,7 @@ class LocalRun:
         self.needs[jobid] = {'result': result, 'outputs': outs}
 
     def run(self):
-        for d in (self.out / 'logs', self.out / 'scripts', self.artifacts, self.tmp):
+        for d in (self.out / 'logs', self.out / 'scripts', self.tmp):
             d.mkdir(parents=True, exist_ok=True)
         self.cpu_shim = build_cpu_shim(Path(self.a.work).resolve() / 'cpu-shim')
         probe = subprocess.run([sys.executable, '-c', 'import os; print(os.cpu_count())'], capture_output=True, text=True,
@@ -914,7 +821,7 @@ class LocalRun:
         self.slice_cap = cap
         subprocess.run(['systemctl', '--user', 'set-property', '--runtime', SLICE, f'MemoryMax={cap}', 'MemorySwapMax=0'], check=True)
         meta = dict(tree=str(self.tree), sha=self.sha, base=self.base, run_id=self.run_id, work=str(self.work),
-                    tmp=str(self.tmp), boxes=self.a.boxes, box=dict(cpu=BOX_CPU_QUOTA, memory=BOX_MEMORY, swap=0),
+                    tmp=str(self.tmp), boxes=self.a.boxes, box=dict(cpus=BOX_CPUS, memory=BOX_MEMORY, swap=0),
                     disk_budget=self.budget, disk_budget_basis=budget_why, parent_slice_memory=cap,
                     launcher=self.launcher, only=self.a.only, started=time.strftime('%FT%T%z'))
         (self.out / 'meta.json').write_text(json.dumps(meta, indent=1))
@@ -971,12 +878,6 @@ class LocalRun:
                 time.sleep(1)
         pool.shutdown(wait=True)
         stop.set()
-        if not self.a.keep_boxes:
-            for boxes in self.boxes.values():
-                for b in boxes:
-                    if b.keep:
-                        for d in (b.root, b.tmp):
-                            shutil.rmtree(d, ignore_errors=True)
         return self.report(time.time() - t0)
 
     def start(self, box):
@@ -984,7 +885,7 @@ class LocalRun:
         self.say(f'[box ] {box.name}')
         box.execute()
         box.peak_disk = max(box.peak_disk, du_bytes(box.root, box.tmp) - box.base_disk)
-        if not self.a.keep_boxes and not box.keep:   # a hosted runner is discarded after its job; so is the box
+        if not self.a.keep_boxes:   # a hosted runner is discarded after its job; so is the box
             for d in (box.root, box.tmp):
                 shutil.rmtree(d, ignore_errors=True)
         self.say(f'[job ] {box.name}: {box.status()} {box.used / 60:.1f} min' + (f' ({box.cause})' if box.cause else ''))
@@ -1024,11 +925,11 @@ class LocalRun:
             line = f'DRIFT {self.drift}'
             code = 3
         else:
-            final = (self.needs['required']['result'] if 'required' in self.doc['jobs'] else
-                     'success' if all(n['result'] in ('success', 'skipped') for n in self.needs.values()) else 'failure')
             failed = sorted(r[1] for r in rows if r[2] != 'success')
-            line = f'{"PASS" if final == "success" else "FAIL"} required={final} jobs={len(rows)} not-success={len(failed)}'
-            code = 0 if final == 'success' else 1
+            line = f'FAIL {", ".join(failed)}' if failed else f'PASS jobs={len(rows)}'
+            other = [name for name, step, _ in self.not_run_rows if step == '(job)']
+            line += f'; not run here: {", ".join(other)}' if other else ''
+            code = 1 if failed else 0
         (self.out / 'result.txt').write_text(line + f'\nwall {total / 60:.1f} min\n')
         self.say(line)
         self.say(f'wall {total / 60:.1f} min; report {self.out}')
@@ -1119,29 +1020,24 @@ def build_cpu_shim(where):
 def box_main(argv):
     """Inside the admission wrapper: start one step as a capped transient service and wait for it."""
     p = argparse.ArgumentParser(prog='ci-local.py _box')
-    for flag in ('--unit', '--runtime', '--cwd', '--cpu-model',
+    for flag in ('--unit', '--runtime', '--cwd',
                  '--cpu-pool', '--env-file', '--stamp', '--stop-file'):
         p.add_argument(flag, required=True)
     p.add_argument('script')
     a = p.parse_args(argv)
     offered = sorted(os.sched_getaffinity(0))
-    if a.cpu_model == 'cores':   # four whole CPUs, never throttled, as on a 4-vCPU VM
-        cpus = take_cores(a.cpu_pool, a.unit, offered, BOX_CPUS)
-        cpu_props = ['-p', f'AllowedCPUs={",".join(map(str, cpus))}']
-    else:                        # four CPUs' worth of time spread over the admitted set
-        cpu_props = ['-p', f'CPUQuota={BOX_CPU_QUOTA}', '-p', f'AllowedCPUs={",".join(map(str, offered))}']
+    cpus = take_cores(a.cpu_pool, a.unit, offered, BOX_CPUS)   # four whole CPUs, never throttled, as on a 4-vCPU VM
     inner = ('while IFS= read -r -d "" kv; do export "$kv"; done < "$1"; date +%s.%N > "$2"; '
              'exec bash --noprofile --norc -eo pipefail "$3"')
     cmd = ['systemd-run', '--user', '--wait', '--collect', '--pipe', f'--unit={a.unit}', f'--slice={SLICE}',
-           f'--working-directory={a.cwd}', *cpu_props, '-p', f'MemoryMax={BOX_MEMORY}',
+           f'--working-directory={a.cwd}', '-p', f'AllowedCPUs={",".join(map(str, cpus))}', '-p', f'MemoryMax={BOX_MEMORY}',
            '-p', 'MemorySwapMax=0', '-p', 'OOMPolicy=continue', '-p', f'RuntimeMaxSec={a.runtime}', '-p', 'TimeoutStopSec=5',
            '--',
            'env', '-i', 'bash', '--noprofile', '--norc', '-c', inner, 'box', a.env_file, a.stamp, a.script]
     try:
         rc = 130 if Path(a.stop_file).exists() else subprocess.run(cmd).returncode
     finally:
-        if a.cpu_model == 'cores':
-            release_cores(a.cpu_pool, a.unit)
+        release_cores(a.cpu_pool, a.unit)
     sys.exit(rc)
 
 
@@ -1153,18 +1049,16 @@ def main():
     p.add_argument('--workflow', default='.github/workflows/check.yml', help='workflow file, relative to the tree')
     p.add_argument('--tree', default=str(here), help='checkout to run (default: this repository)')
     p.add_argument('--work', default=os.environ.get('CI_LOCAL_WORK', str(here / 'target/ci-local/work')),
-                   help='per-run box checkouts, targets and artifacts')
+                   help='per-run box checkouts and targets')
     p.add_argument('--tmp', default=os.environ.get('CI_LOCAL_TMP', str(here / 'target/ci-local/tmp')),
                    help='per-box RUNNER_TEMP and TMPDIR')
     p.add_argument('--out', help='report directory (default: <work>/<run>/report)')
     p.add_argument('--boxes', type=int, help='job boxes running at once (default: what available memory holds, at most 8)')
     p.add_argument('--only', help='run only job instances whose name or job id matches this regex')
-    p.add_argument('--base', help='pull-request base commit (default: merge-base with origin/dev); HEAD compares the commit with itself')
+    p.add_argument('--base', help='pull-request base commit (default: where HEAD left dev, main or v2, whichever is nearest); HEAD compares the commit with itself')
     p.add_argument('--disk-budget', type=int, help='bytes a box may add after checkout (default: hosted figure)')
     p.add_argument('--host-memory', type=int, help='memory cap of the parent slice of all boxes, bytes')
     p.add_argument('--launcher', default='build-any', help='admission wrapper for compiling steps, if on PATH')
-    p.add_argument('--cpu-model', choices=['cores', 'quota'], default='cores',
-                   help='cores: 4 whole CPUs per box step (default, like a 4-vCPU VM); quota: CPUQuota=400%% over the admitted CPUs')
     p.add_argument('--keep-boxes', action='store_true', help='keep each box checkout and temp dir after its job')
     p.add_argument('--path-prepend', action='append', default=[], help='directory put first on PATH in every box')
     a = p.parse_args()
