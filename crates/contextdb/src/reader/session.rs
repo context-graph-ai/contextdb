@@ -40,11 +40,7 @@ pub(super) fn check_purge_finished(store: &ReadStore, view: &View) -> Result<()>
     if !store.past(view)? {
         return Ok(());
     }
-    let newest = store.view()?;
-    if newest.commit() > view.commit() && newest.purge_unfinished()? {
-        return Err(Error::AuthoritativeErasure);
-    }
-    Ok(())
+    view.check_purge_finished(&store.view()?)
 }
 
 /// Options for a file reader. Start from the default and assign the fields to change.

@@ -35,12 +35,14 @@ pub(crate) fn export(
     let quota = quota.for_statement();
     let mut started_over = 0;
     loop {
-        let view = newest()?;
         let copied = (|| {
+            let view = newest()?;
             let catalog = crate::schema::Catalog::load(&view, &quota)?;
             super::verify(&view, &catalog, &quota)?;
             let id = id.map_or_else(|| view.store_id(), Ok)?;
-            crate::store::Store::copy_view(&view, dest, &quota, id)
+            let (records, bytes) =
+                crate::store::Store::copy_view(&view, dest, &quota, id, &newest)?;
+            Ok((view.commit(), records, bytes))
         })();
         match copied {
             Err(Error::AuthoritativeErasure)
@@ -58,8 +60,8 @@ pub(crate) fn export(
                 }
             }
             copied => {
-                return copied.map(|(records, bytes_written)| ExportReport {
-                    snapshot_tx: view.commit(),
+                return copied.map(|(snapshot_tx, records, bytes_written)| ExportReport {
+                    snapshot_tx,
                     records,
                     bytes_written,
                     started_over,

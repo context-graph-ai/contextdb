@@ -335,12 +335,14 @@ impl Store {
     /// Copies records through bounded commits into a folder of its own beside `dest`, closes
     /// it, and moves it to `dest` in one step that refuses a `dest` made meanwhile. Only that step
     /// holds a `PURGE` back: a view that one cut off before it is refused, so no copy of erased
-    /// rows appears after the `PURGE` has returned. A failure leaves nothing behind.
+    /// rows appears after the `PURGE` has returned. So is one that a later `PURGE` in the `newest`
+    /// moment had no time to cut off before its writer died. A failure leaves nothing behind.
     pub(crate) fn copy_view(
         view: &View,
         dest: &Path,
         quota: &Quota,
         id: StoreId,
+        newest: &dyn Fn() -> Result<View>,
     ) -> Result<(u64, u64)> {
         let failed = |e| failure::failed(dest, "export", e);
         let temp = Export::beside(dest).map_err(failed)?;
@@ -351,7 +353,10 @@ impl Store {
         store.put_disk_limit_in_force(crate::settings::disk_ceiling(limit));
         let readers = system::open_in(&view.tables.dir, "readers".as_ref(), Opening::Folder, true);
         let gate = readers.and_then(Locked::shared).map_err(failed)?;
-        let published = view.valid().and_then(|()| store.publish(temp, dest));
+        let whole = newest().and_then(|newest| view.check_purge_finished(&newest));
+        let published = whole
+            .and_then(|()| view.valid())
+            .and_then(|()| store.publish(temp, dest));
         gate.release().map_err(failed)?;
         published.map(|bytes| (records, bytes))
     }
