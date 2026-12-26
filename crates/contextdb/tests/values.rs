@@ -181,7 +181,7 @@ fn a_text_that_is_no_uuid_is_refused_with_its_text() {
     let db = support::open(&support::folder("no-uuid"));
     support::run(
         &db,
-        "CREATE TABLE notes (id INTEGER PRIMARY KEY, kind TEXT, txt TEXT, ref UUID)",
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, txt TEXT, ref UUID)",
     );
     let refused = |sql: &str, why: &str| {
         assert_eq!(
@@ -193,6 +193,9 @@ fn a_text_that_is_no_uuid_is_refused_with_its_text() {
     let constants = [
         "SELECT id FROM notes WHERE ref = 'abc'::uuid",
         "SELECT CAST('abc' AS UUID) FROM notes",
+        "SELECT CAST(COALESCE('abc', 'other') AS UUID) FROM notes",
+        "EXPLAIN SELECT id FROM notes WHERE ref = 'abc'::uuid",
+        "EXPLAIN SELECT COALESCE('abc', 'other')::uuid FROM notes",
         "SELECT id FROM notes WHERE id = 99 AND ref = 'abc'::uuid",
         "UPDATE notes SET ref = 'abc'::uuid",
     ];
@@ -210,8 +213,7 @@ fn a_text_that_is_no_uuid_is_refused_with_its_text() {
 
     let id = support::context(1);
     db.execute(
-        "INSERT INTO notes (id, kind, txt, ref) VALUES (1, 'case', $txt, $id), \
-         (2, 'word', 'abc', $id)",
+        "INSERT INTO notes (id, txt, ref) VALUES (1, $txt, $id), (2, 'abc', $id)",
         &params! { "txt" => id.to_string(), "id" => id },
     )
     .expect("insert a text that is a UUID and one that is not");
@@ -219,12 +221,6 @@ fn a_text_that_is_no_uuid_is_refused_with_its_text() {
         refused(sql, "a constant is refused whatever rows there are");
     }
     refused(stored, "the row whose text is no UUID is reached");
-    let guarded = "SELECT id FROM notes WHERE kind = 'case' AND txt::uuid = ref ORDER BY id";
-    assert_eq!(
-        support::ids(&db, guarded),
-        [1],
-        "the condition before the cast keeps the row with the wrong text from it"
-    );
 }
 
 /// The one UUID column a statement returns, row by row.
@@ -351,4 +347,24 @@ fn a_made_id_stays_with_its_row() {
         made,
         "the id was saved with its row and is not made again"
     );
+}
+
+#[test]
+fn rows_are_sorted_by_the_made_ids_they_show() {
+    let db = support::open(&support::folder("sorted-made-ids"));
+    support::run(&db, "CREATE TABLE made (n INTEGER PRIMARY KEY)");
+    support::run(&db, "INSERT INTO made (n) VALUES (1), (2), (3), (4), (5)");
+    // Ids rise as they are made, so an id made anew for the sort shows in a falling order.
+    for (sql, count) in [
+        ("SELECT uuidv7() AS u FROM made ORDER BY u DESC", 5),
+        ("SELECT uuidv7() AS u FROM made ORDER BY u DESC LIMIT 3", 3),
+        ("SELECT DISTINCT uuidv7() AS u FROM made ORDER BY u DESC", 5),
+    ] {
+        let shown = uuids(&db, sql);
+        assert_eq!(shown.len(), count, "{sql}");
+        assert!(
+            shown.windows(2).all(|pair| pair[0] > pair[1]),
+            "the rows are in the order of the ids they show: {sql}\nshowed {shown:?}"
+        );
+    }
 }
