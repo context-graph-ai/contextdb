@@ -99,7 +99,7 @@ fn writing_slices_preserves_staged_events_and_their_charges_until_commit() {
         } else {
             assert!(matches!(
                 result,
-                Err(Failed::Quota(Error::MemoryLimitExceeded { requested_bytes, .. }))
+                Err(Failed::Engine(Error::MemoryLimitExceeded { requested_bytes, .. }))
                     if requested_bytes > 1600
             ));
         }
