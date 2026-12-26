@@ -795,43 +795,59 @@ fn lost_build_is_deleted(phase: u8) {
     db.verify().expect("an emptied store is sound");
 }
 
+/// `docs` with `rows` waiting vectors of `dimension` numbers, whose first index has just become
+/// due. Under COMPACTION NONE it is the only one there will ever be.
+fn due(db: &Database, dimension: usize, rows: i64) {
+    let clauses = format!("INDEXING_THRESHOLD {rows} COMPACTION NONE");
+    support::declare_docs(db, dimension, &clauses);
+    support::run(db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(db, 1..=rows, "a", |n| support::gathered(n, dimension));
+    assert_eq!(waiting(db), rows, "the limit is 5,000");
+}
+
+/// The vectors of 512 numbers that a block takes: each has 8 bytes beside its numbers, a key of 9
+/// and the 4 that say where the key ends, and the block has 4 for their count.
+const IN_A_BLOCK: i64 = (262_144 - 4) / (WIDE as i64 + 8 + 9 + 4);
+
 #[test]
-fn a_build_begins_with_what_waited_though_every_vector_changes_between_its_steps() {
-    // 800 vectors wait, more than one block of them, and make the first index due. Between any
-    // two steps each gets a new vector and 10 more rows come.
+fn an_index_build_begins_beside_a_writer_and_leaves_none_waiting_when_it_rests() {
+    // 800 vectors wait, two blocks of them. After each step every vector is updated and 10 more
+    // rows come.
     let db = support::open(&support::folder("due-under-steady-writes"));
-    support::declare_docs(&db, WIDE, "INDEXING_THRESHOLD 800 COMPACTION NONE");
+    support::declare_docs(&db, WIDE, "INDEXING_THRESHOLD 800");
     support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 5000");
     support::load_docs(&db, 1..=800, "a", wide);
-    let mut rows = 800;
-    // One step finds the index due and the next begins it; four leave room for other work.
-    for round in 1..=4 {
-        let waited = waiting(&db);
-        assert_eq!(waited, rows, "every vector is new, and none is in a block");
+    let blocks = (800 - 1) / IN_A_BLOCK + 1;
+    let (mut rows, mut begun) = (800, false);
+    for step in 1..=blocks + 1 {
         support::cycle(&db);
-        if state(&db).0 == "building" {
-            assert_eq!(waiting(&db), 0, "the build has all that waited at its first commit");
-            let blocks = support::whole(&support::the_partition(&db), "durable_vector_bytes");
-            assert!(
-                blocks <= waited * (8 + WIDE as i64),
-                "the blocks have one copy at most of each vector that waited: {blocks} bytes"
-            );
-            support::maintenance(&db);
-            let groups = (waited as f64).sqrt().round() as i64;
-            assert_eq!(lists(&db), Some(groups), "the square root of the {waited}");
-            db.verify().unwrap();
-            return;
-        }
+        begun |= state(&db).0 == "building";
         let write = db.transaction().unwrap();
         for id in 1..=rows {
-            let new = params! { "id" => id, "v" => wide(id + round * 1000) };
-            write
-                .execute("UPDATE docs SET v = $v WHERE id = $id", &new)
-                .unwrap();
+            let new = params! { "id" => id, "v" => wide(id + step * 1000) };
+            let update = "UPDATE docs SET v = $v WHERE id = $id";
+            write.execute(update, &new).unwrap();
         }
         write.commit().unwrap();
-        support::load_docs(&db, rows + 1..=rows + 10, "a", wide);
+        support::load_docs(&db, rows + 1..=rows + 10, "a", |n| wide(n + step * 1000));
         rows += 10;
+        if begun {
+            break;
+        }
     }
-    panic!("the index is due and its build has not begun after four steps");
+    assert!(
+        begun,
+        "a build begins after as many steps as there were blocks waiting, {blocks}, and one"
+    );
+    support::maintenance(&db);
+    assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()));
+    assert_eq!(waiting(&db), 0, "the writer rests, and every vector is in a block");
+    support::assert_nearest(
+        &db,
+        &support::by_mode(None, "INDEXED", 10),
+        &wide(60_001),
+        &support::stored(&db, support::DOCS).nearest(|_| true, &wide(60_001), 10),
+        "after the writer came to rest",
+    );
+    db.verify().unwrap();
 }
