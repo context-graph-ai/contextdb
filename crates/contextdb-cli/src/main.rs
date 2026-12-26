@@ -306,7 +306,7 @@ fn run(
         for file in definitions {
             options.definition(&file.name, &file.text);
         }
-        let db = open(path, options, true, output)?;
+        let db = open_for_writing(path, options, true, output)?;
         if args.disk_limit.is_some() {
             output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
         }
@@ -349,7 +349,7 @@ fn run(
 /// Opens for writing without the store's code, which the program owns: its schedules wait, and
 /// a write to a table with a trigger is refused. It waits for the program that writes the store,
 /// and with `for_readers` also for the programs that read it, which else refuse it at once.
-fn open(
+fn open_for_writing(
     path: &Path,
     mut options: DatabaseOpenOptions,
     for_readers: bool,

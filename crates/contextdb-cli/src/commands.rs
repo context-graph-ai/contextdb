@@ -117,7 +117,7 @@ pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refus
             } else {
                 Create::Never
             };
-            let db = open(store, options, false, output)?;
+            let db = open_for_writing(store, options, false, output)?;
             let answer = if let Command::Purge { table, .. } = command {
                 let table = typed_table(table, &db.table_names()?)?;
                 output
