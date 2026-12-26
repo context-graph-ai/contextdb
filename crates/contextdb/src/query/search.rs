@@ -263,8 +263,7 @@ impl Source for Search<'_> {
                 } else {
                     u64::MAX
                 });
-                let (read, limit, doubled) =
-                    (Cell::new(0_u64), Cell::new(u64::MAX), Cell::new(false));
+                let (read, doubled) = (Cell::new(0_u64), Cell::new(false));
                 let mut distance_of = |key: &Key| -> Result<Option<f64>> {
                     read.set(read.get() + 1);
                     if read.get() == next.get() {
@@ -278,7 +277,6 @@ impl Source for Search<'_> {
                         }
                         if reached <= next.get() {
                             doubled.set(true);
-                            limit.set(evaluations.get());
                             return Ok(None);
                         }
                         next.set(next.get().saturating_mul(2));
@@ -297,7 +295,7 @@ impl Source for Search<'_> {
                     &mut searching,
                     &planned,
                     &mut distance_of,
-                    (&limit, evaluations),
+                    &doubled,
                 );
                 if !matches!(found, Err(Error::StoreCorrupted { .. }))
                     || nearest.mode != VectorSearchMode::Auto

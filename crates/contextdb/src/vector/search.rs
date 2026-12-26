@@ -279,14 +279,14 @@ impl Wide {
         places: Range<Place>,
         (base, width): (f32, u8),
         each: &mut dyn FnMut(Place, f32, f32) -> Result<()>,
-        work: Option<&Work<'_>>,
+        stop: Option<&Cell<bool>>,
     ) -> Result<()> {
         if places.start >= places.end {
             return Ok(());
         }
         let each = &mut |block, record: &Codes<'_>, count| {
             let slots = part(&places, block, count);
-            if work.is_some_and(|work| !work.fits(slots.len() as u64)) {
+            if stop.is_some_and(Cell::get) {
                 return Ok(false);
             }
             asked.count.map(|c| c(slots.len() as u64)).transpose()?;
@@ -519,7 +519,8 @@ const HELD: usize = 1_024;
 /// the last group. Blocks and binary codes are read in place from the page cache; everything
 /// that grows is taken from `lease` first. When the answer is returned, `lease`
 /// holds 32 bytes and the key's for each of its rows and nothing else of the search but what
-/// [`plan`] took. `targets` are what [`plan`] gave for `nearest`.
+/// [`plan`] took. `targets` are what [`plan`] gave for `nearest`. Once `distance_of` sets `stop`,
+/// the search ends before its next distance.
 ///
 /// The caller may retry index damage as EXACT with its candidate set restored.
 pub(crate) fn search(
@@ -528,10 +529,9 @@ pub(crate) fn search(
     lease: &mut Lease,
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
-    (limit, evaluations): (&Cell<u64>, &Cell<u64>),
+    stop: &Cell<bool>,
 ) -> Result<Outcome> {
-    let work = Work { evaluations, limit };
-    answer(nearest, read, lease, targets, distance_of, &work).inspect_err(|_| reading(None))
+    answer(nearest, read, lease, targets, distance_of, stop).inspect_err(|_| reading(None))
 }
 
 /// [`search`], in the mode it is given.
@@ -541,7 +541,7 @@ fn answer(
     lease: &mut Lease,
     targets: &[Planned],
     distance_of: &mut dyn FnMut(&Key) -> Result<Option<f64>>,
-    work: &Work<'_>,
+    stop: &Cell<bool>,
 ) -> Result<Outcome> {
     if nearest.k == 0 {
         return Ok(Outcome {
@@ -575,7 +575,7 @@ fn answer(
         ranked: nearest.ranked,
         reaching: !nearest.ranked && !nearest.filtered && nearest.column.probes.is_none(),
         every: false,
-        work,
+        stop,
         bound: nearest.bound.unwrap_or(f64::NEG_INFINITY),
         cut: false,
     };
@@ -584,7 +584,7 @@ fn answer(
     read.staged(nearest.table, &mut |key| found.score(key).map(|()| true))?;
     let mut held = Vec::new();
     for target in targets {
-        if !work.fits(1) {
+        if stop.get() {
             break;
         }
         found.walk(&asked, target, &mut wide, &mut held)?;
@@ -600,7 +600,7 @@ fn answer(
     let hits = hits.map(|(Order(distance), key)| Hit { key, distance });
     Ok(Outcome {
         hits: hits.collect(),
-        stopped: !work.fits(1),
+        stopped: stop.get(),
     })
 }
 
@@ -629,22 +629,6 @@ impl PartialEq for Order {
 
 impl Eq for Order {}
 
-/// The units a search has spent and the most it may: the caller may lower the most while the
-/// search runs, and the search then stops at its next unit.
-struct Work<'a> {
-    evaluations: &'a Cell<u64>,
-    limit: &'a Cell<u64>,
-}
-impl Work<'_> {
-    fn fits(&self, count: u64) -> bool {
-        let fits = count <= self.limit.get().saturating_sub(self.evaluations.get());
-        if !fits {
-            self.limit.set(self.evaluations.get());
-        }
-        fits
-    }
-}
-
 /// What a search has found so far.
 struct Found<'a> {
     k: usize,
@@ -659,7 +643,8 @@ struct Found<'a> {
     lows: [BinaryHeap<Reverse<Order>>; 2],
     /// The slots screened and not yet asked for.
     kept: Kept,
-    work: &'a Work<'a>,
+    /// Set by the caller while the search runs: the search ends before its next distance.
+    stop: &'a Cell<bool>,
     /// Whether a rank orders the answer, and whether every slot of the partition in hand
     /// has its row's distance asked for without screening.
     ranked: bool,
@@ -675,7 +660,7 @@ struct Found<'a> {
 impl Found<'_> {
     /// Asks for the distance of one row and offers it to the answer.
     fn score(&mut self, key: &Key) -> Result<()> {
-        if self.work.fits(1)
+        if !self.stop.get()
             && let Some(distance) = (self.distance_of)(key)?
             && self.offer(distance, key)?
         {
@@ -765,7 +750,7 @@ impl Found<'_> {
         if self.every {
             return self.score(key);
         }
-        if !self.work.fits(1) {
+        if self.stop.get() {
             return Ok(());
         }
         asked.count.map(|c| c(1)).transpose()?;
@@ -795,7 +780,7 @@ impl Found<'_> {
         kept.slots.sort_unstable_by(by_high);
         let mut asked = 0;
         for slot in &kept.slots {
-            if f64::from(slot.high) < self.floor() || !self.work.fits(1) {
+            if f64::from(slot.high) < self.floor() || self.stop.get() {
                 asked = kept.slots.len();
                 break;
             }
@@ -836,7 +821,7 @@ impl Found<'_> {
             })?;
             // A block's kept slots are asked for before the next block is read.
             self.verify()?;
-            if !self.work.fits(1) {
+            if self.stop.get() {
                 break;
             }
         }
@@ -914,9 +899,9 @@ impl Found<'_> {
         let Some(wide) = wide.as_mut().filter(|_| width != 0) else {
             return self.between(asked, number, places);
         };
-        let work = self.work;
+        let stop = self.stop;
         let each = &mut |place, low, high| self.code(asked, (p, number), held, place, (low, high));
-        wide.span(asked, number, places, (base, width), each, Some(work))?;
+        wide.span(asked, number, places, (base, width), each, Some(stop))?;
         self.screen_held(asked, (p, number), held)
     }
 
@@ -956,7 +941,7 @@ impl Found<'_> {
             self.between(asked, p.number, tail)?;
             return self.verify();
         };
-        if !self.work.fits(u64::from(grouped.groups)) {
+        if self.stop.get() {
             return Ok(());
         }
         let (unit, n) = (asked.screen.unit(), asked.dimension);
@@ -994,7 +979,7 @@ impl Found<'_> {
             // bound that has cut nothing.
             let open = self.reaching && at < cover && (self.cut || self.bound == f64::NEG_INFINITY);
             let reach = last.filter(|_| open).and_then(|last| ivf.reach_at(last));
-            if !self.work.fits(1) || at >= cover && proven || reach.is_some_and(|r| at >= r) {
+            if self.stop.get() || at >= cover && proven || reach.is_some_and(|r| at >= r) {
                 break;
             }
             let group = *group as usize;
