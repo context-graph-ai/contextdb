@@ -36,7 +36,7 @@ impl OpenStore {
         }
         let mut resolved = std::borrow::Cow::Borrowed(plan);
         if matches!(plan, Plan::DropIndex(_)) {
-            schema::named(resolved.to_mut(), catalog)?;
+            schema::fill_in_table_of_drop_index(resolved.to_mut(), catalog)?;
         }
         // Only a schedule can be refused by the time it reads (its first due time).
         let now = match plan {

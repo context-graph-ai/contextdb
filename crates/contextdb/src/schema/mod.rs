@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 
-pub(crate) use self::alter::{Declared, named};
+pub(crate) use self::alter::{Declared, fill_in_table_of_drop_index};
 pub(crate) use self::define::{
     Precedence, Step, declare, declared_object, precedence, stage_index_metadata, standing, step,
     subject,

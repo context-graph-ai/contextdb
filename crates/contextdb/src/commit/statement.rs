@@ -144,7 +144,7 @@ impl OpenStore {
                     self.call_plug_in(|plugin| plugin.on_ddl(text))?;
                 }
                 let mut plan = plan.clone();
-                schema::named(&mut plan, &staged.catalog)?;
+                schema::fill_in_table_of_drop_index(&mut plan, &staged.catalog)?;
                 let declared = Self::declare(
                     &plan,
                     &staged.catalog,
