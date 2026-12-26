@@ -149,6 +149,7 @@ fn infer(expr: &Expr, scope: &Scope, bindings: Bindings) -> Result<Inferred> {
             let scalar = scalar(name).ok_or_else(|| refused(name))?;
             let args = args.iter().map(infer).collect::<Result<Vec<_>>>()?;
             match scalar {
+                Scalar::Now | Scalar::Uuidv7 if !args.is_empty() => return Err(refused(name)),
                 Scalar::Now => Some(ColumnType::Timestamp),
                 Scalar::Uuidv7 => Some(ColumnType::Uuid),
                 _ if args.contains(&Deferred) => return Ok(Deferred),
