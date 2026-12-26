@@ -166,7 +166,8 @@ pub(crate) fn stage(
         count.set(count.get() + taken);
     }
     // A search code holds no value to test, so a reader who sees every row clears, in each
-    // table reached, every one but that of the vector a row has now.
+    // table reached, every one whose row is gone. Under a key in use only a kept version tells
+    // whose it was, so in a table that keeps none each goes but that of the row's vector now.
     for &table in tables.iter().filter(|t| !t.vectors.is_empty()) {
         // Every named or reached table has already passed this check in walk. A follower
         // never reached may require a principal, so this reader cannot clear all its codes.
@@ -181,6 +182,9 @@ pub(crate) fn stage(
         }
         crate::vector::for_each_departed_key(&first, table, &mut |key| {
             given.gateway.breaker().passed(1, 0)?;
+            if table.keeps_deleted() && first.contains(table.id, key)? {
+                return Ok(());
+            }
             changes.note(b'V', table.id, key)
         })?;
     }
