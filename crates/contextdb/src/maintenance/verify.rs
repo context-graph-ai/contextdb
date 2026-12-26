@@ -303,7 +303,7 @@ impl<'a> Walk<'a> {
         let check = self.counts.get_mut(&id).expect("set up for each count");
         if check.group != group {
             if check.group_rows > 0 {
-                ended_run(self.view, id, &check.group, check.group_rows)?;
+                check_group_count(self.view, id, &check.group, check.group_rows)?;
                 check.groups_ended += 1;
             }
             self.held.grow(group.as_bytes().len() as u64)?;
@@ -385,7 +385,7 @@ impl<'a> Walk<'a> {
         for count in &table.rules.counts {
             let check = &self.counts[&count.id];
             if check.group_rows > 0 {
-                ended_run(view, count.id, &check.group, check.group_rows)?;
+                check_group_count(view, count.id, &check.group, check.group_rows)?;
             }
             if check.groups_ended + u64::from(check.group_rows > 0) != check.records {
                 return Err(view.damaged(Damage::KeptCountEmpty { count: count.id.0 }));
@@ -541,7 +541,7 @@ impl EventsMet {
 }
 
 /// Checks that the kept count `id` keeps the group `key` with `rows` rows.
-fn ended_run(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
+fn check_group_count(view: &View, id: CountId, key: &Key, rows: u64) -> Result<()> {
     let mut found = view.kept(id, Included(key), Included(key))?;
     if found.next().transpose()?.is_none_or(|(_, n)| n != rows) {
         return Err(view.damaged(Damage::KeptCountRows { count: id.0 }));
