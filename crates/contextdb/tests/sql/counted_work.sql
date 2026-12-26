@@ -139,6 +139,9 @@ id  (read 16, compared 0)
 16
 
 CREATE INDEX plain_k ON plain (k);
+----
+rows affected: 0  (read 0, compared 0)
+
 SELECT id FROM plain WHERE k = -1 ORDER BY id;
 ----
 id  (read 4, compared 0)

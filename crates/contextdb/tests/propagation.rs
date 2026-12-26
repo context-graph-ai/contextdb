@@ -323,3 +323,39 @@ fn a_follower_the_handle_may_not_write_refuses_the_statement_by_kind_and_nothing
     assert_eq!(statuses(&db, "projects"), all("active", 1));
     assert_eq!(statuses(&db, "tasks"), all("active", 2));
 }
+
+#[test]
+fn an_update_counts_the_followers_it_read_and_for_a_narrowed_handle_only_its_own_row() {
+    let db = support::open(&support::folder("propagation-counted"));
+    db.run_all(&[
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID, \
+         status TEXT NOT NULL) STATE MACHINE (status: active -> [archived])",
+        "CREATE TABLE tasks (id INTEGER PRIMARY KEY, context_id UUID CONTEXT_ID, \
+         status TEXT NOT NULL, \
+         project_id INTEGER REFERENCES projects(id) ON STATE archived PROPAGATE SET invalidated) \
+         STATE MACHINE (status: active -> [invalidated])",
+    ]);
+    let mine = support::context(1);
+    support::run(
+        &db,
+        &format!("INSERT INTO projects VALUES (1, '{mine}', 'active'), (2, '{mine}', 'active')"),
+    );
+    let task = |id| format!("({id}, '{mine}', 'active', {})", 1 + id / 4);
+    let tasks: Vec<_> = (1..=6).map(task).collect();
+    support::run(
+        &db,
+        &format!("INSERT INTO tasks VALUES {}", tasks.join(",")),
+    );
+    let archive = |id| format!("UPDATE projects SET status = 'archived' WHERE id = {id}");
+    // Each project has three tasks. How many followed is not told to a handle that may not see
+    // every row.
+    let whole = support::run(&db, &archive(1));
+    assert_eq!(whole.rows_examined(), 4, "the project and its three tasks");
+    let narrowed = support::run(&support::in_contexts(&db, &[1]), &archive(2));
+    assert_eq!(narrowed.rows_examined(), 1, "the project the handle named");
+    assert_eq!(
+        statuses(&db, "tasks"),
+        all("invalidated", 6),
+        "every task followed"
+    );
+}

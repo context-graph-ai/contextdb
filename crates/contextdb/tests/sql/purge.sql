@@ -57,6 +57,9 @@ INSERT INTO parents VALUES (1), (2);
 INSERT INTO children VALUES (10, 1), (11, 1), (20, 2);
 INSERT INTO grandchildren VALUES (100, 10), (110, 11), (200, 20);
 PURGE FROM parents WHERE id = 1;
+----
+rows affected: 5  (read 0, compared 0)
+
 SELECT id FROM parents ORDER BY id;
 ----
 id  (read 1, compared 0)
