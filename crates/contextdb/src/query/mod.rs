@@ -13,9 +13,9 @@ mod maintained_count;
 pub(crate) use cursor::CursorRows;
 mod expression;
 mod filter;
-mod for_write;
 mod graph;
 mod inspect;
+mod rows_for_write;
 pub(crate) use inspect::Push;
 mod events;
 mod join;
@@ -40,11 +40,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
-pub(crate) use for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
 pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible};
+pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
 pub(crate) use subquery::tables_read;
 pub(crate) use table::equal;
 pub(crate) use table::{Place, index_place, resumed};
