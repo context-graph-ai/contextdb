@@ -362,7 +362,7 @@ pub(super) fn write(
     for dropped in &changes.dropped {
         let (source, id) = match *dropped {
             Dropped::Rows(table) => {
-                numbers.remove(disk::count_of(table.0))?;
+                numbers.remove(disk::row_count_key(table.0))?;
                 (ROWS, table.0)
             }
             Dropped::Index(id) => (INDEX, id.0),

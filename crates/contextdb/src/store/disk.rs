@@ -91,7 +91,7 @@ const FIRST_SETTING_KEY: u64 = 3;
 pub(super) const PUBLICATION_OWED: u64 = 7 << 32;
 
 /// Where a table's row count is kept among the numbers.
-pub(super) fn count_of(table: u32) -> u64 {
+pub(super) fn row_count_key(table: u32) -> u64 {
     (1 << 32) | u64::from(table)
 }
 
@@ -507,7 +507,7 @@ impl Read for View {
     }
 
     fn count(&self, table: TableId) -> Result<u64> {
-        self.number(count_of(table.0))
+        self.number(row_count_key(table.0))
     }
 
     fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {
