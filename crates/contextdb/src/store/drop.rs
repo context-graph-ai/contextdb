@@ -18,6 +18,7 @@ use super::write::{self, ByteTable};
 use super::{Beside, PeakLease};
 use super::{ChangeSet, CountId, IndexId, STAGED_BYTES, TableId, Undo, VectorId, VectorNumber};
 use crate::memory::Lease;
+use crate::system::RowIds;
 use crate::types::{Damage, Result, Uuid, Value, heap_bytes};
 
 /// One thing a transaction has staged to drop.
@@ -36,6 +37,7 @@ pub(crate) enum Dropped {
     /// no cell for one of the columns before it reads there.
     Added {
         table: TableId,
+        ids: RowIds,
         at: i64,
         text: bool,
         missing: Vec<Value>,
@@ -336,6 +338,18 @@ pub(super) fn reclaim(
     Ok(b.done)
 }
 
+impl Dropped {
+    /// The memory it is counted as.
+    pub(super) fn bytes(&self) -> u64 {
+        let Dropped::Added { missing, .. } = self else {
+            return STAGED_BYTES;
+        };
+        // Held here, and once more in the row being written.
+        let one = |value| size_of::<Value>() as u64 + heap_bytes(value);
+        STAGED_BYTES + 2 * missing.iter().map(one).sum::<u64>()
+    }
+}
+
 impl ChangeSet {
     /// The tables this change set drops whole.
     pub(crate) fn dropped_tables(&self) -> impl Iterator<Item = TableId> + '_ {
@@ -347,14 +361,7 @@ impl ChangeSet {
 
     /// Stages the removal of one thing whole.
     pub(crate) fn stage_drop(&mut self, dropped: Dropped) -> Result<()> {
-        let bytes = match &dropped {
-            // Held here, and once more in the row being written.
-            Dropped::Added { missing, .. } => {
-                let one = |value| size_of::<Value>() as u64 + heap_bytes(value);
-                STAGED_BYTES + 2 * missing.iter().map(one).sum::<u64>()
-            }
-            _ => STAGED_BYTES,
-        };
+        let bytes = dropped.bytes();
         self.write_room(bytes)?;
         self.undo.room(&mut self.dropped, usize::MAX)?;
         self.dropped.push(dropped);
@@ -397,6 +404,7 @@ pub(super) fn write(
             }
             Dropped::Added {
                 table,
+                ids,
                 at,
                 text,
                 missing,
@@ -405,9 +413,7 @@ pub(super) fn write(
                 // A version's key is its row's and the eight bytes of a commit.
                 for (records, commit) in [(versions, 8), (rows, 0)] {
                     let add = |key: &[u8], row: &[u8]| {
-                        let id = changes
-                            .row_ids
-                            .of(*at, missing.len(), &key[..key.len() - commit]);
+                        let id = ids.of(*at, &key[..key.len() - commit]);
                         let row = record::with_cell(row, missing, &added(id, *text))?;
                         Ok(Some((row, None)))
                     };

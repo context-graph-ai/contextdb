@@ -369,7 +369,7 @@ impl<'a> Rules<'a> {
                         cells,
                         ..Default::default()
                     };
-                    let row = changes.shaped(self.table.id, &key, row);
+                    let row = changes.shaped_first(self.table.id, &key, row);
                     each(changes, key, row.cells)?;
                     changes.part_full(Some(part))?;
                     held.shrink(bytes);

@@ -102,14 +102,14 @@ pub(crate) fn new_row_id(now: i64) -> Uuid {
 /// What the ids are made from that the rows already there get in a column added with
 /// `DEFAULT uuidv7()`: random keys, so that one row has the same id however often it is asked
 /// for and no other machine makes it.
-#[derive(Default)]
-pub(crate) struct RowIds(std::hash::RandomState);
+#[derive(Debug, Clone, Default)]
+pub struct RowIds(std::hash::RandomState);
 
 impl RowIds {
-    /// The UUID of version 7 of the row stored under `row` in its column `slot`, added at `now`.
-    pub(crate) fn of(&self, now: i64, slot: usize, row: &[u8]) -> Uuid {
+    /// The UUID of version 7 of the row stored under `row`, in a column added at `now`.
+    pub(crate) fn of(&self, now: i64, row: &[u8]) -> Uuid {
         use std::hash::BuildHasher;
-        let half = |half: u8| self.0.hash_one((half, slot, row)).to_ne_bytes();
+        let half = |half: u8| self.0.hash_one((half, row)).to_ne_bytes();
         let random = [half(0), half(1)].concat();
         let random = random.first_chunk().expect("two halves of eight bytes");
         uuid::Builder::from_unix_timestamp_millis(now.max(0) as u64, random).into_uuid()

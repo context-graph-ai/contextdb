@@ -484,6 +484,9 @@ pub struct CreateIndex {
 pub struct AlterTable {
     pub table: String,
     pub action: AlterAction,
+    /// What the ids of an added column are made from: this statement's own, also when a commit
+    /// runs it again.
+    pub ids: crate::system::RowIds,
 }
 
 /// The one thing an ALTER TABLE changes, as it was written.
