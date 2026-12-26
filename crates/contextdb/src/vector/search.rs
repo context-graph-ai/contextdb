@@ -11,11 +11,11 @@ use std::ops::Range;
 use super::build::usable;
 use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
+use super::calculation::centroids;
 use super::calculation::quantized_vector::{Screen, slot_len, summed};
 use super::directory::{self, Grouped, Partition};
 use super::ivf::{self, Ivf, LEVELS, Place, level};
 use super::pack;
-use super::train;
 use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
@@ -459,7 +459,7 @@ pub(super) fn kept_by_width(
             }
             for (place, middle, quarter) in places {
                 let slot = block.slot(place.slot as usize);
-                let own = train::product(screen.unit(), slot);
+                let own = centroids::product(screen.unit(), slot);
                 write_code(slot, mean, &mut code[4..]);
                 wide.ranges.clear();
                 let one = Codes::new(&code, dimension);

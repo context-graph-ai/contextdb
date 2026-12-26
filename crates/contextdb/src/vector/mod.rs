@@ -26,6 +26,7 @@
 mod calculation {
     pub(super) mod binary_code;
     pub(super) mod block;
+    pub(super) mod centroids;
     pub(super) mod quantized_vector;
 }
 mod build;
@@ -38,7 +39,6 @@ mod search;
 mod tally;
 #[cfg(test)]
 pub(crate) mod tests;
-mod train;
 mod unindexed;
 
 pub(crate) use build::{

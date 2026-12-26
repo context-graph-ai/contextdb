@@ -7,12 +7,12 @@ use super::build::{
 };
 use super::calculation::binary_code::{Codes, WIDEST, code_len};
 use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter};
+use super::calculation::centroids;
 use super::calculation::quantized_vector::slot_len;
 use super::directory::{Grouped, Partition, kept};
 use super::ivf::{Ivf, Place, centroids, centroids_per_record, mean, nearest};
 use super::seal::put_block;
 use super::search::{gap_needed, kept_by_width};
-use super::train;
 use crate::memory::Lease;
 use crate::store::{Key, Read, VectorId, VectorRecord};
 use crate::types::{Damage, Result};
@@ -216,14 +216,14 @@ pub(super) fn pack(ground: &Ground<'_>, step: &mut Step, group: u32) -> Result<(
         for (to, _, at) in &found {
             let slot = &slots[*at as usize * len..][..len];
             let sum = &mut sums[(*to - group) as usize * dimension..][..dimension];
-            train::add(sum, slot);
-            train::add(&mut build.sum, slot);
+            centroids::add(sum, slot);
+            centroids::add(&mut build.sum, slot);
         }
         for (sum, centroid) in sums.chunks(dimension).zip(
             centroids[group as usize * dimension..end as usize * dimension].chunks_mut(dimension),
         ) {
             centroid.fill(0.0);
-            train::normalize(sum, centroid);
+            centroids::normalize(sum, centroid);
         }
         if end == build.groups {
             step.held.grow(8 * dimension as u64)?;
@@ -349,14 +349,14 @@ fn question(
                     if block == end.block && place >= u64::from(end.slot) {
                         return Err(ground.read.damaged(Damage::BuildSlots));
                     }
-                    train::add(&mut sum, data.slot(place as usize));
+                    centroids::add(&mut sum, data.slot(place as usize));
                 }
                 Ok(())
             })?;
             block += 1;
         }
     }
-    train::normalize(&sum, query);
+    centroids::normalize(&sum, query);
     Ok(())
 }
 

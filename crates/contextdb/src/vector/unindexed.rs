@@ -730,8 +730,8 @@ fn repair(
     room: &mut Lease,
 ) -> Result<()> {
     use super::calculation::block::{BLOCK_BYTES, BlockWriter};
+    use super::calculation::centroids;
     use super::ivf::{self, Ivf, Place};
-    use super::train;
     let before = room.bytes();
     // Each erased slot as (block's number, block, slot, key's place), read from the borrowed
     // record and charged at its exact capacity before the list grows; grouped by block.
@@ -785,7 +785,7 @@ fn repair(
                     let starts = &ivf.as_ref().expect("an IVF in force").starts;
                     changed[(starts.partition_point(|s| *s <= place) - 1).min(groups - 1)] = true;
                     if let Some((count, sum)) = &mut total {
-                        train::scaled(sum, reader.slot(at), -1.0);
+                        centroids::scaled(sum, reader.slot(at), -1.0);
                         *count = count.saturating_sub(1);
                         moved = true;
                     }
@@ -819,7 +819,7 @@ fn repair(
             ivf::put_mean(changes, id, g.expect("an IVF in force").number, total)?;
             room.grow(4 * dim as u64)?;
             tail = (p.first..p.blocks).collect();
-            Some(train::mean(&total.1, total.0))
+            Some(centroids::mean(&total.1, total.0))
         }
         Some(_) => Some(ivf::mean(
             &*changes,
@@ -848,8 +848,8 @@ fn regroup(
     room: &mut Lease,
 ) -> Result<()> {
     use super::calculation::binary_code::{code_len, write_code};
+    use super::calculation::centroids;
     use super::ivf::{self, Place};
-    use super::train;
     let (groups, per) = (g.groups as usize, ivf::centroids_per_record(dim));
     let index = (id, g.number, g.groups, dim);
     let starts = &mut ivf.starts;
@@ -883,7 +883,7 @@ fn regroup(
                     (lo as usize..hi as usize).filter(|at| !owned.key(*at).as_bytes().is_empty())
                 {
                     live = true;
-                    train::add(&mut sum, owned.slot(slot));
+                    centroids::add(&mut sum, owned.slot(slot));
                 }
                 Ok(())
             })?;
@@ -900,7 +900,7 @@ fn regroup(
         }
         let centroid = &mut hand.1[(group % per) * dim..][..dim];
         centroid.fill(0.0);
-        train::normalize(&sum, centroid);
+        centroids::normalize(&sum, centroid);
     }
     flush(changes, room, &mut hand)?;
     drop(sum);

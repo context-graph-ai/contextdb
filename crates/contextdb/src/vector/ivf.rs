@@ -365,5 +365,5 @@ pub(super) fn mean(
 ) -> Result<Vec<f32>> {
     let (count, sum) = total(read, vector, ivf, dimension, held)?;
     held.shrink(4 * dimension as u64);
-    Ok(super::train::mean(&sum, count))
+    Ok(super::calculation::centroids::mean(&sum, count))
 }
