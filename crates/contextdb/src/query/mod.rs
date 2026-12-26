@@ -36,6 +36,7 @@ mod window;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
@@ -46,14 +47,14 @@ pub(crate) use table::equal;
 pub(crate) use table::{index_place, resumed};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use visible::check_write_grant_table;
-pub(crate) use visible::{Reader, Visible};
+pub(crate) use visible::{Gateway, Reader, Visible};
 
 use crate::memory::Owned;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::Plan;
 use crate::store::{Read, View, Working};
-use crate::system::Clock;
+use crate::system::{Clock, MachineClock, Signal};
 use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
 use crate::user_texts::{OpenOption, WhyUnused};
 use plan::Given;
@@ -110,18 +111,21 @@ impl Default for ReadLimits {
         }
     }
 }
-impl ReadLimits {
-    /// No result, work or active-time ceiling: the writer's own statements.
-    pub(crate) fn unlimited() -> Self {
-        Self {
-            result_rows: None,
-            result_bytes: None,
-            work: None,
-            active: None,
-            ..Self::default()
-        }
-    }
-}
+/// No limit at all: the writer's own statements and what the engine reads for itself.
+static UNLIMITED: ReadLimits = ReadLimits {
+    result_rows: None,
+    result_bytes: None,
+    caller_checks_metadata: false,
+    work: None,
+    active: None,
+    memory: MemoryLimit::Unlimited,
+    cache_share: None,
+    cursor_page_rows: u64::MAX,
+    cursor_page_bytes: u64::MAX,
+    cursor_idle: None,
+    cursor_lifetime: None,
+    tables: None,
+};
 /// The part of a read described by a progress report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadPhase {
@@ -145,6 +149,28 @@ pub trait ReadProgressObserver: Send + Sync {
     fn completed(&self, _totals: ReadProgress) {}
 }
 
+/// What ends a read before its last row.
+#[derive(Clone, Copy)]
+pub(crate) enum Stop<'a> {
+    /// The count of cancels moves away from the number it had when the statement began.
+    Cancel(&'a AtomicU64, u64),
+    /// The store in this folder is closing.
+    Closing(&'a Signal, &'a Path),
+    /// Nothing: the read runs to its end.
+    Never,
+}
+impl<'a> Stop<'a> {
+    /// A cancel from now on.
+    pub(crate) fn from_now(cancels: &'a AtomicU64) -> Self {
+        Self::Cancel(cancels, cancels.load(Ordering::Relaxed))
+    }
+}
+
+/// The most bytes read, and the bytes a row counts for beside its own, between two looks at
+/// the stop: a look at the latest every 64 KiB or 1,024 rows.
+const LOOK: u64 = 64 << 10;
+const ROW: u64 = LOOK / 1024;
+
 /// The statement's existing row and distance counters, plus session admission and progress.
 pub(crate) struct Work<'a> {
     pub(crate) examined: Cell<u64>,
@@ -157,12 +183,13 @@ pub(crate) struct Work<'a> {
     bytes: Cell<u64>,
     limits: &'a ReadLimits,
     clock: &'a dyn Clock,
-    stop: &'a AtomicU64,
-    generation: u64,
+    stop: Stop<'a>,
+    /// The bytes read since the last look at the stop.
+    unlooked: Cell<u64>,
     started: Duration,
     observer: Option<&'a dyn ReadProgressObserver>,
     /// The whole-store check `SHOW CONTENT_SIZE` reports from.
-    pub(crate) verify: Verify,
+    pub(crate) verify: Option<Verify>,
     /// Whether a sink has code connected, for `SHOW SINKS`; `None` where no writer is known.
     pub(crate) connected: Option<Connected<'a>>,
     /// Whether a live writer can dispatch schedules for this report.
@@ -172,9 +199,14 @@ impl<'a> Work<'a> {
     pub(crate) fn new(
         limits: &'a ReadLimits,
         clock: &'a dyn Clock,
-        stop: &'a AtomicU64,
-        (observer, verify): (Option<&'a dyn ReadProgressObserver>, Verify),
+        stop: Stop<'a>,
+        (observer, verify): (Option<&'a dyn ReadProgressObserver>, Option<Verify>),
     ) -> Self {
+        // A read with no time limit and no observer asks the clock nothing.
+        let started = match (limits.active, observer) {
+            (None, None) => Duration::ZERO,
+            _ => clock.monotonic(),
+        };
         Self {
             examined: Cell::new(0),
             evaluations: Cell::new(0),
@@ -186,18 +218,17 @@ impl<'a> Work<'a> {
             limits,
             clock,
             stop,
+            unlooked: Cell::new(0),
             observer,
             verify,
             connected: None,
             status_mode: crate::types::StatusMode::Offline,
-            generation: stop.load(Ordering::Relaxed),
-            started: clock.monotonic(),
+            started,
         }
     }
-    /// Counts a cancel that landed after `generation` and before this statement's own reads.
-    pub(crate) fn since(mut self, generation: u64) -> Self {
-        self.generation = generation;
-        self
+    /// A read under no limit, which only `stop` ends early.
+    pub(crate) fn unlimited(stop: Stop<'a>) -> Self {
+        Self::new(&UNLIMITED, &MachineClock, stop, (None, None))
     }
     /// Counts the pages the reader's cache serves from here on.
     pub(crate) fn paged(mut self, pages: Option<crate::store::Pages>) -> Self {
@@ -226,8 +257,16 @@ impl<'a> Work<'a> {
         if report && let Some(observer) = self.observer {
             observer.progress(self.progress());
         }
-        if self.stop.load(Ordering::Relaxed) != self.generation {
-            return Err(Error::QueryCanceled);
+        self.unlooked.set(0);
+        match self.stop {
+            Stop::Cancel(cancels, begun) if cancels.load(Ordering::Relaxed) != begun => {
+                return Err(Error::QueryCanceled);
+            }
+            Stop::Closing(signal, folder) if signal.stopped() => {
+                let path = folder.to_path_buf();
+                return Err(Error::StoreClosed { path });
+            }
+            _ => {}
         }
         if self
             .limits
@@ -238,12 +277,29 @@ impl<'a> Work<'a> {
         }
         Ok(())
     }
-    fn count(&self, before: u64) -> Result<()> {
-        let total = self.examined.get().saturating_add(self.evaluations.get());
+    /// Adds `amount` to `counter`, one of the statement's two, and holds it to its limits.
+    fn count(&self, counter: &Cell<u64>, amount: u64) -> Result<()> {
+        let before = self.examined.get().saturating_add(self.evaluations.get());
+        counter.set(counter.get().saturating_add(amount));
+        let total = before.saturating_add(amount);
         limit(OpenOption::Work, total, self.limits.work)?;
         // A cancel is observed on the next row. Progress is reported every 1024.
-        self.checkpoint(total / 1024 != before / 1024)?;
-        Ok(())
+        self.checkpoint(total / 1024 != before / 1024)
+    }
+    /// Looks at the stop once enough has been read that no counter shows.
+    pub(crate) fn passed(&self, rows: u64, bytes: u64) -> Result<()> {
+        self.unlooked.set(self.unlooked.get() + rows * ROW + bytes);
+        match self.unlooked.get() < LOOK {
+            true => Ok(()),
+            false => self.checkpoint(false),
+        }
+    }
+    /// Looks once more when something was read since the last look.
+    pub(crate) fn last_look(&self) -> Result<()> {
+        match self.unlooked.get() {
+            0 => Ok(()),
+            _ => self.checkpoint(false),
+        }
     }
     /// One more than the work the statement may still do: what a count reads at most, so that
     /// it is refused past the limit without reading further.
@@ -287,12 +343,6 @@ pub(crate) fn limit(option: OpenOption, actual: u64, limit: Option<u64>) -> Resu
         None => Ok(()),
     }
 }
-/// Adds to the same public counter for unlimited writers and bounded sessions.
-fn admit(counter: &Cell<u64>, amount: u64, work: Option<&Work<'_>>) -> Result<()> {
-    let before = work.map_or(0, |w| w.examined.get().saturating_add(w.evaluations.get()));
-    counter.set(counter.get().saturating_add(amount));
-    work.map_or(Ok(()), |work| work.count(before))
-}
 pub(crate) fn result_row(
     row: &[Value],
     held: Option<&mut Lease>,
@@ -304,9 +354,6 @@ pub(crate) fn result_row(
     }
     work.map_or(Ok(()), |work| work.result_row(bytes))
 }
-/// The existing visible-row attachment also carries optional session admission.
-pub(crate) type Counted<'a> = Option<(&'a Cell<u64>, Option<&'a Work<'a>>)>;
-
 /// What a statement returned: the column names and rows of a SELECT, or the number of rows a
 /// write affected. Its rows stay counted against the memory limit until it is dropped.
 pub struct QueryResult {
@@ -432,11 +479,11 @@ pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) ->
     result
 }
 
-/// Answers one planned SELECT from one store, for one reader.
+/// Answers one planned SELECT from one store, for the reader of `gateway`.
 ///
 /// The statement is answered by the row sources `plan::select` puts one above the other. At
 /// the bottom is what FROM names: the table source, which picks an index when the filter can
-/// use one and scans otherwise, hands on only the rows `reader` may see, and loads a value kept
+/// use one and scans otherwise, hands on only the rows that reader may see, and loads a value kept
 /// beside its row only when a selected or filtered column needs it. Above it the rows are
 /// aggregated, or sorted when the path does not give the order and the select list worked
 /// out; then DISTINCT, OFFSET and LIMIT. A `COUNT(*)` is answered with no row read when a kept
@@ -449,55 +496,36 @@ pub(crate) fn handed<T>(result: Result<T>, view: Option<&crate::store::View>) ->
 pub(crate) fn run(
     plan: &Plan,
     params: &HashMap<String, Value>,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     read: &dyn Read,
-    reader: &Reader,
     quota: &Quota,
-    (now, work, settings, (parsing, parse_bytes)): (
-        i64,
-        Option<&Work<'_>>,
-        Option<Settings<'_>>,
-        (u64, u64),
-    ),
+    (now, settings, (parsing, parse_bytes)): (i64, Option<Settings<'_>>, (u64, u64)),
 ) -> Result<QueryResult> {
     read.valid()?;
     let statement = quota.for_statement();
     statement.reset_peak(parsing);
     let quota = &statement;
-    if let (Plan::ResetStatements, Some(statements)) = (plan, work.and_then(|w| w.statements)) {
+    let (reader, work) = (gateway.identity(), gateway.breaker());
+    if let (Plan::ResetStatements, Some(statements)) = (plan, work.statements) {
         statements.reset();
         return Ok(QueryResult::affected(0, 0).measured(quota, reader));
     }
     if let Some(shown) = inspect::show(
         plan,
-        catalog,
+        gateway,
         read,
-        (quota, work, settings, parsing),
-        work.and_then(|work| work.limits.tables.as_ref()),
-        (
-            work.map(|work| work.verify),
-            work.and_then(|work| work.connected),
-            work.map_or_else(Default::default, |work| work.status_mode),
-        ),
-        (reader, params, now),
+        (quota, Some(work), settings, parsing),
+        (params, now),
     )? {
         return Ok(shown.measured(quota, reader));
     }
     if let Plan::Explain(plan) = plan {
-        let lines = inspect::explain(
-            plan,
-            params,
-            catalog,
-            read,
-            reader,
-            quota,
-            (now, work, parse_bytes),
-        )?;
+        let lines = inspect::explain(plan, params, gateway, read, quota, (now, parse_bytes))?;
         let mut held = quota.lease(0, "materialize_answer")?;
         let mut rows = Vec::new();
         for line in lines.lines() {
             let row = vec![Value::Text(line.to_owned())];
-            result_row(&row, Some(&mut held), work)?;
+            result_row(&row, Some(&mut held), Some(work))?;
             held.room(&mut rows, usize::MAX)?;
             rows.push(row);
         }
@@ -507,22 +535,16 @@ pub(crate) fn run(
     let Plan::Select(select) = plan else {
         return Err(Error::StatementGivesNoRows);
     };
-    let (rows_read, distances) = (Cell::default(), Cell::default());
-    let examined = work.map_or(&rows_read, |work| &work.examined);
     let kept = Kept::new(quota.peak_lease("expression evaluation")?);
     let room = Working::new(read.committed());
     let mut ctx = EvalContext::new(params, now, &kept);
     ctx.disk = Some(&room);
     let given = Given {
-        allowed: work.and_then(|work| work.limits.tables.as_ref()),
         params,
-        catalog,
+        gateway,
         read,
-        reader,
         quota,
         ctx,
-        evaluations: work.map_or(&distances, |work| &work.evaluations),
-        examined: Some((examined, work)),
         named: None,
         bound: None,
     };
@@ -531,9 +553,10 @@ pub(crate) fn run(
     let mut graph_columns = Vec::new();
     let (columns, source) = plan::select(select, &given, &mut graph_columns, &mut filter_lease)?;
     let mut result = collect(columns, &*source, quota, work)?;
-    result.rows_examined = examined.get();
-    result.cache = work.map_or((0, 0), Work::cached);
-    result.distance_evaluations = given.evaluations.get();
+    work.last_look()?;
+    result.rows_examined = work.examined.get();
+    result.cache = work.cached();
+    result.distance_evaluations = work.evaluations.get();
     Ok(result.measured(quota, reader))
 }
 
@@ -545,15 +568,13 @@ fn collect(
     columns: Vec<String>,
     source: &dyn plan::Source,
     quota: &Quota,
-    work: Option<&Work<'_>>,
+    work: &Work<'_>,
 ) -> Result<QueryResult> {
     let bytes = columns_bytes(columns.capacity(), columns.iter().map(String::capacity));
     let mut held = quota.lease(bytes, "materialize_answer")?;
     let mut rows = Vec::new();
     source.rows(&mut held, &mut |row, bytes, held| {
-        if let Some(work) = work {
-            work.result_row(bytes)?;
-        }
+        work.result_row(bytes)?;
         held.room(&mut rows, usize::MAX)?;
         rows.push(row);
         Ok(true)
@@ -601,12 +622,10 @@ pub(crate) type Connected<'a> = &'a dyn Fn(&crate::types::SinkDecl) -> bool;
 #[derive(Clone, Copy)]
 pub(crate) struct Writing<'a> {
     pub params: &'a HashMap<String, Value>,
-    pub catalog: &'a Catalog,
+    pub gateway: Gateway<'a>,
     pub quota: &'a Quota,
     pub kept: &'a Kept,
-    pub reader: &'a Reader,
     pub now: i64,
-    pub examined: Counted<'a>,
 }
 
 /// The values of the SELECTs inside the INSERT, UPDATE or DELETE `plan` that `write` is run
@@ -618,26 +637,15 @@ pub(crate) fn written(
     read: &dyn Read,
     held: &mut Lease,
 ) -> Result<Values> {
-    let (distances, mut ctx) = (
-        Cell::default(),
-        EvalContext::new(write.params, write.now, write.kept),
-    );
+    let mut ctx = EvalContext::new(write.params, write.now, write.kept);
     let room = Working::new(read.committed());
     ctx.disk = Some(&room);
-    let evaluations = write
-        .examined
-        .and_then(|(_, work)| work)
-        .map_or(&distances, |work| &work.evaluations);
     let given = Given {
-        allowed: None,
         params: write.params,
-        catalog: write.catalog,
+        gateway: write.gateway,
         read,
-        reader: write.reader,
         quota: write.quota,
         ctx,
-        evaluations,
-        examined: write.examined,
         named: None,
         bound: None,
     };

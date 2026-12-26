@@ -1,9 +1,11 @@
 //! Who is asking, and the one filter that says which rows of a table that reader may see and
 //! write.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use super::Work;
 use super::expression::{EvalContext, reads};
 use super::table::Source;
 use crate::memory::{Lease, PeakLease};
@@ -30,7 +32,7 @@ pub(crate) struct Reader {
 
 impl Reader {
     /// The reader that declares nothing, sees everything and administers the store.
-    pub(crate) fn admin() -> Reader {
+    pub(crate) const fn admin() -> Reader {
         Reader {
             contexts: None,
             scope_labels: None,
@@ -45,6 +47,91 @@ impl Reader {
     }
 }
 
+/// What every row is reached through: who asks, the declarations its rules are read from, and
+/// what the read is counted and stopped by. It names no view, because a write changes the rows
+/// while a filter made from it lives.
+#[derive(Clone, Copy)]
+pub(crate) struct Gateway<'a> {
+    identity: &'a Reader,
+    policy: &'a Catalog,
+    breaker: &'a Work<'a>,
+    /// Whether the rows of this read count in the statement's `rows_examined`.
+    in_rows_examined: bool,
+}
+
+impl<'a> Gateway<'a> {
+    pub(crate) fn new(identity: &'a Reader, policy: &'a Catalog, breaker: &'a Work<'a>) -> Self {
+        Gateway {
+            identity,
+            policy,
+            breaker,
+            in_rows_examined: true,
+        }
+    }
+
+    /// What the engine reads for itself, with no reader who asks.
+    pub(crate) fn engine(policy: &'a Catalog, breaker: &'a Work<'a>) -> Self {
+        Gateway::new(&ADMIN, policy, breaker).engine_read()
+    }
+
+    /// The engine's own read inside somebody's statement: its rows are not in `rows_examined`.
+    pub(crate) fn engine_read(self) -> Self {
+        Gateway {
+            in_rows_examined: false,
+            ..self
+        }
+    }
+
+    /// The same read with every row shown.
+    pub(super) fn as_admin(self) -> Self {
+        Gateway {
+            identity: &ADMIN,
+            ..self
+        }
+    }
+
+    /// The engine's read of rows the reader may not see. For a narrowed reader it is not in
+    /// `rows_examined`, which would say that they are there.
+    pub(crate) fn as_engine(self) -> Self {
+        match self.identity.is_admin() {
+            true => self,
+            false => self.engine_read().as_admin(),
+        }
+    }
+
+    pub(crate) fn identity(self) -> &'a Reader {
+        self.identity
+    }
+
+    pub(crate) fn policy(self) -> &'a Catalog {
+        self.policy
+    }
+
+    pub(crate) fn breaker(self) -> &'a Work<'a> {
+        self.breaker
+    }
+
+    /// The tables a session may read; `None` for every table.
+    pub(super) fn tables(self) -> Option<&'a BTreeSet<String>> {
+        self.breaker.limits.tables.as_ref()
+    }
+
+    pub(super) fn in_rows_examined(self) -> bool {
+        self.in_rows_examined
+    }
+
+    /// Adds rows read or distances worked out to the statement's counter of them.
+    pub(super) fn count(self, counter: &Cell<u64>, amount: u64) -> Result<()> {
+        match self.in_rows_examined {
+            true => self.breaker.count(counter, amount),
+            false => self.breaker.passed(amount, 0),
+        }
+    }
+}
+
+/// The reader the engine reads its own work through.
+static ADMIN: Reader = Reader::admin();
+
 /// How many access ids a filter remembers the grants of.
 const REMEMBERED: usize = 1024;
 
@@ -54,8 +141,8 @@ const ROOM: u64 = 64 * 1024;
 /// The filter of one table for one reader, made for one statement.
 pub(crate) struct Visible<'a> {
     pub(super) cover: PeakLease,
-    table: &'a Table,
-    reader: &'a Reader,
+    pub(super) table: &'a Table,
+    pub(super) gateway: Gateway<'a>,
     /// The table's access column and the grants its rows are asked for; `None` for a reader
     /// that bypasses grants or a table with no access list.
     acl: Option<(usize, Grants<'a>)>,
@@ -78,12 +165,11 @@ struct Grants<'a> {
 }
 
 impl<'a> Visible<'a> {
-    /// The filter of `table` for `reader`. Refuses, before any row, a reader the table's rules
-    /// cannot answer.
+    /// The filter of `table` for the reader of `gateway`. Refuses, before any row, a reader the
+    /// table's rules cannot answer.
     pub(crate) fn new(
         table: &'a Table,
-        catalog: &'a Catalog,
-        reader: &'a Reader,
+        gateway: Gateway<'a>,
         lease: &'a mut Lease,
     ) -> Result<Visible<'a>> {
         let cover = lease.peak_lease();
@@ -95,7 +181,7 @@ impl<'a> Visible<'a> {
             subject_column,
             reader_issuer,
             reader_subject,
-        }) = grant_table(table, catalog, reader)?
+        }) = grant_table(table, gateway.policy, gateway.identity)?
         {
             let columns = &from.meta.columns;
             let positions = [access, issuer_column, subject_column];
@@ -125,7 +211,7 @@ impl<'a> Visible<'a> {
         }
         Ok(Visible {
             table,
-            reader,
+            gateway,
             acl,
             cover,
         })
@@ -133,12 +219,10 @@ impl<'a> Visible<'a> {
 
     /// Marks the columns of a row that the filter reads.
     pub(crate) fn reads(&self, read: &mut [bool]) {
-        let rules = &self.table.rules;
-        let context = rules
-            .context_column
-            .filter(|_| self.reader.contexts.is_some());
+        let (rules, reader) = (&self.table.rules, self.gateway.identity);
+        let context = rules.context_column.filter(|_| reader.contexts.is_some());
         let label = rules.scope_labels.as_ref().map(|(column, _)| *column);
-        let label = label.filter(|_| self.reader.scope_labels.is_some());
+        let label = label.filter(|_| reader.scope_labels.is_some());
         let access = self.acl.as_ref().map(|(column, _)| *column);
         for column in [context, label, access].into_iter().flatten() {
             read[column] = true;
@@ -176,13 +260,13 @@ impl<'a> Visible<'a> {
         read: &dyn Read,
         write: bool,
     ) -> Result<Option<Error>> {
-        let (table, reader) = (self.table, self.reader);
+        let (table, reader) = (self.table, self.gateway.identity);
         if let Some(refusal) = outside(table, reader, write, &value) {
             return Ok(Some(refusal));
         }
         if let Some((column, grants)) = &mut self.acl {
             let held = match value(*column) {
-                Some(Value::Uuid(id)) => grants.holds(*id, reader, read)?,
+                Some(Value::Uuid(id)) => grants.holds(*id, self.gateway, read)?,
                 _ => false,
             };
             if !held {
@@ -319,11 +403,11 @@ fn outside<'v>(
 
 impl Grants<'_> {
     /// Whether the principal holds a grant for this access id.
-    fn holds(&mut self, id: Uuid, reader: &Reader, read: &dyn Read) -> Result<bool> {
+    fn holds(&mut self, id: Uuid, gateway: Gateway<'_>, read: &dyn Read) -> Result<bool> {
         if let Some(known) = self.known.get(&id) {
             return Ok(*known);
         }
-        let found = self.find(id, reader, read)?;
+        let found = self.find(id, gateway, read)?;
         if self.known.len() == REMEMBERED {
             self.known.clear();
         }
@@ -335,18 +419,18 @@ impl Grants<'_> {
     /// index its filter can use, and row by row when there is none. A grant counts when it
     /// names the principal and the reader's Contexts and labels let it see the row of the
     /// grant; the access rule of the table of grants itself is not asked.
-    fn find(&mut self, id: Uuid, reader: &Reader, read: &dyn Read) -> Result<bool> {
+    fn find(&mut self, id: Uuid, gateway: Gateway<'_>, read: &dyn Read) -> Result<bool> {
         let access = self.table.meta.columns[self.access].name.clone();
         self.params.insert(access, Value::Uuid(id));
         let seen = Visible {
             cover: self.lease.peak_lease(),
             table: self.table,
-            reader,
+            gateway: gateway.engine_read(),
             acl: None,
         };
         let kept = super::Kept::new(self.lease.peak_lease());
         let ctx = EvalContext::new(&self.params, 0, &kept);
-        let source = Source::new(self.table, Some(&self.filter), &ctx, read, seen)
+        let source = Source::new(Some(&self.filter), &ctx, read, seen)
             .reading(self.filtered.clone(), &self.filtered);
         let mut path = source.choose(&[], &[])?;
         // A grant row the reader may not see is no grant, however the lookup names it.

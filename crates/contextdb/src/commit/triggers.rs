@@ -170,7 +170,8 @@ pub(crate) fn running_here(open: &OpenStore) -> bool {
 /// ```
 pub struct InSave<'s> {
     gate: &'s super::Gate,
-    saving: bool,
+    /// The count of cancels when the save that fires the code began; `None` for a schedule.
+    begun: Option<u64>,
     staged: &'s RefCell<Staged>,
     reader: &'s Reader,
     _here: PhantomData<*const ()>,
@@ -193,7 +194,7 @@ impl super::Draft {
         let staged = RefCell::new(rows);
         let save = InSave {
             gate: &gate,
-            saving: false,
+            begun: None,
             staged: &staged,
             reader: &Reader::admin(),
             _here: PhantomData,
@@ -213,7 +214,7 @@ impl OpenStore {
     pub(crate) fn guard(
         &self,
         staged: &mut Staged,
-        reader: &Reader,
+        (reader, generation): (&Reader, u64),
         table: &str,
         key_column: &str,
         key_value: &Value,
@@ -246,19 +247,18 @@ impl OpenStore {
         };
         let params = HashMap::from([("key".to_owned(), key_value.clone())]);
         let kept = query::Kept::new(self.quota.peak_lease("expression evaluation")?);
+        let work = query::Work::unlimited(self.stop(generation));
         let asked = query::Asked {
             keys: None,
             table: found,
             filter: Some(&filter),
             assigned: &[],
             needed: &needed,
-            reader,
-            examined: None,
+            gateway: query::Gateway::new(reader, &staged.catalog, &work),
             ctx: query::EvalContext::new(&params, 0, &kept),
         };
         let id = found.id;
-        let rows =
-            query::rows_for_write(&asked, None, &staged.catalog, &staged.changes, &self.quota)?;
+        let rows = query::rows_for_write(&asked, None, &staged.changes, &self.quota)?;
         let read = staged.changes.rows_read.get();
         ordered(&self.work).rows_read += read - std::mem::replace(staged.work().counted, read);
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {
@@ -276,7 +276,9 @@ impl OpenStore {
 }
 impl InSave<'_> {
     fn store(&self) -> Result<super::Statement<'_>> {
-        self.gate.enter(self.saving)
+        let mut held = self.gate.enter(self.begun.is_some())?;
+        held.generation = self.begun.unwrap_or(held.generation);
+        Ok(held)
     }
 
     /// Guards the row until the commit of this save.
@@ -287,9 +289,10 @@ impl InSave<'_> {
         key_value: &Value,
         predicates: &[(String, Value)],
     ) -> Result<bool> {
-        self.store()?.open.guard(
+        let held = self.store()?;
+        held.open.guard(
             &mut self.staged.borrow_mut(),
-            self.reader,
+            (self.reader, held.generation),
             table,
             key_column,
             key_value,
@@ -435,7 +438,7 @@ pub(crate) fn fire(open: &OpenStore, staged: Staged) -> HostRun {
         .filter(|&op| changes.streaming() && fires(op));
     // Row writes cannot change declarations, so dispatch borrows one fixed catalog.
     let catalog = Arc::clone(&staged.catalog);
-    with_bound(open, staged, |save| {
+    with_bound(open, staged, begun, |save| {
         let mut dispatch = Dispatch {
             catalog: &catalog,
             table: None,
@@ -622,6 +625,7 @@ fn set_firing(open: &OpenStore, name: Option<String>) {
 fn with_bound(
     open: &OpenStore,
     mut staged: Staged,
+    begun: u64,
     run: impl FnOnce(&InSave<'_>) -> Result<()>,
 ) -> HostRun {
     // To its callbacks, what was staged before they run is rows, as a statement's rows are.
@@ -635,7 +639,7 @@ fn with_bound(
     let _firing = Firing(open);
     let result = run(&InSave {
         gate: &open.gate,
-        saving: true,
+        begun: Some(begun),
         staged: &staged,
         reader: &reader,
         _here: PhantomData,

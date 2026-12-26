@@ -148,6 +148,7 @@ pub(crate) fn fill_default(
     table: &Table,
     column: &VectorColumn,
     quota: &Quota,
+    passed: impl Fn(u64) -> Result<()>,
 ) -> Result<()> {
     const BATCH: usize = 128;
     let at = position(table, &column.column, changes)?;
@@ -170,6 +171,7 @@ pub(crate) fn fill_default(
             let from = cursor.as_ref().map_or(Unbounded, Excluded);
             for old in changes.rows(table.id, from, Unbounded, false, &mut cover)? {
                 let (key, row) = old?;
+                passed(row.bytes)?;
                 let (enters, _) = tuples(table, column, Some(&row), None, changes, &mut held)?;
                 let Some(tuple) = &enters else { continue };
                 held.grow((key.as_bytes().len() + tuple.as_bytes().len()) as u64)?;

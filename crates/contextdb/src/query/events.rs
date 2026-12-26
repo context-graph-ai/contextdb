@@ -126,12 +126,8 @@ impl Scan {
         let reads_body = prepared.reads_body;
         let mut stopped = false;
         let mut walk = given.quota.lease(0, "SHOW EVENTS")?;
-        let admit = || {
-            if let Some((counter, work)) = given.examined {
-                super::admit(counter, 1, work)?;
-            }
-            Ok(())
-        };
+        let examined = &given.gateway.breaker().examined;
+        let admit = || given.gateway.count(examined, 1);
         view.walk_events_newest_first(*below, &mut walk, admit, &mut |saved| {
             *below = Some(saved.id);
             let mut lease = given.quota.lease(0, "event")?;

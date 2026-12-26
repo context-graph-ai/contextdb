@@ -11,7 +11,7 @@ use super::expression::{EvalContext, Scope, eval, of_values, sort_order};
 use super::filter::{self, Case, Columns, Fact, MOST_CASES, Part, Reading};
 use super::held::{Rows as Rest, Sorted};
 use super::row_overhead;
-use super::visible::Visible;
+use super::visible::{Gateway, Visible};
 use crate::memory::{Lease, PeakLease};
 use crate::schema::Table;
 use crate::sql::Expr;
@@ -327,7 +327,7 @@ pub(super) struct Source<'a> {
     read: &'a dyn Read,
     cover: RefCell<PeakLease>,
     defaults: u64,
-    examined: super::Counted<'a>,
+    gateway: Gateway<'a>,
     /// The reader's filter, which remembers the grants it has looked up; `None` when it reads
     /// no column of a row, and so hides none.
     visible: Option<RefCell<Visible<'a>>>,
@@ -340,14 +340,14 @@ pub(super) struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    /// The source of `table` for a statement with this filter, read through `visible`.
+    /// The source of a table for a statement with this filter, read through `visible`.
     pub(super) fn new(
-        table: &'a Table,
         filter: Option<&'a Expr>,
         ctx: &'a EvalContext<'a>,
         read: &'a dyn Read,
         visible: Visible<'a>,
     ) -> Source<'a> {
+        let (table, gateway) = (visible.table, visible.gateway);
         let width = table.meta.columns.len();
         let mut seen = vec![false; width];
         visible.reads(&mut seen);
@@ -360,7 +360,7 @@ impl<'a> Source<'a> {
             read,
             cover: RefCell::new(visible.cover.peak_lease()),
             defaults: table.missing.iter().map(crate::types::heap_bytes).sum(),
-            examined: None,
+            gateway,
             visible: seen.contains(&true).then(|| RefCell::new(visible)),
             seen,
             filtered: vec![false; width],
@@ -372,12 +372,6 @@ impl<'a> Source<'a> {
     /// statement gives the table, in place of the table's own.
     pub(super) fn named(mut self, qualifier: &'a str) -> Source<'a> {
         self.scope = Scope::of(qualifier, &self.table.meta.columns);
-        self
-    }
-
-    /// Counts visible rows read by this source in the statement's counter.
-    pub(super) fn counted(mut self, examined: super::Counted<'a>) -> Source<'a> {
-        self.examined = examined;
         self
     }
 
@@ -437,7 +431,8 @@ impl<'a> Source<'a> {
         }
         // The statement's record names an index EXPLAIN lists as considered whose first column a
         // kept part reads, else one that gives the order not given.
-        if let Some((_, Some(work))) = self.examined {
+        if self.gateway.in_rows_examined() {
+            let work = self.gateway.breaker();
             let chosen = tried.first().filter(|tried| walked(tried));
             let mut others = tried.iter().skip(usize::from(chosen.is_some()));
             let lost = |other: &&Tried| self.lost(reading, other).is_some();
@@ -905,12 +900,15 @@ impl<'a> Source<'a> {
                 .collect(),
         };
         // What is counted is charged every 1,024 and for the rest at the end.
-        let (mut counted, examined) = (0_u64, self.examined.filter(|_| charged));
-        let most = examined
-            .and_then(|(_, work)| work)
-            .map_or(most, |work| most.min(work.left()));
-        let charge =
-            |n| examined.map_or(Ok(()), |(examined, work)| super::admit(examined, n, work));
+        let (mut counted, work) = (0_u64, self.gateway.breaker());
+        let most = match charged {
+            true => most.min(work.left()),
+            false => most,
+        };
+        let charge = |n| match charged {
+            true => self.gateway.count(&work.examined, n),
+            false => work.passed(n, 0),
+        };
         'ranges: for (from, to) in ranges {
             for found in self.read.counted(of, from, to)? {
                 if counted == most {
@@ -1182,14 +1180,16 @@ impl<'a> Source<'a> {
             self.take(&mut cells, &mut values, &self.seen, lease)?;
             hidden = visible.borrow_mut().hidden(&values, self.read)?;
         }
+        let work = self.gateway.breaker();
         let mut passes = match check {
             Check::Visible => hidden.is_none(),
             Check::Named => true,
             Check::Hidden => hidden.is_some(),
         };
+        let counts = passes && hidden.is_none() && self.gateway.in_rows_examined();
         if passes {
-            if let (None, Some((examined, work))) = (&hidden, self.examined) {
-                super::admit(examined, 1, work)?;
+            if counts {
+                work.count(&work.examined, 1)?;
             }
             self.take(&mut cells, &mut values, &self.filtered, lease)?;
             let parts = self.facts()?.parts.iter().enumerate();
@@ -1211,12 +1211,19 @@ impl<'a> Source<'a> {
                 }
             }
         }
-        if !passes || hidden.is_some() {
-            lease.shrink(lease.bytes() - before);
+        let shown = passes && hidden.is_none();
+        if shown {
+            self.take(&mut cells, &mut values, &self.rest, lease)?;
+        }
+        let bytes = lease.bytes() - before;
+        if !counts {
+            work.passed(1, bytes)?;
+        }
+        if !shown {
+            lease.shrink(bytes);
             return hidden.filter(|_| passes).map_or(Ok(None), Err);
         }
-        self.take(&mut cells, &mut values, &self.rest, lease)?;
-        Ok(Some((values, cells, lease.bytes() - before)))
+        Ok(Some((values, cells, bytes)))
     }
 
     /// Moves the marked cells into `values`, loading a value kept beside its row. The memory

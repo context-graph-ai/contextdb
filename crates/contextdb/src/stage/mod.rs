@@ -31,8 +31,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 
 use crate::memory::{Lease, Quota};
-use crate::query::{self, Reader, Visible, equal, most_bytes};
-use crate::schema::{Catalog, Quantization, Table};
+use crate::query::{self, Gateway, Visible, equal, most_bytes};
+use crate::schema::{Quantization, Table};
 use crate::sql::ast::OnConflict;
 use crate::sql::plan::InsertPlan;
 use crate::sql::{Expr, Plan};
@@ -49,17 +49,15 @@ use crate::vector::{Reduced, Tally};
 /// What a statement that writes rows is run with.
 pub(crate) struct Given<'a> {
     pub params: &'a HashMap<String, Value>,
-    pub catalog: &'a Catalog,
+    /// Who writes, by which declarations: a row this reader may not see is not matched, and a
+    /// new or changed row it may not write is refused.
+    pub gateway: Gateway<'a>,
     pub quota: &'a Quota,
     pub kept: &'a query::Kept,
-    /// Who writes: a row this reader may not see is not matched, and a new or changed row it
-    /// may not write is refused.
-    pub reader: &'a Reader,
     /// The statement's time in milliseconds: what `DEFAULT NOW()` stores and `NOW()` answers.
     pub now: i64,
     /// The transaction's number: the highest a `TXID` column takes from the statement.
     pub number: TxId,
-    pub examined: crate::query::Counted<'a>,
     /// How a change set written through ends a part; with none, the statement stays in memory.
     pub part: Option<Part<'a>>,
 }
@@ -77,31 +75,27 @@ impl<'a> Given<'a> {
     pub(crate) fn writing(&self) -> query::Writing<'a> {
         query::Writing {
             params: self.params,
-            catalog: self.catalog,
+            gateway: self.gateway,
             quota: self.quota,
             kept: self.kept,
-            reader: self.reader,
             now: self.now,
-            examined: self.examined,
         }
     }
 
-    pub(crate) fn admin(
+    /// What the engine changes for itself.
+    pub(crate) fn engine(
         params: &'a HashMap<String, Value>,
-        catalog: &'a Catalog,
+        gateway: Gateway<'a>,
         quota: &'a Quota,
-        reader: &'a Reader,
         kept: &'a query::Kept,
     ) -> Self {
         Self {
             params,
-            catalog,
+            gateway,
             quota,
             kept,
-            reader,
             now: 0,
             number: TxId(0),
-            examined: None,
             part: Some(&put),
         }
     }
@@ -133,7 +127,7 @@ pub(crate) fn apply(
     partitions: &mut Tally,
 ) -> Result<u64> {
     let (name, ..) = plan.written().expect("an INSERT, UPDATE or DELETE");
-    let table = given.catalog.require_table(name)?;
+    let table = given.gateway.policy().require_table(name)?;
     let mut rules = Rules::of(table, given)?;
     rules.changeable(plan)?;
     rules.from = changes.queued;
@@ -144,7 +138,7 @@ pub(crate) fn apply(
         Some(_) => query::written(plan, given.writing(), &changes.first().clone(), &mut seeing)?,
         None => query::written(plan, given.writing(), &*changes, &mut seeing)?,
     };
-    let mut visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
+    let mut visible = Visible::new(table, given.gateway, &mut seeing)?;
     let rows = match plan {
         Plan::Insert(plan) => rules.insert(plan, changes, partitions, &mut visible)?,
         Plan::Update(plan) => {
@@ -161,7 +155,8 @@ pub(crate) fn apply(
         other => unreachable!("{other:?} writes no rows"),
     };
     propagate::follow(&rules, changes, partitions)?;
-    partitions.settle(given.catalog)?;
+    partitions.settle(given.gateway.policy())?;
+    given.gateway.breaker().last_look()?;
     Ok(rows)
 }
 
@@ -171,13 +166,13 @@ pub(crate) fn apply(
 pub(crate) fn fill_index(
     table: &Table,
     index: IndexId,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     changes: &mut ChangeSet,
     quota: &Quota,
 ) -> Result<()> {
-    let (params, reader) = (HashMap::new(), Reader::admin());
+    let params = HashMap::new();
     let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
-    let given = Given::admin(&params, catalog, quota, &reader, &kept);
+    let given = Given::engine(&params, gateway, quota, &kept);
     let rules = Rules::of(table, &given)?;
     let id = index;
     let index = rules.indexes.iter().find(|known| known.id == id);
@@ -188,7 +183,7 @@ pub(crate) fn fill_index(
     for &at in index.into_iter().flat_map(|index| &index.columns) {
         needed[at] = true;
     }
-    let asked = rules.asked(None, &params, &[], &needed, &reader);
+    let asked = rules.asked(None, &params, &[], &needed, gateway);
     let mut cover = quota.peak_lease("index row")?;
     rules.each(&asked, changes, |changes, key, cells| {
         let row = split(cells).0;
@@ -210,18 +205,18 @@ pub(crate) fn fill_index(
 pub(crate) fn expire_keys(
     name: &str,
     keys: &[Key],
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     quota: &Quota,
     changes: &mut ChangeSet,
     partitions: &mut Tally,
 ) -> Result<(u64, u64)> {
-    let (params, reader) = (HashMap::new(), Reader::admin());
-    let table = catalog.table(name).unwrap();
+    let params = HashMap::new();
+    let table = gateway.policy().table(name).unwrap();
     let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
-    let given = Given::admin(&params, catalog, quota, &reader, &kept);
+    let given = Given::engine(&params, gateway, quota, &kept);
     let rules = Rules::of(table, &given)?;
     let mut seeing = quota.lease(0, "expiry")?;
-    let mut visible = Visible::new(table, catalog, &reader, &mut seeing)?;
+    let mut visible = Visible::new(table, gateway, &mut seeing)?;
     rules.delete(None, Some((keys, true)), changes, partitions, &mut visible)
 }
 
@@ -311,18 +306,15 @@ impl<'a> Rules<'a> {
         params: &'b HashMap<String, Value>,
         assigned: &'b [usize],
         needed: &'b [bool],
-        reader: &'b Reader,
+        gateway: Gateway<'b>,
     ) -> query::Asked<'b> {
-        let given = self.given;
-        let counts = given.reader.is_admin() || !reader.is_admin();
         query::Asked {
             table: self.table,
             keys: None,
             filter,
             assigned,
             needed,
-            reader,
-            examined: given.examined.filter(|_| counts),
+            gateway,
             ctx: query::EvalContext::new(params, self.given.now, self.given.kept)
                 .over(&self.values),
         }
@@ -350,7 +342,6 @@ impl<'a> Rules<'a> {
             let walked = query::walk_for_write(
                 asked,
                 None,
-                self.given.catalog,
                 &first,
                 &mut held,
                 &mut |(key, cells, bytes), held| {
@@ -376,10 +367,10 @@ impl<'a> Rules<'a> {
         part: Option<Part<'_>>,
         mut each: impl FnMut(&mut ChangeSet, Key, Vec<Cell>) -> Result<()>,
     ) -> Result<()> {
-        let (catalog, quota) = (self.given.catalog, self.given.quota);
+        let quota = self.given.quota;
         let mut after = None;
         while let Some((batch, _held)) =
-            query::rows_for_write(asked, Some(&mut after), catalog, &*changes, quota)?
+            query::rows_for_write(asked, Some(&mut after), &*changes, quota)?
         {
             for (key, cells) in batch {
                 each(changes, key, cells)?;
@@ -582,7 +573,7 @@ impl<'a> Rules<'a> {
         if named.into_iter().any(|at| assigned.contains(at)) {
             needed.fill(true);
         }
-        let asked = self.asked(filter, params, &assigned, &needed, given.reader);
+        let asked = self.asked(filter, params, &assigned, &needed, given.gateway);
         let scope = crate::query::scope(table);
         // The keys this statement has moved rows to: a row met at one of them has been
         // changed already and is passed by.
@@ -741,17 +732,17 @@ impl<'a> Rules<'a> {
         let (table, given) = (self.table, self.given);
         // A removed row's values are read only to find its index entries and its counts.
         let needed = self.removal_columns();
-        let mut asked = self.asked(filter, given.params, &[], &needed, given.reader);
+        let mut asked = self.asked(filter, given.params, &[], &needed, given.gateway);
         asked.keys = keys.map(|(keys, _)| keys);
-        let parent =
-            keys.is_some_and(|(_, defer)| defer) && given.catalog.children(table).next().is_some();
+        let parent = keys.is_some_and(|(_, defer)| defer)
+            && given.gateway.policy().children(table).next().is_some();
         let (mut count, mut deferred) = (0_i64, 0);
         self.each(&asked, changes, |changes, key, cells| {
             let mark = changes.mark();
             self.remove(changes, Some(partitions), visible, &key, cells)?;
             if parent
                 && let Err(err) =
-                    check_at_commit(changes, given.catalog, None, given.quota, |each| {
+                    check_at_commit(changes, given.gateway, None, given.quota, |each| {
                         each((table.id, &key, None, false))
                     })
             {
@@ -1045,14 +1036,13 @@ impl<'a> Rules<'a> {
         drop(others);
         let (filter, bound) = equal(self.table, &index.columns, &pick(&index.columns, row));
         let given = self.given;
-        let admin = Reader::admin();
-        let reader = visible.as_ref().map_or(&admin, |_| given.reader);
+        let gateway = match visible {
+            Some(_) => given.gateway.engine_read(),
+            None => given.gateway.as_engine(),
+        };
         let needed = vec![false; row.len()];
-        let mut asked = self.asked(Some(&filter), &bound, &[], &needed, reader);
-        if visible.is_some() {
-            asked.examined = None;
-        }
-        let found = query::rows_for_write(&asked, None, given.catalog, read, given.quota)?;
+        let asked = self.asked(Some(&filter), &bound, &[], &needed, gateway);
+        let found = query::rows_for_write(&asked, None, read, given.quota)?;
         Ok(found.is_some_and(|(rows, _)| rows.iter().any(|(key, _)| Some(key) != own)))
     }
 

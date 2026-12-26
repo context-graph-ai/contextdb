@@ -10,7 +10,7 @@ use crate::{
     },
     events::{self, CallOut, SinkAnswer, SinkResponse},
     memory::Lease,
-    query::{Reader, Visible},
+    query::{self, Gateway, Reader, Visible},
     schema::{Catalog, RowRead},
     store::{
         Access, Cell, ChangeSet, DeliveryFailure, DoneBy, EventRecord, Key, OwnedPendingId,
@@ -253,7 +253,9 @@ impl ProgramSink {
         {
             examined(open, &delivery)?;
             let mut held = open.quota.lease(0, "delivery")?;
-            let body = choose::prepare(snapshot.base(), &catalog, &reader, &delivery, &mut held);
+            let work = query::Work::unlimited(open.closing());
+            let gateway = Gateway::new(&reader, &catalog, &work);
+            let body = choose::prepare(snapshot.base(), gateway, &delivery, &mut held);
             Some(NextDelivery {
                 delivery,
                 body,
@@ -303,10 +305,10 @@ impl ProgramSink {
         {
             next.body = Ok(None);
             next.held = open.quota.lease(0, "delivery")?;
+            let stop = query::Work::unlimited(open.closing());
             next.body = choose::prepare(
                 changes.base(),
-                work.catalog,
-                &next.reader,
+                Gateway::new(&next.reader, work.catalog, &stop),
                 &next.delivery,
                 &mut next.held,
             );

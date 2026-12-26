@@ -722,7 +722,9 @@ impl<A> Database<A> {
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         let (open, reader) = (self.opened()?, &self.inner.reader);
         let (view, catalog) = open.newest()?;
-        let versions = row_versions(&view, &catalog, reader, &open.quota, (table, key, n));
+        let work = query::Work::unlimited(open.stop(open.generation()));
+        let gateway = query::Gateway::new(reader, &catalog, &work);
+        let versions = row_versions(&view, gateway, &open.quota, (table, key, n));
         query::handed(versions, Some(&view))
     }
 
@@ -864,10 +866,10 @@ impl<A> Database<A> {
             }
             if let Effect::Sets(at, n) = effect {
                 let quota = open.quota.for_statement();
-                return open.recorded(form.as_deref(), generation, |_| {
+                return open.recorded(form.as_deref(), generation, |counted| {
                     let result = (|| {
                         parse.grow(sql::planning(sql))?;
-                        open.admit_statement(&plan, reader, None)?;
+                        open.admit_statement(&plan, reader, None, counted)?;
                         quota.reset_peak(open.quota.used());
                         drop(parse);
                         open.set_sql(at, n, &quota, reader)
@@ -878,7 +880,8 @@ impl<A> Database<A> {
             if matches!(effect, Effect::Declares | Effect::WritesRows) {
                 // Checked before the writing turn and before `on_ddl`, so an unauthorized
                 // statement never waits for a turn, deletes old events, or reaches the plug-in.
-                let admit = || open.admit_statement(&plan, reader, None);
+                let trial = query::Work::unlimited(open.stop(generation));
+                let admit = || open.admit_statement(&plan, reader, None, &trial);
                 admit()?;
                 if effect == Effect::Declares {
                     open.host(|plugin| plugin.on_ddl(sql))?;
@@ -901,12 +904,16 @@ impl<A> Database<A> {
                     quota.reset_peak(open.quota.used().saturating_sub(quota.used()));
                     let now = system::now_millis(&*open.clock);
                     open.recorded(form.as_deref(), generation, |counted| {
-                        let examined =
-                            (mode == Erasure::Delete).then_some((&counted.examined, Some(counted)));
                         let staged = &mut staged;
+                        let catalog = staged.catalog.clone();
+                        let gateway = query::Gateway::new(reader, &catalog, counted);
+                        let gateway = match mode {
+                            Erasure::Purge => gateway.engine_read(),
+                            _ => gateway,
+                        };
                         let work = staged.work();
                         let result = crate::erase::stage(
-                            &open, selections, mode, params, work, now, examined,
+                            &open, selections, mode, params, work, now, gateway,
                         )
                         .map(|count| QueryResult::affected(count, counted.examined.get()))
                         .map(|done| done.evaluated(counted.evaluations.get()));
@@ -1055,12 +1062,10 @@ impl<A> Database<A> {
         let ((plan, parsing, _), open) = self.planned(sql)?;
         let (view, catalog) = open.newest()?;
         let now = system::now_millis(&*open.clock);
-        let (reader, quota, at) = (
-            &self.inner.reader,
-            &open.quota,
-            (now, None, parsing.bytes()),
-        );
-        query::explain(&plan, &HashMap::new(), &catalog, &view, reader, quota, at)
+        let work = query::Work::unlimited(open.stop(open.generation()));
+        let gateway = query::Gateway::new(&self.inner.reader, &catalog, &work);
+        let at = (now, parsing.bytes());
+        query::explain(&plan, &HashMap::new(), gateway, &view, &open.quota, at)
     }
 
     /// Lets go of the store, so that the next writer can open it. Every commit that returned is
@@ -1227,7 +1232,7 @@ impl Transaction<'_> {
         let _stage = crate::memory::Place::<0>::take();
         open.guard(
             &mut self.staged.borrow_mut().staged,
-            &self.db.reader,
+            (&self.db.reader, open.generation()),
             table,
             key_column,
             key_value,

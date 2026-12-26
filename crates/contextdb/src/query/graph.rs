@@ -125,7 +125,7 @@ impl<'a> Graph<'a> {
         output: &mut Lease,
         given_as: &'a mut Vec<ColumnDef>,
     ) -> Result<(Graph<'a>, Scope<'a>)> {
-        let (catalog, reader, quota) = (given.catalog, given.reader, given.quota);
+        let (catalog, gateway, quota) = (given.gateway.policy(), given.gateway, given.quota);
         let name = &pattern.edge_table;
         let edges = catalog.require_table(name)?;
         let column = |table: &Table, name: &str, column_type: ColumnType| {
@@ -152,7 +152,7 @@ impl<'a> Graph<'a> {
         let bytes = catalog.table_count() * (size_of::<&Table>() + size_of::<Visible>());
         let mut held = quota.lease(bytes as u64, "graph planning")?;
         let mut seeing = quota.lease(0, "query")?;
-        Visible::new(edges, catalog, reader, &mut seeing)?;
+        Visible::new(edges, gateway, &mut seeing)?;
 
         let (mut nodes, mut closed, mut searched) = (Vec::new(), Vec::new(), Vec::new());
         for table in catalog.tables() {
@@ -161,7 +161,7 @@ impl<'a> Graph<'a> {
             };
             let mut asked = vec![false; table.meta.columns.len()];
             let mut seeing = quota.lease(0, "query")?;
-            let needs_principal = match Visible::new(table, catalog, reader, &mut seeing) {
+            let needs_principal = match Visible::new(table, gateway, &mut seeing) {
                 Ok(visible) => {
                     visible.reads(&mut asked);
                     false
@@ -169,14 +169,14 @@ impl<'a> Graph<'a> {
                 Err(Error::PrincipalRequired { .. }) => true,
                 Err(other) => return Err(other),
             };
-            if keyed && !needs_principal && listed(given.allowed, &table.name) {
+            if keyed && !needs_principal && listed(gateway.tables(), &table.name) {
                 searched.push((table, id));
             }
             if !needs_principal && !asked.contains(&true) {
                 continue;
             }
             if !keyed {
-                if !listed(given.allowed, &table.name) {
+                if !listed(gateway.tables(), &table.name) {
                     return Err(Error::NodeIdNotIndexed);
                 }
                 return Err(Error::NodeTableIdNotIndexed {
@@ -283,9 +283,9 @@ impl<'a> Graph<'a> {
                 let at = at_end(edges, [*near, typed], node, &pattern.steps[0]);
                 let mut ctx = given.ctx;
                 ctx.params = at.as_ref().map_or(ctx.params, |(_, bound)| bound);
-                let visible = Visible::new(edges, catalog, reader, &mut seeing)?;
+                let visible = Visible::new(edges, gateway, &mut seeing)?;
                 let filter = at.as_ref().map(|(filter, _)| filter);
-                Source::new(edges, filter, &ctx, given.read, visible).say(&[], &[], &[])?;
+                Source::new(filter, &ctx, given.read, visible).say(&[], &[], &[])?;
             }
             let table = edges.name.clone();
             let unpinned = PlanLine::VertexNotPinned { table }.to_string();
@@ -528,7 +528,9 @@ impl<'a> Graph<'a> {
         }
         lease.grow(NODE)?;
         match self.hidden(node, lease)? {
-            Some(refusal) if named && disclosed(self.given.allowed, &refusal) => Err(refusal),
+            Some(refusal) if named && disclosed(self.given.gateway.tables(), &refusal) => {
+                Err(refusal)
+            }
             hidden => {
                 self.seen.borrow_mut().insert(node, hidden.is_none());
                 Ok(hidden.is_none())
@@ -559,7 +561,7 @@ impl<'a> Graph<'a> {
                     | Error::ScopeLabelViolation { .. }
                     | Error::AclDenied { .. }),
                 ) => {
-                    if disclosed(self.given.allowed, &refusal) {
+                    if disclosed(self.given.gateway.tables(), &refusal) {
                         return Ok(Some(refusal));
                     }
                     continue;
@@ -568,7 +570,7 @@ impl<'a> Graph<'a> {
             };
             if closed && carried {
                 let table = table.name.clone();
-                if listed(self.given.allowed, &table) {
+                if listed(self.given.gateway.tables(), &table) {
                     return Err(Error::PrincipalRequired { table });
                 }
             }
@@ -606,11 +608,12 @@ impl<'a> Graph<'a> {
         }
         // What the reader's filter holds for this read is given back with it.
         let mut seeing = given.quota.lease(0, "query")?;
-        let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
-        let count = listed(given.allowed, &table.name);
-        let source = Source::new(table, filter, &ctx, given.read, visible)
-            .counted(given.examined.filter(|_| count))
-            .reading(filtered, &taken);
+        let gateway = match listed(given.gateway.tables(), &table.name) {
+            true => given.gateway,
+            false => given.gateway.engine_read(),
+        };
+        let visible = Visible::new(table, gateway, &mut seeing)?;
+        let source = Source::new(filter, &ctx, given.read, visible).reading(filtered, &taken);
         let mut path = source.choose(&[], &[])?;
         path.one = wanted.is_empty();
         let mut more = true;

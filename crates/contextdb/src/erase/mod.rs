@@ -1,7 +1,7 @@
 //! One standalone removal, choosing from its first view and writing bounded parts.
 use crate::commit::{Erasure, OpenStore, Work};
 use crate::memory::Lease;
-use crate::query::{self, Visible};
+use crate::query::{self, Gateway, Visible};
 use crate::schema::{Catalog, Reference, Table};
 use crate::sql::{Expr, Plan, ast::Delete};
 use crate::stage::{self, Given, Rules};
@@ -20,7 +20,7 @@ pub(crate) fn stage(
     params: &HashMap<String, Value>,
     staged: Work<'_>,
     now: i64,
-    examined: crate::query::Counted<'_>,
+    gateway: Gateway<'_>,
 ) -> Result<u64> {
     let purge = mode == Erasure::Purge;
     let changes = staged.changes;
@@ -35,18 +35,16 @@ pub(crate) fn stage(
     let given = Given {
         part: Some(&part),
         params,
-        catalog: staged.catalog,
+        gateway,
         quota: staged.quota,
         kept: &kept,
-        reader: staged.reader,
         now,
         number: staged.number,
-        examined,
     };
     // Every table named is checked before anything is selected.
     let mut tables: Vec<&Table> = Vec::new();
     for selection in selections {
-        let named = given.catalog.require_table(&selection.table)?;
+        let named = given.gateway.policy().require_table(&selection.table)?;
         let table = || excerpt(&selection.table);
         if tables.iter().any(|t| t.id == named.id) {
             return Err(Error::TableListedTwice { table: table() });
@@ -62,7 +60,7 @@ pub(crate) fn stage(
         rows = Some(given.quota.peak_lease("removal row")?);
         let mut at = 0;
         while let Some(parent) = tables.get(at).copied() {
-            for (child, ..) in followers(given.catalog, parent) {
+            for (child, ..) in followers(given.gateway.policy(), parent) {
                 if !tables.iter().any(|t| t.id == child.id) {
                     tables.push(child);
                 }
@@ -77,7 +75,7 @@ pub(crate) fn stage(
         .map(|_| given.quota.lease(0, "visibility"))
         .collect::<Result<Vec<_>>>()?;
     for (table, seeing) in tables.iter().zip(&mut seeing) {
-        let visible = Visible::new(table, given.catalog, given.reader, seeing);
+        let visible = Visible::new(table, given.gateway, seeing);
         rules.insert(table.id, (Rules::of(table, &given)?, Some(visible)));
     }
     let count = std::cell::Cell::new(0);
@@ -89,11 +87,11 @@ pub(crate) fn stage(
                     (rules, seen): &mut Cached| {
         let mut visible = seen.take().unwrap()?;
         let needed = rules.removal_columns();
-        let asked = rules.asked(filter, params, &[], &needed, given.reader);
+        let asked = rules.asked(filter, params, &[], &needed, given.gateway);
         let mut named = Vec::new();
         let history = if purge {
             named.resize(needed.len(), false);
-            followed(given.catalog, table, &mut named)?
+            followed(given.gateway.policy(), table, &mut named)?
         } else {
             false
         };
@@ -137,6 +135,7 @@ pub(crate) fn stage(
     }
     *staged.erasing = mode;
     if !purge {
+        given.gateway.breaker().last_look()?;
         return Ok(count.get());
     }
     // Rounds until one takes nothing: the live children of each key taken, by an equality walk
@@ -181,13 +180,15 @@ pub(crate) fn stage(
         if limited.contains(&true) {
             continue;
         }
-        crate::vector::left_behind(&first, table, &mut |key| match first
-            .row(table.id, key, &mut rows)?
-        {
-            Some(_) => Ok(()),
-            None => changes.note(b'V', table.id, key),
+        crate::vector::left_behind(&first, table, &mut |key| {
+            given.gateway.breaker().passed(1, 0)?;
+            match first.row(table.id, key, &mut rows)? {
+                Some(_) => Ok(()),
+                None => changes.note(b'V', table.id, key),
+            }
         })?;
     }
+    given.gateway.breaker().last_look()?;
     Ok(count.get())
 }
 
@@ -207,9 +208,9 @@ fn rowless(
     filter: Option<Option<&Expr>>,
 ) -> Result<u64> {
     let (quota, width) = (given.quota, table.meta.columns.len());
-    let asked = rules.asked(filter.flatten(), given.params, &[], &[], given.reader);
+    let asked = rules.asked(filter.flatten(), given.params, &[], &[], given.gateway);
     let mut seeing = quota.lease(0, "visibility")?;
-    let mut visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
+    let mut visible = Visible::new(table, given.gateway, &mut seeing)?;
     let _masks = quota.lease(3 * width as u64, "purge columns")?;
     let mut condition = vec![false; width];
     if let Some(f) = filter.flatten() {
@@ -217,7 +218,8 @@ fn rowless(
     }
     // A missing condition column selects a visible saved copy for erasure.
     let mut parents = vec![false; width];
-    let history = followed(given.catalog, table, &mut parents)?.then_some(parents.as_slice());
+    let history =
+        followed(given.gateway.policy(), table, &mut parents)?.then_some(parents.as_slice());
     let mut wanted = condition.clone();
     for (used, &parent) in wanted.iter_mut().zip(&parents) {
         *used |= parent;
@@ -229,7 +231,9 @@ fn rowless(
         wanted[at] = true;
     }
     let follows = references.clone().next().is_some() && changes.has_note(b'M', table.id, quota)?;
+    let work = given.gateway.breaker();
     let mut passes = |changes: &mut ChangeSet, row: &[Value], undecidable| {
+        work.passed(1, row.iter().map(crate::types::heap_bytes).sum())?;
         if visible.hidden(row, first)?.is_some() {
             return Ok(false);
         }
@@ -255,7 +259,7 @@ fn rowless(
     };
     let mut held = quota.lease(0, "purge versions")?;
     let named = match filter.flatten() {
-        Some(_) if !follows => query::named_keys(&asked, given.catalog, first, &mut held)?,
+        Some(_) if !follows => query::named_keys(&asked, first, &mut held)?,
         _ => None,
     };
     let keys: Box<dyn Iterator<Item = Result<Key>>> = match &named {
@@ -265,6 +269,7 @@ fn rowless(
     let (mut cover, mut last, mut taken) = (quota.peak_lease("purge version")?, None, 0);
     for key in keys {
         let key = key?;
+        work.passed(1, 0)?;
         if last.as_ref() == Some(&key) || first.contains(table.id, &key)? {
             continue;
         }
@@ -290,7 +295,7 @@ fn rowless(
         }
     }
     let gone = crate::events::erase_gone(
-        (given.catalog, table),
+        (given.gateway.policy(), table),
         named.as_deref(),
         (&wanted, &condition),
         quota,
@@ -348,6 +353,7 @@ fn follow_versions(
 ) -> Result<()> {
     for version in versions {
         let (_, row) = version?;
+        given.gateway.breaker().passed(1, row.bytes)?;
         let mut held = given.quota.lease(row.bytes, "purge version")?;
         let cell = |at| table.cell(&row, at).into_owned();
         let values = loaded(changes.first(), wanted, cell, &mut held)?;
@@ -358,9 +364,11 @@ fn follow_versions(
 
 fn follow(changes: &mut ChangeSet, given: &Given, table: &Table, row: &[Value]) -> Result<()> {
     let quota = given.quota;
-    let everyone = query::Reader::admin();
-    let whole = Given::admin(given.params, given.catalog, quota, &everyone, given.kept);
-    for (child, at, r) in followers(given.catalog, table) {
+    let whole = Given {
+        gateway: given.gateway.as_engine(),
+        ..*given
+    };
+    for (child, at, r) in followers(given.gateway.policy(), table) {
         let column = |name: &String| Ok(row[table.column(name)?].clone());
         let columns = &r.parent_columns;
         let values = columns.iter().map(column).collect::<Result<Vec<_>>>()?;

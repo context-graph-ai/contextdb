@@ -119,6 +119,10 @@ pub(crate) struct StepContext<'a> {
 impl StepContext<'_> {
     /// What the job waits for after this error. A refusal of memory tells what the step takes.
     pub(crate) fn stopped_by(&mut self, error: Error) -> JobState {
+        // The store is closing: the step is worked out again after the next open.
+        if let Error::StoreClosed { .. } = error {
+            return JobState::MoreToDo;
+        }
         if let Error::MemoryLimitExceeded { limit_bytes, .. } = error {
             let [half, whole] = [false, true].map(|whole| self.store.quota.share(whole));
             self.counts.beside = limit_bytes == half && half < whole;

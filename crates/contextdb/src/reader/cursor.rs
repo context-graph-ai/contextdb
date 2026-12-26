@@ -42,8 +42,11 @@ impl Cursor {
         let mut work = query::Work::new(
             &session.limits,
             &*session.clock,
-            &session.stop,
-            (session.observer.as_deref(), crate::maintenance::verify),
+            query::Stop::from_now(&session.stop),
+            (
+                session.observer.as_deref(),
+                Some(crate::maintenance::verify),
+            ),
         );
         let sinks = WriterSinks::new(session.live.as_ref());
         let connected = sinks.connected();
@@ -81,6 +84,7 @@ impl Cursor {
                 params,
                 sql.len(),
                 (view, catalog, session.reader.clone(), quota.clone(), now),
+                &work,
             )
         })();
         let result = work.finish(result);
@@ -140,8 +144,8 @@ impl Cursor {
         let mut work = query::Work::new(
             &self.limits,
             &*self.clock,
-            &self.stop,
-            (self.observer.as_deref(), crate::maintenance::verify),
+            query::Stop::from_now(&self.stop),
+            (self.observer.as_deref(), Some(crate::maintenance::verify)),
         )
         .paged(Some(store.pages()));
         let sinks = WriterSinks::new(self.live.as_ref());

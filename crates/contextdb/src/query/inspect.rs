@@ -3,15 +3,15 @@
 use crate::settings::{DiskLimit, MemoryLimit, UnindexedVectorLimit};
 use crate::types::excerpt;
 use crate::user_texts::{PlanLine, Quantity, Recovery};
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use serde_json::json;
 
 use super::expression::{EvalContext, Kept};
 use super::plan::{self, Given};
 use super::search::{self, Scope, Search};
-use super::{QueryResult, Reader, Visible};
+use super::{Gateway, QueryResult, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
 use crate::schema::{
@@ -127,21 +127,14 @@ const SIZE_FIELDS: [&str; 8] = [
 ];
 
 pub(crate) struct Source<'a> {
-    catalog: &'a Catalog,
-    statements: Option<&'a super::Statements>,
-    /// The statement's work, its reader, its parameters and the time it reads as now.
+    gateway: Gateway<'a>,
+    /// Its rows are results counted here; `None` for a cursor, whose pages count their own.
     work: Option<&'a super::Work<'a>>,
-    reader: &'a Reader,
     params: &'a HashMap<String, Value>,
     now: i64,
     read: &'a dyn Read,
-    allowed: Option<&'a BTreeSet<String>>,
     quota: &'a Quota,
     held: &'a mut Lease,
-    limits: Option<&'a super::ReadLimits>,
-    verify: Option<super::Verify>,
-    connected: Option<super::Connected<'a>>,
-    status_mode: crate::types::StatusMode,
 }
 pub(crate) type Push<'a> = &'a mut dyn FnMut(Vec<Value>) -> Result<()>;
 type ReportRow<'a> = &'a mut dyn FnMut(Vec<Value>, Option<(&mut Lease, u64)>) -> Result<()>;
@@ -176,7 +169,7 @@ const fn report_fill(report: crate::sql::ast::Report) -> (&'static [&'static str
 
 pub(super) fn show(
     plan: &Plan,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     read: &dyn Read,
     (quota, work, settings, parsing): (
         &Quota,
@@ -184,13 +177,7 @@ pub(super) fn show(
         Option<super::Settings<'_>>,
         u64,
     ),
-    allowed: Option<&BTreeSet<String>>,
-    (verify, connected, status_mode): (
-        Option<super::Verify>,
-        Option<super::Connected<'_>>,
-        crate::types::StatusMode,
-    ),
-    (reader, params, now): (&Reader, &HashMap<String, Value>, i64),
+    (params, now): (&HashMap<String, Value>, i64),
 ) -> Result<Option<QueryResult>> {
     // The partitions read are held until their rows are made.
     let held = &mut quota.lease(0, "query")?;
@@ -284,22 +271,13 @@ pub(super) fn show(
 
         Plan::ShowReport(show) => {
             let from = &mut Source {
-                catalog,
-                statements: work.and_then(|work| work.statements),
+                gateway,
                 work,
-                reader,
                 params,
                 now,
                 read,
-                allowed,
                 quota,
                 held,
-                limits: work
-                    .filter(|work| work.pages.is_some())
-                    .map(|work| work.limits),
-                verify,
-                connected,
-                status_mode,
             };
             let (fields, fill) = report_fill(show.report);
             fill(show, from, &mut push)?;
@@ -347,8 +325,8 @@ fn jobs(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
 fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let view = from.read.committed();
     let mut held = from.quota.lease(0, "SHOW SINKS")?;
-    let reported = ReportedJobs::read(view, from.status_mode, from.held)?;
-    for (declared, _) in from.catalog.named_values() {
+    let reported = ReportedJobs::read(view, from.gateway.breaker().status_mode, from.held)?;
+    for (declared, _) in from.gateway.policy().named_values() {
         let crate::sql::ast::NamedDeclaration::Sink(sink) = declared else {
             continue;
         };
@@ -366,7 +344,11 @@ fn sinks(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
         })?;
         let id = |id: crate::types::event::EventId| text(&id.to_string());
         // A function sink has no host connection; it reads false whenever a writer is known.
-        let connected = from.connected.map(|connected| connected(sink));
+        let connected = from
+            .gateway
+            .breaker()
+            .connected
+            .map(|connected| connected(sink));
         let state = run_state(
             position.is_some_and(|p| p.suspended),
             (connected.map(|connected| sink.can_run(connected)))
@@ -416,20 +398,22 @@ fn store_id(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
 fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     use crate::sql::ast::NamedDeclaration::{Function, Schedule};
     let reported = match show.report {
-        Report::Schedules => {
-            ReportedJobs::read(from.read.committed(), from.status_mode, from.held)?
-        }
+        Report::Schedules => ReportedJobs::read(
+            from.read.committed(),
+            from.gateway.breaker().status_mode,
+            from.held,
+        )?,
         _ => ReportedJobs::default(),
     };
-    for (declared, _) in from.catalog.named_values() {
+    for (declared, _) in from.gateway.policy().named_values() {
         let (name, detail) = match (show.report, declared) {
             (Report::Schedules, Schedule(s)) => {
-                let Some(due) = from.catalog.schedules.get(&s.name) else {
+                let Some(due) = from.gateway.policy().schedules.get(&s.name) else {
                     continue;
                 };
                 let state = run_state(
                     due.suspended,
-                    (from.status_mode.can_run(&s.kind))
+                    (from.gateway.breaker().status_mode.can_run(&s.kind))
                         .or_else(|| reported.can_run("schedule", &s.name)),
                 );
                 push(
@@ -457,23 +441,16 @@ fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Resu
 }
 
 fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    let (kept, evaluated) = (
-        Kept::new(from.quota.peak_lease("expression evaluation")?),
-        Cell::new(0),
-    );
+    let kept = Kept::new(from.quota.peak_lease("expression evaluation")?);
     let room = crate::store::Working::new(from.read.committed());
     let mut ctx = EvalContext::new(from.params, from.now, &kept);
     ctx.disk = Some(&room);
     let given = Given {
-        allowed: from.allowed,
         params: from.params,
-        catalog: from.catalog,
+        gateway: from.gateway,
         read: from.read,
-        reader: from.reader,
         quota: from.quota,
         ctx,
-        evaluations: from.work.map_or(&evaluated, |work| &work.evaluations),
-        examined: from.work.map(|work| (&work.examined, Some(work))),
         named: None,
         bound: None,
     };
@@ -491,7 +468,7 @@ fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()>
 }
 fn indexes(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
-    for (table, column) in columns(from.catalog, None, from.allowed)? {
+    for (table, column) in columns(from.gateway, None)? {
         let parts = vector::partitions(read, column, table.dimension(column).get(), 0, None, held)?;
         let row = index_row(table, column, &parts);
         let row = row.ok_or_else(|| read.damaged(Damage::VectorCount))?;
@@ -502,7 +479,7 @@ fn indexes(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
 fn parts(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let (read, held) = (from.read, &mut *from.held);
     let (mut skip, mut left) = (show.offset, show.limit);
-    for (table, column) in columns(from.catalog, show.column.as_ref(), from.allowed)? {
+    for (table, column) in columns(from.gateway, show.column.as_ref())? {
         let dimension = table.dimension(column).get();
         let parts = vector::partitions(read, column, dimension, skip, left, held)?;
         let has = read.vector_number(VectorNumber::Partitions(column.id))?;
@@ -515,9 +492,10 @@ fn parts(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> 
     Ok(())
 }
 fn share(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    let Some(l) = from.limits else {
+    let Some(work) = from.work.filter(|work| work.pages.is_some()) else {
         return push(vec![Value::Null; 5], None);
     };
+    let l = work.limits;
     use crate::types::Ceiling;
     let limit = crate::memory::reader_ceiling(l.memory);
     let share = l.cache_share;
@@ -536,12 +514,13 @@ fn share(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     push(row, None)
 }
 fn runs(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
-    from.statements
+    from.work
+        .and_then(|work| work.statements)
         .map_or(Ok(()), |kept| kept.rows(show, &mut |row| push(row, None)))
 }
 fn content(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     // Every handle's statement and cursor page gives the check.
-    let Some(verify) = from.verify else {
+    let Some(verify) = from.gateway.breaker().verify else {
         return Ok(());
     };
     let view = from.read.committed();
@@ -569,10 +548,10 @@ fn content(_: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
 /// The VECTOR column after `FOR`, or every VECTOR column in the order of table name and
 /// column.
 fn columns<'a>(
-    catalog: &'a Catalog,
+    gateway: Gateway<'a>,
     named: Option<&(String, String)>,
-    allowed: Option<&BTreeSet<String>>,
 ) -> Result<Vec<(&'a Table, &'a VectorColumn)>> {
+    let (catalog, allowed) = (gateway.policy(), gateway.tables());
     if let Some((table, column)) = named {
         let table = catalog.require_table(table)?;
         let index = VectorIndexRef {
@@ -761,15 +740,13 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
 pub(crate) fn explain(
     plan: &Plan,
     params: &HashMap<String, Value>,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     read: &dyn Read,
-    reader: &Reader,
     quota: &Quota,
-    (now, work, parsing): (i64, Option<&super::Work<'_>>, u64),
+    (now, parsing): (i64, u64),
 ) -> Result<crate::Owned<String>> {
-    let allowed = work.and_then(|work| work.limits.tables.as_ref());
-    let given = (catalog, read, reader, quota);
-    let (said, mut held) = check_and_explain(plan, params, given, (now, allowed, Some(parsing)))?;
+    let given = (gateway.engine_read(), read, quota);
+    let (said, mut held) = check_and_explain(plan, params, given, (now, Some(parsing)))?;
     if said.is_empty() {
         return Err(Error::ExplainNotSupported);
     }
@@ -785,7 +762,7 @@ pub(crate) fn explain(
 /// when the trigger or sink runs the plan.
 pub(crate) fn check_function(
     function: &Function,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     read: &dyn Read,
     quota: &Quota,
 ) -> Result<()> {
@@ -803,7 +780,7 @@ pub(crate) fn check_function(
     let mut params = HashMap::new();
     let mut has_text = false;
     if let RowRead::Columns { table, columns } = &function.reads {
-        let firing = catalog.require_table(table)?;
+        let firing = gateway.policy().require_table(table)?;
         let entry = crate::memory::node::<(String, Value)>() + 1;
         held.grow(
             columns
@@ -853,8 +830,7 @@ pub(crate) fn check_function(
             }
         });
     }
-    let given = (catalog, read, &Reader::admin(), quota);
-    check_and_explain(&plan, &params, given, (0, None, None)).map(drop)
+    check_and_explain(&plan, &params, (gateway, read, quota), (0, None)).map(drop)
 }
 
 /// Runs the checks EXPLAIN runs on `plan`, with `params` bound and no row read, and returns the
@@ -863,9 +839,10 @@ pub(crate) fn check_function(
 fn check_and_explain(
     plan: &Plan,
     params: &HashMap<String, Value>,
-    (catalog, read, reader, quota): (&Catalog, &dyn Read, &Reader, &Quota),
-    (now, allowed, parsing): (i64, Option<&BTreeSet<String>>, Option<u64>),
+    (gateway, read, quota): (Gateway<'_>, &dyn Read, &Quota),
+    (now, parsing): (i64, Option<u64>),
 ) -> Result<(Vec<String>, Lease)> {
+    let catalog = gateway.policy();
     let named = subquery::tables_read(plan, Some(catalog), None)?;
     let bytes: u64 = named
         .iter()
@@ -878,15 +855,11 @@ fn check_and_explain(
     let mut ctx = EvalContext::new(params, now, &kept);
     (ctx.said, ctx.explained, ctx.held) = (Some(&said), parsing.map(|_| plan), Some(&held));
     let given = Given {
-        allowed,
         params,
-        catalog,
+        gateway,
         read,
-        reader,
         quota,
         ctx,
-        evaluations: &Cell::default(),
-        examined: None,
         named: None,
         bound: None,
     };
@@ -921,11 +894,11 @@ fn check_and_explain(
 /// Says the path the rows of the table `name` that pass `filter` are read by, with no index
 /// over a column `set` assigns walked.
 fn path(given: &Given, name: &str, filter: Option<&Expr>, set: &[(String, Expr)]) -> Result<()> {
-    let table = given.catalog.require_table(name)?;
+    let table = given.gateway.policy().require_table(name)?;
     let set = table.targets(set.iter().map(|(name, _)| name))?;
     let mut filter_lease = given.quota.lease(0, "query")?;
-    let visible = Visible::new(table, given.catalog, given.reader, &mut filter_lease)?;
-    let source = table::Source::new(table, filter, &given.ctx, given.read, visible);
+    let visible = Visible::new(table, given.gateway, &mut filter_lease)?;
+    let source = table::Source::new(filter, &given.ctx, given.read, visible);
     source.say(&[], &[], &set)
 }
 
@@ -934,7 +907,7 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let (table, vector, select, given) = (search.table, search.vector, search.select, search.given);
     let further = usize::from(select.order_by.len() > 1);
     let k = search.most.saturating_add(further);
-    let (mode, reader) = (&select.use_vector, given.reader);
+    let (mode, reader) = (&select.use_vector, given.gateway.identity());
     let (bound, filter) = search::bound(select, &given.ctx);
     let mode = mode.unwrap_or_else(|| vector.mode());
     let scope = Scope::new(table, search.qualifier, vector, given);
@@ -1006,8 +979,8 @@ pub(super) fn searched(search: &Search) -> Result<String> {
         });
     }
     let mut filter_lease = given.quota.lease(0, "query")?;
-    let visible = Visible::new(table, given.catalog, reader, &mut filter_lease)?;
-    let source = table::Source::new(table, filter.as_ref(), &given.ctx, given.read, visible);
+    let visible = Visible::new(table, given.gateway, &mut filter_lease)?;
+    let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
     let named = rest.is_some() && search::reads_named_keys(&source.choose(&[], &[])?, mode);

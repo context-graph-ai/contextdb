@@ -2,9 +2,9 @@
 
 use super::expression::{EvalContext, reads};
 use super::table::{Place, Reach, Source};
-use super::visible::{Reader, Visible};
+use super::visible::{Gateway, Visible};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Table};
+use crate::schema::Table;
 use crate::sql::Expr;
 use crate::store::{Cell, Key, Read};
 use crate::types::{Result, Value};
@@ -20,8 +20,7 @@ pub(crate) struct Asked<'a> {
     /// The columns the caller reads. A large value in any other column is handed over as the
     /// cell it is stored as and never loaded.
     pub needed: &'a [bool],
-    pub reader: &'a Reader,
-    pub examined: super::Counted<'a>,
+    pub gateway: Gateway<'a>,
     /// What the filter is worked out with: the statement's time and the values of its SELECTs.
     pub ctx: EvalContext<'a>,
 }
@@ -45,7 +44,6 @@ pub(crate) type Batch = Vec<(Key, Vec<Cell>)>;
 pub(crate) fn rows_for_write(
     asked: &Asked,
     place: Option<&mut Option<Place>>,
-    catalog: &Catalog,
     read: &dyn Read,
     quota: &Quota,
 ) -> Result<Option<(Batch, Lease)>> {
@@ -55,7 +53,7 @@ pub(crate) fn rows_for_write(
         batch.push((key, cells));
         Ok(batch.len() < BATCH)
     };
-    walk_for_write(asked, place, catalog, read, &mut lease, &mut keep)?;
+    walk_for_write(asked, place, read, &mut lease, &mut keep)?;
     Ok((!batch.is_empty()).then_some((batch, lease)))
 }
 
@@ -63,7 +61,6 @@ pub(crate) fn rows_for_write(
 pub(crate) fn walk_for_write(
     asked: &Asked,
     place: Option<&mut Option<Place>>,
-    catalog: &Catalog,
     read: &dyn Read,
     lease: &mut Lease,
     each: &mut impl FnMut((Key, Vec<Cell>, u64), &mut Lease) -> Result<bool>,
@@ -80,10 +77,8 @@ pub(crate) fn walk_for_write(
     }
     // What the reader's filter holds is given back when the batch is found.
     let mut seeing = lease.split(0);
-    let visible = Visible::new(table, catalog, asked.reader, &mut seeing)?;
-    let source = Source::new(table, filter, &asked.ctx, read, visible)
-        .counted(asked.examined)
-        .reading(filtered, asked.needed);
+    let visible = Visible::new(table, asked.gateway, &mut seeing)?;
+    let source = Source::new(filter, &asked.ctx, read, visible).reading(filtered, asked.needed);
     let mut path = source.choose(&[], asked.assigned)?;
     path.one = false;
     if let Some(keys) = asked.keys {
@@ -112,12 +107,11 @@ pub(crate) fn walk_for_write(
 /// filter is still to be tested on what each holds.
 pub(crate) fn named_keys(
     asked: &Asked,
-    catalog: &Catalog,
     read: &dyn Read,
     lease: &mut Lease,
 ) -> Result<Option<Vec<Key>>> {
-    let visible = Visible::new(asked.table, catalog, asked.reader, lease)?;
-    let source = Source::new(asked.table, asked.filter, &asked.ctx, read, visible);
+    let visible = Visible::new(asked.table, asked.gateway, lease)?;
+    let source = Source::new(asked.filter, &asked.ctx, read, visible);
     let path = source.choose(&[], &[])?;
     Ok(match path.reach {
         Reach::Keys(keys) => Some(keys),

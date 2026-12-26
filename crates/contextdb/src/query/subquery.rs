@@ -357,11 +357,11 @@ pub(super) fn written(plan: &Plan, given: &Given, held: &mut Lease) -> Result<Va
         return Ok(Vec::new());
     };
     // A reader the written table refuses is refused before any SELECT of the statement.
-    let table = given.catalog.require_table(name)?;
+    let table = given.gateway.policy().require_table(name)?;
     let mut filter_lease = given
         .quota
         .lease(table.heap + 32 * table.meta.columns.len() as u64, "query")?;
-    Visible::new(table, given.catalog, given.reader, &mut filter_lease)?;
+    Visible::new(table, given.gateway, &mut filter_lease)?;
     let mut found = Vec::new();
     exprs.iter().for_each(|expr| gather(expr, &mut found));
     let mut pass = Pass {

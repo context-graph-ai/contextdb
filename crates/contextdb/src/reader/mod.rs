@@ -96,12 +96,11 @@ pub struct RowVersions {
 
 pub(crate) fn row_versions(
     view: &View,
-    catalog: &Catalog,
-    reader: &query::Reader,
+    gateway: query::Gateway<'_>,
     quota: &Quota,
     (name, key, limit): (&str, &[Value], usize),
 ) -> Result<RowVersions> {
-    let table = catalog.require_table(name)?;
+    let table = gateway.policy().require_table(name)?;
     if key.len() != table.key.len() || key.is_empty() {
         return Err(Error::KeyValueCount {
             table: excerpt(name),
@@ -115,7 +114,7 @@ pub(crate) fn row_versions(
     let key = Key::from_values(&key.collect::<Result<Vec<_>>>()?, &[])?;
     let mut held = quota.lease(0, "versions")?;
     let mut seeing = quota.lease(0, "visibility")?;
-    let mut visible = query::Visible::new(table, catalog, reader, &mut seeing)?;
+    let mut visible = query::Visible::new(table, gateway, &mut seeing)?;
     let width = table.meta.columns.len();
     let _mask = quota.lease(width as u64, "visibility columns")?;
     let mut needed = vec![false; width];
@@ -123,6 +122,7 @@ pub(crate) fn row_versions(
     let (mut cover, mut rows, mut more) = (quota.peak_lease("versions")?, Vec::new(), false);
     for row in view.versions(table.id, &key, &mut cover)? {
         let (commit, row) = row?;
+        gateway.breaker().passed(1, row.bytes)?;
         let mut decoded = held.split(0);
         decoded.grow(((width + 1) * size_of::<Value>()) as u64)?;
         let mut values = vec![Value::Null; width + 1];
@@ -327,8 +327,8 @@ impl ReadSession {
         let mut work = query::Work::new(
             &self.limits,
             &*self.clock,
-            &self.stop,
-            (self.observer.as_deref(), crate::maintenance::verify),
+            query::Stop::from_now(&self.stop),
+            (self.observer.as_deref(), Some(crate::maintenance::verify)),
         )
         .paged(Some(self.store.pages()));
         work.statements = Some(&self.statements);
@@ -352,11 +352,10 @@ impl ReadSession {
             query::run(
                 &plan,
                 params,
-                &catalog,
+                query::Gateway::new(&self.reader, &catalog, &work),
                 view,
-                &self.reader,
                 &self.quota,
-                (now, Some(&work), None, (parsing.bytes(), parse_bytes)),
+                (now, None, (parsing.bytes(), parse_bytes)),
             )
         })();
         let result = work.finish(result);
@@ -488,7 +487,9 @@ impl ReadSession {
     pub fn row_versions(&self, table: &str, key: &[Value], n: usize) -> Result<RowVersions> {
         self.check_tables(std::iter::once(table))?;
         let (view, catalog) = self.newest()?.newest(&*self.store, &self.quota)?;
-        let versions = row_versions(&view, &catalog, &self.reader, &self.quota, (table, key, n));
+        let work = query::Work::unlimited(query::Stop::from_now(&self.stop));
+        let gateway = query::Gateway::new(&self.reader, &catalog, &work);
+        let versions = row_versions(&view, gateway, &self.quota, (table, key, n));
         handoff((&self.store, self.writer.as_ref()), Some(&view), versions)
     }
     /// The newest declaration, as executable SQL.

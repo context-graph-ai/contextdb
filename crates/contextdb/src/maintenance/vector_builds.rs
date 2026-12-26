@@ -121,8 +121,6 @@ impl EngineJob for IndexBuild {
         let save = match prepared {
             Ok(Some(step)) => save_step(step, open),
             Ok(None) => return Ok(JobState::Done),
-            // The store is closing: the step is worked out again after the next open.
-            Err(Error::StoreClosed { .. }) => return Ok(JobState::MoreToDo),
             Err(error) => Err(error),
         };
         match save {

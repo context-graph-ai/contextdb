@@ -31,6 +31,7 @@ impl CursorRows {
         params: &HashMap<String, Value>,
         _text_bytes: usize,
         (view, catalog, reader, quota, now): (View, Arc<Catalog>, Reader, Quota, i64),
+        work: &Work<'_>,
     ) -> Result<Self> {
         let (left, offset) = match &plan {
             Plan::Select(select) => plan::limits(select, params)?,
@@ -48,12 +49,10 @@ impl CursorRows {
         let whole = if matches!(&plan, Plan::ShowSetting(at) if at.start == MemoryLimit as usize) {
             inspect::show(
                 &plan,
-                &catalog,
+                Gateway::new(&reader, &catalog, work),
                 &view,
                 (&quota, None, None, parsing.bytes()),
-                None,
-                (None, None, crate::types::StatusMode::Offline),
-                (&reader, params, now),
+                (params, now),
             )?
         } else {
             None
@@ -98,15 +97,14 @@ impl CursorRows {
         self.view.valid()?;
         // A page is never longer than an answer may be.
         let full = bytes.min(work.limits.result_bytes.unwrap_or(u64::MAX));
+        let gateway = Gateway::new(&self.reader, &self.catalog, work);
         if self.whole.is_none() && self.events.is_none() && !matches!(self.plan, Plan::Select(_)) {
             self.whole = inspect::show(
                 &self.plan,
-                &self.catalog,
+                gateway,
                 &self.view,
                 (&self.quota, None, None, self._parsing.bytes()),
-                work.limits.tables.as_ref(),
-                (Some(work.verify), work.connected, work.status_mode),
-                (&self.reader, &self.params, self.now),
+                (&self.params, self.now),
             )?;
         }
         if let Some(whole) = &mut self.whole {
@@ -149,15 +147,11 @@ impl CursorRows {
         let mut ctx = EvalContext::new(&self.params, self.now, &kept);
         ctx.disk = Some(&room);
         let given = Given {
-            allowed: work.limits.tables.as_ref(),
             params: &self.params,
-            catalog: &self.catalog,
+            gateway,
             read: &self.view,
-            reader: &self.reader,
             quota: &self.quota,
             ctx,
-            evaluations: &work.evaluations,
-            examined: Some((&work.examined, Some(work))),
             named: None,
             bound: None,
         };

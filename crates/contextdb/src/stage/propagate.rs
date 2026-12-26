@@ -15,7 +15,7 @@
 //! No step is held: each is queued as a note, and the followers end parts as the statement does.
 
 use super::{Given, Part, Rules, split};
-use crate::query::{Kept, Reader, Visible, equal};
+use crate::query::{Gateway, Kept, Visible, equal};
 use crate::schema::Table;
 use crate::sql::ast::{EdgePropagation, Propagation};
 use crate::store::{Beside, ChangeSet, Key, Read, put_value, read_value};
@@ -64,7 +64,7 @@ impl Rules<'_> {
             }
             changes.queue(STEP, follower.id, &Key::from_bytes(&note))
         };
-        for child in self.given.catalog.children(table) {
+        for child in self.given.gateway.policy().children(table) {
             for (place, reference) in child.rules.references.iter().enumerate() {
                 let rule = reference.on_state.as_ref();
                 if reference.parent == table.name && rule.is_some_and(|r| r.on_state == *state) {
@@ -88,7 +88,7 @@ struct Walk<'a> {
     /// What the statement is run with, read as a handle that is shown every row.
     given: &'a Given<'a>,
     /// Who writes the rows that follow.
-    writer: &'a Reader,
+    writer: Gateway<'a>,
     /// How the statement ends a part: between two batches of the rows that follow.
     part: Option<Part<'a>>,
     /// The number of edges between the step's rows and a row the statement changed.
@@ -108,18 +108,15 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
         return Ok(());
     }
     changes.operation = Some(crate::types::RowOperation::Update);
-    let admin = Reader::admin();
-    let narrowed = !rules.given.reader.is_admin();
     // A follower is read as the rows stand, never from the moment the set began at.
     let given = Given {
-        reader: &admin,
-        examined: rules.given.examined.filter(|_| !narrowed),
+        gateway: rules.given.gateway.as_engine(),
         part: None,
         ..*rules.given
     };
     let mut walk = Walk {
         given: &given,
-        writer: rules.given.reader,
+        writer: rules.given.gateway,
         part: rules.part(changes),
         depth: 1,
     };
@@ -130,7 +127,7 @@ pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Ta
         if u64::from_be_bytes(after[1..9].try_into().unwrap()) > last {
             (walk.depth, last) = (walk.depth + 1, changes.queued);
         }
-        let table = given.catalog.by_id(id);
+        let table = given.gateway.policy().by_id(id);
         let table = table.expect("a step names a table of the statement's catalog");
         let (via, mut rest) = step.as_bytes().split_at(5);
         let place = u32::from_be_bytes(via[1..].try_into().unwrap()) as usize;
@@ -179,7 +176,7 @@ impl Walk<'_> {
             ..*self.given
         };
         let key = [table.column("id")?];
-        for edges in given.catalog.edges() {
+        for edges in given.gateway.policy().edges() {
             let ends = [edges.column("source_id")?, edges.column("target_id")?];
             let kind = edges.column("edge_type")?;
             let rules = Rules::of(edges, given)?;
@@ -190,7 +187,7 @@ impl Walk<'_> {
                 let values = [id.clone(), Value::Text(edge.edge_type.clone())];
                 let (filter, bound) = equal(edges, &[ends[near], kind], &values);
                 let needed = vec![false; edges.meta.columns.len()];
-                let asked = rules.asked(Some(&filter), &bound, &[], &needed, given.reader);
+                let asked = rules.asked(Some(&filter), &bound, &[], &needed, given.gateway);
                 rules.paged(&asked, changes, self.part, |changes, _, cells| {
                     let other = split(cells).0.swap_remove(ends[far]);
                     self.shift(table, &key, &[other], &edge.rule, changes, partitions)
@@ -229,7 +226,7 @@ impl Walk<'_> {
         };
         let rules = Rules::of(table, given)?;
         let mut seeing = given.quota.lease(0, "query")?;
-        let mut visible = Visible::new(table, given.catalog, self.writer, &mut seeing)?;
+        let mut visible = Visible::new(table, self.writer, &mut seeing)?;
         // What the write of a row reads when its state is all that changes.
         let mut needed = vec![false; table.meta.columns.len()];
         visible.reads(&mut needed);
@@ -239,7 +236,7 @@ impl Walk<'_> {
         }
         let (filter, bound) = equal(table, columns, values);
         let assigned = state.as_slice();
-        let asked = rules.asked(Some(&filter), &bound, assigned, &needed, given.reader);
+        let asked = rules.asked(Some(&filter), &bound, assigned, &needed, given.gateway);
         let mut cover = given.quota.peak_lease("propagated row")?;
         let to = Value::Text(rule.set.clone());
         rules.paged(&asked, changes, self.part, |changes, key, cells| {

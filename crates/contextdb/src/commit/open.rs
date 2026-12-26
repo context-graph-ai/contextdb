@@ -1,6 +1,7 @@
 //! What an open store does for its handles.
 
 use super::*;
+use crate::query::Gateway;
 use crate::settings::{Declared, MemoryLimit, Setting};
 use crate::sql::ast::{AlterAction, NamedDeclaration};
 use crate::store::DiskMeasurement;
@@ -68,6 +69,14 @@ impl OpenStore {
         } else {
             &self.cancelled
         }
+    }
+    /// What stops a statement that began when the count of cancels was `generation`.
+    pub(crate) fn stop(&self, generation: u64) -> query::Stop<'_> {
+        query::Stop::Cancel(self.statement_cancels(), generation)
+    }
+    /// What stops a job.
+    pub(crate) fn closing(&self) -> query::Stop<'_> {
+        query::Stop::Closing(&self.signal, self.path())
     }
     /// A view of the newest commit and the tables declared as of it.
     pub(crate) fn newest(&self) -> Result<(View, Arc<Catalog>)> {
@@ -152,15 +161,9 @@ impl OpenStore {
         generation: u64,
         run: impl FnOnce(&query::Work) -> (Result<QueryResult>, u64),
     ) -> Result<QueryResult> {
-        let limits = crate::query::ReadLimits::unlimited();
         let connected = |sink: &crate::types::SinkDecl| self.deliveries.connected(sink);
-        let mut counted = query::Work::new(
-            &limits,
-            &*self.clock,
-            self.statement_cancels(),
-            (None, self.verify),
-        )
-        .since(generation);
+        let mut counted = query::Work::unlimited(self.stop(generation));
+        counted.verify = Some(self.verify);
         counted.connected = Some(&connected);
         let opened_without_code = self.triggers.without_code;
         counted.status_mode = crate::types::StatusMode::Live {
@@ -185,6 +188,7 @@ impl OpenStore {
         plan: &Plan,
         reader: &query::Reader,
         staged: Option<&Staged>,
+        work: &query::Work<'_>,
     ) -> Result<()> {
         admin(reader, plan.admin_only())?;
         if let Plan::DeclareNamed(decl, _) = plan {
@@ -210,7 +214,7 @@ impl OpenStore {
             schema::check_statement_dependencies(plan, catalog, &self.quota)?;
             self.check_sink_kind(view, catalog, plan, None)?;
             if plan.effect() == Effect::Declares {
-                self.rehearse_declaration(plan, catalog, view)?;
+                self.rehearse_declaration(plan, (catalog, view), work)?;
             }
         }
         if self.triggers.without_code
@@ -223,7 +227,12 @@ impl OpenStore {
 
     /// Rehearse the catalog change before the writing turn deletes old events.
     /// Only execution fills indexes and kept counts from the existing rows.
-    fn rehearse_declaration(&self, plan: &Plan, catalog: &Catalog, view: &View) -> Result<()> {
+    fn rehearse_declaration(
+        &self,
+        plan: &Plan,
+        (catalog, view): (&Catalog, &View),
+        work: &query::Work<'_>,
+    ) -> Result<()> {
         // An existing sink with no dependencies left can be dropped. Staging its removal
         // here would hold the whole backlog in memory instead of streaming it under the turn.
         if let Plan::DropNamed {
@@ -247,7 +256,8 @@ impl OpenStore {
             _ => 0,
         };
         let mut changes = ChangeSet::new(view.clone(), &self.quota)?;
-        let declared = Self::declare_schema(&resolved, catalog, &mut changes, &self.quota, now)?;
+        let declared =
+            Self::declare_schema(&resolved, catalog, &mut changes, (&self.quota, now, work))?;
         schema::check_declared(&resolved, &declared.catalog)
     }
 
@@ -270,7 +280,7 @@ impl OpenStore {
         parsing.grow(sql::planning(text))?;
         // One time for the whole statement.
         let now = system::now_millis(&*self.clock);
-        self.admit_statement(plan, reader, Some(staged))?;
+        self.admit_statement(plan, reader, Some(staged), counted)?;
         if !matches!(plan.effect(), Effect::Reads) {
             staged
                 .quota
@@ -289,8 +299,7 @@ impl OpenStore {
                     &plan,
                     &staged.catalog,
                     &mut staged.changes,
-                    &staged.quota,
-                    now,
+                    (&staged.quota, now, counted),
                 )?;
                 let kept = Declaration {
                     plan,
@@ -321,13 +330,11 @@ impl OpenStore {
                 let given = stage::Given {
                     part: (!self.triggers.firing_here()).then_some(part),
                     params,
-                    catalog,
+                    gateway: query::Gateway::new(reader, catalog, counted),
                     quota: &staged.quota,
                     kept: &kept,
-                    reader,
                     now,
                     number: staged.number,
-                    examined: Some((&counted.examined, Some(counted))),
                 };
                 let applied = stage::apply(plan, &given, changes, partitions);
                 if applied.is_ok() && !changes.is_empty() {
@@ -345,11 +352,10 @@ impl OpenStore {
                 query::run(
                     plan,
                     params,
-                    catalog,
+                    query::Gateway::new(reader, catalog, counted),
                     changes,
-                    reader,
                     &self.quota,
-                    (now, Some(counted), Some(&settings), charge),
+                    (now, Some(&settings), charge),
                 )
             }
             // A setting is not part of the transaction: it takes hold once its own commit has
@@ -371,17 +377,16 @@ impl OpenStore {
         plan: &Plan,
         catalog: &Catalog,
         changes: &mut ChangeSet,
-        quota: &Quota,
-        now: i64,
+        (quota, now, work): (&Quota, i64, &query::Work<'_>),
     ) -> Result<schema::Declared> {
         let mut declared = schema::declare(plan, catalog, changes, now, quota)?;
         let next = &mut declared.catalog;
         next.fit()?;
         if let Plan::DeclareNamed(NamedDeclaration::Function(function), _) = plan {
             let function = next.function(&function.name).expect("declared above");
-            query::check_function(function, next, changes, quota)?;
+            query::check_function(function, Gateway::engine(next, work), changes, quota)?;
         }
-        Self::check_function_targets(plan, catalog, next, changes, quota)?;
+        Self::check_function_targets(plan, catalog, Gateway::engine(next, work), changes, quota)?;
         Ok(declared)
     }
 
@@ -391,10 +396,11 @@ impl OpenStore {
     fn check_function_targets(
         plan: &Plan,
         catalog: &Catalog,
-        next: &Catalog,
+        gateway: Gateway<'_>,
         changes: &ChangeSet,
         quota: &Quota,
     ) -> Result<()> {
+        let next = gateway.policy();
         let check = |decl: &NamedDeclaration, changed: Option<&str>| {
             let function = match decl {
                 NamedDeclaration::Trigger(d) => d.trigger_type.function(),
@@ -409,7 +415,7 @@ impl OpenStore {
             {
                 return Ok(());
             }
-            query::check_function(function, next, changes, quota).map_err(|error| {
+            query::check_function(function, gateway, changes, quota).map_err(|error| {
                 if error.is_engine_error() {
                     return error;
                 }
@@ -447,11 +453,10 @@ impl OpenStore {
         plan: &Plan,
         catalog: &Catalog,
         changes: &mut ChangeSet,
-        quota: &Quota,
-        now: i64,
+        (quota, now, work): (&Quota, i64, &query::Work<'_>),
     ) -> Result<DeclarationResult> {
         let mark = changes.mark();
-        let declared = Self::declare_schema(plan, catalog, changes, quota, now)?;
+        let declared = Self::declare_schema(plan, catalog, changes, (quota, now, work))?;
         // A declaration that changes the catalog stages its schema record; a no-op stages none.
         let effect = match (changes.mark() > mark, declared.replaced) {
             (false, _) => CatalogEffect::Unchanged,
@@ -470,21 +475,24 @@ impl OpenStore {
         }
         // What a declaration made is on its own table, which is filled.
         if let Some(table) = schema::subject(plan).and_then(|name| catalog.table(name)) {
-            stage::fill_kept_count(&declared.counts, table, &catalog, changes, quota)?;
+            let gateway = Gateway::engine(&catalog, work);
+            stage::fill_kept_count(&declared.counts, table, gateway, changes, quota)?;
             let mut made = declared.indexes;
             if let Plan::CreateIndex(_) = plan {
                 made.push(table.index_ids[table.meta.indexes.len() - 1]);
             }
             for index in made {
-                stage::fill_index(table, index, &catalog, changes, quota)?;
+                stage::fill_index(table, index, gateway, changes, quota)?;
             }
             if let Plan::AlterTable(alter) = plan
                 && let AlterAction::AddColumn(added) = &alter.action
                 && let Some(column) = table.vector(&added.name)
             {
-                vector::fill_default(changes, &catalog, table, column, quota)?;
+                let passed = |bytes| work.passed(1, bytes);
+                vector::fill_default(changes, &catalog, table, column, quota, passed)?;
             }
         }
+        work.last_look()?;
         Ok(DeclarationResult {
             catalog,
             dropped: declared.dropped,
@@ -522,8 +530,10 @@ impl OpenStore {
         changes: &mut ChangeSet,
         quota: &Quota,
     ) -> Result<Arc<Catalog>> {
+        // The commit that asks for them has begun: no cancel is looked at.
+        let work = query::Work::unlimited(query::Stop::Never);
         for (plan, now, effect) in declared {
-            let declared = Self::declare(plan, &catalog, changes, quota, now)?;
+            let declared = Self::declare(plan, &catalog, changes, (quota, now, &work))?;
             if let Some(effect) = effect {
                 *effect = declared.effect;
             }

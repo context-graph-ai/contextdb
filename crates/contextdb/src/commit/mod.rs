@@ -343,7 +343,6 @@ pub(crate) struct Work<'a> {
     pub(crate) erasing: &'a mut Erasure,
     pub(crate) counted: &'a mut u64,
     pub(crate) quota: &'a Quota,
-    pub(crate) reader: &'a query::Reader,
     pub(crate) number: TxId,
 }
 impl Work<'_> {
@@ -364,7 +363,6 @@ impl Staged {
             erasing: &mut self.erasing,
             counted: &mut self.counted,
             quota: &self.quota,
-            reader: &self.reader,
             number: self.number,
         }
     }

@@ -43,7 +43,7 @@ impl<'a> Rank<'a> {
         seeing: &'a mut Lease,
         read: &mut [bool],
     ) -> Result<Rank<'a>> {
-        let (ranked, catalog) = (&table.rules.rank_policies[policy], given.catalog);
+        let (ranked, catalog) = (&table.rules.rank_policies[policy], given.gateway.policy());
         let policy = &ranked.policy;
         let joined = catalog.require_table(&policy.table)?;
         let on = ColumnRef {
@@ -62,11 +62,9 @@ impl<'a> Rank<'a> {
         read.iter_mut().zip(own).for_each(|(read, by)| *read |= by);
         read[ranked.anchor] = true;
         let width = joined.meta.columns.len();
-        let visible = Visible::new(joined, catalog, given.reader, seeing)?;
-        let lookup = Source::new(joined, None, &given.ctx, given.read, visible);
-        let lookup = lookup
-            .counted(given.examined)
-            .reading(vec![false; width], rest);
+        let visible = Visible::new(joined, given.gateway, seeing)?;
+        let lookup = Source::new(None, &given.ctx, given.read, visible);
+        let lookup = lookup.reading(vec![false; width], rest);
         Ok(Rank {
             formula,
             _formula: held,

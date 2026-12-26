@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use super::{Given, Rules, split};
 use crate::memory::Quota;
-use crate::query::Reader;
-use crate::schema::{Catalog, Table};
+use crate::query::Gateway;
+use crate::schema::Table;
 use crate::store::{ChangeSet, CountId};
 use crate::types::{Result, SortDirection, Value};
 
@@ -72,13 +72,13 @@ impl Rules<'_> {
 pub(crate) fn fill_kept_count(
     counts: &[CountId],
     table: &Table,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     changes: &mut ChangeSet,
     quota: &Quota,
 ) -> Result<()> {
-    let (params, reader) = (HashMap::new(), Reader::admin());
+    let params = HashMap::new();
     let kept = crate::query::Kept::new(quota.peak_lease("expression evaluation")?);
-    let given = Given::admin(&params, catalog, quota, &reader, &kept);
+    let given = Given::engine(&params, gateway, quota, &kept);
     let kept = table.rules.counts.iter().enumerate();
     let made = kept.filter(|(_, count)| counts.contains(&count.id));
     let made: Vec<usize> = made.map(|(at, _)| at).collect();
@@ -93,7 +93,7 @@ pub(crate) fn fill_kept_count(
     {
         needed[column] = true;
     }
-    let asked = rules.asked(None, &params, &[], &needed, &reader);
+    let asked = rules.asked(None, &params, &[], &needed, gateway);
     rules.each(&asked, changes, |changes, _, cells| {
         let row = split(cells).0;
         made.iter()

@@ -35,7 +35,7 @@ pub trait Clock: Send + Sync + 'static {
     }
 }
 
-struct MachineClock;
+pub(crate) struct MachineClock;
 
 impl Clock for MachineClock {
     #[allow(

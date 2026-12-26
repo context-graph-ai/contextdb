@@ -113,7 +113,7 @@ impl Source for Search<'_> {
         let (ctx, at) = (&given.ctx, self.at);
         let (bound, rest) = bound(select, ctx);
         let filter = rest.as_ref();
-        let evaluations = given.evaluations;
+        let evaluations = &given.gateway.breaker().evaluations;
         // A NULL vector is near no row: no row has a distance from it.
         let Some(near) = &self.near else {
             return Ok(());
@@ -144,9 +144,9 @@ impl Source for Search<'_> {
             _ if rank.is_some() => sort_order(b, a),
             _ => sort_order(a, b),
         };
-        let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
-        let asked = table::Source::new(table, filter, ctx, given.read, visible);
-        let asked = asked.named(self.qualifier).counted(given.examined);
+        let visible = Visible::new(table, given.gateway, &mut seeing)?;
+        let asked = table::Source::new(filter, ctx, given.read, visible);
+        let asked = asked.named(self.qualifier);
         let asked = asked.reading(self.filtered.clone(), &its);
         let mut path = asked.choose(&[], &[])?;
         // The find's own reads leave a hidden row out; the row the statement names is decided
@@ -154,9 +154,9 @@ impl Source for Search<'_> {
         let names = std::mem::take(&mut path.one);
         let path = &path;
         // A row of the answer passed both filters when it was asked about: now only what is read.
-        let (admin, mut shown) = (Reader::admin(), reserve()?);
-        let shown = Visible::new(table, given.catalog, &admin, &mut shown)?;
-        let shown = table::Source::new(table, None, ctx, given.read, shown).counted(given.examined);
+        let mut shown = reserve()?;
+        let shown = Visible::new(table, given.gateway.as_admin(), &mut shown)?;
+        let shown = table::Source::new(None, ctx, given.read, shown);
         let shown = shown.reading(vec![false; columns.len()], &self.wanted);
         let mut answer = |key: &Key, by: &Value, lease: &mut Lease| {
             let Some((mut row, bytes)) = shown.row(key, lease)? else {
@@ -174,8 +174,7 @@ impl Source for Search<'_> {
         let owned = asked.screen_owned(scope.context_leads());
         let mode = select.use_vector.unwrap_or_else(|| vector.mode());
         check_reader_sees_partitions(mode, owned, table.vector_ref(vector))?;
-        let work = given.examined.and_then(|(_, work)| work);
-        let count = |amount| super::admit(evaluations, amount, work);
+        let count = |amount| given.gateway.count(evaluations, amount);
         let (Some(keys), on_rows) = scope.keys(filter)? else {
             return Ok(());
         };
@@ -211,8 +210,8 @@ impl Source for Search<'_> {
         // own path: refused when it is hidden and passes. A handle that hides nothing skips it.
         if names && !asked.screen_owned(false) {
             let mut seeing = reserve()?;
-            let visible = Visible::new(table, given.catalog, given.reader, &mut seeing)?;
-            let whole = table::Source::new(table, select.filter.as_ref(), ctx, given.read, visible);
+            let visible = Visible::new(table, given.gateway.engine_read(), &mut seeing)?;
+            let whole = table::Source::new(select.filter.as_ref(), ctx, given.read, visible);
             let whole = whole.named(self.qualifier);
             let whole = whole.reading(self.filtered.clone(), &self.filtered);
             whole.check_hidden(&mut kept)?;
@@ -227,7 +226,7 @@ impl Source for Search<'_> {
             let Some(distance) = measured(row) else {
                 return Ok(None);
             };
-            super::admit(evaluations, 1, work)?;
+            count(1)?;
             // A row past the bound goes to the vector part as infinitely far: the bound cut it.
             if bound.is_some_and(|(most, equal)| distance > most || distance == most && !equal) {
                 return Ok(Some(f64::INFINITY));
@@ -596,7 +595,7 @@ impl<'a> Scope<'a> {
             qualifier,
             key: key.collect(),
             ctx: given.ctx,
-            reader: given.reader,
+            reader: given.gateway.identity(),
             held: RefCell::new(given.quota.lease(0, "partition tuples").unwrap()),
             unbound: RefCell::default(),
             lists: RefCell::default(),

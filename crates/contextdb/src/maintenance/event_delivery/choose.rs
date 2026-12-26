@@ -58,12 +58,11 @@ pub(super) fn head(
 
 pub(super) fn prepare(
     view: &View,
-    catalog: &Catalog,
-    reader: &Reader,
+    gateway: Gateway<'_>,
     delivery: &Delivery,
     held: &mut Lease,
 ) -> Result<Option<SinkEvent>> {
-    let id = delivery.id.borrowed();
+    let (id, catalog) = (delivery.id.borrowed(), gateway.policy());
     let mut event = None;
     view.with_event(id.event, |bytes| {
         let StoredEvent::Kept(record) = view.read_event(bytes)? else {
@@ -71,8 +70,8 @@ pub(super) fn prepare(
         };
         let saved = record.event_type();
         let kind = match record.row_header() {
-            Some(header) => sees((view, catalog), reader, header, saved, held)?,
-            None => reader.is_admin().then_some(saved),
+            Some(header) => sees(view, gateway, header, saved, held)?,
+            None => gateway.identity().is_admin().then_some(saved),
         };
         if let Some(kind) = kind {
             let payload = payload((view, catalog), record, kind, held)?;
@@ -155,17 +154,17 @@ fn payload(
 /// An update visible only before the change becomes a delete. One visible only after becomes
 /// an insert. A change hidden on both sides returns `None`.
 pub(super) fn sees(
-    (view, catalog): (&View, &Catalog),
-    reader: &Reader,
+    view: &View,
+    gateway: Gateway<'_>,
     header: RowHeader<'_>,
     saved: EventType,
     held: &mut Lease,
 ) -> Result<Option<EventType>> {
-    let Some(table) = catalog.by_id(header.table) else {
+    let Some(table) = gateway.policy().by_id(header.table) else {
         return Ok(None);
     };
     let mut seeing = held.split(0);
-    let mut visible = match Visible::new(table, catalog, reader, &mut seeing) {
+    let mut visible = match Visible::new(table, gateway, &mut seeing) {
         Ok(visible) => visible,
         Err(Error::PrincipalRequired { .. }) => return Ok(None),
         Err(error) => return Err(error),

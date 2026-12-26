@@ -8,7 +8,7 @@ use std::ops::Bound;
 
 use super::{Given, Rules, pick};
 use crate::memory::{Lease, Quota};
-use crate::query::{self, Reader, equal};
+use crate::query::{self, Gateway, equal};
 use crate::schema::{Catalog, Reference, Table};
 use crate::store::{Cell, ChangeSet, Key, Read, Row, RowGuard, StagedValues, TableId, View};
 use crate::types::{Error, Result, Value, excerpt, listed, shown};
@@ -92,16 +92,16 @@ pub(crate) fn stage_retention(
 /// row, one per staged row and unique column, and a walk per staged edge of a DAG type.
 pub(crate) fn check_at_commit(
     changes: &ChangeSet,
-    catalog: &Catalog,
+    gateway: Gateway<'_>,
     before: Option<&View>,
     quota: &Quota,
     visit: impl FnOnce(
         &mut dyn FnMut((TableId, &Key, Option<StagedValues<'_>>, bool)) -> Result<()>,
     ) -> Result<()>,
 ) -> Result<()> {
-    let (params, reader) = (HashMap::new(), Reader::admin());
+    let (params, catalog) = (HashMap::new(), gateway.policy());
     let kept = query::Kept::new(quota.peak_lease("expression evaluation")?);
-    let given = Given::admin(&params, catalog, quota, &reader, &kept);
+    let given = Given::engine(&params, gateway, quota, &kept);
     let base = changes.first();
     let mut cover = quota.peak_lease("commit row")?;
     // The table the staged rows now walked are of, with the references that name it as their
@@ -354,11 +354,10 @@ fn holds(
         filter: Some(&filter),
         assigned: &[],
         needed: &vec![false; table.meta.columns.len()],
-        reader: given.reader,
-        examined: None,
+        gateway: given.gateway.engine_read(),
         ctx: query::EvalContext::new(&bound, given.now, given.kept),
     };
-    let found = query::rows_for_write(&asked, None, given.catalog, read, given.quota)?;
+    let found = query::rows_for_write(&asked, None, read, given.quota)?;
     Ok(found.is_some())
 }
 

@@ -5,7 +5,7 @@
 //! of rows and the scope of its columns, never a table.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use super::aggregate::{Grouped, Groups, spelled};
 use super::expression::{EvalContext, Scope, eval, most_bytes, numbers, reads, unbound};
@@ -14,11 +14,11 @@ use super::held::Keyed;
 use super::search::{self, Search};
 use super::sort::{Key, Sort, infallible, infallible_predicate, on_disk, proven};
 use super::table::{self, Path};
-use super::visible::{Reader, Visible};
+use super::visible::{Gateway, Visible};
 use super::window::{Numbered, Window};
 use super::{counts, join, row_overhead, subquery, union};
 use crate::memory::{Lease, Quota};
-use crate::schema::{Catalog, Table};
+use crate::schema::Table;
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan, SortKey};
 use crate::sql::{Expr, Plan, find_asked_vector, find_vector_search, holds, only_in_a_search};
 use crate::store::Read;
@@ -63,18 +63,13 @@ pub(super) struct Walk {
 
 /// What one statement is answered with, the same for every source of it.
 pub(super) struct Given<'a> {
-    pub(super) allowed: Option<&'a BTreeSet<String>>,
     pub(super) params: &'a HashMap<String, Value>,
-    pub(super) catalog: &'a Catalog,
+    pub(super) gateway: Gateway<'a>,
     pub(super) read: &'a dyn Read,
-    pub(super) reader: &'a Reader,
     /// What a source asks for the memory of a reader's filter it makes for itself.
     pub(super) quota: &'a Quota,
     /// What every expression of the statement is worked out with beside its row.
     pub(super) ctx: EvalContext<'a>,
-    /// The distances the statement's searches worked out, counted as they are.
-    pub(super) evaluations: &'a Cell<u64>,
-    pub(super) examined: super::Counted<'a>,
     /// The last WITH name in reach, which leads to the ones before it.
     pub(super) named: Option<&'a subquery::Named<'a>>,
     /// For the SELECT of a WITH name read in place: the WHERE of the statement that reads it,
@@ -121,7 +116,7 @@ pub(super) fn one<'a>(
     let table = match (select.from.as_slice(), &from) {
         ([], _) | (_, Some(_)) => None,
         ([FromItem::Table { name, alias }], None) => {
-            let table = given.catalog.require_table(name)?;
+            let table = given.gateway.policy().require_table(name)?;
             filter_lease.grow(table.heap + 32 * table.meta.columns.len() as u64)?;
             Some((table, alias.as_ref().unwrap_or(name).as_str()))
         }
@@ -189,10 +184,10 @@ pub(super) fn one<'a>(
             // A reader the table its rank joins or this one refuses is refused, whatever follows.
             let rank = rank.transpose()?;
             let joined = rank.map(|at| &table.rules.rank_policies[at].policy.table);
-            let joined = joined.and_then(|name| given.catalog.table(name));
+            let joined = joined.and_then(|name| given.gateway.policy().table(name));
             for table in joined.into_iter().chain([table]) {
                 let mut held = given.quota.lease(0, "query")?;
-                Visible::new(table, given.catalog, given.reader, &mut held)?;
+                Visible::new(table, given.gateway, &mut held)?;
             }
             Some((vector, at, near, rank))
         }
@@ -317,13 +312,14 @@ pub(super) fn one<'a>(
     // A query may be answered by one kept count or by one count per group.
     let (mut counted, kept) = match (table, &groups) {
         (Some((table, _)), Some(groups)) if groups.counts_every_row() => {
-            let count =
-                counts::count_without_rows(table, &scope, filter, given.reader, ctx, given.read)?;
+            let reader = given.gateway.identity();
+            let count = counts::count_without_rows(table, &scope, filter, reader, ctx, given.read)?;
             (count, None)
         }
-        (Some((table, _)), Some(groups)) => {
-            (None, groups.kept(table, &scope, filter, given.reader, ctx)?)
-        }
+        (Some((table, _)), Some(groups)) => (
+            None,
+            groups.kept(table, &scope, filter, given.gateway.identity(), ctx)?,
+        ),
         _ => (None, None),
     };
     let cut = |input| -> Box<dyn Source + 'a> {
@@ -389,9 +385,8 @@ pub(super) fn one<'a>(
             (Box::new(search), select.order_by.len() == 1)
         }
         (Some((table, qualifier)), None, ..) => {
-            let visible = Visible::new(table, given.catalog, given.reader, filter_lease)?;
-            let rows = table::Source::new(table, filter, ctx, given.read, visible)
-                .counted(given.examined)
+            let visible = Visible::new(table, given.gateway, filter_lease)?;
+            let rows = table::Source::new(filter, ctx, given.read, visible)
                 .named(qualifier)
                 .reading(filtered, &wanted);
             let path = rows.choose(reached, &[])?;
@@ -399,7 +394,10 @@ pub(super) fn one<'a>(
             // A count of every row for a whole-store reader, on a path that asks nothing of a
             // row, is the number of the path's keys or entries, read not at all under LIMIT 0.
             let every = groups.as_ref().is_some_and(Groups::counts_every_row) && limit > 0 && run;
-            if every && given.reader.is_admin() && path.checks.as_ref().is_some_and(Vec::is_empty) {
+            if every
+                && given.gateway.identity().is_admin()
+                && path.checks.as_ref().is_some_and(Vec::is_empty)
+            {
                 counted = Some(match ctx.said {
                     Some(_) => 0,
                     None => rows.entries(&path, u64::MAX, true)?,
@@ -433,6 +431,7 @@ pub(super) fn one<'a>(
             groups,
             ctx,
             read: given.read,
+            work: given.gateway.breaker(),
             counted,
             kept,
             most,

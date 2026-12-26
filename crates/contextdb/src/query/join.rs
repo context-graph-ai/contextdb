@@ -84,7 +84,7 @@ pub(super) fn held<'c>(select: &'c SelectPlan, given: &Given<'c>) -> Result<Opti
         }
         let of = match Named::find(given, name) {
             Some(named) => Of::Named(named),
-            None => Of::Table(given.catalog.require_table(name)?),
+            None => Of::Table(given.gateway.policy().require_table(name)?),
         };
         // A relation's columns are listed, and their names copied, as the statement is planned.
         let (columns, heap) = match of {
@@ -240,11 +240,10 @@ pub(super) fn from<'a, 'c: 'a>(
         let right = match relation.of {
             Of::Table(table) => {
                 let (filtered, wanted) = (&held.read.0[start..], &held.read.1[start..]);
-                let visible = Visible::new(table, given.catalog, given.reader, seeing)?;
-                let table =
-                    table::Source::new(table, filter.as_ref(), &given.ctx, given.read, visible);
+                let visible = Visible::new(table, given.gateway, seeing)?;
+                let table = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
                 // What the statement reads of a joined row is settled above the join.
-                let table = table.named(relation.qualifier).counted(given.examined);
+                let table = table.named(relation.qualifier);
                 Side::Table(Box::new(table.reading(filtered[..width].to_vec(), wanted)))
             }
             // A statement that reads nothing but the name hands its WHERE to the name.
@@ -576,7 +575,8 @@ pub(super) fn firsts<'c>(
         windows.next(),
         more || !select.joins.is_empty(),
         given
-            .catalog
+            .gateway
+            .policy()
             .table(name)
             .filter(|_| Named::find(given, name).is_none()),
     ) else {
@@ -695,9 +695,8 @@ pub(super) fn first<'a, 'c: 'a>(
         let filter: &'a Expr = filter;
         let mut filtered = vec![false; width];
         reads(filter, &scope, &given.ctx, &mut filtered)?;
-        let visible = Visible::new(table, given.catalog, given.reader, seeing)?;
-        let table = table::Source::new(table, Some(filter), &given.ctx, given.read, visible);
-        let table = table.counted(given.examined);
+        let visible = Visible::new(table, given.gateway, seeing)?;
+        let table = table::Source::new(Some(filter), &given.ctx, given.read, visible);
         let table = table.named(qualifier).reading(filtered, &firsts.wanted);
         let path = table.choose(order, &[])?;
         if !path.in_order {
