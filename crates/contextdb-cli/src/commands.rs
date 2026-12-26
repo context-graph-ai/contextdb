@@ -36,7 +36,7 @@ fn typed_table(typed: &str, tables: &[String]) -> Result<String, Refusal> {
 pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refusal> {
     let reader = |p: &Path| {
         let mut options = ReadSessionOptions::default();
-        options.limits = args.limits();
+        options.limits = args.limits_for_reading();
         open_for_reading(p, options, output)
     };
     let printed = match command {

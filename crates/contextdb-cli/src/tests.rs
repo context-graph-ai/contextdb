@@ -112,7 +112,10 @@ fn the_read_options_default_to_the_documented_values() {
     let mut lifted = ReadLimits::default();
     (lifted.result_rows, lifted.result_bytes) = (None, None);
     lifted.caller_checks_metadata = true;
-    let (shell, lifted) = (format!("{:?}", args.limits()), format!("{lifted:?}"));
+    let (shell, lifted) = (
+        format!("{:?}", args.limits_for_reading()),
+        format!("{lifted:?}"),
+    );
     assert_eq!(shell, lifted, "M6 lifts only the row and byte ceilings");
     assert_eq!(args.read_hydration_notice_ms, 1000, "notice threshold");
 }

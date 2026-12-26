@@ -121,7 +121,7 @@ enum Inspect {
     },
 }
 impl Args {
-    fn limits(&self) -> ReadLimits {
+    fn limits_for_reading(&self) -> ReadLimits {
         let mut l = ReadLimits::default();
         l.result_rows = self.read_result_rows;
         l.result_bytes = self.read_result_bytes;
@@ -166,7 +166,7 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(printed.is_err()));
         }
     };
-    let l = args.limits();
+    let l = args.limits_for_reading();
     let snap = matches!(args.command, Some(Command::Snapshot { .. }));
     let both = l.memory == args.memory_limit;
     let read = !args.read_memory.is_default() || snap;
@@ -329,10 +329,10 @@ fn open_and_run_shell(
         next: std::sync::atomic::AtomicU64::new(args.read_hydration_notice_ms),
     });
     let reader = Arc::new(match &writer {
-        Some(db) => db.read_session_with_progress(args.limits(), observer)?,
+        Some(db) => db.read_session_with_progress(args.limits_for_reading(), observer)?,
         None => {
             let mut options = ReadSessionOptions::default();
-            options.limits = args.limits();
+            options.limits = args.limits_for_reading();
             options.observer = Some(observer);
             open_for_reading(path, options, output)?
         }
