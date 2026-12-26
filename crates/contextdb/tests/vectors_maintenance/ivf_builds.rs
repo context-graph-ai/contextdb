@@ -714,3 +714,27 @@ fn a_build_refused_memory_for_its_first_step_says_stalled_until_the_limit_has_ro
         "the same store goes on once the limit has room"
     );
 }
+
+/// A vector of which a block has room for 491.
+const WIDE: usize = 512;
+
+fn wide(n: i64) -> Vec<f32> {
+    support::gathered(n, WIDE)
+}
+
+#[test]
+fn a_build_takes_every_vector_that_waited_when_it_began() {
+    // 1,100 vectors wait, more than two blocks of them, and make the first index due. Under
+    // COMPACTION NONE it is the only one there will ever be, so what it leaves waits for good.
+    let db = support::open(&support::folder("taken-over-several-blocks"));
+    support::declare_docs(&db, WIDE, "INDEXING_THRESHOLD 1100 COMPACTION NONE");
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(&db, 1..=1100, "a", wide);
+    assert_eq!(waiting(&db), 1100, "the limit is 5,000");
+    support::maintenance(&db);
+    assert_eq!(state(&db), ("idle".to_owned(), "none".to_owned()));
+    assert_eq!(waiting(&db), 0, "the build takes all that waits, over several blocks too");
+    assert_eq!(lists(&db), Some(33), "the square root of all 1,100");
+    each_found_first(&db, (1..=1100).step_by(100), wide);
+    db.verify().unwrap();
+}
