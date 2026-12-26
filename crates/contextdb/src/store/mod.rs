@@ -109,8 +109,8 @@ pub(crate) use events::{
 use failure::Stored;
 use file_lock::Locked;
 pub(crate) use folder::{
-    canonical, channel_directory, data_identity, data_len, link_channel, remove_stale_socket,
-    unlink_channel, writer_id,
+    canonical, data_identity, data_len, link_writer_sock, remove_stale_socket, unlink_writer_sock,
+    writer_id, writer_sock_directory,
 };
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
 use layers::{overlay, staged_in};

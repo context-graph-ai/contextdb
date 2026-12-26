@@ -132,7 +132,7 @@ dirs = ["."]
 # Operating-system calls are made only by the part that owns them: the store folder by store, the
 # reader channel by reader/writer_sock.rs, timing and processor facts by system, CPU intrinsics by
 # vector/binary.rs. Two gaps the stock checker cannot see: a literal store file name such as
-# "writer.channel" written outside store, and a future `pub(crate) static` inside `thread_local!`.
+# "writer.sock" written outside store, and a future `pub(crate) static` inside `thread_local!`.
 [[forbid]]
 name = "fs-only-in-owners"
 patterns = ["fs", "File", "OpenOptions", "DirBuilder", "canonicalize", "read_dir", "try_exists", "is_file", "is_dir"]

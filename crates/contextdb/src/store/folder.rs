@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use crate::types::Error;
 
 /// The store folder's link to the directory that holds the writer's channel.
-const CHANNEL: &str = "writer.channel";
+const WRITER_SOCK: &str = "writer.sock";
 
 /// The number this process writes in a store's `lock` when it is the writer.
 pub(crate) fn writer_id() -> u32 {
@@ -66,17 +66,17 @@ pub(crate) fn remove_stale_socket(path: &Path) -> io::Result<()> {
 
 /// Points the store folder's channel link at the canonical `directory` the channel listens in,
 /// replacing an earlier link.
-pub(crate) fn link_channel(folder: &Path, directory: &Path) -> io::Result<()> {
-    unlink_channel(folder);
-    std::os::unix::fs::symlink(directory, folder.join(CHANNEL))
+pub(crate) fn link_writer_sock(folder: &Path, directory: &Path) -> io::Result<()> {
+    unlink_writer_sock(folder);
+    std::os::unix::fs::symlink(directory, folder.join(WRITER_SOCK))
 }
 
 /// Removes the store folder's channel link.
-pub(crate) fn unlink_channel(folder: &Path) {
-    let _ = fs::remove_file(folder.join(CHANNEL));
+pub(crate) fn unlink_writer_sock(folder: &Path) {
+    let _ = fs::remove_file(folder.join(WRITER_SOCK));
 }
 
 /// The directory the channel link names, or the store folder itself when there is none.
-pub(crate) fn channel_directory(folder: &Path) -> PathBuf {
-    fs::read_link(folder.join(CHANNEL)).unwrap_or_else(|_| folder.into())
+pub(crate) fn writer_sock_directory(folder: &Path) -> PathBuf {
+    fs::read_link(folder.join(WRITER_SOCK)).unwrap_or_else(|_| folder.into())
 }
