@@ -230,6 +230,19 @@ CREATE TABLE refused (id INTEGER PRIMARY KEY, status TEXT NOT NULL) STATE MACHIN
 ----
 error: ImmutableState
 
+# Nor could one over a column of the key, alone or beside another.
+CREATE TABLE refused (status TEXT PRIMARY KEY) STATE MACHINE (status: a -> [b]);
+----
+error: KeyState | table 'refused' declares a STATE MACHINE over a column of its PRIMARY KEY: a key cannot be changed, so every change of the state would be refused; keep the state in a column of its own
+
+CREATE TABLE refused (id INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (id, status)) STATE MACHINE (status: a -> [b]);
+----
+error: KeyState
+
+# Neither refusal left a table behind, and a state beside the key is declared.
+CREATE TABLE refused (id INTEGER PRIMARY KEY, status TEXT NOT NULL) STATE MACHINE (status: a -> [b]);
+DROP TABLE refused;
+
 # Plain RETAIN takes any direction.
 CREATE TABLE retain_local (id INTEGER PRIMARY KEY) RETAIN 7 DAYS SYNC OFF;
 CREATE TABLE retain_pull (id INTEGER PRIMARY KEY) RETAIN 7 DAYS SYNC PULL ONLY;
