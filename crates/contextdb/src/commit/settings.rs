@@ -86,7 +86,7 @@ impl OpenStore {
     /// under. It changes nothing.
     fn memory_limit_before_commit(&self, next: Ceiling) -> Result<()> {
         let over = |c: &u64| next.bytes().is_none_or(|l| l > *c);
-        if let Some(ceiling) = self.started_under.filter(over) {
+        if let Some(ceiling) = self.memory_limit_at_open.filter(over) {
             return Err(Error::MemoryLimitAboveOpen {
                 limit_bytes: ceiling,
             });

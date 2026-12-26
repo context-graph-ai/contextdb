@@ -282,7 +282,7 @@ pub(crate) struct OpenStore {
     pub(crate) held: bool,
     pub(crate) clock: Arc<dyn Clock>,
     /// The limit this open started under, which a later `SET MEMORY_LIMIT` may not go above.
-    started_under: Option<u64>,
+    memory_limit_at_open: Option<u64>,
     /// The commit this open stood on after dropping a damaged newest commit.
     pub(crate) past_damage: Option<TxId>,
     disk: Mutex<Ceiling>,
@@ -566,7 +566,7 @@ impl OpenStore {
             cancelled: Default::default(),
             trigger_cancels: Default::default(),
             transactions: Arc::default(),
-            started_under: ceiling,
+            memory_limit_at_open: ceiling,
             past_damage,
             disk: Mutex::new(disk_started_under),
             quota,
