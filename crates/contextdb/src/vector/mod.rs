@@ -24,10 +24,10 @@
 
 /// Numbers and bytes in, numbers and bytes out: nothing here reads or writes the store.
 mod calculation {
+    pub(super) mod binary_code;
     pub(super) mod block;
     pub(super) mod quantized_vector;
 }
-mod binary;
 mod build;
 mod directory;
 mod inspect;

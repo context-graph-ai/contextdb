@@ -8,8 +8,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap};
 use std::ops::Range;
 
-use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::build::usable;
+use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::calculation::quantized_vector::{Screen, slot_len, summed};
 use super::directory::{self, Grouped, Partition};

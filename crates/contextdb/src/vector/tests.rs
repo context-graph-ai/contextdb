@@ -12,8 +12,8 @@ use report::count;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::binary::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::build::{Build, Phase, unindexed_work};
+use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_code};
 use super::calculation::block::{BLOCK_BYTES, BlockReader, BlockWriter, takes};
 use super::directory::{self, Grouped, Partition, partition};
 use super::ivf::{

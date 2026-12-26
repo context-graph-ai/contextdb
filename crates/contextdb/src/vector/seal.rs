@@ -1,7 +1,7 @@
 //! Sealing: moving the vectors on pending lists into blocks.
 
-use super::binary::{code_len, codes_of};
 use super::build::Work;
+use super::calculation::binary_code::{code_len, codes_of};
 use super::calculation::block::{self, BLOCK_BYTES, BlockReader, BlockWriter};
 use super::calculation::quantized_vector::slot_len;
 use super::directory::{self, Partition};

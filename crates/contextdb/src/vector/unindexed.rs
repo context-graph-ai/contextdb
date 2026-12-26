@@ -847,7 +847,7 @@ fn regroup(
     changed: &[bool],
     room: &mut Lease,
 ) -> Result<()> {
-    use super::binary::{code_len, write_code};
+    use super::calculation::binary_code::{code_len, write_code};
     use super::ivf::{self, Place};
     use super::train;
     let (groups, per) = (g.groups as usize, ivf::centroids_per_record(dim));
