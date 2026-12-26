@@ -729,3 +729,24 @@ fn an_index_whose_record_cannot_be_read_is_refused_as_damaged_before_and_after_v
         assert!(matches!(db.verify(), Err(Error::StoreCorrupted { .. })));
     }
 }
+
+#[test]
+fn explain_says_exact_when_the_rows_are_read_directly_past_an_index() {
+    let (_, db) = support::built("explain-direct", 512, "INDEXING_THRESHOLD 500", 600);
+    // 500 rows named by key, more than a block of this index has.
+    let keys: Vec<String> = (1..=500).map(|id: i64| id.to_string()).collect();
+    let named = searched(Some(&format!("id IN ({})", keys.join(", "))), "AUTO");
+    let answer = support::answer(&db, &named, &support::gathered(60_001, 512));
+    assert_eq!(
+        answer.distance_evaluations(),
+        500,
+        "each named row is compared, and no other"
+    );
+    let explained = db.explain(&named).expect("explain");
+    assert_lines(
+        &explained,
+        &["filter_route: direct", "route: exact", "lists: 24"],
+    );
+    let explained = db.explain(&searched(None, "AUTO")).expect("explain");
+    assert_lines(&explained, &["route: indexed", "lists: 24"]);
+}
