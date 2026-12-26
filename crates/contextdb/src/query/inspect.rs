@@ -2,7 +2,7 @@
 
 use crate::settings::{DiskLimit, MemoryLimit, UnindexedVectorLimit};
 use crate::types::excerpt;
-use crate::user_texts::{PlanLine, Quantity, Recovery};
+use crate::user_texts::{AvailabilityReason, PlanLine, Quantity, Recovery};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -631,7 +631,7 @@ fn index_row(table: &Table, column: &VectorColumn, parts: &[Inspected]) -> Optio
     let state = state.unwrap_or(State::Idle);
     let (slot_bytes, index_bytes) = (sum(|part| part.slot_bytes)?, sum(|part| part.index_bytes)?);
     let (total, done) = (sum(|part| part.total)?, sum(|part| part.done)?);
-    let unavailable = count(|part| !part.usable);
+    let unavailable = count(|part| part.availability_reason.is_some());
     Some(vec![
         text(&table.name),
         text(&column.column),
@@ -699,8 +699,13 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
         whole(part.stale),
         whole(part.slot_bytes),
         whole(part.index_bytes),
-        Value::Bool(part.usable),
-        text(if part.usable { "none" } else { "behind_writes" }),
+        Value::Bool(part.availability_reason.is_none()),
+        text(match part.availability_reason {
+            None => "none",
+            Some(AvailabilityReason::NotBuilt) => "not_built",
+            Some(AvailabilityReason::BehindWrites) => "behind_writes",
+            Some(AvailabilityReason::Damaged) => "damaged",
+        }),
         text(state_name(part.state)),
         text(reason),
         whole(part.total),

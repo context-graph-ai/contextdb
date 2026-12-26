@@ -55,8 +55,8 @@ pub use types::{
 pub use types::{EventSource, RowOperation, ScheduleState, SinkPayload, SinkType, TriggerType};
 
 pub use user_texts::{
-    Diagnostic, DiskHelp, HelpEntry, MemoryHelp, NotASearch, OpenOption, Quantity, SqlStatement,
-    Takes,
+    AvailabilityReason, Diagnostic, DiskHelp, HelpEntry, MemoryHelp, NotASearch, OpenOption,
+    Quantity, SqlStatement, Takes,
 };
 #[doc(hidden)]
 pub use user_texts::{GapValue, OptionName};

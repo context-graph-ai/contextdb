@@ -11,6 +11,7 @@ use crate::memory::Lease as Held;
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, reading};
 use crate::types::{Damage, Error, Result, Value};
+use crate::user_texts::AvailabilityReason;
 
 /// What a partition is doing about its IVF, in the order a column's state is taken: the
 /// last of these that any of its partitions is in.
@@ -54,8 +55,8 @@ pub(crate) struct Inspected {
     /// questions its build asked; zero and zero when there is none.
     pub groups: u32,
     pub probes: u32,
-    /// Whether a search of the nearest groups may be given this partition.
-    pub usable: bool,
+    /// Why a search of the nearest groups may not be given this partition; `None` when it may.
+    pub availability_reason: Option<AvailabilityReason>,
     pub state: State,
     /// Of a build under way: the slots it reads and those it has packed; of an IVF that
     /// is due and not begun: the partition's slots and zero.
@@ -180,7 +181,10 @@ fn inspected(
         index_bytes,
         groups,
         probes,
-        usable: !damage && build::usable(read, p, pending, column),
+        availability_reason: match damage {
+            true => Some(AvailabilityReason::Damaged),
+            false => build::availability_reason(read, p, pending, column),
+        },
         state,
         total,
         done,

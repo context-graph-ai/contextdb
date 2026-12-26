@@ -25,7 +25,7 @@ use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_c
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::calculation::centroids;
 use super::calculation::quantized_vector::{Screen, quantized_len, summed, valid_quantized};
-use super::ivf::build::usable;
+use super::ivf::build::availability_reason;
 use super::ivf::grouped_blocks;
 use super::ivf::{self, Ivf, LEVELS, Place, level};
 use super::partition::{self, Grouped, Partition};
@@ -33,6 +33,7 @@ use crate::memory::Lease;
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, reading};
 use crate::types::{Damage, Error, Result, VectorSearchMode};
+use crate::user_texts::AvailabilityReason;
 
 /// What a search is asked for.
 pub(crate) struct Nearest<'a> {
@@ -106,9 +107,9 @@ pub(crate) struct Planned {
     pub groups: u32,
     pub probes: u32,
     pub route: Route,
-    /// Whether INDEXED may be given this partition. A search under INDEXED with a partition
-    /// that is not usable is refused whole.
-    pub usable: bool,
+    /// Why INDEXED may not be given this partition, `None` when it may. A search under INDEXED
+    /// with such a partition is refused whole.
+    pub availability_reason: Option<AvailabilityReason>,
     partition: Partition,
     /// The record of its IVF, read when its nearest groups are searched and it has more
     /// than one group.
@@ -133,7 +134,7 @@ impl Planned {
 /// IVF or an IVF of one group is every slot, through the slot screen alone. AUTO
 /// searches every slot of every one while the rows with a vector in all of them together are
 /// fewer than the column's `INDEXING_THRESHOLD`, and from there on the nearest groups of each
-/// partition that has an IVF and is usable, and every slot of the others. A filter on
+/// partition that has an IVF and is available, and every slot of the others. A filter on
 /// rows changes no route: it is asked of each row as the search visits it.
 ///
 /// Only partition, pending and IVF records are read; EXACT reads no IVF record and
@@ -162,15 +163,17 @@ pub(crate) fn plan(
     let mut record_of = |grouped: Grouped| Ivf::read(read, nearest.vector, grouped, lease);
     for (tuple, partition) in partitions {
         let pending = u64::from(partition.pending);
-        let usable = usable(read, &partition, pending, nearest.column);
+        let availability_reason = availability_reason(read, &partition, pending, nearest.column);
         let grouped = partition.ivf.filter(|grouped| grouped.groups > 1);
         // AUTO searches a partition whose IVF record is damaged exactly.
         let ivf = match (mode, grouped) {
             (VectorSearchMode::Indexed, Some(grouped)) => Some(record_of(grouped)?),
-            (VectorSearchMode::Auto, Some(grouped)) if usable => match record_of(grouped) {
-                Err(Error::StoreCorrupted { .. }) => None,
-                found => Some(found?),
-            },
+            (VectorSearchMode::Auto, Some(grouped)) if availability_reason.is_none() => {
+                match record_of(grouped) {
+                    Err(Error::StoreCorrupted { .. }) => None,
+                    found => Some(found?),
+                }
+            }
             _ => None,
         };
         let indexed = mode == VectorSearchMode::Indexed || ivf.is_some();
@@ -189,7 +192,7 @@ pub(crate) fn plan(
                 .as_ref()
                 .map_or(0, |ivf| nearest.column.probes.unwrap_or(ivf.probes)),
             route,
-            usable,
+            availability_reason,
             partition,
             ivf,
         });

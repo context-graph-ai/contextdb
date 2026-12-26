@@ -34,6 +34,7 @@ use crate::memory::{Lease, Quota};
 use crate::schema::{Catalog, VectorColumn};
 use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result, VectorSearchMode};
+use crate::user_texts::AvailabilityReason;
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
 use crate::vector::calculation::centroids::{ROUNDS, groups_for};
 use crate::vector::ivf::{self, Ivf, LEVELS, Place, centroids_per_record};
@@ -215,27 +216,36 @@ fn sized(column: &VectorColumn, vectors: u64) -> bool {
         || column.effective_search_mode() == VectorSearchMode::Indexed
 }
 
-/// True while a search of the nearest groups may be given this partition: the vectors
-/// outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes a
-/// IVF due. A partition with no IVF, or with one of one group, is searched whole,
-/// and so while the vectors outside its IVF are fewer than twice the column's
-/// `effective_indexing_threshold`. Under `COMPACTION NONE` an IVF of more groups is usable unless it is marked damaged.
-pub(in crate::vector) fn usable(
+/// Why a search of the nearest groups may not be given this partition, `None` while it may: the
+/// vectors outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes an
+/// IVF due. A partition with no IVF, or with one of one group, is searched whole, and so while the
+/// vectors outside its IVF are fewer than twice the column's INDEXING_THRESHOLD in force. Under
+/// `COMPACTION NONE` an IVF of more groups may be searched unless it is marked damaged.
+pub(in crate::vector) fn availability_reason(
     read: &dyn Read,
     p: &Partition,
     pending: u64,
     column: &VectorColumn,
-) -> bool {
+) -> Option<AvailabilityReason> {
     let out = p.ungrouped_slots + pending;
-    match p.ivf.filter(|ivf| ivf.groups > 1) {
-        Some(ivf) if read.committed().marked(column.id, ivf.number) => false,
-        None => out < column.effective_indexing_threshold().saturating_mul(2),
-        Some(ivf) => column.effective_compaction().is_none_or(|(change, _)| {
-            let minimum = column.grouped_from().saturating_mul(100);
-            let due = minimum.max(u64::from(change) * ivf.slots);
-            out.saturating_mul(100) < due.saturating_mul(2)
-        }),
-    }
+    let (unavailable, reason) = match p.ivf.filter(|ivf| ivf.groups > 1) {
+        Some(ivf) if read.committed().marked(column.id, ivf.number) => {
+            (true, AvailabilityReason::Damaged)
+        }
+        None => {
+            let most = column.effective_indexing_threshold().saturating_mul(2);
+            (out >= most, AvailabilityReason::NotBuilt)
+        }
+        Some(ivf) => {
+            let behind = column.effective_compaction().is_some_and(|(change, _)| {
+                let minimum = column.grouped_from().saturating_mul(100);
+                let due = minimum.max(u64::from(change) * ivf.slots);
+                out.saturating_mul(100) >= due.saturating_mul(2)
+            });
+            (behind, AvailabilityReason::BehindWrites)
+        }
+    };
+    unavailable.then_some(reason)
 }
 
 /// The vectors of `column` waiting in every one of its partitions, unindexed.

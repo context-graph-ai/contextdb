@@ -483,7 +483,7 @@ pub(super) fn check_reader_sees_partitions(
 }
 
 /// Whether a find under INDEXED is refused before anything is read, and by which kind: a
-/// selected partition behind its writes, or one whose filter on rows nothing serves.
+/// selected partition whose index cannot answer now, or one whose filter on rows nothing serves.
 pub(super) fn refusal(
     mode: VectorSearchMode,
     planned: &[Planned],
@@ -491,8 +491,9 @@ pub(super) fn refusal(
     index: VectorIndexRef,
 ) -> Option<Error> {
     let indexed = mode == VectorSearchMode::Indexed;
-    if indexed && planned.iter().any(|planned| !planned.usable) {
-        return Some(Error::VectorIndexedRouteUnavailable { index });
+    let mut reasons = planned.iter().map(|planned| planned.availability_reason);
+    if let Some(reason) = reasons.find_map(|reason| reason).filter(|_| indexed) {
+        return Some(Error::VectorIndexedRouteUnavailable { index, reason });
     }
     let unserved = indexed && decided.iter().any(|decided| !decided.served);
     unserved.then_some(Error::VectorIndexedFilterUnserved { index })
