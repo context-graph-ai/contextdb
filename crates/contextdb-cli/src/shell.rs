@@ -196,7 +196,7 @@ impl<'a> Shell<'a> {
         let answer = match (command, words.next(), words.next()) {
             (Tables, None, _) => {
                 let names = self.store.reader.table_names();
-                self.measured("tables", names.map(|names| Output::tables(&names)))
+                self.print_within_result_bytes("tables", names.map(|names| Output::tables(&names)))
             }
             (Schema, ..) => match contextdb::read_identifier(rest.trim()) {
                 Some(table) => self.print_schema(&table),
@@ -205,7 +205,7 @@ impl<'a> Shell<'a> {
             (Explain, Some(_), _) => {
                 let sql = rest.trim().trim_end_matches(';');
                 let lines = self.store.reader.explain(sql);
-                self.measured("explain", lines.map(|v| Output::explain(&v)))
+                self.print_within_result_bytes("explain", lines.map(|v| Output::explain(&v)))
             }
             (Help, ..) => match &find_help(rest)[..] {
                 [] => Err(Refusal::HelpNotFound {
@@ -218,7 +218,7 @@ impl<'a> Shell<'a> {
             (Verify, None, _) => return self.run_statement("SHOW CONTENT_SIZE"),
             (EventsStatus, None, _) => {
                 let status = self.store.reader.event_bus_status();
-                self.measured("events", status.map(|v| json!(&*v)))
+                self.print_within_result_bytes("events", status.map(|v| json!(&*v)))
             }
             (Trace, Some(state @ ("on" | "off")), None) => {
                 self.trace = state == "on";
@@ -237,7 +237,7 @@ impl<'a> Shell<'a> {
     fn print_schema(&mut self, table: &str) -> Outcome {
         let reader = &self.store.reader;
         let (ddl, meta) = (reader.declaration(table)?, reader.table_meta(table)?);
-        self.measured("schema", Ok(Output::schema(table, &ddl, &meta)))
+        self.print_within_result_bytes("schema", Ok(Output::schema(table, &ddl, &meta)))
     }
     fn declare(&mut self, mut words: Words, line: &str) -> Outcome {
         let name = words.next().transpose()?.unwrap_or_default();
@@ -373,7 +373,7 @@ impl<'a> Shell<'a> {
         }
     }
     /// Prints an answer about the store, which the limit on the bytes of an answer holds for too.
-    fn measured(&mut self, kind: &str, value: contextdb::Result<Json>) -> Outcome {
+    fn print_within_result_bytes(&mut self, kind: &str, value: contextdb::Result<Json>) -> Outcome {
         let mut text = Vec::new();
         let drawn = self.output.draw(kind, value?, &mut text);
         let (bytes, value) = (text.len() as u64, self.output.result);
