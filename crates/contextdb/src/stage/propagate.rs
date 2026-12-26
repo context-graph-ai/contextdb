@@ -30,9 +30,9 @@ const DEFAULT_MAX_DEPTH: u32 = 10;
 const STEP: u8 = b'P';
 
 impl Rules<'_> {
-    /// Notes the rows that follow a row of the table which an UPDATE takes from `old` to
-    /// `row`: none unless the row changes its state. `left` holds the row's large values that
-    /// were not read.
+    /// Queues a step for each rule by which rows follow this row's change from `old` to `row`:
+    /// none unless the row changes its state. `left` holds the row's large values that were not
+    /// read.
     pub(super) fn queue_propagation(
         &self,
         old: &[Value],
@@ -93,10 +93,10 @@ struct Walk<'a> {
     depth: u32,
 }
 
-/// Follows every change of state the statement made to the rows of its table, and every change
-/// made by following: its steps, queued after `rules.from`, a level at a time, each level the
-/// steps queued while the one before it was followed. Called once the statement's own rows are
-/// written, so the statement finds its rows as they were before any of them was followed.
+/// Sets the state of the rows that follow a change of state the statement made, and of the rows
+/// that follow those in turn. It takes the steps queued after `rules.from` a level at a time,
+/// each level the steps queued while the one before it was taken. Called once the statement's own
+/// rows are written, so the statement finds its rows as they were before any of them was followed.
 ///
 /// # Panics
 ///
@@ -155,9 +155,9 @@ impl Walk<'_> {
         self.depth <= rule.max_depth.unwrap_or(DEFAULT_MAX_DEPTH)
     }
 
-    /// Moves the rows of `table` that an edge of the declared type joins to the row with this
-    /// id, over every table of edges: OUTGOING follows an edge from its source to its target,
-    /// INCOMING from its target to its source, and BOTH either way.
+    /// Sets the state of the rows of `table` that an edge of the declared type joins to the row
+    /// with this id, over every table of edges: OUTGOING follows an edge from its source to its
+    /// target, INCOMING from its target to its source, and BOTH either way.
     fn set_state_along_edges(
         &mut self,
         table: &Table,
@@ -199,8 +199,8 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Moves to the state `rule` sets every row of `table` that holds `values` in `columns`
-    /// and whose state lists that state as a next one, and notes who follows each. A row
+    /// Sets the state `rule` names on every row of `table` that holds `values` in `columns`
+    /// and whose state lists that state as a next one, and queues who follows each. A row
     /// already in that state is passed by. A row in any other state is left as it is, or,
     /// under `ABORT ON FAILURE`, refuses the statement; so is every row of a table with no
     /// state machine.
