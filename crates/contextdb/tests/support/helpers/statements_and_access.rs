@@ -566,10 +566,20 @@ pub fn assert_ended_for_old_rows<T: fmt::Debug>(read: contextdb::Result<T>) {
 /// A store's storage door that refuses every growth of its file while the switch is on, as a disk
 /// with no room left does.
 pub fn full_disk(folder: &Path) -> (WrapStorage, Arc<AtomicBool>) {
+    refusing_growth(folder, false)
+}
+
+/// [`full_disk`], whose switch goes off with the first growth it refuses.
+pub fn disk_full_once(folder: &Path) -> (WrapStorage, Arc<AtomicBool>) {
+    refusing_growth(folder, true)
+}
+
+fn refusing_growth(folder: &Path, once: bool) -> (WrapStorage, Arc<AtomicBool>) {
     let (full, file) = (Arc::new(AtomicBool::new(false)), folder.join("data"));
     let armed = full.clone();
     let door = failing_storage(move |call| match call {
         Call::Resize(len) if armed.load(SeqCst) && len > fs::metadata(&file)?.len() => {
+            armed.store(!once, SeqCst);
             Err(std::io::ErrorKind::StorageFull.into())
         }
         _ => Ok(()),
