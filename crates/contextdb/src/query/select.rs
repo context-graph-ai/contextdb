@@ -947,7 +947,7 @@ impl Source for Distinct<'_> {
         let mut seen = Keyed::new(lease, self.disk, (&[], "distinct"));
         let more = self.input.rows(lease, &mut |row, bytes, lease| {
             let kept = bytes + beside * if seen.len() == 0 { 4 } else { 1 };
-            match seen.insert(lease, Key(row, &[], ()), (), kept)? {
+            match seen.insert_if_absent(lease, Key(row, &[], ()), (), kept)? {
                 Some(Key(row, ..)) => each(row, bytes, lease),
                 None => {
                     lease.shrink(bytes);

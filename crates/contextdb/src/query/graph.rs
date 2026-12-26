@@ -375,7 +375,7 @@ impl<'a> Graph<'a> {
         // A refusal for memory after the nodes met could not go to disk is told as that refusal.
         let walked = (|| {
             starts(lease, &mut |start, _, lease| {
-                met.insert(lease, (start, start, 0), (), NODE)?;
+                met.insert_if_absent(lease, (start, start, 0), (), NODE)?;
                 frontier.push(lease, (start, start), 0).map(|()| true)
             })?;
             let mut more = true;
@@ -385,7 +385,7 @@ impl<'a> Graph<'a> {
                 frontier.scan(0, lease, &mut |&(node, start), _, lease| {
                     let reached: &mut Ends<'_> = &mut |_, far, lease| {
                         if met
-                            .insert(lease, (start, far, depth.min(step.min)), (), NODE)?
+                            .insert_if_absent(lease, (start, far, depth.min(step.min)), (), NODE)?
                             .is_none()
                         {
                             return Ok(true);
@@ -399,7 +399,7 @@ impl<'a> Graph<'a> {
                         let passed = self.passed.get();
                         let more = each(start, far, depth, lease)?;
                         if self.passed.get() > passed {
-                            told.insert(lease, far, (), NODE)?;
+                            told.insert_if_absent(lease, far, (), NODE)?;
                         }
                         Ok(more)
                     };
@@ -437,7 +437,7 @@ impl<'a> Graph<'a> {
             self.edges(step, None, lease, &mut |near, _, lease| {
                 let bytes = NODE * if starts.len() == 0 { 4 } else { 1 };
                 starts
-                    .insert(lease, near, (near, near), bytes)
+                    .insert_if_absent(lease, near, (near, near), bytes)
                     .map(|_| true)
             })?;
             let starts = |lease: &mut Lease, start: &mut Ends<'_>| {

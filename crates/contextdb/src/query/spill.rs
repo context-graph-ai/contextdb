@@ -409,7 +409,7 @@ impl<E: Formed> Rows<'_, E> {
 impl<K: Ord + Clone + Form, E: Formed> Keyed<'_, K, E> {
     /// Puts `entry` under `key` unless the key is there, charging its `bytes` to `lease` only
     /// then, which hands them over. Answers the key when it was not there.
-    pub(super) fn insert(
+    pub(super) fn insert_if_absent(
         &mut self,
         lease: &mut Lease,
         key: K,
