@@ -740,8 +740,8 @@ impl View {
     /// The bytes the store folder holds, measured: `data` and every store in `spill/`.
     pub(crate) fn folder_bytes(&self) -> Result<u64> {
         use super::spill::{Sweep, sweep};
-        let work = sweep(&self.tables.dir, None, Sweep::Measure);
-        Ok(self.file_bytes()? + work.map_err(|e| failed(self.folder(), "read", e))?)
+        let spill = sweep(&self.tables.dir, None, Sweep::Measure);
+        Ok(self.file_bytes()? + spill.map_err(|e| failed(self.folder(), "read", e))?)
     }
     pub(crate) fn free_bytes(&self) -> Result<u64> {
         // The disk `data` is on, which is another than the folder's when `data` is a link.

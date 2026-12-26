@@ -264,9 +264,9 @@ impl Store {
             .open("readers".as_ref(), Opening::Folder)
             .map_err(fail)?;
         let alone = Locked::exclusive(gate).map_err(fail)?;
-        let work = sweep(&self.dir.0, None, Sweep::Dead(None)).map_err(fail)?;
+        let spill = sweep(&self.dir.0, None, Sweep::Dead(None)).map_err(fail)?;
         let data = backend.len().map_err(fail)?;
-        let total = data + work;
+        let total = data + spill;
         usage.set_used_bytes(total);
         Ok(Some((total, alone)))
     }

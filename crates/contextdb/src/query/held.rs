@@ -567,7 +567,7 @@ pub(super) fn told<T>(done: Result<T>, refused: Option<Error>) -> Result<T> {
 }
 
 /// Whether what holds entries of at most `largest` bytes moves to disk: the session has what a
-/// move to `work` takes, and less than twice that and two such entries.
+/// move to `spill` takes, and less than twice that and two such entries.
 /// Spill-timing guesstimate: `short` triggers when `opening <= free < 2 * (opening + largest)`
 /// (inclusive lower bound so the holder can still afford the move, exclusive upper bound). The
 /// opening/batch bill itself is derived from the spill store's cache, page-map allowance, and

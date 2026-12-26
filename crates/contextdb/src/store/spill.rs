@@ -129,7 +129,7 @@ struct Store {
     /// flag that closes it to writes, and the folder's page.
     store: Option<(WriteTransaction, redb::Database)>,
     file: DataFile,
-    work: (File, String),
+    folder: (File, String),
     gate: File,
     view: View,
     _lock: Locked,
@@ -183,12 +183,12 @@ impl Store {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 made => made?,
             }
-            let work = at(dir, "spill", Folder)?;
+            let spill = at(dir, "spill", Folder)?;
             let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
             let name = format!("{}-{}-{n}", view.tables.physical, std::process::id());
-            system::create_dir_in(&work, name.as_ref(), 0o700)?;
-            let removed = RemovedUnlessKept::within(work.try_clone()?, name.as_ref(), true);
-            let made = at(&work, &name, Folder)?;
+            system::create_dir_in(&spill, name.as_ref(), 0o700)?;
+            let removed = RemovedUnlessKept::within(spill.try_clone()?, name.as_ref(), true);
+            let made = at(&spill, &name, Folder)?;
             let _lock = Locked::exclusive(at(&made, "lock", Opening::Private)?)?;
             let plain = Arc::new(Plain(at(&made, "data", Opening::Private)?, false));
             lease.grow(CACHE)?;
@@ -204,11 +204,11 @@ impl Store {
             removed.keep();
             drop(held);
             let (view, _cache, tables) = (view.clone(), lease, AtomicU32::new(0));
-            let work = (work, name);
+            let folder = (spill, name);
             Ok(Store {
                 store,
                 file,
-                work,
+                folder,
                 gate,
                 view,
                 _lock,
@@ -513,7 +513,7 @@ impl Drop for Store {
         self.file.1.1.store(true, AtomicOrdering::Release);
         drop(self.store.take());
         emptied(&self.file);
-        let _ = system::remove_dir_all_in(&self.work.0, self.work.1.as_ref());
+        let _ = system::remove_dir_all_in(&self.folder.0, self.folder.1.as_ref());
     }
 }
 
@@ -536,23 +536,23 @@ pub(super) enum Sweep<'a> {
 }
 
 /// Under the readers gate held alone, but to measure, does `how` to each folder in `spill/` named
-/// as a store is, and to no other; gives the bytes taken off to `room`, if any. Answers the
-/// bytes of the folders left. With `room` and no writer growing `data`, `used` is counted again
+/// as a store is, and to no other; gives the bytes taken off to `usage`, if any. Answers the
+/// bytes of the folders left. With `usage` and no writer growing `data`, `used` is counted again
 /// from the files, so a growth a dead sort asked for and never made is let go too.
 pub(super) fn sweep(
     dir: &File,
     usage: Option<&SharedDiskUsage>,
     how: Sweep<'_>,
 ) -> io::Result<u64> {
-    let Some(work) = found(at(dir, "spill", Folder))? else {
+    let Some(spill) = found(at(dir, "spill", Folder))? else {
         return Ok(0);
     };
     let mut left = 0;
-    system::each_name_in(&work, |name| {
+    system::each_name_in(&spill, |name| {
         let text = name.to_str().unwrap_or("");
         let parts: Vec<_> = text.split('-').map(str::parse::<u64>).collect();
         let (&[Ok(moment), Ok(_), Ok(_)], Some(made)) =
-            (&parts[..], found(at(&work, name, Folder))?)
+            (&parts[..], found(at(&spill, name, Folder))?)
         else {
             return Ok(());
         };
@@ -572,7 +572,7 @@ pub(super) fn sweep(
                 match lock.as_ref().map(Locked::try_exclusive) {
                     Some(Err(_) | Ok(Err(_))) => false,
                     held => {
-                        let gone = system::remove_dir_all_in(&work, name).is_ok();
+                        let gone = system::remove_dir_all_in(&spill, name).is_ok();
                         if let Some(Ok(Ok(held))) = held {
                             held.release()?;
                         }
