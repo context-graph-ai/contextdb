@@ -33,7 +33,7 @@ mod failure;
 mod folder;
 mod format;
 mod keys;
-mod reader;
+mod open_for_reading;
 mod record;
 mod recovery;
 pub(crate) use recovery::{DiskMeasurement, DiskUsage};
@@ -106,7 +106,7 @@ pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len
 use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
-pub(crate) use reader::ReadStore;
+pub(crate) use open_for_reading::ReadStore;
 pub(crate) use record::{
     join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
 };
