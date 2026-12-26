@@ -11,7 +11,7 @@ use super::expression::{EvalContext, Scope, eval, of_values, sort_order};
 use super::filter::{self, Case, Columns, Fact, MOST_CASES, Part, Reading};
 use super::held::{Rows as Rest, Sorted};
 use super::row_overhead;
-use super::visible::{Gateway, Purpose, Visible};
+use super::row_visibility::{Gateway, Purpose, Visible};
 use crate::memory::{Lease, PeakLease};
 use crate::schema::Table;
 use crate::sql::Expr;

@@ -27,10 +27,10 @@ mod sets;
 mod sort;
 mod statements;
 pub(crate) use statements::Statements;
+mod row_visibility;
 mod subquery;
 mod table;
 mod union;
-mod visible;
 mod window;
 
 use std::cell::Cell;
@@ -42,12 +42,12 @@ use std::time::Duration;
 pub(crate) use expression::{EvalContext, Kept, eval, most_bytes, reads, scope, sort_order};
 pub(crate) use for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
 pub(crate) use inspect::{MEMORY_FIELDS, check_function, disk_row, explain};
+/// Lets writer admission reject an invalid grant table before removing old events.
+pub(crate) use row_visibility::check_write_grant_table;
+pub(crate) use row_visibility::{Gateway, Reader, Visible};
 pub(crate) use subquery::tables_read;
 pub(crate) use table::equal;
 pub(crate) use table::{Place, index_place, resumed};
-/// Lets writer admission reject an invalid grant table before removing old events.
-pub(crate) use visible::check_write_grant_table;
-pub(crate) use visible::{Gateway, Reader, Visible};
 
 use crate::memory::Owned;
 use crate::memory::{Lease, Quota};
@@ -256,7 +256,7 @@ impl<'a> Work<'a> {
     }
     /// What the engine reads for itself, with no reader who asks.
     pub(crate) fn engine(stop: Stop<'a>) -> Self {
-        Self::unlimited(&visible::ADMIN, stop)
+        Self::unlimited(&row_visibility::ADMIN, stop)
     }
     /// Counts the pages the reader's cache serves from here on.
     pub(crate) fn paged(mut self, pages: crate::store::Pages) -> Self {

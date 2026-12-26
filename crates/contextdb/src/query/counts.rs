@@ -2,7 +2,7 @@
 
 use super::expression::{EvalContext, Scope};
 use super::filter::{self, Columns, Reading, pins};
-use super::visible::Reader;
+use super::row_visibility::Reader;
 use crate::schema::{Table, render};
 use crate::sql::Expr;
 use crate::store::{Key, Read};

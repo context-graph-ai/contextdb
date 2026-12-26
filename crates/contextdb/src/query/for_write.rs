@@ -1,8 +1,8 @@
 //! The rows an UPDATE or DELETE acts on, handed over a batch at a time.
 
 use super::expression::{EvalContext, reads};
+use super::row_visibility::{Gateway, Purpose, Visible};
 use super::table::{Place, Reach, Source};
-use super::visible::{Gateway, Purpose, Visible};
 use crate::memory::{Lease, Quota};
 use crate::schema::Table;
 use crate::sql::Expr;

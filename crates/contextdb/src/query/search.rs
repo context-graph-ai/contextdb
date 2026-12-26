@@ -11,8 +11,8 @@ use super::expression::{EvalContext, Scope as Names, contains_raise, eval, sort_
 use super::filter::{self, Columns, Fact, MOST_CASES};
 use super::plan::{self, Each, Given, Source};
 use super::rank::Rank;
+use super::row_visibility::{Reader, Visible};
 use super::table;
-use super::visible::{Reader, Visible};
 use crate::memory::Lease;
 use crate::schema::{Table, VectorColumn};
 use crate::sql::ast::{BinOp, ColumnRef};

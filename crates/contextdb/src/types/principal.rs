@@ -4,7 +4,7 @@
 //!
 //! A principal says who acts. What it may see or write is decided apart from it: by the
 //! handle's Contexts and scope labels, and on a table with an access list by the grants of the
-//! actor, which `query/visible.rs` reads by the actor's issuer (`agent` or `human`) and
+//! actor, which `query/row_visibility.rs` reads by the actor's issuer (`agent` or `human`) and
 //! name. `store/events.rs` keeps the principal in a commit's summary, and `SHOW EVENTS`
 //! prints it in its `principal` column.
 //!
