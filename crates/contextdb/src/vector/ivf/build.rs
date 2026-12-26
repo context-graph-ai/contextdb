@@ -150,7 +150,7 @@ pub(in crate::vector) fn due(
     // Only the sealed tail can move into the new IVF.
     let out = partition.slots;
     let stale = (slots + pending).saturating_sub(partition.live);
-    let behind = left_behind(partition, pending, column, vectors);
+    let behind = enough_tombstones(partition, pending, column, vectors);
     if !sized(column, vectors) {
         return behind;
     }
@@ -169,7 +169,7 @@ pub(in crate::vector) fn due(
 /// come to the column's `TOMBSTONE_PERCENT` of the slots of the IVF in force in a column
 /// at its size, and of every slot of the partition in any other. [`due`] asks it, and
 /// inspection gives it as the reason.
-pub(in crate::vector) fn left_behind(
+pub(in crate::vector) fn enough_tombstones(
     partition: &Partition,
     pending: u64,
     column: &VectorColumn,

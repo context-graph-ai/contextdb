@@ -682,7 +682,7 @@ fn partition_row(table: &Table, column: &VectorColumn, part: &Inspected) -> Vec<
         State::Full(false) => "disk_limit",
         State::Full(true) => "disk_full",
         _ if part.groups == 0 => "unindexed",
-        _ if part.left_behind => "tombstones",
+        _ if part.enough_tombstones => "tombstones",
         _ => "changes",
     };
     let ivf = |number: u32| match part.groups {

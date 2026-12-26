@@ -42,7 +42,7 @@ pub(crate) struct Inspected {
     /// Slots in its blocks that rows have left behind, and whether they alone are enough for
     /// an IVF to be due.
     pub stale: u64,
-    pub left_behind: bool,
+    pub enough_tombstones: bool,
     /// Slots in tail blocks: sealed, and in no IVF yet.
     pub tail: u64,
     /// The bytes of its slots; and of its IVF's centroids and record, its binary codes and its
@@ -170,7 +170,7 @@ fn inspected(
         live: p.live,
         pending,
         stale: (slots + pending).saturating_sub(p.live),
-        left_behind: build::left_behind(p, pending, column, vectors),
+        enough_tombstones: build::enough_tombstones(p, pending, column, vectors),
         tail: p.slots,
         slot_bytes: slots * (8 + n),
         index_bytes,

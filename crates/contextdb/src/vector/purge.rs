@@ -17,7 +17,7 @@ use crate::types::{Damage, Error, Result};
 
 /// Hands `each` the key of every `Departed` record of `table`'s vectors, or with `only` that key's
 /// for each record of it: the rows deleted earlier whose sealed vectors are still kept.
-pub(crate) fn left_behind(
+pub(crate) fn for_each_departed_key(
     read: &dyn Read,
     table: &Table,
     each: &mut dyn FnMut(&Key) -> Result<()>,

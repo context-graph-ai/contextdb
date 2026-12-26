@@ -180,7 +180,7 @@ pub(crate) fn stage(
         if limited.contains(&true) {
             continue;
         }
-        crate::vector::left_behind(&first, table, &mut |key| {
+        crate::vector::for_each_departed_key(&first, table, &mut |key| {
             given.gateway.breaker().passed(1, 0)?;
             match first.row(table.id, key, &mut rows)? {
                 Some(_) => Ok(()),
