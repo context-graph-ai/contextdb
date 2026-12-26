@@ -286,7 +286,7 @@ impl OpenStore {
         for name in &staged.changes.void_sinks {
             self.sink_calls.make_void(name);
         }
-        let stored = self.adopt(commit, staged.catalog.clone(), vectors.totals);
+        let stored = self.set_last_committed_state(commit, staged.catalog.clone(), vectors.totals);
         *locked(&self.retention) = saved.retention;
         // Registration checks the published catalog while holding the callback lock. Any callback
         // registered against the old one is now ours to release after the commit lock is let go.

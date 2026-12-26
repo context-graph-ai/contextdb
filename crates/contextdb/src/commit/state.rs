@@ -71,7 +71,7 @@ impl OpenStore {
 
     /// Makes a commit the newest, returning the previous catalog. A commit with a catalog of
     /// its own also drops the totals of the columns it dropped.
-    pub(crate) fn adopt(
+    pub(crate) fn set_last_committed_state(
         &self,
         commit: TxId,
         catalog: Arc<Catalog>,

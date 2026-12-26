@@ -37,7 +37,7 @@ impl OpenStore {
         let mut empty = ChangeSet::new(cutoff, &self.quota)?;
         empty.mark_publication(false)?;
         let after = self.store.commit(&mut empty)?;
-        self.adopt(after, catalog, vector::Totals::default());
+        self.set_last_committed_state(after, catalog, vector::Totals::default());
         Ok(after)
     }
 }

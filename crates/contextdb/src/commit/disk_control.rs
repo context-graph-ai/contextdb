@@ -420,7 +420,7 @@ impl Guard<'_> {
                     keys /= 2;
                 }
                 done => {
-                    open.adopt(done?, catalog, Default::default());
+                    open.set_last_committed_state(done?, catalog, Default::default());
                     open.signal.name(FREED);
                     return Ok(count);
                 }
