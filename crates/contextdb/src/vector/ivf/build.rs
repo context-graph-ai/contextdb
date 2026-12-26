@@ -220,7 +220,7 @@ fn sized(column: &VectorColumn, vectors: u64) -> bool {
 /// vectors outside its IVF, in ungrouped blocks and pending, are fewer than twice what makes an
 /// IVF due. A partition with no IVF, or with one of one group, is searched whole, and so while the
 /// vectors outside its IVF are fewer than twice the column's INDEXING_THRESHOLD in force. Under
-/// `COMPACTION NONE` an IVF of more groups may be searched unless it is marked damaged.
+/// `COMPACTION NONE` an IVF may be searched unless it is marked damaged.
 pub(in crate::vector) fn availability_reason(
     read: &dyn Read,
     p: &Partition,
@@ -228,7 +228,8 @@ pub(in crate::vector) fn availability_reason(
     column: &VectorColumn,
 ) -> Option<AvailabilityReason> {
     let out = p.ungrouped_slots + pending;
-    let (unavailable, reason) = match p.ivf.filter(|ivf| ivf.groups > 1) {
+    let kept_for_good = column.effective_compaction().is_none();
+    let (unavailable, reason) = match p.ivf.filter(|ivf| ivf.groups > 1 || kept_for_good) {
         Some(ivf) if read.committed().marked(column.id, ivf.number) => {
             (true, AvailabilityReason::Damaged)
         }
