@@ -140,7 +140,7 @@ impl OpenStore {
         count: bool,
     ) -> Result<OpenTransaction> {
         let mut staged = self.begin()?;
-        staged.number = self.execution_number(staged.changes.base())?;
+        staged.number = self.next_transaction_number(staged.changes.base())?;
         staged.source = CommitSource::User;
         staged.reader = reader.clone();
         Ok(OpenTransaction {
@@ -180,7 +180,7 @@ impl<'a> Guard<'a> {
     ) -> Result<StagedUnderLock<'a>> {
         let mut stage = self.begin()?;
         let (open, staged) = (stage.guard.open, &mut stage.staged);
-        staged.number = open.execution_number(staged.changes.base())?;
+        staged.number = open.next_transaction_number(staged.changes.base())?;
         staged.reader = reader.clone();
         staged.changes.set_number(staged.number);
         if through {

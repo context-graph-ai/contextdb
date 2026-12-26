@@ -90,7 +90,7 @@ impl OpenStore {
         std::mem::replace(&mut *ordered(&self.last_committed_state), next).catalog
     }
 
-    pub(super) fn execution_number(&self, view: &View) -> Result<TxId> {
+    pub(super) fn next_transaction_number(&self, view: &View) -> Result<TxId> {
         let mut last = ordered(&self.numbered);
         if *last >= u64::MAX - 1 {
             return Err(view.damaged(Damage::TransactionNumbers));
