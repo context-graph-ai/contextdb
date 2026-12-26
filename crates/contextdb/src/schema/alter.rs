@@ -414,7 +414,7 @@ fn altered(
         AlterAction::SetConflict(conflict) => {
             option(&|create| create.options.conflict = Some(*conflict))
         }
-        AlterAction::SetKeptCounts(kept) => {
+        AlterAction::SetMaintainedCounts(kept) => {
             option(&|create| create.options.kept_counts.clone_from(kept))
         }
         AlterAction::SetMaxPartitions {

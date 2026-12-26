@@ -50,7 +50,7 @@ pub(super) fn alter_table(pair: Pair<'_>) -> Result<AlterTable> {
             if child(part.clone(), Rule::count_word)
                 .is_some_and(|word| word.as_str().eq_ignore_ascii_case("DEFAULT")) =>
         {
-            AlterAction::SetKeptCounts(None)
+            AlterAction::SetMaintainedCounts(None)
         }
         // SET with one option of a table, read as CREATE TABLE reads it.
         _ => {
@@ -65,7 +65,7 @@ pub(super) fn alter_table(pair: Pair<'_>) -> Result<AlterTable> {
             } else if let Some(conflict) = options.conflict {
                 AlterAction::SetConflict(conflict)
             } else {
-                AlterAction::SetKeptCounts(options.kept_counts)
+                AlterAction::SetMaintainedCounts(options.kept_counts)
             }
         }
     };

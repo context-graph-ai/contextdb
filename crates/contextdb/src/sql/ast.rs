@@ -509,7 +509,7 @@ pub enum AlterAction {
     SetSync(SyncDirection),
     SetConflict(ConflictPolicy),
     /// `SET MAINTAIN COUNT ...`; `None` is the word DEFAULT.
-    SetKeptCounts(Option<KeptCounts>),
+    SetMaintainedCounts(Option<KeptCounts>),
     /// `ALTER COLUMN column SET MAX_PARTITIONS n`, the number kept as written.
     SetMaxPartitions {
         column: String,
