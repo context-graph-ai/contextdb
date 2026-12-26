@@ -217,7 +217,7 @@ impl<'k, T: Entries> Holder<'k, T> {
 
     /// Takes over `bytes` from `lease` for an entry, and moves the holder to disk once the
     /// session is running short.
-    fn took(&mut self, lease: &mut Lease, bytes: u64) -> Result<()> {
+    fn take_charge(&mut self, lease: &mut Lease, bytes: u64) -> Result<()> {
         lease.give(&mut self.lease, bytes);
         self.largest = self.largest.max(bytes);
         if let Some(work) = self.disk
@@ -327,7 +327,7 @@ impl Sorted<'_> {
             Kept::Memory(heap) => {
                 self.lease.room(heap, usize::MAX)?;
                 heap.push(Key(key, self.how.0, (row, bytes, beside)));
-                self.took(lease, bytes + beside)
+                self.take_charge(lease, bytes + beside)
             }
         }
     }
@@ -360,7 +360,7 @@ impl<E: Formed> Rows<'_, E> {
             Kept::Memory(rows) => {
                 self.lease.room(rows, usize::MAX)?;
                 rows.push((row, bytes));
-                self.took(lease, bytes)
+                self.take_charge(lease, bytes)
             }
         }
     }
@@ -431,7 +431,7 @@ impl<K: Ord + Clone + Form, E: Formed> Keyed<'_, K, E> {
         let key = vacant.key().clone();
         vacant.insert((entry, bytes));
         self.len += 1;
-        self.took(lease, bytes).map(|()| Some(key))
+        self.take_charge(lease, bytes).map(|()| Some(key))
     }
 
     /// Puts `entry` under `key`, which no entry is under, its bytes charged to `lease` already,
@@ -444,7 +444,7 @@ impl<K: Ord + Clone + Form, E: Formed> Keyed<'_, K, E> {
             }
             Kept::Memory(map) => {
                 map.insert(key, (entry, bytes));
-                self.took(lease, bytes)
+                self.take_charge(lease, bytes)
             }
         }
     }
@@ -493,7 +493,7 @@ impl<K: Ord + Clone + Form, E: Formed> Keyed<'_, K, E> {
         *bytes = after;
         self.len += usize::from(made);
         self.lease.shrink(before.saturating_sub(after));
-        self.took(lease, after.saturating_sub(before))
+        self.take_charge(lease, after.saturating_sub(before))
     }
 
     /// Hands `each` the entries whose keys are from `low` and before `high`, as `Rows::scan`
