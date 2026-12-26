@@ -549,3 +549,51 @@ fn a_cycle_under_a_tight_limit_records_the_stall_and_the_old_ivf_serves() {
     assert_eq!(lists_of(&partition), Some(20), "kept centroids");
     assert_eq!(count(support::cycle(&db).stalled_partitions), 0);
 }
+
+#[test]
+fn vectors_an_index_is_due_with_go_into_blocks_below_the_limit() {
+    // 200 more beside an index of 1,000 are the 20% that make the next one due, once they are in
+    // blocks. No block is full and the limit is far off.
+    let since_build = |db: &Database| -> String {
+        let explained = db.explain(&support::by_mode(None, "INDEXED", 10)).unwrap();
+        let mut lines = explained.lines().map(str::trim);
+        let line = lines.find_map(|line| line.strip_prefix("vectors_since_build: "));
+        line.expect("a partition is told").to_owned()
+    };
+    let at_rest = |db: &Database, what: &str| {
+        let partition = support::the_partition(db);
+        assert_eq!(
+            state_of(&partition),
+            ("idle".to_owned(), "none".to_owned()),
+            "{what}: the store comes to rest"
+        );
+        assert_eq!(waiting(db), 0, "{what}: an index is due with what waits");
+        assert_eq!(since_build(db), "0", "{what}: the index is built with them");
+        assert_eq!(support::whole(&partition, "tombstones"), 0, "{what}");
+    };
+    let (folder, db) = support::built("due-with-waiting", GROUPED, AT_1000, 1000);
+    support::run(&db, "SET UNINDEXED_VECTOR_LIMIT 5000");
+    support::load_docs(&db, 1001..=1200, "a", gathered);
+    assert_eq!(waiting(&db), 200, "the limit is 5,000");
+    support::maintenance(&db);
+    at_rest(&db, "200 vectors beside 1,000");
+
+    // One statement gives every row another vector: 1,200 wait and no slot is live.
+    let vector = params! { "v" => gathered(70_000) };
+    db.execute("UPDATE docs SET v = $v", &vector).unwrap();
+    assert_eq!(waiting(&db), 1200, "every row waits again");
+    support::maintenance(&db);
+    at_rest(&db, "every row changed");
+    db.verify().unwrap();
+
+    // The commit that makes an index due with what waits wakes the worker; no clock does.
+    support::run(&db, "CREATE TABLE marks (id INTEGER PRIMARY KEY)");
+    support::close(db);
+    let (db, syncs) = open_with_worker(&folder, false, None);
+    support::load_docs(&db, 1201..=1440, "a", gathered);
+    until_rested(&db, &syncs, |db| {
+        waiting(db) == 0 && state(db).0 == "idle" && since_build(db) == "0"
+    });
+    at_rest(&db, "240 vectors beside 1,200, by the worker");
+    support::close(db);
+}
