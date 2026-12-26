@@ -135,8 +135,10 @@ pub(crate) fn apply(
     let mut seeing = given.quota.lease(0, "query")?;
     // Written through, the values are read from before the write, as a DELETE's are.
     rules.values = match rules.part(changes) {
-        Some(_) => query::written(plan, given.writing(), &changes.first().clone(), &mut seeing)?,
-        None => query::written(plan, given.writing(), &*changes, &mut seeing)?,
+        Some(_) => given
+            .writing()
+            .written(plan, &changes.first().clone(), &mut seeing)?,
+        None => given.writing().written(plan, &*changes, &mut seeing)?,
     };
     let mut visible = Visible::new(table, given.gateway, &mut seeing)?;
     let rows = match plan {

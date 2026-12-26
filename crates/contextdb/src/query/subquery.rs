@@ -3,20 +3,21 @@
 //! then the statement itself over them. What such a statement borrows lives while its rows
 //! are read, so it is bound once when it is planned and put together when it is run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use super::expression::Scope;
+use super::expression::{EvalContext, Kept, Scope};
 use super::expression_check::{bind, kind};
 use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
-use super::{Visible, aggregate, join, subquery_values::List, union};
-use crate::memory::Lease;
+use super::{Gateway, Visible, aggregate, join, subquery_values::List, union};
+use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};
 use crate::sql::plan::{FromItem, ProjectColumn, SelectPlan};
 use crate::sql::{
     Expr, MAX_EXPR_NESTING, Plan, depth_error, find_vector_search, graph_expressions, inside,
 };
+use crate::store::{Read, Working};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value, heap_bytes};
 
 /// A prepared subquery's values or a refusal deferred until it is reached.
@@ -367,6 +368,37 @@ pub(super) fn values(
         });
     }
     Ok(values)
+}
+
+/// What a write reads the SELECTs inside its statement with.
+#[derive(Clone, Copy)]
+pub(crate) struct Writing<'a> {
+    pub params: &'a HashMap<String, Value>,
+    pub gateway: Gateway<'a>,
+    pub quota: &'a Quota,
+    pub kept: &'a Kept,
+    pub now: i64,
+}
+
+impl Writing<'_> {
+    /// The values of the SELECTs inside the INSERT, UPDATE or DELETE `plan` that these are
+    /// given for, as `run` would read them from `read`, each read once before the write changes a row
+    /// and held in `held`.
+    pub(crate) fn written(self, plan: &Plan, read: &dyn Read, held: &mut Lease) -> Result<Values> {
+        let mut ctx = EvalContext::new(self.params, self.now, self.kept);
+        let room = Working::new(read.committed());
+        ctx.disk = Some(&room);
+        let given = Given {
+            params: self.params,
+            gateway: self.gateway,
+            read,
+            quota: self.quota,
+            ctx,
+            named: None,
+            bound: None,
+        };
+        written(plan, &given, held)
+    }
 }
 
 /// The values of the SELECTs inside the INSERT, UPDATE or DELETE `plan`, each worked out once

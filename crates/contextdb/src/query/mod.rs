@@ -49,47 +49,5 @@ pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_f
 pub(crate) use select::run;
 pub(crate) use show::{MEMORY_FIELDS, Push, disk_row};
 pub(crate) use statement_statistics::Statements;
-pub(crate) use subquery::{Subquery, SubqueryResult, Values, tables_read};
+pub(crate) use subquery::{Subquery, SubqueryResult, Values, Writing, tables_read};
 pub(crate) use table::{Place, equal, index_place, resumed};
-
-use std::collections::HashMap;
-
-use crate::memory::{Lease, Quota};
-use crate::sql::Plan;
-use crate::store::{Read, Working};
-use crate::types::{Result, Value};
-use select::Given;
-
-/// What a write reads the SELECTs inside its statement with.
-#[derive(Clone, Copy)]
-pub(crate) struct Writing<'a> {
-    pub params: &'a HashMap<String, Value>,
-    pub gateway: Gateway<'a>,
-    pub quota: &'a Quota,
-    pub kept: &'a Kept,
-    pub now: i64,
-}
-
-/// The values of the SELECTs inside the INSERT, UPDATE or DELETE `plan` that `write` is run
-/// with, as [`run`] would read them from `read`, each read once before the write changes a row
-/// and held in `held`.
-pub(crate) fn written(
-    plan: &Plan,
-    write: Writing<'_>,
-    read: &dyn Read,
-    held: &mut Lease,
-) -> Result<Values> {
-    let mut ctx = EvalContext::new(write.params, write.now, write.kept);
-    let room = Working::new(read.committed());
-    ctx.disk = Some(&room);
-    let given = Given {
-        params: write.params,
-        gateway: write.gateway,
-        read,
-        quota: write.quota,
-        ctx,
-        named: None,
-        bound: None,
-    };
-    subquery::written(plan, &given, held)
-}

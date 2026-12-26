@@ -126,7 +126,7 @@ pub(crate) fn stage(
     for (selection, &table) in selections.iter().zip(&tables) {
         let entry = rules.get_mut(&table.id).unwrap();
         let plan = Plan::Delete(selection.clone());
-        entry.0.values = query::written(&plan, given.writing(), &first, &mut held)?;
+        entry.0.values = given.writing().written(&plan, &first, &mut held)?;
         if !purge {
             entry.0.changeable(&plan)?;
         }
