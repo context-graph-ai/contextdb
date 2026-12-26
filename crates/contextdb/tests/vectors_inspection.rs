@@ -592,3 +592,44 @@ fn the_size_statement_holds_one_centroid_not_all_of_them() {
         "SHOW CONTENT_SIZE reads each centre in place: its peak {peak} must stay below the {record} bytes of one record's 7 centres"
     );
 }
+
+#[test]
+fn a_refused_indexed_search_and_show_give_the_same_reason() {
+    // Under a: an index, one of whose blocks of codes is then damaged. Under b: an index of 1,000
+    // and 400 vectors since, twice the 20% that make the next one due. Under c: 2,000 vectors,
+    // twice the declared size, and no index.
+    let clauses = "PARTITION_KEY (ctx) INDEXING_THRESHOLD 1000";
+    let (folder, db) = support::built("reasons", 16, clauses, 1000);
+    let vector = |n| support::gathered(n, 16);
+    support::load_docs(&db, 1001..=2000, "b", vector);
+    support::index_all(&db);
+    support::load_docs(&db, 2001..=2400, "b", vector);
+    support::load_docs(&db, 3001..=5000, "c", vector);
+    support::close(db);
+    support::raw::damage_binary_block(&folder, 0);
+    let db = support::open(&folder);
+    assert!(matches!(db.verify(), Err(Error::StoreCorrupted { .. })));
+    let parts = support::shown(&db, "SHOW VECTOR_PARTITIONS");
+    let reasons = [
+        ("a", "damaged", "is damaged"),
+        ("b", "behind_writes", "is behind its writes"),
+        ("c", "not_built", "is not built yet"),
+    ];
+    for ((ctx, shown, told), part) in reasons.into_iter().zip(&parts) {
+        assert_eq!(
+            support::json(part, "partition_key"),
+            contextdb::serde_json::json!({ "ctx": ctx })
+        );
+        assert_fields(
+            part,
+            &[
+                ("availability_reason", support::text(shown)),
+                ("indexed_available", Value::Bool(false)),
+            ],
+            ctx,
+        );
+        let sql = searched(Some(&format!("ctx = '{ctx}'")), "INDEXED");
+        let refused = support::search(&db, &sql, &vector(60_001));
+        support::assert_indexed_refused(refused, told, ctx);
+    }
+}
