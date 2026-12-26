@@ -1,5 +1,5 @@
-//! Answers are values; only render chooses JSON or text and the destination stream.
-use crate::shell::fetched;
+//! Prints an answer, a notice or a refusal, as text or as one JSON document.
+use crate::shell::cursor_of_fetch;
 use crate::user_texts::{Notice, Refusal, ShellCommand};
 pub(crate) use contextdb::serde_json::{Map, Value as Json, json};
 use contextdb::{
@@ -8,22 +8,25 @@ use contextdb::{
 };
 use std::io::{Result, Write, stderr, stdout};
 use std::process::ExitCode;
+/// What a statement or a command ends in: printed, not printed, or refused.
+pub type Outcome = std::result::Result<Result<()>, Refusal>;
 #[derive(Clone, Copy)]
 pub struct Output {
     pub json: bool,
-    /// The limit a read runs under and the option or options that raise it; none for a writer.
+    /// Only with `--read-memory`, and for `snapshot export`: the memory that a read may take, and
+    /// the flag or flags that raise it.
     pub read: Option<(u64, &'static str)>,
-    pub result: u64,
+    pub result_bytes: u64,
 }
 impl Output {
     pub fn result(self, r: &QueryResult) -> Result<()> {
         if r.columns().is_empty() {
             self.rows_affected(r.rows_affected())
         } else {
-            self.report("result", r, None)
+            self.rows("result", r, None)
         }
     }
-    pub fn report(self, key: &str, result: &QueryResult, more: Option<bool>) -> Result<()> {
+    pub fn rows(self, key: &str, result: &QueryResult, more: Option<bool>) -> Result<()> {
         if self.json {
             // A row is written key by key so that its keys come in the order of `columns`.
             let mut rows = String::new();
@@ -36,7 +39,7 @@ impl Output {
                     if at > 0 {
                         rows.push(',');
                     }
-                    rows.push_str(&format!("{}:{}", json!(column), cell(value)));
+                    rows.push_str(&format!("{}:{}", json!(column), to_json(value)));
                 }
                 rows.push('}');
             }
@@ -66,14 +69,14 @@ impl Output {
                 writeln!(stdout())?;
             }
             for (name, value) in result.columns().iter().zip(row) {
-                writeln!(stdout(), "{name}: {}", text(value))?;
+                writeln!(stdout(), "{name}: {}", to_text(value))?;
             }
         }
         Ok(())
     }
 
     pub fn rows_affected(self, n: u64) -> Result<()> {
-        self.render("rows_affected", json!(n))
+        self.print("rows_affected", json!(n))
     }
     pub fn tables(names: &[String]) -> Json {
         json!({"items":names})
@@ -81,7 +84,7 @@ impl Output {
     pub fn schema(table: &str, ddl: &str, m: &TableMeta) -> Json {
         let columns = m.columns.iter().map(|c| {
             let default = c.default.as_ref().map(|d| match d {
-                ColumnDefault::Literal(value) => cell(value),
+                ColumnDefault::Literal(value) => to_json(value),
                 _ => json!("NOW()"),
             });
             let (immutable, expires) = (m.immutable_columns.contains(&c.name), m.expires_column.as_ref() == Some(&c.name));
@@ -110,10 +113,32 @@ impl Output {
     pub fn explain(lines: &str) -> Json {
         json!({"lines":lines.lines().collect::<Vec<_>>()})
     }
+    /// What `.events status` tells. The counters of a sink that only the program that writes the
+    /// store keeps are not known outside it: there they are `null`.
+    pub fn events_status(mut value: Json) -> Json {
+        if value["live"] == false {
+            for sink in value["sinks"].as_array_mut().into_iter().flatten() {
+                for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
+                    if !matches!(
+                        key.as_str(),
+                        "waiting"
+                            | "waiting_bytes"
+                            | "missed_deliveries"
+                            | "missed_before"
+                            | "blocked_on_event"
+                            | "uncertain"
+                    ) {
+                        *v = Json::Null;
+                    }
+                }
+            }
+        }
+        value
+    }
     /// All that the list says of each entry: `.help` for a thing, and `contextdb --help`.
     pub fn help(self, entries: &[HelpEntry]) -> Result<()> {
         if self.json {
-            return self.render("help", json!(entries));
+            return self.print("help", json!(entries));
         }
         entries
             .iter()
@@ -147,11 +172,11 @@ impl Output {
         };
         let message = notice.to_string();
         let note = json!({"class":"io","message":message,"detail":{"kind":kind}});
-        let _ = self.render("notice", note);
+        let _ = self.print("notice", note);
     }
     /// After the row of a `SET DISK_LIMIT` or `SHOW DISK_LIMIT`: a sentence when the file is
     /// over its limit, and one when the disk has less free than the limit allows.
-    pub fn limit_notes(self, r: &QueryResult) {
+    pub fn disk_limit_notices(self, r: &QueryResult) {
         let n = |at: usize| match r.rows().first()?.get(at)? {
             Value::Int64(n) => u64::try_from(*n).ok(),
             Value::Text(s) => s.parse::<u64>().ok(),
@@ -168,20 +193,20 @@ impl Output {
         }
     }
     pub fn cursor(self, r: &QueryResult, more: bool) -> Result<()> {
-        self.report("cursor", r, Some(more))
+        self.rows("cursor", r, Some(more))
     }
     /// A statement's tag, as PostgreSQL prints it: `DECLARE CURSOR`, `CLOSE CURSOR`.
     pub fn tag(self, tag: &str) -> Result<()> {
-        self.render("command", json!(tag))
+        self.print("command", json!(tag))
     }
     pub fn trace_state(self, state: &str) -> Result<()> {
-        self.render("trace", json!(state))
+        self.print("trace", json!(state))
     }
     pub fn trace(self, r: &QueryResult) {
-        let _=self.render("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().map(|pages|pages.0),"cache_reads":r.pages().map(|pages|pages.1),"peak_bytes":r.peak_bytes()}));
+        let _=self.print("trace",json!({"rows_examined":r.rows_examined(),"distance_evaluations":r.distance_evaluations(),"cache_hits":r.pages().map(|pages|pages.0),"cache_reads":r.pages().map(|pages|pages.1),"peak_bytes":r.peak_bytes()}));
     }
-    pub fn status(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
-        self.render(kind, json!(value))
+    pub fn export_report(self, kind: &str, value: impl serde::Serialize) -> Result<()> {
+        self.print(kind, json!(value))
     }
     /// Prints a refusal: each part of it on a line of its own, or all of them as one JSON document.
     /// `at` is the line that it stands at and what was typed there.
@@ -213,39 +238,22 @@ impl Output {
         };
     }
     /// What refuses the command line itself, which ends the program with status 2.
-    pub fn usage(self, refusal: &Refusal) -> ExitCode {
+    pub fn refuse_command_line(self, refusal: &Refusal) -> ExitCode {
         self.error(refusal, None);
         ExitCode::from(2)
     }
 
-    fn render(self, kind: &str, value: Json) -> Result<()> {
+    fn print(self, kind: &str, value: Json) -> Result<()> {
         let mut out: Box<dyn Write> = if kind == "notice" || (kind == "trace" && value.is_object())
         {
             Box::new(stderr())
         } else {
             Box::new(stdout())
         };
-        self.draw(kind, value, &mut out)
+        self.write(kind, value, &mut out)
     }
     /// Writes one answer, as JSON or text, to `out`.
-    pub fn draw(self, kind: &str, mut value: Json, mut out: impl Write) -> Result<()> {
-        if value["live"] == false {
-            for sink in value["sinks"].as_array_mut().into_iter().flatten() {
-                for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
-                    if !matches!(
-                        key.as_str(),
-                        "waiting"
-                            | "waiting_bytes"
-                            | "missed_deliveries"
-                            | "missed_before"
-                            | "blocked_on_event"
-                            | "uncertain"
-                    ) {
-                        *v = Json::Null;
-                    }
-                }
-            }
-        }
+    pub fn write(self, kind: &str, value: Json, mut out: impl Write) -> Result<()> {
         if self.json {
             return writeln!(out, "{}", json!({kind:value}));
         }
@@ -397,7 +405,7 @@ fn detail(refusal: &Refusal, typed: Option<&str>) -> Json {
 /// What to run in place of what was typed when its answer is over a limit, and whether that was a
 /// statement and not a FETCH.
 fn remedy_command(typed: &str, option: OpenOption, limit: u64) -> Option<(bool, String)> {
-    match (fetched(typed), option) {
+    match (cursor_of_fetch(typed), option) {
         (Some(cursor), OpenOption::ResultRows) => {
             Some((false, format!("FETCH {limit} FROM {cursor}")))
         }
@@ -422,7 +430,7 @@ fn snake_case(name: &str) -> String {
 }
 
 /// One value as JSON.
-fn cell(value: &Value) -> Json {
+fn to_json(value: &Value) -> Json {
     match value {
         Value::Null => Json::Null,
         Value::Bool(value) => json!(value),
@@ -437,7 +445,7 @@ fn cell(value: &Value) -> Json {
 }
 
 /// One value as a person reads it in a table.
-fn text(value: &Value) -> String {
+fn to_text(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_owned(),
         Value::Bool(value) => value.to_string(),
@@ -463,7 +471,7 @@ pub fn table(columns: &[String], rows: &[Vec<Value>]) -> String {
     }
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| row.iter().map(text).collect())
+        .map(|row| row.iter().map(to_text).collect())
         .collect();
     let mut widths: Vec<usize> = columns.iter().map(|name| name.chars().count()).collect();
     for row in &rows {
@@ -496,7 +504,7 @@ pub fn table(columns: &[String], rows: &[Vec<Value>]) -> String {
     out + &border + &footer
 }
 
-fn display(v: &Json) -> Value {
+fn cell_from_json(v: &Json) -> Value {
     match v {
         Json::Null => Value::Null,
         Json::String(s) => Value::Text(s.clone()),
@@ -524,7 +532,7 @@ fn flatten(prefix: &str, v: &Json, row: &mut std::collections::BTreeMap<String, 
             }
         }
         v => {
-            row.insert(prefix.into(), display(v));
+            row.insert(prefix.into(), cell_from_json(v));
         }
     }
 }

@@ -1,7 +1,45 @@
-use super::*;
+//! What `contextdb` does when a command stands behind its name, as in `contextdb doctor ./notes`.
+use crate::output::{Outcome, Output};
+use crate::user_texts::{Notice, Refusal};
+use crate::{Args, Command, Inspect, Snapshot, open_for_reading, open_for_writing};
 use contextdb::{Create, Value, read_identifier, serde_json};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::Path;
+
+pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refusal> {
+    // ONE of these
+    let printed = match command {
+        Command::Snapshot {
+            command: Snapshot::Export { store, copy },
+        } => output.export_report(
+            "snapshot",
+            open_for_reading(store, args.options_for_reading(), output)?.export_snapshot(copy)?,
+        ),
+        Command::Inspect {
+            command:
+                Inspect::Key {
+                    store,
+                    table,
+                    key_json,
+                    column,
+                },
+        } => inspect_key(store, table, key_json, column, args, output)?,
+        Command::Inspect { command } => {
+            let what = match command {
+                Inspect::Blob { .. } => "blob",
+                _ => "sync-apply-state",
+            };
+            return Err(Refusal::InspectNotSupported { what });
+        }
+        Command::Doctor { store } => doctor(store, args, output)?,
+        Command::Purge { store, table, .. } => purge(store, table, args, output)?,
+        Command::Reset { store, .. } => reset(store, args, output)?,
+    };
+    Ok(printed.is_ok())
+}
+
+/// What `--key-json` holds: the first column of the key, its value, and the others.
 #[derive(Deserialize)]
 struct Key {
     column: String,
@@ -9,10 +47,90 @@ struct Key {
     #[serde(default)]
     rest: Vec<(String, Value)>,
 }
-/// A name between quotes, so that it never reads as SQL.
-fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+
+/// One row by its key, and under it its earlier versions, both as of one moment.
+fn inspect_key(
+    path: &Path,
+    table: &str,
+    key_json: &str,
+    column: &[String],
+    args: &Args,
+    output: Output,
+) -> Outcome {
+    let key: Key = serde_json::from_str(key_json).map_err(|e| Refusal::KeyUnreadable {
+        reason: e.to_string(),
+    })?;
+    let mut params = HashMap::new();
+    let mut predicates = Vec::new();
+    // Each name read once, as SQL reads it, so the row and its history agree.
+    let given = std::iter::once((key.column, key.value)).chain(key.rest);
+    let given = given.map(|(name, value)| match read_identifier(&name) {
+        Some(name) => Ok((name, value)),
+        None => Err(Refusal::NotAColumnName { name }),
+    });
+    let given = given.collect::<Result<Vec<_>, Refusal>>()?;
+    for (i, (name, value)) in given.iter().enumerate() {
+        params.insert(format!("key{i}"), value.clone());
+        predicates.push(format!("{} = $key{i}", ident(name)));
+    }
+    let fields = Some(column.join(", "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "*".into());
+    let session = open_for_reading(path, args.options_for_reading(), output)?.into_one_moment()?;
+    let table = typed_table(table, &session.table_names()?)?;
+    let rows = session.execute(
+        &format!(
+            "SELECT {fields} FROM {} WHERE {}",
+            ident(&table),
+            predicates.join(" AND ")
+        ),
+        &params,
+    )?;
+    let meta = session.table_meta(&table)?;
+    let pk = meta.indexes.iter().find(|i| i.name.starts_with("__pk_"));
+    let named = |(column, _): &(String, _)| given.iter().find(|g| g.0 == *column);
+    let pk = pk.into_iter().flat_map(|pk| pk.columns.iter().map(named));
+    let key: Vec<Value> = pk.map(|g| g.map_or(Value::Null, |g| g.1.clone())).collect();
+    let versions = session.row_versions(&table, &key, 128)?;
+    let more = Some(versions.more);
+    Ok(output
+        .result(&rows)
+        .and(output.rows("row_versions", &versions.rows, more)))
 }
+
+/// Reads and checks the whole store, and changes nothing.
+fn doctor(path: &Path, args: &Args, output: Output) -> Outcome {
+    let read = open_for_reading(path, args.options_for_reading(), output)?;
+    let answer = output.result(&read.execute("SHOW CONTENT_SIZE", &HashMap::new())?);
+    output.notice(&Notice::NothingToCorrect {
+        path: path.into(),
+        format: read.store_format()?,
+    });
+    Ok(answer)
+}
+
+/// Erases every row of one table for good. A store that is not there is refused.
+fn purge(path: &Path, table: &str, args: &Args, output: Output) -> Outcome {
+    let mut options = args.options_for_writing();
+    options.create = Create::Never;
+    let db = open_for_writing(path, options, false, output)?;
+    let table = typed_table(table, &db.table_names()?)?;
+    let answer =
+        output.result(&db.execute(&format!("PURGE FROM {}", ident(&table)), &HashMap::new())?);
+    db.close().map_err(contextdb::CloseError::into_error)?;
+    Ok(answer)
+}
+
+/// Puts a new, empty store in the place of this one: the open itself does it.
+fn reset(path: &Path, args: &Args, output: Output) -> Outcome {
+    let mut options = args.options_for_writing();
+    options.create = Create::Fresh;
+    let db = open_for_writing(path, options, false, output)?;
+    output.notice(&Notice::StoreReset { path: path.into() });
+    db.close().map_err(contextdb::CloseError::into_error)?;
+    Ok(Ok(()))
+}
+
 /// The table that `--table` names, as SQL reads it. Text that is not one whole name is refused.
 /// When the letters as typed are another table of the store, neither is taken: a terminal takes
 /// the quotes away, so nobody can tell which one was written.
@@ -33,102 +151,7 @@ fn typed_table(typed: &str, tables: &[String]) -> Result<String, Refusal> {
     })
 }
 
-pub fn run(command: &Command, args: &Args, output: Output) -> Result<bool, Refusal> {
-    let reader = |p: &Path| {
-        let mut options = ReadSessionOptions::default();
-        options.limits = args.limits();
-        read(p, options, output)
-    };
-    let printed = match command {
-        Command::Snapshot {
-            command: Snapshot::Export { path, artifact },
-        } => output.status("snapshot", reader(path)?.export_snapshot(artifact)?),
-        Command::Inspect {
-            command:
-                Inspect::Key {
-                    path,
-                    table,
-                    key_json,
-                    column,
-                },
-        } => {
-            let key: Key = serde_json::from_str(key_json).map_err(|e| Refusal::KeyUnreadable {
-                reason: e.to_string(),
-            })?;
-            let mut params = HashMap::new();
-            let mut predicates = Vec::new();
-            // Each name read once, as SQL reads it, so the row and its history agree.
-            let given = std::iter::once((key.column, key.value)).chain(key.rest);
-            let given = given.map(|(name, value)| match read_identifier(&name) {
-                Some(name) => Ok((name, value)),
-                None => Err(Refusal::NotAColumnName { name }),
-            });
-            let given = given.collect::<Result<Vec<_>, Refusal>>()?;
-            for (i, (name, value)) in given.iter().enumerate() {
-                params.insert(format!("key{i}"), value.clone());
-                predicates.push(format!("{} = $key{i}", ident(name)));
-            }
-            let fields = Some(column.join(", "))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "*".into());
-            let session = reader(path)?.into_one_moment()?;
-            let table = typed_table(table, &session.table_names()?)?;
-            let rows = session.execute(
-                &format!(
-                    "SELECT {fields} FROM {} WHERE {}",
-                    ident(&table),
-                    predicates.join(" AND ")
-                ),
-                &params,
-            )?;
-            let meta = session.table_meta(&table)?;
-            let pk = meta.indexes.iter().find(|i| i.name.starts_with("__pk_"));
-            let named = |(column, _): &(String, _)| given.iter().find(|g| g.0 == *column);
-            let pk = pk.into_iter().flat_map(|pk| pk.columns.iter().map(named));
-            let key: Vec<Value> = pk.map(|g| g.map_or(Value::Null, |g| g.1.clone())).collect();
-            let versions = session.row_versions(&table, &key, 128)?;
-            let more = Some(versions.more);
-            output
-                .result(&rows)
-                .and(output.report("row_versions", &versions.rows, more))
-        }
-        Command::Inspect { command } => {
-            let what = match command {
-                Inspect::Blob { .. } => "blob",
-                _ => "sync-apply-state",
-            };
-            return Err(Refusal::InspectNotSupported { what });
-        }
-        Command::Doctor { path } => {
-            let read = reader(path)?;
-            let answer = output.result(&read.execute("SHOW CONTENT_SIZE", &HashMap::new())?);
-            output.notice(&Notice::NothingToCorrect {
-                path: path.clone(),
-                format: read.store_format()?,
-            });
-            answer
-        }
-        Command::Purge { path, .. } | Command::Reset { path, .. } => {
-            let mut options = DatabaseOpenOptions::default();
-            options.memory_limit = args.memory_limit;
-            options.disk_limit = args.disk_limit;
-            options.create = if matches!(command, Command::Reset { .. }) {
-                Create::Fresh
-            } else {
-                Create::Never
-            };
-            let db = open(path, options, false, output)?;
-            let answer = if let Command::Purge { table, .. } = command {
-                let table = typed_table(table, &db.table_names()?)?;
-                output
-                    .result(&db.execute(&format!("PURGE FROM {}", ident(&table)), &HashMap::new())?)
-            } else {
-                output.notice(&Notice::StoreReset { path: path.clone() });
-                Ok(())
-            };
-            db.close().map_err(contextdb::CloseError::into_error)?;
-            answer
-        }
-    };
-    Ok(printed.is_ok())
+/// A name between quotes, so that it never reads as SQL.
+fn ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }

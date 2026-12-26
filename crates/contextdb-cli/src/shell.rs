@@ -1,7 +1,7 @@
 //! Statement collection and dispatch; the library owns reads, cursors and transactions.
 use crate::input::{Scan, scan};
 use crate::interrupt;
-use crate::output::{Json, Output, json};
+use crate::output::{Json, Outcome, Output, json};
 use crate::user_texts::{Notice, Refusal, ShellCommand, find_help};
 use contextdb::{Cursor, Database, Error, OpenOption, QueryResult, ReadSession, Transaction};
 use rustyline::DefaultEditor;
@@ -15,8 +15,6 @@ pub struct Store {
     pub reader: Arc<ReadSession>,
     pub writer: Option<Database>,
 }
-/// What a statement or a command ends in: printed, not printed, or refused.
-type Answer = std::result::Result<io::Result<()>, Refusal>;
 pub struct Shell<'a> {
     store: &'a Store,
     terminal: bool,
@@ -26,17 +24,28 @@ pub struct Shell<'a> {
     pending: String,
     refused: bool,
     failed: bool,
-    stop: bool,
-    line: u64,
-    start: u64,
+    stop_at_first_refusal: bool,
+    line_number: u64,
+    statement_line_number: u64,
     trace: bool,
-    writer: Option<bool>,
+    writer_was_running: Option<bool>,
 }
 /// A shell holds a transaction or a cursor, never both: a cursor reads committed data only.
 enum State<'a> {
     Idle,
     Transaction(Box<Transaction<'a>>),
     Cursor { name: String, cursor: Box<Cursor> },
+}
+/// Whether the run succeeded, and whether an interrupt ended it.
+pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, bool) {
+    let mut s = Shell::new(store, output, stop, terminal);
+    // ONE of these two
+    if terminal {
+        s.run_at_terminal();
+        return (succeeded(true, s.refused, s.failed), false);
+    }
+    let ok = s.run_from_pipe();
+    (ok, s.interrupted)
 }
 pub fn succeeded(terminal: bool, refused: bool, failed: bool) -> bool {
     !failed && (terminal || !refused)
@@ -55,52 +64,6 @@ pub fn prompt(writer: bool, pending: bool) -> &'static str {
         (false, false) => "contextdb(ro)> ",
     }
 }
-/// Whether the run succeeded, and whether an interrupt ended it.
-pub fn run(store: &Store, output: Output, stop: bool, terminal: bool) -> (bool, bool) {
-    let mut s = Shell::new(store, output, stop, terminal);
-    if terminal {
-        s.at_a_terminal();
-        return (succeeded(true, s.refused, s.failed), false);
-    }
-    let (lines, input) = std::sync::mpsc::channel();
-    let (end, reading) = (Err(io::ErrorKind::UnexpectedEof.into()), lines.clone());
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "input read beside the statements, so an interrupt wakes a waiting run"
-    )]
-    std::thread::spawn(move || {
-        io::stdin()
-            .lines()
-            .chain([end])
-            .try_for_each(|l| reading.send(l))
-    });
-    let ok = interrupt::running(interrupt::Active::Input(lines), || {
-        for line in input {
-            match line {
-                Ok(line) => {
-                    if s.line(&line).is_break() {
-                        return succeeded(false, s.refused, s.failed);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    s.interrupted = true;
-                    return false;
-                }
-                Err(e) => {
-                    let (line, reason) = (s.line + 1, e.to_string());
-                    s.output
-                        .error(&Refusal::InputNotText { line, reason }, None);
-                    return false;
-                }
-            }
-        }
-        let rest = std::mem::take(&mut s.pending);
-        let _ = s.statement(&rest);
-        succeeded(false, s.refused, s.failed)
-    });
-    (ok, s.interrupted)
-}
 impl<'a> Shell<'a> {
     pub fn new(store: &'a Store, output: Output, stop: bool, terminal: bool) -> Self {
         Shell {
@@ -112,14 +75,14 @@ impl<'a> Shell<'a> {
             pending: String::new(),
             refused: false,
             failed: false,
-            stop: stop && !terminal,
-            line: 0,
-            start: 1,
+            stop_at_first_refusal: stop && !terminal,
+            line_number: 0,
+            statement_line_number: 1,
             trace: false,
-            writer: None,
+            writer_was_running: None,
         }
     }
-    fn at_a_terminal(&mut self) {
+    fn run_at_terminal(&mut self) {
         let writer = self.store.writer.is_some();
         let mut editor = match DefaultEditor::new() {
             Ok(e) => e,
@@ -130,7 +93,7 @@ impl<'a> Shell<'a> {
             match editor.readline(prompt(writer, !self.pending.is_empty())) {
                 Ok(line) => {
                     let _ = editor.add_history_entry(line.trim());
-                    if self.line(&line).is_break() {
+                    if self.accept_line(&line).is_break() {
                         break;
                     }
                 }
@@ -146,23 +109,61 @@ impl<'a> Shell<'a> {
             self.output.notice(&Notice::StatementNotEnded);
         }
     }
-    /// Ends the run as failed: the terminal, or where the answers go, does not work.
-    fn fail(&mut self, error: &impl ToString) {
-        let reason = error.to_string();
-        self.output.error(&Refusal::TerminalFailed { reason }, None);
-        self.failed = true;
+    /// Whether the run succeeded. The lines are read beside the statements, so that Ctrl-C wakes a
+    /// run that waits for one.
+    fn run_from_pipe(&mut self) -> bool {
+        let (lines, input) = std::sync::mpsc::channel();
+        let (end, reading) = (Err(io::ErrorKind::UnexpectedEof.into()), lines.clone());
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "input read beside the statements, so an interrupt wakes a waiting run"
+        )]
+        std::thread::spawn(move || {
+            io::stdin()
+                .lines()
+                .chain([end])
+                .try_for_each(|l| reading.send(l))
+        });
+        interrupt::with_target(interrupt::Target::Input(lines), || {
+            for line in input {
+                match line {
+                    Ok(line) => {
+                        if self.accept_line(&line).is_break() {
+                            return succeeded(false, self.refused, self.failed);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.interrupted = true;
+                        return false;
+                    }
+                    Err(e) => {
+                        let (line, reason) = (self.line_number + 1, e.to_string());
+                        self.output
+                            .error(&Refusal::InputNotText { line, reason }, None);
+                        return false;
+                    }
+                }
+            }
+            // The last statement of a script needs no `;`.
+            let rest = std::mem::take(&mut self.pending);
+            let _ = self.run_statement(&rest);
+            succeeded(false, self.refused, self.failed)
+        })
     }
-    pub fn line(&mut self, line: &str) -> ControlFlow<()> {
-        self.line += 1;
+    /// One line of input. A command that begins with a dot runs at once where no statement is open;
+    /// a statement runs when its `;` has come.
+    pub fn accept_line(&mut self, line: &str) -> ControlFlow<()> {
+        self.line_number += 1;
         if self.pending.is_empty() {
-            self.start = self.line;
+            self.statement_line_number = self.line_number;
             if line.trim().starts_with(['.', '\\']) {
                 let line = line.trim();
                 return match ShellCommand::read(line) {
                     Some((command, rest)) => self.command(command, rest, line),
                     None => {
                         let refusal = Refusal::UnknownCommand { line: line.into() };
-                        self.answered(Err(refusal), line)
+                        self.print_error_and_go_on_or_end(Err(refusal), line)
                     }
                 };
             }
@@ -170,14 +171,15 @@ impl<'a> Shell<'a> {
         self.pending.push_str(line);
         self.pending.push('\n');
         loop {
+            // As often as a whole statement stands there. ONE of these three
             match scan(&self.pending) {
                 Scan::Ends(end) => {
                     let text: String = self.pending.drain(..end).collect();
                     let lines = text.bytes().filter(|b| *b == b'\n').count() as u64;
-                    if self.statement(&text).is_break() {
+                    if self.run_statement(&text).is_break() {
                         return ControlFlow::Break(());
                     }
-                    self.start += lines;
+                    self.statement_line_number += lines;
                 }
                 Scan::Open => break,
                 Scan::Blank => {
@@ -188,6 +190,95 @@ impl<'a> Shell<'a> {
         }
         ControlFlow::Continue(())
     }
+    fn run_statement(&mut self, text: &str) -> ControlFlow<()> {
+        let sql = text.trim().trim_end_matches(';').trim_end();
+        if sql.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        if let Err(error) = self.announce_writer_stopped_or_back() {
+            return self.print_error_and_go_on_or_end(Err(error.into()), sql);
+        }
+        if let Some((command, rest)) = command_in(sql) {
+            return self.command(command, rest, sql);
+        }
+        let result = self.execute(sql).map(|result| {
+            if self.trace {
+                self.output.trace(&result);
+            }
+            let printed = if result.is_report() {
+                self.output.fields(&result)
+            } else {
+                self.output.result(&result)
+            };
+            // Read past comments, as the statement is.
+            let mut words = Words(sql).map_while(Result::ok);
+            let disk = matches!((words.next(), words.next()), (Some(verb), Some(name))
+                if ["set", "show"].contains(&verb.as_str()) && name.starts_with("disk_limit"));
+            printed.inspect(|()| {
+                if disk {
+                    self.output.disk_limit_notices(&result)
+                }
+            })
+        });
+        self.print_error_and_go_on_or_end(result.map_err(Refusal::from), sql)
+    }
+    /// The open transaction answers all; else the read session reads, and the writer the rest.
+    fn execute(&self, sql: &str) -> contextdb::Result<QueryResult> {
+        let (params, reader) = (HashMap::new(), &self.store.reader);
+        let write = |db: &Database| interrupt::with_writer(db, || db.execute(sql, &params));
+        // ONE of these three
+        match (&self.state, &self.store.writer) {
+            (State::Transaction(tx), Some(db)) => {
+                interrupt::with_writer(db, || tx.execute(sql, &params))
+            }
+            (_, Some(db)) if !contextdb::read_session_answers(sql) => write(db),
+            _ => interrupt::with_reader(reader, || reader.execute(sql, &params)),
+        }
+    }
+    /// Where a statement ends, and a command of the shell but `.quit`: what went wrong is printed,
+    /// and the run goes on or ends.
+    fn print_error_and_go_on_or_end(&mut self, answer: Outcome, sql: &str) -> ControlFlow<()> {
+        match answer {
+            Ok(Ok(())) => {}
+            Err(e) => {
+                self.refused = true;
+                self.output
+                    .error(&e, Some((self.statement_line_number, sql)));
+            }
+            Ok(Err(e)) => {
+                // Whoever read the answers has left, as `head` does: nobody is there to be told.
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    self.fail(&e);
+                }
+                return ControlFlow::Break(());
+            }
+        }
+        self.interrupted |= interrupt::FIRED.swap(false, SeqCst) && !self.terminal;
+        if self.interrupted || self.stop_at_first_refusal && self.refused {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+    /// Says why the terminal, or where the answers go, does not work, and marks the run as failed.
+    fn fail(&mut self, error: &impl ToString) {
+        let reason = error.to_string();
+        self.output.error(&Refusal::TerminalFailed { reason }, None);
+        self.failed = true;
+    }
+    /// Says when the program that writes the store has ended or begun since the last statement.
+    fn announce_writer_stopped_or_back(&mut self) -> contextdb::Result<()> {
+        let current = self.store.reader.writer_running()?;
+        if self.writer_was_running.is_some_and(|old| old != current) {
+            let commit = self.store.reader.committed_watermark()?;
+            self.output.notice(&match current {
+                true => Notice::WriterBack { commit },
+                false => Notice::WriterStopped { commit },
+            });
+        }
+        self.writer_was_running = Some(current);
+        Ok(())
+    }
     /// One of the shell's own commands. No arm here takes just any command: one that is new in the
     /// list and is run nowhere does not compile.
     fn command(&mut self, command: ShellCommand, rest: &str, line: &str) -> ControlFlow<()> {
@@ -196,16 +287,16 @@ impl<'a> Shell<'a> {
         let answer = match (command, words.next(), words.next()) {
             (Tables, None, _) => {
                 let names = self.store.reader.table_names();
-                self.measured("tables", names.map(|names| Output::tables(&names)))
+                self.print_within_result_bytes("tables", names.map(|names| Output::tables(&names)))
             }
             (Schema, ..) => match contextdb::read_identifier(rest.trim()) {
-                Some(table) => self.schema(&table),
+                Some(table) => self.print_schema(&table),
                 None => Err(wrong(command, line)),
             },
             (Explain, Some(_), _) => {
                 let sql = rest.trim().trim_end_matches(';');
                 let lines = self.store.reader.explain(sql);
-                self.measured("explain", lines.map(|v| Output::explain(&v)))
+                self.print_within_result_bytes("explain", lines.map(|v| Output::explain(&v)))
             }
             (Help, ..) => match &find_help(rest)[..] {
                 [] => Err(Refusal::HelpNotFound {
@@ -215,16 +306,19 @@ impl<'a> Shell<'a> {
                 found => Ok(self.output.help(found)),
             },
             (Quit, None, _) => return ControlFlow::Break(()),
-            (Verify, None, _) => return self.statement("SHOW CONTENT_SIZE"),
+            (Verify, None, _) => return self.run_statement("SHOW CONTENT_SIZE"),
             (EventsStatus, None, _) => {
                 let status = self.store.reader.event_bus_status();
-                self.measured("events", status.map(|v| json!(&*v)))
+                self.print_within_result_bytes(
+                    "events",
+                    status.map(|v| json!(&*v)).map(Output::events_status),
+                )
             }
             (Trace, Some(state @ ("on" | "off")), None) => {
                 self.trace = state == "on";
                 Ok(self.output.trace_state(state))
             }
-            (Begin | Commit | Rollback, ..) => self.transaction(command, rest, line),
+            (Begin | Commit | Rollback, ..) => self.run_transaction_command(command, rest, line),
             (Declare, ..) => self.declare(Words(rest), line),
             (Fetch, ..) => self.fetch(rest, line),
             (Close, ..) => self.close(rest, line),
@@ -232,14 +326,71 @@ impl<'a> Shell<'a> {
                 Err(wrong(command, line))
             }
         };
-        self.answered(answer, line)
+        self.print_error_and_go_on_or_end(answer, line)
     }
-    fn schema(&mut self, table: &str) -> Answer {
+    fn print_schema(&mut self, table: &str) -> Outcome {
         let reader = &self.store.reader;
         let (ddl, meta) = (reader.declaration(table)?, reader.table_meta(table)?);
-        self.measured("schema", Ok(Output::schema(table, &ddl, &meta)))
+        self.print_within_result_bytes("schema", Ok(Output::schema(table, &ddl, &meta)))
     }
-    fn declare(&mut self, mut words: Words, line: &str) -> Answer {
+    /// Prints an answer about the store, which the limit on the bytes of an answer holds for too.
+    fn print_within_result_bytes(&mut self, kind: &str, value: contextdb::Result<Json>) -> Outcome {
+        let mut text = Vec::new();
+        let drawn = self.output.write(kind, value?, &mut text);
+        let (bytes, value) = (text.len() as u64, self.output.result_bytes);
+        if drawn.is_ok() && bytes > value {
+            let option = OpenOption::ResultBytes;
+            let error = Error::ReadLimitExceeded { option, value };
+            return Err(Refusal::AnswerTooLarge { error, bytes });
+        }
+        Ok(drawn.and_then(|()| io::stdout().write_all(&text)))
+    }
+    /// BEGIN, COMMIT or ROLLBACK, with nothing behind it or with TRANSACTION or WORK.
+    fn run_transaction_command(
+        &mut self,
+        command: ShellCommand,
+        rest: &str,
+        line: &str,
+    ) -> Outcome {
+        let words = Words(rest)
+            .take(2)
+            .collect::<Result<Vec<String>, Refusal>>()?;
+        match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] | ["transaction" | "work"] => {}
+            _ => return Err(wrong(command, line)),
+        }
+        match command {
+            ShellCommand::Begin => self.begin(),
+            ShellCommand::Commit => self.end(Transaction::commit),
+            _ => self.end(|t| {
+                t.rollback();
+                Ok(())
+            }),
+        }
+    }
+    fn begin(&mut self) -> Outcome {
+        let db = self.store.writer.as_ref().ok_or(Error::ReadOnlySession)?;
+        match self.state {
+            State::Idle => self.state = State::Transaction(Box::new(db.transaction()?)),
+            State::Transaction(_) => self.output.notice(&Notice::AlreadyInTransaction),
+            State::Cursor { .. } => return Err(Refusal::TransactionCursorOpen),
+        }
+        Ok(self.output.rows_affected(0))
+    }
+    fn end(&mut self, how: impl FnOnce(Transaction<'a>) -> contextdb::Result<()>) -> Outcome {
+        if self.store.writer.is_none() {
+            return Err(Error::ReadOnlySession.into());
+        }
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::Transaction(tx) => how(*tx)?,
+            other => {
+                self.state = other;
+                self.output.notice(&Notice::NoTransaction);
+            }
+        }
+        Ok(self.output.rows_affected(0))
+    }
+    fn declare(&mut self, mut words: Words, line: &str) -> Outcome {
         let name = words.next().transpose()?.unwrap_or_default();
         let options = words
             .by_ref()
@@ -269,14 +420,14 @@ impl<'a> Shell<'a> {
             State::Cursor { .. } | State::Idle => {}
         }
         let reader = &self.store.reader;
-        let cursor = interrupt::reading(reader, || reader.open_cursor(query, &HashMap::new()))?;
+        let cursor = interrupt::with_reader(reader, || reader.open_cursor(query, &HashMap::new()))?;
         self.state = State::Cursor {
-            name: identifier(&name).to_owned(),
+            name: without_quotes(&name).to_owned(),
             cursor: Box::new(cursor),
         };
         Ok(self.output.tag("DECLARE CURSOR"))
     }
-    fn fetch(&mut self, rest: &str, line: &str) -> Answer {
+    fn fetch(&mut self, rest: &str, line: &str) -> Outcome {
         let Some((count, wanted)) = read_fetch(rest)? else {
             return Err(wrong(ShellCommand::Fetch, line));
         };
@@ -284,156 +435,26 @@ impl<'a> Shell<'a> {
         let rows = rows.map_err(|_| Refusal::FetchCount)?;
         let reader = &self.store.reader;
         match &mut self.state {
-            State::Cursor { name, cursor } if name == identifier(&wanted) => {
-                let page = interrupt::reading(reader, || cursor.fetch(Some(rows)))?;
+            State::Cursor { name, cursor } if name == without_quotes(&wanted) => {
+                let page = interrupt::with_reader(reader, || cursor.fetch(Some(rows)))?;
                 Ok(self.output.cursor(&page, cursor.has_more()))
             }
             _ => Err(missing(&wanted)),
         }
     }
-    fn close(&mut self, rest: &str, line: &str) -> Answer {
+    fn close(&mut self, rest: &str, line: &str) -> Outcome {
         let words = Words(rest).collect::<Result<Vec<String>, Refusal>>()?;
         let [wanted] = &words[..] else {
             return Err(wrong(ShellCommand::Close, line));
         };
         match &self.state {
-            State::Cursor { name, .. } if wanted == "all" || name == identifier(wanted) => {
+            State::Cursor { name, .. } if wanted == "all" || name == without_quotes(wanted) => {
                 self.state = State::Idle;
             }
             _ if wanted == "all" => {}
             _ => return Err(missing(wanted)),
         }
         Ok(self.output.tag("CLOSE CURSOR"))
-    }
-    fn statement(&mut self, text: &str) -> ControlFlow<()> {
-        let sql = text.trim().trim_end_matches(';').trim_end();
-        if sql.is_empty() {
-            return ControlFlow::Continue(());
-        }
-        if let Err(error) = self.tell_of_writer() {
-            return self.answered(Err(error.into()), sql);
-        }
-        if let Some((command, rest)) = command_in(sql) {
-            return self.command(command, rest, sql);
-        }
-        let result = self.execute(sql).map(|result| {
-            if self.trace {
-                self.output.trace(&result);
-            }
-            let printed = if result.is_report() {
-                self.output.fields(&result)
-            } else {
-                self.output.result(&result)
-            };
-            // Read past comments, as the statement is.
-            let mut words = Words(sql).map_while(Result::ok);
-            let disk = matches!((words.next(), words.next()), (Some(verb), Some(name))
-                if ["set", "show"].contains(&verb.as_str()) && name.starts_with("disk_limit"));
-            printed.inspect(|()| {
-                if disk {
-                    self.output.limit_notes(&result)
-                }
-            })
-        });
-        self.answered(result.map_err(Refusal::from), sql)
-    }
-    /// Says when the program that writes the store has ended or begun since the last statement.
-    fn tell_of_writer(&mut self) -> contextdb::Result<()> {
-        let current = self.store.reader.writer_running()?;
-        if self.writer.is_some_and(|old| old != current) {
-            let commit = self.store.reader.committed_watermark()?;
-            self.output.notice(&match current {
-                true => Notice::WriterBack { commit },
-                false => Notice::WriterStopped { commit },
-            });
-        }
-        self.writer = Some(current);
-        Ok(())
-    }
-    fn answered(&mut self, answer: Answer, sql: &str) -> ControlFlow<()> {
-        match answer {
-            Ok(Ok(())) => {}
-            Err(e) => {
-                self.refused = true;
-                self.output.error(&e, Some((self.start, sql)));
-            }
-            Ok(Err(e)) => {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    self.fail(&e);
-                }
-                return ControlFlow::Break(());
-            }
-        }
-        self.interrupted |= interrupt::FIRED.swap(false, SeqCst) && !self.terminal;
-        if self.interrupted || self.stop && self.refused {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-    /// Prints an answer about the store, which the limit on the bytes of an answer holds for too.
-    fn measured(&mut self, kind: &str, value: contextdb::Result<Json>) -> Answer {
-        let mut text = Vec::new();
-        let drawn = self.output.draw(kind, value?, &mut text);
-        let (bytes, value) = (text.len() as u64, self.output.result);
-        if drawn.is_ok() && bytes > value {
-            let option = OpenOption::ResultBytes;
-            let error = Error::ReadLimitExceeded { option, value };
-            return Err(Refusal::AnswerTooLarge { error, bytes });
-        }
-        Ok(drawn.and_then(|()| io::stdout().write_all(&text)))
-    }
-    /// The open transaction answers all; else the read session reads, and the writer the rest.
-    fn execute(&self, sql: &str) -> contextdb::Result<QueryResult> {
-        let (params, reader) = (HashMap::new(), &self.store.reader);
-        let write = |db: &Database| interrupt::writing(db, || db.execute(sql, &params));
-        match (&self.state, &self.store.writer) {
-            (State::Transaction(tx), Some(db)) => {
-                interrupt::writing(db, || tx.execute(sql, &params))
-            }
-            (_, Some(db)) if !contextdb::read_session_answers(sql) => write(db),
-            _ => interrupt::reading(reader, || reader.execute(sql, &params)),
-        }
-    }
-    /// BEGIN, COMMIT or ROLLBACK, with nothing behind it or with TRANSACTION or WORK.
-    fn transaction(&mut self, command: ShellCommand, rest: &str, line: &str) -> Answer {
-        let words = Words(rest)
-            .take(2)
-            .collect::<Result<Vec<String>, Refusal>>()?;
-        match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [] | ["transaction" | "work"] => {}
-            _ => return Err(wrong(command, line)),
-        }
-        match command {
-            ShellCommand::Begin => self.begin(),
-            ShellCommand::Commit => self.end(Transaction::commit),
-            _ => self.end(|t| {
-                t.rollback();
-                Ok(())
-            }),
-        }
-    }
-    fn begin(&mut self) -> Answer {
-        let db = self.store.writer.as_ref().ok_or(Error::ReadOnlySession)?;
-        match self.state {
-            State::Idle => self.state = State::Transaction(Box::new(db.transaction()?)),
-            State::Transaction(_) => self.output.notice(&Notice::AlreadyInTransaction),
-            State::Cursor { .. } => return Err(Refusal::TransactionCursorOpen),
-        }
-        Ok(self.output.rows_affected(0))
-    }
-    fn end(&mut self, how: impl FnOnce(Transaction<'a>) -> contextdb::Result<()>) -> Answer {
-        if self.store.writer.is_none() {
-            return Err(Error::ReadOnlySession.into());
-        }
-        match std::mem::replace(&mut self.state, State::Idle) {
-            State::Transaction(tx) => how(*tx)?,
-            other => {
-                self.state = other;
-                self.output.notice(&Notice::NoTransaction);
-            }
-        }
-        Ok(self.output.rows_affected(0))
     }
 }
 fn wrong(command: ShellCommand, line: &str) -> Refusal {
@@ -444,7 +465,7 @@ fn wrong(command: ShellCommand, line: &str) -> Refusal {
 }
 fn missing(wanted: &str) -> Refusal {
     Refusal::CursorNotFound {
-        name: identifier(wanted).to_owned(),
+        name: without_quotes(wanted).to_owned(),
     }
 }
 /// The shell's own statement that a text begins with, and what stands behind its first word.
@@ -471,12 +492,12 @@ fn read_fetch(rest: &str) -> Result<Option<(Option<String>, String)>, Refusal> {
     })
 }
 /// The cursor that a FETCH reads, written so that it can be typed again.
-pub fn fetched(sql: &str) -> Option<String> {
+pub fn cursor_of_fetch(sql: &str) -> Option<String> {
     let (ShellCommand::Fetch, rest) = command_in(sql)? else {
         return None;
     };
     let (_, name) = read_fetch(rest).ok()??;
-    let bare = identifier(&name);
+    let bare = without_quotes(&name);
     Some(match bare == name {
         true => name,
         false => format!("\"{}\"", bare.replace('"', "\"\"")),
@@ -536,7 +557,7 @@ impl Iterator for Words<'_> {
     }
 }
 /// The name a word gives: a quoted identifier without its quotes.
-fn identifier(word: &str) -> &str {
+fn without_quotes(word: &str) -> &str {
     let quoted = word.strip_prefix('"').and_then(|w| w.strip_suffix('"'));
     quoted.unwrap_or(word)
 }

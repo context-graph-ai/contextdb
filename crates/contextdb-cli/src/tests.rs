@@ -69,7 +69,7 @@ mod report {
 const OUTPUT: Output = Output {
     json: false,
     read: None,
-    result: u64::MAX,
+    result_bytes: u64::MAX,
 };
 
 #[test]
@@ -112,7 +112,10 @@ fn the_read_options_default_to_the_documented_values() {
     let mut lifted = ReadLimits::default();
     (lifted.result_rows, lifted.result_bytes) = (None, None);
     lifted.caller_checks_metadata = true;
-    let (shell, lifted) = (format!("{:?}", args.limits()), format!("{lifted:?}"));
+    let (shell, lifted) = (
+        format!("{:?}", args.limits_for_reading()),
+        format!("{lifted:?}"),
+    );
     assert_eq!(shell, lifted, "M6 lifts only the row and byte ceilings");
     assert_eq!(args.read_hydration_notice_ms, 1000, "notice threshold");
 }
@@ -260,7 +263,7 @@ fn interrupted(name: &str, terminal: bool, lines: [&[&str]; 3]) -> (bool, bool, 
         unreachable!()
     };
     let goes_on =
-        |shell: &mut Shell, line: &&str| assert!(shell.line(line).is_continue(), "{line}");
+        |shell: &mut Shell, line: &&str| assert!(shell.accept_line(line).is_continue(), "{line}");
     before.iter().for_each(|line| goes_on(&mut shell, line));
     armed.store(true, SeqCst);
     let (flow, fired) = std::thread::scope(|scope| {
@@ -270,7 +273,7 @@ fn interrupted(name: &str, terminal: bool, lines: [&[&str]; 3]) -> (bool, bool, 
                 go.send(()).is_ok()
             }
         });
-        let flow = shell.line(held);
+        let flow = shell.accept_line(held);
         let _ = ended.send(false); // nothing waits on it once the read was held
         (flow, firing.join().unwrap())
     });
@@ -321,12 +324,12 @@ fn an_interrupt_cancels_the_running_statement_and_a_pipe_ends_the_run() {
 
 #[test]
 fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
-    use crate::progress::Progress;
+    use crate::progress::Printer;
     use contextdb::{ReadPhase, ReadProgress, ReadProgressObserver};
     let output = Output {
         json: false,
         read: None,
-        result: 0,
+        result_bytes: 0,
     };
     let at = |ms| ReadProgress {
         phase: ReadPhase::Executing,
@@ -335,9 +338,9 @@ fn a_progress_notice_is_throttled_by_the_hydration_notice_threshold() {
         work: 0,
         active: std::time::Duration::from_millis(ms),
     };
-    let progress = Progress {
+    let progress = Printer {
         output,
-        threshold: 3,
+        interval_ms: 3,
         next: std::sync::atomic::AtomicU64::new(3),
     };
     let next = || progress.next.load(SeqCst);

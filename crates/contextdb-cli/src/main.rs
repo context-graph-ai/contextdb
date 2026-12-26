@@ -30,7 +30,7 @@ use user_texts::{Flag, Notice, ProgramCommand, Refusal, program_help};
 #[command(name = "contextdb", version)]
 struct Args {
     #[arg(env = "CONTEXTDB_DB_PATH")]
-    path: Option<PathBuf>,
+    store: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
     #[arg(long)]
@@ -73,7 +73,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Purge {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long)]
         table: String,
         #[arg(long, required = true)]
@@ -88,22 +88,22 @@ enum Command {
         command: Inspect,
     },
     Doctor {
-        path: PathBuf,
+        store: PathBuf,
     },
     Reset {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long, required = true)]
         force: bool,
     },
 }
 #[derive(Subcommand)]
 enum Snapshot {
-    Export { path: PathBuf, artifact: PathBuf },
+    Export { store: PathBuf, copy: PathBuf },
 }
 #[derive(Subcommand)]
 enum Inspect {
     Key {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long)]
         table: String,
         #[arg(long)]
@@ -112,16 +112,29 @@ enum Inspect {
         column: Vec<String>,
     },
     Blob {
-        path: PathBuf,
+        store: PathBuf,
         #[arg(long)]
         hash: String,
     },
     SyncApplyState {
-        path: PathBuf,
+        store: PathBuf,
     },
 }
 impl Args {
-    fn limits(&self) -> ReadLimits {
+    /// How a store is opened for writing: with the memory and the disk that the flags allow.
+    fn options_for_writing(&self) -> DatabaseOpenOptions {
+        let mut options = DatabaseOpenOptions::default();
+        options.memory_limit = self.memory_limit;
+        options.disk_limit = self.disk_limit;
+        options
+    }
+    /// How a store is opened for reading: with the limits that the flags give a read.
+    fn options_for_reading(&self) -> ReadSessionOptions {
+        let mut options = ReadSessionOptions::default();
+        options.limits = self.limits_for_reading();
+        options
+    }
+    fn limits_for_reading(&self) -> ReadLimits {
         let mut l = ReadLimits::default();
         l.result_rows = self.read_result_rows;
         l.result_bytes = self.read_result_bytes;
@@ -149,6 +162,7 @@ impl Args {
         l
     }
 }
+/// Reads what was typed, does it, and ends with the status.
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
@@ -157,16 +171,16 @@ fn main() -> ExitCode {
             let output = Output {
                 json: std::env::args_os().any(|arg| arg == "--json"),
                 read: None,
-                result: u64::MAX,
+                result_bytes: u64::MAX,
             };
             if error.kind() != ErrorKind::DisplayHelp {
-                return output.usage(&command_line(&error));
+                return output.refuse_command_line(&refusal_from_clap(&error));
             }
             let printed = output.help(&program_help(&command_in_usage(&error.to_string())));
             return ExitCode::from(u8::from(printed.is_err()));
         }
     };
-    let l = args.limits();
+    let l = args.limits_for_reading();
     let snap = matches!(args.command, Some(Command::Snapshot { .. }));
     let both = l.memory == args.memory_limit;
     let read = !args.read_memory.is_default() || snap;
@@ -177,19 +191,20 @@ fn main() -> ExitCode {
             MemoryLimit::Bytes(memory) if read => Some((memory, flag)),
             _ => None,
         },
-        result: l.result_bytes.unwrap_or(u64::MAX),
+        result_bytes: l.result_bytes.unwrap_or(u64::MAX),
     };
-    let path = args.path.as_ref();
+    let path = args.store.as_ref();
     if args.command.is_none() && path.as_ref().is_none_or(|p| p.as_os_str() == "server") {
-        return output.usage(&Refusal::NoStoreNamed);
+        return output.refuse_command_line(&Refusal::NoStoreNamed);
     }
-    let definitions = match definitions(&args.definition) {
+    let definitions = match read_definition_files(&args.definition) {
         Ok(definitions) => definitions,
-        Err(refusal) => return output.usage(&refusal),
+        Err(refusal) => return output.refuse_command_line(&refusal),
     };
+    // ONE of these two
     let result = match &args.command {
         Some(command) => commands::run(command, &args, output).map(|ok| u8::from(!ok)),
-        None => run(path.unwrap(), &args, &definitions, output),
+        None => open_and_run_shell(path.unwrap(), &args, &definitions, output),
     };
     ExitCode::from(match result {
         Ok(code) => code,
@@ -214,7 +229,7 @@ fn memory_limit(text: &str) -> contextdb::Result<MemoryLimit> {
     Ok(limit)
 }
 /// What clap refuses on the command line, as the diagnostic that every other refusal is.
-fn command_line(error: &clap::Error) -> Refusal {
+fn refusal_from_clap(error: &clap::Error) -> Refusal {
     let part = |kind| error.get(kind).map(ToString::to_string).unwrap_or_default();
     let [value, flag] = [ContextKind::InvalidValue, ContextKind::InvalidArg].map(part);
     let entry = Flag::help_entries().find(|entry| flag.split(' ').next() == Some(entry.name));
@@ -271,9 +286,9 @@ struct DefinitionFile {
     text: String,
 }
 
-/// Each definition file, read once. A file that cannot be read is refused; two files of one
-/// name are refused by the open.
-fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
+/// Each definition file, read once. A file that cannot be read is refused, and so are two files of
+/// one name.
+fn read_definition_files(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
     let mut read: Vec<DefinitionFile> = Vec::new();
     for file in files {
         let name = file.file_name().unwrap_or(file.as_os_str());
@@ -292,7 +307,8 @@ fn definitions(files: &[PathBuf]) -> Result<Vec<DefinitionFile>, Refusal> {
     }
     Ok(read)
 }
-fn run(
+/// Opens the store, runs the shell on it until that ends, closes the store, and gives the status.
+fn open_and_run_shell(
     path: &Path,
     args: &Args,
     definitions: &[DefinitionFile],
@@ -300,15 +316,13 @@ fn run(
 ) -> Result<u8, Refusal> {
     let terminal = std::io::stdin().is_terminal();
     let writer = if args.write {
-        let mut options = DatabaseOpenOptions::default();
-        options.memory_limit = args.memory_limit;
-        options.disk_limit = args.disk_limit;
+        let mut options = args.options_for_writing();
         for file in definitions {
             options.definition(&file.name, &file.text);
         }
-        let db = open(path, options, true, output)?;
+        let db = open_for_writing(path, options, true, output)?;
         if args.disk_limit.is_some() {
-            output.limit_notes(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
+            output.disk_limit_notices(&db.execute("SHOW DISK_LIMIT", &Default::default())?);
         }
         if db.created()? {
             output.notice(&Notice::Created { path: path.into() });
@@ -323,18 +337,18 @@ fn run(
     } else {
         None
     };
-    let observer = Arc::new(progress::Progress {
+    let observer = Arc::new(progress::Printer {
         output,
-        threshold: args.read_hydration_notice_ms,
+        interval_ms: args.read_hydration_notice_ms,
         next: std::sync::atomic::AtomicU64::new(args.read_hydration_notice_ms),
     });
+    // ONE of these two: with --write the reads go through the store that is open already.
     let reader = Arc::new(match &writer {
-        Some(db) => db.read_session_with_progress(args.limits(), observer)?,
+        Some(db) => db.read_session_with_progress(args.limits_for_reading(), observer)?,
         None => {
-            let mut options = ReadSessionOptions::default();
-            options.limits = args.limits();
+            let mut options = args.options_for_reading();
             options.observer = Some(observer);
-            read(path, options, output)?
+            open_for_reading(path, options, output)?
         }
     });
     interrupt::install().expect("installing the Ctrl-C handler");
@@ -348,11 +362,11 @@ fn run(
 }
 /// Opens for writing without the store's code, which the program owns: its schedules wait, and
 /// a write to a table with a trigger is refused. It waits for the program that writes the store,
-/// and with `for_readers` also for the programs that read it, which else refuse it at once.
-fn open(
+/// and with `wait_for_readers` also for the programs that read it, which else refuse it at once.
+fn open_for_writing(
     path: &Path,
     mut options: DatabaseOpenOptions,
-    for_readers: bool,
+    wait_for_readers: bool,
     out: Output,
 ) -> contextdb::Result<Database> {
     options.without_code();
@@ -362,11 +376,12 @@ fn open(
         Err(Error::OpenedPastDamage { error, .. }) => (Some(&**error), true),
         opened => (opened.as_ref().err(), false),
     };
-    let held = path.to_owned();
+    let store_path = path.to_owned();
+    // ONE of these three: another program writes it, others read it, or nobody is in the way.
     let waiting = match refused {
-        Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: held }),
-        Some(Error::HeldByReaders { .. }) if for_readers => {
-            Some(Notice::WaitingForReaders { path: held })
+        Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: store_path }),
+        Some(Error::HeldByReaders { .. }) if wait_for_readers => {
+            Some(Notice::WaitingForReaders { path: store_path })
         }
         _ => None,
     };
@@ -382,17 +397,21 @@ fn open(
         }
         None => first,
     }?;
-    opened_past_damage(db.opened_past_damage()?, out);
+    announce_opened_past_damage(db.opened_past_damage()?, out);
     Ok(db)
 }
 /// Every read session the shell opens on a store, which tells as a writer's open does.
-fn read(path: &Path, options: ReadSessionOptions, out: Output) -> contextdb::Result<ReadSession> {
+fn open_for_reading(
+    path: &Path,
+    options: ReadSessionOptions,
+    out: Output,
+) -> contextdb::Result<ReadSession> {
     let session = ReadSession::open_with_options(path, options)?;
-    opened_past_damage(session.opened_past_damage()?, out);
+    announce_opened_past_damage(session.opened_past_damage()?, out);
     Ok(session)
 }
 /// The notice of an open that dropped a damaged newest commit for the commit before it.
-fn opened_past_damage(commit: Option<contextdb::TxId>, out: Output) {
+fn announce_opened_past_damage(commit: Option<contextdb::TxId>, out: Output) {
     if let Some(commit) = commit {
         out.notice(&Notice::OpenedPastDamage { commit });
     }
