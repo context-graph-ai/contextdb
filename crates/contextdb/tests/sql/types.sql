@@ -256,3 +256,18 @@ error: CannotCast
 SELECT CAST('7' AS INTEGER);
 ----
 error: NotSupported | CAST to INTEGER is not supported in this version of the library
+
+# A cast of an aggregate casts its answer, which over no rows is NULL.
+SELECT MIN('bad')::uuid AS least, MAX('bad')::uuid AS most FROM no_casts;
+----
+least | most  (read 0, compared 0)
+NULL | NULL
+
+# uuidv7() takes no argument, whatever the table holds and for EXPLAIN too.
+SELECT uuidv7(1) FROM no_casts;
+----
+error: FunctionNotSupported
+
+EXPLAIN SELECT uuidv7(1) FROM no_casts;
+----
+error: FunctionNotSupported
