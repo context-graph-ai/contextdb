@@ -71,17 +71,6 @@ impl<'a> CommitKind<'a> {
     }
 }
 
-/// Work staged under the turn it holds, to be committed by that turn alone. It lends out its
-/// parts, never the work as a whole. The work comes first: its snapshot is let go before the turn.
-pub(crate) struct Stage<'a>(pub(super) Staged, pub(super) Held<'a>);
-
-/// The work of a transaction. A program's own handle counts it until commit or drop.
-pub(crate) struct Draft {
-    pub(crate) staged: Staged,
-    pub(super) transaction: Option<Arc<()>>,
-    pub(super) next: Option<schema::NextDue>,
-}
-
 impl Staged {
     pub(crate) fn check_rows(&self, overtaken: Option<&View>) -> Result<()> {
         let (changes, catalog, quota) = (&self.changes, &self.catalog, &self.quota);
@@ -120,11 +109,6 @@ impl Draft {
         Stage(staged, held).commit(CommitKind::User)
     }
 
-    /// The parts a statement changes.
-    pub(crate) fn work(&mut self) -> Work<'_> {
-        self.staged.work()
-    }
-
     /// Runs one planned statement in the transaction, through the store that began it.
     pub(crate) fn run(
         &mut self,
@@ -148,44 +132,9 @@ impl<'a> Held<'a> {
         let next = draft.next.unwrap();
         Stage(draft.staged, self).commit(CommitKind::Run { schedule, next })
     }
-    /// Work begun under the turn, numbered at its commit.
-    pub(crate) fn begin(self) -> Result<Stage<'a>> {
-        let staged = self.0.begin()?;
-        Ok(Stage(staged, self))
-    }
-
-    /// Begins a planned statement, keeping INSERT's row changes in memory for upserts
-    /// and for dispatching triggers on the resulting operations.
-    pub(crate) fn stage_plan(self, plan: &Plan, reader: &query::Reader) -> Result<Stage<'a>> {
-        self.stage(!matches!(plan, Plan::Insert(_)), reader)
-    }
-
-    /// A statement's transaction begun under the turn for `reader`, numbered before it runs,
-    /// and written through when `through` says so.
-    pub(crate) fn stage(self, through: bool, reader: &query::Reader) -> Result<Stage<'a>> {
-        let mut stage = self.begin()?;
-        let (open, staged) = (stage.1.0, &mut stage.0);
-        staged.number = open.execution_number(staged.changes.base())?;
-        staged.reader = reader.clone();
-        staged.changes.set_number(staged.number);
-        if through {
-            open.store.through(&mut staged.changes);
-        }
-        Ok(stage)
-    }
 }
 
 impl Stage<'_> {
-    /// Marks the work as a statement run alone with delivery held.
-    pub(crate) fn alone(&mut self, alone: bool) {
-        self.0.alone = alone;
-    }
-
-    /// The parts a statement or a maintenance step changes.
-    pub(crate) fn work(&mut self) -> Work<'_> {
-        self.0.work()
-    }
-
     /// Runs one planned statement through the store whose turn this is.
     pub(crate) fn run(
         &mut self,
@@ -325,20 +274,6 @@ impl Refusal {
     pub(crate) fn into_error(self) -> Error {
         self.deleting_old_events
             .map_or(self.error, |cleanup| *cleanup)
-    }
-}
-
-impl std::ops::Deref for Stage<'_> {
-    type Target = Staged;
-    fn deref(&self) -> &Staged {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for Draft {
-    type Target = Staged;
-    fn deref(&self) -> &Staged {
-        &self.staged
     }
 }
 

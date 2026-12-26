@@ -20,28 +20,6 @@ impl Staged {
         }
         Ok(())
     }
-
-    /// Keeps a declaration, with `catalog` the tables after it, once its answer, the indexes it
-    /// `dropped`, is made: a refusal of the answer leaves the kind, the tables and the
-    /// declarations to run again as they were.
-    pub(crate) fn keep_declaration(
-        &mut self,
-        catalog: Catalog,
-        dropped: Vec<String>,
-        kept: Declaration,
-    ) -> Result<Option<(Vec<Vec<Value>>, Lease)>> {
-        let mut held = self.quota.lease(0, "dropped indexes answer")?;
-        let mut rows = Vec::new();
-        for index in dropped {
-            let row = vec![Value::Text(index)];
-            query::result_row(&row, Some(&mut held), None)?;
-            held.room(&mut rows, usize::MAX)?;
-            rows.push(row);
-        }
-        (self.kind, self.catalog) = (Staging::Schema, Arc::new(catalog));
-        self.declared.push(kept);
-        Ok((!rows.is_empty()).then_some((rows, held)))
-    }
 }
 
 /// What running one declaration made: the tables after it, the indexes a `DROP COLUMN ...
@@ -77,46 +55,6 @@ impl OpenStore {
     /// What stops a job.
     pub(crate) fn closing(&self) -> query::Stop<'_> {
         query::Stop::Closing(&self.signal, self.path())
-    }
-
-    /// An empty transaction over the newest commit.
-    pub(crate) fn begin(&self) -> Result<Staged> {
-        let (view, catalog) = self.newest()?;
-        let quota = self.quota.for_statement();
-        Ok(Staged {
-            kind: Staging::Empty,
-            erasing: Erasure::Normal,
-            passes: None,
-            changes: ChangeSet::new(view, &quota)?,
-            catalog,
-            declared: Vec::new(),
-            partitions: Tally::new(&quota)?,
-            quota,
-            number: TxId(0),
-            source: CommitSource::AutoCommit,
-            definitions_approved: false,
-            counted: 0,
-            reader: query::Reader::admin(),
-            memory_limit: None,
-            raise: None,
-            alone: false,
-        })
-    }
-
-    pub(crate) fn transaction_stage(
-        &self,
-        reader: &query::Reader,
-        count: bool,
-    ) -> Result<transaction::Draft> {
-        let mut staged = self.begin()?;
-        staged.number = self.execution_number(staged.changes.base())?;
-        staged.source = CommitSource::User;
-        staged.reader = reader.clone();
-        Ok(transaction::Draft {
-            staged,
-            transaction: count.then(|| self.transactions.clone()),
-            next: None,
-        })
     }
 
     /// Runs one planned statement inside a transaction. A refusal may leave part of the
