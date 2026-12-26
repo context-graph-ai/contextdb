@@ -8,6 +8,7 @@ use super::ivf::build::{self, Build, Phase};
 use super::ivf::{Condition, Ivf, record_bytes};
 use super::partition::{self, Partition};
 use crate::memory::Lease as Held;
+use crate::policy::search::{self, Index};
 use crate::schema::{Table, VectorColumn};
 use crate::store::{Cell, Key, Read, VectorRecord, set_ivf_being_read};
 use crate::types::{Damage, Result, Value};
@@ -174,18 +175,22 @@ fn inspected(
         None if due => (State::Pending, slots, 0, 0),
         None => (State::Idle, 0, 0, 0),
     };
+    let counts = build::counts(p, column);
     Ok(Inspected {
         tuple,
         live: p.live,
         pending,
         stale: (slots + pending).saturating_sub(p.live),
-        enough_tombstones: build::enough_tombstones(p, pending, column, vectors),
+        enough_tombstones: search::enough_tombstones(&counts, build::sized(column, vectors)),
         ungrouped: p.ungrouped_slots,
         slot_bytes: slots * (8 + n),
         index_bytes,
         groups,
         probes,
-        availability_reason: build::availability_reason(p, damage, pending, column),
+        availability_reason: match search::index_state(&counts, damage) {
+            Index::Unusable(reason) => Some(reason),
+            Index::NotBuilt | Index::Usable => None,
+        },
         state,
         total,
         done,

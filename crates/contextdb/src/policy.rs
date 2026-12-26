@@ -44,3 +44,203 @@ pub(crate) const fn keeps_events(
         (Set, DropOldest, DiskShort) => false,
     }
 }
+
+/// How a vector search is done, and when a partition's index is due.
+pub(crate) mod search {
+    use crate::types::VectorSearchMode::{self, Auto, Exact, Indexed};
+    use crate::user_texts::AvailabilityReason::{self, BehindWrites, Damaged};
+
+    /// INDEXING_THRESHOLD of a column that declares none: a comparison of every vector of this
+    /// many takes about a hundredth of a second on one core, and past it an index is worth using.
+    pub(crate) const INDEXING_THRESHOLD: u64 = 100_000;
+    /// CHANGE_PERCENT and TOMBSTONE_PERCENT of a column that declares none.
+    pub(crate) const COMPACTION: (u8, u8) = (20, 10);
+
+    /// How many vectors a partition holds outside an index when its first one is due: one in a
+    /// hundred of INDEXING_THRESHOLD and one at least, so that the indexes of a store spread over
+    /// many partitions are in place before AUTO begins to use them.
+    pub(crate) const fn first_index_from(indexing_threshold: u64) -> u64 {
+        match indexing_threshold / 100 {
+            0 => 1,
+            from => from,
+        }
+    }
+
+    /// All vectors that a search is asked for: fewer than INDEXING_THRESHOLD, or not.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Size {
+        Small,
+        Large,
+    }
+
+    impl Size {
+        pub(crate) const fn of(vectors: u64, indexing_threshold: u64) -> Size {
+            if vectors < indexing_threshold {
+                Size::Small
+            } else {
+                Size::Large
+            }
+        }
+    }
+
+    /// What there is of a partition's index. `NotBuilt` is a partition still small enough to be
+    /// compared whole; one that outgrew this is `Unusable`, its index not built yet.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Index {
+        NotBuilt,
+        Usable,
+        Unusable(AvailabilityReason),
+    }
+
+    /// How the vectors of one partition are found.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Way {
+        CompareAll,
+        UseIndex,
+        Refused,
+    }
+
+    /// How one partition is searched.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn way(mode: VectorSearchMode, size: Size, index: Index) -> Way {
+        use {Index::*, Size::*, Way::*};
+        match (mode, size, index) {
+            (Exact, _, _) | (Auto, Small, _) => CompareAll,
+            (Auto, Large, Usable) => UseIndex,
+            (Auto, Large, NotBuilt) => CompareAll,
+            (Auto, Large, Unusable(AvailabilityReason::NotBuilt | BehindWrites | Damaged)) => {
+                CompareAll
+            }
+            (Indexed, _, Usable) => UseIndex,
+            (Indexed, _, NotBuilt) => CompareAll,
+            (Indexed, _, Unusable(AvailabilityReason::NotBuilt | BehindWrites | Damaged)) => {
+                Refused
+            }
+        }
+    }
+
+    /// The mode a search of so many vectors runs in: AUTO that would use no index is EXACT.
+    pub(crate) fn resolved(mode: VectorSearchMode, size: Size) -> VectorSearchMode {
+        match way(mode, size, Index::Usable) {
+            Way::CompareAll => Exact,
+            Way::UseIndex | Way::Refused => mode,
+        }
+    }
+
+    /// What the rows are ordered by: their distance, or with USE RANK their rank.
+    #[derive(Clone, Copy)]
+    pub(crate) enum SortedBy {
+        Distance,
+        Rank,
+    }
+
+    /// What costs less where a filter leaves few rows: reading those rows, or searching.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Cheaper {
+        ReadingRows,
+        Searching,
+    }
+
+    /// Whether the rows a filter leaves are read and the search of their partition left out. It
+    /// is asked before a search and while it runs.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn read_rows(
+        mode: VectorSearchMode,
+        sorted_by: SortedBy,
+        cheaper: Cheaper,
+    ) -> bool {
+        use {Cheaper::*, SortedBy::*};
+        match (mode, sorted_by, cheaper) {
+            (Indexed, _, _) => false,
+            (Exact, Rank, _) => true,
+            (Exact, Distance, ReadingRows) | (Auto, _, ReadingRows) => true,
+            (Exact, Distance, Searching) | (Auto, _, Searching) => false,
+        }
+    }
+
+    /// The numbers of one partition and the limits that hold for its column.
+    pub(crate) struct Counts {
+        /// Slots and groups of the index in force.
+        pub index: Option<(u64, u32)>,
+        /// Slots in blocks outside the index.
+        pub ungrouped: u64,
+        /// Vectors in no block yet.
+        pub pending: u64,
+        /// Rows with a vector.
+        pub live: u64,
+        pub indexing_threshold: u64,
+        /// CHANGE_PERCENT and TOMBSTONE_PERCENT, `None` under `COMPACTION NONE`.
+        pub compaction: Option<(u8, u8)>,
+    }
+
+    /// Whether an index is due for a partition that is building none, `large` telling whether the
+    /// column is large enough to have indexes and `groups` how many a build now would make.
+    ///
+    /// In such a column: the partition has no index and at least [`first_index_from`] vectors; or
+    /// its index has one group, it holds that many slots and a build now would make more, so
+    /// that a partition whose index already has the groups a new build would give it is never due
+    /// on its size alone; or the vectors outside its index together with the slots left behind
+    /// come to CHANGE_PERCENT of the index's slots; or [`enough_tombstones`]. In any other column
+    /// only the last counts: the build then has one group and writes no centroid and no binary
+    /// code. Under `COMPACTION NONE` only a first index of a large column is ever due.
+    pub(crate) fn index_due(counts: &Counts, large: bool, groups: u32) -> bool {
+        let out = counts.ungrouped + counts.pending;
+        let behind = enough_tombstones(counts, large);
+        if !large {
+            return behind;
+        }
+        let first = first_index_from(counts.indexing_threshold);
+        let Some((indexed, made)) = counts.index else {
+            return out >= first;
+        };
+        let slots = indexed + out;
+        let stale = slots.saturating_sub(counts.live);
+        let grows = made == 1 && slots >= first && groups > 1;
+        counts.compaction.is_some_and(|(change, _)| {
+            grows || behind || (out + stale) * 100 >= u64::from(change) * indexed
+        })
+    }
+
+    /// Whether the slots that rows have left behind are alone enough for an index to be due: they
+    /// come to TOMBSTONE_PERCENT of the slots of the index in force in a `large` column, and of
+    /// every slot of the partition in any other. Inspection gives it as the reason.
+    pub(crate) fn enough_tombstones(counts: &Counts, large: bool) -> bool {
+        let indexed = counts.index.map_or(0, |(slots, _)| slots);
+        let slots = indexed + counts.ungrouped;
+        let stale = (slots + counts.pending).saturating_sub(counts.live);
+        let of = if large { indexed } else { slots };
+        let reached = |(_, share): (u8, u8)| stale * 100 >= u64::from(share) * of;
+        stale > 0 && counts.compaction.is_some_and(reached)
+    }
+
+    /// What a search finds of the partition's index. An index of more than one group may be
+    /// searched while the vectors outside it are fewer than twice what makes a new one due. A
+    /// partition with none, or with one of one group, is compared whole, and so while the vectors
+    /// outside it are fewer than twice INDEXING_THRESHOLD. Under `COMPACTION NONE` an index may be
+    /// searched however many are outside it, and a `damaged` one never may.
+    pub(crate) fn index_state(counts: &Counts, damaged: bool) -> Index {
+        if damaged {
+            return Index::Unusable(Damaged);
+        }
+        let out = counts.ungrouped + counts.pending;
+        match (counts.index, counts.compaction) {
+            (Some(_), None) => Index::Usable,
+            (Some((slots, 2..)), Some((change, _))) => {
+                let least = first_index_from(counts.indexing_threshold).saturating_mul(100);
+                let due = least.max(u64::from(change) * slots);
+                if out.saturating_mul(100) >= due.saturating_mul(2) {
+                    Index::Unusable(BehindWrites)
+                } else {
+                    Index::Usable
+                }
+            }
+            (None | Some((_, 0..=1)), _) => {
+                if out >= counts.indexing_threshold.saturating_mul(2) {
+                    Index::Unusable(AvailabilityReason::NotBuilt)
+                } else {
+                    Index::NotBuilt
+                }
+            }
+        }
+    }
+}

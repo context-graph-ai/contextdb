@@ -25,11 +25,12 @@ use super::calculation::binary_code::{Codes, Estimate, WIDEST, code_len, write_c
 use super::calculation::block::{BLOCK_BYTES, BlockReader};
 use super::calculation::centroids;
 use super::calculation::quantized_vector::{Screen, quantized_len, summed, valid_quantized};
-use super::ivf::build::availability_reason;
+use super::ivf::build;
 use super::ivf::grouped_blocks;
 use super::ivf::{self, Condition, Ivf, LEVELS, Place, level};
 use super::partition::{self, Grouped, Partition};
 use crate::memory::Lease;
+use crate::policy::search::{Index, Size, Way, index_state, resolved, way};
 use crate::schema::VectorColumn;
 use crate::store::{Key, Read, TableId, VectorId, VectorRecord, set_ivf_being_read};
 use crate::types::{Damage, Result, VectorSearchMode};
@@ -91,9 +92,8 @@ pub(crate) struct Planned {
     pub groups: u32,
     pub probes: u32,
     pub route: Route,
-    /// Why INDEXED may not be given this partition, `None` when it may. A search under INDEXED
-    /// with such a partition is refused whole.
-    pub availability_reason: Option<AvailabilityReason>,
+    /// Why its index cannot answer a search under INDEXED, which is then refused whole.
+    pub refused_for: Option<AvailabilityReason>,
     partition: Partition,
     /// The record of its IVF, read when its nearest groups are searched and it has more
     /// than one group.
@@ -136,12 +136,8 @@ pub(crate) fn plan(
     let live = partitions
         .iter()
         .try_fold(0, |sum, (_, p)| super::write::plus(read, sum, p.live))?;
-    let mode = match nearest.mode {
-        VectorSearchMode::Auto if live < nearest.column.effective_indexing_threshold() => {
-            VectorSearchMode::Exact
-        }
-        mode => mode,
-    };
+    let size = Size::of(live, nearest.column.effective_indexing_threshold());
+    let mode = resolved(nearest.mode, size);
     let mut targets = Vec::with_capacity(partitions.len());
     for (tuple, partition) in partitions {
         let pending = u64::from(partition.pending);
@@ -150,11 +146,12 @@ pub(crate) fn plan(
             _ => Ivf::of(read, nearest.vector, &partition, lease)?,
         };
         let damaged = matches!(found, Condition::Damaged);
-        let availability_reason = availability_reason(&partition, damaged, pending, nearest.column);
-        // AUTO searches a partition that is not available exactly.
-        let searched = mode == VectorSearchMode::Indexed || availability_reason.is_none();
+        let index = index_state(&build::counts(&partition, nearest.column), damaged);
+        let way = way(mode, size, index);
         let ivf = match found {
-            Condition::Sound(ivf) if searched && partition.ivf.is_some_and(|g| g.groups > 1) => {
+            Condition::Sound(ivf)
+                if way != Way::CompareAll && partition.ivf.is_some_and(|g| g.groups > 1) =>
+            {
                 Some(ivf)
             }
             _ => None,
@@ -175,7 +172,10 @@ pub(crate) fn plan(
                 .as_ref()
                 .map_or(0, |ivf| nearest.column.probes.unwrap_or(ivf.probes)),
             route,
-            availability_reason,
+            refused_for: match index {
+                Index::Unusable(reason) if way == Way::Refused => Some(reason),
+                _ => None,
+            },
             partition,
             ivf,
         });

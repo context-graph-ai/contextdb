@@ -11,10 +11,11 @@ use super::vector_search::{self, Scope, Search};
 use super::{Gateway, Visible};
 use super::{filter, subquery, table};
 use crate::memory::{Lease, Quota};
+use crate::policy::search::{Size, resolved};
 use crate::schema::{Function, RowRead, render};
 use crate::sql::{Expr, Plan};
 use crate::store::{Key, Read};
-use crate::types::{ColumnType, Error, Result, Value, VectorSearchMode, excerpt};
+use crate::types::{ColumnType, Error, Result, Value, excerpt};
 use crate::user_texts::PlanLine;
 use crate::vector::{self, Nearest, Route};
 
@@ -259,12 +260,8 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     held.borrow_mut().grow(bytes)?;
     let allowed: u64 = planned.iter().map(|partition| partition.live).sum();
     // AUTO over fewer vectors than the column's size is EXACT, as the search settles it.
-    let resolved = match mode {
-        VectorSearchMode::Auto if allowed < vector.effective_indexing_threshold() => {
-            VectorSearchMode::Exact
-        }
-        mode => mode,
-    };
+    let size = Size::of(allowed, vector.effective_indexing_threshold());
+    let resolved = resolved(mode, size);
     // A narrowed handle is told no count of vectors or partitions.
     if !narrowed {
         lines.insert(2, format!("resolved_mode: {}", mode_name(resolved)));
@@ -282,7 +279,11 @@ pub(super) fn searched(search: &Search) -> Result<String> {
     let source = table::Source::new(filter.as_ref(), &given.ctx, given.read, visible);
     let source = source.named(search.qualifier);
     let rest = filter.as_ref().filter(|_| on_rows);
-    let how = (mode, k, search.target.rank.is_some());
+    let how = (
+        mode,
+        k,
+        vector_search::sorted_by(search.target.rank.is_some()),
+    );
     let whole = source.choose(&[], &[])?;
     let on = (table, &scope.key[..], rest);
     let decided = vector_search::decide(&source, &whole, on, &planned, how)?;
