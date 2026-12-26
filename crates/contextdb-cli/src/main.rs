@@ -348,11 +348,11 @@ fn run(
 }
 /// Opens for writing without the store's code, which the program owns: its schedules wait, and
 /// a write to a table with a trigger is refused. It waits for the program that writes the store,
-/// and with `for_readers` also for the programs that read it, which else refuse it at once.
+/// and with `wait_for_readers` also for the programs that read it, which else refuse it at once.
 fn open_for_writing(
     path: &Path,
     mut options: DatabaseOpenOptions,
-    for_readers: bool,
+    wait_for_readers: bool,
     out: Output,
 ) -> contextdb::Result<Database> {
     options.without_code();
@@ -365,7 +365,7 @@ fn open_for_writing(
     let held = path.to_owned();
     let waiting = match refused {
         Some(Error::DatabaseLocked { .. }) => Some(Notice::WaitingForWriter { path: held }),
-        Some(Error::HeldByReaders { .. }) if for_readers => {
+        Some(Error::HeldByReaders { .. }) if wait_for_readers => {
             Some(Notice::WaitingForReaders { path: held })
         }
         _ => None,
