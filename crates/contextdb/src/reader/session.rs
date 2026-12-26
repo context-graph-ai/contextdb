@@ -484,8 +484,10 @@ impl ReadSession {
             return Ok(core.clone());
         }
         let view = self.store.view_on(self.quota.standing(), false)?;
-        if let Some(limit) = view.setting(StatementStatisticsLimit as usize)?.number() {
-            self.statements.set_limit(limit);
+        // Through a writer the record is the writer's, which sets the limit itself.
+        if self.writer.is_none() {
+            let limit = view.effective(StatementStatisticsLimit)?;
+            self.statements.set_limit(limit.unwrap_or(0));
         }
         KeptCommittedState::load(view, &mut locked(&self.catalog), &self.quota)
     }
