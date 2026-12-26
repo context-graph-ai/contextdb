@@ -266,6 +266,7 @@ const EVERY_CLAUSE: &[&str] = &[
      SORT_KEY effective_confidence))",
     "CREATE TABLE defaults (id INTEGER PRIMARY KEY, a TEXT DEFAULT NULL, b REAL DEFAULT 0.0, \
      c INTEGER DEFAULT -1, d REAL DEFAULT -2.5, e TEXT DEFAULT 'it''s', f BOOLEAN DEFAULT TRUE)",
+    "CREATE TABLE made_ids (id UUID PRIMARY KEY DEFAULT uuidv7(), name TEXT DEFAULT uuidv7())",
     "CREATE TABLE one_key (a INTEGER, b TEXT, PRIMARY KEY (a))",
     "CREATE TABLE two_keys (a INTEGER NOT NULL, b TEXT NOT NULL, c TEXT, PRIMARY KEY (b, a))",
     "CREATE TABLE no_key (line TEXT NOT NULL) SYNC OFF",
@@ -328,6 +329,11 @@ fn every_clause_a_table_may_declare_is_printed_back_and_declares_the_same_table_
     ] {
         assert!(projects.contains(default), "no `{default}` in:\n{projects}");
     }
+    let made = &texts["made_ids"];
+    assert!(
+        made.contains("id UUID PRIMARY KEY DEFAULT uuidv7()"),
+        "a user who prints his table reads the default he wrote:\n{made}"
+    );
     // How long rows are kept is printed in the unit its author wrote.
     assert!(projects.contains("RETAIN 48 HOURS SYNC SAFE"), "{projects}");
     assert!(

@@ -5,11 +5,12 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use contextdb::serde_json::json;
-use contextdb::{Database, DatabaseOpenOptions, Error, Value, params};
+use contextdb::{Database, DatabaseOpenOptions, Error, Uuid, Value, params};
 use support::{Call, Run, data_file, printed, words};
 
 /// Whether a printed declaration says this clause: the clause's words, one after the other.
@@ -1344,5 +1345,179 @@ fn dropping_a_column_never_shifts_what_the_other_columns_hold() {
             wanted[0].clone(),
             [Value::Int64(2), Value::Int64(21), Value::Int64(41)]
         ]
+    );
+}
+
+/// A store in `folder` with rows 1 to `rows` of `notes (id, body)`, and a column `note` added
+/// before without a row being written again.
+fn notes_with_a_column_added(
+    folder: &std::path::Path,
+    rows: i64,
+    opts: DatabaseOpenOptions,
+) -> Database {
+    let db = support::open_with(folder, opts).expect("open the store");
+    support::run(&db, support::NOTES);
+    let values: Vec<String> = (1..=rows).map(|id| format!("({id}, 'b{id}')")).collect();
+    support::run(
+        &db,
+        &format!("INSERT INTO notes (id, body) VALUES {}", values.join(", ")),
+    );
+    support::run(&db, "ALTER TABLE notes ADD COLUMN note TEXT DEFAULT 'none'");
+    db
+}
+
+/// What each row of `notes` reads in `ref`, in the order of the rows' keys.
+fn refs(on: &impl Run) -> Vec<Uuid> {
+    let sql = "SELECT ref FROM notes ORDER BY id";
+    let one = |row: &Vec<Value>| match row.as_slice() {
+        [Value::Uuid(id)] => *id,
+        other => panic!("{sql}\nreturned {other:?} where one UUID was wanted"),
+    };
+    support::rows(on, sql).iter().map(one).collect()
+}
+
+/// Asserts that each row is found by its `ref` through the column's UNIQUE index.
+fn assert_found_by_ref(on: &impl Run, refs: &[Uuid], when: &str) {
+    for (id, made) in (1_i64..).zip(refs) {
+        let found = support::run(on, &format!("SELECT id FROM notes WHERE ref = '{made}'"));
+        assert_eq!(
+            (found.rows(), found.rows_examined()),
+            (&[vec![Value::Int64(id)]][..], 1),
+            "{when}: the index finds row {id} by the id the row shows"
+        );
+    }
+}
+
+const ADD_REF: &str = "ALTER TABLE notes ADD COLUMN ref UUID UNIQUE DEFAULT uuidv7()";
+
+#[test]
+fn a_column_added_with_uuidv7_gives_each_old_row_its_own_id() {
+    const ROWS: i64 = 1000;
+    let folder = support::folder("added-ids");
+    let db = notes_with_a_column_added(&folder, ROWS, DatabaseOpenOptions::default());
+    support::run(&db, ADD_REF);
+    let made = refs(&db);
+    let own: BTreeSet<Uuid> = made.iter().copied().collect();
+    assert_eq!(
+        (made.len(), own.len()),
+        (1000, 1000),
+        "each of the 1,000 old rows has an id that no other row has"
+    );
+    assert!(
+        made.iter().all(|id| id.get_version_num() == 7),
+        "uuidv7() makes a UUID of version 7, for an old row as for a new one"
+    );
+    let others: Vec<Vec<Value>> = (1..=ROWS)
+        .map(|id| vec![support::text(&format!("b{id}")), support::text("none")])
+        .collect();
+    let rest = "SELECT body, note FROM notes ORDER BY id";
+    assert_eq!(
+        support::rows(&db, rest),
+        others,
+        "the other columns hold what they held, the one added before without a write too"
+    );
+    assert_found_by_ref(&db, &made, "after the ALTER");
+
+    let db = support::reopen(db, &folder);
+    assert_eq!(refs(&db), made, "an old row is given its id once");
+    assert_eq!(support::rows(&db, rest), others, "after a reopen");
+    assert_found_by_ref(&db, &made, "after a reopen");
+    support::run(&db, "INSERT INTO notes (id, body) VALUES (1001, 'new')");
+    let with_new = refs(&db);
+    assert_eq!(with_new[..1000], made[..], "a new row changes no old one");
+    assert!(
+        !own.contains(&with_new[1000]),
+        "a row written after the ALTER gets an id of its own"
+    );
+}
+
+#[test]
+fn an_added_id_is_the_same_before_and_after_the_commit() {
+    for overtaken in [false, true] {
+        let folder = support::folder(&format!("added-id-commit-{overtaken}"));
+        let db = notes_with_a_column_added(&folder, 5, DatabaseOpenOptions::default());
+        // Row 1 has an older version when the column is added.
+        support::run(&db, "UPDATE notes SET body = 'changed' WHERE id = 1");
+        let tx = db.transaction().expect("begin");
+        support::run(&tx, ADD_REF);
+        let shown = refs(&tx);
+        assert_eq!(shown.len(), 5);
+        assert_found_by_ref(&tx, &shown, "before the COMMIT");
+        if overtaken {
+            db.run_all(&[
+                "UPDATE notes SET body = 'meanwhile' WHERE id = 2",
+                "INSERT INTO notes (id, body) VALUES (6, 'meanwhile')",
+            ]);
+        }
+        tx.commit().expect("commit the added column");
+
+        let when = format!("after the COMMIT, another commit between: {overtaken}");
+        let saved = refs(&db);
+        assert_eq!(
+            saved[..5],
+            shown[..],
+            "{when}: the ids that a SELECT showed before it are the ones saved"
+        );
+        assert_eq!(saved.len(), if overtaken { 6 } else { 5 }, "{when}");
+        assert_eq!(
+            saved.iter().collect::<BTreeSet<_>>().len(),
+            saved.len(),
+            "{when}: a row written meanwhile has an id of its own"
+        );
+        assert_found_by_ref(&db, &saved, &when);
+        let older = db
+            .row_versions("notes", &[Value::Int64(1)], 128)
+            .expect("the older versions of row 1");
+        let older: Vec<Option<&Value>> = older.rows.rows().iter().map(|row| row.last()).collect();
+        assert_eq!(
+            older,
+            [Some(&Value::Uuid(shown[0]))],
+            "{when}: the older version of row 1 is the same row and has the same id"
+        );
+    }
+}
+
+#[test]
+fn giving_old_rows_an_id_is_no_update() {
+    let fired = Arc::new(AtomicU64::new(0));
+    let mut options = DatabaseOpenOptions::default();
+    let count = fired.clone();
+    options.trigger("on_change", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let db = notes_with_a_column_added(&support::folder("added-id-no-update"), 5, options);
+    db.run_all(&[
+        "CREATE TRIGGER on_change ON notes WHEN UPDATE INCLUDING SYNC",
+        "CREATE EVENT TYPE changed WHEN UPDATE ON notes",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE r EVENT changed TO out",
+    ]);
+    // Runs of the trigger, saved events of a changed row, and older versions of row 1.
+    let traces = || {
+        let older = db.row_versions("notes", &[Value::Int64(1)], 128);
+        let older = older.expect("the older versions of row 1");
+        (
+            fired.load(Ordering::SeqCst),
+            support::listed(&db, "changed"),
+            older.rows.rows().len(),
+        )
+    };
+    support::run(
+        &db,
+        "ALTER TABLE notes ADD COLUMN ref UUID DEFAULT uuidv7()",
+    );
+    assert_eq!(refs(&db).len(), 5, "each old row has its id");
+    assert_eq!(
+        traces(),
+        (0, 0, 0),
+        "adding a column changes no row for a user: no trigger runs, no event is saved for a \
+         row and no older version is kept"
+    );
+    support::run(&db, "UPDATE notes SET body = 'changed' WHERE id = 1");
+    assert_eq!(
+        traces(),
+        (1, 1, 1),
+        "an UPDATE of a row is what leaves each of the three"
     );
 }

@@ -191,3 +191,25 @@ SELECT id FROM wide WHERE x > 9223372036854775807;
 ----
 id  (read 2, compared 0)
 2
+
+# A text column and a UUID are not compared as they stand, and the error shows the cast that
+# compares them. Other types get no such advice.
+CREATE TABLE refs (id INTEGER PRIMARY KEY, case_txt TEXT, ref UUID);
+INSERT INTO refs (id, case_txt, ref)
+VALUES (1, '550e8400-e29b-41d4-a716-446655440001', '550e8400-e29b-41d4-a716-446655440001'), (2, '550e8400-e29b-41d4-a716-446655440001', '550e8400-e29b-41d4-a716-446655440002');
+SELECT id FROM refs WHERE case_txt = ref;
+----
+error: NotComparable | cannot compare TEXT with UUID; cast the text, as in case_txt::uuid
+
+SELECT a.id FROM refs a JOIN refs b ON a.ref = b.case_txt;
+----
+error: NotComparable | cannot compare UUID with TEXT; cast the text, as in case_txt::uuid
+
+SELECT id FROM refs WHERE ref = 7;
+----
+error: NotComparable | cannot compare UUID with INTEGER
+
+SELECT id FROM refs WHERE case_txt::uuid = ref;
+----
+id  (read 2, compared 0)
+1

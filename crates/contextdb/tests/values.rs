@@ -1,10 +1,15 @@
 //! Values: what is stored in a column of each type comes back equal, before and after the store
-//! is closed and reopened.
+//! is closed and reopened; a text is cast to a UUID or refused; and an id that contextdb makes.
 
 mod support;
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
 use contextdb::serde_json::json;
-use contextdb::{Uuid, Value, params};
+use contextdb::{ReadLimits, Uuid, Value, params};
+use support::Run;
 
 #[test]
 fn every_column_type_comes_back_as_it_went_in_after_reopen() {
@@ -168,5 +173,180 @@ fn nan_sorts_above_every_finite_real() {
     assert_eq!(
         ids("SELECT id, r FROM reals ORDER BY r DESC"),
         [4, 2, 5, 1, 6, 3, 7]
+    );
+}
+
+#[test]
+fn a_text_that_is_no_uuid_is_refused_with_its_text() {
+    let db = support::open(&support::folder("no-uuid"));
+    support::run(
+        &db,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, kind TEXT, txt TEXT, ref UUID)",
+    );
+    let refused = |sql: &str, why: &str| {
+        assert_eq!(
+            support::refusal(&db, sql).message(),
+            "invalid input syntax for type uuid: \"abc\"",
+            "{why}, and the refusal shows the text: {sql}"
+        );
+    };
+    let constants = [
+        "SELECT id FROM notes WHERE ref = 'abc'::uuid",
+        "SELECT CAST('abc' AS UUID) FROM notes",
+        "SELECT id FROM notes WHERE id = 99 AND ref = 'abc'::uuid",
+        "UPDATE notes SET ref = 'abc'::uuid",
+    ];
+    for sql in constants {
+        refused(
+            sql,
+            "a constant is read before any row, of which there is none",
+        );
+    }
+    let stored = "SELECT id FROM notes WHERE txt::uuid = ref ORDER BY id";
+    assert!(
+        support::ids(&db, stored).is_empty(),
+        "a stored text is read when its row is reached, and there is no row"
+    );
+
+    let id = support::context(1);
+    db.execute(
+        "INSERT INTO notes (id, kind, txt, ref) VALUES (1, 'case', $txt, $id), \
+         (2, 'word', 'abc', $id)",
+        &params! { "txt" => id.to_string(), "id" => id },
+    )
+    .expect("insert a text that is a UUID and one that is not");
+    for sql in constants {
+        refused(sql, "a constant is refused whatever rows there are");
+    }
+    refused(stored, "the row whose text is no UUID is reached");
+    let guarded = "SELECT id FROM notes WHERE kind = 'case' AND txt::uuid = ref ORDER BY id";
+    assert_eq!(
+        support::ids(&db, guarded),
+        [1],
+        "the condition before the cast keeps the row with the wrong text from it"
+    );
+}
+
+/// The one UUID column a statement returns, row by row.
+fn uuids(on: &impl Run, sql: &str) -> Vec<Uuid> {
+    let one = |row: &Vec<Value>| match row.as_slice() {
+        [Value::Uuid(id)] => *id,
+        other => panic!("{sql}\nreturned {other:?} where one UUID was wanted"),
+    };
+    support::rows(on, sql).iter().map(one).collect()
+}
+
+/// Inserts rows `n` of `numbers` into `made` by one statement that leaves `ref` out.
+fn insert_without_ref(on: &impl Run, numbers: std::ops::RangeInclusive<i64>) {
+    let rows: Vec<String> = numbers.map(|n| format!("({n})")).collect();
+    support::run(
+        on,
+        &format!("INSERT INTO made (n) VALUES {}", rows.join(", ")),
+    );
+}
+
+#[test]
+fn each_row_gets_an_id_of_its_own() {
+    let db = support::open(&support::folder("made-ids"));
+    // The column is under no UNIQUE rule, so two rows with one id would be stored and seen.
+    support::run(
+        &db,
+        "CREATE TABLE made (n INTEGER PRIMARY KEY, ref UUID DEFAULT uuidv7())",
+    );
+    insert_without_ref(&db, 1..=1000);
+    let made = uuids(&db, "SELECT ref FROM made");
+    let own: BTreeSet<Uuid> = made.iter().copied().collect();
+    assert_eq!(
+        (made.len(), own.len()),
+        (1000, 1000),
+        "each of the 1,000 rows of one statement has an id that no other row has"
+    );
+    assert!(
+        made.iter().all(|id| id.get_version_num() == 7),
+        "uuidv7() makes a UUID of version 7"
+    );
+}
+
+#[test]
+fn ids_rise_in_the_order_of_the_rows() {
+    const START: u64 = 1_700_000_000_123;
+    let now = Arc::new(AtomicU64::new(START));
+    let options = support::clock_options(Arc::new(support::Millis(now.clone())));
+    let db = support::open_with(&support::folder("rising-ids"), options).expect("open the store");
+    support::run(
+        &db,
+        "CREATE TABLE made (n INTEGER PRIMARY KEY, ref UUID DEFAULT uuidv7())",
+    );
+    let time = |n: i64| {
+        let made = uuids(&db, &format!("SELECT ref FROM made WHERE n = {n}"));
+        (made[0].as_u128() >> 80) as u64
+    };
+    // More rows in one millisecond than twelve bits can count.
+    insert_without_ref(&db, 1..=5000);
+    assert_eq!(time(1), START, "the first 48 bits are the time of the row");
+    insert_without_ref(&db, 5001..=5010);
+    now.store(START - 10_000, SeqCst);
+    insert_without_ref(&db, 5011..=5020);
+    now.store(START + 5000, SeqCst);
+    insert_without_ref(&db, 5021..=5030);
+    assert_eq!(
+        time(5021),
+        START + 5000,
+        "once the clock has gone on, the first 48 bits are its time again"
+    );
+
+    let made = uuids(&db, "SELECT ref FROM made ORDER BY n");
+    assert_eq!(made.len(), 5030);
+    let falls = made.windows(2).position(|pair| pair[0] >= pair[1]);
+    assert_eq!(
+        falls.map(|at| at + 1),
+        None,
+        "each id is above that of the row written before it, with a clock that stood through \
+         5,010 rows, went back ten seconds and went on; this is the first row followed by a \
+         lower or an equal id"
+    );
+}
+
+#[test]
+fn a_made_id_stays_with_its_row() {
+    let folder = support::folder("made-id-stays");
+    let db = support::open(&folder);
+    db.run_all(&[
+        "CREATE TABLE cases (id UUID PRIMARY KEY DEFAULT uuidv7(), title TEXT)",
+        "CREATE EVENT TYPE opened WHEN INSERT ON cases",
+        "CREATE SINK out TYPE callback",
+        "CREATE ROUTE r EVENT opened TO out",
+    ]);
+    let heard = support::connect(&db, "out");
+    support::run(&db, "INSERT INTO cases (title) VALUES ('Leak')");
+    let select = "SELECT id FROM cases";
+    let made = uuids(&db, select);
+    assert_eq!(made.len(), 1);
+
+    db.finish_background_work().expect("deliver the event");
+    let told: Vec<Value> = {
+        let events = heard.events.lock().unwrap();
+        let id = |event: &contextdb::SinkEvent| support::RowDelivery::values(event)["id"].clone();
+        events.iter().map(id).collect()
+    };
+    assert_eq!(
+        told,
+        [Value::Uuid(made[0])],
+        "the event of the INSERT carries the id the row has"
+    );
+    let session = support::read_session(&db, &folder, false, ReadLimits::default())
+        .expect("open a read session");
+    let mut cursor = session.open_cursor(select, &params! {}).expect("a cursor");
+    assert_eq!(
+        cursor.fetch(None).expect("the first page").rows(),
+        [[Value::Uuid(made[0])]],
+        "a cursor reads the id the row has"
+    );
+    drop((cursor, session, heard));
+    let db = support::reopen(db, &folder);
+    assert_eq!(
+        uuids(&db, select),
+        made,
+        "the id was saved with its row and is not made again"
     );
 }
