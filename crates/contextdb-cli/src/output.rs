@@ -1,4 +1,4 @@
-//! Answers are values; only render chooses JSON or text and the destination stream.
+//! Prints an answer, a notice or a refusal, as text or as one JSON document.
 use crate::shell::cursor_of_fetch;
 use crate::user_texts::{Notice, Refusal, ShellCommand};
 pub(crate) use contextdb::serde_json::{Map, Value as Json, json};
@@ -13,7 +13,8 @@ pub type Outcome = std::result::Result<Result<()>, Refusal>;
 #[derive(Clone, Copy)]
 pub struct Output {
     pub json: bool,
-    /// The limit a read runs under and the option or options that raise it; none for a writer.
+    /// Only with `--read-memory`, and for `snapshot export`: the memory that a read may take, and
+    /// the flag or flags that raise it.
     pub read: Option<(u64, &'static str)>,
     pub result_bytes: u64,
 }
