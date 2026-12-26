@@ -50,7 +50,8 @@ pub(crate) fn verify(
     }
     let mut walk = Walk::start(view, catalog, quota)?;
     view.records(quota, |record, bytes| walk.meet(record, bytes))?;
-    walk.finish()
+    walk.check_totals()?;
+    Ok(crate::Owned::charged(walk.report, walk.answer))
 }
 
 /// What the walk keeps as it goes: the report it answers with, and what each table, index,
@@ -346,9 +347,9 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// After the walk: the saved events agree with the store's counts of them, and each table's
-    /// totals agree with what the walk met.
-    fn finish(self) -> Result<crate::Owned<VerifyReport>> {
+    /// After the walk: what was met agrees with what the store counts, for the saved events, the
+    /// deliveries that wait for each sink, and each table.
+    fn check_totals(&self) -> Result<()> {
         self.events.finish(self.view)?;
         for (sink, &(position, pending, pending_bytes)) in &self.sinks {
             let backlog = self.view.deliveries_from(sink, position.next())?;
@@ -363,7 +364,7 @@ impl<'a> Walk<'a> {
         for (at, table) in self.tables.iter().enumerate() {
             self.table_totals(at, table)?;
         }
-        Ok(crate::Owned::charged(self.report, self.answer))
+        Ok(())
     }
 
     /// One table's totals: its row count is the rows met, each index has as many entries as its
