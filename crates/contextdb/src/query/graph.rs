@@ -413,7 +413,7 @@ impl<'a> Graph<'a> {
             }
             Ok(more)
         })();
-        met.told(told.told(walked))
+        met.prefer_disk_refusal(told.prefer_disk_refusal(walked))
     }
 
     /// One step from every node. Each node with an edge is a start, so whatever the step

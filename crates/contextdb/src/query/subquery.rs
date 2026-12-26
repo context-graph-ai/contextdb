@@ -217,7 +217,7 @@ fn frame<R>(
                     rows.push(lease, row, bytes).map(|()| true)
                 })
             });
-            rows.told(done)?;
+            rows.prefer_disk_refusal(done)?;
             named.kept = Some(rows.finished()?);
         }
         let given = Given {
@@ -333,7 +333,7 @@ pub(super) fn values(
                     Ok(true)
                 };
                 let done = source.rows(pass.lease, rows);
-                super::spill::told(done, disk.1)?;
+                super::spill::prefer_disk_refusal(done, disk.1)?;
                 found.finish()?;
             }
             Ok(found)

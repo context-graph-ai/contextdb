@@ -955,6 +955,6 @@ impl Source for Distinct<'_> {
                 }
             }
         });
-        seen.told(more)
+        seen.prefer_disk_refusal(more)
     }
 }

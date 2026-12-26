@@ -495,7 +495,7 @@ impl<'a> Source for Join<'a> {
                             rows.add(lease, Key(key, &[], ()), row, bytes + heap)
                                 .map(|()| true)
                         });
-                        rows.told(done)?;
+                        rows.prefer_disk_refusal(done)?;
                         rows.flush()?;
                         kept = Some(rows);
                     }

@@ -184,7 +184,7 @@ impl CursorRows {
             let done = whole.rows(&mut lease, &mut |row, bytes, lease| {
                 answer.push(lease, row, bytes).map(|()| true)
             });
-            answer.told(done)?;
+            answer.prefer_disk_refusal(done)?;
             drop(source);
             self.answer = Some((columns, answer.finished()?, 0));
             return self.page((rows, bytes), (work, reports));

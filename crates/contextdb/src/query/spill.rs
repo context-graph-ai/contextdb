@@ -283,12 +283,12 @@ impl<'k, T: Entries> Holder<'k, T> {
 
     /// The outcome `done` of the statement, told as the move refused for the disk when the
     /// statement was then refused for memory, which is what stopped it.
-    pub(super) fn told<R>(&mut self, done: Result<R>) -> Result<R> {
-        told(done, self.refused.take())
+    pub(super) fn prefer_disk_refusal<R>(&mut self, done: Result<R>) -> Result<R> {
+        prefer_disk_refusal(done, self.refused.take())
     }
 
     /// Hands every entry to `to` once, in key order or the order rows came, after the input
-    /// `done`, as `told` tells it.
+    /// `done`, as `prefer_disk_refusal` tells it.
     pub(super) fn drain(
         mut self,
         done: Result<()>,
@@ -310,7 +310,7 @@ impl<'k, T: Entries> Holder<'k, T> {
                 entries.hand_on(lease, to)
             }
         });
-        self.told(drained)
+        self.prefer_disk_refusal(drained)
     }
 }
 
@@ -559,7 +559,7 @@ fn read<E: Formed>(
 }
 
 /// The outcome `done`, told as the move to disk `refused` when it was then refused for memory.
-pub(super) fn told<T>(done: Result<T>, refused: Option<Error>) -> Result<T> {
+pub(super) fn prefer_disk_refusal<T>(done: Result<T>, refused: Option<Error>) -> Result<T> {
     match (done, refused) {
         (Err(Error::MemoryLimitExceeded { .. }), Some(disk)) => Err(disk),
         (done, _) => done,
