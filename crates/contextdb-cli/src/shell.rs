@@ -162,7 +162,7 @@ impl<'a> Shell<'a> {
                     Some((command, rest)) => self.command(command, rest, line),
                     None => {
                         let refusal = Refusal::UnknownCommand { line: line.into() };
-                        self.answered(Err(refusal), line)
+                        self.print_error_and_go_on_or_end(Err(refusal), line)
                     }
                 };
             }
@@ -232,7 +232,7 @@ impl<'a> Shell<'a> {
                 Err(wrong(command, line))
             }
         };
-        self.answered(answer, line)
+        self.print_error_and_go_on_or_end(answer, line)
     }
     fn print_schema(&mut self, table: &str) -> Outcome {
         let reader = &self.store.reader;
@@ -311,7 +311,7 @@ impl<'a> Shell<'a> {
             return ControlFlow::Continue(());
         }
         if let Err(error) = self.announce_writer_stopped_or_back() {
-            return self.answered(Err(error.into()), sql);
+            return self.print_error_and_go_on_or_end(Err(error.into()), sql);
         }
         if let Some((command, rest)) = command_in(sql) {
             return self.command(command, rest, sql);
@@ -335,7 +335,7 @@ impl<'a> Shell<'a> {
                 }
             })
         });
-        self.answered(result.map_err(Refusal::from), sql)
+        self.print_error_and_go_on_or_end(result.map_err(Refusal::from), sql)
     }
     /// Says when the program that writes the store has ended or begun since the last statement.
     fn announce_writer_stopped_or_back(&mut self) -> contextdb::Result<()> {
@@ -350,7 +350,7 @@ impl<'a> Shell<'a> {
         self.writer_was_running = Some(current);
         Ok(())
     }
-    fn answered(&mut self, answer: Outcome, sql: &str) -> ControlFlow<()> {
+    fn print_error_and_go_on_or_end(&mut self, answer: Outcome, sql: &str) -> ControlFlow<()> {
         match answer {
             Ok(Ok(())) => {}
             Err(e) => {
