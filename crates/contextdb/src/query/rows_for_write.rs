@@ -39,7 +39,7 @@ impl<'a> Asked<'a> {
 }
 
 impl RawSearch<'_> {
-    /// The next batch of the rows found, as [`rows_for_write`] gives it.
+    /// The next batch of the rows found, as [`batch_for_write`] gives it.
     pub(crate) fn rows(
         &self,
         place: Option<&mut Option<Place>>,
@@ -66,7 +66,7 @@ pub(crate) type Found = Result<Option<(Batch, Lease)>>;
 ///
 /// A batch may be staged before the next is asked for. The continuation seeks past its last
 /// index entry and row key even when that row has since been deleted.
-pub(crate) fn rows_for_write(
+pub(crate) fn batch_for_write(
     asked: &Asked,
     place: Option<&mut Option<Place>>,
     read: &dyn Read,

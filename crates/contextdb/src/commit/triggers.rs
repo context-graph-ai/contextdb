@@ -258,7 +258,7 @@ impl OpenStore {
             ctx: query::EvalContext::new(&params, 0, &kept),
         };
         let id = found.id;
-        let rows = query::rows_for_write(&asked, None, &staged.changes, &self.quota)?;
+        let rows = query::batch_for_write(&asked, None, &staged.changes, &self.quota)?;
         let read = staged.changes.rows_read.get();
         ordered(&self.work).rows_read += read - std::mem::replace(staged.work().counted, read);
         let Some((key, cells)) = rows.and_then(|(rows, _)| rows.into_iter().next()) else {

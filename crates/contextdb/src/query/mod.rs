@@ -45,7 +45,7 @@ pub(crate) use result::{handed, result_row, row_overhead};
 /// Lets writer admission reject an invalid grant table before removing old events.
 pub(crate) use row_visibility::check_write_grant_table;
 pub(crate) use row_visibility::{Gateway, Reader, Visible, admin};
-pub(crate) use rows_for_write::{Asked, Found, named_keys, rows_for_write, walk_for_write};
+pub(crate) use rows_for_write::{Asked, Found, batch_for_write, named_keys, walk_for_write};
 pub(crate) use select::run;
 pub(crate) use show::{MEMORY_FIELDS, Push, disk_row};
 pub(crate) use statement_statistics::Statements;

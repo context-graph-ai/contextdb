@@ -106,7 +106,7 @@ impl<'a> Given<'a> {
 /// matched.
 ///
 /// Reads through the change set, so the statement sees what its transaction already wrote.
-/// Finds the rows of an UPDATE or DELETE with `query::rows_for_write`, a batch at a time, and
+/// Finds the rows of an UPDATE or DELETE with `query::batch_for_write`, a batch at a time, and
 /// stages each batch before it asks for the next; works out values with `query::eval`. Checks
 /// every rule that can be checked now and stages each row together with its index entries and
 /// count change. A refusal may leave part of the statement staged: the caller takes a mark on
@@ -379,7 +379,7 @@ impl<'a> Rules<'a> {
         }
         let quota = self.given.quota;
         let next = |after: &mut _, read: &ChangeSet| {
-            query::rows_for_write(asked, Some(after), read, quota)
+            query::batch_for_write(asked, Some(after), read, quota)
         };
         paged(next, changes, None, each)
     }
