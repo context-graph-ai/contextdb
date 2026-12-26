@@ -14,7 +14,7 @@ use crate::store::{ChangeSet, Key, Read, VectorId, VectorNumber, VectorRecord};
 use crate::types::{Damage, Result, VectorSearchMode};
 use crate::vector::calculation::block::{BlockReader, MAX_SLOTS};
 use crate::vector::calculation::centroids::{ROUNDS, groups_for};
-use crate::vector::ivf::{self, LEVELS, Place, centroids_per_record};
+use crate::vector::ivf::{self, Ivf, LEVELS, Place, centroids_per_record};
 use crate::vector::partition::{self, Grouped, Partition, kept};
 use crate::vector::ungrouped_blocks;
 
@@ -29,6 +29,12 @@ pub(in crate::vector) const STEP_COMPARISONS: u64 = 1 << 22;
 /// and how wide it takes a binary code's estimate to be. Odd questions use one stored
 /// direction. Even questions use the normalized sum of two separated directions.
 pub(in crate::vector) const MEASURED: u32 = 128;
+
+/// More bytes than the fields of a build's record take besides its lists.
+const FIELDS: u64 = 256;
+
+/// The most `Left` records one step removes.
+const SWEPT: usize = 4096;
 
 /// Bytes of a build's record before its lists.
 pub(super) const HEAD: usize = 174 + 4 * LEVELS;
@@ -664,10 +670,8 @@ pub(crate) fn prepare(
             asked,
             kept,
         } => grouped_blocks::width(&ground, &mut step, ([gap, probes, done, asked], kept))?,
-        Phase::Switch { gap, probes, width } => {
-            grouped_blocks::switch(&ground, &mut step, (gap, probes, width))?
-        }
-        Phase::Sweep { block } => grouped_blocks::sweep(&ground, &mut step, block)?,
+        Phase::Switch { gap, probes, width } => switch(&ground, &mut step, (gap, probes, width))?,
+        Phase::Sweep { block } => sweep(&ground, &mut step, block)?,
     }
     Ok(Some(step))
 }
@@ -1013,4 +1017,158 @@ pub(in crate::vector) fn left_at(
     let sound = |pairs: &[(u64, u64); 2]| pairs[0].1 > 0 && pairs.iter().all(sound);
     let damage = Damage::LeftSlot;
     pairs.filter(sound).ok_or_else(|| read.damaged(damage))
+}
+
+/// A copy of the build for a step to move on. What its lists can come to (a count and a
+/// place a group, ten places a question) is taken twice first: for the copy, and for the
+/// record the step puts.
+pub(super) fn copy(ground: &Ground<'_>, step: &mut Step) -> Result<Build> {
+    let lists = 12 * u64::from(ground.build.groups) + 8 + 80 * u64::from(MEASURED);
+    let sums = 8 * ground.build.sum.len() as u64;
+    step.held.grow(2 * (lists + sums) + FIELDS)?;
+    Ok(ground.build.clone())
+}
+
+/// The IVF a build has packed, as the partition's record names it once it is in force.
+pub(super) fn packed(build: &Build) -> Grouped {
+    let end = build.starts.last().copied().unwrap_or_default();
+    Grouped {
+        number: build.number,
+        blocks: end.blocks(),
+        groups: build.groups,
+        slots: build.counts.iter().map(|count| u64::from(*count)).sum(),
+        upto: build.upto,
+    }
+}
+
+/// The IVF of the build's places with these three numbers, its places reserved first.
+pub(super) fn ivf_of(
+    build: &Build,
+    step: &mut Step,
+    (gap, probes, width): (u32, u32, u8),
+) -> Result<Ivf> {
+    step.held.grow(8 * build.starts.len() as u64)?;
+    Ok(Ivf {
+        gap,
+        probes,
+        width,
+        starts: build.starts.clone(),
+        reach: build.reach,
+    })
+}
+
+/// The last step: writes the IVF's record and has the partition's record name it, and
+/// removes what it replaces: the IVF the build read, the tail blocks it read with their
+/// binary codes, and the records of the build: all of them, or all but its own when some slot
+/// it read was stale, and its own, which stays for [`sweep`].
+fn switch(
+    ground: &Ground<'_>,
+    step: &mut Step,
+    (gap, probes, width): (u32, u32, u8),
+) -> Result<()> {
+    let (vector, dimension) = (step.work.vector, ground.dimension);
+    let number = ground.partition.number;
+    let mut build = copy(ground, step)?;
+    let ivf = ivf_of(&build, step, (gap, probes, width))?;
+    // The IVF's record, and the list of what is removed: at most a record, the centroids
+    // and two records a block of the IVF the build read, two a tail block, and the
+    // build's own with one for each block it read.
+    let removed = 3 * u64::from(build.blocks()) + build.from.map_or(0, |from| from.groups.into());
+    let listed = (removed + 2) * size_of::<VectorRecord<'_>>() as u64;
+    step.held
+        .grow(12 + 8 * build.starts.len() as u64 + listed)?;
+    let record = VectorRecord::Ivf(vector, build.number);
+    step.puts.push((record, ivf.encode()));
+    step.switch = Some(packed(&build));
+    if let Some(from) = build.from {
+        step.removes
+            .extend(grouped_blocks::records_of(vector, from, dimension));
+    }
+    for block in build.tail.0..build.tail.1 {
+        let code = VectorRecord::Binary(vector, number, block);
+        step.removes
+            .extend([VectorRecord::Block(vector, number, block), code]);
+    }
+    // The centroids, blocks and binary codes the build wrote are the IVF's now.
+    let written = build.written(vector, number, dimension);
+    let blocks = packed(&build).blocks;
+    let next = release(ground, step, (build.number, blocks), 0)?;
+    let sweeping = build.stale || next < blocks;
+    step.removes.extend(written.filter(|record| match record {
+        VectorRecord::Assigned(..) => true,
+        VectorRecord::Build(..) => !sweeping,
+        _ => false,
+    }));
+    if sweeping {
+        build.from = None;
+        build.tens.clear();
+        build.phase = Phase::Sweep { block: next };
+        moved(ground, step, build);
+    }
+    Ok(())
+}
+
+/// Has each row of the IVF `number`'s blocks, from `block` on, let go of the slots it held in
+/// the blocks the switch removed, [`SWEPT`] rows a step at most; answers the block after the
+/// last it read.
+fn release(
+    ground: &Ground<'_>,
+    step: &mut Step,
+    (number, blocks): (u32, u32),
+    mut block: u32,
+) -> Result<u32> {
+    while block < blocks && step.slots.len() < SWEPT {
+        let record = VectorRecord::Block(step.work.vector, number, block);
+        grouped_blocks::with_block(ground.read, record, ground.dimension, &mut |slots| {
+            for at in (0..slots.len()).filter(|at| !slots.key(*at).as_bytes().is_empty()) {
+                step.held
+                    .grow((slots.key(at).as_bytes().len() + 64) as u64)?;
+                step.slots.push((slots.key(at), None));
+            }
+            Ok(())
+        })?;
+        block += 1;
+    }
+    Ok(block)
+}
+
+/// After the switch, removes up to 4,096 deletions through the source commit, inclusive.
+/// Newer deletions stay for the next build. When none is left, removes the build record.
+fn sweep(ground: &Ground<'_>, step: &mut Step, mut block: u32) -> Result<()> {
+    let (vector, number) = (step.work.vector, ground.partition.number);
+    let cutoff = ground.partition.building.map_or(0, |(_, source)| source);
+    let first = Key::from_values(&[], &[])?;
+    let (held, left) = (&mut step.held, &mut step.left);
+    let from = VectorRecord::Left(vector, number, &first);
+    ground.read.vectors(from, &mut |record, value| {
+        let VectorRecord::Left(column, partition, key) = record else {
+            return Ok(false);
+        };
+        if (column, partition) != (vector, number) {
+            return Ok(false);
+        }
+        let [(_, fence), _] = left_at(ground.read, &ground.partition, value)?;
+        if fence <= cutoff {
+            held.room(left, SWEPT)?;
+            held.grow(key.as_bytes().len() as u64)?;
+            left.push((key.clone(), fence));
+        }
+        Ok(left.len() < SWEPT)
+    })?;
+    let ivf = ground
+        .partition
+        .ivf
+        .filter(|g| g.number == ground.build.number);
+    let blocks = (ground.build.number, ivf.map_or(0, |g| g.blocks));
+    if step.left.is_empty() {
+        block = release(ground, step, blocks, block)?;
+    }
+    if step.left.is_empty() && block >= blocks.1 {
+        step.removes.push(VectorRecord::Build(vector, number));
+    } else {
+        let mut build = copy(ground, step)?;
+        build.phase = Phase::Sweep { block };
+        moved(ground, step, build);
+    }
+    Ok(())
 }
