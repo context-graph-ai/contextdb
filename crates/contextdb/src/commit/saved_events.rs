@@ -10,8 +10,8 @@ use crate::types::event::{Commit, CommitCause};
 
 impl OpenStore {
     /// Stages the commit's statements, selected row or purge events, schedule tick and summary.
-    /// A dropped table's saved row events go. The summary is the subscriber notice, and selected routes wake delivery. Bookkeeping
-    /// saves a summary only when a route selects its rows.
+    /// A dropped table's saved row events go. The summary is the subscriber notice, and selected
+    /// routes wake delivery. Bookkeeping saves a summary only when a route selects its rows.
     pub(super) fn stage_events_of_commit(
         &self,
         staged: &mut Staged,
@@ -48,51 +48,24 @@ impl OpenStore {
         } else {
             false
         };
-        let rows_routed = routed;
-        if let CommitKind::Job(kind, name, count) = kind {
-            routed |= events::save_job_event(changes, commit, catalog, kind, name, count, quota)?;
-        }
-        let summary_saved = kind != CommitKind::Bookkeeping || routed;
-        if summary_saved {
-            events::stage_commit_summary(changes, commit, &event)?;
-        }
-        Ok(StagedEvents {
-            event,
-            wakes_delivery: routed,
-            rows_routed,
-            at,
-            summary_saved,
-        })
-    }
-
-    /// Stages the first batch of events over the size limit, which goes with the write, and
-    /// answers what the scan of old events knows once it is saved. A change of retention or disk
-    /// limits leaves all the work to the job, and so does a commit that saves no summary.
-    pub(super) fn stage_deletion_of_old_events_past_retention(
-        &self,
-        staged: &mut Staged,
-        events: &StagedEvents,
-    ) -> Result<Retention> {
-        let (changes, catalog) = (&mut staged.changes, &staged.catalog);
         let mut scan = std::mem::take(&mut *locked(&self.old_event_scan));
         let mut tables = scan.row_events;
-        if events.rows_routed
-            && let Some(saved) = &mut tables
-        {
+        if routed && let Some(saved) = &mut tables {
             for table in changes.changed_tables() {
                 *saved |= table.id.event_bit();
             }
         }
+        if let CommitKind::Job(kind, name, count) = kind {
+            routed |= events::save_job_event(changes, commit, catalog, kind, name, count, quota)?;
+        }
         // A settlement, seek or DROP can release a pin even in a bookkeeping commit.
         // A replaced declaration can also change which outstanding deliveries pin events.
-        let size = changes.changed_setting(EventRetentionSize as usize);
-        let age = changes.changed_setting(EventRetentionAge as usize);
-        let settings_changed = size.is_some() || age.is_some();
         let replaced = staged.declared.iter().any(|decl| {
             decl.effect == CatalogEffect::Replaced
                 && matches!(decl.plan, Plan::DeclareNamed(Sink(_), _))
         });
-        if changes.retention_changed || settings_changed || replaced {
+        // Before the summary is staged: it may need the memory these pins held.
+        if changes.retention_changed || retention_setting_changed(changes) || replaced {
             scan = Retention::default();
         } else {
             for &id in &changes.released.events {
@@ -100,13 +73,32 @@ impl OpenStore {
             }
         }
         scan.row_events = tables;
-        if !events.summary_saved {
-            return Ok(scan);
+        let summary_saved = kind != CommitKind::Bookkeeping || routed;
+        if summary_saved {
+            events::stage_commit_summary(changes, commit, &event)?;
+            scan.include_time(at);
         }
-        scan.include_time(events.at);
-        if settings_changed || changes.changed_setting(DiskLimit as usize).is_some() {
+        Ok(StagedEvents {
+            event,
+            wakes_delivery: routed,
+            scan,
+            summary_saved,
+        })
+    }
+
+    /// Stages the first batch of events over the size limit, which goes with the write. A change
+    /// of retention or disk limits leaves all the work to the job.
+    pub(super) fn stage_deletion_of_old_events_past_retention(
+        &self,
+        staged: &mut Staged,
+        scan: &mut Retention,
+    ) -> Result<()> {
+        let (changes, catalog) = (&mut staged.changes, &staged.catalog);
+        if retention_setting_changed(changes)
+            || changes.changed_setting(DiskLimit as usize).is_some()
+        {
             changes.more_retention = Some(0);
-            return Ok(scan);
+            return Ok(());
         }
         let keep = resolve_retention_size(changes)?;
         let holds = |name: &str| {
@@ -114,15 +106,8 @@ impl OpenStore {
             sink.is_some_and(|(_, sink)| sink.holds_events_past_retention())
         };
         scan.cache(&self.quota);
-        changes.stage_old_events_deletion(
-            keep,
-            DELETE_BATCH_KEYS,
-            &mut scan,
-            None,
-            None,
-            &holds,
-        )?;
-        Ok(scan)
+        changes.stage_old_events_deletion(keep, DELETE_BATCH_KEYS, scan, None, None, &holds)?;
+        Ok(())
     }
 
     /// Lends the cached set of tables that may have saved row events while the writer
@@ -132,16 +117,20 @@ impl OpenStore {
     }
 }
 
+fn retention_setting_changed(changes: &ChangeSet) -> bool {
+    [EventRetentionSize, EventRetentionAge]
+        .iter()
+        .any(|&setting| changes.changed_setting(setting as usize).is_some())
+}
+
 /// What staging a commit's events hands on to the rest of the commit.
 pub(super) struct StagedEvents {
     /// The commit's summary, for the plug-in and subscribers.
     pub(super) event: CommitEvent,
     /// Whether a route selected an event the commit saved, so delivery has work to wake for.
     pub(super) wakes_delivery: bool,
-    /// Whether a route selected an event of a changed row.
-    pub(super) rows_routed: bool,
-    /// When the commit saved its events.
-    pub(super) at: i64,
+    /// What is known of the saved events, as the commit leaves them.
+    pub(super) scan: Retention,
     /// Whether the commit saved its summary, as every commit but an unrouted bookkeeping one
     /// does. Only such a commit deletes a batch of old events past retention.
     pub(super) summary_saved: bool,

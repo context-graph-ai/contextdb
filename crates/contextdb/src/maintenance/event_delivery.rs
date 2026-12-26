@@ -220,7 +220,7 @@ impl ProgramSink {
             let first = choose::head(&snapshot, name, &place)?.filter(Delivery::in_flight);
             let Some(delivery) = first else {
                 // Overflow or retention took the delivery. Its code still had to finish.
-                let _turn = open.acquire_commit_lock_for_job()?;
+                let _guard = open.acquire_commit_lock_for_job()?;
                 if calls.is_out(name, call) {
                     calls.make_void(name);
                 }

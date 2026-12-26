@@ -27,7 +27,7 @@ pub(crate) use staged::{
     CatalogEffect, Declaration, Erasure, OpenTransaction, Staged, StagedUnderLock, Staging, Work,
 };
 pub(crate) use state::{CommittedState, KeptCommittedState};
-pub(crate) use statement::{Text, execute_in_own_transaction, execute_in_transaction};
+pub(crate) use statement::{execute_in_own_transaction, execute_in_transaction};
 pub(crate) use transaction::{CommitKind, begin_statement, begin_transaction};
 pub use triggers::InSave;
 use triggers::fire;

@@ -157,7 +157,7 @@ pub(super) fn use_new_limits_during_save<'a>(
     staged: &Staged,
 ) -> Result<NewLimits<'a>> {
     let raised = (staged.raised_disk_limit).map(|limit| RaisedDiskLimit::new(&open.store, limit));
-    let memory = (staged.memory_limit).map(|limit| open.quota.lowering(limit));
+    let memory = (staged.memory_limit).map(|limit| open.quota.enforce_during_save(limit));
     Ok(NewLimits(memory.transpose()?, raised))
 }
 
@@ -196,13 +196,13 @@ struct RaisedDiskLimit<'s>(&'s Store);
 
 impl<'s> RaisedDiskLimit<'s> {
     fn new(store: &'s Store, next: Ceiling) -> Self {
-        store.raise_disk_ceiling_for_commit(Some(next));
+        store.raise_disk_limit_for_commit(Some(next));
         RaisedDiskLimit(store)
     }
 }
 
 impl Drop for RaisedDiskLimit<'_> {
     fn drop(&mut self) {
-        self.0.raise_disk_ceiling_for_commit(None);
+        self.0.raise_disk_limit_for_commit(None);
     }
 }

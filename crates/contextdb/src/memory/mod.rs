@@ -415,7 +415,7 @@ impl Quota {
 
     /// Holds leases under `next` while it commits, the limit shown as it was: refused, with
     /// nothing held, below what is spoken for. The hold ends when the guard drops.
-    pub(crate) fn lowering(&self, next: Ceiling) -> Result<Lowering> {
+    pub(crate) fn enforce_during_save(&self, next: Ceiling) -> Result<Lowering> {
         let next = next.bytes().unwrap_or(NO_CEILING);
         self.counts.pending.store(next, SeqCst);
         let lowering = Lowering(self.clone());

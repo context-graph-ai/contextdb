@@ -349,9 +349,9 @@ fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     make(1000);
     let old = || support::int(db, "SELECT COUNT(*) FROM big WHERE tag < 1000");
     assert_eq!(old(), 0, "the name is free at once, with no old row");
-    let owed = |b: &[(contextdb::WorkCounts, _)]| b.last().map(|b| b.0.dropped_records_remain);
+    let remain = |b: &[(contextdb::WorkCounts, _)]| b.last().map(|b| b.0.dropped_records_remain);
     let first = support::batches(db, &armed, 1);
-    let left = owed(&first);
+    let left = remain(&first);
     assert_eq!(left, Some(Some(true)), "a cancel leaves the rest owed");
     drop(held);
     // A copy exported while the drop is half done verifies, and its own cycles finish it.
@@ -363,7 +363,7 @@ fn a_drop_returns_at_once_and_its_records_leave_in_batches() {
     assert_eq!(done, Some(false), "the copy's cycles finished the removal");
     support::close(copy);
     let rest = support::batches(db, &armed, usize::MAX);
-    assert_eq!(owed(&rest), Some(Some(false)), "the drop is finished");
+    assert_eq!(remain(&rest), Some(Some(false)), "the drop is finished");
     assert_eq!(old(), 0);
     // An index dropped, the store reopened and the index declared again while the old one's
     // entries are owed: the new index never shows an old entry.
