@@ -49,7 +49,7 @@ pub(crate) fn verify(
         return Err(view.damaged(Damage::SchemaCommit));
     }
     let mut walk = Walk::start(view, catalog, quota)?;
-    view.records(quota, |record, bytes| walk.meet(record, bytes))?;
+    view.records(quota, |record, bytes| walk.check_record(record, bytes))?;
     walk.check_totals()?;
     Ok(crate::Owned::charged(walk.report, walk.answer))
 }
@@ -167,7 +167,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Checks one record as the walk meets it, by its kind. `bytes` is what it takes on disk.
-    fn meet(&mut self, record: Record<'_>, bytes: u64) -> Result<()> {
+    fn check_record(&mut self, record: Record<'_>, bytes: u64) -> Result<()> {
         let view = self.view;
         let mut loaded = self.quota.lease(0, "verify record")?;
         match record {
