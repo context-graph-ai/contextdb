@@ -552,6 +552,79 @@ fn a_purge_of_a_parent_leaves_grandchildren_whose_own_parent_it_did_not_take() {
     }
 }
 
+/// An event that leaves out the column of the condition may be of the row that is meant, and is
+/// erased for that; it does not show that it is, so its row's children stay. By a condition that
+/// it does tell, they go.
+#[test]
+fn a_purge_that_an_event_cannot_answer_leaves_the_children_of_its_row() {
+    for scoped in [false, true] {
+        let db = open(&folder(&format!("purge-omitted-{scoped}")));
+        db.run_all(&[
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, ctx UUID CONTEXT_ID, \
+             secret TEXT NOT IN EVENTS) HISTORY CURRENT ONLY SYNC OFF",
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, ctx UUID CONTEXT_ID, name TEXT, \
+             p INTEGER REFERENCES p(id) FOLLOWS PARENT PURGE)",
+            "CREATE SINK pending TYPE callback",
+        ]);
+        route_to_pending(&db, "p_made", "INSERT ON p");
+        route_to_pending(&db, "c_made", "INSERT ON c");
+        for sql in [
+            "INSERT INTO p VALUES (1, $ctx, 'Bob')",
+            "INSERT INTO c VALUES (10, $ctx, 'of Bob', 1)",
+        ] {
+            db.execute(sql, &params! {"ctx" => context(1)}).unwrap();
+        }
+        db.run_all(&["DELETE FROM c WHERE id = 10", "DELETE FROM p WHERE id = 1"]);
+        let purge = |sql: &str| {
+            if scoped {
+                run(&in_contexts(&db, &[1]), sql);
+            } else {
+                run(&db, sql);
+            }
+        };
+        let child = || (kept_names(&db, "c", 10), names_told(&db, "c"));
+        let whole = (vec![support::text("of Bob")], vec![support::text("of Bob")]);
+        assert_eq!(child(), whole);
+        purge("PURGE FROM p WHERE secret = 'Ann'");
+        assert_eq!(
+            child(),
+            whole,
+            "scoped {scoped}: nothing shows that row 1 was Ann, so its child keeps version and event"
+        );
+        purge("PURGE FROM c WHERE id = 10");
+        assert_eq!(
+            child(),
+            (vec![], vec![]),
+            "a PURGE that names the child takes both"
+        );
+    }
+}
+
+/// The same row, by its key, which its event tells: the child goes with it.
+#[test]
+fn a_purge_that_an_event_answers_takes_the_children_of_its_row() {
+    let db = open(&folder("purge-told"));
+    db.run_all(&[
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, secret TEXT NOT IN EVENTS) \
+         HISTORY CURRENT ONLY SYNC OFF",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT, \
+         p INTEGER REFERENCES p(id) FOLLOWS PARENT PURGE)",
+        "CREATE SINK pending TYPE callback",
+    ]);
+    route_to_pending(&db, "p_made", "INSERT ON p");
+    db.run_all(&[
+        "INSERT INTO p VALUES (1, 'Bob')",
+        "INSERT INTO c VALUES (10, 'of Bob', 1)",
+        "DELETE FROM c WHERE id = 10",
+        "DELETE FROM p WHERE id = 1",
+        "PURGE FROM p WHERE id = 1",
+    ]);
+    assert!(
+        kept_names(&db, "c", 10).is_empty(),
+        "the event tells the key, so row 1 is erased and its child with it"
+    );
+}
+
 /// Ann was deleted while the table kept no version, Bob under her key once it did. A PURGE of Bob
 /// takes what is his, and Ann's saved event, which tells her name, stays.
 #[test]
@@ -784,7 +857,9 @@ impl Family {
     }
 
     /// A PURGE by the name of one life, or by a name no row ever had. It takes that life, if a
-    /// row, a version or an event of it is there, and all that name what it takes.
+    /// row, a version or an event of it is there, and all that name what it takes. A deleted child
+    /// that left its vector alone tells no name and no parent: no such PURGE means it for certain,
+    /// and so nothing goes for its sake.
     fn purge(&mut self) {
         let there = |life: &Life| life.living || life.versions + life.events > 0;
         let picked = match self.below(8) {
@@ -796,16 +871,6 @@ impl Family {
             Some(at) => self.lives[at].table,
             None => [0, 0, 1, 2][self.below(4)],
         };
-        // Of a deleted child that left its vector alone nothing tells the name, so a PURGE of
-        // children by a name, or of its own parent, may take it for one it means.
-        let unclear = |at: usize| {
-            let life = &self.lives[at];
-            let meant = table == 1 || table == 0 && picked.is_some() && life.parent == picked;
-            life.table == 1 && !there(life) && meant
-        };
-        if (self.lives.iter()).any(|life| there(life) && life.parent.is_some_and(unclear)) {
-            return;
-        }
         let name = match picked {
             Some(at) => self.lives[at].name.clone(),
             None => "nobody".into(),
