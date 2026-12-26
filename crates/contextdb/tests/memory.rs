@@ -4,8 +4,11 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
 use contextdb::serde_json::{self, json};
-use contextdb::{Error, MemoryLimit, ReadLimits, ReadSession, Value, params};
+use contextdb::{DatabaseOpenOptions, Error, MemoryLimit, ReadLimits, ReadSession, Value, params};
 
 use support::Run;
 
@@ -80,6 +83,51 @@ fn a_statement_that_would_cross_the_limit_is_refused_by_name_and_committed_rows_
     assert_eq!(support::int(&db, "SELECT COUNT(*) FROM big"), 0);
     support::insert(&db, 11..=11);
     support::assert_rows_are(&support::reopen(db, &folder), 1..=11);
+}
+
+/// What a trigger runs counts beside the statement that fired it until that statement's commit is
+/// over. The limit has room for one and a half of the two long texts: a DELETE with a long text
+/// passes, so does one whose trigger runs a long text, and one with both is refused.
+#[test]
+fn a_delete_and_its_trigger_that_together_cross_the_limit_are_refused_and_the_row_stays() {
+    let folder = support::folder("memory-limit-delete-and-trigger");
+    let padded = |sql: &str| format!("{sql}{}", " ".repeat(MIB));
+    let long_text = Arc::new(AtomicBool::new(false));
+    let (long, read) = (long_text.clone(), padded("SELECT 1"));
+    let mut options = DatabaseOpenOptions::default();
+    options.trigger("gone", move |save, _| {
+        let sql = if long.load(SeqCst) { &read } else { "SELECT 1" };
+        save.execute(sql, &params! {}).map(drop)
+    });
+    let db = support::open_with(&folder, options).expect("open");
+    support::run(&db, "CREATE TABLE t (id INT PRIMARY KEY)");
+    support::run(&db, "INSERT INTO t VALUES (1), (2), (3)");
+    support::run(&db, "CREATE TRIGGER gone ON t WHEN DELETE");
+
+    let text = support::statement_text_bytes(&padded("DELETE FROM t WHERE id = 1"));
+    let limit = support::used(&db) + text + text / 2;
+    db.set_memory_limit(limit as u64).unwrap();
+    support::run(&db, &padded("DELETE FROM t WHERE id = 1"));
+    long_text.store(true, SeqCst);
+    support::run(&db, "DELETE FROM t WHERE id = 2");
+    assert_eq!(
+        support::ids(&db, "SELECT id FROM t"),
+        [3],
+        "the limit has room for either long text alone"
+    );
+
+    let both = db.execute(&padded("DELETE FROM t WHERE id = 3"), &params! {});
+    assert!(
+        matches!(both, Err(Error::MemoryLimitExceeded { .. })),
+        "the DELETE and what its trigger runs need more together than the limit leaves, so the \
+         DELETE is refused: {both:?}"
+    );
+    assert_eq!(
+        support::ids(&db, "SELECT id FROM t"),
+        [3],
+        "a refused DELETE leaves its row"
+    );
+    support::close(db);
 }
 
 #[test]
