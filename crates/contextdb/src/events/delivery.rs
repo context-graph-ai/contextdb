@@ -384,9 +384,9 @@ impl Deliveries {
     }
 
     /// The sink's metrics: with `live`, this open's counters, and otherwise none; and what the
-    /// store says waits for it: `queued` is its `waiting`, and `uncertain` is at least its
-    /// pending deliveries that may have acted. The key its position is read under is charged to
-    /// `key`.
+    /// store says waits for it: `waiting` is the count of its position, and `uncertain` is at
+    /// least its pending deliveries that may have acted. The key its position is read under is
+    /// charged to `key`.
     fn sink_metrics(
         &self,
         view: &View,
@@ -405,7 +405,7 @@ impl Deliveries {
             }
         }
         let position = view.sink_position(sink, key)?;
-        metrics.queued = position.map_or(0, |position| position.waiting);
+        metrics.waiting = position.map_or(0, |position| position.waiting);
         metrics.waiting_bytes = position.map_or(0, |position| position.waiting_bytes);
         metrics.missed_deliveries = position.map_or(0, |position| position.missed_deliveries);
         metrics.missed_before = position.and_then(|position| position.missed_before);

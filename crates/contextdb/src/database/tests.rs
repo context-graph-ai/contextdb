@@ -436,9 +436,9 @@ fn a_seek_whose_sink_was_dropped_and_declared_again_before_it_ran_is_refused() {
         matches!(&seek, Err(Error::SinkNotDeclared { sink_name }) if sink_name == "out"),
         "{seek:?}"
     );
-    assert_eq!(db.sink_metrics("out").expect("metrics").queued, 0);
+    assert_eq!(db.sink_metrics("out").expect("metrics").waiting, 0);
     db.seek_sink("out", None)
         .expect("the new sink is sent back");
-    assert_eq!(db.sink_metrics("out").expect("metrics").queued, 2);
+    assert_eq!(db.sink_metrics("out").expect("metrics").waiting, 2);
     db.close().expect("close");
 }

@@ -1039,7 +1039,7 @@ notification carries no row or table information and writes nothing to disk.
 connected code (`connected`, `None` seen from another program), and its counters. Its `live`
 is true when the counts are the running writer's: on a writer handle, or on a session opened through a writer that is still open; it is
 false when they are read from the store. `sink_metrics(name)?` returns that sink's confirmed
-outcome counters for this open and, in `queued`, the deliveries it is still owed, read from its
+outcome counters for this open and, in `waiting`, the deliveries still waiting for it, read from its
 saved place, so they remain visible after reopen. The full handle has these reports and the
 subscriptions carrying `CommitEvent`. `event_bus_status()` also reports
 `access_denials_dropped`, the number of refusals the engine had no memory to count.

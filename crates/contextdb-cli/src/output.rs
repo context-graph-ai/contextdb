@@ -234,7 +234,7 @@ impl Output {
                 for (key, v) in sink["metrics"].as_object_mut().into_iter().flatten() {
                     if !matches!(
                         key.as_str(),
-                        "queued"
+                        "waiting"
                             | "waiting_bytes"
                             | "missed_deliveries"
                             | "missed_before"

@@ -256,7 +256,7 @@ fn a_kill_in_a_commit_with_an_event_route_keeps_rows_and_actions_together() {
                     answer.success()
                 })
                 .unwrap();
-            let queued = db.sink_metrics("out").unwrap().queued as i64;
+            let queued = db.sink_metrics("out").unwrap().waiting as i64;
             let delivered = count(db.finish_background_work().unwrap().delivered) as i64;
             let all = (queued, delivered, heard.load(Ordering::SeqCst) as i64);
             assert!(rows == 0 || rows == 300, "killed at call {k}: {rows} rows");

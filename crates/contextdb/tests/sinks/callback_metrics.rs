@@ -32,7 +32,7 @@ fn last_callback_failure_follows_delivery_order() {
             );
             let metrics = db.sink_metrics("outgoing").unwrap();
             assert_eq!(
-                (metrics.queued, metrics.window_refusals),
+                (metrics.waiting, metrics.window_refusals),
                 (2, u64::from(order == "before"))
             );
             assert_eq!(sink_row(&db, "outgoing")["last_failure"], expected);
@@ -93,7 +93,7 @@ fn waiting_sibling_routes_keep_log_counts_and_order() {
             .unwrap();
         assert_eq!(db.finish_background_work().unwrap().delivered, Some(0));
         let before = db.sink_metrics("outgoing").unwrap();
-        assert_eq!((before.queued, before.window_refusals), (258, 1));
+        assert_eq!((before.waiting, before.window_refusals), (258, 1));
         assert!(seen.lock().unwrap().is_empty());
 
         db.set_memory_limit(contextdb::MemoryLimit::Unlimited)
@@ -125,7 +125,7 @@ fn waiting_sibling_routes_keep_log_counts_and_order() {
             db.sink_metrics("outgoing").unwrap().entries_examined,
             last as u64
         );
-        assert_eq!(db.sink_metrics("outgoing").unwrap().queued, 0);
+        assert_eq!(db.sink_metrics("outgoing").unwrap().waiting, 0);
         close(db);
     }
 }
@@ -169,7 +169,7 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
     let offline = reader.event_bus_status().unwrap();
     assert_eq!(
         (
-            offline.sinks[0].metrics.queued,
+            offline.sinks[0].metrics.waiting,
             offline.sinks[0].metrics.uncertain
         ),
         (2, 1)
@@ -208,7 +208,7 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
         assert!(events[1].0 > events[0].0);
     }
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.queued, metrics.uncertain), (0, 1));
+    assert_eq!((metrics.waiting, metrics.uncertain), (0, 1));
 
     insert_small_callback_rows(&db, 3..=3);
     assert_eq!(
@@ -216,14 +216,14 @@ fn interrupted_callback_uncertainty_stays_visible_as_calls_recover() {
         Some(1)
     );
     let pending = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((pending.queued, pending.uncertain), (1, 2));
+    assert_eq!((pending.waiting, pending.uncertain), (1, 2));
     next_poll(&now);
     assert_eq!(db.finish_background_work().unwrap().delivered, Some(1));
     let calls = seen.lock().unwrap();
     assert_eq!(calls[2], calls[3], "retry of a known uncertain outcome");
     assert_eq!(calls[3].1, 2);
     let metrics = db.sink_metrics("outgoing").unwrap();
-    assert_eq!((metrics.queued, metrics.uncertain), (0, 2));
+    assert_eq!((metrics.waiting, metrics.uncertain), (0, 2));
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertai
 
     let db = reopen(db, &path);
     let before = db.sink_metrics("out").unwrap();
-    assert_eq!((before.queued, before.uncertain), (1, 1));
+    assert_eq!((before.waiting, before.uncertain), (1, 1));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let calls = seen.clone();
     let connection = db
@@ -260,7 +260,7 @@ fn an_uncertain_delivery_settled_after_grant_revocation_still_counts_as_uncertai
         (Some(0), Some(0))
     );
     let after = db.sink_metrics("out").unwrap();
-    assert_eq!((after.queued, after.uncertain), (0, 1));
+    assert_eq!((after.waiting, after.uncertain), (0, 1));
     assert_eq!(
         (after.delivered, after.retried, after.missed_deliveries),
         (0, 0, 0)

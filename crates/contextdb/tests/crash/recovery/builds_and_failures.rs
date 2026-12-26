@@ -263,7 +263,7 @@ fn a_cut_sink_call_is_uncertain_and_retried() {
     let status = reader.event_bus_status().unwrap();
     let saved = &status.sinks[0].metrics;
     assert_eq!(
-        (saved.queued, saved.uncertain),
+        (saved.waiting, saved.uncertain),
         (1, 1),
         "a reader sees the cut call uncertain"
     );

@@ -25,8 +25,8 @@ pub(crate) use summary::summary;
 pub struct SinkMetrics {
     pub delivered: u64,
     /// The deliveries still waiting for the sink, one for each saved event and route: its
-    /// `waiting`, which `SHOW SINKS` prints too.
-    pub queued: u64,
+    /// `waiting` in `SHOW SINKS`.
+    pub waiting: u64,
     /// Bytes retained for waiting deliveries.
     pub waiting_bytes: u64,
     /// Deliveries removed before they could be delivered.

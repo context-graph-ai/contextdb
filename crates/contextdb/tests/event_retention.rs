@@ -1419,7 +1419,7 @@ fn writes_skip_pinned_events_between_expirations_and_unrelated_deliveries() {
         let bytes = reads.load(SeqCst);
         assert!(bytes < 4 << 20, "write after {setup} read {bytes} bytes");
     }
-    assert_eq!(db.sink_metrics("pinned").unwrap().queued, 129);
+    assert_eq!(db.sink_metrics("pinned").unwrap().waiting, 129);
     let kept = saved_events(&db);
     assert_eq!(kept.len(), 129 * 2 + 1, "pinned pairs and last write");
     run(&db, "CREATE TABLE copied (id INTEGER PRIMARY KEY)");

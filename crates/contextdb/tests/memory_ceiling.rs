@@ -982,9 +982,9 @@ fn delivery_allocation_row(role: &support::Role) {
             return db.event_bus_status().map(drop);
         }
         let count = if role.name == "delivery-status" {
-            db.event_bus_status()?.sinks[0].metrics.queued
+            db.event_bus_status()?.sinks[0].metrics.waiting
         } else if role.name == "delivery-metrics" {
-            db.sink_metrics("outgoing")?.queued
+            db.sink_metrics("outgoing")?.waiting
         } else {
             count(db.finish_background_work()?.delivered)
         };

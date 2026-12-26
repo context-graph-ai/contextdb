@@ -20,7 +20,7 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     }
     writer.finish_background_work().unwrap();
     let saved = writer.sink_metrics("runner").unwrap();
-    assert!(saved.queued > 0, "{saved:?}");
+    assert!(saved.waiting > 0, "{saved:?}");
     assert!(saved.waiting_bytes > 0, "{saved:?}");
     assert!(saved.missed_deliveries > 0, "{saved:?}");
     assert!(saved.missed_before.is_some(), "{saved:?}");
@@ -41,7 +41,7 @@ fn offline_event_status_keeps_saved_sink_metrics() {
     assert!(metrics.get("permanent_failures").is_none());
     let expected = json!(saved);
     for key in [
-        "queued",
+        "waiting",
         "waiting_bytes",
         "missed_deliveries",
         "missed_before",
@@ -393,7 +393,7 @@ fn write_creates_a_missing_store() {
         ("snapshot export store copy", "", "snapshot", 0),
         ("copy --json", SELECT_NOTES, "\"body\":\"second\"", 0),
         (read, ".events status\n", callback, 0),
-        (read, ".events status\n", "\"queued\":2", 0),
+        (read, ".events status\n", "\"waiting\":2", 0),
         (read, ".verify\n", "notes", 0),
         (read, ".help vector\n.help propagate\n", "VECTOR(n)", 0),
         (read, "SELECT 1\n.tables\n;\n", "error", 1),
