@@ -22,7 +22,7 @@ use crate::types::{
 
 /// Saves rows in table and key order and returns whether to wake delivery. Each route tests
 /// the row as the commit leaves it, or the removed row for a delete.
-pub(crate) fn save_rows(
+pub(crate) fn stage_row_events(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
     catalog: &Catalog,

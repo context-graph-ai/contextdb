@@ -41,7 +41,7 @@ impl OpenStore {
             let inline = changes
                 .effective(EventInlineLimit)?
                 .map_or(Ceiling::Unlimited, Ceiling::Bytes);
-            events::save_rows(changes, commit, catalog, quota, inline)?
+            events::stage_row_events(changes, commit, catalog, quota, inline)?
         } else {
             false
         };
@@ -74,7 +74,7 @@ impl OpenStore {
         retention.row_events = tables;
         let summary_saved = kind != CommitKind::Bookkeeping || routed;
         if summary_saved {
-            events::save_summary(changes, commit, &event)?;
+            events::stage_commit_summary(changes, commit, &event)?;
             retention.include_time(at);
         }
         Ok(StagedEvents {

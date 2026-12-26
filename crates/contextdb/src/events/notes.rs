@@ -53,7 +53,7 @@ pub(crate) fn save_statements<'a>(
 }
 
 /// Saves the commit's summary, always its last event.
-pub(crate) fn save_summary(
+pub(crate) fn stage_commit_summary(
     changes: &mut ChangeSet,
     commit: Commit<'_>,
     summary: &CommitEvent,
