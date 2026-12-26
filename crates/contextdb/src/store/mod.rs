@@ -8,8 +8,8 @@
 //! Two of the things the parts meet at are defined here: [`Read`], the view to read from, and
 //! [`ChangeSet`], the change set to write with.
 //!
-//! How the disk limit is counted across the folder's files, through `disk_usage`, and which of
-//! those files last: `folder`. How a statement moves rows larger than memory to a store in
+//! Which files the folder has and which of them last: `folder`. How the disk limit is counted
+//! across them: `disk_usage`. How a statement moves rows larger than memory to a store in
 //! `spill/`: `spill`.
 
 mod changes;

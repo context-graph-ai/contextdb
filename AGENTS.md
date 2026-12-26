@@ -77,7 +77,7 @@ A part reaches another only through what that part makes visible: the `pub(crate
 | `partitions`, `Inspected`, `State` | `vector` | `query` answers the two SHOW statements and `explain` with them |
 | `Reduced` | `vector` | `stage` gives a column declared `SQ8` the vector `Reduced` makes of the one written, and hands the store its scale and codes with the row (`store::Compact`) |
 | `BackgroundWorker`, `MaintenanceJob`, `JobName`, `JobState`, `WaitsFor`, `Failure` | `maintenance` | `database` starts and stops the worker and returns `maintenance_jobs`. The writer publishes the same report for `SHOW MAINTENANCE_JOBS` through `store` |
-| `Store::count_cache_under` | `store` | `commit` has the store check a new limit against its page cache, what is held and the room to commit one setting, before the commit that makes the limit take effect |
+| `Store::check_memory_limit_covers_use` | `store` | `commit` has the store check a new limit against its page cache, what is held and the room to commit one setting, before the commit that makes the limit take effect |
 
 ## Invariants and the tests that guard them
 
