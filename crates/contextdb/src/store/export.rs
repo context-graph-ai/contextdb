@@ -316,7 +316,7 @@ impl Export {
 
     /// Moves the export's folder to its destination, refusing one that is there, and keeps it.
     pub(super) fn publish(self) -> io::Result<()> {
-        system::rename_no_replace_in(&self.beside, self.temp.path().as_os_str(), &self.to)?;
+        system::rename_no_replace_in(&self.beside, self.temp.name(), &self.to)?;
         self.temp.keep();
         Ok(())
     }

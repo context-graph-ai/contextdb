@@ -1,45 +1,43 @@
 //! Files that are removed again unless what they are for comes to its end.
 
-use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
 
 use super::disk_usage::SharedDiskUsage;
 use super::open_for_writing::Create;
 use crate::system::{self, Folder, Opening};
 
-/// A file removed when this is dropped, unless it was kept: by its path, or by its name in an
-/// open folder, wherever that folder has since moved, as a folder with all it holds or as a file.
-pub(super) struct RemovedUnlessKept(Option<PathBuf>, Option<(File, bool)>);
+/// A file removed when this is dropped, unless it was kept: by its name in an open folder, wherever
+/// that folder has since moved, as a folder with all it holds or as a file.
+pub(super) struct RemovedUnlessKept(File, Option<OsString>, bool);
 
 impl RemovedUnlessKept {
     /// `name` in the open folder `dir`, a folder when `folder` says so. `dir` is a copy taken
     /// before `name` was made, so nothing made is left behind by a failure to take one.
-    pub(super) fn within(dir: File, name: &OsStr, folder: bool) -> RemovedUnlessKept {
-        RemovedUnlessKept(Some(name.into()), Some((dir, folder)))
+    pub(super) fn within(dir: File, name: &OsStr, folder: bool) -> Self {
+        Self(dir, Some(name.into()), folder)
     }
 
-    pub(super) fn path(&self) -> &Path {
-        self.0.as_deref().expect("removed only when dropped")
+    pub(super) fn name(&self) -> &OsStr {
+        self.1.as_deref().expect("removed only when dropped")
     }
 
     pub(super) fn keep(mut self) {
-        self.0 = None;
+        self.1 = None;
     }
 
-    /// The open folder of a name in one.
+    /// The open folder that the file or folder to remove is in.
     pub(super) fn folder(&self) -> &File {
-        &self.1.as_ref().expect("a name in an open folder").0
+        &self.0
     }
 }
 
 impl Drop for RemovedUnlessKept {
     fn drop(&mut self) {
-        let _ = match (self.0.take(), &self.1) {
-            (Some(name), Some((dir, true))) => system::remove_dir_all_in(dir, name.as_os_str()),
-            (Some(name), Some((dir, false))) => system::unlink_in(dir, name.as_os_str()),
-            (Some(path), None) => fs::remove_file(path),
+        let _ = match (self.1.take(), self.2) {
+            (Some(name), true) => system::remove_dir_all_in(&self.0, &name),
+            (Some(name), false) => system::unlink_in(&self.0, &name),
             (None, _) => Ok(()),
         };
     }
