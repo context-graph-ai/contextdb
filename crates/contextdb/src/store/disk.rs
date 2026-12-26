@@ -739,7 +739,7 @@ impl View {
     }
     /// The bytes the store folder holds, measured: `data` and every store in `work/`.
     pub(crate) fn folder_bytes(&self) -> Result<u64> {
-        use super::perishable::{Sweep, sweep};
+        use super::spill::{Sweep, sweep};
         let work = sweep(&self.tables.dir, None, Sweep::Measure);
         Ok(self.file_bytes()? + work.map_err(|e| failed(self.folder(), "read", e))?)
     }

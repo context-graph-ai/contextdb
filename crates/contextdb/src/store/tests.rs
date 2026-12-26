@@ -1329,7 +1329,7 @@ fn a_damaged_row_in_a_temporary_file_names_the_store_folder() {
     store.set_disk_ceiling(Ceiling::Unlimited);
     let view = store.view().unwrap();
     let mut lease = quota.lease(0, "sort").unwrap();
-    let mut rows = super::Working::new(&view)
+    let mut rows = super::StatementSpill::new(&view)
         .table(&mut lease, (&[false], "sort"))
         .unwrap();
     // A truncated row in a two-column sort. SQL cannot write rows of different widths.

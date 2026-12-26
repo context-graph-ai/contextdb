@@ -48,17 +48,17 @@ fn at(dir: &File, name: impl AsRef<std::ffi::OsStr>, how: Opening) -> io::Result
 
 /// A statement's room in `work/`: its view, and the store its holders move to while one of
 /// them is there, opened by the first to move and removed with the last of their tables.
-pub(crate) struct Working<'v> {
+pub(crate) struct StatementSpill<'v> {
     view: &'v View,
     store: Mutex<Weak<Store>>,
 }
 
-impl<'v> Working<'v> {
+impl<'v> StatementSpill<'v> {
     pub(crate) const OPENING: u64 = OPENING;
 
     pub(crate) fn new(view: &'v View) -> Self {
         let store = Mutex::new(Weak::new());
-        Working { view, store }
+        StatementSpill { view, store }
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Weak<Store>> {
@@ -95,7 +95,7 @@ impl<'v> Working<'v> {
         &self,
         lease: &mut Lease,
         (descending, operation): (&[bool], &'static str),
-    ) -> Result<Perishable> {
+    ) -> Result<SpillTable> {
         let mut open = self.store();
         let store = match open.upgrade() {
             Some(store) => store,
@@ -104,7 +104,7 @@ impl<'v> Working<'v> {
         *open = Arc::downgrade(&store);
         // A gate of its own: a table's step may run inside another's, whose lock it must keep.
         let gate = at(&self.view.tables.dir, "readers", Folder);
-        Ok(Perishable {
+        Ok(SpillTable {
             gate: gate.map_err(|e| failure::failed(self.view.folder(), operation, e))?,
             table: store
                 .tables
@@ -138,7 +138,7 @@ struct Store {
 }
 
 /// One holder's table in its statement's store, and the rows it has not yet written there.
-pub(crate) struct Perishable {
+pub(crate) struct SpillTable {
     store: Arc<Store>,
     gate: File,
     table: String,
@@ -215,7 +215,7 @@ impl Store {
     }
 }
 
-impl Perishable {
+impl SpillTable {
     /// Puts `row` under `key`, `bytes` being what the statement counts for it. Refused, with
     /// nothing put, for a key whose bytes do not find what SQL calls equal (see `mixes`).
     pub(crate) fn put(&mut self, key: &[Value], row: &[Value], bytes: u64) -> Result<()> {
@@ -477,7 +477,7 @@ fn unordered() -> crate::types::Error {
     crate::types::Error::MixedKeyNotSupported
 }
 
-impl Drop for Perishable {
+impl Drop for SpillTable {
     /// Removes the holder's table, its pages free for the statement's other tables; the last
     /// table goes with its store, which is removed whole.
     fn drop(&mut self) {

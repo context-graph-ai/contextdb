@@ -216,7 +216,7 @@ pub(crate) struct EvalContext<'a> {
     /// to give values of one type: unknown until the SELECT, each of a UNION's, says.
     pub(super) membership: Option<(usize, &'a std::cell::Cell<Option<bool>>)>,
     /// The room in `work/` a statement's holders may move their rows to.
-    pub(super) disk: Option<&'a crate::store::Working<'a>>,
+    pub(super) disk: Option<&'a crate::store::StatementSpill<'a>>,
 }
 
 impl<'a> EvalContext<'a> {

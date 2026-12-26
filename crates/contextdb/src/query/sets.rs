@@ -5,7 +5,7 @@ use super::expression::{EvalContext, among};
 use super::held::{opened, short};
 use crate::memory::Lease;
 use crate::sql::Expr;
-use crate::store::{Perishable, Working, form};
+use crate::store::{SpillTable, StatementSpill, form};
 use crate::types::{Error, Result, Value, heap_bytes};
 use std::borrow::Cow;
 use std::ops::Bound::Unbounded;
@@ -13,7 +13,7 @@ use std::ops::Bound::Unbounded;
 pub(crate) enum List {
     Memory(Vec<Value>),
     /// The values on disk, and how they are found there.
-    Held(Box<Perishable>, Found),
+    Held(Box<SpillTable>, Found),
 }
 
 pub(crate) enum Found {
@@ -52,7 +52,11 @@ impl List {
     pub(super) fn push(
         &mut self,
         value: Value,
-        ((disk, refused), one, capped): (&mut (Option<&Working>, Option<Error>), bool, &mut bool),
+        ((disk, refused), one, capped): (
+            &mut (Option<&StatementSpill>, Option<Error>),
+            bool,
+            &mut bool,
+        ),
         held: &mut Lease,
     ) -> Result<()> {
         let values = match self {
@@ -98,7 +102,7 @@ impl List {
 
 /// Puts a value whose heap bytes `held` holds into the list on disk, under itself or after the
 /// values before it, and gives them back.
-fn put((list, found): (&mut Perishable, &mut Found), value: Value, held: &mut Lease) -> Result<()> {
+fn put((list, found): (&mut SpillTable, &mut Found), value: Value, held: &mut Lease) -> Result<()> {
     let heap = heap_bytes(&value);
     let bytes = 2 * (heap + super::row_overhead(1)) + 64;
     let row = std::slice::from_ref(&value);
@@ -121,7 +125,7 @@ fn put((list, found): (&mut Perishable, &mut Found), value: Value, held: &mut Le
 /// its form, as only equal values of one form compare equal and none refuses; else compared
 /// with each. Values of one type are all compared alike, so their order changes no answer.
 pub(super) fn member(
-    (list, found): (&Perishable, &Found),
+    (list, found): (&SpillTable, &Found),
     left: Cow<'_, Value>,
     negated: bool,
     expr: &[Expr],

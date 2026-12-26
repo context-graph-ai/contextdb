@@ -53,7 +53,7 @@ use crate::memory::Owned;
 use crate::memory::{Lease, Quota};
 use crate::schema::Catalog;
 use crate::sql::Plan;
-use crate::store::{Read, View, Working};
+use crate::store::{Read, StatementSpill, View};
 use crate::system::{Clock, MachineClock, Signal};
 use crate::types::{ColumnType, Error, MemoryLimit, Result, Value, VerifyReport};
 use crate::user_texts::{OpenOption, WhyUnused};
@@ -575,7 +575,7 @@ pub(crate) fn run(
         return Err(Error::StatementGivesNoRows);
     };
     let kept = Kept::new(quota.peak_lease("expression evaluation")?);
-    let room = Working::new(read.committed());
+    let room = StatementSpill::new(read.committed());
     let mut ctx = EvalContext::new(params, now, &kept);
     ctx.disk = Some(&room);
     let given = Given {
@@ -674,7 +674,7 @@ pub(crate) fn written(
     held: &mut Lease,
 ) -> Result<Values> {
     let mut ctx = EvalContext::new(write.params, write.now, write.kept);
-    let room = Working::new(read.committed());
+    let room = StatementSpill::new(read.committed());
     ctx.disk = Some(&room);
     let given = Given {
         params: write.params,

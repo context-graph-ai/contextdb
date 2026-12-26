@@ -10,7 +10,7 @@
 //!
 //! How the disk limit is counted across the folder's files, through `room`, and which of those
 //! files last: `folder`. How a statement moves rows larger than memory to a store in `work/`:
-//! `perishable`.
+//! `spill`.
 
 mod changes;
 mod counts;
@@ -19,8 +19,8 @@ mod events;
 mod export;
 mod layers;
 mod old_events;
-mod perishable;
 mod sinks;
+mod spill;
 mod through;
 mod write;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
@@ -106,7 +106,6 @@ pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len
 use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
-pub(crate) use perishable::{Perishable, Working, form};
 pub(crate) use reader::ReadStore;
 pub(crate) use record::{
     join_cells, most, put_value, read_value, split_cells, value_len, value_prefix,
@@ -116,6 +115,7 @@ pub(crate) use sinks::{
     SinkPosition, SinkRecord, read_record,
 };
 pub(crate) use space::{COMPACTION_ROOM, Space, fnv};
+pub(crate) use spill::{SpillTable, StatementSpill, form};
 
 /// A reader's room to check one commit: the storage library's longest list, 8 bytes and a bit a
 /// page. A writer checks only at open, with its cache empty, and sets none aside.
@@ -891,8 +891,8 @@ impl Store {
         let gate = readers.and_then(Locked::exclusive).map_err(failed)?;
         let result = folder::cut_off(&gate, self.dir.1, before);
         let room = self.room.get();
-        let result = result
-            .and_then(|()| perishable::sweep(&self.dir.0, room, perishable::Sweep::Before(before)));
+        let result =
+            result.and_then(|()| spill::sweep(&self.dir.0, room, spill::Sweep::Before(before)));
         result.and(gate.release()).map_err(failed)
     }
 
@@ -997,8 +997,7 @@ impl Store {
         let fail = |e| failure::failed(&self.held.folder, "read", e);
         let gate = self.dir.open("readers".as_ref(), Folder).map_err(fail)?;
         let alone = Locked::exclusive(gate).map_err(fail)?;
-        let work =
-            perishable::sweep(&self.dir.0, None, perishable::Sweep::Dead(None)).map_err(fail)?;
+        let work = spill::sweep(&self.dir.0, None, spill::Sweep::Dead(None)).map_err(fail)?;
         let data = backend.len().map_err(fail)?;
         let total = data + work;
         room.counted(total);

@@ -143,7 +143,7 @@ impl CursorRows {
         }
         let kept = Kept::new(self.quota.peak_lease("cursor expression")?);
         // The room in `work/` the statement's holders and its answer share.
-        let room = crate::store::Working::new(&self.view);
+        let room = crate::store::StatementSpill::new(&self.view);
         let mut ctx = EvalContext::new(&self.params, self.now, &kept);
         ctx.disk = Some(&room);
         let given = Given {

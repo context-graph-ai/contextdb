@@ -93,7 +93,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use super::perishable::{Sweep, sweep};
+use super::spill::{Sweep, sweep};
 use crate::memory::Quota;
 use crate::system::{self, Clock, Folder, Opening};
 use crate::types::{Error, Result};
@@ -605,7 +605,7 @@ pub(super) struct Room(system::SharedPage, AtomicU64, bool);
 /// Cap on the disk headroom reserved exclusively for `data` commits (16 MiB) and share of a
 /// finite disk limit reserved (one tenth). Guesstimate: temporary `work/` spills stop below this
 /// reserve so ordinary commits have a cushion (not a guarantee that any given next commit fits).
-/// Also referenced by `perishable::Working::ample_room` for early streaming-write spills.
+/// Also referenced by `spill::StatementSpill::ample_room` for early streaming-write spills.
 /// TODO:user-knobs a write-heavy store may want to keep more space available for commits while
 /// queries spill (e.g. single commits larger than 16 MiB under a tight disk limit).
 pub(super) const WRITE_RESERVE_CAP: u64 = 16 * crate::types::MIB;

@@ -1,5 +1,5 @@
 use super::{Store, failure};
-use super::{folder::Locked, perishable::Sweep, perishable::sweep};
+use super::{folder::Locked, spill::Sweep, spill::sweep};
 use crate::system::Opening::Folder;
 use crate::types::{Ceiling, Result};
 

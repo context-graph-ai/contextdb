@@ -833,7 +833,7 @@ impl Cut<'_> {
 pub(super) struct Distinct<'s> {
     pub(super) input: Box<dyn Source + 's>,
     /// The view whose folder the rows seen go to when memory is short, if they have one order.
-    pub(super) disk: Option<&'s crate::store::Working<'s>>,
+    pub(super) disk: Option<&'s crate::store::StatementSpill<'s>>,
 }
 
 impl Source for Distinct<'_> {

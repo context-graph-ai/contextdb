@@ -429,7 +429,7 @@ fn declarations(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Resu
 
 fn events(show: &Show, from: &mut Source<'_>, push: ReportRow<'_>) -> Result<()> {
     let kept = Kept::new(from.quota.peak_lease("expression evaluation")?);
-    let room = crate::store::Working::new(from.read.committed());
+    let room = crate::store::StatementSpill::new(from.read.committed());
     let mut ctx = EvalContext::new(from.params, from.now, &kept);
     ctx.disk = Some(&room);
     let given = Given {
