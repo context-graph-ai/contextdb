@@ -180,7 +180,7 @@ fn said(
             };
             return Ok(capped(both, kept));
         }
-        Expr::BinaryOp { left, op, right } if turned(*op).is_some() => {
+        Expr::BinaryOp { left, op, right } if swap_sides(*op).is_some() => {
             let (lefts, rights) = (left.sides(), right.sides());
             let whole = lefts.len() == rights.len() && (lefts.len() == 1 || *op == BinOp::Eq);
             let mut item = Vec::new();
@@ -195,7 +195,7 @@ fn said(
                         field(of, value, columns, ctx)
                     }
                     (.., Some(_)) => compare(unbound, left, right, *op),
-                    _ => compare(unbound, right, left, turned(*op).unwrap_or(*op)),
+                    _ => compare(unbound, right, left, swap_sides(*op).unwrap_or(*op)),
                 });
             }
             vec![if whole {
@@ -421,7 +421,7 @@ fn is_value(expr: &Expr, ctx: &EvalContext) -> bool {
 }
 
 /// The comparison with its sides swapped, `5 < id` as `id > 5`; `None` for no comparison.
-fn turned(op: BinOp) -> Option<BinOp> {
+fn swap_sides(op: BinOp) -> Option<BinOp> {
     Some(match op {
         BinOp::Lt => BinOp::Gt,
         BinOp::Lte => BinOp::Gte,
