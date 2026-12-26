@@ -123,7 +123,7 @@ impl Store {
     /// Puts a higher disk limit in force for this writer's growth of `data` alone, never on the
     /// folder's page that other programs read, while the commit that saves it runs; `None` takes
     /// it away. Other programs, and this writer's stores in `work/`, keep the saved limit.
-    pub(crate) fn raise_disk_ceiling_for_commit(&self, ceiling: Option<crate::types::Ceiling>) {
+    pub(crate) fn raise_disk_limit_for_commit(&self, ceiling: Option<crate::types::Ceiling>) {
         if let Some(room) = self.room.get() {
             room.raise(ceiling);
         }
