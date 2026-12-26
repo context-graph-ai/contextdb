@@ -934,6 +934,68 @@ fn a_purge_for_one_context_erases_the_index_vectors_of_its_own_deleted_rows() {
     }
 }
 
+/// Two persons and their photos are deleted, and no version, event or vector is left of a person.
+/// The block of a third person's living photo still holds their photos' vectors, each under the
+/// photo's key, which names the person. (A partition of one person's photos goes with the last.)
+/// A PURGE of a person by the key takes what tells that key, and of nobody else.
+#[test]
+fn a_purge_of_a_person_of_whom_nothing_is_left_takes_the_vectors_of_her_photos() {
+    for scoped in [false, true] {
+        let folder = support::folder(&format!("purge-photos-of-nobody-{scoped}"));
+        let db = open(&folder);
+        db.run_all(&[
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, cx UUID CONTEXT_ID) \
+             HISTORY CURRENT ONLY SYNC OFF",
+            "CREATE TABLE photos (person INTEGER REFERENCES people(id) FOLLOWS PARENT PURGE, \
+             id INTEGER, cx UUID CONTEXT_ID, \
+             v VECTOR(16) INDEXING_THRESHOLD 1000 COMPACTION NONE, PRIMARY KEY (person, id)) \
+             HISTORY CURRENT ONLY SYNC OFF",
+        ]);
+        for (person, photo) in [(17i64, 1i64), (18, 2), (19, 3)] {
+            let given = params! {
+                "person" => person, "photo" => photo, "cx" => context(1), "v" => gathered(photo, DIM)
+            };
+            db.execute("INSERT INTO people VALUES ($person, $cx)", &given)
+                .unwrap();
+            db.execute(
+                "INSERT INTO photos VALUES ($person, $photo, $cx, $v)",
+                &given,
+            )
+            .unwrap();
+        }
+        seal_all(&db);
+        run(&db, "DELETE FROM photos WHERE person < 19");
+        run(&db, "DELETE FROM people WHERE id < 19");
+        let left = |copy: &str| {
+            let all = snapshot(&db, &folder.join(copy));
+            [(17, 1), (18, 2), (19, 3)].map(|(person, photo)| {
+                let key = [key_of(person), key_of(photo)].concat();
+                let mut blocks = all.iter().filter(|(k, _)| k[0] == 0);
+                blocks.any(|(_, block)| slots(block).iter().any(|(k, _)| *k == key))
+            })
+        };
+        assert_eq!(
+            left("deleted"),
+            [true; 3],
+            "the index holds the three vectors"
+        );
+        for (person, expected) in [(999, [true; 3]), (17, [false, true, true])] {
+            let sql = format!("PURGE FROM people WHERE id = {person}");
+            if scoped {
+                run(&in_contexts(&db, &[1]), &sql);
+            } else {
+                run(&db, &sql);
+            }
+            assert_eq!(
+                left(&format!("purged-{person}")),
+                expected,
+                "scoped {scoped}: a PURGE of person {person} takes the vectors of the photos that \
+                 name {person}: photo 1 was of 17, photo 2 of 18, and 3 lives"
+            );
+        }
+    }
+}
+
 /// A PURGE follows every generation that follows a parent's erase, through live rows, kept
 /// versions and queued deliveries, as a union with a clause that names a follower table:
 /// grandchild 100 of child 10, both deleted earlier, goes with parent 1, and 200 of parent 2
