@@ -20,11 +20,11 @@ mod disk_usage;
 mod events;
 mod export;
 mod file_lock;
-mod layers;
 mod maintained_count;
 mod old_events;
 mod sinks;
 mod spill;
+mod staged_over_stored;
 mod through;
 mod write;
 /// Guesstimate for streaming write chunk size (1 MiB): balances transaction write-through memory
@@ -113,7 +113,6 @@ pub(crate) use folder::{
     writer_id, writer_sock_directory,
 };
 pub(crate) use keys::{Entry, EntryShape, KEY_LIMIT, Span, cells_end, encoded_len, span, working};
-use layers::{overlay, staged_in};
 pub(crate) use old_events::Earliest;
 pub(crate) use old_events::{DELETE_BATCH_KEYS, DELETE_ROOM_KEYS, Retention, events_filling};
 pub(crate) use open_for_reading::ReadStore;
@@ -130,6 +129,7 @@ pub(crate) use sinks::{
     SinkPosition, SinkRecord, read_record,
 };
 pub(crate) use spill::{SpillTable, StatementSpill, form};
+use staged_over_stored::{overlay, staged_in};
 
 /// A reader's room to check one commit: the storage library's longest list, 8 bytes and a bit a
 /// page. A writer checks only at open, with its cache empty, and sets none aside.
