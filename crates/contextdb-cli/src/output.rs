@@ -496,7 +496,7 @@ pub fn table(columns: &[String], rows: &[Vec<Value>]) -> String {
     out + &border + &footer
 }
 
-fn display(v: &Json) -> Value {
+fn cell_from_json(v: &Json) -> Value {
     match v {
         Json::Null => Value::Null,
         Json::String(s) => Value::Text(s.clone()),
@@ -524,7 +524,7 @@ fn flatten(prefix: &str, v: &Json, row: &mut std::collections::BTreeMap<String, 
             }
         }
         v => {
-            row.insert(prefix.into(), display(v));
+            row.insert(prefix.into(), cell_from_json(v));
         }
     }
 }
