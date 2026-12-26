@@ -88,7 +88,7 @@ impl ExpiredRows {
             keys.sort();
             let work = query::Work::engine(open.closing());
             let s = staged.work();
-            let (done, deferred) = stage::expire_keys(
+            let (done, deferred) = stage::delete_expired_rows(
                 &table.name,
                 &keys,
                 work.gateway(s.catalog),

@@ -202,7 +202,7 @@ pub(crate) fn fill_index(
     })
 }
 
-pub(crate) fn expire_keys(
+pub(crate) fn delete_expired_rows(
     name: &str,
     keys: &[Key],
     gateway: Gateway<'_>,
