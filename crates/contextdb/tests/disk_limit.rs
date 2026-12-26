@@ -1,3 +1,5 @@
+#[path = "disk_limit/reads_give_way.rs"]
+mod reads_give_way;
 mod support;
 use contextdb::{DatabaseOpenOptions, DiskLimit, Error, Value, params};
 use std::sync::atomic::{AtomicBool, Ordering};
