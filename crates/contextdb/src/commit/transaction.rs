@@ -108,24 +108,7 @@ impl Draft {
         };
         Stage(staged, held).commit(CommitKind::User)
     }
-
-    /// Runs one planned statement in the transaction, through the store that began it.
-    pub(crate) fn run(
-        &mut self,
-        open: &OpenStore,
-        plan: &Plan,
-        text: Text<'_>,
-        params: &Params,
-        generation: u64,
-    ) -> Result<QueryResult> {
-        let reader = self.staged.reader.clone();
-        open.run(plan, text, params, &mut self.staged, &reader, generation)
-    }
 }
-
-/// A statement's text, the memory its parsing holds, and its normal form.
-type Text<'t> = (&'t str, Lease, Option<Arc<str>>);
-type Params = HashMap<String, Value>;
 
 impl<'a> Held<'a> {
     pub(crate) fn save_schedule(self, schedule: &str, draft: Draft) -> Result<()> {
@@ -135,19 +118,6 @@ impl<'a> Held<'a> {
 }
 
 impl Stage<'_> {
-    /// Runs one planned statement through the store whose turn this is.
-    pub(crate) fn run(
-        &mut self,
-        plan: &Plan,
-        text: Text<'_>,
-        params: &Params,
-        generation: u64,
-    ) -> Result<QueryResult> {
-        let reader = self.0.reader.clone();
-        let open = self.1.0;
-        open.run(plan, text, params, &mut self.0, &reader, generation)
-    }
-
     /// Commits the work through the one commit function of the store whose turn it holds.
     /// Saves the work and its events in one transaction under the held turn.
     pub(crate) fn commit(self, kind: CommitKind<'_>) -> Result<()> {

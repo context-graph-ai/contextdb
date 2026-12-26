@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod statement;
 mod settings;
 mod save;
 mod saved_events;

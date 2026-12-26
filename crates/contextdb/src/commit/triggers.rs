@@ -299,52 +299,6 @@ impl InSave<'_> {
             predicates,
         )
     }
-
-    /// Runs one SQL statement inside the firing transaction, as [`crate::Transaction::execute`]
-    /// runs one. To refuse the save, return an error from the code.
-    ///
-    /// # Errors
-    ///
-    /// The statement's own refusals, and [`crate::Error::CallbackReentry`] for a `SET` or a
-    /// `DROP TRIGGER`.
-    pub fn execute(&self, sql: &str, params: &HashMap<String, Value>) -> Result<QueryResult> {
-        let held = self.store()?;
-        let open = &held.open;
-        let (plan, parsing, form) = open.plans().planned(sql, &open.quota)?;
-        let refused = plan
-            .admin_only()
-            .filter(|n| n.starts_with("SET ") || *n == "DROP TRIGGER");
-        if let Some(operation) = refused {
-            return Err(Error::CallbackReentry {
-                operation: operation.into(),
-            });
-        }
-        self.run_planned(held, &plan, (sql, parsing, form), params)
-    }
-
-    /// Runs a planned statement inside the firing transaction: the plug-in's `on_query` hears
-    /// it, it is staged, and a refusal rewinds it.
-    fn run_planned(
-        &self,
-        held: super::Statement<'_>,
-        plan: &Plan,
-        (sql, parsing, form): (&str, Lease, Option<Arc<str>>),
-        params: &HashMap<String, Value>,
-    ) -> Result<QueryResult> {
-        let open = &held.open;
-        open.observed(sql, || {
-            let staged = &mut *self.staged.borrow_mut();
-            let mark = staged.changes.mark();
-            let generation = held.generation;
-            let text = (sql, parsing, form);
-            let result = open.run(plan, text, params, staged, self.reader, generation);
-            if result.is_err() {
-                staged.changes.rewind(mark);
-                staged.partitions.forget();
-            }
-            result
-        })
-    }
 }
 
 /// Clears the firing thread's marker on return and on unwinding.
