@@ -374,7 +374,7 @@ impl<'a> Walk<'a> {
     /// rows call for, and each kept count has a record for every group, the last one included.
     fn table_totals(&self, at: usize, table: &Table) -> Result<()> {
         let view = self.view;
-        if self.row_counts[at] != view.count(table.id)? {
+        if self.row_counts[at] != view.row_count(table.id)? {
             let table = excerpt(&table.name);
             return Err(view.damaged(Damage::RowCount { table }));
         }

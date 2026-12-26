@@ -42,7 +42,7 @@ pub(crate) fn count_without_rows(
         }
     };
     if filter.is_none() {
-        return counted(&|| used(table, &[]), &|| read.count(table.id));
+        return counted(&|| used(table, &[]), &|| read.row_count(table.id));
     }
     // The values given for these columns, when every one of them is given.
     let given = |columns: &mut dyn Iterator<Item = usize>| -> Option<Vec<Value>> {

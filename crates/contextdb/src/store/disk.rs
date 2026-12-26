@@ -513,7 +513,7 @@ impl Read for View {
         found().map_err(|error| failed(self.folder(), "read", error))
     }
 
-    fn count(&self, table: TableId) -> Result<u64> {
+    fn row_count(&self, table: TableId) -> Result<u64> {
         self.number(row_count_key(table.0))
     }
 

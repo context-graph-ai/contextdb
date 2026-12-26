@@ -424,9 +424,9 @@ impl Read for ChangeSet {
         Ok(stored.saturating_add_signed(staged.copied().unwrap_or(0)))
     }
 
-    fn count(&self, table: TableId) -> Result<u64> {
+    fn row_count(&self, table: TableId) -> Result<u64> {
         let change = self.counts.get(&table.0).copied().unwrap_or(0);
-        Ok(self.base.count(table)?.saturating_add_signed(change))
+        Ok(self.base.row_count(table)?.saturating_add_signed(change))
     }
 
     fn load(&self, beside: &Beside, lease: &mut Lease) -> Result<Value> {

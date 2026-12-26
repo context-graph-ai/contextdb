@@ -219,7 +219,7 @@ fn altered(
                 let (table, column) = named();
                 return Err(Error::AddedPrimaryKey { table, column });
             }
-            if !column.nullable && column.default.is_none() && changes.count(old.id)? > 0 {
+            if !column.nullable && column.default.is_none() && changes.row_count(old.id)? > 0 {
                 let (table, column) = named();
                 return Err(Error::AddedNotNull { table, column });
             }
@@ -240,7 +240,7 @@ fn altered(
                         let mut rules = table.rules.references.iter();
                         // No parent has an id that is made here.
                         if let Some(of) = rules.find(|r| r.columns == [slot])
-                            && changes.count(old.id)? > 0
+                            && changes.row_count(old.id)? > 0
                         {
                             let (table, columns) = named();
                             return Err(Error::ParentRowMissing {

@@ -502,7 +502,7 @@ pub(crate) trait Read {
     fn maintained_count(&self, count: CountId, key: &Key) -> Result<u64>;
 
     /// How many rows the table holds at this moment. One small record, never a scan.
-    fn count(&self, table: TableId) -> Result<u64>;
+    fn row_count(&self, table: TableId) -> Result<u64>;
 
     /// Loads a value kept beside its row. Grows `lease` by the bytes stored for the
     /// value first and refuses with `MemoryLimitExceeded` before reading anything if that does
