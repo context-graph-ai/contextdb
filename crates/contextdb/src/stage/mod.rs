@@ -156,7 +156,7 @@ pub(crate) fn apply(
         }
         other => unreachable!("{other:?} writes no rows"),
     };
-    propagate::follow(&rules, changes, partitions)?;
+    propagate::run_queued(&rules, changes, partitions)?;
     partitions.settle(given.gateway.policy())?;
     given.gateway.breaker().last_look()?;
     Ok(rows)

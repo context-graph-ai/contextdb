@@ -101,7 +101,11 @@ struct Walk<'a> {
 /// # Panics
 ///
 /// When a step names a table that is not in the statement's catalog.
-pub(super) fn follow(rules: &Rules, changes: &mut ChangeSet, partitions: &mut Tally) -> Result<()> {
+pub(super) fn run_queued(
+    rules: &Rules,
+    changes: &mut ChangeSet,
+    partitions: &mut Tally,
+) -> Result<()> {
     if changes.queued == rules.from {
         return Ok(());
     }
