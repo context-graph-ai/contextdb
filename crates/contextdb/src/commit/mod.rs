@@ -20,6 +20,7 @@ mod declarations;
 mod plugin;
 mod triggers;
 mod transaction;
+mod conflicts;
 mod staged;
 mod state;
 mod lock;
@@ -316,9 +317,6 @@ pub(crate) struct OpenStore {
     transactions: Arc<()>,
     /// The last field, so that the view above is dropped before the folder is let go.
     pub(crate) store: Store,
-}
-
-impl Staged {
 }
 
 /// The close hook, run once by whichever close takes it first: `OpenStore::close`, or the drop of a
