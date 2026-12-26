@@ -9,7 +9,9 @@ use super::expression::Scope;
 use super::expression_check::{bind, kind};
 use super::select::{self, Each, Given, Source};
 use super::spill::Rows;
-use super::{Subquery, SubqueryResult, Values, Visible, aggregate, join, sets::List, union};
+use super::{
+    Subquery, SubqueryResult, Values, Visible, aggregate, join, subquery_values::List, union,
+};
 use crate::memory::Lease;
 use crate::schema::Catalog;
 use crate::sql::ast::{OnConflict, Select};

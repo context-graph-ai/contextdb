@@ -21,10 +21,10 @@ mod events;
 mod join;
 mod rank;
 mod select;
-mod sets;
 mod sort;
 mod spill;
 mod statements;
+mod subquery_values;
 mod vector_search;
 pub(crate) use statements::Statements;
 mod row_visibility;
@@ -621,7 +621,7 @@ fn collect(
 /// A prepared subquery's values or a refusal deferred until it is reached.
 pub(crate) enum SubqueryResult {
     /// The completed scalar or membership values.
-    Values(sets::List),
+    Values(subquery_values::List),
     /// A user refusal held until the outer expression reaches this result.
     Raised {
         /// The shared decoded message, allocated during parsing and planning.

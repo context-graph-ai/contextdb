@@ -1,6 +1,6 @@
 //! The expression evaluator, and how two values compare and sort.
 
-use super::sets::List;
+use super::subquery_values::List;
 use super::{Subquery, SubqueryResult};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -436,9 +436,13 @@ fn worked<'a>(
                     let items = items.iter().map(|v| Ok((None, [Cow::Borrowed(v)])));
                     among(&[left], items, *negated, expr.sides(), ctx)?
                 }
-                List::Held(list, found) => {
-                    super::sets::member((list, found), left, *negated, expr.sides(), ctx)?
-                }
+                List::Held(list, found) => super::subquery_values::member(
+                    (list, found),
+                    left,
+                    *negated,
+                    expr.sides(),
+                    ctx,
+                )?,
             }
         }
         // A subquery that found no row is NULL.

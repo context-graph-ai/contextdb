@@ -11,10 +11,10 @@ use super::expression::{EvalContext, Scope, compare, contains_raise, eval, mark,
 use super::row_overhead;
 use super::row_visibility::Visible;
 use super::select::{self, Cut, Each, Given, Rows, Source};
-use super::sets::List;
 use super::sort::{Key, infallible_predicate, meet_on_disk};
 use super::spill::Keyed as Kept;
 use super::subquery::Named;
+use super::subquery_values::List;
 use super::table::{self, as_key};
 use crate::memory::Lease;
 use crate::schema::Table;
