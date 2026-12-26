@@ -54,8 +54,8 @@ use crate::store::{
 };
 pub(crate) use crate::types::Quantization;
 use crate::types::{
-    ColumnType, Damage, Error, IndexDecl, Kind, Result, ScheduleKind, SortDirection, TableMeta,
-    Value, VectorIndexRef,
+    ColumnType, Damage, Error, History, IndexDecl, Kind, Result, ScheduleKind, SortDirection,
+    TableMeta, Value, VectorIndexRef,
 };
 use crate::types::{excerpt, listed};
 
@@ -302,12 +302,9 @@ impl Table {
         self.vectors.iter().find(|vector| vector.column == column)
     }
 
-    /// The columns that say whose a row is: its context, its scope label and its access id.
-    pub(crate) fn sight_columns(&self) -> [Option<usize>; 3] {
-        let rules = &self.rules;
-        let label = rules.scope_labels.as_ref().map(|(at, _)| *at);
-        let grant = rules.acl.as_ref().map(|(at, ..)| *at);
-        [rules.context_column, label, grant]
+    /// Whether a row deleted from the table leaves its versions.
+    pub(crate) fn keeps_deleted(&self) -> bool {
+        self.meta.retain.is_none() && self.meta.history != Some(History::CurrentOnly)
     }
 
     /// How many numbers a vector of this VECTOR column has.

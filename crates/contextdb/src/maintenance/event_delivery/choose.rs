@@ -169,7 +169,12 @@ pub(super) fn sees(
         Err(Error::PrincipalRequired { .. }) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let places = table.sight_columns();
+    let rules = &table.rules;
+    let places = [
+        rules.context_column,
+        rules.scope_labels.as_ref().map(|(at, _)| *at),
+        rules.acl.as_ref().map(|(at, ..)| *at),
+    ];
     let mut sees = |access: Access<'_>| {
         let mut name = held.split(0);
         name.grow(access.label.map_or(0, |label| label.len() as u64))?;
