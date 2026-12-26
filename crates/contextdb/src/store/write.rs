@@ -8,7 +8,7 @@ use super::disk::{
     row_count_key, store_id,
 };
 use super::export::Walked::*;
-use super::failure::Stored;
+use super::failure::{Stored, failed};
 use super::keys::{self, stored};
 use super::{
     Beside, ChangeSet, Folder, Locked, NOTE, Row, TableId, drop, locked, maintained_count, record,
@@ -200,7 +200,10 @@ pub(super) fn write(
     }
     let readers = || system::open_in(&changes.base.tables.dir, "readers".as_ref(), Folder, true);
     let no_readers = (changes.purging).then(|| Locked::exclusive(readers()?));
-    let no_readers = no_readers.transpose()?;
+    let folder = &changes.base.tables.folder;
+    let no_readers = no_readers
+        .transpose()
+        .map_err(|e| failed(folder, "purge", e))?;
     write.commit()?;
     changes.no_readers = no_readers;
     Ok(changes.commit_number().0)
