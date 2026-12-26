@@ -14,6 +14,17 @@ format, lint and the oldest-Rust check run on Linux.
 
 ## The whole check
 
+On a Linux machine with systemd, one command runs the Linux part of the hosted check, each job
+limited to the processors and memory of a hosted machine:
+
+```sh
+python3 scripts/ci-local.py
+```
+
+It reads the workflow each time, so it runs what GitHub runs, and its last line names the jobs that
+do not run there: the tests on macOS and on Linux on ARM. [`scripts/README.md`](scripts/README.md)
+says what it needs. By hand:
+
 Tests run under [cargo-nextest](https://nexte.st), which stops a test that hangs and names it;
 install it once with `cargo install cargo-nextest --version 0.9.138 --locked`.
 
@@ -28,7 +39,8 @@ cargo +1.90 check --workspace --locked
 The last line checks the oldest Rust the packages declare (`rustup toolchain install 1.90`
 first). The workflow prints the lines of shipped code. It refuses a shipped file longer
 than 1,500 lines, a test-only name in shipped code, an ignored test and an `allow` attribute
-beyond the eleven `AGENTS.md` names. `AGENTS.md` says how a change is made so that these hold.
+beyond the thirteen `AGENTS.md` names. Each check runs whatever the ones before it gave.
+`AGENTS.md` says how a change is made so that these hold.
 
 ## Hosted checks
 
@@ -49,11 +61,16 @@ load and the million-row append, the 100,000- and million-sighting scale tests, 
 tables of `store::tests` and `schema::tests`, the standalone `DELETE` membership comparison, the
 test that verifies `PURGE` leaves no copy in either commit slot, the same-rows size test, the
 vector-build kill test, the event-route kill test, the two bound tests of `bound_find.rs` and
-the auto-over-ten-thousand test of `vectors_index.rs`. On each pull request the `release` job
-runs all of them in release mode except the million-row append and the million-sighting test,
-which no hosted job runs; run those with `--cargo-profile release --profile release`. A
-manually dispatched run adds 16 mutation shards. The default command alone does not exercise
-these jobs. Read `.config/nextest.toml` and the `release` job for their exact filters.
+the auto-over-ten-thousand test of `vectors_index.rs`. This runs exactly the tests it leaves out:
+
+```sh
+cargo nextest run --workspace --locked --cargo-profile release --ignore-default-filter -E 'not default()'
+```
+
+On each pull request the `release` job runs them, except the million-row append and the
+million-sighting test. After each push to `dev` or `v2`, `.github/workflows/nightly-perf.yml` runs
+all of them on the three systems, and 16 mutation shards over the lines of that push; nobody waits
+for it. It fails when no test notices a mutation. Every night it runs the tests on `dev`.
 
 On each push to `dev`, `main` or `v2` and on each pull request, the `release` job also
 compares instructions per consumer statement, using each revision's own `measure` example. A
