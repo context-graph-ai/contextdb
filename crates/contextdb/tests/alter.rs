@@ -1499,7 +1499,7 @@ fn giving_old_rows_an_id_is_no_update() {
         let older = older.expect("the older versions of row 1");
         (
             fired.load(Ordering::SeqCst),
-            support::listed(&db, "changed"),
+            support::listed(&db, "row.update"),
             older.rows.rows().len(),
         )
     };
